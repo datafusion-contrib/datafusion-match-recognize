@@ -36,7 +36,7 @@
 //! planner alone enables the SQL-to-logical-plan step, but the resulting plans
 //! still need the execution components to run.
 //!
-//! [facade installer]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/README.md#normal-application-path
+//! [facade installer]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/README.md#quick-start
 
 pub mod adapter;
 pub mod conversions;

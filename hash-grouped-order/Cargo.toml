@@ -15,7 +15,7 @@
 
 [package]
 name = "datafusion-hash-grouped-order"
-description = "Hash-grouped per-partition ordering operator and engine for Apache DataFusion"
+description = "Per-partition hash-grouped ordering operator and optimizer rule for Apache DataFusion"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
