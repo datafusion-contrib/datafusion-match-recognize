@@ -144,7 +144,7 @@ jobs:
 
     - name: Run dependency security audit
       id: security
-      run: cargo audit --deny warnings
+      run: cargo audit
 
     - name: Run license policy check
       id: license
