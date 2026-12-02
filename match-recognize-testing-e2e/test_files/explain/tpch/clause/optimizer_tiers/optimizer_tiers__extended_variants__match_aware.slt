@@ -1,0 +1,399 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: XPT-OPT-005
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: nullable decimal SUM and AVG condition in the terminal symbol.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_extendedprice
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    avg_b_discount,
+    sum_b_price,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        AVG(B.l_discount) AS avg_b_discount,
+        SUM(B.l_extendedprice) AS sum_b_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS l_linenumber = 1,
+        B AS l_discount >= 0.01,
+        C AS l_discount >= 0 AND (
+            SUM(B.l_extendedprice) IS NULL OR AVG(B.l_discount) >= FIRST(A.l_discount) - 0.03
+        )
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-OPT-007
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: VM-eligible aggregate condition on A+ using SUM(quantity).
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_quantity,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    sum_qty,
+    run_rows,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        SUM(A.l_quantity) AS sum_qty,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS SUM(A.l_quantity) >= 10 AND l_discount >= 0
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-OPT-008
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: incremental evaluator with PREV-based A+ B drop detection.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    drop_orderkey,
+    run_rows,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(B.l_orderkey) AS drop_orderkey,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS PREV(A.l_discount) IS NULL OR l_discount >= PREV(A.l_discount),
+        B AS PREV(A.l_discount) IS NOT NULL AND l_discount < PREV(A.l_discount)
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-OPT-010
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: COUNT aggregate condition in the terminal symbol.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    stop_orderkey,
+    run_rows,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(B.l_orderkey) AS stop_orderkey,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS l_discount >= 0.01,
+        B AS COUNT(A.*) >= 2 AND l_tax >= 0.02
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-OPT-011
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: AVG aggregate condition with a numeric threshold.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    stop_orderkey,
+    avg_a_tax,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(B.l_orderkey) AS stop_orderkey,
+        AVG(A.l_tax) AS avg_a_tax,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS l_discount >= 0,
+        B AS AVG(A.l_tax) <= 0.06 AND l_discount >= 0
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-OPT-012
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: PREV navigation in ALL ROWS output.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        l_orderkey AS orderkey,
+        l_linenumber AS line_no,
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS PREV(A.l_discount) IS NULL OR l_discount >= PREV(A.l_discount),
+        B AS PREV(A.l_discount) IS NOT NULL AND l_discount < PREV(A.l_discount)
+)
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+
+# CASE_ID: XPT-OPT-013
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: the final symbol checks navigation values and aggregates.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_quantity
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    stop_orderkey,
+    sum_a_qty,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(B.l_orderkey) AS stop_orderkey,
+        SUM(A.l_quantity) AS sum_a_qty,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        B AS SUM(A.l_quantity) >= 10 AND l_discount >= FIRST(A.l_discount) - 0.02
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-OPT-014
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: evaluator selection without partitioning.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    start_ship_mode,
+    start_orderkey,
+    stop_orderkey,
+    run_rows,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    ORDER BY l_shipmode, l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS start_ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(B.l_orderkey) AS stop_orderkey,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS l_discount >= 0.01,
+        B AS l_tax >= 0.02 AND COUNT(A.*) >= 2
+)
+ORDER BY match_no DESC, start_ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-OPT-015
+# QUERY_LOCAL: TPC-H EXPLAIN smoke test
+# TPCH optimizer explain: show-empty all-rows metadata with an aggregate-gated B symbol.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_extendedprice,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(B.l_shipmode) AS ship_mode,
+        l_orderkey AS orderkey,
+        l_linenumber AS line_no,
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A* B)
+    DEFINE
+        A AS l_discount >= 0.05,
+        B AS SUM(A.l_extendedprice) IS NULL OR SUM(A.l_extendedprice) >= 0
+)
+ORDER BY match_no DESC, ship_mode, COALESCE(seq_no, -1), orderkey, line_no
+LIMIT 30;
+
+# CASE_ID: XPT-OPT-016
+# QUERY_LOCAL: The route-confidence suite checks B's Typed evaluator over A's registers.
+# TPCH optimizer explain: anchored pattern with navigation and aggregate conditions.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    stop_orderkey,
+    run_rows,
+    avg_a_tax,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(B.l_orderkey) AS stop_orderkey,
+        COUNT(A.*) AS run_rows,
+        AVG(A.l_tax) AS avg_a_tax,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (^ A+ B $)
+    DEFINE
+        A AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        B AS COUNT(A.*) >= 2 AND AVG(A.l_tax) <= 0.07
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;

@@ -1,0 +1,118 @@
+# CASE_ID: RW-ORD-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES ROW_NUMBER() OVER (
+        ORDER BY
+          volume DESC) AS volume_rank
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: Standard window function ROW_NUMBER not allowed in MEASURES. Use MATCH_RECOGNIZE-specific functions instead.
+
+# CASE_ID: RW-ORD-002
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES ROW_NUMBER() AS row_num
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: Standard window function ROW_NUMBER not allowed in MEASURES. Use MATCH_RECOGNIZE-specific functions instead.
+
+# CASE_ID: RW-ORD-003
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price * 2 AS doubled_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  doubled_price := price * 2
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-ORD-004
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS current_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  current_price := price
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-ORD-006
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAG(price) AS prev_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAG not allowed in MEASURES. Use PREV instead.

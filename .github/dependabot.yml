@@ -1,0 +1,42 @@
+# Group monthly non-major updates for GitHub Actions and direct Cargo dependencies.
+version: 2
+updates:
+  # GitHub Actions dependencies used in workflow files
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      gh-actions-packages:
+        patterns:
+          - "*"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+
+  # Cargo-installed tool pins live in ci/tool-versions.env and are reviewed
+  # separately from manifest dependencies.
+
+  # Rust dependencies declared in Cargo.toml files.
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      dependencies:
+        patterns:
+          - "*"
+    ignore:
+      # Do not open automatic major-version updates.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    # Update direct dependencies only.
+    allow:
+      - dependency-type: "direct"
+    commit-message:
+      prefix: "chore"
+      include: "scope"
+    versioning-strategy: "auto"

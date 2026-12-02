@@ -1,0 +1,383 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
+
+# COUNT(B.price) while B is being matched
+
+# CASE_ID: EXS-AGG-018
+# B checks COUNT(B.price) while matching A B+ C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND COUNT(B.price) >= 1,
+            C AS phase = 'C'
+    )
+) q;
+----
+7 12 26 45 26
+
+# CASE_ID: EXS-AGG-019
+# B checks COUNT(B.price) while matching A B{1,2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND COUNT(B.price) >= 2,
+            C AS phase = 'C'
+    )
+) q;
+----
+0 0 0 0 0
+
+# CASE_ID: EXS-AGG-020
+# B checks COUNT(B.price) while matching A B{2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND COUNT(B.price) >= 3,
+            C AS phase = 'C'
+    )
+) q;
+----
+0 0 0 0 0
+
+# CASE_ID: EXS-AGG-021
+# B checks COUNT(B.price) while matching A B? C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B? C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND COUNT(B.price) >= 4,
+            C AS phase = 'C'
+    )
+) q;
+----
+1 1 8 9 2
+
+# CASE_ID: EXS-AGG-022
+# B checks COUNT(B.price) while matching A B* C, including zero B rows.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B* C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND COUNT(B.price) >= 5,
+            C AS phase = 'C'
+    )
+) q;
+----
+1 1 8 9 2
+
+# SUM(B.price * B.qty) while B is being matched
+
+# CASE_ID: EXS-AGG-023
+# B checks SUM(B.price * B.qty) while matching A B+ C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.price * B.qty) <= 500,
+            C AS phase = 'C'
+    )
+) q;
+----
+4 5 13 23 14
+
+# CASE_ID: EXS-AGG-024
+# B checks SUM(B.price * B.qty) while matching A B{1,2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.price * B.qty) <= 625,
+            C AS phase = 'C'
+    )
+) q;
+----
+5 7 24 36 17
+
+# CASE_ID: EXS-AGG-025
+# B checks SUM(B.price * B.qty) while matching A B{2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B{2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.price * B.qty) <= 750,
+            C AS phase = 'C'
+    )
+) q;
+----
+3 4 13 22 12
+
+# CASE_ID: EXS-AGG-026
+# B checks SUM(B.price * B.qty) while matching A B? C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B? C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.price * B.qty) <= 250,
+            C AS phase = 'C'
+    )
+) q;
+----
+3 3 19 24 8
+
+# CASE_ID: EXS-AGG-027
+# B checks SUM(B.price * B.qty) while matching A B* C, including zero B rows.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B* C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.price * B.qty) <= 600,
+            C AS phase = 'C'
+    )
+) q;
+----
+7 12 33 50 24

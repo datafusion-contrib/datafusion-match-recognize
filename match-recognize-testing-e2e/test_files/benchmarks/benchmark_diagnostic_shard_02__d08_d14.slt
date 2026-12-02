@@ -1,0 +1,10 @@
+# CASE_ID: BM-DIAG-SHD-002
+# Suite B (Optimization Diagnostics) shard 2: D08-D14
+
+include diagnostics/d08_unboxed_direct_predicates.slt.part
+include diagnostics/d09_register_aggregate_backend.slt.part
+include diagnostics/d10_direct_one_row_summaries.slt.part
+include diagnostics/d11_core_and_halo_parallel.slt.part
+include diagnostics/d12_compound_one_row_navigation.slt.part
+include diagnostics/d13_terminal_repeat_cutoff.slt.part
+include diagnostics/d14_compound_define_navigation.slt.part

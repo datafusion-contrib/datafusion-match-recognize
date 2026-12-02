@@ -1,0 +1,16 @@
+{
+  "input": {
+    "table": "t",
+    "schema": [
+      {"name": "company", "type": "utf8"},
+      {"name": "ts", "type": "i64"},
+      {"name": "price", "type": "i64"},
+      {"name": "flag", "type": "bool"}
+    ]
+  },
+  "extension": {
+    "detail": {
+      "type_url": "type.googleapis.com/io.github.other.MatchRecognizeRel"
+    }
+  }
+}

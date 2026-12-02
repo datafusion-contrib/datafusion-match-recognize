@@ -1,0 +1,279 @@
+# CASE_ID: TDCX-INV-001
+# TPC-DS Trino compatibility: nonincreasing low-stock run followed by recovery.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH inv AS (
+    SELECT
+        inv_item_sk,
+        inv_warehouse_sk,
+        inv_date_sk,
+        inv_quantity_on_hand
+    FROM inventory
+    WHERE inv_item_sk BETWEEN 1 AND 200
+      AND inv_warehouse_sk BETWEEN 1 AND 10
+),
+matches AS (
+    SELECT
+        item_sk,
+        low_rows,
+        recovery_rows
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_item_sk, inv_warehouse_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            FIRST(LOW.inv_item_sk) AS item_sk,
+            COUNT(LOW.*) AS low_rows,
+            COUNT(RECOVERY.*) AS recovery_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (LOW+ RECOVERY)
+        DEFINE
+            LOW AS inv_quantity_on_hand < 250
+                AND (PREV(inv_quantity_on_hand) IS NULL OR inv_quantity_on_hand <= PREV(inv_quantity_on_hand)),
+            RECOVERY AS inv_quantity_on_hand >= 500
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(low_rows), 0) AS low_rows,
+    COALESCE(SUM(recovery_rows), 0) AS recovery_rows,
+    COUNT(DISTINCT item_sk) AS item_count
+FROM matches;
+----
+14699 16427 14699 200
+
+# CASE_ID: TDCX-INV-002
+# TPC-DS Trino compatibility: stockout-or-NULL run followed by in-stock recovery.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH inv AS (
+    SELECT
+        inv_item_sk,
+        inv_warehouse_sk,
+        inv_date_sk,
+        inv_quantity_on_hand
+    FROM inventory
+    WHERE inv_item_sk BETWEEN 1 AND 200
+      AND inv_warehouse_sk BETWEEN 1 AND 10
+),
+matches AS (
+    SELECT
+        item_sk,
+        outage_rows,
+        recovery_rows
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_item_sk, inv_warehouse_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            FIRST(OUTAGE.inv_item_sk) AS item_sk,
+            COUNT(OUTAGE.*) AS outage_rows,
+            COUNT(RECOVERY.*) AS recovery_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (OUTAGE+ RECOVERY)
+        DEFINE
+            OUTAGE AS inv_quantity_on_hand IS NULL OR inv_quantity_on_hand = 0,
+            RECOVERY AS inv_quantity_on_hand > 0
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(outage_rows), 0) AS outage_rows,
+    COALESCE(SUM(recovery_rows), 0) AS recovery_rows,
+    COUNT(DISTINCT item_sk) AS item_count
+FROM matches;
+----
+6558 6871 6558 200
+
+# CASE_ID: TDCX-INV-003
+# TPC-DS Trino compatibility: inventory by warehouse state and GMT offset.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query TIII
+WITH inv AS (
+    SELECT
+        w.w_state,
+        w.w_gmt_offset,
+        i.inv_item_sk,
+        i.inv_warehouse_sk,
+        i.inv_date_sk,
+        i.inv_quantity_on_hand
+    FROM inventory i
+    JOIN warehouse w ON i.inv_warehouse_sk = w.w_warehouse_sk
+    WHERE i.inv_item_sk BETWEEN 1 AND 200
+      AND i.inv_warehouse_sk BETWEEN 1 AND 10
+      AND w.w_state IS NOT NULL
+      AND w.w_gmt_offset IS NOT NULL
+),
+matches AS (
+    SELECT
+        warehouse_state,
+        low_rows,
+        high_rows
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY w_state, w_gmt_offset
+        ORDER BY inv_warehouse_sk, inv_item_sk, inv_date_sk
+        MEASURES
+            FIRST(LOW.w_state) AS warehouse_state,
+            COUNT(LOW.*) AS low_rows,
+            COUNT(HIGH.*) AS high_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (LOW+ HIGH+)
+        DEFINE
+            LOW AS inv_quantity_on_hand < 300,
+            HIGH AS inv_quantity_on_hand >= 700
+    )
+)
+SELECT
+    warehouse_state,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(low_rows), 0) AS low_rows,
+    COALESCE(SUM(high_rows), 0) AS high_rows
+FROM matches
+GROUP BY warehouse_state
+ORDER BY warehouse_state;
+----
+TN 11902 16540 16707
+
+# CASE_ID: TDCX-INV-004
+# TPC-DS Trino compatibility: inventory date-dimension month/quarter runs.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH inv AS (
+    SELECT
+        d.d_year,
+        d.d_qoy,
+        d.d_moy,
+        i.inv_item_sk,
+        i.inv_warehouse_sk,
+        i.inv_date_sk,
+        i.inv_quantity_on_hand
+    FROM inventory i
+    JOIN date_dim d ON i.inv_date_sk = d.d_date_sk
+    WHERE i.inv_item_sk BETWEEN 1 AND 200
+      AND i.inv_warehouse_sk BETWEEN 1 AND 10
+      AND d.d_year IS NOT NULL
+      AND d.d_qoy IS NOT NULL
+      AND d.d_moy IS NOT NULL
+),
+matches AS (
+    SELECT
+        match_year,
+        low_rows,
+        mid_rows
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY d_year, d_qoy, d_moy
+        ORDER BY inv_item_sk, inv_warehouse_sk, inv_date_sk
+        MEASURES
+            FIRST(LOW.d_year) AS match_year,
+            COUNT(LOW.*) AS low_rows,
+            COUNT(MID_STOCK.*) AS mid_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (LOW+ MID_STOCK+)
+        DEFINE
+            LOW AS inv_quantity_on_hand < 300,
+            MID_STOCK AS inv_quantity_on_hand BETWEEN 300 AND 699
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(low_rows), 0) AS low_rows,
+    COALESCE(SUM(mid_rows), 0) AS mid_rows,
+    COUNT(DISTINCT match_year) AS year_count
+FROM matches;
+----
+20111 28245 32279 5
+
+# CASE_ID: TDCX-INV-005
+# DataFusion and Trino agree on unpartitioned LOW+ HIGH+ inventory match totals.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH inv AS (
+    SELECT
+        inv_item_sk,
+        inv_warehouse_sk,
+        inv_date_sk,
+        inv_quantity_on_hand
+    FROM inventory
+    WHERE inv_item_sk BETWEEN 1 AND 50
+      AND inv_warehouse_sk BETWEEN 1 AND 5
+      AND inv_date_sk BETWEEN 2451000 AND 2452600
+),
+matches AS (
+    SELECT
+        low_rows,
+        high_rows
+    FROM inv
+    MATCH_RECOGNIZE (
+        ORDER BY inv_date_sk, inv_item_sk, inv_warehouse_sk
+        MEASURES
+            COUNT(LOW.*) AS low_rows,
+            COUNT(HIGH.*) AS high_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (LOW+ HIGH+)
+        DEFINE
+            LOW AS inv_quantity_on_hand < 250,
+            HIGH AS inv_quantity_on_hand >= 750
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(low_rows), 0) AS low_rows,
+    COALESCE(SUM(high_rows), 0) AS high_rows,
+    MAX(low_rows + high_rows) AS max_match_rows
+FROM matches;
+----
+2172 2879 2852 10
+
+# CASE_ID: TDCX-INV-006
+# LOW{2,} groups adjacent inventory rows below 500 with SKIP PAST LAST ROW.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH inv AS (
+    SELECT
+        inv_item_sk,
+        inv_warehouse_sk,
+        inv_date_sk,
+        inv_quantity_on_hand
+    FROM inventory
+    WHERE inv_item_sk BETWEEN 1 AND 200
+      AND inv_warehouse_sk BETWEEN 1 AND 10
+),
+matches AS (
+    SELECT
+        item_sk,
+        run_len
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_item_sk, inv_warehouse_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            FIRST(LOW.inv_item_sk) AS item_sk,
+            COUNT(LOW.*) AS run_len
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (LOW{2,})
+        DEFINE
+            LOW AS inv_quantity_on_hand < 500
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(run_len), 0) AS matched_rows,
+    COUNT(DISTINCT item_sk) AS item_count,
+    MAX(run_len) AS max_run_len
+FROM matches;
+----
+15568 45131 200 16

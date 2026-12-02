@@ -1,0 +1,92 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# One million rows form 100,000 short matches under an 8 MiB pool.
+# Native Substrait cannot resolve the unnamed generate_series() table source.
+statement ok
+SET datafusion.runtime.memory_limit = '8M';
+
+statement ok
+CREATE VIEW gen AS SELECT value AS ts, value % 10 AS v FROM generate_series(1, 1000000);
+
+# CASE_ID: EXS-RUN-016
+# Greedy A+ releases completed short matches within the 8 MiB pool.
+skipif substrait
+query II
+WITH m AS (
+  SELECT n FROM gen
+  MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS v <> 0
+  )
+)
+SELECT count(*) AS matches, sum(n) AS matched_rows FROM m;
+----
+100000 900000
+
+# CASE_ID: EXS-RUN-017
+# A{2,} has the same nine-row matches as A+.
+skipif substrait
+query II
+WITH m AS (
+  SELECT n FROM gen
+  MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A{2,})
+    DEFINE A AS v <> 0
+  )
+)
+SELECT count(*) AS matches, sum(n) AS matched_rows FROM m;
+----
+100000 900000
+
+# CASE_ID: EXS-RUN-018
+# A+ B includes each run's terminating zero row.
+skipif substrait
+query II
+WITH m AS (
+  SELECT n FROM gen
+  MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE A AS v <> 0, B AS v = 0
+  )
+)
+SELECT count(*) AS matches, sum(n) AS matched_rows FROM m;
+----
+100000 1000000
+
+# CASE_ID: EXS-RUN-019
+# The bounded A{1,9} control produces the same matches in the same pool.
+skipif substrait
+query II
+WITH m AS (
+  SELECT n FROM gen
+  MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A{1,9})
+    DEFINE A AS v <> 0
+  )
+)
+SELECT count(*) AS matches, sum(n) AS matched_rows FROM m;
+----
+100000 900000

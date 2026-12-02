@@ -1,0 +1,33 @@
+# CASE_ID: RW-RPM-011
+SELECT
+  *
+FROM
+  synthetic_rows_per_match_rewrite MATCH_RECOGNIZE(
+    PARTITION BY
+      part
+    ORDER BY
+      ord
+    MEASURES PREV(metric, 2, NULL) AS prev_metric_2,
+      CLASSIFIER() AS cls
+    ONE ROW PER MATCH
+    PATTERN (A +)
+    DEFINE A AS metric >= 10
+  )
+----
+PARTITION BY
+  part
+ORDER BY
+  ord ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A+
+SYMBOLS
+  A
+MEASURES
+  prev_metric_2 := PREV(metric, 2, NULL)
+  cls := CLASSIFIER()
+DEFINE
+  A := metric >= 10

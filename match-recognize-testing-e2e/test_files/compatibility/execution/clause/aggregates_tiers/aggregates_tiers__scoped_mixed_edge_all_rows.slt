@@ -1,0 +1,277 @@
+# CASE_ID: TCX-AGG-032
+# Register aggregate scoping: symbol-qualified versus unqualified aggregates.
+# These cases cover running aggregate state in greedy DEFINE evaluation.
+# 4. Mixed Aggregates - Multiple aggregates in single DEFINE
+# =============================================================================
+
+# Test 4.1: Unqualified AVG and SUM together
+query IIRR
+SELECT m_orderkey, m_count, m_avg_price, m_total_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        AVG(l_extendedprice) AS m_avg_price,
+        SUM(l_quantity) AS m_total_qty
+    ONE ROW PER MATCH
+    PATTERN (START A+)
+    DEFINE
+        START AS TRUE,
+        A AS AVG(l_extendedprice) > 25000 AND SUM(l_quantity) < 100
+)
+ORDER BY m_orderkey, m_count, m_avg_price
+LIMIT 15;
+----
+1 2 30609.28 56
+1 4 29879.02 89
+3 2 47952.56 94
+3 3 30165.31 56
+5 2 46745.37 76
+7 3 40211.63 78
+7 3 46718.31 83
+32 2 41768.03 50
+32 4 28756.82 66
+33 3 33848.65 68
+34 2 31356.51 35
+35 2 35636.6 62
+35 4 31261.93 90
+37 2 45344.97 79
+39 2 43310.62 70
+
+# Test 4.2: Symbol-qualified AVG and SUM together
+# CASE_ID: TCX-AGG-SCOPED-MIXED-EDGE-ALL-ROWS-002
+
+query IIRR
+SELECT m_orderkey, m_count, m_avg_price, m_total_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        AVG(l_extendedprice) AS m_avg_price,
+        SUM(l_quantity) AS m_total_qty
+    ONE ROW PER MATCH
+    PATTERN (START A+)
+    DEFINE
+        START AS TRUE,
+        A AS AVG(A.l_extendedprice) > 25000 AND SUM(A.l_quantity) < 100
+)
+ORDER BY m_orderkey, m_count, m_avg_price
+LIMIT 15;
+----
+1 5 29381.17 113
+3 2 44053.68 54
+3 4 32580.81 123
+5 3 36098.98 91
+7 3 40211.63 78
+7 3 46718.31 83
+32 3 29082.71 54
+32 3 37105.07 62
+33 4 38099.98 109
+34 2 31356.51 35
+35 2 35636.6 62
+35 4 31261.93 90
+37 3 44995.18 122
+39 3 53095.35 116
+39 3 57132.41 115
+
+# =============================================================================
+# CASE_ID: TCX-AGG-033
+# 5. Edge Cases
+# =============================================================================
+
+# Test 5.1: No START symbol - A+ pattern with unqualified aggregate
+query IIR
+SELECT m_orderkey, m_count, m_avg_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        AVG(l_quantity) AS m_avg_qty
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS AVG(l_quantity) > 30
+)
+ORDER BY m_orderkey, m_count, m_avg_qty
+LIMIT 15;
+----
+1 1 32
+1 1 36
+2 1 38
+3 5 30.2
+5 1 50
+6 1 37
+7 5 30.4
+32 1 32
+32 1 44
+33 1 41
+33 2 31.5
+35 1 34
+35 2 31
+36 1 42
+37 3 40.67
+
+# Test 5.2: A low threshold shortens orders 548 and 2439 and rejects order 1665.
+# CASE_ID: TCX-AGG-SCOPED-MIXED-EDGE-ALL-ROWS-004
+
+query II
+WITH selected_orders AS (
+    SELECT * FROM lineitem WHERE l_orderkey IN (548, 1665, 2439)
+)
+SELECT m_orderkey, m_count
+FROM selected_orders
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count
+    ONE ROW PER MATCH
+    PATTERN (START A+)
+    DEFINE
+        START AS TRUE,
+        A AS AVG(l_extendedprice) > 5000
+)
+ORDER BY m_orderkey, m_count;
+----
+548 5
+2439 2
+
+# Test 5.3: Higher threshold - fewer matches expected
+# CASE_ID: TCX-AGG-SCOPED-MIXED-EDGE-ALL-ROWS-005
+
+query III
+SELECT m_orderkey, m_count, m_match_count
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        COUNT(*) AS m_match_count
+    ONE ROW PER MATCH
+    PATTERN (START A+)
+    DEFINE
+        START AS TRUE,
+        A AS AVG(l_extendedprice) > 50000
+)
+ORDER BY m_orderkey, m_count, m_match_count
+LIMIT 15;
+----
+7 4 4
+32 2 2
+39 5 5
+67 3 3
+68 4 4
+69 2 2
+71 4 4
+101 2 2
+102 3 3
+129 2 2
+131 2 2
+134 3 3
+135 2 2
+165 2 2
+192 2 2
+
+# =============================================================================
+# CASE_ID: TCX-AGG-034
+# 6. All Rows Per Match Mode
+# =============================================================================
+
+# Test 6.1: ALL ROWS PER MATCH with unqualified aggregate
+query IITR
+SELECT m_orderkey, m_linenumber, m_classifier, m_running_avg
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        CLASSIFIER() AS m_classifier,
+        AVG(l_extendedprice) AS m_running_avg
+    ALL ROWS PER MATCH
+    PATTERN (START HIGH+)
+    DEFINE
+        START AS TRUE,
+        HIGH AS AVG(l_extendedprice) > 30000
+)
+WHERE m_orderkey <= 10
+ORDER BY m_orderkey, m_linenumber
+LIMIT 20;
+----
+1 1 START 24710.35
+1 2 HIGH 40699.24
+1 3 HIGH 31233.17
+1 5 START 27389.76
+1 6 HIGH 30609.28
+3 1 START 42436.8
+3 2 HIGH 47952.56
+3 3 HIGH 42644.89
+3 4 HIGH 32580.81
+3 5 HIGH 35768.5
+3 6 HIGH 36405.1
+5 2 START 29672.24
+5 3 HIGH 46745.37
+7 2 START 12190.05
+7 3 HIGH 48620.64
+7 4 HIGH 46718.31
+7 5 HIGH 48533.58
+7 6 HIGH 50683.39
+7 7 HIGH 43464.97
+
+# Test 6.2: ALL ROWS PER MATCH with symbol-qualified aggregate
+# CASE_ID: TCX-AGG-SCOPED-MIXED-EDGE-ALL-ROWS-007
+
+query IITR
+SELECT m_orderkey, m_linenumber, m_classifier, m_running_avg
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        CLASSIFIER() AS m_classifier,
+        AVG(l_extendedprice) AS m_running_avg
+    ALL ROWS PER MATCH
+    PATTERN (START HIGH+)
+    DEFINE
+        START AS TRUE,
+        HIGH AS AVG(HIGH.l_extendedprice) > 30000
+)
+WHERE m_orderkey <= 10
+ORDER BY m_orderkey, m_linenumber
+LIMIT 20;
+----
+1 1 START 24710.35
+1 2 HIGH 40699.24
+1 3 HIGH 31233.17
+1 4 HIGH 29879.02
+1 5 HIGH 29381.17
+1 6 HIGH 30122.44
+3 1 START 42436.8
+3 2 HIGH 47952.56
+3 3 HIGH 42644.89
+3 4 START 2388.58
+3 5 HIGH 25453.91
+3 6 HIGH 30165.31
+5 2 START 29672.24
+5 3 HIGH 46745.37
+7 2 START 12190.05
+7 3 HIGH 48620.64
+7 4 HIGH 46718.31
+7 5 HIGH 48533.58
+7 6 HIGH 50683.39
+7 7 HIGH 43464.97

@@ -1,0 +1,235 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-META-005
+# TPCH clause 08: CLASSIFIER/MATCH_NUMBER/MATCH_SEQUENCE_NUMBER row traces.
+query IIIIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        cls,
+        match_no,
+        seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+),
+numbered AS (
+    SELECT
+        cls,
+        match_no,
+        seq_no,
+        ROW_NUMBER() OVER (
+            PARTITION BY match_no ORDER BY l_orderkey, l_linenumber
+        ) AS expected_seq,
+        COUNT(*) OVER (PARTITION BY match_no) AS match_len
+    FROM mr
+)
+SELECT
+    COUNT(*) AS matched_rows,
+    COUNT(DISTINCT match_no) AS match_count,
+    MAX(match_no) AS max_match_no,
+    COUNT(*) FILTER (WHERE cls = 'START') AS start_rows,
+    COUNT(*) FILTER (WHERE cls = 'UP') AS up_rows,
+    COUNT(*) FILTER (WHERE cls = 'DOWN') AS down_rows,
+    COUNT(*) FILTER (
+        WHERE match_no IS NULL
+           OR match_no < 1
+           OR seq_no IS DISTINCT FROM expected_seq
+           OR match_len < 3
+           OR (expected_seq = 1 AND cls IS DISTINCT FROM 'START')
+           OR (expected_seq > 1 AND expected_seq < match_len AND cls IS DISTINCT FROM 'UP')
+           OR (expected_seq = match_len AND cls IS DISTINCT FROM 'DOWN')
+    ) AS invalid_rows
+FROM numbered;
+----
+4294 1197 1197 1197 1900 1197 0
+
+# CASE_ID: EXT-META-007
+# Keep both partition edges in complete four-row matches so offset-2 defaults are visible.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+    ORDER BY l_orderkey, l_linenumber
+    LIMIT 40
+),
+mr AS (
+    SELECT
+        prev2_discount,
+        next2_tax,
+        seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            PREV(A.l_discount, 2, -1) AS prev2_discount,
+            NEXT(A.l_tax, 2, -2) AS next2_tax,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 40
+         AND SUM(CASE WHEN seq_no BETWEEN 1 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN prev2_discount >= -1 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN next2_tax >= -2 THEN 0 ELSE 1 END) = 0
+         AND COUNT(*) FILTER (WHERE prev2_discount = -1) = 2
+         AND COUNT(*) FILTER (WHERE next2_tax = -2) = 2
+         AND MAX(prev2_discount) > 0
+         AND MAX(next2_tax) > 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-META-008
+# TPCH clause 08: FIRST/LAST boundary navigation across bounded runs.
+query IIIIIRR
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT
+        first_discount,
+        last_tax,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_discount) AS first_discount,
+            LAST(A.l_tax) AS last_tax,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{3,5})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COUNT(*) FILTER (WHERE run_len = 3) AS len3_matches,
+    COUNT(*) FILTER (WHERE run_len = 4) AS len4_matches,
+    COUNT(*) FILTER (WHERE run_len = 5) AS len5_matches,
+    COUNT(*) FILTER (
+        WHERE run_len IS NULL
+           OR run_len NOT BETWEEN 3 AND 5
+           OR first_discount IS NULL
+           OR first_discount < 0.01
+           OR last_tax IS NULL
+           OR last_tax < 0
+    ) AS invalid_matches,
+    SUM(first_discount) AS sum_first_discount,
+    SUM(last_tax) AS sum_last_tax
+FROM mr;
+----
+1574 153 131 1290 0 86.64 64.62
+
+# CASE_ID: EXT-META-010
+# TPCH clause 08: one-row metadata summary preserves final classifier and sequence.
+query IIIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT
+        last_cls,
+        last_seq_no,
+        match_no,
+        match_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS last_cls,
+            MATCH_SEQUENCE_NUMBER() AS last_seq_no,
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS match_len
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COUNT(DISTINCT match_no) AS distinct_match_count,
+    MAX(match_no) AS max_match_no,
+    SUM(last_seq_no) AS total_matched_rows,
+    MAX(last_seq_no) AS max_seq_no,
+    COUNT(*) FILTER (
+        WHERE last_cls IS DISTINCT FROM 'DOWN'
+           OR last_seq_no IS DISTINCT FROM match_len
+           OR last_seq_no < 3
+           OR match_no IS NULL
+           OR match_no < 1
+    ) AS invalid_matches
+FROM mr;
+----
+1197 1197 1197 4294 8 0

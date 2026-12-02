@@ -1,0 +1,75 @@
+# C13: Wide 14-column lineitem JOIN part ALL ROWS PER MATCH with strings and dates
+# CASE_ID: BM-CORE-C13
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: output-modes
+# BENCHMARK_TIER: portable
+
+query TIIRDDI
+WITH wide_lines AS (
+    SELECT
+        l.l_suppkey,
+        l.l_orderkey,
+        l.l_linenumber,
+        l.l_shipdate,
+        l.l_commitdate,
+        l.l_receiptdate,
+        l.l_shipmode,
+        l.l_shipinstruct,
+        l.l_comment,
+        p.p_name,
+        p.p_brand,
+        p.p_type,
+        l.l_extendedprice,
+        l.l_discount,
+        l.l_quantity
+    FROM lineitem l
+    JOIN part p ON l.l_partkey = p.p_partkey
+),
+matched_rows AS (
+    SELECT
+        l_suppkey,
+        cls,
+        match_no,
+        l_orderkey,
+        l_linenumber,
+        l_shipdate,
+        l_commitdate,
+        l_receiptdate,
+        l_shipmode,
+        l_shipinstruct,
+        l_comment,
+        p_name,
+        p_brand,
+        p_type,
+        l_extendedprice,
+        l_discount,
+        l_quantity
+    FROM wide_lines
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (FAST_MODE{2,} BULK_MODE{2,})
+        DEFINE
+            FAST_MODE AS l_shipmode IN ('AIR', 'REG AIR', 'MAIL'),
+            BULK_MODE AS l_shipmode IN ('SHIP', 'RAIL', 'TRUCK')
+    )
+)
+SELECT
+    cls,
+    COUNT(*) AS row_cnt,
+    SUM(LENGTH(l_comment) + LENGTH(p_name) + LENGTH(p_type) + LENGTH(l_shipinstruct)) AS total_str_bytes,
+    SUM(l_extendedprice) AS sum_price,
+    MIN(l_shipdate) AS min_sd,
+    MAX(l_receiptdate) AS max_rd,
+    MAX(match_no) AS max_mn
+FROM matched_rows
+GROUP BY cls
+ORDER BY cls
+----
+BULK_MODE 5726 526599 205101041.49 1992-01-31 1998-12-06 30
+FAST_MODE 5646 518171 202654332.06 1992-01-06 1998-11-07 30

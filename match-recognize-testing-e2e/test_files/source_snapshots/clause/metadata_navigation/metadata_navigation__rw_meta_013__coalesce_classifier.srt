@@ -1,0 +1,34 @@
+# CASE_ID: RW-META-013
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES COALESCE(CLASSIFIER(), 'UNMATCHED') AS cls_or_unmatched,
+      CAST(MATCH_NUMBER() AS BIGINT) AS match_no_bigint
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  cls_or_unmatched := COALESCE(CLASSIFIER(), 'UNMATCHED')
+  match_no_bigint := CAST(MATCH_NUMBER() AS BIGINT)
+DEFINE
+  B := price > 100

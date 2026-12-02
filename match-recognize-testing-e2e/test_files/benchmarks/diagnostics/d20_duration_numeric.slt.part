@@ -1,0 +1,78 @@
+# D20: Nullable signed Arrow Duration extrema mixed with numeric aggregates
+# CASE_ID: BM-DIAG-D20
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: temporal-types
+# BENCHMARK_TIER: datafusion-only
+# DIAGNOSTIC_TARGET: temporal-duration-mapping
+# DIAGNOSTIC_CONTROL: accumulator-backend
+# Arrow duration columns are materialized outside the measured query.
+
+skipif trino
+skipif duckdb
+statement ok
+DROP TABLE IF EXISTS mr_bench_q37;
+
+skipif trino
+skipif duckdb
+statement ok
+CREATE TABLE mr_bench_q37 AS
+WITH words AS (
+    SELECT l_suppkey, l_orderkey, l_linenumber,
+           CASE WHEN (l_partkey + l_linenumber) % 17 = 0 THEN CAST(NULL AS BIGINT)
+                ELSE (l_partkey * 1000003 + l_orderkey * 1009 + l_linenumber * 9176) % 2000000000 - 1000000000
+           END AS elapsed_word,
+           CAST(l_quantity AS BIGINT) AS quantity
+    FROM lineitem
+)
+SELECT l_suppkey, l_orderkey, l_linenumber, elapsed_word, quantity,
+       arrow_cast(elapsed_word, 'Duration(Microsecond)') AS elapsed
+FROM words;
+
+skipif trino
+skipif duckdb
+query IIIIII
+SELECT supplier, first_order, first_line, last_order, last_line, matched_rows
+FROM mr_bench_q37 MATCH_RECOGNIZE (
+    PARTITION BY l_suppkey ORDER BY l_orderkey, l_linenumber
+    MEASURES FIRST(l_suppkey) AS supplier,
+        FIRST(A.l_orderkey) AS first_order,
+        FIRST(A.l_linenumber) AS first_line,
+        LAST(B.l_orderkey) AS last_order,
+        LAST(B.l_linenumber) AS last_line,
+        COUNT(*) AS matched_rows
+    ONE ROW PER MATCH PATTERN (A{4} B{1,6})
+    DEFINE A AS TRUE,
+        B AS (MIN(B.elapsed) IS NULL OR MIN(A.elapsed) IS NULL
+                OR MIN(B.elapsed) >= MIN(A.elapsed))
+            AND (MAX(B.elapsed) IS NULL OR MAX(A.elapsed) IS NULL
+                OR MAX(B.elapsed) <= MAX(A.elapsed))
+            AND SUM(B.quantity) >= FIRST(A.quantity)
+)
+ORDER BY supplier, first_order, first_line
+LIMIT 20
+----
+1 547 3 2016 1 10
+1 2272 1 2561 1 7
+1 3364 3 3747 2 5
+1 3969 2 4647 2 6
+1 4967 3 5638 2 9
+1 6307 1 6983 1 10
+1 7108 2 7430 1 6
+1 7715 1 8675 1 10
+1 8706 5 9219 5 5
+1 9633 1 10499 6 8
+1 10690 2 11553 3 9
+1 12037 3 12231 5 5
+1 12672 1 13121 2 5
+1 13568 3 15073 2 10
+1 16194 5 16613 2 7
+1 16961 2 17347 5 6
+1 17797 3 18083 1 6
+1 18150 6 18596 4 6
+1 18663 6 19429 5 10
+1 19719 1 21186 1 6
+
+skipif trino
+skipif duckdb
+statement ok
+DROP TABLE mr_bench_q37;

@@ -1,0 +1,76 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Plans derive their query text from the streaming walkthrough's execution cases.
+# Setup matches the executable chapter and keeps input widths explicit.
+
+statement ok
+CREATE TABLE readings(sensor VARCHAR, seq BIGINT, temperature BIGINT);
+
+statement ok
+INSERT INTO readings VALUES
+    ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22),
+    ('alpha', 4, 17), ('alpha', 5, 18), ('alpha', 6, 23),
+    ('beta', 1, 21), ('beta', 2, 17), ('beta', 3, 20);
+
+# CASE_ID: XPS-SMK-WALK-STREAM-001
+# QUERY_FROM_CASE: EXS-SMK-WALK-STREAM-001
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_streaming.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST, readings.seq ASC NULLS LAST
+02)--Projection: readings.sensor, readings.seq, readings.temperature, __mr_match_number AS match_no, __mr_classifier AS role
+03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.sensor,readings.seq,readings.temperature], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < Int64(20) IS TRUE AS __mr_symbol_cold, readings.temperature >= Int64(20) IS TRUE AS __mr_symbol_warm
+05)--------TableScan: readings projection=[sensor, seq, temperature]
+physical_plan
+01)ProjectionExec: expr=[sensor@0 as sensor, seq@1 as seq, temperature@2 as temperature, __mr_match_number@4 as match_no, __mr_classifier@3 as role]
+02)--MatchRecognizePatternExec: pattern=[COLD++ WARM], input_mode=HashGrouped, defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[sensor,seq,temperature], metadata=[__mr_classifier,__mr_match_number]}
+03)----HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-SMK-WALK-STREAM-002
+# QUERY_FROM_CASE: EXS-SMK-WALK-STREAM-002
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_streaming.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST, readings.seq ASC NULLS LAST
+02)--MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[RISING] symbols=[RISING] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[RISING: readings.temperature < __mr_expr_0] output={passthrough_columns=[readings.sensor,readings.seq,readings.temperature]}
+03)----Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < __mr_expr_0 IS TRUE AS __mr_symbol_rising
+04)------WindowAggr: windowExpr=[[lead(readings.temperature, UInt64(1), NULL) PARTITION BY [readings.sensor] ORDER BY [readings.seq ASC NULLS LAST] ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING AS __mr_expr_0]]
+05)--------TableScan: readings projection=[sensor, seq, temperature]
+physical_plan
+01)MatchRecognizePatternExec: pattern=[RISING], input_mode=HashGrouped, defines=[RISING: Static], static_input=PackedNavigation output={passthrough_columns=[sensor,seq,temperature]}
+02)--HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-SMK-WALK-STREAM-005
+# QUERY_FROM_CASE: EXS-SMK-WALK-STREAM-005
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_streaming.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST, readings.seq ASC NULLS LAST
+02)--MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[TAIL] symbols=[TAIL] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[TAIL: __mr_expr_0 IS NULL] output={passthrough_columns=[readings.sensor,readings.seq,readings.temperature]}
+03)----Projection: readings.sensor, readings.seq, readings.temperature, __mr_expr_0 IS NULL AS __mr_symbol_tail
+04)------WindowAggr: windowExpr=[[lead(readings.temperature, UInt64(1), NULL) PARTITION BY [readings.sensor] ORDER BY [readings.seq ASC NULLS LAST] ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING AS __mr_expr_0]]
+05)--------TableScan: readings projection=[sensor, seq, temperature]
+physical_plan
+01)MatchRecognizePatternExec: pattern=[TAIL], input_mode=HashGrouped, defines=[TAIL: Static], static_input=PackedNavigation output={passthrough_columns=[sensor,seq,temperature]}
+02)--HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+03)----DataSourceExec: partitions=1, partition_sizes=[1]

@@ -1,0 +1,363 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Known phase sequences exercise concatenation, alternation, quantifiers, anchors, exclusion, and PERMUTE.
+statement ok
+CREATE TABLE synthetic_pattern (
+    part INT,
+    ord INT,
+    tag VARCHAR,
+    score INT
+);
+
+statement ok
+INSERT INTO synthetic_pattern VALUES
+    (1, 1, 'S', 5),
+    (1, 2, 'A', 10),
+    (1, 3, 'B', 20),
+    (1, 4, 'B', 22),
+    (1, 5, 'C', 32),
+    (1, 6, 'A', 11),
+    (1, 7, 'X', 40),
+    (1, 8, 'B', 21),
+    (1, 9, 'C', 34),
+    (1, 10, 'A', 12),
+    (1, 11, 'B', 23),
+    (1, 12, 'E', 50),
+    (2, 1, 'S', 6),
+    (2, 2, 'A', 13),
+    (2, 3, 'B', 24),
+    (2, 4, 'C', 33),
+    (2, 5, 'A', 14),
+    (2, 6, 'X', 41),
+    (2, 7, 'B', 25),
+    (2, 8, 'C', 35),
+    (2, 9, 'E', 51);
+
+# CASE_ID: EXS-PAT-001
+# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic
+# Core case 1: concatenation A B C.
+query IIIITI
+SELECT
+    part,
+    start_ord,
+    mid_ord,
+    end_ord,
+    start_tag,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS mid_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.tag) AS start_tag,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no;
+----
+2 2 3 4 A 1
+
+# CASE_ID: EXS-PAT-002
+# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=alternation-precedence
+# Core case 2: alternation with left-to-right precedence (HOT | WARM).
+query IITTI
+SELECT
+    part,
+    ord,
+    tag,
+    cls,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    PATTERN (HOT | WARM)
+    DEFINE
+        HOT AS score >= 35,
+        WARM AS score >= 30
+)
+ORDER BY part, ord;
+----
+1 5 C WARM 1
+1 7 X HOT 2
+1 9 C WARM 3
+1 12 E HOT 4
+2 4 C WARM 1
+2 6 X HOT 2
+2 8 C HOT 3
+2 9 E HOT 4
+
+# CASE_ID: EXS-PAT-003
+# Core case 3: grouped alternation picks either A B C or A X B C.
+query IIIII
+SELECT
+    part,
+    start_ord,
+    x_ord,
+    end_ord,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(X.ord) AS x_ord,
+        FIRST(C.ord) AS end_ord,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C | A X B C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C',
+        X AS tag = 'X'
+)
+ORDER BY part, match_no;
+----
+1 6 7 9 1
+2 2 NULL 4 1
+2 5 6 8 2
+
+# CASE_ID: EXS-PAT-004
+# Core case 4: one-or-more quantifier in A B+ C.
+query IIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    b_rows,
+    run_len,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows,
+        COUNT(*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no;
+----
+1 2 5 2 4 1
+2 2 4 1 3 1
+
+# CASE_ID: EXS-PAT-005
+# Core case 5: optional quantifier in A X? B C.
+query IIIIII
+SELECT
+    part,
+    start_ord,
+    x_ord,
+    end_ord,
+    run_len,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(X.ord) AS x_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A X? B C)
+    DEFINE
+        A AS tag = 'A',
+        X AS tag = 'X',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no;
+----
+1 6 7 9 4 1
+2 2 NULL 4 3 1
+2 5 6 8 4 2
+
+# CASE_ID: EXS-PAT-006
+# Core case 6: exact-count quantifier in B{2} C.
+query IIIII
+SELECT
+    part,
+    start_b_ord,
+    end_c_ord,
+    b_rows,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(B.ord) AS start_b_ord,
+        FIRST(C.ord) AS end_c_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (B{2} C)
+    DEFINE
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no;
+----
+1 3 5 2 1
+
+# CASE_ID: EXS-PAT-007
+# Core case 7: start anchor restricts matches to partition start.
+# Part 3 has an S A candidate after its first row.
+query IIII
+WITH input_rows(part, ord, tag) AS (
+    SELECT part, ord, tag FROM synthetic_pattern
+    UNION ALL
+    VALUES (3, 1, 'X'), (3, 2, 'S'), (3, 3, 'A')
+)
+SELECT
+    part,
+    s_ord,
+    a_ord,
+    match_no
+FROM input_rows
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(S.ord) AS s_ord,
+        FIRST(A.ord) AS a_ord,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (^ S A)
+    DEFINE
+        S AS tag = 'S',
+        A AS tag = 'A'
+)
+ORDER BY part, match_no;
+----
+1 1 2 1
+2 1 2 1
+
+# CASE_ID: EXS-PAT-008
+# Core case 8: end anchor requires match completion at partition end.
+query IIII
+SELECT
+    part,
+    b_ord,
+    e_ord,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(B.ord) AS b_ord,
+        FIRST(E.ord) AS e_ord,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (B E $)
+    DEFINE
+        B AS tag = 'B',
+        E AS tag = 'E'
+)
+ORDER BY part, match_no;
+----
+1 11 12 1
+
+# CASE_ID: EXS-PAT-009
+# Core case 9: permutation accepts A/B/C in any order.
+query IIIII
+SELECT
+    part,
+    a_ord,
+    b_ord,
+    c_ord,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS a_ord,
+        FIRST(B.ord) AS b_ord,
+        FIRST(C.ord) AS c_ord,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (PERMUTE(A, B, C))
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no;
+----
+1 6 4 5 1
+1 10 8 9 2
+2 2 3 4 1
+
+# CASE_ID: EXS-PAT-010
+# Core case 10: exclusion rows participate in matching but are not emitted.
+query IITTI
+SELECT
+    part,
+    ord,
+    tag,
+    cls,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    PATTERN (A ({- X -}*) B C)
+    DEFINE
+        A AS tag = 'A',
+        X AS tag = 'X',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no, ord;
+----
+1 6 A A 1
+1 8 B B 1
+1 9 C C 1
+2 2 A A 1
+2 3 B B 1
+2 4 C C 1
+2 5 A A 2
+2 7 B B 2
+2 8 C C 2

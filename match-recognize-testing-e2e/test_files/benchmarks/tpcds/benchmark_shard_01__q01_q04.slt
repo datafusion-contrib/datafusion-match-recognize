@@ -1,0 +1,6 @@
+# CASE_ID: BM-TPCDS-SHD-001
+
+include queries/q01_omnichannel_wardrobing_loop.slt.part
+include queries/q02_customer_dormancy_reactivation.slt.part
+include queries/q03_inventory_drain_stockout_restock.slt.part
+include queries/q04_inventory_dead_stock_bands.slt.part

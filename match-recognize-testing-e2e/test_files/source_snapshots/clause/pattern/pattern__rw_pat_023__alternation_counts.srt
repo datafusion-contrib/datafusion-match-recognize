@@ -1,0 +1,39 @@
+# CASE_ID: RW-PAT-023
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CLASSIFIER() AS matched_symbol,
+      COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A + B + | C +)
+    DEFINE A AS price > 100,
+      B AS price > 150,
+      C AS price < 80
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A+ B+|C+
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  matched_symbol := CLASSIFIER()
+  row_count := COUNT(1)
+DEFINE
+  A := price > 100
+  B := price > 150
+  C := price < 80

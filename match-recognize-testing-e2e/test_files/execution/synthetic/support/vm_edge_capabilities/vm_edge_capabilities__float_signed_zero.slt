@@ -1,0 +1,311 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Signed zeros compare equal across predicate evaluators; NaN ordering stays intact.
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE TABLE wp07_zeros (id INT, v DOUBLE, r REAL, d DECIMAL(10,2)) AS VALUES
+    (1, CAST(-0.0 AS DOUBLE), CAST(-0.0 AS REAL), CAST(1.50 AS DECIMAL(10,2))),
+    (2, CAST(0.0 AS DOUBLE), CAST(0.0 AS REAL), CAST(2.00 AS DECIMAL(10,2))),
+    (3, CAST(1.0 AS DOUBLE), CAST(1.0 AS REAL), CAST(3.00 AS DECIMAL(10,2)));
+
+statement ok
+CREATE TABLE wp07_negzero_first (id INT, v DOUBLE) AS VALUES
+    (1, CAST(-0.0 AS DOUBLE)), (2, CAST(5.0 AS DOUBLE)), (3, CAST(1.0 AS DOUBLE));
+
+statement ok
+CREATE TABLE wp07_ceil (id INT, v DOUBLE) AS VALUES
+    (1, CAST(-0.7 AS DOUBLE)), (2, CAST(-0.2 AS DOUBLE)), (3, CAST(4.0 AS DOUBLE));
+
+statement ok
+CREATE TABLE wp07_small (id INT, v DOUBLE) AS VALUES
+    (1, CAST(-0.3 AS DOUBLE)), (2, CAST(0.1 AS DOUBLE)), (3, CAST(1.0 AS DOUBLE));
+
+statement ok
+CREATE TABLE wp07_maxzero (id INT, v DOUBLE) AS VALUES
+    (1, CAST(0.0 AS DOUBLE)), (2, CAST(-1.0 AS DOUBLE)), (3, CAST(2.0 AS DOUBLE));
+
+statement ok
+CREATE TABLE wp07_nan (id INT, v DOUBLE) AS VALUES
+    (1, CAST('NaN' AS DOUBLE)), (2, CAST(1.0 AS DOUBLE)), (3, CAST('NaN' AS DOUBLE));
+
+# CASE_ID: EXS-VME-FLOAT-005
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Float64 MIN equality includes negative zero.
+query III
+SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MIN(A.v) = 0.0
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-006
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Negative zero is not less than positive zero.
+query III
+SELECT mn, s, e FROM wp07_negzero_first MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MIN(A.v) < 0.0
+)
+----
+
+# CASE_ID: EXS-VME-FLOAT-007
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Positive zero is less than or equal to negative zero.
+query III
+SELECT mn, s, e FROM wp07_maxzero MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MAX(A.v) <= -0.0
+)
+----
+1 1 2
+
+# CASE_ID: EXS-VME-FLOAT-008
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Arithmetic-produced negative zero compares equal to zero.
+query III
+SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS LAST(A.v) * 0 >= 0
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-009
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Float32 MIN equality includes negative zero.
+query III
+SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MIN(A.r) = CAST(0 AS REAL)
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-010
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Float64 comparison combined with integer COUNT.
+query III
+SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MIN(A.v) = 0.0 AND COUNT(*) < 10
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-011
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Float32 comparison combined with integer COUNT.
+query III
+SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MIN(A.r) = CAST(0 AS REAL) AND COUNT(*) < 10
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-012
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Float64 and Decimal128 comparisons in one predicate.
+query III
+SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MIN(A.v) = 0.0 AND SUM(A.d) > 0
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-013
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Decimal128 arithmetic combined with Float64 equality.
+query III
+SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS SUM(A.d) * 2 > 0 AND MIN(A.v) = 0.0
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-014
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# CEIL-produced negative zero during Generic scalar evaluation.
+query III
+SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS CEIL(MAX(A.v)) = 0
+)
+----
+1 1 2
+
+# CASE_ID: EXS-VME-FLOAT-015
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# ROUND-produced negative zero during Generic scalar evaluation.
+query III
+SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS ROUND(AVG(A.v)) >= 0
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-016
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# TRUNC-produced negative zero during Generic scalar evaluation.
+query III
+SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS TRUNC(LAST(A.v)) >= 0
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-017
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=nan
+# Equal NaN representations remain equal.
+query III
+SELECT mn, s, e FROM wp07_nan MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MAX(A.v) = CAST('NaN' AS DOUBLE)
+)
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-018
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=nan
+# Positive NaN sorts above positive infinity.
+query III rowsort
+SELECT mn, s, e FROM wp07_nan MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS LAST(A.v) > CAST('Infinity' AS DOUBLE)
+)
+----
+1 1 1
+2 3 3
+
+# CASE_ID: EXS-VME-FLOAT-019
+# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
+# Physical predicate control.
+query III
+SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS COALESCE(CEIL(MAX(A.v)), 1.0) = 0
+)
+----
+1 1 2
+
+# CASE_ID: EXS-VME-FLOAT-020
+# DIMENSIONS: feature=define; evaluator=static; dataset=synthetic; risk=signed-zero
+# Static predicate control.
+query III
+SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS CEIL(v) = 0
+)
+----
+1 1 2
+
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = true;
+
+# CASE_ID: EXS-VME-FLOAT-021
+# DIMENSIONS: feature=define; evaluator=deferred; dataset=synthetic; risk=signed-zero
+# QUERY_FROM_CASE: EXS-VME-FLOAT-005
+# QUERY_FROM_FILE: execution/synthetic/support/vm_edge_capabilities/vm_edge_capabilities__float_signed_zero.slt
+# Deferred MIN equality control.
+query III
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 1 3
+
+# CASE_ID: EXS-VME-FLOAT-022
+# DIMENSIONS: feature=define; evaluator=deferred; dataset=synthetic; risk=signed-zero
+# QUERY_FROM_CASE: EXS-VME-FLOAT-014
+# QUERY_FROM_FILE: execution/synthetic/support/vm_edge_capabilities/vm_edge_capabilities__float_signed_zero.slt
+# Deferred CEIL equality control.
+query III
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 1 2
+
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = false;
+
+statement ok
+DROP TABLE wp07_zeros;
+
+statement ok
+DROP TABLE wp07_negzero_first;
+
+statement ok
+DROP TABLE wp07_ceil;
+
+statement ok
+DROP TABLE wp07_small;
+
+statement ok
+DROP TABLE wp07_maxzero;
+
+statement ok
+DROP TABLE wp07_nan;

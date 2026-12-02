@@ -1,0 +1,36 @@
+# C42: DATE rolling-window sessionization with PREV + INTERVAL and FIRST(S.date) cap
+# CASE_ID: BM-CORE-C42
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: nav-temporal-strings
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_partkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIDDR
+WITH matches AS (
+    SELECT sess_len, sess_start, sess_end, sess_rev
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_partkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(*) AS sess_len,
+            FIRST(S.l_shipdate) AS sess_start,
+            LAST(S.l_shipdate) AS sess_end,
+            SUM(l_extendedprice) AS sess_rev
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (S{3,})
+        DEFINE
+            S AS (PREV(l_shipdate) IS NULL OR l_shipdate <= PREV(l_shipdate) + INTERVAL '14' DAY)
+                AND l_shipdate <= FIRST(S.l_shipdate) + INTERVAL '45' DAY
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(sess_len) AS tot_rows,
+    MIN(sess_start) AS earliest_start,
+    MAX(sess_end) AS latest_end,
+    ROUND(SUM(sess_rev), 2) AS tot_rev
+FROM matches
+----
+272 876 1992-02-14 1998-08-29 31303201.54

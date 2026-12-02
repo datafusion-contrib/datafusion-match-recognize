@@ -1,0 +1,38 @@
+# CASE_ID: RW-PART-010
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company,
+      region
+    ORDER BY
+      price_date
+    MEASURES MATCH_NUMBER() AS match_no,
+      MATCH_SEQUENCE_NUMBER() AS seq_no,
+      CLASSIFIER() AS cls
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+  region
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  match_no := MATCH_NUMBER()
+  seq_no := MATCH_SEQUENCE_NUMBER()
+  cls := CLASSIFIER()
+DEFINE
+  B := price > 100

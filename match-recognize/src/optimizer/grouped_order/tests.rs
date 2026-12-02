@@ -1,0 +1,888 @@
+// Licensed under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+use std::sync::Arc;
+
+use crate::config::MatchRecognizeConfig;
+use crate::execution::physical::is_match_recognize_exec;
+use datafusion::arrow::compute::concat_batches;
+use datafusion::physical_expr::LexOrdering;
+use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
+use datafusion::physical_plan::execution_plan::{
+    replace_children_if_necessary, reset_plan_states,
+};
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect};
+use datafusion_common::Result;
+use datafusion_common::config::ConfigOptions;
+use datafusion_hash_grouped_order::{
+    GroupEmitOrder, HashGroupedOrderExec, InputOrderHint,
+};
+
+use super::optimize;
+use crate::optimizer::input_constants::tests::context;
+
+type Plan = Arc<dyn ExecutionPlan>;
+
+fn matcher(plan: &Plan) -> Option<&Plan> {
+    if is_match_recognize_exec(plan.as_ref()) {
+        Some(plan)
+    } else {
+        plan.children().into_iter().find_map(matcher)
+    }
+}
+
+fn group(plan: &Plan) -> Option<&HashGroupedOrderExec> {
+    matcher(plan)?.children()[0].downcast_ref()
+}
+
+const ROWS: &str = "SELECT p, seq FROM ticks MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY seq ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW PATTERN (A+) DEFINE A AS v > 0)";
+
+#[tokio::test]
+async fn grouped_matcher_keeps_sort_over_unbounded_input() -> Result<()> {
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_plan::streaming::StreamingTableExec;
+    use datafusion::physical_plan::test::TestPartitionStream;
+
+    let frame = context()?.sql(ROWS).await?.create_physical_plan().await?;
+    let base = matcher(&frame).expect("matcher");
+    let sorted = base.children()[0];
+    let sort = sorted.downcast_ref::<SortExec>().expect("matcher sort");
+    let schema = sort.input().schema();
+    let source = Arc::new(TestPartitionStream::new_with_batches(vec![
+        RecordBatch::new_empty(Arc::clone(&schema)),
+    ]));
+    let input = StreamingTableExec::try_new(schema, vec![source], None, [], true, None)?;
+    let sorted =
+        replace_children_if_necessary(Arc::clone(sorted), vec![Arc::new(input)])?;
+    let original = replace_children_if_necessary(Arc::clone(base), vec![sorted])?;
+    let rewritten = optimize(Arc::clone(&original), &ConfigOptions::default())?;
+    assert!(Arc::ptr_eq(&original, &rewritten));
+    assert!(rewritten.children()[0].is::<SortExec>());
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_matcher_preserves_observed_order_and_result_rows() -> Result<()> {
+    let ctx = context()?;
+    let cfg = ConfigOptions::default();
+    let frame = ctx.sql(ROWS).await?.create_physical_plan().await?;
+    let original = matcher(&frame).expect("matcher");
+    let ordering = original
+        .output_ordering()
+        .expect("ordered passthrough columns")
+        .clone();
+    let observed: Plan = Arc::new(SortPreservingMergeExec::new(
+        ordering.clone(),
+        Arc::clone(original),
+    ));
+    let rewritten = optimize(Arc::clone(&observed), &cfg)?;
+    assert_eq!(
+        group(&rewritten).unwrap().config().emit_order,
+        GroupEmitOrder::PartitionKeyOrder
+    );
+    assert!(
+        rewritten
+            .equivalence_properties()
+            .ordering_satisfy(ordering.iter().cloned())?
+    );
+    check_plan_tree_sanity(&rewritten, &cfg.optimizer)?;
+    let expected = collect(reset_plan_states(observed)?, ctx.task_ctx()).await?;
+    let actual = collect(reset_plan_states(rewritten)?, ctx.task_ctx()).await?;
+    assert_eq!(
+        concat_batches(&original.schema(), &actual)?,
+        concat_batches(&original.schema(), &expected)?
+    );
+
+    let count = ctx
+        .sql(&format!("SELECT COUNT(*) FROM ({ROWS})"))
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rewritten = optimize(Arc::clone(&count), &cfg)?;
+    let g = group(&rewritten).expect("unsorted, key-local input");
+    assert_eq!(g.config().emit_order, GroupEmitOrder::Unordered);
+    assert!(g.properties().output_ordering().is_none());
+    assert!(matcher(&rewritten).unwrap().required_input_ordering()[0].is_none());
+    let after_constants =
+        crate::optimizer::input_constants::optimize(Arc::clone(&rewritten), &cfg)?;
+    assert!(group(&after_constants).is_some());
+    assert_eq!(rewritten.schema(), after_constants.schema());
+    assert!(Arc::ptr_eq(
+        &rewritten,
+        &optimize(Arc::clone(&rewritten), &cfg)?
+    ));
+    check_plan_tree_sanity(&rewritten, &cfg.optimizer)?;
+    assert_eq!(
+        collect(reset_plan_states(count)?, ctx.task_ctx()).await?,
+        collect(reset_plan_states(rewritten)?, ctx.task_ctx()).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_matcher_checks_linear_suffix_fetch_and_replacements() -> Result<()> {
+    let ctx = context()?;
+    let cfg = ConfigOptions::default();
+    let frame = ctx.sql(ROWS).await?.create_physical_plan().await?;
+    let base = matcher(&frame).expect("matcher");
+    let sorted = base.children()[0];
+    let sort = sorted
+        .downcast_ref::<SortExec>()
+        .expect("required full sort");
+    let raw = sort.input();
+    let suffix =
+        LexOrdering::new(sort.expr().iter().skip(1).cloned()).expect("sequence ordering");
+    let linear: Plan =
+        Arc::new(SortExec::new(suffix, Arc::clone(raw)).with_preserve_partitioning(true));
+    let ordered = replace_children_if_necessary(Arc::clone(sorted), vec![linear])?;
+    let original = replace_children_if_necessary(Arc::clone(base), vec![ordered])?;
+    let rewritten = optimize(original, &cfg)?;
+    let producer = group(&rewritten).expect("grouped linear input");
+    assert_eq!(producer.config().input_order_hint, InputOrderHint::Linear);
+    assert!(producer.required_input_ordering()[0].is_some());
+    check_plan_tree_sanity(&rewritten, &cfg.optimizer)?;
+
+    let rewritten_child = replace_children_if_necessary(
+        Arc::clone(rewritten.children()[0]),
+        vec![Arc::clone(raw)],
+    )?;
+    let rebound =
+        replace_children_if_necessary(Arc::clone(&rewritten), vec![rewritten_child])?;
+    assert_eq!(
+        group(&rebound).unwrap().config().input_order_hint,
+        InputOrderHint::Unsorted
+    );
+    let ordinary =
+        replace_children_if_necessary(Arc::clone(&rewritten), vec![Arc::clone(sorted)])?;
+    assert!(ordinary.required_input_ordering()[0].is_some());
+    for child in [
+        Arc::new(
+            SortExec::new(sort.expr().clone(), Arc::clone(raw))
+                .with_preserve_partitioning(true)
+                .with_fetch(Some(2)),
+        ) as Plan,
+        Arc::new(
+            SortExec::new(sort.expr().clone(), Arc::clone(sorted))
+                .with_preserve_partitioning(true),
+        ) as Plan,
+    ] {
+        let skip = replace_children_if_necessary(Arc::clone(base), vec![child])?;
+        assert!(Arc::ptr_eq(&skip, &optimize(Arc::clone(&skip), &cfg)?));
+    }
+    if raw.output_partitioning().partition_count() > 1 {
+        let coalescing: Plan =
+            Arc::new(SortExec::new(sort.expr().clone(), Arc::clone(raw)));
+        let skip = replace_children_if_necessary(Arc::clone(base), vec![coalescing])?;
+        assert!(Arc::ptr_eq(&skip, &optimize(Arc::clone(&skip), &cfg)?));
+    }
+    let window = ctx
+        .sql("SELECT ROW_NUMBER() OVER (PARTITION BY p ORDER BY seq) FROM ticks")
+        .await?
+        .create_physical_plan()
+        .await?;
+    assert!(Arc::ptr_eq(&window, &optimize(Arc::clone(&window), &cfg)?));
+    let mut disabled = cfg.clone();
+    let mut settings = MatchRecognizeConfig::default();
+    settings.diagnostics.disable_hash_grouped_ordering = true;
+    disabled.extensions.insert(settings);
+    assert!(Arc::ptr_eq(
+        &frame,
+        &optimize(Arc::clone(&frame), &disabled)?
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn values_aliases_above_sort_reach_grouped_input() -> Result<()> {
+    let ctx = context()?;
+    let wide = ctx
+        .sql(
+            "WITH input(p, seq, kind) AS (VALUES (2, 2, 3), (1, 2, 9), (1, 1, 4))
+           SELECT sum(n) FROM input MATCH_RECOGNIZE (PARTITION BY p ORDER BY seq
+           MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (A+) DEFINE A AS kind > 0)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rewritten = optimize(Arc::clone(&wide), &ConfigOptions::default())?;
+    assert!(group(&rewritten).is_some());
+    let expected = collect(reset_plan_states(wide)?, ctx.task_ctx()).await?;
+    assert_eq!(
+        expected,
+        collect(reset_plan_states(rewritten)?, ctx.task_ctx()).await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn packed_match_aware_predicates_classify_after_grouping() -> Result<()> {
+    use datafusion::arrow::array::Int32Array;
+    use datafusion::physical_plan::displayable;
+
+    let ctx = context()?;
+    let sql = "SELECT p, first_seq, last_seq FROM ticks
+        MATCH_RECOGNIZE (PARTITION BY p ORDER BY seq
+            MEASURES FIRST(A.seq) AS first_seq, LAST(B.seq) AS last_seq
+            ONE ROW PER MATCH PATTERN (A B)
+            DEFINE A AS v >= 5, B AS v < 10 AND seq > FIRST(A.seq))
+        ORDER BY p, first_seq";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let config = ConfigOptions::default();
+    let grouped = optimize(plan, &config)?;
+    let narrowed = crate::optimizer::input_constants::optimize(grouped, &config)?;
+    let explain = displayable(narrowed.as_ref()).indent(false).to_string();
+    assert!(
+        explain.contains("static_input=PackedComparisons"),
+        "{explain}"
+    );
+    let grouped = group(&narrowed).expect("grouped matcher");
+    let filter = grouped
+        .partition_filter()
+        .expect("infallible required inputs");
+    assert!(
+        filter.display_summary().contains("packed_comparisons"),
+        "{explain}"
+    );
+    assert!(
+        grouped.input().schema().column_with_name("v").is_some(),
+        "{explain}"
+    );
+    assert!(
+        !grouped
+            .input()
+            .schema()
+            .fields()
+            .iter()
+            .any(|f| f.name().starts_with("__mr_")),
+        "{explain}"
+    );
+    let result = concat_batches(
+        &narrowed.schema(),
+        &collect(narrowed.clone(), ctx.task_ctx()).await?,
+    )?;
+    assert_eq!(result.num_rows(), 1);
+    for (column, expected) in [1, 1, 2].into_iter().enumerate() {
+        assert_eq!(
+            result
+                .column(column)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap()
+                .value(0),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn packed_nullable_guard_preserves_reached_candidate_errors() -> Result<()> {
+    use datafusion::arrow::array::{Decimal128Array, Float64Array, Int32Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_plan::displayable;
+
+    let ctx = context()?;
+    let levels =
+        Decimal128Array::from(vec![Some(-100), None]).with_precision_and_scale(6, 2)?;
+    ctx.register_batch(
+        "readings",
+        RecordBatch::try_from_iter(vec![
+            (
+                "p",
+                Arc::new(Int32Array::from(vec![0, 1]))
+                    as datafusion::arrow::array::ArrayRef,
+            ),
+            ("ord", Arc::new(Int32Array::from(vec![0, 1]))),
+            ("level", Arc::new(levels)),
+            ("x", Arc::new(Int32Array::from(vec![0, 0]))),
+            ("temperature", Arc::new(Float64Array::from(vec![-0.0, 0.0]))),
+        ])?,
+    )?;
+    let sql = "SELECT ord FROM readings MATCH_RECOGNIZE (
+        PARTITION BY p ORDER BY ord ALL ROWS PER MATCH PATTERN (A? B)
+        DEFINE A AS temperature > CAST(0 AS DOUBLE),
+               B AS level > CAST(0 AS DECIMAL(6,2)) AND 10 / FIRST(B.x) > 0)";
+    let plan = optimize(
+        ctx.sql(sql).await?.create_physical_plan().await?,
+        &ConfigOptions::default(),
+    )?;
+    let explain = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(
+        explain.contains("static_input=PackedComparisons"),
+        "{explain}"
+    );
+    assert!(group(&plan).unwrap().partition_filter().is_none());
+    let error = collect(plan, ctx.task_ctx()).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("divide by zero"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn grouped_matcher_preserves_order_for_offset_union_and_projected_root()
+-> Result<()> {
+    use datafusion::arrow::array::{ArrayRef, Int32Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::limit::GlobalLimitExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion::physical_plan::streaming::StreamingTableExec;
+    use datafusion::physical_plan::test::TestPartitionStream;
+    use datafusion::physical_plan::union::UnionExec;
+
+    let ctx = context()?;
+    ctx.sql("SET datafusion.execution.target_partitions = 1")
+        .await?
+        .collect()
+        .await?;
+    ctx.register_batch(
+        "single_ticks",
+        RecordBatch::try_from_iter([
+            ("p", Arc::new(Int32Array::from(vec![2, 1, 1])) as ArrayRef),
+            ("seq", Arc::new(Int32Array::from(vec![1, 2, 1])) as ArrayRef),
+            ("v", Arc::new(Int32Array::from(vec![3, 9, 4])) as ArrayRef),
+        ])?,
+    )?;
+    let cfg = ConfigOptions::default();
+    let frame = ctx
+        .sql(
+            "SELECT p, seq FROM single_ticks MATCH_RECOGNIZE (
+                PARTITION BY p ORDER BY seq ALL ROWS PER MATCH
+                AFTER MATCH SKIP PAST LAST ROW PATTERN (A+) DEFINE A AS v > 0)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let original = matcher(&frame).expect("matcher");
+    assert_eq!(original.output_partitioning().partition_count(), 1);
+    let ordering = original
+        .output_ordering()
+        .expect("ordered passthrough columns")
+        .clone();
+
+    // (a) OFFSET without LIMIT beneath an order-breaking CoalescePartitionsExec.
+    let limit: Plan = Arc::new(GlobalLimitExec::new(Arc::clone(original), 1, None));
+    assert!(limit.fetch().is_none());
+    let offset_plan: Plan = Arc::new(CoalescePartitionsExec::new(limit));
+    let rewritten_offset = optimize(offset_plan, &cfg)?;
+    assert_eq!(
+        group(&rewritten_offset).unwrap().config().emit_order,
+        GroupEmitOrder::PartitionKeyOrder
+    );
+    check_plan_tree_sanity(&rewritten_offset, &cfg.optimizer)?;
+
+    // (b) Asymmetric UnionExec whose meet ordering is narrower than child 0.
+    let prefix = LexOrdering::new([ordering[0].clone()]).unwrap();
+    let source = Arc::new(TestPartitionStream::new_with_batches(vec![
+        RecordBatch::new_empty(original.schema()),
+    ]));
+    let plain = StreamingTableExec::try_new(
+        original.schema(),
+        vec![source],
+        None,
+        [],
+        false,
+        None,
+    )?;
+    let narrow_sibling: Plan = Arc::new(SortExec::new(prefix, Arc::new(plain)));
+    let union = UnionExec::try_new(vec![Arc::clone(original), narrow_sibling])?;
+    assert!(union.output_ordering().is_some());
+    assert_eq!(union.maintains_input_order(), vec![false, true]);
+    let rewritten_union = optimize(union, &cfg)?;
+    assert_eq!(
+        group(rewritten_union.children()[0])
+            .unwrap()
+            .config()
+            .emit_order,
+        GroupEmitOrder::PartitionKeyOrder
+    );
+    check_plan_tree_sanity(&rewritten_union, &cfg.optimizer)?;
+
+    // (c) Root projection projecting away an enforced ORDER BY key.
+    let seq_idx = original.schema().index_of("seq")?;
+    let seq_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("seq", seq_idx));
+    let projected: Plan = Arc::new(ProjectionExec::try_new(
+        vec![(seq_col, "seq".to_string())],
+        Arc::clone(original),
+    )?);
+    assert!(projected.output_ordering().is_none());
+    let rewritten_projected = optimize(projected, &cfg)?;
+    assert_eq!(
+        group(&rewritten_projected).unwrap().config().emit_order,
+        GroupEmitOrder::PartitionKeyOrder
+    );
+    check_plan_tree_sanity(&rewritten_projected, &cfg.optimizer)?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_window_feeding_matcher_rewrites_sort_while_downstream_does_not()
+-> Result<()> {
+    use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+
+    fn find_window(plan: &Plan) -> Option<&Plan> {
+        if plan.is::<BoundedWindowAggExec>() || plan.is::<WindowAggExec>() {
+            Some(plan)
+        } else {
+            plan.children().into_iter().find_map(find_window)
+        }
+    }
+
+    let ctx = context()?;
+    let cfg = ConfigOptions::default();
+
+    // Upstream CTE window feeding MATCH_RECOGNIZE on the same partition/order:
+    // its SortExec becomes HashGroupedOrderExec(emit=PartitionKeyOrder).
+    let upstream_sql = "WITH stepped AS (
+            SELECT p, seq, v,
+                   LAG(v) OVER (PARTITION BY p ORDER BY seq) AS prev_v
+            FROM ticks
+        )
+        SELECT p, seq, v FROM stepped MATCH_RECOGNIZE (
+            PARTITION BY p ORDER BY seq
+            ALL ROWS PER MATCH
+            AFTER MATCH SKIP PAST LAST ROW
+            PATTERN (UP+)
+            DEFINE UP AS prev_v IS NOT NULL AND v > prev_v
+        )
+        ORDER BY p, seq";
+    let original = ctx.sql(upstream_sql).await?.create_physical_plan().await?;
+    let rewritten = optimize(Arc::clone(&original), &cfg)?;
+    let explain = displayable(rewritten.as_ref()).indent(false).to_string();
+    let window = find_window(&rewritten).expect("upstream window operator");
+    let grouped = window.children()[0]
+        .downcast_ref::<HashGroupedOrderExec>()
+        .unwrap_or_else(|| {
+            panic!("expected HashGroupedOrderExec under window:\n{explain}")
+        });
+    assert_eq!(
+        grouped.config().emit_order,
+        GroupEmitOrder::PartitionKeyOrder
+    );
+    check_plan_tree_sanity(&rewritten, &cfg.optimizer)?;
+    let expected = collect(reset_plan_states(original)?, ctx.task_ctx()).await?;
+    let actual = collect(reset_plan_states(rewritten)?, ctx.task_ctx()).await?;
+    assert_eq!(
+        concat_batches(&expected[0].schema(), &actual)?,
+        concat_batches(&expected[0].schema(), &expected)?
+    );
+
+    // Downstream window above MATCH_RECOGNIZE is NOT rewritten by the upstream branch.
+    let downstream_sql = "WITH matched AS (
+            SELECT p, seq, v FROM ticks MATCH_RECOGNIZE (
+                PARTITION BY p ORDER BY seq
+                ALL ROWS PER MATCH
+                AFTER MATCH SKIP PAST LAST ROW
+                PATTERN (A+)
+                DEFINE A AS v > 0
+            )
+        )
+        SELECT p, seq, ROW_NUMBER() OVER (PARTITION BY v ORDER BY seq) AS rn
+        FROM matched";
+    let original_down = ctx
+        .sql(downstream_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let rewritten_down = optimize(Arc::clone(&original_down), &cfg)?;
+    let down_window = find_window(&rewritten_down).expect("downstream window");
+    assert!(
+        !down_window.children()[0].is::<HashGroupedOrderExec>(),
+        "downstream window above matcher should keep its original sort"
+    );
+    check_plan_tree_sanity(&rewritten_down, &cfg.optimizer)?;
+    Ok(())
+}
+
+async fn roundtrip_window() -> Result<(datafusion::prelude::SessionContext, Plan)> {
+    use crate::execution::physical::running_window::StreamingMatchWindowExec;
+
+    fn window(plan: &Plan) -> Option<&Plan> {
+        if plan.is::<StreamingMatchWindowExec>() {
+            Some(plan)
+        } else {
+            plan.children().into_iter().find_map(window)
+        }
+    }
+    let ctx = context()?;
+    ctx.sql("SET datafusion.execution.target_partitions = 1")
+        .await?
+        .collect()
+        .await?;
+    let plan = ctx
+        .sql(
+            "SELECT p, seq, n FROM ticks MATCH_RECOGNIZE (
+            PARTITION BY p ORDER BY seq MEASURES SUM(v) AS n
+            ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+            PATTERN (A+) DEFINE A AS v > 0)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let window = Arc::clone(window(&plan).expect("streaming running measure"));
+    assert_eq!(window.output_partitioning().partition_count(), 1);
+    Ok((ctx, window))
+}
+
+fn add_window_roundtrip(
+    window: &Plan,
+    partitions: usize,
+    reversed: bool,
+) -> Result<Plan> {
+    use datafusion::arrow::compute::SortOptions;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{Distribution, PhysicalExpr, PhysicalSortExpr};
+    use datafusion::physical_plan::Partitioning;
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::filter::FilterExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+
+    fn fan_out(input: &Plan) -> Result<Plan> {
+        if is_match_recognize_exec(input.as_ref()) {
+            assert_eq!(input.output_partitioning().partition_count(), 1);
+            let rr: Plan = Arc::new(RepartitionExec::try_new(
+                Arc::clone(input),
+                Partitioning::RoundRobinBatch(2),
+            )?);
+            let exprs = rr
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    (
+                        Arc::new(Column::new(f.name(), i)) as Arc<dyn PhysicalExpr>,
+                        f.name().clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            return Ok(Arc::new(ProjectionExec::try_new(exprs, rr)?));
+        }
+        assert!(input.is::<ProjectionExec>() || input.is::<FilterExec>());
+        replace_children_if_necessary(
+            Arc::clone(input),
+            vec![fan_out(input.children()[0])?],
+        )
+    }
+    let input = window.children()[0];
+    let requirements = window.required_input_ordering();
+    let mut ordering = requirements[0]
+        .as_ref()
+        .unwrap()
+        .first()
+        .iter()
+        .map(|r| {
+            PhysicalSortExpr::new(
+                r.expr.clone(),
+                r.options.unwrap_or(SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        input
+            .equivalence_properties()
+            .ordering_satisfy(ordering.clone())?
+    );
+    ordering[0].options.descending = reversed;
+    let fanout = fan_out(input)?;
+    let gathered: Plan = if partitions == 1 {
+        Arc::new(CoalescePartitionsExec::new(fanout))
+    } else {
+        let requirements = window.input_distribution_requirements().into_per_child();
+        let Distribution::KeyPartitioned(keys) = &requirements[0] else {
+            panic!("keyed running window");
+        };
+        Arc::new(RepartitionExec::try_new(
+            fanout,
+            Partitioning::Hash(keys.clone(), partitions),
+        )?)
+    };
+    let sorted: Plan = Arc::new(
+        SortExec::new(LexOrdering::new(ordering).unwrap(), gathered)
+            .with_preserve_partitioning(partitions > 1),
+    );
+    replace_children_if_necessary(Arc::clone(window), vec![sorted])
+}
+
+#[tokio::test]
+async fn roundtrip_collapse_keeps_valid_single_partition_order() -> Result<()> {
+    use super::collapse_roundrobin_window_roundtrip;
+
+    let (ctx, window) = roundtrip_window().await?;
+    for partitions in [1, 2] {
+        let original = add_window_roundtrip(&window, partitions, false)?;
+        check_plan_tree_sanity(&original, &ConfigOptions::default().optimizer)?;
+        let collapsed = collapse_roundrobin_window_roundtrip(Arc::clone(&original))?;
+        assert!(!Arc::ptr_eq(&original, &collapsed));
+        assert_eq!(collapsed.output_partitioning().partition_count(), 1);
+        assert!(!collapsed.children()[0].is::<SortExec>());
+        check_plan_tree_sanity(&collapsed, &ConfigOptions::default().optimizer)?;
+        // Hash partition iteration can reorder groups; compare to the original
+        // single-partition window whose order the collapsed plan retains.
+        let expected =
+            collect(reset_plan_states(Arc::clone(&window))?, ctx.task_ctx()).await?;
+        let actual = collect(reset_plan_states(collapsed)?, ctx.task_ctx()).await?;
+        assert_eq!(
+            concat_batches(&window.schema(), &actual)?,
+            concat_batches(&window.schema(), &expected)?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_collapse_preserves_copartitioned_siblings() -> Result<()> {
+    use super::collapse_roundrobin_window_roundtrip;
+    use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
+    use datafusion::physical_plan::Partitioning;
+    use datafusion::physical_plan::execution_plan::InvariantLevel;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::union::InterleaveExec;
+    use datafusion_common::{JoinType, NullEquality};
+
+    let (_, window) = roundtrip_window().await?;
+    let left = add_window_roundtrip(&window, 2, false)?;
+    let key: Arc<dyn PhysicalExpr> =
+        Arc::new(Column::new("p", window.schema().index_of("p")?));
+    let right: Plan = Arc::new(RepartitionExec::try_new(
+        Arc::clone(&window),
+        Partitioning::Hash(vec![key.clone()], 2),
+    )?);
+    let interleave: Plan =
+        Arc::new(InterleaveExec::try_new(vec![left.clone(), right.clone()])?);
+    let join: Plan = Arc::new(HashJoinExec::try_new(
+        left.clone(),
+        right.clone(),
+        vec![(key.clone(), key)],
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::Partitioned,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?);
+    for parent in [interleave, join] {
+        // Show why checking only the child requirements is insufficient.
+        let peeled = replace_children_if_necessary(
+            Arc::clone(&left),
+            vec![super::try_peel_roundtrip(left.children()[0])?.unwrap()],
+        )?;
+        let invalid =
+            replace_children_if_necessary(parent.clone(), vec![peeled, right.clone()])?;
+        assert!(super::input_requirements_hold(&invalid));
+        assert!(
+            invalid
+                .check_invariants(InvariantLevel::Executable)
+                .is_err()
+        );
+
+        // Place the invariant-bearing node below the root to require traversal.
+        let root: Plan = Arc::new(ProjectionExec::try_new(
+            vec![(
+                Arc::new(Column::new("p", window.schema().index_of("p")?))
+                    as Arc<dyn PhysicalExpr>,
+                "p".to_string(),
+            )],
+            parent,
+        )?);
+        check_plan_tree_sanity(&root, &ConfigOptions::default().optimizer)?;
+        let result = collapse_roundrobin_window_roundtrip(root.clone())?;
+        assert!(Arc::ptr_eq(&root, &result));
+        check_plan_tree_sanity(&result, &ConfigOptions::default().optimizer)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn roundtrip_collapse_keeps_reversed_sort_below_projection_and_offset() -> Result<()>
+{
+    use super::collapse_roundrobin_window_roundtrip;
+    use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::limit::GlobalLimitExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+
+    let (ctx, window) = roundtrip_window().await?;
+    let reversed = add_window_roundtrip(&window, 1, true)?;
+    let projected: Plan = Arc::new(ProjectionExec::try_new(
+        vec![(
+            Arc::new(Column::new("seq", reversed.schema().index_of("seq")?))
+                as Arc<dyn PhysicalExpr>,
+            "seq".to_string(),
+        )],
+        reversed.clone(),
+    )?);
+    let offset: Plan = Arc::new(CoalescePartitionsExec::new(Arc::new(
+        GlobalLimitExec::new(reversed, 1, Some(2)),
+    )));
+    for root in [projected, offset] {
+        assert!(root.output_ordering().is_none());
+        assert!(super::input_requirements_hold(&root));
+        check_plan_tree_sanity(&root, &ConfigOptions::default().optimizer)?;
+        let result = collapse_roundrobin_window_roundtrip(root.clone())?;
+        assert!(Arc::ptr_eq(&root, &result));
+        let expected = collect(reset_plan_states(root)?, ctx.task_ctx()).await?;
+        let actual = collect(reset_plan_states(result.clone())?, ctx.task_ctx()).await?;
+        assert_eq!(
+            concat_batches(&result.schema(), &actual)?,
+            concat_batches(&result.schema(), &expected)?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_window_over_order_preserving_repartition_keeps_ordering_requirement()
+-> Result<()> {
+    use crate::execution::physical::running_window::StreamingMatchWindowExec;
+    use datafusion::arrow::array::{ArrayRef, Int32Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_expr::Distribution;
+    use datafusion::physical_plan::Partitioning;
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+
+    fn find_streaming_window(plan: &Plan) -> Option<&Plan> {
+        if plan.is::<StreamingMatchWindowExec>() {
+            Some(plan)
+        } else {
+            plan.children().into_iter().find_map(find_streaming_window)
+        }
+    }
+
+    async fn collect_sorted_rows(
+        plan: Plan,
+        task_ctx: Arc<TaskContext>,
+    ) -> Result<Vec<Vec<String>>> {
+        let batches = collect(reset_plan_states(plan)?, task_ctx).await?;
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|col| {
+                            array_value_to_string(col.as_ref(), row).map_err(Into::into)
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
+        }
+        rows.sort();
+        Ok(rows)
+    }
+
+    let ctx = context()?;
+    ctx.sql("SET datafusion.execution.target_partitions = 1")
+        .await?
+        .collect()
+        .await?;
+    ctx.register_batch(
+        "single_ticks",
+        RecordBatch::try_from_iter([
+            ("p", Arc::new(Int32Array::from(vec![2, 1, 1])) as ArrayRef),
+            ("seq", Arc::new(Int32Array::from(vec![1, 2, 1])) as ArrayRef),
+            ("v", Arc::new(Int32Array::from(vec![3, 9, 4])) as ArrayRef),
+        ])?,
+    )?;
+    let cfg = ConfigOptions::default();
+    let plan = ctx
+        .sql(
+            "SELECT p, seq, n FROM single_ticks MATCH_RECOGNIZE (
+                PARTITION BY p ORDER BY seq MEASURES SUM(v) AS n
+                ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                PATTERN (A+) DEFINE A AS v > 0)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let window = Arc::clone(find_streaming_window(&plan).expect("streaming window"));
+    let input = window.children()[0];
+    assert_eq!(input.output_partitioning().partition_count(), 1);
+    let requirements = window.input_distribution_requirements().into_per_child();
+    let Distribution::KeyPartitioned(keys) = &requirements[0] else {
+        panic!("keyed running window");
+    };
+
+    // Place an order-preserving RepartitionExec between the matcher chain and
+    // StreamingMatchWindowExec beneath an order-breaking CoalescePartitionsExec.
+    // Because `input_uses_unordered_grouped_matcher` does not look past
+    // RepartitionExec, `StreamingMatchWindowExec` keeps its ordering requirement
+    // and must keep the matcher in `PartitionKeyOrder`.
+    let repart: Plan = Arc::new(
+        RepartitionExec::try_new(Arc::clone(input), Partitioning::Hash(keys.clone(), 2))?
+            .with_preserve_order(),
+    );
+    assert_eq!(repart.maintains_input_order(), vec![true]);
+    let over_repart = replace_children_if_necessary(Arc::clone(&window), vec![repart])?;
+    let root: Plan = Arc::new(CoalescePartitionsExec::new(over_repart));
+    assert!(root.output_ordering().is_none());
+    assert_eq!(root.maintains_input_order(), vec![false]);
+    check_plan_tree_sanity(&root, &cfg.optimizer)?;
+
+    let rewritten = optimize(Arc::clone(&root), &cfg)?;
+    assert_eq!(
+        group(&rewritten).unwrap().config().emit_order,
+        GroupEmitOrder::PartitionKeyOrder
+    );
+    assert!(rewritten.children()[0].required_input_ordering()[0].is_some());
+    check_plan_tree_sanity(&rewritten, &cfg.optimizer)?;
+    let expected = collect_sorted_rows(root, ctx.task_ctx()).await?;
+    assert_eq!(expected.len(), 3);
+    assert_eq!(
+        collect_sorted_rows(rewritten, ctx.task_ctx()).await?,
+        expected
+    );
+
+    // Control: without an intervening RepartitionExec, StreamingMatchWindowExec
+    // directly over the transparent matcher chain still allows `Unordered`.
+    let direct: Plan = Arc::new(CoalescePartitionsExec::new(window));
+    assert!(direct.output_ordering().is_none());
+    check_plan_tree_sanity(&direct, &cfg.optimizer)?;
+    let rewritten_direct = optimize(direct, &cfg)?;
+    assert_eq!(
+        group(&rewritten_direct).unwrap().config().emit_order,
+        GroupEmitOrder::Unordered
+    );
+    assert!(rewritten_direct.children()[0].required_input_ordering()[0].is_none());
+    check_plan_tree_sanity(&rewritten_direct, &cfg.optimizer)?;
+    assert_eq!(
+        collect_sorted_rows(rewritten_direct, ctx.task_ctx()).await?,
+        expected
+    );
+    Ok(())
+}

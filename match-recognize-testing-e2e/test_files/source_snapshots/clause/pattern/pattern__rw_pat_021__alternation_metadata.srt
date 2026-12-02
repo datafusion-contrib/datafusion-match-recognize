@@ -1,0 +1,41 @@
+# CASE_ID: RW-PAT-021
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES MATCH_NUMBER() AS match_no,
+      CLASSIFIER() AS cls,
+      SUM(A.price) AS sum_a
+    ONE ROW PER MATCH
+    PATTERN ((A | B) + C)
+    DEFINE A AS price > 100,
+      B AS price > 140,
+      C AS price < 95
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  (A|B)+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  match_no := MATCH_NUMBER()
+  cls := CLASSIFIER()
+  sum_a := SUM(A.price)
+DEFINE
+  A := price > 100
+  B := price > 140
+  C := price < 95

@@ -1,0 +1,36 @@
+# CASE_ID: RW-ORD-013
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date DESC,
+      region
+    MEASURES SUM(price) AS total_price,
+      AVG(quantity) AS avg_qty
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date DESC NULLS LAST
+  region ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  total_price := SUM(price)
+  avg_qty := AVG(quantity)
+DEFINE
+  B := price > 100

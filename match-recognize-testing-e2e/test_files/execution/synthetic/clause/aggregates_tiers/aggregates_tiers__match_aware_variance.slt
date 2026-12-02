@@ -1,0 +1,225 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
+
+# VAR_POP while B is being matched
+
+# CASE_ID: EXS-AGG-038
+# The run with prices 104 and 109 exceeds the bound with variance 6.25.
+# Prices 124 and 128 pass (4), and a single price has variance zero.
+query IIIII
+SELECT part, match_no, start_ord, end_ord, row_count
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND VAR_POP(B.price) <= 6,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 5 7 3
+1 2 8 11 4
+2 1 1 3 3
+2 2 4 7 4
+3 1 6 8 3
+
+# CASE_ID: EXS-AGG-039
+# B checks VAR_POP(B.price) while matching A B{1,2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND (VAR_POP(B.price) IS NULL OR VAR_POP(B.price) <= 400),
+            C AS phase = 'C'
+    )
+) q;
+----
+6 10 25 40 21
+
+# CASE_ID: EXS-AGG-040
+# B checks VAR_POP(B.price) while matching A B{2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND (VAR_POP(B.price) IS NULL OR VAR_POP(B.price) <= 500),
+            C AS phase = 'C'
+    )
+) q;
+----
+3 4 13 22 12
+
+# CASE_ID: EXS-AGG-041
+# B checks VAR_POP(B.price) while matching A B? C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B? C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND (VAR_POP(B.price) IS NULL OR VAR_POP(B.price) <= 600),
+            C AS phase = 'C'
+    )
+) q;
+----
+4 5 20 27 11
+
+# CASE_ID: EXS-AGG-042
+# B checks VAR_POP(B.price) while matching A B* C, including zero B rows.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B* C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND (VAR_POP(B.price) IS NULL OR VAR_POP(B.price) <= 700),
+            C AS phase = 'C'
+    )
+) q;
+----
+8 15 34 54 28
+
+# VAR_SAMP while B is being matched
+
+# CASE_ID: EXS-AGG-047
+# Prices 104 and 109 have sample variance 12.5 and population variance 6.25.
+# A single non-null price passes via the NULL guard, and a run may omit B.
+query IIIII
+SELECT part, match_no, start_ord, end_ord, row_count
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B* C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND (VAR_SAMP(B.price) IS NULL OR VAR_SAMP(B.price) <= 10),
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 5 7 3
+1 2 8 11 4
+2 1 1 3 3
+2 2 4 7 4
+2 3 8 9 2
+3 1 6 8 3

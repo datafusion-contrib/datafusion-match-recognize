@@ -1,0 +1,223 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Tree-format EXPLAIN propagates physical planning errors from the compile-only cases.
+include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
+
+# CASE_ID: XPS-AGG-034
+# QUERY_LOCAL: compile sum and classifier in DEFINE over an unbounded B run
+statement ok
+EXPLAIN FORMAT TREE SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.qty) >= 1 AND CLASSIFIER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
+
+# CASE_ID: XPS-AGG-035
+# QUERY_LOCAL: compile filtered sum and classifier in DEFINE over an unbounded B run
+statement ok
+EXPLAIN FORMAT TREE SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.qty) FILTER (WHERE B.flag) >= 2 AND CLASSIFIER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
+
+# CASE_ID: XPS-AGG-036
+# QUERY_LOCAL: compile sum and match number in DEFINE over an unbounded B run
+statement ok
+EXPLAIN FORMAT TREE SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.qty) >= 3 AND MATCH_NUMBER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
+
+# CASE_ID: XPS-AGG-039
+# QUERY_LOCAL: compile sum and classifier in DEFINE over a bounded B run
+statement ok
+EXPLAIN FORMAT TREE SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.qty) >= 2 AND CLASSIFIER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
+
+# CASE_ID: XPS-AGG-040
+# QUERY_LOCAL: compile filtered sum and classifier in DEFINE over a bounded B run
+statement ok
+EXPLAIN FORMAT TREE SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.qty) FILTER (WHERE B.flag) >= 3 AND CLASSIFIER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
+
+# CASE_ID: XPS-AGG-041
+# QUERY_LOCAL: bounded sum with match number in DEFINE
+# The route-confidence suite checks the evaluator and aggregate backend for this case.
+statement ok
+EXPLAIN SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.qty) >= 4 AND MATCH_NUMBER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;

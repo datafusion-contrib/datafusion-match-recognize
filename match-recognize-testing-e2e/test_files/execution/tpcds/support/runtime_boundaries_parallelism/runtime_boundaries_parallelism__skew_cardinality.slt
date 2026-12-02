@@ -1,0 +1,205 @@
+# CASE_ID: TPCDS-RUN-001
+# TPC-DS support: skewed inventory partitions exercise runtime boundaries.
+query IIII
+WITH inv AS (
+    SELECT
+        inv_item_sk,
+        inv_date_sk,
+        inv_warehouse_sk,
+        inv_quantity_on_hand
+    FROM inventory
+    WHERE inv_item_sk BETWEEN 1 AND 100
+)
+SELECT
+    item_sk,
+    start_date_sk,
+    run_len,
+    match_no
+FROM inv
+MATCH_RECOGNIZE (
+    PARTITION BY inv_item_sk
+    ORDER BY inv_date_sk, inv_warehouse_sk
+    MEASURES
+        FIRST(LOW.inv_item_sk) AS item_sk,
+        FIRST(LOW.inv_date_sk) AS start_date_sk,
+        COUNT(LOW.*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (LOW{3,})
+    DEFINE
+        LOW AS inv_quantity_on_hand < 500
+)
+ORDER BY run_len DESC, item_sk, start_date_sk, match_no
+LIMIT 20;
+----
+44 2451606 13 68
+5 2451578 12 2
+16 2451515 12 58
+26 2451417 12 43
+36 2452523 12 16
+44 2451613 12 69
+60 2452327 12 7
+5 2451585 11 3
+16 2451515 11 59
+26 2451424 11 44
+36 2452523 11 17
+44 2451613 11 70
+55 2451921 11 95
+60 2452327 11 8
+85 2452047 11 106
+94 2451151 11 24
+97 2451466 11 56
+5 2451585 10 4
+13 2451053 10 15
+16 2451515 10 60
+
+# CASE_ID: TPCDS-RUN-002
+# TPC-DS support: many item partitions over a limited set of sales.
+query IIII
+WITH sales AS (
+    SELECT
+        ss_item_sk,
+        ss_ticket_number,
+        ss_net_paid
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+)
+SELECT
+    item_sk,
+    first_ticket,
+    row_count,
+    match_no
+FROM sales
+MATCH_RECOGNIZE (
+    PARTITION BY ss_item_sk
+    ORDER BY ss_ticket_number
+    MEASURES
+        FIRST(A.ss_item_sk) AS item_sk,
+        FIRST(A.ss_ticket_number) AS first_ticket,
+        COUNT(A.*) AS row_count,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{2,})
+    DEFINE
+        A AS ss_net_paid IS NOT NULL
+)
+ORDER BY row_count DESC, item_sk, first_ticket
+LIMIT 20;
+----
+14791 166 16 1
+15769 84 16 1
+13279 312 15 1
+14791 611 15 2
+15337 37 15 1
+15769 166 15 2
+2665 278 14 1
+9721 212 14 1
+10873 217 14 1
+13279 642 14 2
+14791 1041 14 3
+15337 374 14 2
+15769 611 14 3
+17125 374 14 1
+1063 73 13 1
+1699 441 13 1
+2665 529 13 2
+4387 455 13 1
+7627 322 13 1
+7639 105 13 1
+
+# CASE_ID: TPCDS-RUN-003
+# TPC-DS support: bounded unpartitioned scan ordered by ticket and item.
+query III
+WITH sales AS (
+    SELECT
+        ss_ticket_number,
+        ss_item_sk,
+        ss_net_paid
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 500
+      AND ss_net_paid IS NOT NULL
+)
+SELECT
+    first_ticket,
+    row_count,
+    match_no
+FROM sales
+MATCH_RECOGNIZE (
+    ORDER BY ss_ticket_number, ss_item_sk
+    MEASURES
+        FIRST(A.ss_ticket_number) AS first_ticket,
+        COUNT(A.*) AS row_count,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{5})
+    DEFINE
+        A AS ss_net_paid IS NOT NULL
+)
+ORDER BY match_no, first_ticket
+LIMIT 20;
+----
+1 5 1
+1 5 2
+1 5 3
+1 5 4
+1 5 5
+1 5 6
+1 5 7
+1 5 8
+1 5 9
+1 5 10
+1 5 11
+1 5 12
+1 5 13
+1 5 14
+2 5 15
+2 5 16
+2 5 17
+2 5 18
+2 5 19
+2 5 20
+
+# CASE_ID: TPCDS-RUN-004
+# TPC-DS support: store partitions produce thousands of overlapping three-row matches.
+query III
+WITH sales AS (
+    SELECT
+        ss_store_sk,
+        ss_ticket_number,
+        ss_item_sk,
+        ss_net_paid
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_store_sk IS NOT NULL
+      AND ss_net_paid IS NOT NULL
+)
+SELECT
+    store_sk,
+    COUNT(*) AS overlap_count,
+    SUM(row_count) AS total_rows
+FROM sales
+MATCH_RECOGNIZE (
+    PARTITION BY ss_store_sk
+    ORDER BY ss_ticket_number, ss_item_sk
+    MEASURES
+        FIRST(A.ss_store_sk) AS store_sk,
+        COUNT(A.*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{3})
+    DEFINE
+        A AS ss_net_paid IS NOT NULL
+)
+GROUP BY store_sk
+ORDER BY overlap_count DESC, store_sk
+LIMIT 20;
+----
+4 9677 29031
+1 9663 28989
+7 9488 28464
+8 9261 27783
+10 9182 27546
+2 9035 27105

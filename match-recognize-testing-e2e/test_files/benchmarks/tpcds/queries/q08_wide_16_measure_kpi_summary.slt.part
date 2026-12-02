@@ -1,0 +1,92 @@
+# Q08: Wide 16-measure BI KPI summary (ONE ROW PER MATCH) over catalog_sales
+# CASE_ID: BM-TPCDS-Q08
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-wide-output
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: catalog_sales | cs_bill_customer_sk; cs_sold_date_sk ASC, cs_sold_time_sk ASC, cs_order_number ASC, cs_item_sk ASC
+
+query IIIIIRRRRIIIRRI
+WITH cs AS (
+    SELECT
+        cs_bill_customer_sk,
+        cs_sold_date_sk,
+        cs_sold_time_sk,
+        cs_order_number,
+        cs_item_sk,
+        cs_quantity,
+        cs_sales_price,
+        cs_list_price,
+        cs_net_paid,
+        cs_net_profit
+    FROM catalog_sales
+    WHERE cs_bill_customer_sk IS NOT NULL
+        AND cs_sold_date_sk IS NOT NULL
+        AND cs_net_paid IS NOT NULL
+        AND cs_net_profit IS NOT NULL
+),
+matches AS (
+    SELECT
+        mn,
+        total_rows,
+        a_cnt,
+        b_cnt,
+        sum_paid,
+        avg_sp,
+        min_lp,
+        max_lp,
+        first_d,
+        last_d,
+        first_ord,
+        last_ord,
+        first_prof,
+        last_prof,
+        sum_a_qty,
+        sum_b_qty
+    FROM cs
+    MATCH_RECOGNIZE (
+        PARTITION BY cs_bill_customer_sk
+        ORDER BY cs_sold_date_sk, cs_sold_time_sk, cs_order_number, cs_item_sk
+        MEASURES
+            MATCH_NUMBER() AS mn,
+            COUNT(*) AS total_rows,
+            COUNT(A.cs_quantity) AS a_cnt,
+            COUNT(B.cs_quantity) AS b_cnt,
+            SUM(cs_net_paid) AS sum_paid,
+            AVG(CAST(cs_sales_price AS DOUBLE)) AS avg_sp,
+            MIN(cs_list_price) AS min_lp,
+            MAX(cs_list_price) AS max_lp,
+            FIRST(cs_sold_date_sk) AS first_d,
+            LAST(cs_sold_date_sk) AS last_d,
+            FIRST(A.cs_order_number) AS first_ord,
+            LAST(B.cs_order_number) AS last_ord,
+            FIRST(A.cs_net_profit) AS first_prof,
+            LAST(B.cs_net_profit) AS last_prof,
+            SUM(A.cs_quantity) AS sum_a_qty,
+            SUM(B.cs_quantity) AS sum_b_qty
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A+ B+)
+        DEFINE
+            A AS cs_net_paid < 1500.00,
+            B AS cs_net_paid >= 1500.00
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    MAX(mn) AS max_mn,
+    SUM(total_rows) AS rows_tot,
+    SUM(a_cnt) AS sum_a,
+    SUM(b_cnt) AS sum_b,
+    SUM(sum_paid) AS tot_paid,
+    ROUND(AVG(avg_sp), 2) AS mean_avg_sp,
+    MIN(min_lp) AS g_min_lp,
+    MAX(max_lp) AS g_max_lp,
+    SUM(last_d - first_d) AS sum_span,
+    MIN(first_ord) AS g_first_ord,
+    MAX(last_ord) AS g_last_ord,
+    SUM(first_prof) AS sum_fp,
+    SUM(last_prof) AS sum_lp,
+    SUM(sum_a_qty + sum_b_qty) AS tot_qty
+FROM matches
+----
+330616 25 1264490 710498 553254 2945366547.14 52.08 1.01 300 27763068 1 160000 -321079121.02 229633573.03 64051531

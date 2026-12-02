@@ -1,0 +1,34 @@
+# CASE_ID: RW-META-016
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES MATCH_NUMBER() + MATCH_SEQUENCE_NUMBER() AS progress,
+      CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  progress := (MATCH_NUMBER() + MATCH_SEQUENCE_NUMBER())
+  cls := CLASSIFIER()
+DEFINE
+  B := price > 100

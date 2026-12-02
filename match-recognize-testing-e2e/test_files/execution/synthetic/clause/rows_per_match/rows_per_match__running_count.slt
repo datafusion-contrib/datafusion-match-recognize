@@ -1,0 +1,150 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+# CASE_ID: EXS-RPM-029
+# Row counts and sequences restart with each SQL partition, including flushes.
+query IIIII
+WITH t(p,id) AS (VALUES (1,1),(1,2),(1,3),(2,1),(2,2))
+SELECT p,id,n,constant_n,seq FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY id
+    MEASURES COUNT(*) AS n, COUNT(7) AS constant_n,
+        MATCH_SEQUENCE_NUMBER() AS seq
+    ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS TRUE
+) ORDER BY p,id;
+----
+1 1 1 1 1
+1 2 2 2 2
+1 3 3 3 3
+2 1 1 1 1
+2 2 2 2 2
+
+# CASE_ID: EXS-RPM-030
+# Empty matches, including the virtual partition end, count zero rather than one.
+query IIII
+WITH t(p,id) AS (VALUES (1,1),(2,1))
+SELECT p,mn,n,seq FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS n,
+        MATCH_SEQUENCE_NUMBER() AS seq
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*) DEFINE A AS FALSE
+) ORDER BY p,mn;
+----
+1 1 0 1
+1 2 0 1
+2 1 0 1
+2 2 0 1
+
+# CASE_ID: EXS-RPM-031
+# Native metadata, a constant and an expression that replaces NULL all return
+# NULL when evaluated as measures on an unmatched row.
+query IIITIIT
+WITH t(id,v) AS (VALUES (1,0),(2,1),(3,1),(4,0))
+SELECT id,n,seq,cls,mn,k,label FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES COUNT(*) AS n, MATCH_SEQUENCE_NUMBER() AS seq, CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS mn, 42 AS k, COALESCE(CLASSIFIER(), 'missing') AS label
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (A+) DEFINE A AS v=1
+) ORDER BY id;
+----
+1 NULL NULL NULL NULL NULL NULL
+2 1 1 A 1 42 A
+3 2 2 A 1 42 A
+4 NULL NULL NULL NULL NULL NULL
+
+# CASE_ID: EXS-RPM-032
+# Excluded rows still contribute; COUNT(nullable value) keeps value semantics.
+query IIII
+WITH t(id,v) AS (VALUES (1,10),(2,NULL),(3,30),(4,NULL))
+SELECT id,n,seq,value_n FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES COUNT(*) AS n, MATCH_SEQUENCE_NUMBER() AS seq, COUNT(v) AS value_n
+    ALL ROWS PER MATCH PATTERN (A ({- B -}) C D)
+    DEFINE A AS TRUE, B AS TRUE, C AS TRUE, D AS TRUE
+) ORDER BY id;
+----
+1 1 1 1
+3 3 3 2
+4 4 4 2
+
+# CASE_ID: EXS-RPM-033
+# PREV/NEXT retain input context without adding it to the running count.
+query IIIII
+WITH t(id,v) AS (VALUES (1,10),(2,NULL),(3,30),(4,40))
+SELECT id,n,seq,pv,nv FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES COUNT(*) AS n, MATCH_SEQUENCE_NUMBER() AS seq,
+        PREV(v) AS pv, NEXT(v) AS nv
+    ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS id IN (2,3)
+) ORDER BY id;
+----
+2 1 1 10 30
+3 2 2 NULL 40
+
+# CASE_ID: EXS-RPM-034
+# An overlapping match starts its own count on the reused input row.
+query IIII
+WITH t(id) AS (VALUES (1),(2),(3))
+SELECT mn,id,n,seq FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS n, MATCH_SEQUENCE_NUMBER() AS seq
+    ALL ROWS PER MATCH AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{2}) DEFINE A AS TRUE
+) ORDER BY mn,id;
+----
+1 1 1 1
+1 2 2 2
+2 2 1 1
+2 3 2 2
+
+# CASE_ID: EXS-RPM-035
+# Start/end anchors do not add consuming steps to the sequence or row count.
+query III
+WITH t(id) AS (VALUES (1),(2),(3))
+SELECT id,n,seq FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES COUNT(*) AS n, MATCH_SEQUENCE_NUMBER() AS seq
+    ALL ROWS PER MATCH PATTERN (^ A+ $) DEFINE A AS TRUE
+) ORDER BY id;
+----
+1 1 1
+2 2 2
+3 3 3
+
+# CASE_ID: EXS-RPM-036
+# An empty winner advances one position even when the named skip target is
+# absent. The final virtual row keeps only its partition key.
+query IIIITI
+WITH t(p,id) AS (VALUES (1,1),(1,2),(1,3),(2,1))
+SELECT p,id,mn,seq,cls,n FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, MATCH_SEQUENCE_NUMBER() AS seq,
+        CLASSIFIER() AS cls, COUNT(A.id) AS n
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES AFTER MATCH SKIP TO LAST B
+    PATTERN ((A B)?) DEFINE A AS id=2, B AS id=3
+) ORDER BY p,mn,seq;
+----
+1 1 1 1 NULL 0
+1 2 2 1 A 1
+1 3 2 2 B 1
+1 3 3 1 NULL 0
+1 NULL 4 1 NULL 0
+2 1 1 1 NULL 0
+2 NULL 2 1 NULL 0
+
+statement ok
+SET datafusion.execution.batch_size = 8192;

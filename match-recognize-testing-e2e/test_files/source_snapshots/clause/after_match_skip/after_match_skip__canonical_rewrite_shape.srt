@@ -1,0 +1,47 @@
+# CASE_ID: RW-SKIP-001
+# DIMENSIONS: feature=after-match-skip,navigation,source-adapter; dataset=synthetic; risk=canonicalization
+SELECT
+  *
+FROM
+  synthetic_after_match_skip MATCH_RECOGNIZE(
+    PARTITION BY
+      part
+    ORDER BY
+      ord
+    MEASURES CLASSIFIER() AS cls,
+      MATCH_NUMBER() AS match_no,
+      MATCH_SEQUENCE_NUMBER() AS seq_no,
+      FIRST (A.ord) AS first_a_ord,
+      LAST(B.ord) AS last_b_ord
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS phase IN ('A', 'B'),
+      B AS phase = 'B'
+      AND (
+        PREV(B.price) IS NULL
+        OR price <= PREV(B.price)
+      )
+  )
+----
+PARTITION BY
+  part
+ORDER BY
+  ord ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  cls := CLASSIFIER()
+  match_no := MATCH_NUMBER()
+  seq_no := MATCH_SEQUENCE_NUMBER()
+  first_a_ord := FIRST(A.ord)
+  last_b_ord := LAST(B.ord)
+DEFINE
+  A := phase IN ('A', 'B')
+  B := (phase = 'B' AND (PREV(B.price) IS NULL OR (price <= PREV(B.price))))

@@ -1,0 +1,44 @@
+# C34: Running STDDEV_SAMP and VAR_SAMP in ALL ROWS forcing window fallback
+# CASE_ID: BM-CORE-C34
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: streaming-and-unmatched
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+query IIIRRR
+WITH ord AS (
+    SELECT
+        o_custkey,
+        o_orderdate,
+        o_orderkey,
+        CAST(o_totalprice AS DOUBLE) AS p
+    FROM orders
+),
+matched_rows AS (
+    SELECT mn, run_std, run_var, run_avg
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            MATCH_NUMBER() AS mn,
+            STDDEV_SAMP(p) AS run_std,
+            VAR_SAMP(p) AS run_var,
+            AVG(p) AS run_avg
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (HIGH_O{3,})
+        DEFINE
+            HIGH_O AS p >= 80000.0
+    )
+)
+SELECT
+    COUNT(*) AS row_cnt,
+    COUNT(run_std) AS non_null_std_cnt,
+    MAX(mn) AS max_mn,
+    ROUND(SUM(COALESCE(run_std, 0.0)) / 1000.0, 2) AS sum_std_k,
+    ROUND(SUM(COALESCE(run_var, 0.0)) / 1000000000.0, 2) AS sum_var_b,
+    ROUND(SUM(run_avg) / 1000.0, 2) AS sum_avg_k
+FROM matched_rows
+----
+8157 6536 6 385429.13 28319.2 1472532.11

@@ -1,0 +1,373 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-PAT-001
+# DIMENSIONS: feature=navigation,pattern; evaluator=static; dataset=tpch; risk=partition-boundary
+# TPCH clause 03: concatenation (START UP+ DOWN).
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    down_line,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        first_up_line,
+        down_line
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(START.l_shipmode) AS ship_mode,
+            FIRST(START.l_orderkey) AS start_orderkey,
+            FIRST(UP.l_linenumber) AS first_up_line,
+            FIRST(DOWN.l_linenumber) AS down_line,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey, first_up_line
+LIMIT 20;
+----
+TRUCK 59973 2 4 927
+TRUCK 59938 3 1 926
+TRUCK 59842 1 1 925
+TRUCK 59687 6 1 924
+TRUCK 59650 4 1 923
+TRUCK 59620 3 6 922
+TRUCK 59589 2 2 921
+TRUCK 59557 2 3 920
+TRUCK 59524 1 6 919
+TRUCK 59495 4 1 918
+TRUCK 59460 3 2 917
+TRUCK 59397 5 3 916
+TRUCK 59335 5 4 915
+TRUCK 59329 2 3 914
+TRUCK 59302 2 3 913
+TRUCK 59237 4 2 912
+TRUCK 59232 2 2 911
+TRUCK 59142 2 3 910
+TRUCK 59138 3 4 909
+TRUCK 59106 7 3 908
+
+# CASE_ID: EXT-PAT-002
+# TPCH clause 03: alternation (HIGH | MID).
+query TTIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+)
+SELECT
+    ship_mode,
+    cls,
+    orderkey,
+    line_no,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        orderkey,
+        line_no,
+        cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(HIGH.l_shipmode) AS ship_mode,
+            l_orderkey AS orderkey,
+            l_linenumber AS line_no,
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        PATTERN (HIGH | MID)
+        DEFINE
+            HIGH AS l_discount >= 0.07,
+            MID AS l_discount >= 0.03 AND l_discount < 0.07
+    )
+) q
+ORDER BY match_no DESC, ship_mode, orderkey, line_no
+LIMIT 20;
+----
+NULL MID 60000 6 6329
+NULL MID 59973 5 6328
+NULL MID 59973 2 6327
+NULL MID 59973 1 6326
+NULL MID 59972 2 6325
+TRUCK HIGH 59971 7 6324
+TRUCK HIGH 59971 5 6323
+TRUCK HIGH 59969 7 6322
+TRUCK HIGH 59968 1 6321
+NULL MID 59939 2 6320
+TRUCK HIGH 59937 1 6319
+NULL MID 59909 4 6318
+TRUCK HIGH 59906 1 6317
+NULL MID 59875 5 6316
+NULL MID 59875 4 6315
+TRUCK HIGH 59873 4 6314
+NULL MID 59845 7 6313
+NULL MID 59845 3 6312
+NULL MID 59841 5 6311
+TRUCK HIGH 59815 5 6310
+
+# CASE_ID: EXT-PAT-003
+# TPCH clause 03: bounded quantifier (A{3,5}).
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    end_orderkey,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        end_orderkey,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            LAST(A.l_orderkey) AS end_orderkey,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{3,5})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 59843 59845 4 1390
+MAIL 59779 59814 5 1389
+MAIL 59747 59778 5 1388
+MAIL 59715 59745 5 1387
+MAIL 59684 59687 5 1386
+MAIL 59622 59623 3 1385
+MAIL 59585 59616 5 1384
+MAIL 59552 59585 5 1383
+MAIL 59493 59526 5 1382
+MAIL 59459 59489 5 1381
+MAIL 59428 59431 5 1380
+MAIL 59399 59424 3 1379
+MAIL 59396 59398 5 1378
+MAIL 59393 59394 4 1377
+MAIL 59303 59332 3 1376
+MAIL 59271 59303 5 1375
+REG AIR 59971 59975 3 1375
+MAIL 59265 59266 3 1374
+REG AIR 59942 59971 5 1374
+MAIL 59207 59264 5 1373
+
+# CASE_ID: EXT-PAT-004
+# TPCH clause 03: anchors (^ A B).
+query TIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    end_orderkey,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        end_orderkey
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            FIRST(B.l_orderkey) AS end_orderkey,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (^ A B)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey, end_orderkey
+LIMIT 20;
+----
+AIR 1 3 1
+FOB 1 3 1
+MAIL 1 1 1
+RAIL 2 3 1
+REG AIR 1 4 1
+SHIP 3 7 1
+TRUCK 1 3 1
+
+# CASE_ID: EXT-PAT-005
+# TPCH clause 03: exclusion (A ({- B -}+) C).
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_quantity
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    excluded_rows,
+    total_rows,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        excluded_rows,
+        total_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(B.*) AS excluded_rows,
+            COUNT(*) AS total_rows,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A ({- B -}+) C)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0,
+            C AS l_quantity > 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 1 8667 8669 1
+
+# CASE_ID: EXT-PAT-006
+# TPCH clause 03: permutation (PERMUTE(A, B, C)).
+query TIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (PERMUTE(A, B, C))
+        DEFINE
+            A AS (l_linenumber % 3) = 1,
+            B AS (l_linenumber % 3) = 2,
+            C AS (l_linenumber % 3) = 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+FOB 59970 3 1299
+FOB 59943 3 1298
+FOB 59941 3 1297
+FOB 59911 3 1296
+FOB 59875 3 1295
+FOB 59872 3 1294
+FOB 59781 3 1293
+FOB 59714 3 1292
+FOB 59654 3 1291
+FOB 59649 3 1290
+FOB 59459 3 1289
+FOB 59395 3 1288
+FOB 59367 3 1287
+FOB 59330 3 1286
+FOB 59299 3 1285
+FOB 59267 3 1284
+FOB 59235 3 1283
+FOB 59170 3 1282
+FOB 59107 3 1281
+FOB 59104 3 1280

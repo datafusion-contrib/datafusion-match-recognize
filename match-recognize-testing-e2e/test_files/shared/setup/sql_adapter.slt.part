@@ -1,0 +1,55 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Inputs for SQL adapter expression, ordering, and identifier regressions.
+statement ok
+CREATE TABLE wp08_prices (ts BIGINT, price BIGINT) AS VALUES
+    (1, 10), (2, 20), (3, 30), (4, 40);
+
+statement ok
+CREATE TABLE wp08_casts (ts BIGINT, price BIGINT, name VARCHAR) AS VALUES
+    (1000, 10, 'x1'), (2000, 20, 'x2');
+
+statement ok
+CREATE TABLE wp08_desc (ts BIGINT, price BIGINT) AS VALUES
+    (NULL, 100), (3, 10), (2, 20), (1, 30);
+
+statement ok
+CREATE TABLE wp08_quoted (ts BIGINT, "Price" BIGINT) AS VALUES
+    (1, 10), (2, 20), (3, 30);
+
+statement ok
+CREATE TABLE wp08_names (ts BIGINT, price BIGINT, name VARCHAR) AS VALUES
+    (1, 10, 'x1'), (2, 12, 'x2'), (3, 15, 'y3');
+
+statement ok
+CREATE TABLE wp08_core2 (ts BIGINT, v BIGINT, s VARCHAR) AS VALUES
+    (1, 10, 'a10'), (2, 20, 'c20'), (3, 30, 'a30'), (4, 40, 'c40'), (5, 50, 'b50');
+
+statement ok
+CREATE TABLE wp08_nulls (ts BIGINT, price BIGINT) AS VALUES
+    (1, 10), (2, 10), (3, NULL), (4, NULL), (5, 7);
+
+statement ok
+CREATE TABLE adapter_summary_decimal (id INT, tag VARCHAR, v DECIMAL(18,2)) AS VALUES
+    (1, 'A', NULL), (2, 'A', 3.5), (3, 'C', 99);
+
+statement ok
+CREATE TABLE adapter_summary_modifiers (id INT, tag VARCHAR, v INT) AS VALUES
+    (1, 'A', 2), (2, 'A', 2), (3, 'A', -1), (4, 'C', 99);
+
+statement ok
+CREATE TABLE adapter_summary_errors (id INT, v INT) AS VALUES (1, 2), (2, 3);
+
+statement ok
+CREATE TABLE adapter_timestamp_value (id BIGINT) AS VALUES (2);

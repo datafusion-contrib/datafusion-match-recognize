@@ -1,0 +1,45 @@
+# CASE_ID: RW-DEF-NOT-GROUPING-001
+SELECT
+  *
+FROM
+  t MATCH_RECOGNIZE (
+    MEASURES (NOT A.flag) IN (FALSE) AS negated_in_list
+    PATTERN (A)
+    DEFINE A AS (NOT A.flag) IS TRUE
+  );
+----
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A
+SYMBOLS
+  A
+MEASURES
+  negated_in_list := (NOT A.flag) IN (false)
+DEFINE
+  A := (NOT A.flag) IS TRUE
+
+# CASE_ID: RW-DEF-NOT-GROUPING-002
+SELECT
+  *
+FROM
+  t MATCH_RECOGNIZE (
+    MEASURES NOT (A.flag IN (FALSE)) AS negated_in_list
+    PATTERN (A)
+    DEFINE A AS NOT (A.flag IS TRUE)
+  );
+----
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A
+SYMBOLS
+  A
+MEASURES
+  negated_in_list := (NOT A.flag IN (false))
+DEFINE
+  A := (NOT A.flag IS TRUE)

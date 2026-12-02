@@ -1,0 +1,58 @@
+# C17: String scalar functions (LOWER/LIKE/SUBSTRING/LENGTH) in DEFINE with string MIN/MAX
+# CASE_ID: BM-CORE-C17
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: types-exprs-nulls
+# BENCHMARK_TIER: portable
+
+query TIITTI
+WITH lp AS (
+    SELECT
+        l.l_orderkey,
+        l.l_linenumber,
+        l.l_comment,
+        l.l_shipinstruct,
+        l.l_shipmode,
+        p.p_name,
+        p.p_brand,
+        p.p_type
+    FROM lineitem l
+    JOIN part p ON l.l_partkey = p.p_partkey
+),
+matches AS (
+    SELECT min_name, max_name, first_type, last_mode, match_len
+    FROM lp
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            MIN(p_name) AS min_name,
+            MAX(p_name) AS max_name,
+            FIRST(p_type) AS first_type,
+            LAST(l_shipmode) AS last_mode,
+            COUNT(*) AS match_len
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (STEEL_LIKE+ BRAND_DELIV+)
+        DEFINE
+            STEEL_LIKE AS LOWER(p_type) LIKE '%steel%' AND LENGTH(l_comment) >= 20,
+            BRAND_DELIV AS SUBSTRING(p_brand, 1, 7) = 'Brand#1' AND l_shipinstruct LIKE 'DELIVER%'
+    )
+)
+SELECT
+    last_mode,
+    COUNT(*) AS match_cnt,
+    SUM(match_len) AS total_rows,
+    MIN(min_name) AS g_min_name,
+    MAX(max_name) AS g_max_name,
+    COUNT(DISTINCT first_type) AS distinct_types
+FROM matches
+GROUP BY last_mode
+ORDER BY last_mode
+----
+AIR 39 84 azure lace chartreuse spring cream wheat tomato cyan lemon maroon 25
+FOB 41 91 almond saddle papaya seashell burlywood yellow orchid dim cyan burlywood 19
+MAIL 45 101 almond firebrick beige smoke maroon wheat white honeydew almond coral 21
+RAIL 53 112 almond floral grey dim sky yellow orchid dim cyan burlywood 26
+REG AIR 38 78 almond misty chiffon dodger goldenrod yellow white ghost lavender salmon 20
+SHIP 46 96 antique beige brown deep dodger yellow cornflower sky grey puff 20
+TRUCK 46 96 antique rosy frosted almond tan yellow white ghost lavender salmon 26

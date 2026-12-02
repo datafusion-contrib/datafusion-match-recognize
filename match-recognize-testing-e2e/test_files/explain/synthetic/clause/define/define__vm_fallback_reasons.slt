@@ -1,0 +1,77 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+SET datafusion.explain.physical_plan_only = true;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE TABLE vm_fallback_reasons (id BIGINT, v BIGINT, label VARCHAR) AS
+VALUES (1, 1, 'x'), (2, 2, 'x'), (3, 3, 'x'), (4, 4, 'x'), (5, 5, 'x'), (6, 6, 'x');
+
+# CASE_ID: XPS-DEF-FALLBACK-001
+# QUERY_LOCAL: Compare retained compiler rejection reasons with Typed and Static routes.
+# A=function, B=cast, C=Typed string, D=type-resolution, E=Typed numeric, F=Static.
+query TT
+EXPLAIN SELECT id FROM vm_fallback_reasons MATCH_RECOGNIZE (
+    ORDER BY id
+    ALL ROWS PER MATCH
+    PATTERN (A B C D E F)
+    DEFINE
+        A AS SQRT(SUM(A.v)) > 0,
+        B AS CAST(SUM(B.v) AS VARCHAR) IS NOT NULL,
+        C AS MIN(C.label) = 'x',
+        D AS SUM(D.v) > CASE WHEN SUM(D.v) > 0 THEN 0 ELSE 1 END,
+        E AS SUM(E.v) > 0,
+        F AS SQRT(v) > 0
+);
+----
+physical_plan
+01)MatchRecognizePatternExec: pattern=[A B C D E F], lane_scan=[generic:evaluator], defines=[A: Incremental{vm:fallback:function} [sqrt(CAST(__mr_managed_agg_0@3 AS Float64)) > 0], B: Incremental{vm:fallback:cast} [CAST(__mr_managed_agg_1@4 AS Utf8View) IS NOT NULL], C: Incremental{vm:direct-expr} [__mr_managed_agg_2@5 = x] +DirectPredicateExpr, D: Incremental{vm:fallback:emission} [__mr_managed_agg_3@6 > CASE WHEN __mr_managed_agg_3@6 > 0 THEN 0 ELSE 1 END], E: Incremental{vm:direct-expr} [__mr_managed_agg_4@7 > 0] +DirectPredicateExpr, F: Incremental{vm:fallback:function} [sqrt(CAST(v@1 AS Float64)) > 0]], aggregates=[__mr_managed_agg_0=sum(vm_fallback_reasons.v)@A:Registers[Compact], __mr_managed_agg_1=sum(vm_fallback_reasons.v)@B:Registers[Compact], __mr_managed_agg_2=min(vm_fallback_reasons.label)@C:Registers[Compact], __mr_managed_agg_3=sum(vm_fallback_reasons.v)@D:Registers[Compact], __mr_managed_agg_4=sum(vm_fallback_reasons.v)@E:Registers[Compact]], register_writers=[A[Add r0 <- value[0], count r1 if value[0] is valid], B[Add r2 <- value[0], count r3 if value[0] is valid], C[MinRow r4 <- row[1], count r5 if value[1] is valid], D[Add r6 <- value[0], count r7 if value[0] is valid], E[Add r8 <- value[0], count r9 if value[0] is valid]] output={passthrough_columns=[id]}
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-FALLBACK-002
+# QUERY_LOCAL: A Deferred aggregate argument has no complete local predicate to annotate.
+query TT
+EXPLAIN SELECT id FROM vm_fallback_reasons MATCH_RECOGNIZE (
+    ORDER BY id
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE A AS SUM(A.v + MATCH_SEQUENCE_NUMBER()) > 0
+);
+----
+physical_plan
+01)MatchRecognizePatternExec: pattern=[A+], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], defines=[A: Deferred] output={passthrough_columns=[id]}
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-FALLBACK-003
+# QUERY_LOCAL: A rejected local guard does not label a guard-only Hybrid as Physical fallback.
+# A remains Deferred; B reads its history through SUM(A.v) and keeps a local SQRT guard.
+query TT
+EXPLAIN SELECT id FROM vm_fallback_reasons MATCH_RECOGNIZE (
+    ORDER BY id
+    ALL ROWS PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS SUM(A.v + MATCH_SEQUENCE_NUMBER()) > 0,
+        B AS SQRT(SUM(B.v)) > 0 AND SUM(A.v) > 0
+);
+----
+physical_plan
+01)MatchRecognizePatternExec: pattern=[A+ B+], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], defines=[A: Deferred, B: Hybrid [sqrt(CAST(__mr_managed_agg_0@6 AS Float64)) > 0 AND __mr_managed_agg_1@7 > 0]], aggregates=[__mr_managed_agg_0=sum(vm_fallback_reasons.v)@B:Registers[Compact], __mr_managed_agg_1=sum(vm_fallback_reasons.v)@A:Registers[Compact]], register_writers=[A[Add r2 <- value[0], count r3 if value[0] is valid], B[Add r0 <- value[0], count r1 if value[0] is valid]] output={passthrough_columns=[id]}
+02)--SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----DataSourceExec: partitions=1, partition_sizes=[1]

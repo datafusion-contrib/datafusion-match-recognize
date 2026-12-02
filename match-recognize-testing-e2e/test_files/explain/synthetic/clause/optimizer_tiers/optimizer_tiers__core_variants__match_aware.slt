@@ -1,0 +1,121 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The route-confidence suite checks the physical evaluators selected for these cases.
+statement ok
+CREATE TABLE synthetic_optimizer_tiers (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT,
+    qty INT,
+    dec_amount DECIMAL(18, 2)
+);
+
+statement ok
+INSERT INTO synthetic_optimizer_tiers VALUES
+    (1, 1, 'A', 100, 1, 100.00),
+    (1, 2, 'B', 108, 2, 108.00),
+    (1, 3, 'B', 112, 1, NULL),
+    (1, 4, 'C', 115, 1, 115.00),
+    (1, 5, 'A', 95, 1, 95.00),
+    (1, 6, 'B', 97, 2, 97.00),
+    (1, 7, 'C', 100, 1, 100.00),
+    (2, 1, 'A', 70, 1, 70.00),
+    (2, 2, 'B', 72, 1, 72.00),
+    (2, 3, 'B', 78, 2, 78.00),
+    (2, 4, 'C', 80, 1, 80.00),
+    (2, 5, 'A', 65, 1, NULL),
+    (2, 6, 'B', NULL, 1, NULL),
+    (2, 7, 'C', 68, 1, 68.00);
+
+# CASE_ID: XPS-OPT-002
+# QUERY_LOCAL: Plan a running sum bounded by the opening price.
+statement ok
+EXPLAIN SELECT
+    part,
+    start_ord,
+    end_ord,
+    b_sum,
+    match_no
+FROM synthetic_optimizer_tiers
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        SUM(B.price) AS b_sum,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND SUM(B.price) <= FIRST(A.price) + 120,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+
+# CASE_ID: XPS-OPT-004
+# QUERY_LOCAL: Plan a terminal predicate comparing the B quantity sum and A row count.
+statement ok
+EXPLAIN SELECT
+    part,
+    sum_b_qty,
+    a_rows,
+    match_no
+FROM synthetic_optimizer_tiers
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        SUM(B.qty) AS sum_b_qty,
+        COUNT(A.*) AS a_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND SUM(B.qty) >= COUNT(A.*) + 1
+)
+ORDER BY part, match_no;
+
+# CASE_ID: XPS-OPT-005
+# QUERY_LOCAL: Plan a terminal predicate with a nullable decimal sum and average price.
+statement ok
+EXPLAIN SELECT
+    part,
+    first_a_price,
+    avg_b_price,
+    sum_b_dec,
+    match_no
+FROM synthetic_optimizer_tiers
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.price) AS first_a_price,
+        AVG(B.price) AS avg_b_price,
+        SUM(B.dec_amount) AS sum_b_dec,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND (
+            SUM(B.dec_amount) IS NULL OR AVG(B.price) >= FIRST(A.price) - 20
+        )
+)
+ORDER BY part, match_no;

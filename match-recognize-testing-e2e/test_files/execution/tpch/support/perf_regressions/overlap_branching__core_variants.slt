@@ -1,0 +1,48 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-PERF-005
+# TPCH support 05: shared-prefix branches multiply the work of evaluating
+# a Typed COUNT guard across overlapping starts.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_discount
+    FROM lineitem
+)
+SELECT COUNT(*)
+FROM (
+    SELECT match_no
+    FROM li
+    MATCH_RECOGNIZE (
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN ((B+ C) | (B+ D) | (B+ E) | (B+ F))
+        DEFINE
+            B AS l_discount >= 0.02
+                AND COUNT(B.*) < 6
+                AND COUNT(B.*) + 1 IS NOT NULL,
+            C AS l_discount < 0,
+            D AS l_discount < 0,
+            E AS l_discount < 0,
+            F AS l_discount < 0
+    )
+) q
+LIMIT 1;
+----
+0

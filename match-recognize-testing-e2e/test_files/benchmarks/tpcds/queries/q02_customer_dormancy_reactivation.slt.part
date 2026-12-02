@@ -1,0 +1,53 @@
+# Q02: Daily rollup into customer dormancy (>=90d gap) and reactivation above prior AVG
+# CASE_ID: BM-TPCDS-Q02
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-pipelines
+# BENCHMARK_TIER: portable
+
+query IIIIR
+WITH daily_spend AS (
+    SELECT cust_sk, date_sk, SUM(paid) AS daily_paid
+    FROM (
+        SELECT ss_customer_sk AS cust_sk, ss_sold_date_sk AS date_sk, CAST(ss_net_paid AS DOUBLE) AS paid
+        FROM store_sales
+        WHERE ss_customer_sk IS NOT NULL AND ss_sold_date_sk IS NOT NULL AND ss_net_paid IS NOT NULL
+        UNION ALL
+        SELECT ws_bill_customer_sk AS cust_sk, ws_sold_date_sk AS date_sk, CAST(ws_net_paid AS DOUBLE) AS paid
+        FROM web_sales
+        WHERE ws_bill_customer_sk IS NOT NULL AND ws_sold_date_sk IS NOT NULL AND ws_net_paid IS NOT NULL
+        UNION ALL
+        SELECT cs_bill_customer_sk AS cust_sk, cs_sold_date_sk AS date_sk, CAST(cs_net_paid AS DOUBLE) AS paid
+        FROM catalog_sales
+        WHERE cs_bill_customer_sk IS NOT NULL AND cs_sold_date_sk IS NOT NULL AND cs_net_paid IS NOT NULL
+    ) u
+    GROUP BY cust_sk, date_sk
+),
+matches AS (
+    SELECT cust_sk, active_days, gap_days, react_days, react_spend
+    FROM daily_spend
+    MATCH_RECOGNIZE (
+        PARTITION BY cust_sk
+        ORDER BY date_sk
+        MEASURES
+            COUNT(ACTIVE.daily_paid) AS active_days,
+            FIRST(QUIET.date_sk) - LAST(ACTIVE.date_sk) AS gap_days,
+            COUNT(REACT.daily_paid) AS react_days,
+            SUM(REACT.daily_paid) AS react_spend
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (ACTIVE{2,} QUIET REACT+)
+        DEFINE
+            ACTIVE AS PREV(date_sk) IS NULL OR date_sk - PREV(date_sk) <= 45,
+            QUIET AS date_sk - PREV(date_sk) >= 90,
+            REACT AS daily_paid > AVG(ACTIVE.daily_paid)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(active_days) AS sum_active,
+    SUM(react_days) AS sum_react,
+    MAX(gap_days) AS max_gap,
+    ROUND(SUM(react_spend), 2) AS sum_react_spend
+FROM matches
+----
+4919 10540 8472 1667 229080713.22

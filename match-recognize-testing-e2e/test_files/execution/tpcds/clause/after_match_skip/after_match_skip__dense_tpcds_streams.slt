@@ -1,0 +1,191 @@
+# CASE_ID: TPCDS-SKIP-001
+# TPC-DS clause 07: inventory SKIP PAST LAST ROW over low-stock runs.
+query III
+WITH inv AS (
+    SELECT
+        inv_item_sk,
+        inv_warehouse_sk,
+        inv_date_sk,
+        inv_quantity_on_hand
+    FROM inventory
+    WHERE inv_item_sk BETWEEN 1 AND 40
+      AND inv_warehouse_sk BETWEEN 1 AND 6
+      AND inv_date_sk BETWEEN 2450815 AND 2451400
+),
+matches AS (
+    SELECT
+        low_rows,
+        recovery_rows
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_item_sk, inv_warehouse_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            COUNT(LOW_STOCK.*) AS low_rows,
+            COUNT(RECOVERY.*) AS recovery_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (LOW_STOCK+ RECOVERY)
+        DEFINE
+            LOW_STOCK AS inv_quantity_on_hand < 500,
+            RECOVERY AS inv_quantity_on_hand >= 500
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(low_rows), 0) AS low_rows,
+    COALESCE(SUM(recovery_rows), 0) AS recovery_rows
+FROM matches;
+----
+1934 3592 1934
+
+# CASE_ID: TPCDS-SKIP-002
+# TPC-DS clause 07: inventory SKIP TO NEXT ROW over the same low-stock pattern.
+query III
+WITH inv AS (
+    SELECT
+        inv_item_sk,
+        inv_warehouse_sk,
+        inv_date_sk,
+        inv_quantity_on_hand
+    FROM inventory
+    WHERE inv_item_sk BETWEEN 1 AND 40
+      AND inv_warehouse_sk BETWEEN 1 AND 6
+      AND inv_date_sk BETWEEN 2450815 AND 2451400
+),
+matches AS (
+    SELECT
+        low_rows,
+        recovery_rows
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_item_sk, inv_warehouse_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            COUNT(LOW_STOCK.*) AS low_rows,
+            COUNT(RECOVERY.*) AS recovery_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (LOW_STOCK+ RECOVERY)
+        DEFINE
+            LOW_STOCK AS inv_quantity_on_hand < 500,
+            RECOVERY AS inv_quantity_on_hand >= 500
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(low_rows), 0) AS low_rows,
+    COALESCE(SUM(recovery_rows), 0) AS recovery_rows
+FROM matches;
+----
+3592 6540 3592
+
+# CASE_ID: TPCDS-SKIP-004
+# TPC-DS clause 07: promotion-channel stream with SKIP TO LAST PROMO.
+query TTIII
+WITH promo_sales AS (
+    SELECT
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        p.p_channel_email,
+        p.p_channel_catalog,
+        p.p_discount_active
+    FROM store_sales ss
+    JOIN promotion p ON ss.ss_promo_sk = p.p_promo_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND p.p_discount_active IS NOT NULL
+),
+matches AS (
+    SELECT
+        email_flag,
+        catalog_flag,
+        first_ticket,
+        promo_rows,
+        other_rows
+    FROM promo_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY p_channel_email, p_channel_catalog
+        ORDER BY ss_ticket_number, ss_item_sk
+        MEASURES
+            FIRST(START_ROW.p_channel_email) AS email_flag,
+            FIRST(START_ROW.p_channel_catalog) AS catalog_flag,
+            FIRST(START_ROW.ss_ticket_number) AS first_ticket,
+            COUNT(PROMO.*) AS promo_rows,
+            COUNT(OTHER_ROW.*) AS other_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO LAST PROMO
+        PATTERN (START_ROW PROMO OTHER_ROW)
+        DEFINE
+            START_ROW AS p_channel_email IS NOT NULL,
+            PROMO AS p_discount_active IS NOT NULL,
+            OTHER_ROW AS p_channel_catalog IS NOT NULL
+    )
+)
+SELECT
+    email_flag,
+    catalog_flag,
+    first_ticket,
+    promo_rows,
+    other_rows
+FROM matches
+ORDER BY first_ticket, promo_rows DESC
+LIMIT 20;
+----
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 1 1 1
+N N 2 1 1
+N N 2 1 1
+N N 2 1 1
+N N 2 1 1
+N N 2 1 1
+N N 2 1 1
+
+# CASE_ID: TPCDS-SKIP-005
+# TPC-DS clause 07: web customer order stream with TO NEXT ROW overlap.
+query III
+WITH web_orders AS (
+    SELECT
+        ws_bill_customer_sk,
+        ws_order_number,
+        ws_item_sk,
+        ws_net_paid
+    FROM web_sales
+    WHERE ws_order_number BETWEEN 1 AND 5000
+      AND ws_bill_customer_sk IS NOT NULL
+      AND ws_net_paid IS NOT NULL
+),
+matches AS (
+    SELECT
+        paid_rows
+    FROM web_orders
+    MATCH_RECOGNIZE (
+        PARTITION BY ws_bill_customer_sk
+        ORDER BY ws_order_number, ws_item_sk
+        MEASURES
+            COUNT(PAID.*) AS paid_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (PAID{3})
+        DEFINE
+            PAID AS ws_net_paid IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(paid_rows), 0) AS matched_rows,
+    MAX(paid_rows) AS max_run_rows
+FROM matches;
+----
+49860 149580 3

@@ -1,0 +1,374 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Rows with and without matches show which records each ROWS PER MATCH mode emits.
+statement ok
+CREATE TABLE synthetic_rows_per_match (
+    part INT,
+    ord INT,
+    metric INT
+);
+
+statement ok
+INSERT INTO synthetic_rows_per_match VALUES
+    (1, 1, 5),
+    (1, 2, 15),
+    (1, 3, 20),
+    (1, 4, 7),
+    (1, 5, 30),
+    (1, 6, 25),
+    (1, 7, 4),
+    (1, 8, 18),
+    (2, 1, 12),
+    (2, 2, 9),
+    (2, 3, 14),
+    (2, 4, 16),
+    (2, 5, 6),
+    (2, 6, 11),
+    (2, 7, 8);
+
+# CASE_ID: EXS-RPM-001
+# Core case 1: explicit ONE ROW PER MATCH over non-empty runs.
+query IIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    run_len,
+    match_no
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        LAST(A.ord) AS end_ord,
+        COUNT(A.*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS metric >= 10
+)
+ORDER BY part, match_no;
+----
+1 2 3 2 1
+1 5 6 2 2
+1 8 8 1 3
+2 1 1 1 1
+2 3 4 2 2
+2 6 6 1 3
+
+# CASE_ID: EXS-RPM-002
+# Core case 2: ONE ROW PER MATCH with aggregate summary metadata.
+query IIIII
+SELECT
+    part,
+    start_ord,
+    peak_metric,
+    run_len,
+    match_no
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        MAX(A.metric) AS peak_metric,
+        COUNT(A.*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS metric >= 10
+)
+ORDER BY part, match_no;
+----
+1 2 20 2 1
+1 5 30 2 2
+1 8 18 1 3
+2 1 12 1 1
+2 3 16 2 2
+2 6 11 1 3
+
+# CASE_ID: EXS-RPM-003
+# Core case 3: ALL ROWS PER MATCH SHOW EMPTY MATCHES.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE
+        A AS metric >= 10
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 5 NULL 1 1
+1 2 15 A 2 1
+1 3 20 A 2 2
+1 4 7 NULL 3 1
+1 5 30 A 4 1
+1 6 25 A 4 2
+1 7 4 NULL 5 1
+1 8 18 A 6 1
+1 NULL NULL NULL 7 1
+2 1 12 A 1 1
+2 2 9 NULL 2 1
+2 3 14 A 3 1
+2 4 16 A 3 2
+2 5 6 NULL 4 1
+2 6 11 A 5 1
+2 7 8 NULL 6 1
+2 NULL NULL NULL 7 1
+
+# CASE_ID: EXS-RPM-004
+# Core case 4: ALL ROWS PER MATCH OMIT EMPTY MATCHES.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE
+        A AS metric >= 10
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 2 15 A 2 1
+1 3 20 A 2 2
+1 5 30 A 4 1
+1 6 25 A 4 2
+1 8 18 A 6 1
+2 1 12 A 1 1
+2 3 14 A 3 1
+2 4 16 A 3 2
+2 6 11 A 5 1
+
+# CASE_ID: EXS-RPM-005
+# Core case 5: ALL ROWS PER MATCH WITH UNMATCHED ROWS.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (A+)
+    DEFINE
+        A AS metric >= 10
+)
+ORDER BY part, ord;
+----
+1 1 5 NULL NULL NULL
+1 2 15 A 1 1
+1 3 20 A 1 2
+1 4 7 NULL NULL NULL
+1 5 30 A 2 1
+1 6 25 A 2 2
+1 7 4 NULL NULL NULL
+1 8 18 A 3 1
+2 1 12 A 1 1
+2 2 9 NULL NULL NULL
+2 3 14 A 2 1
+2 4 16 A 2 2
+2 5 6 NULL NULL NULL
+2 6 11 A 3 1
+2 7 8 NULL NULL NULL
+
+# CASE_ID: EXS-RPM-006
+# Core case 6: ONE ROW PER MATCH over LOW+ HIGH transitions.
+query IIIIII
+SELECT
+    part,
+    start_ord,
+    high_ord,
+    high_rows,
+    match_no,
+    run_len
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(LOW.ord) AS start_ord,
+        FIRST(HIGH.ord) AS high_ord,
+        COUNT(HIGH.*) AS high_rows,
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (LOW+ HIGH)
+    DEFINE
+        LOW AS metric < 10,
+        HIGH AS metric >= 10
+)
+ORDER BY part, match_no;
+----
+1 1 2 1 1 2
+1 4 5 1 2 2
+1 7 8 1 3 2
+2 2 3 1 1 2
+2 5 6 1 2 2
+
+# CASE_ID: EXS-RPM-025
+# ALL ROWS SELECT * puts partition keys, order keys, and measures before remaining input columns.
+query IITII
+SELECT *
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS metric >= 10
+)
+ORDER BY part, match_no, ord;
+----
+1 2 A 1 15
+1 3 A 1 20
+1 5 A 2 30
+1 6 A 2 25
+1 8 A 3 18
+2 1 A 1 12
+2 3 A 2 14
+2 4 A 2 16
+2 6 A 3 11
+
+# CASE_ID: EXS-RPM-026
+# Core case 8: WITH UNMATCHED ROWS with exclusion is a non-standard extension.
+query IITI
+SELECT *
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (A ({- X -}*) B)
+    DEFINE
+        A AS metric >= 10,
+        X AS metric < 10,
+        B AS metric >= 10
+)
+ORDER BY part, ord;
+----
+1 1 NULL 5
+1 2 A 15
+1 3 B 20
+1 4 NULL 7
+1 5 A 30
+1 6 B 25
+1 7 NULL 4
+1 8 NULL 18
+2 1 A 12
+2 3 B 14
+2 4 A 16
+2 6 B 11
+2 7 NULL 8
+
+# CASE_ID: EXS-RPM-027
+# Core case 9: SHOW EMPTY MATCHES keeps input columns but nulls unqualified FIRST measures.
+query IITIII
+WITH input AS (
+    SELECT *
+    FROM synthetic_rows_per_match
+    WHERE part = 1 AND ord <= 3
+)
+SELECT
+    part,
+    ord,
+    cls,
+    start_ord,
+    run_len,
+    match_no
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        FIRST(ord) AS start_ord,
+        COUNT(*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A*)
+    DEFINE
+        A AS metric >= 100
+)
+ORDER BY part, match_no;
+----
+1 1 NULL NULL 0 1
+1 2 NULL NULL 0 2
+1 3 NULL NULL 0 3
+1 NULL NULL NULL 0 4
+
+# CASE_ID: EXS-RPM-028
+# Removing unused count measures still leaves one output row per match.
+query I
+SELECT COUNT(*) AS match_count
+FROM (
+    SELECT run_len
+    FROM synthetic_rows_per_match
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS metric >= 10
+    )
+) matches;
+----
+6

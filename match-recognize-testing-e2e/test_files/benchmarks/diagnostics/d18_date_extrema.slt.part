@@ -1,0 +1,64 @@
+# D18: Nullable DATE extrema bounded by a preceding seed block
+# CASE_ID: BM-DIAG-D18
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: temporal-types
+# BENCHMARK_TIER: portable
+# DIAGNOSTIC_TARGET: temporal-date-mapping
+# DIAGNOSTIC_CONTROL: accumulator-backend
+# The seed's minimum and maximum independently bound the following rows.
+
+statement ok
+DROP TABLE IF EXISTS mr_bench_q35;
+
+statement ok
+CREATE TABLE mr_bench_q35 AS
+SELECT l_suppkey, l_orderkey, l_linenumber,
+       CASE WHEN (l_partkey + l_linenumber) % 17 = 0 THEN CAST(NULL AS DATE)
+            ELSE CAST(l_shipdate AS DATE) END AS ship_day,
+       CASE WHEN (l_orderkey + l_linenumber) % 19 = 0 THEN CAST(NULL AS DATE)
+            ELSE CAST(l_receiptdate AS DATE) END AS receipt_day
+FROM lineitem;
+
+query IIIIII
+SELECT supplier, first_order, first_line, last_order, last_line, matched_rows
+FROM mr_bench_q35 MATCH_RECOGNIZE (
+    PARTITION BY l_suppkey ORDER BY l_orderkey, l_linenumber
+    MEASURES FIRST(l_suppkey) AS supplier,
+        FIRST(A.l_orderkey) AS first_order,
+        FIRST(A.l_linenumber) AS first_line,
+        LAST(B.l_orderkey) AS last_order,
+        LAST(B.l_linenumber) AS last_line,
+        COUNT(*) AS matched_rows
+    ONE ROW PER MATCH PATTERN (A{4} B{1,6})
+    DEFINE A AS TRUE,
+        B AS (MIN(B.ship_day) IS NULL OR MIN(A.ship_day) IS NULL
+                OR MIN(B.ship_day) >= MIN(A.ship_day))
+            AND (MAX(B.receipt_day) IS NULL OR MAX(A.receipt_day) IS NULL
+                OR MAX(B.receipt_day) <= MAX(A.receipt_day))
+)
+ORDER BY supplier, first_order, first_line
+LIMIT 20
+----
+1 160 1 449 1 5
+1 449 3 871 4 6
+1 962 5 2342 3 10
+1 2503 1 3364 3 6
+1 3461 1 3969 2 5
+1 4421 5 5120 1 10
+1 5189 4 6341 1 10
+1 6690 4 7108 2 5
+1 7232 1 7715 1 10
+1 7878 2 8610 4 7
+1 8675 1 9221 2 7
+1 9633 1 10532 6 10
+1 10560 6 11553 3 10
+1 11652 6 12193 2 6
+1 12230 5 12839 4 6
+1 13221 3 14306 1 9
+1 14496 2 15808 6 6
+1 15845 4 16320 3 5
+1 16326 3 16961 2 5
+1 17156 5 18051 3 10
+
+statement ok
+DROP TABLE mr_bench_q35;

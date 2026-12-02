@@ -1,0 +1,92 @@
+# D19: Nullable TIME navigation with independently varying intraday values
+# CASE_ID: BM-DIAG-D19
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: temporal-types
+# BENCHMARK_TIER: portable
+# DIAGNOSTIC_TARGET: temporal-time-mapping
+# DIAGNOSTIC_CONTROL: accumulator-backend
+# Formatting and parsing happen in setup, outside the measured query.
+
+statement ok
+DROP TABLE IF EXISTS mr_bench_q36;
+
+statement ok
+CREATE TABLE mr_bench_q36 AS
+WITH words AS (
+    SELECT l_suppkey, l_orderkey, l_linenumber,
+           CASE WHEN (l_partkey + l_linenumber) % 17 = 0 THEN CAST(NULL AS BIGINT)
+                ELSE (l_partkey * 1000000007 + l_orderkey * 1009 + l_linenumber * 9176) % 86400000 * 1000000
+           END AS time_part_word,
+           CASE WHEN (l_orderkey + l_linenumber) % 19 = 0 THEN CAST(NULL AS BIGINT)
+                ELSE (l_orderkey * 1000000007 + l_partkey * 1009 + l_linenumber * 37) % 86400000 * 1000000
+           END AS time_order_word
+    FROM lineitem
+),
+parts AS (
+    SELECT l_suppkey, l_orderkey, l_linenumber, time_part_word, time_order_word,
+           CAST(FLOOR(time_part_word / 3600000000000) AS BIGINT) AS tp_h,
+           CAST(FLOOR(time_part_word % 3600000000000 / 60000000000) AS BIGINT) AS tp_m,
+           CAST(FLOOR(time_part_word % 60000000000 / 1000000000) AS BIGINT) AS tp_s,
+           CAST(FLOOR(time_part_word % 1000000000 / 1000000) AS BIGINT) AS tp_ms,
+           CAST(FLOOR(time_order_word / 3600000000000) AS BIGINT) AS to_h,
+           CAST(FLOOR(time_order_word % 3600000000000 / 60000000000) AS BIGINT) AS to_m,
+           CAST(FLOOR(time_order_word % 60000000000 / 1000000000) AS BIGINT) AS to_s,
+           CAST(FLOOR(time_order_word % 1000000000 / 1000000) AS BIGINT) AS to_ms
+    FROM words
+)
+SELECT l_suppkey, l_orderkey, l_linenumber, time_part_word, time_order_word,
+       CAST(LPAD(CAST(tp_h AS VARCHAR), 2, '0') || ':' ||
+            LPAD(CAST(tp_m AS VARCHAR), 2, '0') || ':' ||
+            LPAD(CAST(tp_s AS VARCHAR), 2, '0') || '.' ||
+            LPAD(CAST(tp_ms AS VARCHAR), 3, '0') AS TIME) AS time_part,
+       CAST(LPAD(CAST(to_h AS VARCHAR), 2, '0') || ':' ||
+            LPAD(CAST(to_m AS VARCHAR), 2, '0') || ':' ||
+            LPAD(CAST(to_s AS VARCHAR), 2, '0') || '.' ||
+            LPAD(CAST(to_ms AS VARCHAR), 3, '0') AS TIME) AS time_order
+FROM parts;
+
+query IIIIII
+SELECT supplier, first_order, first_line, last_order, last_line, matched_rows
+FROM mr_bench_q36 MATCH_RECOGNIZE (
+    PARTITION BY l_suppkey ORDER BY l_orderkey, l_linenumber
+    MEASURES FIRST(l_suppkey) AS supplier,
+        FIRST(A.l_orderkey) AS first_order,
+        FIRST(A.l_linenumber) AS first_line,
+        LAST(B.l_orderkey) AS last_order,
+        LAST(B.l_linenumber) AS last_line,
+        COUNT(*) AS matched_rows
+    ONE ROW PER MATCH PATTERN (A{4} B{1,6})
+    DEFINE A AS TRUE,
+        B AS (time_part IS NULL OR FIRST(A.time_part) IS NULL
+                OR time_part >= FIRST(A.time_part))
+            AND (time_order IS NULL OR LAST(A.time_order) IS NULL
+                OR time_order <= LAST(A.time_order))
+            AND (time_part IS NULL OR PREV(A.time_part, 2) IS NULL
+                OR time_part <= PREV(A.time_part, 2))
+)
+ORDER BY supplier, first_order, first_line
+LIMIT 20
+----
+1 547 3 871 4 5
+1 962 5 2016 1 5
+1 2050 4 2342 3 5
+1 5543 5 5954 5 5
+1 6307 1 6502 6 5
+1 6913 2 7236 1 5
+1 8545 5 8737 3 5
+1 11106 1 12032 2 7
+1 12193 2 12672 1 5
+1 12961 3 13602 2 7
+1 14304 3 15073 2 5
+1 15648 6 16196 1 6
+1 16320 3 16613 2 5
+1 17953 7 18083 1 5
+1 18663 6 19010 1 5
+1 19238 4 19616 7 5
+1 20098 1 21219 1 5
+1 21283 4 21926 3 7
+1 22852 2 23431 1 8
+1 25319 1 25767 2 5
+
+statement ok
+DROP TABLE mr_bench_q36;

@@ -1,0 +1,40 @@
+# CASE_ID: RW-INT-015
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CLASSIFIER() AS cls,
+      MATCH_NUMBER() AS match_no,
+      PREV(A.price, 1, 0) AS prev_a_price,
+      NEXT(B.price, 1, NULL) AS next_b_price
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price >= 80,
+      B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  cls := CLASSIFIER()
+  match_no := MATCH_NUMBER()
+  prev_a_price := PREV(A.price, 1, 0)
+  next_b_price := NEXT(B.price, 1, NULL)
+DEFINE
+  A := price >= 80
+  B := price > 100

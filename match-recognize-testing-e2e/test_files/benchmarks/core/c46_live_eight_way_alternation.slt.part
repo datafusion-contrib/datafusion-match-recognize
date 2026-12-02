@@ -1,0 +1,50 @@
+# C46: Live 8-way overlapping priority-sensitive alternation on 6M lineitem
+# CASE_ID: BM-CORE-C46
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: patterns-pruning-motifs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIIIIIII
+WITH matches AS (
+    SELECT c1, c2, c3, c4, c5, c6, c7, c8
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A1.l_orderkey) AS c1,
+            COUNT(A2.l_orderkey) AS c2,
+            COUNT(A3.l_orderkey) AS c3,
+            COUNT(A4.l_orderkey) AS c4,
+            COUNT(A5.l_orderkey) AS c5,
+            COUNT(A6.l_orderkey) AS c6,
+            COUNT(A7.l_orderkey) AS c7,
+            COUNT(A8.l_orderkey) AS c8
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN ((A1 | A2 | A3 | A4 | A5 | A6 | A7 | A8){3,5})
+        DEFINE
+            A1 AS l_quantity >= 44 AND l_discount >= 0.07,
+            A2 AS l_quantity >= 40 AND l_returnflag = 'R',
+            A3 AS l_discount >= 0.08 AND l_tax >= 0.05,
+            A4 AS l_shipmode = 'AIR' AND l_quantity >= 25,
+            A5 AS l_shipmode = 'RAIL' AND l_quantity >= 20,
+            A6 AS l_extendedprice >= 60000,
+            A7 AS l_tax = 0.08,
+            A8 AS l_quantity <= 6
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(c1) AS s1,
+    SUM(c2) AS s2,
+    SUM(c3) AS s3,
+    SUM(c4) AS s4,
+    SUM(c5) AS s5,
+    SUM(c6) AS s6,
+    SUM(c7) AS s7,
+    SUM(c8) AS s8
+FROM matches
+----
+4477 1673 1407 3307 1722 2132 2150 1795 3029

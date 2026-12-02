@@ -1,0 +1,39 @@
+# CASE_ID: RW-RPM-008
+SELECT
+  *
+FROM
+  synthetic_rows_per_match_rewrite MATCH_RECOGNIZE(
+    PARTITION BY
+      part
+    ORDER BY
+      ord
+    MEASURES CLASSIFIER() AS cls,
+      MATCH_NUMBER() AS match_no,
+      MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (A B +)
+    DEFINE A AS metric >= 10,
+      B AS PREV(B.metric) IS NULL
+      OR metric <= PREV(B.metric)
+  )
+----
+PARTITION BY
+  part
+ORDER BY
+  ord ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH OMIT EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  cls := CLASSIFIER()
+  match_no := MATCH_NUMBER()
+  seq_no := MATCH_SEQUENCE_NUMBER()
+DEFINE
+  A := metric >= 10
+  B := (PREV(B.metric) IS NULL OR (metric <= PREV(B.metric)))

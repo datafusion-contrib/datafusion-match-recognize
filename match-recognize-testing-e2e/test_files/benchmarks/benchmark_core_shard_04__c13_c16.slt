@@ -1,0 +1,6 @@
+# Core benchmark test shard 04 (output-modes)
+
+include core/c13_wide_join_all_rows_bandwidth.slt.part
+include core/c14_all_rows_offset_and_compound_nav.slt.part
+include core/c15_all_rows_exclusion_skip_first.slt.part
+include core/c16_all_rows_show_empty.slt.part

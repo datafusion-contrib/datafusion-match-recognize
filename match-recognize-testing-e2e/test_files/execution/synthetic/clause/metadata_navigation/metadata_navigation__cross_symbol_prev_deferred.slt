@@ -1,0 +1,65 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Other-symbol PREV remains physical when managed aggregates are disabled.
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = true;
+
+# CASE_ID: EXS-META-031
+# A target before the match remains available with managed aggregates disabled.
+query ITII
+WITH t(id, v) AS (VALUES (1, 10), (2, 20), (3, 30), (4, 40))
+SELECT id, cls, mn, pa FROM t
+MATCH_RECOGNIZE (ORDER BY id
+ MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls, PREV(A.v) AS pa
+ ALL ROWS PER MATCH PATTERN (A B)
+ DEFINE A AS v = 30, B AS PREV(A.v) = 20)
+ORDER BY id;
+----
+3 A 1 20
+4 B 1 20
+
+# CASE_ID: EXS-META-032
+# Disabling managed aggregates preserves the SQL partition boundary.
+query IITI
+WITH t(p, id, v) AS (VALUES (1, 1, 10), (1, 2, 20), (2, 3, 30), (2, 4, 40),
+ (2, 5, 50))
+SELECT p, id, cls, mn FROM t
+MATCH_RECOGNIZE (PARTITION BY p ORDER BY id
+ MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (A B)
+ DEFINE A AS v = 40, B AS PREV(A.v) = 30 AND PREV(A.v, 2) IS NULL)
+ORDER BY p, id;
+----
+2 4 A 1
+2 5 B 1
+
+# CASE_ID: EXS-META-033
+# The in-match physical target agrees with the default execution route.
+query ITII
+WITH t(id, v) AS (VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50))
+SELECT id, cls, mn, pa FROM t
+MATCH_RECOGNIZE (ORDER BY id
+ MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls, PREV(A.v) AS pa
+ ALL ROWS PER MATCH PATTERN (A C A C B)
+ DEFINE A AS v IN (10, 30), C AS v IN (20, 40), B AS PREV(A.v) = 20)
+ORDER BY id;
+----
+1 A 1 NULL
+2 C 1 NULL
+3 A 1 20
+4 C 1 20
+5 B 1 20
+
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = false;

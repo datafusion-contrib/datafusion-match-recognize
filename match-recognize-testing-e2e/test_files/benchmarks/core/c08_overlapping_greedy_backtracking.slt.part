@@ -1,0 +1,41 @@
+# C08: Heavily overlapping non-disjoint predicates forcing greedy NFA backtracking
+# CASE_ID: BM-CORE-C08
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: pattern-algebra
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+query IIIIR
+WITH ord AS (
+    SELECT o_custkey, o_orderdate, o_orderkey, o_orderstatus, CAST(o_totalprice AS DOUBLE) AS p
+    FROM orders
+),
+matches AS (
+    SELECT a_cnt, b_cnt, c_p, total_len
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            COUNT(A.p) AS a_cnt,
+            COUNT(B.p) AS b_cnt,
+            LAST(C.p) AS c_p,
+            COUNT(*) AS total_len
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A+ B+ C)
+        DEFINE
+            A AS p >= 50000.0,
+            B AS p >= 100000.0 AND p <= 250000.0,
+            C AS p >= 180000.0 AND o_orderstatus = 'F'
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(a_cnt) AS sum_a,
+    SUM(b_cnt) AS sum_b,
+    SUM(total_len) AS tot_len,
+    ROUND(SUM(c_p), 2) AS sum_c
+FROM matches
+----
+511 1616 511 2638 123151810.88

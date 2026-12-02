@@ -1,0 +1,46 @@
+# Q11: Unfiltered NULL partition keys, NULLS LAST ordering, and three-valued NULL logic
+# CASE_ID: BM-TPCDS-Q11
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-exprs-nulls
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: store_sales | ss_customer_sk; ss_sold_date_sk ASC NULLS LAST, ss_ticket_number ASC, ss_item_sk ASC
+
+query TIIIRI
+WITH ss AS (
+    SELECT ss_customer_sk, ss_sold_date_sk, ss_ticket_number, ss_item_sk, ss_net_profit
+    FROM store_sales
+),
+matches AS (
+    SELECT ss_customer_sk, all_cnt, non_null_cnt, sum_prof, first_prof, last_prof
+    FROM ss
+    MATCH_RECOGNIZE (
+        PARTITION BY ss_customer_sk
+        ORDER BY ss_sold_date_sk NULLS LAST, ss_ticket_number, ss_item_sk
+        MEASURES
+            COUNT(*) AS all_cnt,
+            COUNT(ss_net_profit) AS non_null_cnt,
+            SUM(ss_net_profit) AS sum_prof,
+            FIRST(ss_net_profit) AS first_prof,
+            LAST(ss_net_profit) AS last_prof
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (UNK+ POS+ NEG?)
+        DEFINE
+            UNK AS ss_net_profit IS NULL,
+            POS AS ss_net_profit > 0.00,
+            NEG AS ss_net_profit < 0.00
+    )
+)
+SELECT
+    CASE WHEN ss_customer_sk IS NULL THEN 'NULL_CUST' ELSE 'KNOWN_CUST' END AS cust_kind,
+    COUNT(*) AS match_cnt,
+    SUM(all_cnt) AS sum_all,
+    SUM(non_null_cnt) AS sum_non_null,
+    SUM(COALESCE(sum_prof, 0)) AS tot_prof,
+    COUNT(first_prof) AS non_null_first
+FROM matches
+GROUP BY CASE WHEN ss_customer_sk IS NULL THEN 'NULL_CUST' ELSE 'KNOWN_CUST' END
+ORDER BY cust_kind
+----
+KNOWN_CUST 9584 30128 20195 -839923.9 0
+NULL_CUST 8412 30108 13316 2917802.03 0

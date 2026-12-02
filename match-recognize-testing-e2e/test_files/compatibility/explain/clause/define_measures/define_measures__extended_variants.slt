@@ -1,0 +1,6 @@
+# CASE_ID: TCP-DEFMEA-008
+# Formatting smoke: Format mixed candidate predicates and aggregate measures.
+# QUERY_FROM_CASE: TCX-DEFMEA-008
+# QUERY_FROM_FILE: compatibility/execution/clause/define_measures/define_measures__extended_variants__tcx_defmea_007_tcx_defmea_008.slt
+statement ok
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;

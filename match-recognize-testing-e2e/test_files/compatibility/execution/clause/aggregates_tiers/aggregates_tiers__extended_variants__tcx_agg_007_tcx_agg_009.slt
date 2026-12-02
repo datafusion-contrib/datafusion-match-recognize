@@ -1,0 +1,54 @@
+# CASE_ID: TCX-AGG-009
+# CORR in ONE ROW PER MATCH should return the same result in DataFusion and Trino.
+query TIRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    corr_val,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        CORR(A.l_discount, A.l_tax) AS corr_val,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A{5})
+    DEFINE
+        A AS l_discount >= 0
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 0.43 1742
+TRUCK 59971 0 1741
+TRUCK 59938 0.34 1740
+TRUCK 59876 0.74 1739
+TRUCK 59846 -0.35 1738
+TRUCK 59841 0.35 1737
+TRUCK 59813 -0.82 1736
+TRUCK 59776 -0.8 1735
+TRUCK 59719 0.4 1734
+MAIL 59873 -0.09 1733
+TRUCK 59713 0.25 1733
+MAIL 59843 0.52 1732
+TRUCK 59685 -0.66 1732
+MAIL 59814 0.23 1731
+TRUCK 59649 0.76 1731
+MAIL 59777 0.5 1730
+TRUCK 59617 0.83 1730
+MAIL 59744 0.93 1729
+TRUCK 59558 0.13 1729
+FOB 59943 -0.12 1728

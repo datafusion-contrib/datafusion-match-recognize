@@ -1,0 +1,233 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
+
+# B buckets include a duplicate within one run and a NULL in another.
+statement ok
+CREATE TABLE synthetic_define_match_aware_matrix AS
+SELECT
+    part,
+    ord,
+    phase,
+    CASE
+        WHEN part = 1 AND ord = 3 THEN CAST(1 AS INT)
+        WHEN part = 1 AND ord = 6 THEN CAST(NULL AS INT)
+        ELSE bucket
+    END AS bucket
+FROM synthetic_agg_match_aware_matrix;
+
+# CASE_ID: EXS-DEF-060
+# B checks COUNT(DISTINCT B.bucket) while matching A B+ C.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_define_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND COUNT(DISTINCT B.bucket) <= 1,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+1 2 5 7 3
+2 1 1 3 3
+3 1 6 8 3
+
+# CASE_ID: EXS-DEF-061
+# B checks COUNT(DISTINCT B.bucket) while matching A B{1,2} C.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_define_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B{1,2} C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND COUNT(DISTINCT B.bucket) <= 1,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+1 2 5 7 3
+2 1 1 3 3
+3 1 6 8 3
+
+# CASE_ID: EXS-DEF-062
+# B checks COUNT(DISTINCT B.bucket) while matching A B{2} C.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_define_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A B{2} C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND COUNT(DISTINCT B.bucket) <= 1,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+
+# CASE_ID: EXS-DEF-063
+# The optional B is eligible only when its bucket is NULL.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_define_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B? C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND COUNT(DISTINCT B.bucket) = 0,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 5 7 3
+2 1 8 9 2
+
+# CASE_ID: EXS-DEF-064
+# B checks COUNT(DISTINCT B.bucket) while matching A B* C, including zero B rows.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_define_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A B* C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND COUNT(DISTINCT B.bucket) <= 1,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+1 2 5 7 3
+2 1 1 3 3
+2 2 8 9 2
+3 1 6 8 3
+
+# CASE_ID: EXS-DEF-065
+# Part 3 keeps all three B rows with only two distinct buckets, while part 4
+# rejects a third distinct bucket.
+query IIIII
+WITH input_rows(part, ord, phase, bucket) AS (
+    SELECT part, ord, phase, bucket FROM synthetic_define_match_aware_matrix
+    UNION ALL
+    VALUES
+        (4, 1, 'A', 1),
+        (4, 2, 'B', 1),
+        (4, 3, 'B', 2),
+        (4, 4, 'B', 3),
+        (4, 5, 'C', 3)
+)
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM input_rows
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B{1,3} C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND COUNT(DISTINCT B.bucket) <= 2,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+1 2 5 7 3
+1 3 8 11 4
+2 1 1 3 3
+2 2 4 7 4
+3 1 1 5 5
+3 2 6 8 3

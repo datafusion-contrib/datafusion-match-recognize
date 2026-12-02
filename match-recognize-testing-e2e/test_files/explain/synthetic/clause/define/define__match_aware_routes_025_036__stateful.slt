@@ -1,0 +1,104 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Plan aggregate DEFINE conditions with classifier or match-number predicates.
+include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
+
+# CASE_ID: XPS-DEF-027
+# QUERY_LOCAL: Pin the Incremental evaluator for a running sum with CLASSIFIER().
+query TT
+EXPLAIN SELECT part, match_no
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND SUM(B.qty) >= 3 AND CLASSIFIER() IS NOT NULL,
+        C AS phase = 'C'
+);
+----
+logical_plan
+01)Projection: synthetic_agg_match_aware_matrix.part, __mr_match_number AS match_no
+02)--MatchRecognize: partition_by=[synthetic_agg_match_aware_matrix.part] order_by=[synthetic_agg_match_aware_matrix.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_agg_match_aware_matrix.phase = Utf8("A"), C: synthetic_agg_match_aware_matrix.phase = Utf8("C")] static_extractions=[__mr_static_predicate_and_0 (and_bool): synthetic_agg_match_aware_matrix.phase = Utf8("B")] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(3)] managed_aggregates=[__mr_managed_agg_0: sum(CAST(synthetic_agg_match_aware_matrix.qty AS Int64))] output={passthrough_columns=[synthetic_agg_match_aware_matrix.part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+03)----Projection: synthetic_agg_match_aware_matrix.part, synthetic_agg_match_aware_matrix.ord, synthetic_agg_match_aware_matrix.qty, Int64(NULL) AS __mr_managed_agg_0, synthetic_agg_match_aware_matrix.phase = Utf8View("B") AS __mr_static_predicate_and_0, synthetic_agg_match_aware_matrix.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_agg_match_aware_matrix.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
+04)------TableScan: synthetic_agg_match_aware_matrix projection=[part, ord, phase, qty]
+physical_plan
+01)ProjectionExec: expr=[part@0 as part, __mr_match_number@1 as match_no]
+02)--MatchRecognizePatternExec: pattern=[A B++ C], input_mode=HashGrouped, defines=[A: Static, B: Incremental{vm:direct-expr} [__mr_static_predicate_and_0@4 AND __mr_managed_agg_0@8 >= 3] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_0=synthetic_agg_match_aware_matrix.phase = Utf8("B")), C: Static], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=sum(CAST(synthetic_agg_match_aware_matrix.qty AS Int64))@B:Registers[Compact]], register_writers=[B[Add r0 <- value[0], count r1 if value[0] is valid]] output={passthrough_columns=[part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+03)----HashGroupedOrderExec: partition=[part@0], order=[ord@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x7, rows>=3]
+04)------ProjectionExec: expr=[part@0 as part, ord@1 as ord, qty@3 as qty, phase@2 as phase]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-028
+# QUERY_LOCAL: Pin the Incremental evaluator for a filtered sum with CLASSIFIER().
+query TT
+EXPLAIN SELECT part, match_no
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND SUM(B.qty) FILTER (WHERE B.flag) >= 4 AND CLASSIFIER() IS NOT NULL,
+        C AS phase = 'C'
+);
+----
+logical_plan
+01)Projection: synthetic_agg_match_aware_matrix.part, __mr_match_number AS match_no
+02)--MatchRecognize: partition_by=[synthetic_agg_match_aware_matrix.part] order_by=[synthetic_agg_match_aware_matrix.ord ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_agg_match_aware_matrix.phase = Utf8("A"), C: synthetic_agg_match_aware_matrix.phase = Utf8("C")] static_extractions=[__mr_static_predicate_and_0 (and_bool): synthetic_agg_match_aware_matrix.phase = Utf8("B")] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(4)] managed_aggregates=[__mr_managed_agg_0: sum(__mr_expr_0)] output={passthrough_columns=[synthetic_agg_match_aware_matrix.part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+03)----Projection: synthetic_agg_match_aware_matrix.part, synthetic_agg_match_aware_matrix.ord, CAST(CASE WHEN synthetic_agg_match_aware_matrix.flag THEN synthetic_agg_match_aware_matrix.qty END AS Int64) AS __mr_expr_0, Int64(NULL) AS __mr_managed_agg_0, synthetic_agg_match_aware_matrix.phase = Utf8View("B") AS __mr_static_predicate_and_0, synthetic_agg_match_aware_matrix.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_agg_match_aware_matrix.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
+04)------TableScan: synthetic_agg_match_aware_matrix projection=[part, ord, phase, qty, flag]
+physical_plan
+01)ProjectionExec: expr=[part@0 as part, __mr_match_number@1 as match_no]
+02)--MatchRecognizePatternExec: pattern=[A B++ C], input_mode=HashGrouped, defines=[A: Static, B: Incremental{vm:direct-expr} [__mr_static_predicate_and_0@4 AND __mr_managed_agg_0@8 >= 4] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_0=synthetic_agg_match_aware_matrix.phase = Utf8("B")), C: Static], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=sum(__mr_expr_0)@B:Registers[Compact]], register_writers=[B[Add r0 <- value[0], count r1 if value[0] is valid]] output={passthrough_columns=[part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+03)----HashGroupedOrderExec: partition=[part@0], order=[ord@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x7, rows>=3]
+04)------ProjectionExec: expr=[part@0 as part, ord@1 as ord, CAST(CASE WHEN flag@4 THEN qty@3 END AS Int64) as __mr_expr_0, phase@2 as phase]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-034
+# QUERY_LOCAL: Pin the Incremental evaluator for a running sum with match metadata.
+query TT
+EXPLAIN SELECT part, match_no
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B{1,2} C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND SUM(B.qty) >= 2 AND MATCH_NUMBER() IS NOT NULL,
+        C AS phase = 'C'
+);
+----
+logical_plan
+01)Projection: synthetic_agg_match_aware_matrix.part, __mr_match_number AS match_no
+02)--MatchRecognize: partition_by=[synthetic_agg_match_aware_matrix.part] order_by=[synthetic_agg_match_aware_matrix.ord ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[A B{1,2} C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_agg_match_aware_matrix.phase = Utf8("A"), C: synthetic_agg_match_aware_matrix.phase = Utf8("C")] static_extractions=[__mr_static_predicate_and_0 (and_bool): synthetic_agg_match_aware_matrix.phase = Utf8("B")] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(2) AND __mr_match_number IS NOT NULL] managed_aggregates=[__mr_managed_agg_0: sum(CAST(synthetic_agg_match_aware_matrix.qty AS Int64))] output={passthrough_columns=[synthetic_agg_match_aware_matrix.part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+03)----Projection: synthetic_agg_match_aware_matrix.part, synthetic_agg_match_aware_matrix.ord, synthetic_agg_match_aware_matrix.qty, Int64(NULL) AS __mr_match_number, Int64(NULL) AS __mr_managed_agg_0, synthetic_agg_match_aware_matrix.phase = Utf8View("B") AS __mr_static_predicate_and_0, synthetic_agg_match_aware_matrix.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_agg_match_aware_matrix.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
+04)------TableScan: synthetic_agg_match_aware_matrix projection=[part, ord, phase, qty]
+physical_plan
+01)ProjectionExec: expr=[part@0 as part, __mr_match_number@1 as match_no]
+02)--MatchRecognizePatternExec: pattern=[A B{1,2} C], input_mode=HashGrouped, defines=[A: Static, B: Incremental{vm:direct-expr} [__mr_static_predicate_and_0@4 AND __mr_managed_agg_0@9 >= 2 AND __mr_match_number@8 IS NOT NULL] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_0=synthetic_agg_match_aware_matrix.phase = Utf8("B")), C: Static], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=sum(CAST(synthetic_agg_match_aware_matrix.qty AS Int64))@B:Registers[Compact]], register_writers=[B[Add r0 <- value[0], count r1 if value[0] is valid]] output={passthrough_columns=[part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+03)----HashGroupedOrderExec: partition=[part@0], order=[ord@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x7, rows>=3]
+04)------ProjectionExec: expr=[part@0 as part, ord@1 as ord, qty@3 as qty, phase@2 as phase]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]

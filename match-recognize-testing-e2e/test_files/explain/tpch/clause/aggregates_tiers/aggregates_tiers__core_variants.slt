@@ -1,0 +1,178 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: XPT-AGG-017
+# QUERY_LOCAL: no corresponding execution case exists in tpch aggregates core shard
+# TPCH clause 09 explain: decimal AVG-vs-column comparisons in both operand orders.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    avg_b_discount,
+    c_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        AVG(B.l_discount) AS avg_b_discount,
+        FIRST(C.l_discount) AS c_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS l_discount >= 0,
+        B AS l_discount >= 0,
+        C AS l_tax >= 0
+            AND l_discount >= AVG(B.l_discount)
+            AND AVG(B.l_discount) <= l_discount
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-AGG-018
+# QUERY_LOCAL: no corresponding execution case exists in tpch aggregates core shard
+# TPCH clause 09 explain: decimal navigation arithmetic with nav-on-left literal multiply/divide.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    avg_b_discount,
+    first_a_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        AVG(B.l_discount) AS avg_b_discount,
+        FIRST(A.l_discount) AS first_a_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS l_discount >= 0,
+        B AS l_discount >= 0,
+        C AS l_tax >= 0
+            AND FIRST(A.l_discount) * 0.20 <= AVG(B.l_discount)
+            AND FIRST(A.l_discount) / 5.00 <= AVG(B.l_discount)
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-AGG-019
+# QUERY_LOCAL: no corresponding execution case exists in tpch aggregates core shard
+# TPCH clause 09 explain: the VM compares SUM(expression) with a row expression.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_extendedprice,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    sum_b_net_value,
+    c_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        SUM(B.l_extendedprice * (1 - B.l_discount)) AS sum_b_net_value,
+        FIRST(C.l_discount) AS c_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS l_discount >= 0,
+        B AS l_discount >= 0,
+        C AS l_tax >= 0
+            AND SUM(B.l_extendedprice * (1 - B.l_discount)) > 50000
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+
+# CASE_ID: XPT-AGG-020
+# QUERY_LOCAL: no corresponding execution case exists in tpch aggregates core shard
+# TPCH clause 09 explain: compare two Decimal aggregate results directly.
+statement ok
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    min_b_discount,
+    max_b_discount,
+    sum_b_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        MIN(B.l_discount) AS min_b_discount,
+        MAX(B.l_discount) AS max_b_discount,
+        SUM(B.l_discount) AS sum_b_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS l_discount >= 0,
+        B AS l_discount >= 0,
+        C AS l_tax >= 0
+            AND MAX(B.l_discount) >= MIN(B.l_discount)
+            AND SUM(B.l_discount) >= MAX(B.l_discount)
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;

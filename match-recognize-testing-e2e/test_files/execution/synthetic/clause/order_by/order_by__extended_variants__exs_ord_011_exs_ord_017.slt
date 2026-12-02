@@ -1,0 +1,248 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# These additional rows exercise ties, reverse order, and expressions in ORDER BY.
+statement ok
+CREATE TABLE synthetic_order_by_ext (
+    part INT,
+    ord INT,
+    grp INT,
+    tie INT,
+    price INT,
+    qty INT
+);
+
+statement ok
+INSERT INTO synthetic_order_by_ext VALUES
+    (1, 1, 10, 1, 80, 5),
+    (1, 2, 10, 2, 92, 7),
+    (1, 3, 20, 1, 110, 9),
+    (1, 4, 20, 2, 95, 4),
+    (1, 5, 30, 1, 105, 6),
+    (1, 6, 30, 2, 70, 3),
+    (1, 7, 40, 1, 120, 8),
+    (1, 8, 40, 2, 90, 2),
+    (2, 1, 10, 1, 88, 6),
+    (2, 2, 10, 2, 102, 7),
+    (2, 3, 20, 1, 99, 5),
+    (2, 4, 20, 2, 111, 9),
+    (2, 5, 30, 1, 85, 4),
+    (2, 6, 30, 2, 115, 10);
+
+# CASE_ID: EXS-ORD-011
+# Extended variant 11: multi-key tie-break ordering with unpartitioned HIGH+LOW runs.
+query III
+WITH mr AS (
+    SELECT
+        start_part,
+        stop_part,
+        high_rows
+    FROM synthetic_order_by_ext
+    MATCH_RECOGNIZE (
+        ORDER BY part, grp, tie DESC, ord
+        MEASURES
+            FIRST(HIGH.part) AS start_part,
+            FIRST(LOW.part) AS stop_part,
+            COUNT(HIGH.*) AS high_rows
+        ONE ROW PER MATCH
+        PATTERN (HIGH+ LOW)
+        DEFINE
+            LOW AS price < 100,
+            HIGH AS price >= 100
+    )
+)
+SELECT
+    start_part,
+    stop_part,
+    high_rows
+FROM mr
+ORDER BY start_part, stop_part, high_rows;
+----
+1 1 1
+1 1 1
+1 2 2
+2 2 1
+2 2 1
+
+
+# CASE_ID: EXS-ORD-012
+# Extended variant 12: partitioned reversed group ordering with LOW+HIGH runs.
+query IIII
+WITH mr AS (
+    SELECT
+        part,
+        start_grp,
+        end_grp,
+        low_rows
+    FROM synthetic_order_by_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY grp DESC, tie ASC, ord DESC
+        MEASURES
+            FIRST(LOW.grp) AS start_grp,
+            FIRST(HIGH.grp) AS end_grp,
+            COUNT(LOW.*) AS low_rows
+        ONE ROW PER MATCH
+        PATTERN (LOW+ HIGH)
+        DEFINE
+            HIGH AS price >= 100,
+            LOW AS price < 100
+    )
+)
+SELECT
+    part,
+    start_grp,
+    end_grp,
+    low_rows
+FROM mr
+ORDER BY part, start_grp DESC, end_grp DESC, low_rows;
+----
+1 40 30 1
+1 30 20 1
+2 30 30 1
+2 20 20 1
+2 10 10 1
+
+# CASE_ID: EXS-ORD-013
+# Ascending input order determines the captured labels and row numbers within each partition.
+query IIIIT
+SELECT part, ord, match_no, seq_no, cls
+FROM synthetic_order_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    PATTERN (LOW+ HIGH)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+ORDER BY part, ord;
+----
+1 1 1 1 LOW
+1 2 1 2 LOW
+1 3 1 3 HIGH
+1 4 2 1 LOW
+1 5 2 2 HIGH
+1 6 3 1 LOW
+1 7 3 2 HIGH
+2 1 1 1 LOW
+2 2 1 2 HIGH
+2 3 2 1 LOW
+2 4 2 2 HIGH
+2 5 3 1 LOW
+2 6 3 2 HIGH
+
+# CASE_ID: EXS-ORD-014
+# Descending part order assigns match numbers across the entire input.
+query IIIII
+SELECT match_no, low_part, high_part, low_ord, high_ord
+FROM synthetic_order_by_ext
+MATCH_RECOGNIZE (
+    ORDER BY part DESC, ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(LOW.part) AS low_part,
+        FIRST(HIGH.part) AS high_part,
+        FIRST(LOW.ord) AS low_ord,
+        FIRST(HIGH.ord) AS high_ord
+    ONE ROW PER MATCH
+    PATTERN (LOW+ HIGH)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+ORDER BY match_no;
+----
+1 2 2 1 2
+2 2 2 3 4
+3 2 2 5 6
+4 1 1 1 3
+5 1 1 4 5
+6 1 1 6 7
+
+# CASE_ID: EXS-ORD-015
+# Tie-first input order selects the two LOW rows and the following HIGH row.
+query IIII
+SELECT part, first_low_ord, last_low_ord, high_ord
+FROM synthetic_order_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY tie DESC, ord
+    MEASURES
+        FIRST(LOW.ord) AS first_low_ord,
+        LAST(LOW.ord) AS last_low_ord,
+        FIRST(HIGH.ord) AS high_ord
+    ONE ROW PER MATCH
+    PATTERN (LOW{2} HIGH)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+ORDER BY part, first_low_ord;
+----
+1 8 1 3
+
+# CASE_ID: EXS-ORD-016
+# Group order and descending ord select the HIGH LOW HIGH rows.
+query IIII
+SELECT part, first_high_ord, low_ord, last_high_ord
+FROM synthetic_order_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY grp, ord DESC
+    MEASURES
+        FIRST(HIGH.ord) AS first_high_ord,
+        FIRST(LOW.ord) AS low_ord,
+        LAST(HIGH.ord) AS last_high_ord
+    ONE ROW PER MATCH
+    PATTERN (HIGH LOW HIGH)
+    DEFINE
+        HIGH AS price >= 100,
+        LOW AS price < 100
+)
+ORDER BY part, first_high_ord;
+----
+1 3 6 5
+2 2 1 4
+
+# CASE_ID: EXS-ORD-017
+# Extended variant 17: ORDER BY accepts expressions, as DataFusion window ORDER BY does.
+query IIII
+SELECT
+    part,
+    first_low_ord,
+    first_high_ord,
+    low_rows
+FROM synthetic_order_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY (ord % 2) DESC, ord
+    MEASURES
+        FIRST(LOW.ord) AS first_low_ord,
+        FIRST(HIGH.ord) AS first_high_ord,
+        COUNT(LOW.*) AS low_rows
+    ONE ROW PER MATCH
+    PATTERN (LOW+ HIGH)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+ORDER BY part;
+----
+1 1 3 1
+2 1 2 3

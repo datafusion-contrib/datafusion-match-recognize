@@ -1,0 +1,36 @@
+# CASE_ID: RW-PART-013
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company,
+      region
+    ORDER BY
+      price_date
+    MEASURES A.price AS a_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price > FIRST_VALUE(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+      B AS price > 100
+  )
+----
+PARTITION BY
+  company
+  region
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  a_price := A.price
+DEFINE
+  A := (price > FIRST_VALUE(price) OVER (PARTITION BY company, region ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+  B := price > 100

@@ -1,0 +1,103 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Exact results for the public Static DEFINE query recipes.
+
+# CASE_ID: EXS-SMK-DOC-002
+# Reconnected calls as one logical session.
+statement ok
+CREATE TABLE call_events (
+    caller VARCHAR,
+    callee VARCHAR,
+    second_num INT
+);
+
+statement ok
+INSERT INTO call_events VALUES
+    ('alice', 'bob', 0),
+    ('alice', 'bob', 30),
+    ('alice', 'bob', 75),
+    ('alice', 'bob', 200),
+    ('alice', 'bob', 230),
+    ('carol', 'dave', 10),
+    ('carol', 'dave', 100);
+
+query TTIIII
+SELECT caller, callee, session_no, start_ts, end_ts, restart_count
+FROM call_events
+MATCH_RECOGNIZE (
+    PARTITION BY caller, callee
+    ORDER BY second_num
+    MEASURES
+        MATCH_NUMBER() AS session_no,
+        FIRST(CALL.second_num) AS start_ts,
+        LAST(second_num) AS end_ts,
+        COUNT(RESTART.*) AS restart_count
+    ONE ROW PER MATCH
+    PATTERN (CALL RESTART+)
+    DEFINE
+        CALL AS TRUE,
+        RESTART AS second_num - PREV(second_num) < 60
+)
+ORDER BY caller, callee, session_no;
+----
+alice bob 1 0 75 2
+alice bob 2 200 230 1
+
+# CASE_ID: EXS-SMK-DOC-004
+# Consecutive alert breaches.
+statement ok
+CREATE TABLE recipe_temperature_events (
+    machine_id VARCHAR,
+    ts INT,
+    temperature INT
+);
+
+statement ok
+INSERT INTO recipe_temperature_events VALUES
+    ('boiler-1', 1, 7),
+    ('boiler-1', 2, -1),
+    ('boiler-1', 3, -3),
+    ('boiler-1', 4, 2),
+    ('boiler-1', 5, -2),
+    ('boiler-1', 6, -4),
+    ('boiler-1', 7, -6),
+    ('boiler-1', 8, 1),
+    ('compressor-2', 1, 3),
+    ('compressor-2', 2, -1),
+    ('compressor-2', 3, 1),
+    ('compressor-2', 4, -2),
+    ('compressor-2', 5, -5),
+    ('compressor-2', 6, -1),
+    ('compressor-2', 7, 2);
+
+query TIII
+SELECT machine_id, first_ts, last_ts, breach_count
+FROM recipe_temperature_events
+MATCH_RECOGNIZE (
+    PARTITION BY machine_id
+    ORDER BY ts
+    MEASURES
+        FIRST(COLD.ts) AS first_ts,
+        LAST(COLD.ts) AS last_ts,
+        COUNT(COLD.*) AS breach_count
+    ONE ROW PER MATCH
+    PATTERN (COLD{2,})
+    DEFINE
+        COLD AS temperature < 0
+)
+ORDER BY machine_id, first_ts;
+----
+boiler-1 2 3 2
+boiler-1 5 7 3
+compressor-2 4 6 3

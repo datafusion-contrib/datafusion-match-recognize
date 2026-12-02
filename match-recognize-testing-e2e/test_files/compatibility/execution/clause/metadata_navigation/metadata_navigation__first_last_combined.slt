@@ -1,0 +1,315 @@
+# =============================================================================
+# 6.3 FIRST and LAST Functions
+# =============================================================================
+
+# Test 6.3.1: FIRST returns first row value
+# CASE_ID: TCX-META-FIRST-LAST-COMBINED-001
+
+query IIIRR
+SELECT m_orderkey, m_first_line, m_curr_line, m_first_qty, m_curr_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        l_linenumber AS m_curr_line,
+        FIRST(l_quantity) AS m_first_qty,
+        l_quantity AS m_curr_qty
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_discount < 0.07
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 1 1 17 17
+2 1 1 38 38
+3 1 1 45 45
+3 3 3 27 27
+3 3 4 27 2
+3 3 5 27 28
+4 1 1 30 30
+5 1 1 15 15
+7 4 4 28 28
+7 6 6 35 35
+7 6 7 35 5
+32 1 1 28 28
+32 1 2 28 32
+32 5 5 44 44
+32 5 6 44 6
+
+# Test 6.3.2: LAST updates on every row with ALL ROWS PER MATCH
+# CASE_ID: TCX-META-FIRST-LAST-COMBINED-002
+
+query IIIRR
+SELECT m_orderkey, m_curr_line, m_last_line, m_curr_price, m_last_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_curr_line,
+        LAST(l_linenumber) AS m_last_line,
+        l_extendedprice AS m_curr_price,
+        LAST(l_extendedprice) AS m_last_price
+    ALL ROWS PER MATCH
+    PATTERN (A{4,})
+    DEFINE
+        A AS l_tax BETWEEN 0.02 AND 0.08
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 1 1 24710.35 24710.35
+1 2 2 56688.12 56688.12
+1 3 3 12301.04 12301.04
+1 4 4 25816.56 25816.56
+1 5 5 27389.76 27389.76
+1 6 6 33828.8 33828.8
+7 1 1 20673.84 20673.84
+7 2 2 12190.05 12190.05
+7 3 3 85051.24 85051.24
+7 4 4 42913.64 42913.64
+32 3 3 2684.88 2684.88
+32 4 4 3712.08 3712.08
+32 5 5 77433.4 77433.4
+32 6 6 6102.66 6102.66
+35 2 2 51735.08 51735.08
+
+# Test 6.3.3: FIRST and LAST are computed after each match ends
+# CASE_ID: TCX-META-FIRST-LAST-COMBINED-003
+
+query IIIRRR
+SELECT m_orderkey, m_first_line, m_last_line, m_first_qty, m_last_qty, m_qty_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        LAST(l_linenumber) AS m_last_line,
+        FIRST(l_quantity) AS m_first_qty,
+        LAST(l_quantity) AS m_last_qty,
+        LAST(l_quantity) - FIRST(l_quantity) AS m_qty_change
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_extendedprice > 35000
+)
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 10;
+----
+1 2 2 36 36 0
+2 1 1 38 38 0
+3 1 2 45 49 4
+3 5 6 28 26 -2
+4 1 1 30 30 0
+5 3 3 50 50 0
+6 1 1 37 37 0
+7 3 6 46 35 -11
+32 1 2 28 32 4
+32 5 5 44 44 0
+
+# Test 6.3.4: FIRST and LAST in calculations
+# CASE_ID: TCX-META-FIRST-LAST-COMBINED-004
+
+query IIIRRR
+SELECT m_orderkey, m_first_line, m_count, m_total_change, m_price_range, m_first_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        LAST(l_extendedprice) - FIRST(l_extendedprice) AS m_total_change,
+        MAX(l_extendedprice) - MIN(l_extendedprice) AS m_price_range,
+        FIRST(l_extendedprice) AS m_first_price
+    ONE ROW PER MATCH
+    PATTERN (A{3,})
+    DEFINE
+        A AS l_discount BETWEEN 0.03 AND 0.09
+)
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 10;
+----
+7 4 4 -35540.79 51909.8 42913.64
+32 3 4 3417.78 74748.52 2684.88
+35 2 5 -17902.68 43963.68 51735.08
+37 1 3 -793.21 1305.55 45088.8
+39 1 4 -5258.48 37266.42 40656.88
+67 1 5 25601.36 73713.44 4468.84
+68 3 5 -4446.11 29705.5 57516.1
+69 2 5 -5195.14 72691.53 30177.28
+70 1 3 -10640.33 22530.69 12341.12
+100 3 3 -9558.55 44733.84 62673.16
+
+# =============================================================================
+# 6.4 Combined Navigation Functions
+# =============================================================================
+
+# Test 6.4.1: FIRST, PREV, current, NEXT, LAST together
+# CASE_ID: TCX-META-FIRST-LAST-COMBINED-005
+
+query IIRRRRR
+SELECT m_orderkey, m_linenumber, m_first_price, m_prev_price, m_curr_price, m_next_price, m_last_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        FIRST(l_extendedprice) AS m_first_price,
+        PREV(l_extendedprice, 1) AS m_prev_price,
+        l_extendedprice AS m_curr_price,
+        NEXT(l_extendedprice, 1) AS m_next_price,
+        LAST(l_extendedprice) AS m_last_price
+    ALL ROWS PER MATCH
+    PATTERN (A{5,})
+    DEFINE
+        A AS l_quantity BETWEEN 20 AND 40
+)
+ORDER BY 1, 2, 3, 4, 5, 6, 7
+LIMIT 15;
+----
+129 2 63138.6 42734.92 63138.6 42747.87 63138.6
+129 3 63138.6 63138.6 42747.87 42613.9 42747.87
+129 4 63138.6 42747.87 42613.9 29143.44 42613.9
+129 5 63138.6 42613.9 29143.44 36778.94 29143.44
+129 6 63138.6 29143.44 36778.94 1587.68 36778.94
+676 2 33555.4 12694.59 33555.4 53396.7 33555.4
+676 3 33555.4 33555.4 53396.7 39113.28 53396.7
+676 4 33555.4 53396.7 39113.28 48163.15 39113.28
+676 5 33555.4 39113.28 48163.15 54805.08 48163.15
+676 6 33555.4 48163.15 54805.08 14557.62 54805.08
+2150 1 43674.02 NULL 43674.02 31266.93 43674.02
+2150 2 43674.02 43674.02 31266.93 28102.74 31266.93
+2150 3 43674.02 31266.93 28102.74 56102.67 28102.74
+2150 4 43674.02 28102.74 56102.67 60438.7 56102.67
+2150 5 43674.02 56102.67 60438.7 11568.72 60438.7
+
+# Test 6.4.2: Multiple navigation with different columns
+# CASE_ID: TCX-META-FIRST-LAST-COMBINED-006
+
+query IIRRRRRR
+SELECT m_orderkey, m_linenumber, m_first_qty, m_last_qty, m_prev_price, m_next_price, m_curr_discount, m_avg_tax
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        FIRST(l_quantity) AS m_first_qty,
+        LAST(l_quantity) AS m_last_qty,
+        PREV(l_extendedprice, 1) AS m_prev_price,
+        NEXT(l_extendedprice, 1) AS m_next_price,
+        l_discount AS m_curr_discount,
+        AVG(l_tax) AS m_avg_tax
+    ALL ROWS PER MATCH
+    PATTERN (A{4,})
+    DEFINE
+        A AS l_tax > 0.03
+)
+ORDER BY 1, 2, 3, 4, 5, 6, 7, 8
+LIMIT 15;
+----
+35 2 34 34 21720 7771.4 0.06 0.08
+35 3 34 7 51735.08 43821.25 0.06 0.06
+35 4 34 25 7771.4 37440.8 0.06 0.06
+35 5 34 34 43821.25 33832.4 0.08 0.06
+39 1 44 44 NULL 45964.36 0.09 0.06
+39 2 44 26 40656.88 72664.82 0.08 0.05
+39 3 44 46 45964.36 35398.4 0.06 0.06
+39 4 44 32 72664.82 62201.22 0.07 0.06
+67 1 4 4 NULL 13226.4 0.09 0.04
+67 2 4 12 4468.84 8188.65 0.09 0.04
+67 3 4 5 13226.4 78182.28 0.03 0.05
+67 4 4 44 8188.65 30070.2 0.08 0.06
+67 5 4 23 78182.28 48887.62 0.05 0.06
+67 6 4 29 30070.2 NULL 0.02 0.06
+70 1 8 8 NULL 24231.48 0.03 0.08
+
+# Test 6.4.3: Navigation with aggregates
+# CASE_ID: TCX-META-FIRST-LAST-COMBINED-007
+
+query IIIRRRRR
+SELECT m_orderkey, m_first_line, m_count, m_first_price, m_last_price, m_min_price, m_max_price, m_price_delta
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        FIRST(l_extendedprice) AS m_first_price,
+        LAST(l_extendedprice) AS m_last_price,
+        MIN(l_extendedprice) AS m_min_price,
+        MAX(l_extendedprice) AS m_max_price,
+        LAST(l_extendedprice) - FIRST(l_extendedprice) AS m_price_delta
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_discount > 0.05
+)
+ORDER BY 1, 2, 3, 4, 5, 6, 7, 8
+LIMIT 10;
+----
+1 2 5 56688.12 33828.8 12301.04 56688.12 -22859.32
+3 1 3 42436.8 32029.56 32029.56 53468.31 -10407.24
+3 6 1 39588.12 39588.12 39588.12 39588.12 0
+5 2 2 29672.24 63818.5 29672.24 63818.5 34146.26
+6 1 1 48040.43 48040.43 48040.43 48040.43 0
+7 1 3 20673.84 85051.24 12190.05 85051.24 64377.4
+7 5 2 53979.38 59282.65 53979.38 59282.65 5303.27
+32 3 2 2684.88 3712.08 2684.88 3712.08 1027.2
+33 1 1 46952.91 46952.91 46952.91 46952.91 0
+33 4 1 50853.94 50853.94 50853.94 50853.94 0
+
+# Test 6.4.4: Navigation in complex patterns
+# CASE_ID: TCX-META-FIRST-LAST-COMBINED-008
+
+query IIIRRRR
+SELECT m_orderkey, m_first_line, m_count, m_start_qty, m_mid_qty, m_end_qty, m_total_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        FIRST(l_quantity) AS m_start_qty,
+        PREV(l_quantity, 1) AS m_mid_qty,
+        LAST(l_quantity) AS m_end_qty,
+        LAST(l_quantity) - FIRST(l_quantity) AS m_total_change
+    ONE ROW PER MATCH
+    PATTERN (LOW MID+ HIGH)
+    DEFINE
+        LOW AS l_quantity < 25,
+        MID AS l_quantity BETWEEN 25 AND 40,
+        HIGH AS l_quantity > 40
+)
+ORDER BY 1, 2, 3, 4, 5, 6, 7
+LIMIT 10;
+----
+5 1 3 15 26 50 35
+68 4 4 20 30 41 21
+134 1 4 21 26 47 26
+164 2 4 24 32 43 19
+192 4 3 2 25 45 43
+224 1 3 16 34 41 25
+256 1 3 22 40 45 23
+258 1 3 8 40 45 37
+261 2 3 20 28 49 29
+326 4 3 5 31 41 36
+
+# =============================================================================

@@ -1,0 +1,78 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# These EXPLAIN cases exercise evaluator selection for each DEFINE condition.
+statement ok
+CREATE TABLE synthetic_optimizer_tiers (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT,
+    qty INT,
+    dec_amount DECIMAL(18, 2)
+);
+
+statement ok
+INSERT INTO synthetic_optimizer_tiers VALUES
+    (1, 1, 'A', 100, 1, 100.00),
+    (1, 2, 'B', 108, 2, 108.00),
+    (1, 3, 'B', 112, 1, NULL),
+    (1, 4, 'C', 115, 1, 115.00),
+    (1, 5, 'A', 95, 1, 95.00),
+    (1, 6, 'B', 97, 2, 97.00),
+    (1, 7, 'C', 100, 1, 100.00),
+    (2, 1, 'A', 70, 1, 70.00),
+    (2, 2, 'B', 72, 1, 72.00),
+    (2, 3, 'B', 78, 2, 78.00),
+    (2, 4, 'C', 80, 1, 80.00),
+    (2, 5, 'A', 65, 1, NULL),
+    (2, 6, 'B', NULL, 1, NULL),
+    (2, 7, 'C', 68, 1, 68.00);
+
+# CASE_ID: XPS-OPT-001
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+# Explain core case 1: static-only symbol predicates.
+query TT
+EXPLAIN SELECT
+    part,
+    start_ord,
+    end_ord,
+    match_no
+FROM synthetic_optimizer_tiers
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+logical_plan
+01)Sort: synthetic_optimizer_tiers.part ASC NULLS LAST, match_no ASC NULLS LAST
+02)--Projection: synthetic_optimizer_tiers.part, __mr_count_summary_0 AS start_ord, __mr_count_summary_1 AS end_ord, __mr_match_number AS match_no
+03)----MatchRecognize: partition_by=[synthetic_optimizer_tiers.part] order_by=[synthetic_optimizer_tiers.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_optimizer_tiers.phase = Utf8("A"), B: synthetic_optimizer_tiers.phase = Utf8("B"), C: synthetic_optimizer_tiers.phase = Utf8("C")] selected_summaries=[__mr_count_summary_0: first_value(synthetic_optimizer_tiers.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: first_value(synthetic_optimizer_tiers.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_c) ORDER BY [__mr_match_sequence_number ASC NULLS LAST]] output={passthrough_columns=[synthetic_optimizer_tiers.part], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?]]}
+04)------Projection: synthetic_optimizer_tiers.part, synthetic_optimizer_tiers.ord, synthetic_optimizer_tiers.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_optimizer_tiers.phase = Utf8View("B") IS TRUE AS __mr_symbol_b, synthetic_optimizer_tiers.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
+05)--------TableScan: synthetic_optimizer_tiers projection=[part, ord, phase]
+physical_plan
+01)ProjectionExec: expr=[part@0 as part, __mr_count_summary_0@2 as start_ord, __mr_count_summary_1@3 as end_ord, __mr_match_number@1 as match_no]
+02)--MatchRecognizePatternExec: pattern=[A B++ C], input_mode=HashGrouped, defines=[A: Static, B: Static, C: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.ord):DirectEdge, __mr_count_summary_1=FIRST(C.ord):DirectEdge] output={passthrough_columns=[part], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?]]}
+03)----HashGroupedOrderExec: partition=[part@0], order=[ord@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x7, rows>=3]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]

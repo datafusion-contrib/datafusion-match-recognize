@@ -1,0 +1,53 @@
+# C44: Multi-function string DEFINE (UPPER/TRIM/REPLACE/CONCAT/LIKE) over lineitem JOIN part
+# CASE_ID: BM-CORE-C44
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: nav-temporal-strings
+# BENCHMARK_TIER: portable
+
+query IITTIR
+WITH lp AS (
+    SELECT
+        l.l_partkey,
+        l.l_shipdate,
+        l.l_orderkey,
+        l.l_linenumber,
+        l.l_shipmode,
+        l.l_returnflag,
+        l.l_linestatus,
+        l.l_extendedprice,
+        p.p_container,
+        p.p_brand
+    FROM lineitem l
+    JOIN part p ON l.l_partkey = p.p_partkey
+),
+matches AS (
+    SELECT b_cnt, first_brand, last_mode, sum_price
+    FROM lp
+    MATCH_RECOGNIZE (
+        PARTITION BY l_partkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(MATCH_B.l_orderkey) AS b_cnt,
+            FIRST(MATCH_A.p_brand) AS first_brand,
+            LAST(MATCH_B.l_shipmode) AS last_mode,
+            SUM(l_extendedprice) AS sum_price
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (MATCH_A MATCH_B+)
+        DEFINE
+            MATCH_A AS UPPER(p_container) LIKE '%BOX%'
+                AND REPLACE(p_brand, 'Brand#', 'B') IN ('B11', 'B12', 'B13', 'B21', 'B22', 'B23', 'B31', 'B32'),
+            MATCH_B AS TRIM(l_shipmode) IN ('AIR', 'REG AIR', 'SHIP', 'RAIL')
+                AND CONCAT(l_returnflag, '-', l_linestatus) IN ('R-F', 'A-F', 'N-O')
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(b_cnt) AS tot_b,
+    MIN(first_brand) AS min_brand,
+    MAX(last_mode) AS max_mode,
+    COUNT(DISTINCT first_brand) AS dist_brands,
+    ROUND(SUM(sum_price), 2) AS tot_price
+FROM matches
+----
+505 1078 Brand#11 SHIP 8 55476102.2

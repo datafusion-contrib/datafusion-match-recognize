@@ -1,0 +1,55 @@
+{
+  "input": {
+    "table": "t",
+    "schema": [
+      {"name": "company", "type": "utf8"},
+      {"name": "ts", "type": "i64"},
+      {"name": "price", "type": "i64"},
+      {"name": "flag", "type": "bool"}
+    ]
+  },
+  "extension": {
+    "detail": {
+      "payload": {
+        "schema_version": 0,
+        "required_features": ["match_recognize.extension_v0", "match_recognize.positional_field_refs_v2"],
+        "partition_expressions": [{"kind": "input_field", "index": 0}],
+        "sorts": [
+          {"expr": {"kind": "input_field", "index": 1}, "direction": "asc", "null_ordering": "last"}
+        ],
+        "rows_per_match": "one_row",
+        "after_match_skip": {"kind": "to_first", "symbol": "B"},
+        "pattern": {
+          "kind": "concat",
+          "patterns": [
+            {
+              "kind": "repeat",
+              "pattern": {
+                "kind": "repeat",
+                "pattern": {"kind": "symbol", "name": "A"},
+                "quantifier": "at_most_one"
+              },
+              "quantifier": "one_or_more"
+            },
+            {"kind": "symbol", "name": "B"},
+            {"kind": "symbol", "name": "C"}
+          ]
+        },
+        "symbols": ["A", "B", "C"],
+        "definitions": [
+          {"symbol": "A", "predicate": {"kind": "literal", "value": {"bool": false}}},
+          {"symbol": "B", "predicate": {"kind": "literal", "value": {"bool": true}}},
+          {"symbol": "C", "predicate": {"kind": "literal", "value": {"bool": true}}}
+        ],
+        "measures": [
+          {"name": "b_ts", "expr": {"kind": "pattern_field", "symbol": "B", "input_field": 1}}
+        ],
+        "output_schema": [
+          {"name": "company", "type": "utf8"},
+          {"name": "b_ts", "type": "i64"}
+        ],
+        "output_contract": "derived"
+      }
+    }
+  }
+}

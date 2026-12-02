@@ -1,0 +1,80 @@
+# CASE_ID: RW-DEF-020
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE A AS FIRST_VALUE(price) <= price,
+      B AS NTH_VALUE(price, 2) <= price,
+      C AS LAST_VALUE(price) >= price
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  first_price := A.price
+DEFINE
+  A := (FIRST_VALUE(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) <= price)
+  B := (NTH_VALUE(price, 2) <= price)
+  C := (LAST_VALUE(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) >= price)
+
+# CASE_ID: RW-DEF-022
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE A AS price > 0,
+      B AS price > 0,
+      C AS SUM(
+        B.price
+        ORDER BY
+          volume DESC NULLS LAST,
+          price_date ASC
+      ) >= 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  first_price := A.price
+DEFINE
+  A := price > 0
+  B := price > 0
+  C := (SUM(B.price ORDER BY volume DESC NULLS LAST, price_date ASC NULLS LAST) >= 100)

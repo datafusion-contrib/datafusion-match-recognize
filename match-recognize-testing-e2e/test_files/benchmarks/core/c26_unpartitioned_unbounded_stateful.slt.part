@@ -1,0 +1,53 @@
+# C26: Unpartitioned unbounded stateful scan with running SUM and AVG
+# CASE_ID: BM-CORE-C26
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: ordering-and-streams
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: orders | ; o_orderdate ASC, o_orderkey ASC
+
+query IIIRR
+SELECT
+    first_ok,
+    big_ok,
+    small_cnt,
+    small_sum,
+    big_price
+FROM orders
+MATCH_RECOGNIZE (
+    ORDER BY o_orderdate, o_orderkey
+    MEASURES
+        FIRST(SMALL_O.o_orderkey) AS first_ok,
+        LAST(BIG_O.o_orderkey) AS big_ok,
+        COUNT(SMALL_O.o_orderkey) AS small_cnt,
+        SUM(SMALL_O.o_totalprice) AS small_sum,
+        LAST(BIG_O.o_totalprice) AS big_price
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (SMALL_O+ BIG_O)
+    DEFINE
+        SMALL_O AS o_totalprice < 120000 AND SUM(SMALL_O.o_totalprice) < 400000,
+        BIG_O AS o_totalprice >= 250000 AND o_totalprice > AVG(SMALL_O.o_totalprice) * 3
+)
+ORDER BY first_ok
+LIMIT 20
+----
+38 14790 3 233299.86 270163.54
+97 5381 1 100572.55 309639.39
+98 4583 1 71721.4 325377.79
+324 1856 1 46327.9 267665.56
+355 37348 3 218744.68 262724.27
+389 32037 1 3266.69 281897.32
+480 7553 1 30644.49 287587.6
+513 2208 1 78769.71 346978.53
+545 4672 2 76855.29 303147.86
+576 15077 1 24722.97 273942.93
+609 2050 2 141384.92 289457.13
+673 46823 2 38148.01 277313.92
+674 7267 1 27390 283812.08
+679 13089 2 118255.48 277440.38
+706 2823 1 40836.77 261004.83
+769 31330 2 133636.13 250581.01
+838 38112 2 194546.85 297900.72
+870 2503 1 60182.94 250884.59
+994 48135 3 264974.61 304538.52
+1029 39812 6 287536.99 274696.19

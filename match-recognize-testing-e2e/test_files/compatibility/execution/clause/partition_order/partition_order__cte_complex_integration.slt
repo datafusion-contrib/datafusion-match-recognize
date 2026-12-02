@@ -1,0 +1,315 @@
+# 12.3 MATCH_RECOGNIZE with CTEs
+# =============================================================================
+
+# Test 12.3.1: MATCH_RECOGNIZE in CTE
+# CASE_ID: TCX-PART-CTE-COMPLEX-INTEGRATION-001
+
+query IIIR
+WITH matched AS (
+    SELECT
+        m_custkey,
+        m_orderkey,
+        m_count,
+        m_max_price
+    FROM orders
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderkey
+        MEASURES
+            o_custkey AS m_custkey,
+            FIRST(o_orderkey) AS m_orderkey,
+            COUNT(*) AS m_count,
+            MAX(o_totalprice) AS m_max_price
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS o_orderstatus = 'F'
+    )
+)
+SELECT
+    m_custkey,
+    m_orderkey,
+    m_count,
+    m_max_price
+FROM matched
+WHERE m_count >= 2
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 43879 2 83095.85
+2 6980 2 170842.93
+2 29408 2 154867.09
+4 20386 2 130160.51
+4 36386 2 148782.33
+4 54722 2 208672.53
+5 8260 2 153588.74
+5 52673 2 86070.96
+7 19841 8 353727.96
+7 54855 2 233905.25
+
+# Test 12.3.2: Multiple CTEs with MATCH_RECOGNIZE
+# CASE_ID: TCX-PART-CTE-COMPLEX-INTEGRATION-002
+
+query ITIR
+WITH
+order_patterns AS (
+    SELECT
+        o_custkey,
+        pattern_count,
+        max_spent
+    FROM orders
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderkey
+        MEASURES
+            COUNT(*) AS pattern_count,
+            MAX(o_totalprice) AS max_spent
+        ONE ROW PER MATCH
+        PATTERN (A{2,})
+        DEFINE
+            A AS o_orderstatus = 'O'
+    )
+),
+customer_info AS (
+    SELECT
+        c_custkey,
+        c_name,
+        c_mktsegment
+    FROM customer
+)
+SELECT
+    c.c_custkey,
+    c.c_name,
+    op.pattern_count,
+    op.max_spent
+FROM customer_info c
+JOIN order_patterns op ON c.c_custkey = op.o_custkey
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 Customer#000000001 2 270087.44
+1 Customer#000000001 3 357345.46
+2 Customer#000000002 2 201568.55
+2 Customer#000000002 3 181875.6
+4 Customer#000000004 3 182306.44
+4 Customer#000000004 3 184512.04
+4 Customer#000000004 3 209874.16
+4 Customer#000000004 3 226008.8
+4 Customer#000000004 3 241263.01
+4 Customer#000000004 4 165118.45
+
+# Test 12.3.3: CTE results joined with MATCH_RECOGNIZE
+# CASE_ID: TCX-PART-CTE-COMPLEX-INTEGRATION-003
+
+query ITTIRR
+WITH customer_summary AS (
+    SELECT
+        c_custkey,
+        c_name,
+        c_mktsegment,
+        c_acctbal
+    FROM customer
+    WHERE c_acctbal > 5000
+)
+SELECT
+    cs.c_custkey,
+    cs.c_name,
+    cs.c_mktsegment,
+    m.m_count,
+    m.m_max_price,
+    cs.c_acctbal
+FROM customer_summary cs
+JOIN (
+    SELECT
+        o_custkey,
+        m_count,
+        m_max_price
+    FROM orders
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate
+        MEASURES
+            COUNT(*) AS m_count,
+            MAX(o_totalprice) AS m_max_price
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS o_totalprice > 80000
+    )
+) m ON cs.c_custkey = m.o_custkey
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 10;
+----
+7 Customer#000000007 AUTOMOBILE 1 129328.66 9561.95
+7 Customer#000000007 AUTOMOBILE 1 233905.25 9561.95
+7 Customer#000000007 AUTOMOBILE 1 237595.83 9561.95
+7 Customer#000000007 AUTOMOBILE 17 354885.81 9561.95
+8 Customer#000000008 BUILDING 1 197230.45 6819.74
+8 Customer#000000008 BUILDING 5 238131.74 6819.74
+8 Customer#000000008 BUILDING 6 256717.52 6819.74
+14 Customer#000000014 FURNITURE 3 220655.3 5266.3
+14 Customer#000000014 FURNITURE 7 248409.17 5266.3
+19 Customer#000000019 HOUSEHOLD 1 117804.21 8914.71
+
+# =============================================================================
+# 12.4 Complex Integration Scenarios
+# =============================================================================
+
+# Test 12.4.1: Nested subqueries with MATCH_RECOGNIZE
+# CASE_ID: TCX-PART-CTE-COMPLEX-INTEGRATION-004
+
+query IIRR
+SELECT
+    orderkey,
+    match_count,
+    first_price,
+    price_range
+FROM (
+    SELECT
+        m_orderkey AS orderkey,
+        m_count AS match_count,
+        m_first_price AS first_price,
+        (m_max_price - m_min_price) AS price_range
+    FROM (
+        SELECT
+            m_orderkey,
+            m_count,
+            m_first_price,
+            m_min_price,
+            m_max_price
+        FROM lineitem
+        MATCH_RECOGNIZE (
+            PARTITION BY l_orderkey
+            ORDER BY l_linenumber
+            MEASURES
+                l_orderkey AS m_orderkey,
+                COUNT(*) AS m_count,
+                FIRST(l_extendedprice) AS m_first_price,
+                MIN(l_extendedprice) AS m_min_price,
+                MAX(l_extendedprice) AS m_max_price
+            ONE ROW PER MATCH
+            PATTERN (A+)
+            DEFINE
+                A AS l_discount BETWEEN 0.04 AND 0.08
+        )
+    ) inner_matched
+    WHERE m_count >= 3
+) outer_matched
+WHERE price_range > 10000
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+7 3 53979.38 51909.8
+35 4 51735.08 43963.68
+39 3 45964.36 37266.42
+129 3 29143.44 35191.26
+194 3 15742.34 18550.75
+195 4 10481.04 64956.09
+224 5 22456 64008.93
+263 3 25085.28 50799.44
+322 4 20542.4 31895.86
+323 3 76931.5 64966.72
+
+# Test 12.4.2: MATCH_RECOGNIZE with GROUP BY
+# CASE_ID: TCX-PART-CTE-COMPLEX-INTEGRATION-005
+
+query TIII
+SELECT
+    c.c_mktsegment,
+    COUNT(*) AS num_customers,
+    COUNT(DISTINCT m.o_custkey) AS active_customers,
+    MAX(m.m_count) AS max_patterns
+FROM customer c
+JOIN (
+    SELECT
+        o_custkey,
+        m_count,
+        m_max_price
+    FROM orders
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderkey
+        MEASURES
+            COUNT(*) AS m_count,
+            MAX(o_totalprice) AS m_max_price
+        ONE ROW PER MATCH
+        PATTERN (A{2,})
+        DEFINE
+            A AS o_orderstatus = 'F'
+    )
+) m ON c.c_custkey = m.o_custkey
+GROUP BY c.c_mktsegment
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+AUTOMOBILE 350 174 8
+BUILDING 466 223 8
+FURNITURE 384 170 12
+HOUSEHOLD 325 172 10
+MACHINERY 311 155 12
+
+# Test 12.4.3: Union of MATCH_RECOGNIZE results
+# CASE_ID: TCX-PART-CTE-COMPLEX-INTEGRATION-006
+
+query ITIR
+SELECT custkey, pattern_type, match_count, max_value
+FROM (
+    SELECT
+        o_custkey AS custkey,
+        'OPEN' AS pattern_type,
+        match_count,
+        max_value
+    FROM orders
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderkey
+        MEASURES
+            COUNT(*) AS match_count,
+            MAX(o_totalprice) AS max_value
+        ONE ROW PER MATCH
+        PATTERN (A{2,})
+        DEFINE
+            A AS o_orderstatus = 'O'
+    )
+    UNION ALL
+    SELECT
+        o_custkey AS custkey,
+        'FILLED' AS pattern_type,
+        match_count,
+        max_value
+    FROM orders
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderkey
+        MEASURES
+            COUNT(*) AS match_count,
+            MAX(o_totalprice) AS max_value
+        ONE ROW PER MATCH
+        PATTERN (A{2,})
+        DEFINE
+            A AS o_orderstatus = 'F'
+    )
+) combined
+ORDER BY 1, 2, 3, 4
+LIMIT 20;
+----
+1 FILLED 2 83095.85
+1 OPEN 2 270087.44
+1 OPEN 3 357345.46
+2 FILLED 2 154867.09
+2 FILLED 2 170842.93
+2 OPEN 2 201568.55
+2 OPEN 3 181875.6
+4 FILLED 2 130160.51
+4 FILLED 2 148782.33
+4 FILLED 2 208672.53
+4 OPEN 3 182306.44
+4 OPEN 3 184512.04
+4 OPEN 3 209874.16
+4 OPEN 3 226008.8
+4 OPEN 3 241263.01
+4 OPEN 4 165118.45
+5 FILLED 2 86070.96
+5 FILLED 2 153588.74
+5 OPEN 2 177360.54
+7 FILLED 2 233905.25

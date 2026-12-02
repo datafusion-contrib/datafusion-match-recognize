@@ -1,0 +1,233 @@
+# TPC_DATASET: none
+
+# Terminal-empty records keep Trino goldens; native cases derive their SQL.
+# Nested preference choices: results verified with Trino 484.
+# Covers greedy continuation, ordered alternatives, nullable loops, and acceptance.
+
+# Case 1 (nfa-2, Stage 1): `(A B?)? C` on rows A, BC, AC.
+# Greedy B? inside the optional group must take B(2), then C(3): one match A,B,C.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-001
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, false, false), (2, false, true, true), (3, true, false, true))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A B?)? C) DEFINE A AS a, B AS b, C AS c)
+ORDER BY id;
+----
+1 1 A
+2 1 B
+3 1 C
+
+# Case 2 (core-1, Stage 1): `(B+)? C` on rows C, BC, C.
+# At row 2 the greedy optional group must take B(2), then C(3).
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-002
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, false, false, true), (2, false, true, true), (3, false, false, true))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((B+)? C) DEFINE B AS b, C AS c)
+ORDER BY id;
+----
+1 1 C
+2 2 B
+3 2 C
+
+# Case 3 (core-1, Stage 1): `(A+)?` on rows A, A, -.
+# The greedy optional group must take A(1) A(2); row 3 is an empty match.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-003
+skipif DataFusion
+skipif substrait
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, false, false), (2, true, false, false), (3, false, false, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A+)?) DEFINE A AS a)
+ORDER BY id;
+----
+1 1 A
+2 1 A
+3 2 NULL
+
+# Case 4 (nfa-2, Stage 1): `(A{1,2}){1,2} B` on rows A, A, A, AB, B.
+# Both levels are greedy, so the match takes four A rows and then B(5).
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-004
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, false, false), (2, true, false, false), (3, true, false, false), (4, true, true, false), (5, false, true, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A{1,2}){1,2} B) DEFINE A AS a, B AS b)
+ORDER BY id;
+----
+1 1 A
+2 1 A
+3 1 A
+4 1 A
+5 1 B
+
+# Case 5 (core-1, Stage 2): `A? (A | B? B)` on rows AB, B.
+# Greedy A? takes A(1); the alternation then falls back to B? B with B? empty, so B(2).
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-005
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, true, false), (2, false, true, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (A? (A | B? B)) DEFINE A AS a, B AS b)
+ORDER BY id;
+----
+1 1 A
+2 1 B
+
+# Case 6 (core-2, Stage 2): `B C+ | B?` on rows B, -, C.
+# Branch 1 fails at row 2, so branch 2's greedy B? takes B(1). Rows 2 and 3 are empty matches.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-006
+skipif DataFusion
+skipif substrait
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, false, true, false), (2, false, false, false), (3, false, false, true))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (B C+ | B?) DEFINE B AS b, C AS c)
+ORDER BY id;
+----
+1 1 B
+2 2 NULL
+3 3 NULL
+
+# Case 7 (Stage 2, accept-vs-continue): `A (B? | C)` on rows A, C.
+# Branch 1 (`B?`) accepts with B? empty after A(1). That branch comes first in
+# the alternation, so it beats branch 2 (`C`), even though branch 2's match is longer.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-007
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, false, false), (2, false, false, true))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (A (B? | C)) DEFINE A AS a, B AS b, C AS c)
+ORDER BY id;
+----
+1 1 A
+
+# Case 8 (Stage 2): `(A? A)?` on rows A, A.
+# The greedy outer group and greedy inner A? take A(1) A(2) as one match.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-008
+skipif DataFusion
+skipif substrait
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, false, false), (2, true, false, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A? A)?) DEFINE A AS a)
+ORDER BY id;
+----
+1 1 A
+2 1 A
+
+# Case 9 (Stage 2, needs per-edge preference): `(A? B?)*` on rows AB, AB, AB.
+# Iteration 1 takes A(1) and then B(2): after A, the B? continuation beats a new iteration.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-009
+skipif DataFusion
+skipif substrait
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, true, false), (2, true, true, false), (3, true, true, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A? B?)*) DEFINE A AS a, B AS b)
+ORDER BY id;
+----
+1 1 A
+2 1 B
+3 1 A
+
+# Control C1: `(A B?)*` on rows AB, AB, AB. Earlier alternative and greedy order remain stable.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-010
+skipif DataFusion
+skipif substrait
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, true, false), (2, true, true, false), (3, true, true, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A B?)*) DEFINE A AS a, B AS b)
+ORDER BY id;
+----
+1 1 A
+2 1 B
+3 1 A
+
+# Control C2: `(A | B)? C` on rows BC, C. Earlier alternative and greedy order remain stable.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-011
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, false, true, true), (2, false, false, true))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A | B)? C) DEFINE A AS a, B AS b, C AS c)
+ORDER BY id;
+----
+1 1 B
+2 1 C
+
+# Control C3: `A* (B | A)` on rows AB, AB, B. Earlier alternative and greedy order remain stable.
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-012
+query IIT
+WITH t(id, a, b, c) AS (VALUES (1, true, true, false), (2, true, true, false), (3, false, true, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (A* (B | A)) DEFINE A AS a, B AS b)
+ORDER BY id;
+----
+1 1 A
+2 1 A
+3 1 B
+
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-013
+# A following start anchor sees the boundary after consuming A.
+query IIT
+WITH t(id, a, b) AS (VALUES (1, true, false), (2, false, true))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (A ^ | A B) DEFINE A AS a, B AS b)
+ORDER BY id;
+----
+1 1 A
+2 1 B
+
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-014
+# The start anchor cannot accept after a row has been consumed.
+query IIT
+WITH t(id, a) AS (VALUES (1, true))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (A ^) DEFINE A AS a)
+ORDER BY id;
+----
+
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-015
+# Earlier nullable alternative wins independently at each real partition start.
+query TIIT rowsort
+WITH t(p, id, a, b, c) AS (VALUES
+ ('a', 1, true, false, false), ('a', 2, false, false, true),
+ ('b', 3, true, false, false), ('b', 4, false, false, true))
+SELECT p, id, mn, cl FROM t
+MATCH_RECOGNIZE (PARTITION BY p ORDER BY id
+ MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (^ A (B? | C))
+ DEFINE A AS a, B AS b, C AS c)
+ORDER BY p, id;
+----
+a 1 1 A
+b 3 1 A
+
+# CASE_ID: TCX-PAT-PREFERENCE-NESTED-CHOICES-016
+# An empty first partition start and a consuming second start share greedy rules.
+query TIIT rowsort
+WITH t(p, id, a, b) AS (VALUES
+ ('a', 1, false, false), ('a', 2, true, false), ('a', 3, false, true),
+ ('b', 4, true, false), ('b', 5, false, true), ('b', 6, false, false))
+SELECT p, id, mn, cl FROM t
+MATCH_RECOGNIZE (PARTITION BY p ORDER BY id
+ MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (^ (A B?)?)
+ DEFINE A AS a, B AS b)
+ORDER BY p, id;
+----
+a 1 1 NULL
+b 4 1 A
+b 5 1 B

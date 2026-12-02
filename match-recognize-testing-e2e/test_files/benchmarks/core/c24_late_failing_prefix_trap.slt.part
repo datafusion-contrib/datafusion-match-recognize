@@ -1,0 +1,56 @@
+# C24: Late-failing deep prefix trap with ultra-rare terminal and SKIP TO NEXT
+# CASE_ID: BM-CORE-C24
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: scale-skew-stress
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: l_partkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIIIR
+SELECT
+    l_partkey,
+    start_ok,
+    end_ok,
+    a_cnt,
+    b_cnt,
+    match_rev
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_partkey
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        FIRST(COMMON_A.l_orderkey) AS start_ok,
+        LAST(RARE_C.l_orderkey) AS end_ok,
+        COUNT(COMMON_A.l_orderkey) AS a_cnt,
+        COUNT(COMMON_B.l_orderkey) AS b_cnt,
+        SUM(l_extendedprice) AS match_rev
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (COMMON_A{3,15} COMMON_B{2,8} RARE_C)
+    DEFINE
+        COMMON_A AS l_quantity >= 10,
+        COMMON_B AS l_quantity <= 40,
+        RARE_C AS l_discount = 0.10 AND l_tax = 0.08 AND l_returnflag = 'R'
+)
+ORDER BY l_partkey, start_ok, end_ok, a_cnt, b_cnt, match_rev
+LIMIT 20
+----
+41 2241 41125 9 2 359477.28
+41 11427 41125 3 2 183502.8
+41 15810 41125 8 2 335951.28
+41 23366 41125 6 2 303014.88
+41 33152 41125 5 2 259727.04
+41 42690 41125 7 2 326540.88
+41 53765 41125 4 2 222085.44
+104 13090 6880 5 2 206844.6
+104 13767 6880 3 2 153627.3
+104 19206 6880 6 2 233955.3
+104 32389 6880 4 2 172705.2
+111 37347 28353 4 2 170877.59
+111 46852 28353 3 2 155710.94
+124 22183 13187 4 2 248861.16
+124 29347 13187 3 2 217113.44
+125 1537 57697 8 5 381344.64
+125 11137 57697 4 5 254229.76
+125 13601 57697 6 5 323937.92
+125 14980 57697 5 5 291134.08
+125 36517 57697 3 5 206049.12

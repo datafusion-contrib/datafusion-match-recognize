@@ -1,0 +1,38 @@
+# CASE_ID: RW-META-014
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST (A.price) AS first_a_price,
+      LAST(B.price) AS last_b_price,
+      CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price >= 80,
+      B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_a_price := FIRST(A.price)
+  last_b_price := LAST(B.price)
+  cls := CLASSIFIER()
+DEFINE
+  A := price >= 80
+  B := price > 100

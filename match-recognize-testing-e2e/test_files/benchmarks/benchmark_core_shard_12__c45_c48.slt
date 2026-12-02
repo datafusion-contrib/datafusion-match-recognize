@@ -1,0 +1,6 @@
+# Core benchmark test shard 12 (patterns-pruning-motifs)
+
+include core/c45_nested_bounded_quantifiers.slt.part
+include core/c46_live_eight_way_alternation.slt.part
+include core/c47_near_zero_match_deep_rejection.slt.part
+include core/c48_interval_coalescing_6m.slt.part

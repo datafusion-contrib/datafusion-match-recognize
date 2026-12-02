@@ -1,0 +1,336 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-ORD-011
+# TPCH clause 02: discount-ascending ordering preserves first <= last discount.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'RAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_discount,
+        last_discount,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_discount, l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_discount) AS first_discount,
+            LAST(A.l_discount) AS last_discount,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_tax >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 5 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_discount <= last_discount THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-012
+# TPCH clause 02: tax-descending ordering preserves first >= last tax.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'RAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_tax,
+        last_tax,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_tax DESC, l_orderkey DESC, l_linenumber DESC
+        MEASURES
+            FIRST(A.l_tax) AS first_tax,
+            LAST(A.l_tax) AS last_tax,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 5 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_tax >= last_tax THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-013
+# TPCH clause 02: orderkey ASC with linenumber DESC tie-breaker stays lexicographically ordered.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+),
+mr AS (
+    SELECT
+        first_orderkey,
+        last_orderkey,
+        first_line,
+        last_line,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber DESC
+        MEASURES
+            FIRST(A.l_orderkey) AS first_orderkey,
+            LAST(A.l_orderkey) AS last_orderkey,
+            FIRST(A.l_linenumber) AS first_line,
+            LAST(A.l_linenumber) AS last_line,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(
+            CASE
+                WHEN first_orderkey < last_orderkey THEN 0
+                WHEN first_orderkey = last_orderkey AND first_line >= last_line THEN 0
+                ELSE 1
+            END
+         ) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-014
+# TPCH clause 02: quantity ASC with extendedprice DESC tie-breaker stays lexicographically ordered.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_quantity,
+        l_extendedprice,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_qty,
+        last_qty,
+        first_price,
+        last_price,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_quantity, l_extendedprice DESC, l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_quantity) AS first_qty,
+            LAST(A.l_quantity) AS last_qty,
+            FIRST(A.l_extendedprice) AS first_price,
+            LAST(A.l_extendedprice) AS last_price,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(
+            CASE
+                WHEN first_qty < last_qty THEN 0
+                WHEN first_qty = last_qty AND first_price >= last_price THEN 0
+                ELSE 1
+            END
+         ) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-015
+# TPCH clause 02: commitdate/receiptdate ascending ordering preserves first <= last commitdate.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_commitdate,
+        l_receiptdate,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'REG AIR', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_commit,
+        last_commit,
+        first_receipt,
+        last_receipt,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_commitdate, l_receiptdate, l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_commitdate) AS first_commit,
+            LAST(A.l_commitdate) AS last_commit,
+            FIRST(A.l_receiptdate) AS first_receipt,
+            LAST(A.l_receiptdate) AS last_receipt,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_commit <= last_commit THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_receipt IS NOT NULL AND last_receipt IS NOT NULL THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-016
+# TPCH clause 02: orderkey DESC with shipdate ASC tie-breaker stays lexicographically ordered.
+query TIIDDII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipdate,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        ship_mode,
+        first_orderkey,
+        last_orderkey,
+        first_shipdate,
+        last_shipdate,
+        run_len,
+        match_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey DESC, l_shipdate, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS first_orderkey,
+            LAST(A.l_orderkey) AS last_orderkey,
+            FIRST(A.l_shipdate) AS first_shipdate,
+            LAST(A.l_shipdate) AS last_shipdate,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    ship_mode,
+    first_orderkey,
+    last_orderkey,
+    first_shipdate,
+    last_shipdate,
+    run_len,
+    match_no
+FROM mr
+ORDER BY match_no DESC, ship_mode, first_orderkey DESC, last_orderkey DESC
+LIMIT 20;
+----
+TRUCK 3 1 1993-12-04 1996-03-13 2 2178
+TRUCK 33 6 1993-10-29 1992-04-27 4 2177
+TRUCK 69 37 1994-08-17 1992-07-10 4 2176
+TRUCK 97 71 1993-04-01 1998-03-05 4 2175
+TRUCK 129 98 1993-02-15 1994-12-01 4 2174
+TRUCK 134 132 1992-07-03 1993-09-01 4 2173
+TRUCK 163 135 1997-11-17 1996-01-12 4 2172
+TRUCK 192 163 1998-02-15 1997-11-11 4 2171
+TRUCK 194 192 1992-05-14 1998-01-30 4 2170
+TRUCK 199 195 1996-03-27 1994-02-24 4 2169
+TRUCK 258 224 1994-04-13 1994-07-13 4 2168
+MAIL 33 1 1993-11-09 1996-01-30 4 2167
+TRUCK 260 258 1996-12-12 1994-03-04 4 2167
+MAIL 39 35 1996-10-17 1996-01-19 4 2166
+TRUCK 288 263 1997-02-22 1994-08-18 4 2166
+MAIL 70 39 1994-03-17 1996-10-02 4 2165
+TRUCK 295 290 1995-01-13 1994-01-30 4 2165
+MAIL 103 70 1996-09-17 1994-02-13 4 2164
+TRUCK 326 323 1995-08-30 1994-06-26 4 2164
+MAIL 134 129 1992-08-23 1993-01-29 4 2163

@@ -1,0 +1,34 @@
+# CASE_ID: RW-ORD-011
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date,
+      region
+    MEASURES PREV(price, 2, NULL) AS prev_price_2
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+  region ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  prev_price_2 := PREV(price, 2, NULL)
+DEFINE
+  B := price > 100

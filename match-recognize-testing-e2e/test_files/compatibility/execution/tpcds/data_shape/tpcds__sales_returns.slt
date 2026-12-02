@@ -1,0 +1,230 @@
+# CASE_ID: TDCX-RET-001
+# DataFusion and Trino return the same counts for store sale-to-return matches.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query III
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        m_order_no,
+        sale_count,
+        return_count
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            FIRST(SALE.order_no) AS m_order_no,
+            COUNT(SALE.*) AS sale_count,
+            COUNT(RETURNED.*) AS return_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(sale_count), 0) AS sale_rows,
+    COALESCE(SUM(return_count), 0) AS return_rows
+FROM matches;
+----
+5396 5396 5396
+
+# CASE_ID: TDCX-RET-002
+# DataFusion and Trino return the same counts for catalog sale-to-return matches.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query III
+WITH events AS (
+    SELECT
+        cs_order_number AS order_no,
+        cs_item_sk AS item_sk,
+        cs_sold_date_sk AS date_sk,
+        cs_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 5000
+      AND cs_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        cr_order_number AS order_no,
+        cr_item_sk AS item_sk,
+        cr_returned_date_sk AS date_sk,
+        cr_returned_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM catalog_returns
+    WHERE cr_order_number BETWEEN 1 AND 5000
+      AND cr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        sale_count,
+        return_count
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            COUNT(SALE.*) AS sale_count,
+            COUNT(RETURNED.*) AS return_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(sale_count), 0) AS sale_rows,
+    COALESCE(SUM(return_count), 0) AS return_rows
+FROM matches;
+----
+4395 4395 4395
+
+# CASE_ID: TDCX-RET-003
+# DataFusion and Trino return the same counts for web sale-to-return matches.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query III
+WITH events AS (
+    SELECT
+        ws_order_number AS order_no,
+        ws_item_sk AS item_sk,
+        ws_sold_date_sk AS date_sk,
+        ws_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM web_sales
+    WHERE ws_order_number BETWEEN 1 AND 5000
+      AND ws_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        wr_order_number AS order_no,
+        wr_item_sk AS item_sk,
+        wr_returned_date_sk AS date_sk,
+        wr_returned_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM web_returns
+    WHERE wr_order_number BETWEEN 1 AND 5000
+      AND wr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        sale_count,
+        return_count
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            COUNT(SALE.*) AS sale_count,
+            COUNT(RETURNED.*) AS return_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(sale_count), 0) AS sale_rows,
+    COALESCE(SUM(return_count), 0) AS return_rows
+FROM matches;
+----
+5562 5562 5562
+
+# CASE_ID: TDCX-RET-004
+# TPC-DS Trino compatibility: cross-channel sale-return summary.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query TIII
+WITH events AS (
+    SELECT 'store' AS channel, ss_ticket_number AS order_no, ss_item_sk AS item_sk, ss_sold_date_sk AS date_sk, ss_sold_time_sk AS time_sk, 0 AS event_rank, 'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000 AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'store' AS channel, sr_ticket_number AS order_no, sr_item_sk AS item_sk, sr_returned_date_sk AS date_sk, sr_return_time_sk AS time_sk, 1 AS event_rank, 'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000 AND sr_returned_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'catalog' AS channel, cs_order_number AS order_no, cs_item_sk AS item_sk, cs_sold_date_sk AS date_sk, cs_sold_time_sk AS time_sk, 0 AS event_rank, 'SALE' AS event_type
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 5000 AND cs_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'catalog' AS channel, cr_order_number AS order_no, cr_item_sk AS item_sk, cr_returned_date_sk AS date_sk, cr_returned_time_sk AS time_sk, 1 AS event_rank, 'RETURN' AS event_type
+    FROM catalog_returns
+    WHERE cr_order_number BETWEEN 1 AND 5000 AND cr_returned_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'web' AS channel, ws_order_number AS order_no, ws_item_sk AS item_sk, ws_sold_date_sk AS date_sk, ws_sold_time_sk AS time_sk, 0 AS event_rank, 'SALE' AS event_type
+    FROM web_sales
+    WHERE ws_order_number BETWEEN 1 AND 5000 AND ws_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'web' AS channel, wr_order_number AS order_no, wr_item_sk AS item_sk, wr_returned_date_sk AS date_sk, wr_returned_time_sk AS time_sk, 1 AS event_rank, 'RETURN' AS event_type
+    FROM web_returns
+    WHERE wr_order_number BETWEEN 1 AND 5000 AND wr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        match_channel,
+        sale_count,
+        return_count
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY channel, order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            FIRST(SALE.channel) AS match_channel,
+            COUNT(SALE.*) AS sale_count,
+            COUNT(RETURNED.*) AS return_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    match_channel AS channel,
+    COUNT(*) AS match_count,
+    SUM(sale_count) AS sale_rows,
+    SUM(return_count) AS return_rows
+FROM matches
+GROUP BY match_channel
+ORDER BY match_channel;
+----
+catalog 4395 4395 4395
+store 5396 5396 5396
+web 5562 5562 5562

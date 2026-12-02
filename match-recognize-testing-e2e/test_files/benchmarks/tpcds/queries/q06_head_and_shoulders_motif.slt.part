@@ -1,0 +1,47 @@
+# Q06: Seven-symbol Head-and-Shoulders price motif over store_sales items
+# CASE_ID: BM-TPCDS-Q06
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-motifs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: store_sales | ss_item_sk; ss_sold_date_sk ASC, ss_sold_time_sk ASC, ss_ticket_number ASC
+
+query IIR
+WITH ticks AS (
+    SELECT
+        ss_item_sk,
+        ss_sold_date_sk,
+        ss_sold_time_sk,
+        ss_ticket_number,
+        CAST(ss_sales_price AS DOUBLE) AS p
+    FROM store_sales
+    WHERE ss_sold_date_sk IS NOT NULL AND ss_sales_price IS NOT NULL
+),
+matches AS (
+    SELECT ss_item_sk, match_len, head_peak, right_trough
+    FROM ticks
+    MATCH_RECOGNIZE (
+        PARTITION BY ss_item_sk
+        ORDER BY ss_sold_date_sk, ss_sold_time_sk, ss_ticket_number
+        MEASURES
+            COUNT(*) AS match_len,
+            MAX(H_UP.p) AS head_peak,
+            MIN(R_DN.p) AS right_trough
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (BASE L_UP+ L_DN+ H_UP+ H_DN+ R_UP+ R_DN+)
+        DEFINE
+            L_UP AS p > PREV(p),
+            L_DN AS p < PREV(p),
+            H_UP AS p > PREV(p) AND p > MAX(L_UP.p),
+            H_DN AS p < PREV(p),
+            R_UP AS p > PREV(p) AND p < MAX(H_UP.p),
+            R_DN AS p < PREV(p) AND p < MIN(H_DN.p)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(match_len) AS total_rows,
+    ROUND(AVG(head_peak - right_trough), 2) AS avg_drop
+FROM matches
+----
+64320 581393 91.25

@@ -1,0 +1,197 @@
+# CASE_ID: TCX-AGG-002
+# Statistical-aggregate NULL regressions (Trino compatibility)
+# Verifies that statistical aggregates returning NULL on singleton match
+# attempts produce correct (empty or reduced) results, matching Trino behavior.
+# Uses TPC-H lineitem rows so DataFusion and Trino evaluate the same nullable values.
+
+# Confirm that the expected TPC-H rows are loaded.
+query I
+SELECT COUNT(*) FROM lineitem;
+----
+60175
+
+# =============================================================================
+# 1. STDDEV_SAMP in DEFINE — singleton prevents match start
+# =============================================================================
+
+# Test 1.1: STDDEV(A.l_quantity) < 100 with A+ → empty
+# Every match attempt starts with a single row where STDDEV = NULL.
+# NULL < 100 = unknown → predicate fails → no match can start.
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_sum_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        SUM(l_quantity) AS m_sum_qty
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS STDDEV(A.l_quantity) < 100
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+
+# Test 1.2: STDDEV_POP (contrast) — returns 0.0 on singleton → matches
+# STDDEV_POP(x) on 1 row = 0.0 (not NULL), so 0.0 < 100 = true
+# CASE_ID: TCX-AGG-CORE-VARIANTS-TCX-AGG-002-TCX-AGG-003-003
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_sum_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        SUM(l_quantity) AS m_sum_qty
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS STDDEV_POP(A.l_quantity) < 100
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 1 6 145
+2 1 1 38
+3 1 6 177
+4 1 1 30
+5 1 3 91
+6 1 1 37
+7 1 7 173
+32 1 6 116
+33 1 4 109
+34 1 3 41
+
+# =============================================================================
+# 2. VAR_SAMP in DEFINE — singleton NULL
+# =============================================================================
+
+# Test 2.1: VAR_SAMP(A.l_quantity) < 1000 → empty (same singleton problem)
+# CASE_ID: TCX-AGG-CORE-VARIANTS-TCX-AGG-002-TCX-AGG-003-004
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_max_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS VAR_SAMP(A.l_quantity) < 1000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+
+# =============================================================================
+# 3. CORR + COVAR_SAMP in DEFINE — both NULL on singleton
+# =============================================================================
+
+# Test 3.1: CORR OR COVAR_SAMP with A+ → empty
+# Both are NULL on singleton row; unknown OR unknown = unknown → fail
+# CASE_ID: TCX-AGG-CORE-VARIANTS-TCX-AGG-002-TCX-AGG-003-005
+
+# DuckDB does not yet support multi-argument aggregates such as CORR() in DEFINE.
+skipif duckdb
+query TRR
+SELECT l_returnflag, m_corr, m_covar
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_returnflag
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        CORR(A.l_quantity, A.l_extendedprice) AS m_corr,
+        COVAR_SAMP(A.l_quantity, A.l_extendedprice) AS m_covar
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS CORR(l_quantity, l_extendedprice) < 0.99
+          OR COVAR_SAMP(l_quantity, l_extendedprice) < 100000
+)
+ORDER BY 1, 2, 3
+LIMIT 10;
+----
+
+# =============================================================================
+# 4. NULL-safe STDDEV in DEFINE permits singleton starts
+# =============================================================================
+
+# Test 4.1: The IS NULL guard lets A+ start while sample STDDEV is NULL.
+# Later rows pass the STDDEV threshold, matching the STDDEV_POP control above.
+# CASE_ID: TCX-AGG-CORE-VARIANTS-TCX-AGG-002-TCX-AGG-003-007
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_sum_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        SUM(l_quantity) AS m_sum_qty
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS STDDEV(A.l_quantity) IS NULL OR STDDEV(A.l_quantity) < 100
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 1 6 145
+2 1 1 38
+3 1 6 177
+4 1 1 30
+5 1 3 91
+6 1 1 37
+7 1 7 173
+32 1 6 116
+33 1 4 109
+34 1 3 41
+
+# =============================================================================
+# 6. Multi-symbol pattern with STDDEV aggregate
+# =============================================================================
+
+# Test 6.1: B A+ where B is static, A uses STDDEV
+# B always matches (static predicate), A needs STDDEV < 100
+# A starts as singleton after B → STDDEV = NULL → fail
+# No A rows match → pattern (B A+) fails (A+ needs >= 1 match)
+# CASE_ID: TCX-AGG-CORE-VARIANTS-TCX-AGG-002-TCX-AGG-003-008
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_max_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (B A+)
+    DEFINE
+        B AS l_quantity > 0,
+        A AS STDDEV(A.l_quantity) < 100
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----

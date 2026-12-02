@@ -1,0 +1,23 @@
+# CASE_ID: RW-DEF-OPERAND-GROUPING-001
+SELECT
+  *
+FROM
+  t MATCH_RECOGNIZE (
+    MEASURES (A.price / (price + 1)) AS ratio, (price + 1) AS ordinary
+    PATTERN (A)
+    DEFINE A AS ((price + 1) * A.price > 10)
+  );
+----
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A
+SYMBOLS
+  A
+MEASURES
+  ratio := (A.price / (price + 1))
+  ordinary := price + 1
+DEFINE
+  A := (((price + 1) * A.price) > 10)

@@ -1,0 +1,123 @@
+# CASE_ID: RW-REP-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-REP-002
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST (A.price) AS first_a,
+      LAST(B.price) AS last_b,
+      COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > LAG(price) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      )
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_a := FIRST(A.price)
+  last_b := LAST(B.price)
+  row_count := COUNT(1)
+DEFINE
+  B := (price > LAG(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-REP-003
+SELECT
+  *
+FROM
+  synthetic_rows_per_match_rewrite MATCH_RECOGNIZE(
+    PARTITION BY
+      part
+    ORDER BY
+      ord
+    MEASURES CLASSIFIER() AS cls,
+      MATCH_NUMBER() AS match_no,
+      MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    WITH
+    UNMATCHED ROWS
+    PATTERN (A +)
+    DEFINE A AS metric >= 10
+  )
+----
+PARTITION BY
+  part
+ORDER BY
+  ord ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH WITH UNMATCHED ROWS
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A+
+SYMBOLS
+  A
+MEASURES
+  cls := CLASSIFIER()
+  match_no := MATCH_NUMBER()
+  seq_no := MATCH_SEQUENCE_NUMBER()
+DEFINE
+  A := metric >= 10
+
+# CASE_ID: RW-REP-004
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAG(price, 0) AS current_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAG not allowed in MEASURES. Use PREV instead.

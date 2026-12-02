@@ -1,0 +1,319 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-MEA-011
+# TPCH clause 05: arithmetic measures combining aggregate and boundary values.
+query IRRRRRRRRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_extendedprice
+    FROM lineitem
+    WHERE l_shipmode IN ('FOB', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        gross_first_price,
+        net_last_price,
+        discount_span
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_extendedprice * (1 + A.l_tax)) AS gross_first_price,
+            LAST(A.l_extendedprice * (1 - A.l_discount)) AS net_last_price,
+            LAST(A.l_discount) - FIRST(A.l_discount) AS discount_span
+        ONE ROW PER MATCH
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    SUM(gross_first_price) AS gross_first_price_total,
+    MIN(gross_first_price) AS min_gross_first_price,
+    MAX(gross_first_price) AS max_gross_first_price,
+    SUM(net_last_price) AS net_last_price_total,
+    MIN(net_last_price) AS min_net_last_price,
+    MAX(net_last_price) AS max_net_last_price,
+    SUM(discount_span) AS discount_span_total,
+    MIN(discount_span) AS min_discount_span,
+    MAX(discount_span) AS max_discount_span,
+    COUNT(*) FILTER (
+        WHERE gross_first_price IS NULL
+           OR gross_first_price <= 0
+           OR net_last_price IS NULL
+           OR net_last_price <= 0
+           OR discount_span IS NULL
+           OR discount_span NOT BETWEEN -0.1 AND 0.1
+    ) AS invalid_rows
+FROM mr;
+----
+7160 267929841.854 922.08 98633.5406 242155321.7925 825.309 93802.005 -3.73 -0.09 0.09 0
+
+# CASE_ID: EXT-MEA-012
+# TPCH clause 05: PREV/NEXT offset-2 navigation measures with explicit defaults.
+# The PARTITION_EDGE branch includes boundary rows even when the trend fails there.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        LAG(l_discount, 2, CAST(-1 AS DECIMAL(15, 2))) OVER ship_order AS expected_prev2_discount,
+        LEAD(l_tax, 2, CAST(-1 AS DECIMAL(15, 2))) OVER ship_order AS expected_next2_tax
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+    WINDOW ship_order AS (PARTITION BY l_shipmode ORDER BY l_orderkey, l_linenumber)
+),
+mr AS (
+    SELECT
+        prev2_discount,
+        next2_tax,
+        seq_no,
+        expected_prev2_discount,
+        expected_next2_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            PREV(l_discount, 2, -1) AS prev2_discount,
+            NEXT(l_tax, 2, -1) AS next2_tax,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN | PARTITION_EDGE)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount),
+            PARTITION_EDGE AS expected_prev2_discount = -1 OR expected_next2_tax = -1
+    )
+)
+SELECT
+    CASE
+        WHEN MAX(seq_no) >= 3
+         AND SUM(CASE WHEN seq_no >= 1 THEN 0 ELSE 1 END) = 0
+         AND COUNT(*) FILTER (WHERE expected_prev2_discount = -1) > 0
+         AND COUNT(*) FILTER (WHERE expected_next2_tax = -1) > 0
+         AND COUNT(*) FILTER (
+             WHERE prev2_discount IS DISTINCT FROM expected_prev2_discount
+                OR next2_tax IS DISTINCT FROM expected_next2_tax
+         ) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-MEA-013
+# TPCH clause 05: symbol-qualified FIRST/LAST measures across A+ B pattern.
+query IIIIRRRRRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+),
+mr AS (
+    SELECT
+        first_a_discount,
+        last_b_tax,
+        a_rows,
+        b_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_discount) AS first_a_discount,
+            LAST(B.l_tax) AS last_b_tax,
+            COUNT(A.*) AS a_rows,
+            COUNT(B.*) AS b_rows
+        ONE ROW PER MATCH
+        PATTERN (A+ B)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    SUM(a_rows) AS a_rows_total,
+    MAX(a_rows) AS max_a_rows,
+    SUM(b_rows) AS b_rows_total,
+    SUM(first_a_discount) AS first_a_discount_total,
+    MIN(first_a_discount) AS min_first_a_discount,
+    MAX(first_a_discount) AS max_first_a_discount,
+    SUM(last_b_tax) AS last_b_tax_total,
+    MIN(last_b_tax) AS min_last_b_tax,
+    MAX(last_b_tax) AS max_last_b_tax,
+    COUNT(*) FILTER (
+        WHERE a_rows < 1
+           OR b_rows <> 1
+           OR first_a_discount IS NULL
+           OR first_a_discount NOT BETWEEN 0 AND 0.1
+           OR last_b_tax IS NULL
+           OR last_b_tax NOT BETWEEN 0 AND 0.1
+    ) AS invalid_rows
+FROM mr;
+----
+1 8668 8668 1 0.09 0.09 0.09 0.06 0.06 0.06 0
+
+# CASE_ID: EXT-MEA-014
+# TPCH clause 05: MIN/MAX/AVG aggregate measures over fixed-width runs.
+query IIRRRRRRRRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        min_discount,
+        max_discount,
+        avg_tax,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MIN(A.l_discount) AS min_discount,
+            MAX(A.l_discount) AS max_discount,
+            AVG(A.l_tax) AS avg_tax,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    SUM(run_len) AS run_len_total,
+    SUM(min_discount) AS min_discount_total,
+    MIN(min_discount) AS min_of_min_discount,
+    MAX(min_discount) AS max_of_min_discount,
+    SUM(max_discount) AS max_discount_total,
+    MIN(max_discount) AS min_of_max_discount,
+    MAX(max_discount) AS max_of_max_discount,
+    SUM(avg_tax) AS avg_tax_total,
+    MIN(avg_tax) AS min_avg_tax,
+    MAX(avg_tax) AS max_avg_tax,
+    COUNT(*) FILTER (
+        WHERE run_len <> 4
+           OR min_discount IS NULL
+           OR max_discount IS NULL
+           OR min_discount > max_discount
+           OR avg_tax IS NULL
+           OR avg_tax NOT BETWEEN 0 AND 0.1
+    ) AS invalid_rows
+FROM mr;
+----
+6466 25864 112.45 0 0.1 534.04 0 0.1 260.26 0 0.08 0
+
+# CASE_ID: EXT-MEA-015
+# QUERY_FROM_CASE: EXT-PAT-011
+# QUERY_FROM_FILE: execution/tpch/clause/pattern/pattern__extended_variants__ext_pat_007_ext_pat_014.slt
+# TPCH clause 05: exclusion-aware measures for excluded and total row counts.
+query I
+/* DERIVED_QUERY */ SELECT 1;
+----
+1
+
+# CASE_ID: EXT-MEA-016
+# TPCH clause 05: all-rows measures combining classifier and numeric transforms.
+query IIIIIIRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_extendedprice,
+        LAG(l_discount, 1, 0) OVER (
+            PARTITION BY l_shipmode ORDER BY l_orderkey, l_linenumber
+        ) AS expected_prev_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT
+        cls,
+        seq_no,
+        adjusted_price,
+        tax_plus_prev_discount,
+        l_extendedprice,
+        l_discount,
+        l_tax,
+        expected_prev_discount
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_SEQUENCE_NUMBER() AS seq_no,
+            (l_extendedprice * (1 - l_discount)) AS adjusted_price,
+            (l_tax + PREV(l_discount, 1, 0)) AS tax_plus_prev_discount
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+)
+SELECT
+    COUNT(*) AS row_count,
+    COUNT(*) FILTER (WHERE cls = 'START') AS start_rows,
+    COUNT(*) FILTER (WHERE cls = 'UP') AS up_rows,
+    COUNT(*) FILTER (WHERE cls = 'DOWN') AS down_rows,
+    SUM(seq_no) AS sequence_total,
+    MAX(seq_no) AS max_sequence,
+    SUM(adjusted_price) AS adjusted_price_total,
+    SUM(tax_plus_prev_discount) AS tax_plus_prev_discount_total,
+    COUNT(*) FILTER (
+        WHERE (
+            cls IN ('START', 'UP', 'DOWN')
+            AND seq_no >= 1
+            AND adjusted_price IS NOT DISTINCT FROM l_extendedprice * (1 - l_discount)
+            AND tax_plus_prev_discount IS NOT DISTINCT FROM l_tax + expected_prev_discount
+        ) IS NOT TRUE
+    ) AS invalid_rows
+FROM mr;
+----
+4294 1197 1900 1197 10294 8 146780998.753 405.21 0

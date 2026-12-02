@@ -1,0 +1,5 @@
+# CASE_ID: TDCP-META-004
+# Formatting smoke: Format unmatched rows and nullable match metadata.
+# QUERY_FROM_CASE: TDCX-META-004
+statement ok
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;

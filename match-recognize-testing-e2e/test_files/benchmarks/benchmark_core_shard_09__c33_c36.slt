@@ -1,0 +1,6 @@
+# Core benchmark test shard 09 (streaming-and-unmatched)
+
+include core/c33_running_string_date_all_rows.slt.part
+include core/c34_running_stddev_window_fallback.slt.part
+include core/c35_all_rows_unmatched_skip_next.slt.part
+include core/c36_show_empty_synthetic_filter_pushdown.slt.part

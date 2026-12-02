@@ -1,0 +1,229 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Known A/B/C runs make classifier, match number, sequence number, and navigation results easy to check.
+statement ok
+CREATE TABLE synthetic_metadata_navigation (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT
+);
+
+statement ok
+INSERT INTO synthetic_metadata_navigation VALUES
+    (1, 1, 'A', 100),
+    (1, 2, 'B', 104),
+    (1, 3, 'B', 107),
+    (1, 4, 'C', 108),
+    (1, 5, 'A', 95),
+    (1, 6, 'B', 96),
+    (1, 7, 'B', 94),
+    (1, 8, 'C', 97),
+    (1, 9, 'A', 120),
+    (1, 10, 'B', 124),
+    (1, 11, 'C', 122),
+    (1, 12, 'X', 126),
+    (2, 1, 'A', 80),
+    (2, 2, 'B', 83),
+    (2, 3, 'C', 85),
+    (2, 4, 'A', 90),
+    (2, 5, 'B', 93),
+    (2, 6, 'B', 94),
+    (2, 7, 'C', 95),
+    (2, 8, 'X', 88);
+
+# CASE_ID: EXS-META-001
+# Core case 1: row-level metadata with FIRST and LAST values.
+query IITTIIIII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no,
+    start_ord,
+    last_b_ord,
+    anchor_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(B.ord) AS last_b_ord,
+        FIRST(A.price) AS anchor_price
+    ALL ROWS PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 A A 1 1 1 NULL 100
+1 2 B B 1 2 1 2 100
+1 3 B B 1 3 1 3 100
+1 4 C C 1 4 1 3 100
+1 5 A A 2 1 5 NULL 95
+1 6 B B 2 2 5 6 95
+1 7 B B 2 3 5 7 95
+1 8 C C 2 4 5 7 95
+1 9 A A 3 1 9 NULL 120
+1 10 B B 3 2 9 10 120
+1 11 C C 3 3 9 10 120
+2 1 A A 1 1 1 NULL 80
+2 2 B B 1 2 1 2 80
+2 3 C C 1 3 1 2 80
+2 4 A A 2 1 4 NULL 90
+2 5 B B 2 2 4 5 90
+2 6 B B 2 3 4 6 90
+2 7 C C 2 4 4 6 90
+
+# CASE_ID: EXS-META-002
+# Core case 2: PREV-based B monotonicity in DEFINE with metadata summaries.
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    b_rows,
+    first_b_price,
+    last_b_price,
+    match_no
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows,
+        FIRST(B.price) AS first_b_price,
+        LAST(B.price) AS last_b_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND (
+            PREV(B.price) IS NULL OR price >= PREV(B.price)
+        ),
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 4 2 104 107 1
+1 9 11 1 124 124 2
+2 1 3 1 83 83 1
+2 4 7 2 93 94 2
+
+# CASE_ID: EXS-META-005
+# Core case 5: partition-local match numbering and sequence reset for A+ runs.
+query IITTIIII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no,
+    start_ord,
+    tail_ord
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(A.ord) AS tail_ord
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS phase IN ('A', 'B')
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 A A 1 1 1 1
+1 2 B A 1 2 1 2
+1 3 B A 1 3 1 3
+1 5 A A 2 1 5 5
+1 6 B A 2 2 5 6
+1 7 B A 2 3 5 7
+1 9 A A 3 1 9 9
+1 10 B A 3 2 9 10
+2 1 A A 1 1 1 1
+2 2 B A 1 2 1 2
+2 4 A A 2 1 4 4
+2 5 B A 2 2 4 5
+2 6 B A 2 3 4 6
+
+# CASE_ID: EXS-META-006
+# Core case 6: WITH UNMATCHED ROWS preserves navigation metadata on matches and NULLs otherwise.
+query IITTIIII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no,
+    anchor_price,
+    last_b_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.price) AS anchor_price,
+        LAST(B.price) AS last_b_price
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part, ord;
+----
+1 1 A A 1 1 100 NULL
+1 2 B B 1 2 100 104
+1 3 B B 1 3 100 107
+1 4 C C 1 4 100 107
+1 5 A A 2 1 95 NULL
+1 6 B B 2 2 95 96
+1 7 B B 2 3 95 94
+1 8 C C 2 4 95 94
+1 9 A A 3 1 120 NULL
+1 10 B B 3 2 120 124
+1 11 C C 3 3 120 124
+1 12 X NULL NULL NULL NULL NULL
+2 1 A A 1 1 80 NULL
+2 2 B B 1 2 80 83
+2 3 C C 1 3 80 83
+2 4 A A 2 1 90 NULL
+2 5 B B 2 2 90 93
+2 6 B B 2 3 90 94
+2 7 C C 2 4 90 94
+2 8 X NULL NULL NULL NULL NULL

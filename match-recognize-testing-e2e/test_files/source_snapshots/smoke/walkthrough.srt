@@ -1,0 +1,42 @@
+# CASE_ID: SRC-WALK-STATIC-001
+WITH
+readings(seq, temperature) AS (
+  VALUES
+    (1, 18),
+    (2, 19),
+    (3, 22),
+    (4, 17),
+    (5, 18),
+    (6, 23)
+)
+SELECT
+  seq,
+  temperature
+FROM
+  readings MATCH_RECOGNIZE (
+    ORDER BY
+      seq
+    ALL ROWS PER MATCH
+    AFTER
+      MATCH SKIP PAST LAST ROW
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20,
+      WARM AS temperature >= 20
+  )
+ORDER BY
+  seq;
+----
+ORDER BY
+  seq ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  COLD WARM
+SYMBOLS
+  COLD
+  WARM
+DEFINE
+  COLD := temperature < 20
+  WARM := temperature >= 20

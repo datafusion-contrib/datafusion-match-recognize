@@ -1,0 +1,299 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-META-011
+# Each four-row match starts at sequence number 1 and advances in source order.
+query II
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT l_shipmode, l_orderkey, l_linenumber, match_no, seq_no, cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no,
+            CLASSIFIER() AS cls
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+),
+numbered AS (
+    SELECT
+        seq_no,
+        cls,
+        ROW_NUMBER() OVER (
+            PARTITION BY l_shipmode, match_no ORDER BY l_orderkey, l_linenumber
+        ) AS expected_seq,
+        COUNT(*) OVER (PARTITION BY l_shipmode, match_no) AS match_len
+    FROM mr
+)
+SELECT
+    COUNT(*) AS matched_rows,
+    COUNT(*) FILTER (
+        WHERE seq_no IS DISTINCT FROM expected_seq
+           OR cls IS DISTINCT FROM 'A'
+           OR match_len <> 4
+    ) AS mismatched_rows
+FROM numbered;
+----
+25864 0
+
+# CASE_ID: EXT-META-012
+# Compare PREV and NEXT with physical input neighbors, including outside a match.
+# The EDGE alternatives select both partition endpoints so each -1 default appears once.
+query IIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+neighbors AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        LAG(l_discount, 1, CAST(-1 AS DECIMAL(15, 2))) OVER input_order AS prev_discount,
+        LEAD(l_tax, 1, CAST(-1 AS DECIMAL(15, 2))) OVER input_order AS next_tax
+    FROM li
+    WINDOW input_order AS (PARTITION BY l_shipmode ORDER BY l_orderkey, l_linenumber)
+),
+mr AS (
+    SELECT l_orderkey, l_linenumber, prev_discount, next_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            PREV(l_discount, 1, -1) AS prev_discount,
+            NEXT(l_tax, 1, -1) AS next_tax
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (^ EDGE | START UP+ DOWN | EDGE $)
+        DEFINE
+            EDGE AS TRUE,
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+)
+SELECT
+    COUNT(*) AS matched_rows,
+    COUNT(*) FILTER (WHERE mr.prev_discount = -1) AS prev_defaults,
+    COUNT(*) FILTER (WHERE mr.next_tax = -1) AS next_defaults,
+    COUNT(*) FILTER (
+        WHERE neighbors.l_orderkey IS NULL
+           OR mr.prev_discount IS DISTINCT FROM neighbors.prev_discount
+           OR mr.next_tax IS DISTINCT FROM neighbors.next_tax
+    ) AS mismatched_rows
+FROM mr
+LEFT JOIN neighbors
+  ON mr.l_orderkey = neighbors.l_orderkey
+ AND mr.l_linenumber = neighbors.l_linenumber;
+----
+4296 1 1 0
+
+# CASE_ID: EXT-META-014
+# Check FIRST and LAST at the earliest match of each length in each ship mode.
+query TIIRR
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT l_shipmode, match_no, run_len, first_discount, last_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.l_discount) AS first_discount,
+            LAST(A.l_tax) AS last_tax,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+),
+ranked AS (
+    SELECT *,
+        ROW_NUMBER() OVER (
+            PARTITION BY l_shipmode, run_len ORDER BY match_no
+        ) AS length_rank
+    FROM mr
+)
+SELECT l_shipmode, match_no, run_len, first_discount, last_tax
+FROM ranked
+WHERE length_rank = 1
+ORDER BY l_shipmode, run_len;
+----
+AIR 8 2 0.06 0.03
+AIR 4 3 0.06 0.02
+AIR 1 4 0.09 0.03
+MAIL 6 2 0.01 0.03
+MAIL 20 3 0.05 0.06
+MAIL 1 4 0.09 0.05
+TRUCK 22 2 0.06 0.02
+TRUCK 4 3 0.04 0.02
+TRUCK 1 4 0.04 0.01
+
+# CASE_ID: EXT-META-015
+# Both predicates accept every MAIL row. Greedy A+ leaves the last row for B+.
+query III
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+),
+mr AS (
+    SELECT
+        first_a_discount,
+        last_b_orderkey,
+        b_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_discount) AS first_a_discount,
+            LAST(B.l_orderkey) AS last_b_orderkey,
+            COUNT(B.*) AS b_rows
+        ONE ROW PER MATCH
+        PATTERN (A+ B+)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0
+    )
+)
+SELECT
+    b_rows,
+    CAST(first_a_discount IS NOT DISTINCT FROM (
+        SELECT l_discount FROM li ORDER BY l_orderkey, l_linenumber LIMIT 1
+    ) AS INT) AS first_value_matches,
+    CAST(last_b_orderkey IS NOT DISTINCT FROM (
+        SELECT l_orderkey FROM li ORDER BY l_orderkey DESC, l_linenumber DESC LIMIT 1
+    ) AS INT) AS last_value_matches
+FROM mr;
+----
+1 1 1
+
+# CASE_ID: EXT-META-016
+# TPCH clause 08: metadata plus navigation in ALL ROWS output with fixed-width runs.
+query TIITIIRR
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode AS ship_mode,
+        l_orderkey AS orderkey,
+        l_linenumber AS line_no,
+        cls,
+        match_no,
+        seq_no,
+        prev_discount,
+        next_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no,
+            PREV(A.l_discount, 1, -1) AS prev_discount,
+            NEXT(A.l_tax, 1, -1) AS next_tax
+        ALL ROWS PER MATCH
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no,
+    prev_discount,
+    next_tax
+FROM mr
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+----
+TRUCK 59973 4 A 2903 1 0.04 0.07
+TRUCK 59973 5 A 2903 2 0 0.05
+TRUCK 60000 5 A 2903 3 0.05 0.08
+TRUCK 59972 2 A 2902 1 0.1 0.01
+TRUCK 59973 1 A 2902 2 0.03 0.08
+TRUCK 59973 2 A 2902 3 0.03 0.08
+TRUCK 59971 1 A 2901 1 0.08 0.05
+TRUCK 59971 5 A 2901 2 0.02 0.02
+TRUCK 59971 7 A 2901 3 0.07 0.06
+TRUCK 59939 2 A 2900 1 0.01 0.04
+TRUCK 59968 1 A 2900 2 0.06 0.01
+TRUCK 59969 7 A 2900 3 0.07 0.02
+TRUCK 59937 1 A 2899 1 0.06 0.01
+TRUCK 59938 1 A 2899 2 0.08 0.02
+TRUCK 59938 3 A 2899 3 0.01 0.08
+TRUCK 59906 1 A 2898 1 0.02 0.01
+TRUCK 59906 6 A 2898 2 0.08 0.06
+TRUCK 59909 4 A 2898 3 0 0.04
+TRUCK 59875 4 A 2897 1 0.01 0.04
+TRUCK 59875 5 A 2897 2 0.04 0.04
+TRUCK 59876 2 A 2897 3 0.04 0.05
+TRUCK 59846 1 A 2896 1 0.04 0.02
+TRUCK 59873 4 A 2896 2 0.02 0.02
+TRUCK 59873 5 A 2896 3 0.07 0.01
+TRUCK 59843 1 A 2895 1 0.02 0.07
+TRUCK 59845 3 A 2895 2 0.02 0.02
+TRUCK 59845 7 A 2895 3 0.03 0.07
+TRUCK 59841 2 A 2894 1 0.01 0.06
+TRUCK 59841 5 A 2894 2 0 0
+TRUCK 59842 1 A 2894 3 0.04 0.04

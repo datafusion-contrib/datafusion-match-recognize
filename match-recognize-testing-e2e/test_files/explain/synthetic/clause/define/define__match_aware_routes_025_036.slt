@@ -1,0 +1,176 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Each EXPLAIN case exercises evaluator selection for a DEFINE condition that reads the current match.
+include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
+
+# CASE_ID: XPS-DEF-025
+# QUERY_LOCAL: checks the planned evaluator for a match-aware aggregate in DEFINE
+# Check the plan for a CLASSIFIER() condition on B in A B+ C.
+query TT
+EXPLAIN SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND CLASSIFIER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
+----
+logical_plan
+01)Projection: CAST(count(Int64(1)) AS count(*) AS Int64) AS matches, CAST(CASE WHEN sum(q.match_no) IS NOT NULL THEN sum(q.match_no) ELSE Int64(0) END AS Int64) AS match_no_sum, CAST(CASE WHEN sum(q.start_ord) IS NOT NULL THEN sum(q.start_ord) ELSE Int64(0) END AS Int64) AS start_ord_sum, CAST(CASE WHEN sum(q.end_ord) IS NOT NULL THEN sum(q.end_ord) ELSE Int64(0) END AS Int64) AS end_ord_sum, CAST(CASE WHEN sum(q.row_count) IS NOT NULL THEN sum(q.row_count) ELSE Int64(0) END AS Int64) AS row_count_sum
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1)), sum(q.match_no), sum(CAST(q.start_ord AS Int64)), sum(CAST(q.end_ord AS Int64)), sum(q.row_count)]]
+03)----SubqueryAlias: q
+04)------Projection: __mr_match_number AS match_no, __mr_count_summary_0 AS start_ord, __mr_count_summary_1 AS end_ord, __mr_count_summary_2 AS row_count
+05)--------MatchRecognize: partition_by=[synthetic_agg_match_aware_matrix.part] order_by=[synthetic_agg_match_aware_matrix.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_agg_match_aware_matrix.phase = Utf8("A"), B: synthetic_agg_match_aware_matrix.phase = Utf8("B") AND Utf8("B") IS NOT NULL, C: synthetic_agg_match_aware_matrix.phase = Utf8("C")] selected_summaries=[__mr_count_summary_0: first_value(synthetic_agg_match_aware_matrix.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: last_value(synthetic_agg_match_aware_matrix.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_c) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: count(Int64(1)) FILTER (WHERE __mr_classifier IS NOT NULL)] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
+06)----------Projection: synthetic_agg_match_aware_matrix.part, synthetic_agg_match_aware_matrix.ord, synthetic_agg_match_aware_matrix.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_agg_match_aware_matrix.phase = Utf8View("B") IS TRUE AS __mr_symbol_b, synthetic_agg_match_aware_matrix.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
+07)------------TableScan: synthetic_agg_match_aware_matrix projection=[part, ord, phase]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as matches, CASE WHEN sum(q.match_no)@1 IS NOT NULL THEN sum(q.match_no)@1 ELSE 0 END as match_no_sum, CASE WHEN sum(q.start_ord)@2 IS NOT NULL THEN sum(q.start_ord)@2 ELSE 0 END as start_ord_sum, CASE WHEN sum(q.end_ord)@3 IS NOT NULL THEN sum(q.end_ord)@3 ELSE 0 END as end_ord_sum, CASE WHEN sum(q.row_count)@4 IS NOT NULL THEN sum(q.row_count)@4 ELSE 0 END as row_count_sum]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1)), sum(q.match_no), sum(q.start_ord), sum(q.end_ord), sum(q.row_count)]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1)), sum(q.match_no), sum(q.start_ord), sum(q.end_ord), sum(q.row_count)]
+05)--------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1
+06)----------ProjectionExec: expr=[__mr_match_number@0 as match_no, __mr_count_summary_0@1 as start_ord, __mr_count_summary_1@2 as end_ord, __mr_count_summary_2@3 as row_count]
+07)------------MatchRecognizePatternExec: pattern=[A B++ C], input_mode=HashGrouped, defines=[A: Static, B: Static, C: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.ord):DirectEdge, __mr_count_summary_1=LAST(C.ord):DirectEdge, __mr_count_summary_2=COUNT(*):DirectCount] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
+08)--------------HashGroupedOrderExec: partition=[part@0], order=[ord@1 ASC NULLS LAST], emit=unordered, input=unsorted, prune=[packed_comparisons=0x7, rows>=3]
+09)----------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-026
+# QUERY_LOCAL: checks the planned evaluator for a match-aware aggregate in DEFINE
+# Check the plan for a CLASSIFIER() condition on C in A B+ C.
+statement ok
+EXPLAIN SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND CLASSIFIER() IS NOT NULL
+    )
+) q;
+
+# CASE_ID: XPS-DEF-030
+# QUERY_LOCAL: checks the planned evaluator for a match-aware aggregate in DEFINE
+# Check the plan for a CLASSIFIER() condition on B in a bounded B run.
+statement ok
+EXPLAIN SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND CLASSIFIER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
+
+# CASE_ID: XPS-DEF-031
+# QUERY_LOCAL: checks the planned evaluator for a match-aware aggregate in DEFINE
+# Check the plan for a CLASSIFIER() condition on C after a bounded B run.
+statement ok
+EXPLAIN SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND CLASSIFIER() IS NOT NULL
+    )
+) q;

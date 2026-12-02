@@ -1,0 +1,36 @@
+# CASE_ID: RW-MEA-014
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS current_price,
+      SUM(price) AS running_sum,
+      AVG(quantity) AS avg_qty
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  current_price := price
+  running_sum := SUM(price)
+  avg_qty := AVG(quantity)
+DEFINE
+  B := price > 100

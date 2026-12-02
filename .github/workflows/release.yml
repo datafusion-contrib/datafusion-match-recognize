@@ -1,0 +1,242 @@
+name: Release
+
+on:
+  push:
+    tags:
+    - "v*"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Workspace version to validate, with or without a leading v"
+        required: false
+        type: string
+      publish:
+        description: "Publish to crates.io after the release candidate gate passes"
+        required: true
+        default: false
+        type: boolean
+      publish_packages:
+        description: "Recovery only: space-separated unpublished crate names; blank publishes the workspace"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.repository }}-${{ github.ref }}-${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  release-candidate:
+    name: Release Candidate Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with: { fetch-depth: 1 }
+
+    - name: Require ordinary CI for the release commit
+      id: ci
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 ci/scripts/modules/release_ci_status.py "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)"
+
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+
+    - name: Verify workflow supply-chain pins
+      run: ./ci/scripts/modules/github_workflow_pins.py
+
+    - name: Run documentation lint
+      run: python3 ci/scripts/docs_lint.py
+
+    - name: Test release tooling
+      run: python3 ci/scripts/test_release.py
+
+    - name: Free disk space
+      run: ./ci/scripts/free_disk_space.sh
+
+    - name: Configure swap
+      run: |
+        sudo fallocate -l 4G /mnt/swapfile
+        sudo chmod 600 /mnt/swapfile
+        sudo mkswap /mnt/swapfile
+        sudo swapon /mnt/swapfile
+        sudo swapon --show
+
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        cache-all-crates: true
+        cache-on-failure: true
+        env-vars: "CARGO_PROFILE CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL CC CFLAGS CXX CMAKE RUST"
+
+    - name: Install protobuf dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install --no-install-recommends \
+          -y protobuf-compiler libprotobuf-dev
+
+    - name: Install release tools
+      run: |
+        cargo install --locked cargo-audit@${{ env.CARGO_AUDIT_VERSION }}
+        cargo install --locked cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
+
+    - name: Validate release version
+      id: version
+      env:
+        REQUESTED_RELEASE_VERSION: ${{ inputs.release_version }}
+      run: |
+        WORKSPACE_VERSION="$(ci/scripts/modules/workspace_packages.py version)"
+
+        if [ -n "${REQUESTED_RELEASE_VERSION:-}" ]; then
+          case "$REQUESTED_RELEASE_VERSION" in
+            "$WORKSPACE_VERSION"|"v$WORKSPACE_VERSION") ;;
+            *)
+              echo "Requested release version $REQUESTED_RELEASE_VERSION does not match workspace version $WORKSPACE_VERSION"
+              exit 1
+              ;;
+          esac
+        fi
+
+        if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+          case "$GITHUB_REF_NAME" in
+            "$WORKSPACE_VERSION"|"v$WORKSPACE_VERSION") ;;
+            *)
+              echo "Release tag $GITHUB_REF_NAME does not match workspace version $WORKSPACE_VERSION"
+              exit 1
+              ;;
+          esac
+        fi
+
+    - name: Validate MSRV and feature combinations
+      id: msrv
+      run: ci/scripts/modules/rust_msrv.sh
+
+    - name: Verify docs.rs crate builds
+      id: docsrs
+      run: cargo doc --no-deps -p datafusion-hash-grouped-order -p datafusion-match-recognize --all-features --locked
+      env:
+        RUSTDOCFLAGS: -D warnings --cfg docsrs
+
+    - name: Run SemVer compatibility checks
+      id: semver
+      run: ./ci/scripts/modules/workspace_packages.py semver
+
+    - name: Run dependency security audit
+      id: security
+      run: cargo audit --deny warnings
+
+    - name: Run license policy check
+      id: license
+      run: ./ci/scripts/modules/rust_license_policy.py
+
+    - name: Verify publishable package contents
+      id: contents
+      run: ./ci/scripts/modules/rust_package_contents.py --locked
+
+    - name: Verify publishable workspace packages
+      id: packages
+      run: cargo publish --workspace --dry-run --registry crates-io --locked
+
+    - name: Run packaged quickstart and running count examples
+      id: examples
+      run: ./ci/scripts/modules/workspace_packages.py packaged-example
+
+    - name: Summarize release validation
+      if: always()
+      run: python3 ci/scripts/job_summary.py
+      env:
+        CI_TITLE: Release candidate
+        CI_JOB_STATUS: ${{ job.status }}
+        CI_SCOPE: 'Exact-commit ordinary CI, release version, minimum Rust, docs.rs, SemVer, security/license checks, native Cargo dry run and packaged examples.'
+        CI_STEPS_JSON: ${{ toJSON(steps) }}
+
+  publish:
+    name: Publish Crates
+    needs: release-candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    concurrency:
+      group: crates-io-publication
+      cancel-in-progress: false
+    environment:
+      name: crates-io-release
+      url: https://crates.io/crates/datafusion-match-recognize
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with: { fetch-depth: 1 }
+
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        cache-all-crates: true
+        cache-on-failure: true
+        env-vars: "CARGO_PROFILE CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL CC CFLAGS CXX CMAKE RUST"
+
+    - name: Install protobuf dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install --no-install-recommends \
+          -y protobuf-compiler libprotobuf-dev
+
+    - name: Publish workspace packages
+      id: publish
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        PUBLISH_PACKAGES: ${{ inputs.publish_packages }}
+      run: |
+        set -f
+        selection=(--workspace)
+        if [ -n "${PUBLISH_PACKAGES:-}" ]; then
+          selection=()
+          for package in $PUBLISH_PACKAGES; do
+            if [[ ! "$package" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+              echo "Invalid recovery package name: $package" >&2
+              exit 1
+            fi
+            selection+=(-p "$package")
+          done
+          if [ "${#selection[@]}" -eq 0 ]; then
+            echo "Recovery package selection is empty." >&2
+            exit 1
+          fi
+        fi
+        cargo publish --registry crates-io --locked "${selection[@]}"
+
+    - name: Summarize publication
+      if: always()
+      run: python3 ci/scripts/job_summary.py
+      env:
+        CI_TITLE: Crate publication
+        CI_JOB_STATUS: ${{ job.status }}
+        CI_SCOPE: 'Native Cargo publication after the release candidate and configured release environment.'
+        CI_STEPS_JSON: ${{ toJSON(steps) }}
+        CI_LOG_DIR: target/publication-ci

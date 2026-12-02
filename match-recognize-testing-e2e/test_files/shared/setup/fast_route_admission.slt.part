@@ -1,0 +1,24 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Input for current-row DEFINE and Typed admission regressions.
+statement ok
+CREATE TABLE wp14_t (id BIGINT, k VARCHAR, v BIGINT, x BIGINT) AS VALUES
+    (1, 'a', 10, NULL),
+    (2, 'a', 12, 4),
+    (3, 'b', 11, 5),
+    (4, 'a', NULL, 3),
+    (5, 'a', 13, NULL),
+    (6, 'b', 14, NULL),
+    (7, 'a', 15, 9),
+    (8, 'a', 9, 1);

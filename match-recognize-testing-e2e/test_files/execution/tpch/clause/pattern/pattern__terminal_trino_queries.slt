@@ -1,0 +1,125 @@
+# Trino owns the shared SQL; native expectations include partition-end empty matches.
+
+# CASE_ID: EXS-TERMINAL-TRINO-001
+# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-003
+# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+skipif trino
+query IIT
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 1 A
+2 1 A
+3 2 NULL
+NULL 3 NULL
+
+# CASE_ID: EXS-TERMINAL-TRINO-002
+# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-006
+# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+skipif trino
+query IIT
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 1 B
+2 2 NULL
+3 3 NULL
+NULL 4 NULL
+
+# CASE_ID: EXS-TERMINAL-TRINO-003
+# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-008
+# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+skipif trino
+query IIT
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 1 A
+2 1 A
+NULL 2 NULL
+
+# CASE_ID: EXS-TERMINAL-TRINO-004
+# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-009
+# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+skipif trino
+query IIT
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 1 A
+2 1 B
+3 1 A
+NULL 2 NULL
+
+# CASE_ID: EXS-TERMINAL-TRINO-005
+# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-010
+# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+skipif trino
+query IIT
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 1 A
+2 1 B
+3 1 A
+NULL 2 NULL
+
+# CASE_ID: EXS-TERMINAL-TRINO-006
+# QUERY_FROM_CASE: TCX-RPM-003
+# QUERY_FROM_FILE: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt
+skipif trino
+query IIIRI
+/* DERIVED_QUERY */ SELECT 1;
+----
+60000 6 0 NULL 0
+60000 6 0 NULL 0
+60000 5 0 NULL 0
+60000 5 0 NULL 0
+60000 4 0 NULL 0
+
+# CASE_ID: EXS-TERMINAL-TRINO-008
+# QUERY_FROM_CASE: TCX-RPM-REGRESSIONS-004
+# QUERY_FROM_FILE: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt
+skipif trino
+query IIIIII
+/* DERIVED_QUERY */ SELECT 1;
+----
+60000 6 0 0 0 0
+60000 6 0 0 0 0
+60000 5 0 0 0 0
+60000 5 0 0 0 0
+60000 4 0 0 0 0
+
+# CASE_ID: EXS-TERMINAL-TRINO-009
+# QUERY_FROM_CASE: TCX-RPM-REGRESSIONS-005
+# QUERY_FROM_FILE: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt
+skipif trino
+query IIR
+/* DERIVED_QUERY */ SELECT 1;
+----
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+59975 0 NULL
+59975 0 NULL
+59975 0 NULL
+59974 0 NULL
+59974 0 NULL
+59974 0 NULL
+
+# CASE_ID: EXS-TERMINAL-TRINO-010
+# QUERY_FROM_CASE: TCX-REP-CORE-VARIANTS-003
+# QUERY_FROM_FILE: compatibility/execution/support/regression_reproducers/regression_reproducers__core_variants.slt
+skipif trino
+query IITI
+/* DERIVED_QUERY */ SELECT 1;
+----
+NULL NULL NULL 0
+3 1 F 1
+5 1 F 1
+6 1 F 1
+33 1 F 1
+37 1 F 1
+64 1 F 1
+65 1 F 1
+66 1 F 1
+69 1 F 1

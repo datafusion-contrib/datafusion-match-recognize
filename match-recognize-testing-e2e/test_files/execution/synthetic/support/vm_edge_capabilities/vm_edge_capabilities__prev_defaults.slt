@@ -1,0 +1,233 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-VME-010
+# VM PREV honors its explicit offset when a default value is also present.
+query IIII
+WITH src(part, ord, phase, score) AS (
+    VALUES
+        (1, 1, 'A', 10),
+        (1, 2, 'A', 20),
+        (1, 3, 'A', 30),
+        (1, 4, 'B', 40),
+        (1, 5, 'A', 5),
+        (1, 6, 'B', 50)
+)
+SELECT
+    part,
+    match_no,
+    start_ord,
+    b_ord
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND PREV(A.score, 2, 99) = 10
+)
+ORDER BY match_no;
+----
+1 1 1 4
+
+# CASE_ID: EXS-VME-010A
+# Both emitted B-only matches use the explicit default because no A anchor exists.
+query III
+WITH src(part, ord, phase, score) AS (
+    VALUES
+        (1, 1, 'B', 20),
+        (1, 2, 'A', 30),
+        (1, 3, 'B', 40)
+)
+SELECT
+    part,
+    match_no,
+    b_ord
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH
+    PATTERN (A? B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND PREV(A.score, 1, 99) = 99
+)
+ORDER BY match_no;
+----
+1 1 1
+1 2 3
+
+# CASE_ID: EXS-VME-010B
+# PREV uses the explicit default when its physical target precedes the partition.
+query IIII
+WITH src(part, ord, phase, score) AS (
+    VALUES
+        (1, 1, 'A', 10),
+        (1, 2, 'B', 20)
+)
+SELECT
+    part,
+    match_no,
+    start_ord,
+    b_ord
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND PREV(A.score, 2, 99) = 99
+)
+ORDER BY match_no;
+----
+1 1 1 2
+
+# CASE_ID: EXS-VME-010C
+# VM PREV returns an existing NULL value instead of substituting the default.
+query IIII
+WITH src(part, ord, phase, score) AS (
+    VALUES
+        (1, 1, 'A', CAST(NULL AS INT)),
+        (1, 2, 'A', 20),
+        (1, 3, 'A', 30),
+        (1, 4, 'B', 40)
+)
+SELECT
+    part,
+    match_no,
+    start_ord,
+    b_ord
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND PREV(A.score, 2, 99) IS NULL
+)
+ORDER BY match_no;
+----
+1 1 1 4
+
+# CASE_ID: EXS-VME-010D
+# VM PREV returns an explicit Decimal default with the requested Decimal type.
+query III
+WITH src(part, ord, phase, amount) AS (
+    VALUES
+        (1, 1, 'A', CAST(10.50 AS DECIMAL(20, 2))),
+        (1, 2, 'B', CAST(20.00 AS DECIMAL(20, 2)))
+)
+SELECT
+    part,
+    match_no,
+    b_ord
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+            AND PREV(A.amount, 2, 99.99) = CAST(99.99 AS DECIMAL(20, 2))
+)
+ORDER BY match_no;
+----
+1 1 2
+
+# CASE_ID: EXS-VME-010E
+# VM PREV returns an existing Decimal NULL instead of replacing it with zero.
+query IIII
+WITH src(part, ord, phase, amount) AS (
+    VALUES
+        (1, 1, 'A', CAST(NULL AS DECIMAL(20, 2))),
+        (1, 2, 'A', CAST(20.00 AS DECIMAL(20, 2))),
+        (1, 3, 'A', CAST(30.00 AS DECIMAL(20, 2))),
+        (1, 4, 'B', CAST(40.00 AS DECIMAL(20, 2)))
+)
+SELECT
+    part,
+    match_no,
+    start_ord,
+    b_ord
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND PREV(A.amount, 2, 99.99) IS NULL
+)
+ORDER BY match_no;
+----
+1 1 1 4
+
+# CASE_ID: EXS-VME-010F
+# VM decimal PREV comparison treats stored NULL as UNKNOWN, not decimal zero.
+query I
+WITH src(part, ord, phase, amount) AS (
+    VALUES
+        (1, 1, 'A', CAST(NULL AS DECIMAL(20, 2))),
+        (1, 2, 'A', CAST(20.00 AS DECIMAL(20, 2))),
+        (1, 3, 'A', CAST(30.00 AS DECIMAL(20, 2))),
+        (1, 4, 'B', CAST(0.00 AS DECIMAL(20, 2)))
+)
+SELECT COUNT(*) AS matches
+FROM (
+    SELECT part
+    FROM src
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A+ B)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND PREV(A.amount, 2) = amount
+    )
+) q;
+----
+0

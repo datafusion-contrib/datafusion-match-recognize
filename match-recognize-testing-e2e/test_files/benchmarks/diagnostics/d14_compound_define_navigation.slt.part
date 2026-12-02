@@ -1,0 +1,45 @@
+# D14: DEFINE cross-symbol compound PREV(FIRST(A.p, 0), 1, def) and NEXT(LAST(A.p, 1), 1, def)
+# CASE_ID: BM-DIAG-D14
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: compound-navigation
+# BENCHMARK_TIER: datafusion-only
+# DIAGNOSTIC_TARGET: compound-define-navigation
+# DIAGNOSTIC_CONTROL: deferred-aggregate-evaluation
+# Cross-symbol compound navigation in DEFINE with 3-arg defaults stays on Incremental{vm:direct-expr} + in-place offset_input.
+# deferred-aggregate-evaluation disables direct evaluation and falls back to Deferred + upstream BoundedWindowAggExec.
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+skipif trino
+skipif duckdb
+query IIIR
+WITH ord AS (
+    SELECT o_custkey, o_orderdate, o_orderkey, CAST(o_totalprice AS DOUBLE) AS p
+    FROM orders
+),
+matches AS (
+    SELECT o_custkey, a_cnt, b_cnt, b_last
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            COUNT(A.p) AS a_cnt,
+            COUNT(B.p) AS b_cnt,
+            LAST(B.p) AS b_last
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A{2,} B+)
+        DEFINE
+            A AS p >= 150000.0,
+            B AS p > PREV(FIRST(A.p, 0), 1, 0.0)
+                AND p < NEXT(LAST(A.p, 1), 1, 999999.0)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(a_cnt) AS sum_a,
+    SUM(b_cnt) AS sum_b,
+    ROUND(SUM(b_last), 2) AS sum_bl
+FROM matches
+----
+957 2610 2518 127068901.32

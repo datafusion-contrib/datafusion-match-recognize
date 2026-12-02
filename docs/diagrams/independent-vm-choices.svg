@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1672" height="941" viewBox="0 0 1672 941" role="img" aria-labelledby="title desc">
+  <title id="title">Two independent execution choices</title>
+  <desc id="desc">A two-by-two matrix shows Accumulator and Registers aggregate state as rows and Physical and Typed predicate evaluation as columns. Every combination updates the proposed state before evaluating its predicate; the choices are independent.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #e6edf7;
+        --violet-text: #d2b3ff;
+        --teal-fill: #173c43;
+        --teal-line: #47bdb5;
+        --violet-fill: #342947;
+        --violet-line: #b18ae5;
+        --canvas: #151b26;
+        --subtle-panel: #1a2433;
+        --soft-line: #526781;
+        --blue-soft-fill: #1b2c42;
+        --teal-soft-fill: #142f36;
+      }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" markerWidth="21" markerHeight="28" refX="20" refY="14" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 21 14 0 28Z" fill="var(--ink, #082344)"/></marker>
+    <style>
+      text { font-family: 'DejaVu Sans', sans-serif; fill: var(--ink, #082344); }
+      .bold { font-weight: 700; }
+      .violet { fill: var(--violet-text, #8320b7); }
+      .flow { fill: none; stroke: var(--ink, #082344); stroke-width: 4; marker-end: url(#arrow); }
+      .state { fill: var(--teal-fill, #e1f4f4); stroke: var(--teal-line, #008d98); stroke-width: 2.5; }
+      .evaluation { fill: var(--violet-fill, #f1e2fc); stroke: var(--violet-line, #8b1bc4); stroke-width: 2.5; }
+    </style>
+  </defs>
+  <rect width="1672" height="941" fill="var(--canvas, #fff)"/>
+  <text x="34" y="146" font-size="62" class="bold">Two independent execution choices</text>
+  <text x="1001" y="233" text-anchor="middle" font-size="39" class="bold">Predicate evaluation</text>
+  <rect x="350" y="260" width="1297" height="523" rx="5" fill="var(--subtle-panel, #f7fbff)" stroke="var(--soft-line, #cee1f1)" stroke-width="2"/>
+  <path d="M355 260H1642Q1647 260 1647 265V391H350V265Q350 260 355 260Z" fill="var(--blue-soft-fill, #eaf4ff)" stroke="var(--soft-line, #bcd9ee)" stroke-width="2"/>
+  <rect x="30" y="390" width="320" height="392" rx="5" fill="var(--teal-soft-fill, #e6f5f5)" stroke="var(--soft-line, #c4e0ec)" stroke-width="2"/>
+  <path d="M999 260V783M30 584H1647M350 390H1647" fill="none" stroke="var(--soft-line, #c6dfee)" stroke-width="2"/>
+  <text x="34" y="358" font-size="32" class="bold">Aggregate state</text>
+  <text x="674" y="316" text-anchor="middle" font-size="43" class="bold">Physical</text>
+  <text x="674" y="364" text-anchor="middle" font-size="37">One-row batch</text>
+  <text x="1323" y="316" text-anchor="middle" font-size="43" class="bold">Typed</text>
+  <text x="1323" y="364" text-anchor="middle" font-size="37">Scalar instructions</text>
+  <text x="60" y="502" font-size="38" class="bold">Accumulator</text>
+  <text x="60" y="700" font-size="38" class="bold">Registers</text>
+  <path class="flow" d="M636 488H700"/>
+  <path class="flow" d="M1278 488H1342"/>
+  <path class="flow" d="M636 682H700"/>
+  <path class="flow" d="M1278 682H1342"/>
+  <rect x="379" y="417" width="257" height="141" rx="7" class="state"/>
+  <rect x="703" y="417" width="264" height="141" rx="7" class="evaluation"/>
+  <rect x="1023" y="417" width="255" height="141" rx="7" class="state"/>
+  <rect x="1345" y="417" width="277" height="141" rx="7" class="evaluation"/>
+  <rect x="379" y="611" width="257" height="142" rx="7" class="state"/>
+  <rect x="703" y="611" width="264" height="142" rx="7" class="evaluation"/>
+  <rect x="1023" y="611" width="255" height="142" rx="7" class="state"/>
+  <rect x="1345" y="611" width="277" height="142" rx="7" class="evaluation"/>
+  <text x="507" y="479" text-anchor="middle" font-size="36" class="bold">Update</text>
+  <text x="507" y="522" text-anchor="middle" font-size="32" class="bold">accumulator</text>
+  <text x="835" y="499" text-anchor="middle" font-size="32" class="bold violet">PhysicalExpr</text>
+  <text x="1151" y="479" text-anchor="middle" font-size="36" class="bold">Update</text>
+  <text x="1151" y="522" text-anchor="middle" font-size="32" class="bold">accumulator</text>
+  <text x="1483" y="499" text-anchor="middle" font-size="29" class="bold violet">Typed program</text>
+  <text x="507" y="674" text-anchor="middle" font-size="36" class="bold">Run state</text>
+  <text x="507" y="715" text-anchor="middle" font-size="36" class="bold">updates</text>
+  <text x="835" y="693" text-anchor="middle" font-size="32" class="bold violet">PhysicalExpr</text>
+  <text x="1151" y="674" text-anchor="middle" font-size="36" class="bold">Run state</text>
+  <text x="1151" y="715" text-anchor="middle" font-size="36" class="bold">updates</text>
+  <text x="1483" y="693" text-anchor="middle" font-size="29" class="bold violet">Typed program</text>
+  <text x="33" y="876" font-size="40" class="bold">The predicate reads the proposed state, including required updates.</text>
+</svg>

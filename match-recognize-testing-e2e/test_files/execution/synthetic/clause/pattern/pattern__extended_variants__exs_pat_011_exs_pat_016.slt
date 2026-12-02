@@ -1,0 +1,363 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional phase sequences exercise more quantifier, anchor, exclusion, and alternation cases.
+statement ok
+CREATE TABLE synthetic_pattern_ext (
+    part INT,
+    ord INT,
+    tag VARCHAR,
+    score INT
+);
+
+statement ok
+INSERT INTO synthetic_pattern_ext VALUES
+    (1, 1, 'S', 5),
+    (1, 2, 'A', 10),
+    (1, 3, 'B', 20),
+    (1, 4, 'B', 22),
+    (1, 5, 'C', 32),
+    (1, 6, 'A', 11),
+    (1, 7, 'X', 40),
+    (1, 8, 'B', 21),
+    (1, 9, 'C', 34),
+    (1, 10, 'A', 12),
+    (1, 11, 'B', 23),
+    (1, 12, 'E', 50),
+    (2, 1, 'S', 6),
+    (2, 2, 'A', 13),
+    (2, 3, 'B', 24),
+    (2, 4, 'C', 33),
+    (2, 5, 'A', 14),
+    (2, 6, 'X', 41),
+    (2, 7, 'B', 25),
+    (2, 8, 'C', 35),
+    (2, 9, 'E', 51);
+
+# CASE_ID: EXS-PAT-011
+# Extended variant 11: bounded quantifier range in A B{1,2} C.
+# Part 3 has one candidate with no B and one with three Bs.
+query I
+WITH input_rows(part, ord, tag) AS (
+    SELECT part, ord, tag FROM synthetic_pattern_ext
+    UNION ALL
+    VALUES
+        (3, 1, 'A'),
+        (3, 2, 'C'),
+        (3, 3, 'A'),
+        (3, 4, 'B'),
+        (3, 5, 'B'),
+        (3, 6, 'B'),
+        (3, 7, 'C')
+), mr AS (
+    SELECT
+        part,
+        b_rows,
+        run_len
+    FROM input_rows
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            COUNT(B.*) AS b_rows,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS tag = 'A',
+            B AS tag = 'B',
+            C AS tag = 'C'
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 2
+         AND SUM(b_rows) = 3
+         AND SUM(run_len) = 7
+         AND SUM(CASE WHEN run_len BETWEEN 3 AND 4 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PAT-025
+# Extended variant 25: EXCLUDED() is visible as false on emitted ALL ROWS output after excluded rows are filtered.
+query I
+WITH mr AS (
+    SELECT
+        part,
+        ord,
+        tag,
+        cls,
+        is_excluded,
+        match_no
+    FROM synthetic_pattern_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            CLASSIFIER() AS cls,
+            EXCLUDED() AS is_excluded,
+            MATCH_NUMBER() AS match_no
+        ALL ROWS PER MATCH
+        PATTERN (A ({- X -}*) B C)
+        DEFINE
+            A AS tag = 'A',
+            X AS tag = 'X',
+            B AS tag = 'B',
+            C AS tag = 'C'
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 9
+         AND COUNT(*) FILTER (WHERE is_excluded IS FALSE) = 9
+         AND SUM(CASE WHEN tag = 'X' THEN 1 ELSE 0 END) = 0
+         AND SUM(CASE WHEN cls IN ('A', 'B', 'C') THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PAT-026
+# Extended variant 26: EXCLUDED() remains true inside ONE ROW aggregate measures before final filtering.
+query I
+WITH mr AS (
+    SELECT
+        part,
+        match_no,
+        excluded_rows_by_metadata,
+        visible_rows_by_metadata,
+        x_rows
+    FROM synthetic_pattern_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            SUM(CASE WHEN EXCLUDED() THEN 1 ELSE 0 END) AS excluded_rows_by_metadata,
+            SUM(CASE WHEN EXCLUDED() THEN 0 ELSE 1 END) AS visible_rows_by_metadata,
+            COUNT(X.*) AS x_rows
+        ONE ROW PER MATCH
+        PATTERN (A ({- X -}*) B C)
+        DEFINE
+            A AS tag = 'A',
+            X AS tag = 'X',
+            B AS tag = 'B',
+            C AS tag = 'C'
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 3
+         AND SUM(excluded_rows_by_metadata) = 2
+         AND SUM(visible_rows_by_metadata) = 9
+         AND SUM(x_rows) = 2
+         AND SUM(CASE WHEN excluded_rows_by_metadata = x_rows THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PAT-012
+# Extended variant 12: end-anchor tail match for A B E $.
+# Part 3 has an A B E candidate followed by one more row.
+query I
+WITH input_rows(part, ord, tag) AS (
+    SELECT part, ord, tag FROM synthetic_pattern_ext
+    UNION ALL
+    VALUES
+        (3, 1, 'A'),
+        (3, 2, 'B'),
+        (3, 3, 'E'),
+        (3, 4, 'X')
+), mr AS (
+    SELECT
+        part,
+        start_ord,
+        end_ord,
+        match_no
+    FROM input_rows
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            FIRST(A.ord) AS start_ord,
+            FIRST(E.ord) AS end_ord,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A B E $)
+        DEFINE
+            A AS tag = 'A',
+            B AS tag = 'B',
+            E AS tag = 'E'
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 1
+         AND MIN(part) = 1
+         AND MIN(start_ord) = 10
+         AND MIN(end_ord) = 12
+         AND MAX(match_no) = 1
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PAT-013
+# Extended variant 13: exact bounded quantifier in A B{2} C.
+query I
+WITH mr AS (
+    SELECT
+        part,
+        b_rows,
+        run_len
+    FROM synthetic_pattern_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            COUNT(B.*) AS b_rows,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A B{2} C)
+        DEFINE
+            A AS tag = 'A',
+            B AS tag = 'B',
+            C AS tag = 'C'
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN b_rows = 2 AND run_len = 4 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PAT-014
+# Extended variant 14: start-anchored S A B+ C runs.
+# Part 3 has an S A B C candidate after its first row.
+query I
+WITH input_rows(part, ord, tag) AS (
+    SELECT part, ord, tag FROM synthetic_pattern_ext
+    UNION ALL
+    VALUES (3, 1, 'X'), (3, 2, 'S'), (3, 3, 'A'), (3, 4, 'B'), (3, 5, 'C')
+), mr AS (
+    SELECT
+        part,
+        start_ord,
+        b_rows,
+        run_len
+    FROM input_rows
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            FIRST(S.ord) AS start_ord,
+            COUNT(B.*) AS b_rows,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (^ S A B+ C)
+        DEFINE
+            S AS tag = 'S',
+            A AS tag = 'A',
+            B AS tag = 'B',
+            C AS tag = 'C'
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 2
+         AND MIN(start_ord) = 1
+         AND SUM(CASE WHEN b_rows >= 1 AND run_len = b_rows + 3 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PAT-015
+# Extended variant 15: grouped alternation branch A (B C | X B C).
+query IIII
+SELECT part, start_ord, end_ord, x_rows
+FROM synthetic_pattern_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(X.*) AS x_rows
+    ONE ROW PER MATCH
+    PATTERN (A (B C | X B C))
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C',
+        X AS tag = 'X'
+)
+ORDER BY part, start_ord;
+----
+1 6 9 1
+2 2 4 0
+2 5 8 1
+
+# CASE_ID: EXS-PAT-016
+# Extended variant 16: optional B in A B? C.
+# Part 3 adds an adjacent A C to exercise zero B rows.
+query IIII
+WITH input_rows(part, ord, tag) AS (
+    SELECT part, ord, tag FROM synthetic_pattern_ext
+    UNION ALL
+    VALUES (3, 1, 'A'), (3, 2, 'C')
+)
+SELECT part, start_ord, end_ord, b_rows
+FROM input_rows
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    PATTERN (A B? C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, start_ord;
+----
+2 2 4 1
+3 1 2 0

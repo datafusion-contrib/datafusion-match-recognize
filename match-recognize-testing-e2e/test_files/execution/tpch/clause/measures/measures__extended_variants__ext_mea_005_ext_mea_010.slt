@@ -1,0 +1,252 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-MEA-005
+# TPCH clause 05: FIRST/LAST/COUNT measures over bounded runs.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_discount,
+        last_discount,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_discount) AS first_discount,
+            LAST(A.l_discount) AS last_discount,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.03 AND l_tax <= 0.07
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_discount BETWEEN 0 AND 0.1 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN last_discount BETWEEN 0 AND 0.1 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-MEA-006
+# QUERY_FROM_CASE: EXT-META-005
+# QUERY_FROM_FILE: execution/tpch/clause/metadata_navigation/metadata_navigation__extended_variants__ext_meta_005_ext_meta_010.slt
+# TPCH clause 05: metadata measures in ALL ROWS PER MATCH output.
+query IIIIIII
+/* DERIVED_QUERY */ SELECT 1;
+----
+4294 1197 1197 1197 1900 1197 0
+
+# CASE_ID: EXT-MEA-007
+# TPCH clause 05: arithmetic MEASURES over fixed-length runs.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_extendedprice
+    FROM lineitem
+    WHERE l_shipmode IN ('FOB', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        adjusted_first_price,
+        adjusted_last_price,
+        discount_spread
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_extendedprice * (1 - A.l_discount)) AS adjusted_first_price,
+            LAST(A.l_extendedprice * (1 + A.l_tax)) AS adjusted_last_price,
+            LAST(A.l_discount) - FIRST(A.l_discount) AS discount_spread
+        ONE ROW PER MATCH
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN adjusted_first_price > 0 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN adjusted_last_price > 0 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN discount_spread BETWEEN -0.1 AND 0.1 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-MEA-008
+# TPCH clause 05: PREV/NEXT navigation measures with nonnegative defaults.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT
+        prev_discount,
+        next_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            PREV(l_discount, 1, 0) AS prev_discount,
+            NEXT(l_tax, 1, 0) AS next_tax
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN prev_discount >= 0 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN next_tax >= 0 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-MEA-009
+# TPCH clause 05: FIRST/LAST shipdate measures over bounded runs stay populated.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipdate,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_shipdate,
+        last_shipdate,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipdate) AS first_shipdate,
+            LAST(A.l_shipdate) AS last_shipdate,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_shipdate IS NOT NULL AND last_shipdate IS NOT NULL THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-MEA-010
+# TPCH clause 05: one-row metadata measures for classifier, match number, and sequence.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT
+        last_cls,
+        match_no,
+        last_seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS last_cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS last_seq_no
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN last_cls = 'DOWN' THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN match_no >= 1 AND last_seq_no >= 3 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1

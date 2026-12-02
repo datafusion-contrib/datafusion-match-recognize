@@ -1,0 +1,38 @@
+# CASE_ID: RW-SKIP-016
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES PREV(A.price, 1, 0) AS prev_a_price,
+      MATCH_NUMBER() AS match_no,
+      SUM(price) AS total_price
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price >= 80,
+      B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  prev_a_price := PREV(A.price, 1, 0)
+  match_no := MATCH_NUMBER()
+  total_price := SUM(price)
+DEFINE
+  A := price >= 80
+  B := price > 100

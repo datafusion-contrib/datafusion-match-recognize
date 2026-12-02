@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1578" height="997" viewBox="0 0 1578 997" role="img" aria-labelledby="title desc">
+  <title id="title">A Hybrid guard can decide locally</title>
+  <desc id="desc">For phase-B rows with history-dependent H = SUM(A.temperature), temperature -1 gives Guard FALSE and rejects the transition; 23 gives Guard TRUE and accepts this predicate; 24 gives Guard Unknown and checks history. Resolving H to 18 gives TRUE, and resolving it to 0 gives FALSE. A has already passed when B is checked.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #e6edf7;
+        --blue-fill: #203957;
+        --blue-line: #6daff5;
+        --violet-fill: #342947;
+        --violet-line: #b18ae5;
+        --canvas: #151b26;
+        --red-fill: #48272e;
+        --red-line: #ed8791;
+        --teal-fill: #173c43;
+        --teal-line: #47bdb5;
+      }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" markerWidth="23" markerHeight="28" refX="22" refY="14" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 23 14 0 28Z" fill="var(--ink, #082344)"/></marker>
+    <style>
+      text { font-family: 'DejaVu Sans', sans-serif; fill: var(--ink, #082344); }
+      .bold { font-weight: 700; }
+      .mono { font-family: 'DejaVu Sans Mono', monospace; }
+      .flow { fill: none; stroke: var(--ink, #082344); stroke-width: 6; marker-end: url(#arrow); }
+      .input { fill: var(--blue-fill, #e1efff); stroke: var(--blue-line, #0c62c5); stroke-width: 3; }
+      .evaluation { fill: var(--violet-fill, #f0e8fc); stroke: var(--violet-line, #7e2ab9); stroke-width: 3; }
+    </style>
+  </defs>
+  <rect width="1578" height="997" fill="var(--canvas, #fff)"/>
+  <text x="42" y="94" font-size="72" class="bold">A Hybrid guard can decide locally</text>
+  <text x="789" y="171" text-anchor="middle" font-size="46" class="bold">For B, H = SUM(A.temperature) needs history</text>
+  <rect x="28" y="197" width="1523" height="139" rx="9" class="evaluation"/>
+  <text x="789" y="255" text-anchor="middle" font-size="43" class="mono">(temperature &gt;= 20 AND temperature &lt; 24)</text>
+  <text x="789" y="309" text-anchor="middle" font-size="43" class="mono">OR (temperature &gt;= 24 AND H &gt;= 1)</text>
+  <path class="flow" d="M261 473V522"/>
+  <path class="flow" d="M789 473V522"/>
+  <path class="flow" d="M1317 473V522"/>
+  <path class="flow" d="M261 630V681"/>
+  <path class="flow" d="M789 630V681"/>
+  <path class="flow" d="M1317 629V678"/>
+  <rect x="28" y="373" width="467" height="100" rx="7" class="input"/>
+  <rect x="556" y="373" width="467" height="100" rx="7" class="input"/>
+  <rect x="1084" y="373" width="467" height="100" rx="7" class="input"/>
+  <rect x="28" y="526" width="467" height="104" rx="7" class="evaluation"/>
+  <rect x="556" y="526" width="467" height="104" rx="7" class="evaluation"/>
+  <rect x="1084" y="526" width="467" height="103" rx="7" class="evaluation"/>
+  <rect x="28" y="686" width="467" height="110" rx="7" fill="var(--red-fill, #ffe1e1)" stroke="var(--red-line, #c9232d)" stroke-width="3"/>
+  <rect x="556" y="686" width="467" height="110" rx="7" fill="var(--teal-fill, #e0f5f5)" stroke="var(--teal-line, #0091a0)" stroke-width="3"/>
+  <rect x="1084" y="683" width="467" height="97" rx="7" class="evaluation"/>
+  <text x="261" y="435" text-anchor="middle" font-size="41" class="mono">temperature = -1</text>
+  <text x="789" y="435" text-anchor="middle" font-size="41" class="mono">temperature = 23</text>
+  <text x="1317" y="435" text-anchor="middle" font-size="41" class="mono">temperature = 24</text>
+  <text x="261" y="594" text-anchor="middle" font-size="42" class="bold">Guard: FALSE</text>
+  <text x="789" y="593" text-anchor="middle" font-size="42" class="bold">Guard: TRUE</text>
+  <text x="1317" y="591" text-anchor="middle" font-size="40" class="bold">Guard: Unknown</text>
+  <text x="261" y="756" text-anchor="middle" font-size="34" class="bold">Reject this transition</text>
+  <text x="789" y="756" text-anchor="middle" font-size="34" class="bold">Accept this predicate</text>
+  <text x="1317" y="746" text-anchor="middle" font-size="40" class="bold">Check history</text>
+  <text x="1197" y="828" font-size="35" class="mono">H = 18: TRUE</text>
+  <text x="1197" y="874" font-size="35" class="mono">H = 0: FALSE</text>
+  <text x="789" y="955" text-anchor="middle" font-size="40" class="bold">A has already passed when B is checked.</text>
+</svg>

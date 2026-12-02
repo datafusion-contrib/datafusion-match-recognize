@@ -1,0 +1,6 @@
+# Core benchmark test shard 03 (stateful-defines)
+
+include core/c09_four_symbol_cross_nav_tiny_parts.slt.part
+include core/c10_classifier_nav_in_define.slt.part
+include core/c11_noncontiguous_symbol_nav_skip_first.slt.part
+include core/c12_overlapping_stateful_windows.slt.part

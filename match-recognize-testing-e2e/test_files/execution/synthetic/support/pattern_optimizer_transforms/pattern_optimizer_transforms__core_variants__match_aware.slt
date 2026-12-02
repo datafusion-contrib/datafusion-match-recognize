@@ -1,0 +1,97 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A/B/C sequences check match boundaries and pattern preference after optimization.
+statement ok
+CREATE TABLE synthetic_pattern_optimizer_core_v2 (
+    part INT,
+    ord INT,
+    sym VARCHAR,
+    val INT
+);
+
+statement ok
+INSERT INTO synthetic_pattern_optimizer_core_v2 VALUES
+    (1, 1, 'A', 10),
+    (1, 2, 'B', 11),
+    (1, 3, 'C', 12),
+    (1, 4, 'A', 13),
+    (1, 5, 'C', 14),
+    (1, 6, 'B', 15),
+    (1, 7, 'A', 16),
+    (1, 8, 'A', 17),
+    (1, 9, 'B', 18),
+    (1, 10, 'C', 19),
+    (1, 11, 'D', 20),
+    (2, 1, 'A', 20),
+    (2, 2, 'B', 21),
+    (2, 3, 'C', 22),
+    (2, 4, 'B', 23),
+    (2, 5, 'A', 24),
+    (2, 6, 'C', 25);
+
+# CASE_ID: EXS-POT-007
+# Equal row predicates can produce histories distinguished by a later DEFINE.
+query IIII
+SELECT part, match_no, a_rows, b_rows
+FROM synthetic_pattern_optimizer_core_v2
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, COUNT(A.*) AS a_rows, COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    PATTERN ((A | B) X H C)
+    DEFINE
+        A AS ord = 1,
+        B AS ord = 1,
+        X AS ord = 2,
+        H AS ord = 3,
+        C AS ord = 4 AND COUNT(A.val) = 0
+)
+ORDER BY part, match_no;
+----
+1 1 0 1
+2 1 0 1
+
+# CASE_ID: EXS-POT-019
+# Normalizing nested/adjacent copies preserves each candidate's aggregate and anchor updates.
+query IIII
+WITH input(ord, val) AS (VALUES (1, 1), (2, 0), (3, 3), (4, 4), (5, 5))
+SELECT s, e, n, total FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS s, LAST(A.ord) AS e,
+        COUNT(A.*) AS n, SUM(A.val) AS total
+    ONE ROW PER MATCH
+    PATTERN ((A{1,2}){2,3} A?)
+    DEFINE A AS COUNT(A.*) <= 4 AND SUM(A.val) <= 10
+        AND val >= FIRST(A.val)
+) ORDER BY s;
+----
+2 4 3 7
+
+# CASE_ID: EXS-POT-020
+# An optional end anchor must not skip early matches with a running DEFINE aggregate.
+query II
+WITH input(x) AS (VALUES (1), (2), (3), (4))
+SELECT first_x, mn FROM input MATCH_RECOGNIZE (
+    ORDER BY x
+    MEASURES FIRST(x) AS first_x, MATCH_NUMBER() AS mn
+    ONE ROW PER MATCH
+    PATTERN (A (B $)?)
+    DEFINE A AS SUM(A.x) > 0, B AS x = 2
+) ORDER BY mn;
+----
+1 1
+2 2
+3 3
+4 4

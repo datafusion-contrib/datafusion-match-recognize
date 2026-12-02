@@ -1,0 +1,280 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The batch size is two rows, so each A B+ C match spans several input batches.
+statement ok
+CREATE TABLE synthetic_define_hybrid_batches (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    qty INT,
+    flag BOOLEAN
+);
+
+statement ok
+INSERT INTO synthetic_define_hybrid_batches VALUES
+    (1, 1, 'A', 1, true),
+    (1, 2, 'B', 2, true),
+    (1, 3, 'B', 3, false),
+    (1, 4, 'C', 1, true),
+    (1, 5, 'A', 1, true),
+    (1, 6, 'B', 4, true),
+    (1, 7, 'B', 5, true),
+    (1, 8, 'C', 1, true);
+
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+# CASE_ID: EXS-DEF-109
+# A filtered SUM(B.qty) accepts the first run only with FILTER and rejects the
+# second across input batches.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(filtered_qty), 0) AS BIGINT) AS filtered_qty_sum
+FROM (
+    SELECT
+        match_no,
+        start_ord,
+        end_ord,
+        filtered_qty
+    FROM synthetic_define_hybrid_batches
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord,
+            SUM(B.qty) FILTER (WHERE B.flag) AS filtered_qty
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B'
+                 AND SUM(B.qty) FILTER (WHERE B.flag) <= 4
+                 AND CLASSIFIER() = 'B',
+            C AS phase = 'C'
+    )
+) q;
+----
+1 1 1 4 2
+
+# CASE_ID: EXS-DEF-110
+# The B rows at ord 6 and 7 share a qty across the two-row batches.
+# Only that run satisfies the DEFINE bound, and the measure counts the value once.
+query IIII
+WITH input AS (
+    SELECT part, ord, phase, CASE WHEN ord = 7 THEN 4 ELSE qty END AS qty
+    FROM synthetic_define_hybrid_batches
+)
+SELECT match_no, start_ord, end_ord, distinct_qty
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(DISTINCT B.qty) AS distinct_qty
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+             AND COUNT(DISTINCT B.qty) <= 1
+             AND CLASSIFIER() = 'B',
+        C AS phase = 'C'
+)
+ORDER BY match_no;
+----
+1 5 8 1
+
+# CASE_ID: EXS-DEF-111
+# C checks CLASSIFIER() and SUM(B.qty) after the match crosses input batches,
+# rejecting the first run and accepting the second.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(b_qty), 0) AS BIGINT) AS b_qty_sum
+FROM (
+    SELECT
+        match_no,
+        start_ord,
+        end_ord,
+        b_qty
+    FROM synthetic_define_hybrid_batches
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord,
+            SUM(B.qty) AS b_qty
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C'
+                 AND CLASSIFIER() = 'C'
+                 AND SUM(B.qty) >= 6
+    )
+) q;
+----
+1 1 5 8 9
+
+statement ok
+CREATE TABLE synthetic_define_hybrid_filtered_regression (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    qty INT,
+    flag BOOLEAN
+);
+
+statement ok
+INSERT INTO synthetic_define_hybrid_filtered_regression VALUES
+    (1, 1, 'A', 1, true),
+    (1, 2, 'B', 4, false),
+    (1, 3, 'C', 1, true),
+    (1, 4, 'A', 1, true),
+    (1, 5, 'B', 2, true),
+    (1, 6, 'C', 1, true);
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# CASE_ID: EXS-DEF-114
+# A match ending at an input-batch boundary does not skip a MATCH_NUMBER value.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum
+FROM (
+    SELECT
+        match_no
+    FROM synthetic_define_hybrid_batches
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND CLASSIFIER() = 'B',
+            C AS phase = 'C'
+    )
+) q;
+----
+2 3
+
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = true;
+
+# CASE_ID: EXS-DEF-115
+# With managed aggregates disabled, B rejects the second run when its sum reaches 9.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum
+FROM (
+    SELECT
+        match_no
+    FROM synthetic_define_hybrid_batches
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND SUM(B.qty) BETWEEN 2 AND 5,
+            C AS phase = 'C'
+    )
+) q;
+----
+1 1
+
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = false;
+
+statement ok
+SET datafusion.execution.target_partitions = 4;
+
+statement ok
+SET datafusion.execution.batch_size = 8192;
+
+# CASE_ID: EXS-DEF-112
+# B rejects a row when the filtered SUM has no included values yet.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(filtered_qty), 0) AS BIGINT) AS filtered_qty_sum
+FROM (
+    SELECT
+        match_no,
+        start_ord,
+        end_ord,
+        filtered_qty
+    FROM synthetic_define_hybrid_filtered_regression
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord,
+            SUM(B.qty) FILTER (WHERE B.flag) AS filtered_qty
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B'
+                 AND SUM(B.qty) FILTER (WHERE B.flag) >= 1
+                 AND CLASSIFIER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
+----
+1 1 4 6 2
+
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+# CASE_ID: EXS-DEF-113
+# QUERY_FROM_CASE: EXS-DEF-112
+# QUERY_FROM_FILE: execution/synthetic/clause/define/define__deferred_hybrid_batch_boundaries__exs_def_109_exs_def_113.slt
+# The same filtered-SUM result holds when every row is its own input batch.
+query IIIII
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 1 4 6 2
+
+statement ok
+SET datafusion.execution.batch_size = 8192;

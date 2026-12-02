@@ -1,0 +1,378 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
+
+# C checks the decimal average of B rows
+
+# CASE_ID: EXS-AGG-028
+# C checks AVG(B.dec_amount) while matching A B+ C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (AVG(B.dec_amount) IS NULL OR AVG(B.dec_amount) >= 85.00)
+    )
+) q;
+----
+6 10 25 40 21
+
+# CASE_ID: EXS-AGG-029
+# C checks AVG(B.dec_amount) while matching A B{1,2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (AVG(B.dec_amount) IS NULL OR AVG(B.dec_amount) >= 90.00)
+    )
+) q;
+----
+5 9 19 32 18
+
+# CASE_ID: EXS-AGG-030
+# C checks AVG(B.dec_amount) while matching A B{2} C.
+# The first run in part 1 has an average of 106.875 and a maximum of 109.50.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B{2} C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND (AVG(B.dec_amount) IS NULL OR AVG(B.dec_amount) >= 107.00)
+)
+ORDER BY part, match_no;
+----
+1 1 8 11 4
+2 1 4 7 4
+
+# CASE_ID: EXS-AGG-031
+# C checks AVG(B.dec_amount) while matching A B? C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B? C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (AVG(B.dec_amount) IS NULL OR AVG(B.dec_amount) >= 100.00)
+    )
+) q;
+----
+2 2 13 16 5
+
+# CASE_ID: EXS-AGG-032
+# C checks AVG(B.dec_amount) while matching A B* C, including zero B rows.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B* C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (AVG(B.dec_amount) IS NULL OR AVG(B.dec_amount) >= 105.00)
+    )
+) q;
+----
+5 9 26 38 17
+
+# C checks the minimum decimal value from B rows
+
+# CASE_ID: EXS-AGG-033
+# C checks MIN(B.dec_amount) while matching A B+ C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (MIN(B.dec_amount) IS NULL OR MIN(B.dec_amount) >= 90.00)
+    )
+) q;
+----
+5 9 19 32 18
+
+# CASE_ID: EXS-AGG-034
+# C checks MIN(B.dec_amount) while matching A B{1,2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (MIN(B.dec_amount) IS NULL OR MIN(B.dec_amount) >= 95.00)
+    )
+) q;
+----
+5 9 19 32 18
+
+# CASE_ID: EXS-AGG-035
+# C checks MIN(B.dec_amount) while matching A B{2} C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B{2} C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (MIN(B.dec_amount) IS NULL OR MIN(B.dec_amount) >= 100.00)
+    )
+) q;
+----
+3 4 13 22 12
+
+# CASE_ID: EXS-AGG-036
+# C checks MIN(B.dec_amount) while matching A B? C.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B? C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (MIN(B.dec_amount) IS NULL OR MIN(B.dec_amount) >= 105.00)
+    )
+) q;
+----
+2 2 13 16 5
+
+# CASE_ID: EXS-AGG-037
+# C checks MIN(B.dec_amount) while matching A B* C, including zero B rows.
+query IIIII
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(row_count), 0) AS BIGINT) AS row_count_sum
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord,
+        row_count
+    FROM synthetic_agg_match_aware_matrix
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord,
+            COUNT(*) AS row_count
+        ONE ROW PER MATCH
+        PATTERN (A B* C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C' AND (MIN(B.dec_amount) IS NULL OR MIN(B.dec_amount) >= 110.00)
+    )
+) q;
+----
+4 6 25 34 13

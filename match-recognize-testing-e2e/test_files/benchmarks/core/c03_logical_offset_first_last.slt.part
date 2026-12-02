@@ -1,0 +1,41 @@
+# C03: Multi-symbol logical-offset FIRST/LAST in DEFINE and ONE ROW MEASURES
+# CASE_ID: BM-CORE-C03
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: nav-and-anchors
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+query IIRRR
+WITH ord AS (
+    SELECT o_custkey, o_orderdate, o_orderkey, CAST(o_totalprice AS DOUBLE) AS p
+    FROM orders
+),
+matches AS (
+    SELECT o_custkey, b_cnt, b_second, b_penult, c_p
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            COUNT(B.p) AS b_cnt,
+            FIRST(B.p, 1) AS b_second,
+            LAST(B.p, 1) AS b_penult,
+            LAST(C.p) AS c_p
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A B{3,} C)
+        DEFINE
+            A AS p >= 100000.0,
+            B AS LAST(B.p, 1) IS NULL OR p > LAST(B.p, 1),
+            C AS p < FIRST(B.p, 1) AND p < LAST(B.p, 2)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(b_cnt) AS sum_b,
+    ROUND(SUM(b_second), 2) AS sum_b2,
+    ROUND(SUM(b_penult), 2) AS sum_bpen,
+    ROUND(SUM(c_p), 2) AS sum_c
+FROM matches
+----
+359 1206 54882242.12 60437492.41 22848988.04

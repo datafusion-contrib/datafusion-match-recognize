@@ -1,0 +1,306 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional key combinations show which matches stay separate under PARTITION BY.
+statement ok
+CREATE TABLE synthetic_partition_by_ext (
+    account INT,
+    desk VARCHAR,
+    ts INT,
+    pnl INT
+);
+
+statement ok
+INSERT INTO synthetic_partition_by_ext VALUES
+    (1, 'EQ', 1, 120),
+    (1, 'EQ', 2, 125),
+    (1, 'EQ', 3, 90),
+    (1, 'EQ', 4, 130),
+    (1, 'EQ', 5, 80),
+    (1, 'FX', 1, 110),
+    (1, 'FX', 2, 95),
+    (1, 'FX', 3, 115),
+    (1, 'FX', 4, 85),
+    (2, 'EQ', 1, 140),
+    (2, 'EQ', 2, 92),
+    (2, 'EQ', 3, 135),
+    (2, 'EQ', 4, 88),
+    (2, 'FX', 1, 112),
+    (2, 'FX', 2, 118),
+    (2, 'FX', 3, 94);
+
+# CASE_ID: EXS-PART-005
+# Single-key partitioning resets match_number per account.
+query III
+SELECT account, match_no, run_len
+FROM synthetic_partition_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY account
+    ORDER BY ts, desk
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY account, match_no;
+----
+1 1 4
+1 2 3
+2 1 3
+2 2 3
+
+# CASE_ID: EXS-PART-006
+# Multi-key partitioning yields independent account+desk streams.
+query ITI
+SELECT account, desk, match_no
+FROM synthetic_partition_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY account, desk
+    ORDER BY ts
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY account, desk, match_no;
+----
+1 EQ 1
+1 EQ 2
+1 FX 1
+1 FX 2
+2 EQ 1
+2 EQ 2
+2 FX 1
+
+# CASE_ID: EXS-PART-007
+# No PARTITION BY creates one global match stream.
+query II
+SELECT match_no, run_len
+FROM synthetic_partition_by_ext
+MATCH_RECOGNIZE (
+    ORDER BY account, ts, desk
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY match_no;
+----
+1 4
+2 3
+3 3
+4 3
+
+# CASE_ID: EXS-PART-008
+# Expression-derived partition keys keep independent numbering.
+query TI
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        CASE
+            WHEN desk = 'EQ' THEN 'EQ_BUCKET'
+            ELSE 'FX_BUCKET'
+        END AS bucket
+    FROM synthetic_partition_by_ext
+)
+SELECT bucket, match_no
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY bucket
+    ORDER BY account, ts
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY bucket, match_no;
+----
+EQ_BUCKET 1
+EQ_BUCKET 2
+EQ_BUCKET 3
+EQ_BUCKET 4
+FX_BUCKET 1
+FX_BUCKET 2
+FX_BUCKET 3
+
+# CASE_ID: EXS-PART-009
+# Single-key desk partitions with ts/account tie-break ordering.
+query TII
+SELECT desk, match_no, run_len
+FROM synthetic_partition_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY desk
+    ORDER BY ts, account
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY desk, match_no;
+----
+EQ 1 4
+EQ 2 3
+FX 1 3
+FX 2 3
+
+# CASE_ID: EXS-PART-010
+# Account partitions with descending order alter match boundaries.
+query III
+SELECT account, match_no, run_len
+FROM synthetic_partition_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY account
+    ORDER BY ts DESC, desk DESC
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY account, match_no;
+----
+1 1 3
+2 1 3
+
+# CASE_ID: EXS-PART-011
+# The partition key is zero for every input row, creating a single partition.
+query III
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        account - account AS const_part
+    FROM synthetic_partition_by_ext
+)
+SELECT const_part, match_no, run_len
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY const_part
+    ORDER BY account, ts, desk
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY const_part, match_no;
+----
+0 1 4
+0 2 3
+0 3 3
+0 4 3
+
+# CASE_ID: EXS-PART-012
+# Expression time buckets partition rows into early/late streams.
+query TII
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        CASE
+            WHEN ts <= 2 THEN 'EARLY'
+            ELSE 'LATE'
+        END AS ts_bucket
+    FROM synthetic_partition_by_ext
+)
+SELECT ts_bucket, match_no, run_len
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY ts_bucket
+    ORDER BY account, desk, ts
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY ts_bucket, match_no;
+----
+EARLY 1 4
+EARLY 2 2
+LATE 1 2
+LATE 2 2
+LATE 3 2
+
+# CASE_ID: EXS-PART-013
+# Nullable partition expression funnels all FX rows into one NULL-key stream.
+query TII
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        CASE
+            WHEN desk = 'EQ' THEN CAST(account AS VARCHAR)
+            ELSE CAST(NULL AS VARCHAR)
+        END AS eq_account_or_null
+    FROM synthetic_partition_by_ext
+)
+SELECT eq_account_or_null, match_no, run_len
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY eq_account_or_null
+    ORDER BY account, ts
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 110,
+        LOW AS pnl < 100
+)
+ORDER BY eq_account_or_null NULLS LAST, match_no;
+----
+1 1 3
+1 2 2
+2 1 2
+2 2 2
+NULL 1 2
+NULL 2 2
+NULL 3 3

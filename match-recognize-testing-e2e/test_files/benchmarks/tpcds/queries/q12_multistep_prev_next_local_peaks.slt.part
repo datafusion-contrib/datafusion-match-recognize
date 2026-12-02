@@ -1,0 +1,50 @@
+# Q12: Multi-step PREV/NEXT local peak detection (offsets 1, 2, 3) in DEFINE and MEASURES
+# CASE_ID: BM-TPCDS-Q12
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-navigation
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: web_sales | ws_bill_customer_sk; ws_sold_date_sk ASC, ws_sold_time_sk ASC, ws_order_number ASC, ws_item_sk ASC
+
+query IRRR
+WITH ws AS (
+    SELECT
+        ws_bill_customer_sk,
+        ws_sold_date_sk,
+        ws_sold_time_sk,
+        ws_order_number,
+        ws_item_sk,
+        CAST(ws_net_paid AS DOUBLE) AS paid
+    FROM web_sales
+    WHERE ws_bill_customer_sk IS NOT NULL
+        AND ws_sold_date_sk IS NOT NULL
+        AND ws_net_paid IS NOT NULL
+),
+matches AS (
+    SELECT peak_paid, p3, n2
+    FROM ws
+    MATCH_RECOGNIZE (
+        PARTITION BY ws_bill_customer_sk
+        ORDER BY ws_sold_date_sk, ws_sold_time_sk, ws_order_number, ws_item_sk
+        MEASURES
+            FIRST(PEAK.paid) AS peak_paid,
+            FIRST(PEAK.paid) - COALESCE(PREV(PEAK.paid, 3), 0.0) AS p3,
+            COALESCE(NEXT(PEAK.paid, 2), 0.0) AS n2
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (PRE PEAK POST)
+        DEFINE
+            PEAK AS paid > COALESCE(PREV(paid, 1), 0.0)
+                AND paid > COALESCE(PREV(paid, 2), 0.0)
+                AND paid > COALESCE(NEXT(paid, 1), 0.0)
+                AND paid > COALESCE(NEXT(paid, 2), 0.0),
+            POST AS paid < PREV(paid, 1)
+    )
+)
+SELECT
+    COUNT(*) AS peaks,
+    ROUND(SUM(peak_paid), 2) AS sum_peak,
+    ROUND(SUM(p3), 2) AS sum_p3,
+    ROUND(SUM(n2), 2) AS sum_n2
+FROM matches
+----
+130220 787581895.3 536954291.27 156485759.7

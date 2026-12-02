@@ -1,0 +1,407 @@
+# =============================================================================
+# 10.4 Multi-Phase Patterns
+# =============================================================================
+
+# Test 10.4.1: V-shape pattern (high-middle-low-middle-high)
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-001
+
+query IIIRR
+SELECT m_orderkey, m_first_line, m_count, m_valley_price, m_recovery_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MIN(l_extendedprice) AS m_valley_price,
+        LAST(l_extendedprice) AS m_recovery_price
+    ONE ROW PER MATCH
+    PATTERN (HIGH DOWN+ LOW UP+ RECOVERY)
+    DEFINE
+        HIGH AS l_extendedprice > 50000,
+        DOWN AS l_extendedprice BETWEEN 30000 AND 50000,
+        LOW AS l_extendedprice < 30000,
+        UP AS l_extendedprice BETWEEN 30000 AND 50000,
+        RECOVERY AS l_extendedprice > 50000
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+326 1 6 8749.2 60251.96
+1121 1 5 14705.6 56319.63
+1444 1 6 6535.08 51379.44
+2438 1 7 15756.7 79479.72
+2565 1 6 26579 62563.2
+3362 2 5 2736.03 81920.02
+5027 2 6 3988.26 85290
+5186 2 5 14351.12 60228.7
+5921 1 5 26735.39 54301.22
+6310 2 6 16604.46 69997.48
+
+# Test 10.4.2: Alternating price bands (high-low-medium-low)
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-002
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_price_range
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_extendedprice) - MIN(l_extendedprice) AS m_price_range
+    ONE ROW PER MATCH
+    PATTERN (HIGH LOW MED LOW)
+    DEFINE
+        HIGH AS l_extendedprice > 60000,
+        LOW AS l_extendedprice < 30000,
+        MED AS l_extendedprice BETWEEN 30000 AND 60000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+163 1 4 58695.21
+710 2 4 60573.61
+738 1 4 56657.5
+774 1 4 81528.7
+807 3 4 70642.19
+871 2 4 58577.22
+1092 1 4 81939.32
+1154 2 4 59508.7
+1284 1 4 80678.15
+1316 3 4 55335.8
+
+# Test 10.4.3: Increasing quantity sequence
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-003
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_growth
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        LAST(l_quantity) - FIRST(l_quantity) AS m_growth
+    ONE ROW PER MATCH
+    PATTERN (LOW MED{2,} HIGH)
+    DEFINE
+        LOW AS l_quantity < 20,
+        MED AS l_quantity BETWEEN 20 AND 35,
+        HIGH AS l_quantity > 35
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+644 4 4 31
+1028 3 4 31
+1122 1 4 32
+1124 2 5 30
+1156 1 4 27
+1317 2 4 29
+1697 1 4 43
+1794 2 4 44
+1861 1 4 31
+2023 4 4 41
+
+# Test 10.4.4: Decreasing price sequence
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-004
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_decline
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        FIRST(l_extendedprice) - LAST(l_extendedprice) AS m_decline
+    ONE ROW PER MATCH
+    PATTERN (HIGH MED{2,} LOW)
+    DEFINE
+        HIGH AS l_extendedprice > 50000,
+        MED AS l_extendedprice BETWEEN 20000 AND 50000,
+        LOW AS l_extendedprice < 20000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+69 1 4 46770.09
+129 2 6 61550.92
+225 3 4 70180.38
+326 1 4 60655.19
+645 4 4 80400.12
+993 4 4 58145.25
+1089 1 4 64611.1
+1120 2 4 36210.11
+1347 1 5 62742.24
+1444 1 4 60567.9
+
+# Test 10.4.5: Peak detection pattern (low-high-low)
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-005
+
+query IIRI
+SELECT m_orderkey, m_linenumber, m_peak_price, m_count
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        PEAK.l_linenumber AS m_linenumber,
+        PEAK.l_extendedprice AS m_peak_price,
+        COUNT(*) AS m_count
+    ONE ROW PER MATCH
+    PATTERN (LOW+ PEAK LOW+)
+    DEFINE
+        LOW AS l_extendedprice < 40000,
+        PEAK AS l_extendedprice > 60000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+32 5 77433.4 4
+67 4 78182.28 5
+69 5 76520.64 5
+100 3 62673.16 3
+165 2 65300.23 3
+166 3 77817.59 3
+224 3 73877.9 4
+225 3 84824.1 6
+226 6 83079.84 3
+322 2 64196.64 7
+
+# Test 10.4.6: Valley detection pattern (high-low-high)
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-006
+
+query IIRI
+SELECT m_orderkey, m_linenumber, m_valley_qty, m_count
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        VALLEY.l_linenumber AS m_linenumber,
+        VALLEY.l_quantity AS m_valley_qty,
+        COUNT(*) AS m_count
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ VALLEY HIGH+)
+    DEFINE
+        HIGH AS l_quantity > 30,
+        VALLEY AS l_quantity < 15
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+33 3 5 4
+100 4 14 3
+166 2 13 3
+224 4 12 4
+225 6 12 3
+226 5 2 5
+325 2 5 3
+353 5 9 3
+420 4 12 5
+450 2 5 4
+
+# =============================================================================
+# 10.5 Combined Pattern Features
+# =============================================================================
+
+# Test 10.5.1: Repeated group with exclusion
+# Sort by match length to include matches with two iterations.
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-007
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_max_discount
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_discount) AS m_max_discount
+    ONE ROW PER MATCH
+    PATTERN ((A ({- IGNORE -}) B)+)
+    DEFINE
+        A AS l_discount < 0.05,
+        IGNORE AS l_discount BETWEEN 0.05 AND 0.07,
+        B AS l_discount > 0.07
+)
+ORDER BY m_count DESC, m_orderkey, m_first_line, m_max_discount
+LIMIT 10;
+----
+33572 2 6 0.09
+35104 2 6 0.1
+42503 2 6 0.09
+54406 1 6 0.1
+5 1 3 0.08
+33 2 3 0.09
+68 5 3 0.09
+134 1 3 0.09
+192 1 3 0.09
+195 1 3 0.08
+
+# Test 10.5.2: Permutation with quantifiers and alternation
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-008
+
+query IIIRT
+SELECT m_orderkey, m_first_line, m_count, m_first_qty, m_pattern
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        FIRST(l_quantity) AS m_first_qty,
+        CLASSIFIER() AS m_pattern
+    ONE ROW PER MATCH
+    PATTERN (PERMUTE(A, B)+ (C | D))
+    DEFINE
+        A AS l_quantity < 25,
+        B AS l_quantity > 35,
+        C AS l_discount < 0.05,
+        D AS l_discount >= 0.05
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 1 3 17 D
+7 2 3 9 C
+32 4 3 4 C
+67 3 3 5 D
+68 1 5 3 C
+69 4 3 3 D
+70 4 3 11 D
+71 2 3 3 C
+97 1 3 13 D
+99 2 3 5 D
+
+# CASE_ID: TCX-PAT-003
+# Quantifier Tests for MATCH_RECOGNIZE
+# Tests: +, *, ?, {n}, {n,m}, {n,} quantifiers
+# Uses TPC-H rows so DataFusion and Trino evaluate the same input.
+
+
+# Confirm that the expected TPC-H rows are loaded.
+query I
+SELECT COUNT(*) FROM lineitem;
+----
+60175
+
+# =============================================================================
+# 2.1 Basic Quantifiers - Plus (+) - One or More
+# =============================================================================
+
+# Test 2.1.1: A+ - minimum boundary (exactly 1 match)
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_max_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (HIGH+)
+    DEFINE
+        HIGH AS l_quantity > 45
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+3 2 1 49
+5 3 1 50
+7 3 1 46
+39 3 1 46
+68 2 2 46
+69 1 1 48
+100 3 1 46
+101 1 1 49
+129 1 1 46
+130 2 1 48
+
+# Test 2.1.2: A+ - multiple matches (2-5)
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-011
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_first_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        FIRST(l_extendedprice) AS m_first_price
+    ONE ROW PER MATCH
+    PATTERN (MED+)
+    DEFINE
+        MED AS l_extendedprice BETWEEN 20000 AND 60000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 1 2 24710.35
+1 4 3 25816.56
+2 1 1 36596.28
+3 1 3 42436.8
+3 5 2 48519.24
+4 1 1 53456.4
+5 2 1 29672.24
+6 1 1 48040.43
+7 1 1 20673.84
+7 4 3 42913.64
+
+# Test 2.1.3: A+ followed by B
+# CASE_ID: TCX-PAT-REAL-WORLD-PLUS-012
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_max_discount
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_discount) AS m_max_discount
+    ONE ROW PER MATCH
+    PATTERN (LOW+ HIGH)
+    DEFINE
+        LOW AS l_discount < 0.05,
+        HIGH AS l_discount >= 0.05
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 1 2 0.09
+3 4 3 0.1
+5 1 2 0.07
+7 4 2 0.08
+32 2 2 0.09
+33 2 2 0.05
+34 1 2 0.08
+35 1 2 0.06
+39 5 2 0.06
+65 1 3 0.09
+
+# =============================================================================

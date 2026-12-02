@@ -1,0 +1,208 @@
+# CASE_ID: TDCX-RUN-001
+# TPC-DS Trino compatibility: nullable demographic FKs remain unmatched after joins.
+query IIII
+WITH sales AS (
+    SELECT
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        ss.ss_cdemo_sk,
+        cd.cd_demo_sk,
+        cd.cd_gender
+    FROM store_sales ss
+    LEFT JOIN customer_demographics cd ON ss.ss_cdemo_sk = cd.cd_demo_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+),
+rows_with_unmatched AS (
+    SELECT
+        ss_cdemo_sk,
+        cd_demo_sk,
+        cls
+    FROM sales
+    MATCH_RECOGNIZE (
+        PARTITION BY ss_ticket_number
+        ORDER BY ss_item_sk
+        MEASURES
+            CLASSIFIER() AS cls
+        ALL ROWS PER MATCH WITH UNMATCHED ROWS
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (KNOWN_DEMO)
+        DEFINE
+            KNOWN_DEMO AS cd_demo_sk IS NOT NULL AND cd_gender IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS emitted_rows,
+    SUM(CASE WHEN cls = 'KNOWN_DEMO' THEN 1 ELSE 0 END) AS matched_demo_rows,
+    SUM(CASE WHEN cls IS NULL THEN 1 ELSE 0 END) AS unmatched_rows,
+    SUM(CASE WHEN ss_cdemo_sk IS NULL OR cd_demo_sk IS NULL THEN 1 ELSE 0 END) AS missing_demo_rows
+FROM rows_with_unmatched;
+----
+60304 57652 2652 2652
+
+# CASE_ID: TDCX-RUN-002
+# TPC-DS Trino compatibility: nested CTE preserves overlapping customer review runs.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query III
+WITH nested_customer AS (
+    WITH selected AS (
+        SELECT
+            c_customer_sk,
+            c_last_review_date_sk
+        FROM customer
+        WHERE c_customer_sk BETWEEN 1 AND 10000
+    )
+    SELECT
+        c_customer_sk,
+        c_last_review_date_sk
+    FROM selected
+),
+review_runs AS (
+    SELECT
+        first_customer_sk,
+        review_rows
+    FROM nested_customer
+    MATCH_RECOGNIZE (
+        ORDER BY c_customer_sk
+        MEASURES
+            FIRST(KNOWN_REVIEW.c_customer_sk) AS first_customer_sk,
+            COUNT(KNOWN_REVIEW.*) AS review_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (KNOWN_REVIEW+)
+        DEFINE
+            KNOWN_REVIEW AS c_last_review_date_sk IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(review_rows), 0) AS review_rows,
+    MIN(first_customer_sk) AS first_customer_sk
+FROM review_runs;
+----
+9691 311726 1
+
+# CASE_ID: TDCX-RUN-003
+# TPC-DS Trino compatibility: cross-channel UNION ALL with explicit decimal casts.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query TIIIR
+WITH channel_sales AS (
+    SELECT
+        'store' AS channel,
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        CAST(ss_net_paid AS DECIMAL(7, 2)) AS amount,
+        CAST(ss_coupon_amt AS DECIMAL(7, 2)) AS coupon_amt,
+        CAST(NULL AS DECIMAL(7, 2)) AS adjustment_amt
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 500
+    UNION ALL
+    SELECT
+        'catalog' AS channel,
+        cs_order_number AS order_no,
+        cs_item_sk AS item_sk,
+        CAST(cs_net_paid AS DECIMAL(7, 2)) AS amount,
+        CAST(cs_coupon_amt AS DECIMAL(7, 2)) AS coupon_amt,
+        CAST(NULL AS DECIMAL(7, 2)) AS adjustment_amt
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 500
+    UNION ALL
+    SELECT
+        'web' AS channel,
+        ws_order_number AS order_no,
+        ws_item_sk AS item_sk,
+        CAST(ws_net_paid AS DECIMAL(7, 2)) AS amount,
+        CAST(ws_coupon_amt AS DECIMAL(7, 2)) AS coupon_amt,
+        CAST(NULL AS DECIMAL(7, 2)) AS adjustment_amt
+    FROM web_sales
+    WHERE ws_order_number BETWEEN 1 AND 500
+),
+matches AS (
+    SELECT
+        match_channel,
+        paid_rows,
+        non_null_adjustment_rows,
+        amount_sum
+    FROM channel_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY channel, order_no
+        ORDER BY order_no, item_sk
+        MEASURES
+            FIRST(PAID.channel) AS match_channel,
+            COUNT(PAID.*) AS paid_rows,
+            COUNT(PAID.adjustment_amt) AS non_null_adjustment_rows,
+            SUM(PAID.amount) AS amount_sum
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (PAID{2,})
+        DEFINE
+            PAID AS amount IS NOT NULL
+                AND COALESCE(coupon_amt, CAST(0 AS DECIMAL(7, 2))) >= CAST(0 AS DECIMAL(7, 2))
+    )
+)
+SELECT
+    match_channel,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(paid_rows), 0) AS paid_rows,
+    COALESCE(SUM(paid_rows - non_null_adjustment_rows), 0) AS null_adjustment_rows,
+    COALESCE(SUM(amount_sum), CAST(0 AS DECIMAL(18, 2))) AS total_paid
+FROM matches
+GROUP BY match_channel
+ORDER BY match_channel;
+----
+catalog 3899 23457 23457 54451817.79
+store 4996 31645 31645 54325636.73
+web 5554 40904 40904 94113498.24
+
+# CASE_ID: TDCX-RUN-004
+# TPC-DS Trino compatibility: three-valued AND/OR over nullable strings and money.
+# With a missing joined reason and null loss, the right disjunct can be true
+# while the left is unknown.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIIIR
+WITH returns AS (
+    SELECT
+        sr.sr_ticket_number,
+        sr.sr_item_sk,
+        sr.sr_returned_date_sk,
+        sr.sr_return_time_sk,
+        r.r_reason_desc,
+        sr.sr_return_amt,
+        sr.sr_net_loss
+    FROM store_returns sr
+    LEFT JOIN reason r ON sr.sr_reason_sk = r.r_reason_sk
+    WHERE sr.sr_ticket_number BETWEEN 1 AND 5000
+      AND sr.sr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        match_rows,
+        non_null_reason_rows,
+        loss_sum
+    FROM returns
+    MATCH_RECOGNIZE (
+        PARTITION BY sr_ticket_number
+        ORDER BY sr_item_sk, sr_returned_date_sk, sr_return_time_sk
+        MEASURES
+            COUNT(MIXED.*) AS match_rows,
+            COUNT(MIXED.r_reason_desc) AS non_null_reason_rows,
+            SUM(MIXED.sr_net_loss) AS loss_sum
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (MIXED+)
+        DEFINE
+            MIXED AS (r_reason_desc <> 'reason not present' AND sr_return_amt > CAST(0 AS DECIMAL(7, 2)))
+                OR (r_reason_desc IS NULL AND sr_net_loss IS NULL)
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(match_rows), 0) AS matched_rows,
+    COALESCE(SUM(non_null_reason_rows), 0) AS non_null_reason_rows,
+    SUM(CASE WHEN loss_sum IS NULL THEN 1 ELSE 0 END) AS null_loss_matches,
+    COALESCE(SUM(loss_sum), CAST(0 AS DECIMAL(18, 2))) AS total_loss
+FROM matches;
+----
+5484 8220 8136 53 4689396.77

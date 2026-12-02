@@ -1,0 +1,386 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional matched, empty, excluded, and unmatched rows compare every output mode.
+statement ok
+CREATE TABLE synthetic_rows_per_match_ext (
+    part INT,
+    ord INT,
+    band VARCHAR,
+    metric INT
+);
+
+statement ok
+INSERT INTO synthetic_rows_per_match_ext VALUES
+    (1, 1, 'L', 6),
+    (1, 2, 'L', 8),
+    (1, 3, 'M', 12),
+    (1, 4, 'H', 15),
+    (1, 5, 'L', 7),
+    (1, 6, 'H', 18),
+    (1, 7, 'L', 5),
+    (1, 8, 'H', 14),
+    (1, 9, 'H', 16),
+    (2, 1, 'L', 4),
+    (2, 2, 'M', 11),
+    (2, 3, 'L', 6),
+    (2, 4, 'M', 13),
+    (2, 5, 'H', 17),
+    (2, 6, 'L', 5),
+    (2, 7, 'H', 19);
+
+# CASE_ID: EXS-RPM-007
+# Extended variant 7: ONE ROW PER MATCH summary for LOW* HIGH+.
+query IIIIII
+SELECT
+    part,
+    start_ord,
+    first_high_ord,
+    last_high_ord,
+    high_rows,
+    match_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(LOW.ord) AS start_ord,
+        FIRST(HIGH.ord) AS first_high_ord,
+        LAST(HIGH.ord) AS last_high_ord,
+        COUNT(HIGH.*) AS high_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (LOW* HIGH+)
+    DEFINE
+        LOW AS metric < 10,
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no;
+----
+1 NULL 4 4 1 1
+1 5 6 6 1 2
+1 7 8 9 2 3
+2 NULL 5 5 1 1
+2 6 7 7 1 2
+
+# CASE_ID: EXS-RPM-008
+# Extended variant 8: ONE ROW PER MATCH with CLASSIFIER and MATCH_SEQUENCE_NUMBER.
+query IITIII
+SELECT
+    part,
+    start_ord,
+    cls,
+    match_no,
+    seq_no,
+    peak_metric
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(ord) AS start_ord,
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        MAX(HIGH.metric) AS peak_metric
+    ONE ROW PER MATCH
+    PATTERN (LOW* HIGH+)
+    DEFINE
+        LOW AS metric < 10,
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no;
+----
+1 4 HIGH 1 1 15
+1 5 HIGH 2 2 18
+1 7 HIGH 3 3 16
+2 5 HIGH 1 1 17
+2 6 HIGH 2 2 19
+
+# CASE_ID: EXS-RPM-009
+# Extended variant 9: ALL ROWS PER MATCH SHOW EMPTY MATCHES for HIGH*.
+query IITTII
+SELECT
+    part,
+    ord,
+    band,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (HIGH*)
+    DEFINE
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 L NULL 1 1
+1 2 L NULL 2 1
+1 3 M NULL 3 1
+1 4 H HIGH 4 1
+1 5 L NULL 5 1
+1 6 H HIGH 6 1
+1 7 L NULL 7 1
+1 8 H HIGH 8 1
+1 9 H HIGH 8 2
+1 NULL NULL NULL 9 1
+2 1 L NULL 1 1
+2 2 M NULL 2 1
+2 3 L NULL 3 1
+2 4 M NULL 4 1
+2 5 H HIGH 5 1
+2 6 L NULL 6 1
+2 7 H HIGH 7 1
+2 NULL NULL NULL 8 1
+
+# CASE_ID: EXS-RPM-010
+# Extended variant 10: ALL ROWS PER MATCH OMIT EMPTY MATCHES for HIGH*.
+query IITTII
+SELECT
+    part,
+    ord,
+    band,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (HIGH*)
+    DEFINE
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 4 H HIGH 4 1
+1 6 H HIGH 6 1
+1 8 H HIGH 8 1
+1 9 H HIGH 8 2
+2 5 H HIGH 5 1
+2 7 H HIGH 7 1
+
+# CASE_ID: EXS-RPM-011
+# Extended variant 11: ALL ROWS PER MATCH WITH UNMATCHED ROWS for HIGH+.
+query IITTII
+SELECT
+    part,
+    ord,
+    band,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (HIGH+)
+    DEFINE
+        HIGH AS metric >= 14
+)
+ORDER BY part, ord;
+----
+1 1 L NULL NULL NULL
+1 2 L NULL NULL NULL
+1 3 M NULL NULL NULL
+1 4 H HIGH 1 1
+1 5 L NULL NULL NULL
+1 6 H HIGH 2 1
+1 7 L NULL NULL NULL
+1 8 H HIGH 3 1
+1 9 H HIGH 3 2
+2 1 L NULL NULL NULL
+2 2 M NULL NULL NULL
+2 3 L NULL NULL NULL
+2 4 M NULL NULL NULL
+2 5 H HIGH 1 1
+2 6 L NULL NULL NULL
+2 7 H HIGH 2 1
+
+# CASE_ID: EXS-RPM-012
+# Extended variant 12: exclusion-aware ONE ROW PER MATCH summary.
+query IIIIIT
+SELECT
+    part,
+    start_ord,
+    high_ord,
+    mid_rows,
+    match_no,
+    cls
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(LOW.ord) AS start_ord,
+        FIRST(HIGH.ord) AS high_ord,
+        COUNT(MID.*) AS mid_rows,
+        MATCH_NUMBER() AS match_no,
+        CLASSIFIER() AS cls
+    ONE ROW PER MATCH
+    PATTERN (LOW ({- MID -}*) HIGH)
+    DEFINE
+        LOW AS metric < 10,
+        MID AS metric >= 10 AND metric < 14,
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no;
+----
+1 2 4 1 1 HIGH
+1 5 6 0 2 HIGH
+1 7 8 0 3 HIGH
+2 3 5 1 1 HIGH
+2 6 7 0 2 HIGH
+
+# CASE_ID: EXS-RPM-013
+# Additional variant 13: SHOW EMPTY over HIGH* threshold 14.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (HIGH*)
+    DEFINE
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 6 NULL 1 1
+1 2 8 NULL 2 1
+1 3 12 NULL 3 1
+1 4 15 HIGH 4 1
+1 5 7 NULL 5 1
+1 6 18 HIGH 6 1
+1 7 5 NULL 7 1
+1 8 14 HIGH 8 1
+1 9 16 HIGH 8 2
+1 NULL NULL NULL 9 1
+2 1 4 NULL 1 1
+2 2 11 NULL 2 1
+2 3 6 NULL 3 1
+2 4 13 NULL 4 1
+2 5 17 HIGH 5 1
+2 6 5 NULL 6 1
+2 7 19 HIGH 7 1
+2 NULL NULL NULL 8 1
+
+# CASE_ID: EXS-RPM-014
+# Additional variant 14: SHOW EMPTY over HIGH* threshold 15.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (HIGH*)
+    DEFINE
+        HIGH AS metric >= 15
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 6 NULL 1 1
+1 2 8 NULL 2 1
+1 3 12 NULL 3 1
+1 4 15 HIGH 4 1
+1 5 7 NULL 5 1
+1 6 18 HIGH 6 1
+1 7 5 NULL 7 1
+1 8 14 NULL 8 1
+1 9 16 HIGH 9 1
+1 NULL NULL NULL 10 1
+2 1 4 NULL 1 1
+2 2 11 NULL 2 1
+2 3 6 NULL 3 1
+2 4 13 NULL 4 1
+2 5 17 HIGH 5 1
+2 6 5 NULL 6 1
+2 7 19 HIGH 7 1
+2 NULL NULL NULL 8 1
+
+# CASE_ID: EXS-RPM-015
+# Additional variant 15: SHOW EMPTY by symbol band on part 1.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (HIGH*)
+    DEFINE
+        HIGH AS band = 'H'
+)
+WHERE part = 1
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 6 NULL 1 1
+1 2 8 NULL 2 1
+1 3 12 NULL 3 1
+1 4 15 HIGH 4 1
+1 5 7 NULL 5 1
+1 6 18 HIGH 6 1
+1 7 5 NULL 7 1
+1 8 14 HIGH 8 1
+1 9 16 HIGH 8 2
+1 NULL NULL NULL 9 1

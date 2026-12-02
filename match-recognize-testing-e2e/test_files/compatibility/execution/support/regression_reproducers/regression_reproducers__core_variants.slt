@@ -1,0 +1,187 @@
+# Terminal-empty records keep Trino goldens; native cases derive their SQL.
+# CASE_ID: TCX-REP-001
+
+query I
+SELECT COUNT(*) FROM lineitem;
+----
+60175
+
+# A{1,3} (A A)* A B must assign the final row to B.
+query IIIT
+WITH input AS (
+  SELECT l_orderkey, l_linenumber FROM lineitem
+  ORDER BY l_orderkey, l_linenumber LIMIT 100
+)
+SELECT l_orderkey, l_linenumber, m1, m2
+FROM input
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey
+  ORDER BY l_linenumber
+  MEASURES
+    MATCH_NUMBER() AS m1,
+    CLASSIFIER() AS m2
+  ALL ROWS PER MATCH
+  PATTERN (A{1,3} (A A)* A B)
+  DEFINE
+    A AS TRUE,
+    B AS TRUE
+)
+ORDER BY l_orderkey, l_linenumber
+LIMIT 10
+----
+1 1 1 A
+1 2 1 A
+1 3 1 A
+1 4 1 A
+1 5 1 B
+3 1 1 A
+3 2 1 A
+3 3 1 A
+3 4 1 A
+3 5 1 B
+
+# WITH UNMATCHED ROWS keeps COUNT(l_linestatus) correct for optional B? A? matches.
+# Reproduces fuzz seed 1765613505.
+# CASE_ID: TCX-REP-CORE-VARIANTS-003
+
+skipif DataFusion
+skipif substrait
+query IITI
+SELECT l_orderkey, l_linenumber, l_linestatus, m1
+FROM lineitem
+MATCH_RECOGNIZE (
+  ORDER BY l_orderkey ASC, l_linenumber ASC NULLS LAST, l_linestatus ASC NULLS FIRST
+  MEASURES
+    COUNT(l_linestatus) AS m1
+  ALL ROWS PER MATCH WITH UNMATCHED ROWS
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN (B? A?)
+  DEFINE
+    A AS l_returnflag = 'O',
+    B AS l_linenumber < 26
+)
+ORDER BY l_linenumber ASC NULLS FIRST, l_linestatus ASC, m1 DESC NULLS FIRST, l_orderkey ASC
+LIMIT 10
+----
+3 1 F 1
+5 1 F 1
+6 1 F 1
+33 1 F 1
+37 1 F 1
+64 1 F 1
+65 1 F 1
+66 1 F 1
+69 1 F 1
+70 1 F 1
+
+# SKIP TO FIRST B preserves overlapping matches for C+ PERMUTE(A, C, B).
+# CASE_ID: TCX-REP-CORE-VARIANTS-004
+
+query IIIRIT
+WITH input AS (
+  SELECT
+    ROW_NUMBER() OVER (ORDER BY l_orderkey, l_linenumber) AS rn,
+    l_orderkey,
+    l_linenumber,
+    l_quantity
+  FROM lineitem
+  ORDER BY rn
+)
+SELECT rn, l_orderkey, l_linenumber, l_quantity, m1, m2
+FROM input
+MATCH_RECOGNIZE (
+  ORDER BY rn
+  MEASURES
+    MATCH_NUMBER() AS m1,
+    CLASSIFIER() AS m2
+  ALL ROWS PER MATCH
+  AFTER MATCH SKIP TO FIRST B
+  PATTERN (C{1,} PERMUTE(A, C, B))
+  DEFINE
+    A AS TRUE,
+    B AS l_quantity >= 10,
+    C AS l_quantity > 43
+)
+WHERE l_orderkey >= 640 AND l_orderkey < 650
+ORDER BY rn, m1
+----
+622 640 1 49 19 C
+623 640 2 40 19 B
+633 643 2 48 20 C
+634 643 3 23 20 A
+635 643 4 39 20 B
+636 643 5 47 20 C
+636 643 5 47 21 C
+637 644 1 46 21 C
+638 644 2 11 21 B
+639 644 3 44 21 C
+640 644 4 7 21 A
+645 645 2 47 22 C
+646 645 3 46 22 C
+647 645 4 49 22 C
+648 645 5 43 22 A
+649 645 6 18 22 B
+
+# PREV(A.l_linestatus) stays NULL on rows emitted as unmatched.
+# CASE_ID: TCX-REP-CORE-VARIANTS-005
+
+query IIITT
+SELECT l_orderkey, l_linenumber, m1, m2, m3
+FROM lineitem
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey, l_linenumber
+  MEASURES
+    MATCH_NUMBER() AS m1,
+    CLASSIFIER() AS m2,
+    PREV(A.l_linestatus) AS m3
+  ALL ROWS PER MATCH WITH UNMATCHED ROWS
+  PATTERN (A A A)
+  DEFINE
+    A AS TRUE
+)
+ORDER BY l_orderkey, l_linenumber
+LIMIT 10
+----
+1 1 NULL NULL NULL
+1 2 NULL NULL NULL
+1 3 NULL NULL NULL
+1 4 NULL NULL NULL
+1 5 NULL NULL NULL
+1 6 NULL NULL NULL
+2 1 NULL NULL NULL
+3 1 NULL NULL NULL
+3 2 NULL NULL NULL
+3 3 NULL NULL NULL
+
+# FIRST(B.l_linenumber) stays NULL on A rows until a B row is matched.
+# CASE_ID: TCX-REP-CORE-VARIANTS-006
+
+query IIITI
+SELECT l_orderkey, l_linenumber, m1, m2, m3
+FROM lineitem
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey
+  ORDER BY l_linenumber
+  MEASURES
+    MATCH_NUMBER() AS m1,
+    CLASSIFIER() AS m2,
+    FIRST(B.l_linenumber) AS m3
+  ALL ROWS PER MATCH
+  PATTERN (A+ B)
+  DEFINE
+    A AS TRUE,
+    B AS TRUE
+)
+ORDER BY l_orderkey, l_linenumber
+LIMIT 10
+----
+1 1 1 A NULL
+1 2 1 A NULL
+1 3 1 A NULL
+1 4 1 A NULL
+1 5 1 A NULL
+1 6 1 B 6
+3 1 1 A NULL
+3 2 1 A NULL
+3 3 1 A NULL
+3 4 1 A NULL

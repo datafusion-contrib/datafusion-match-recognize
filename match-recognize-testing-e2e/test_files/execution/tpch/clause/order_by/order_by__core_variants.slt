@@ -1,0 +1,208 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-ORD-001
+# TPCH clause 02: ascending order key and line number.
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    down_line,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        first_up_line,
+        down_line
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(START.l_shipmode) AS ship_mode,
+            FIRST(START.l_orderkey) AS start_orderkey,
+            FIRST(UP.l_linenumber) AS first_up_line,
+            FIRST(DOWN.l_linenumber) AS down_line,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey, first_up_line
+LIMIT 20;
+----
+MAIL 59844 2 1 903
+MAIL 59716 2 1 902
+MAIL 59652 1 3 901
+MAIL 59648 2 2 900
+MAIL 59622 5 6 899
+MAIL 59554 4 5 898
+MAIL 59494 5 6 897
+MAIL 59398 5 2 896
+MAIL 59396 2 4 895
+MAIL 59296 1 4 894
+MAIL 59110 4 2 893
+MAIL 59079 2 5 892
+MAIL 59043 2 3 891
+MAIL 58976 1 2 890
+MAIL 58887 2 5 889
+MAIL 58855 3 7 888
+MAIL 58817 4 2 887
+MAIL 58662 3 4 886
+MAIL 58535 5 2 885
+MAIL 58406 3 2 884
+
+# CASE_ID: EXT-ORD-002
+# TPCH clause 02: descending order key and line number.
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    end_orderkey,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        end_orderkey,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey DESC, l_linenumber DESC
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            LAST(A.l_orderkey) AS end_orderkey,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.03
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey DESC, end_orderkey DESC
+LIMIT 20;
+----
+MAIL 7 1 3 1743
+MAIL 39 35 4 1742
+MAIL 101 70 3 1741
+MAIL 224 224 2 1740
+MAIL 260 226 3 1739
+MAIL 289 262 3 1738
+MAIL 293 290 2 1737
+RAIL 35 3 4 1737
+MAIL 325 295 4 1736
+RAIL 65 35 4 1736
+TRUCK 32 6 3 1736
+MAIL 358 357 3 1735
+RAIL 68 67 4 1735
+TRUCK 67 33 4 1735
+MAIL 386 386 2 1734
+RAIL 98 70 4 1734
+TRUCK 96 71 2 1734
+MAIL 482 480 3 1733
+RAIL 135 130 4 1733
+REG AIR 32 1 3 1733
+
+# CASE_ID: EXT-ORD-003
+# TPCH clause 02: ship-date-first ordering with deterministic tie-breakers.
+query TDDII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipdate,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    first_shipdate,
+    last_shipdate,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        first_shipdate,
+        last_shipdate,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_shipdate) AS first_shipdate,
+            LAST(A.l_shipdate) AS last_shipdate,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_tax >= 0.04
+    )
+) q
+ORDER BY match_no DESC, ship_mode, first_shipdate, last_shipdate
+LIMIT 20;
+----
+REG AIR 1998-11-18 1998-11-21 4 1271
+REG AIR 1998-11-09 1998-11-13 4 1270
+REG AIR 1998-10-31 1998-11-01 2 1269
+REG AIR 1998-10-28 1998-10-30 2 1268
+TRUCK 1998-11-10 1998-11-13 4 1268
+MAIL 1998-11-11 1998-11-11 2 1267
+REG AIR 1998-10-23 1998-10-26 3 1267
+TRUCK 1998-10-31 1998-11-01 2 1267
+MAIL 1998-11-01 1998-11-01 2 1266
+REG AIR 1998-10-13 1998-10-13 2 1266
+TRUCK 1998-10-26 1998-10-29 5 1266
+MAIL 1998-10-24 1998-10-25 2 1265
+REG AIR 1998-10-08 1998-10-09 2 1265
+TRUCK 1998-10-20 1998-10-23 2 1265
+MAIL 1998-10-16 1998-10-19 5 1264
+REG AIR 1998-10-06 1998-10-06 2 1264
+TRUCK 1998-10-16 1998-10-18 4 1264
+MAIL 1998-10-11 1998-10-13 2 1263
+REG AIR 1998-10-01 1998-10-04 2 1263
+TRUCK 1998-10-12 1998-10-12 2 1263

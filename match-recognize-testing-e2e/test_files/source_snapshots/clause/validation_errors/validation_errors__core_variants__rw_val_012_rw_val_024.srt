@@ -1,0 +1,272 @@
+# CASE_ID: RW-VAL-012
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES PREV(price) AS prev_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  prev_price := PREV(price)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-VAL-013
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price - LAG(price) AS a_vs_prev
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAG not allowed in MEASURES. Use PREV instead.
+
+# CASE_ID: RW-VAL-014
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES ROW_NUMBER() OVER (ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS row_num
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: Standard window function ROW_NUMBER not allowed in MEASURES. Use MATCH_RECOGNIZE-specific functions instead.
+
+# CASE_ID: RW-VAL-017
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES PREV(price, 1, 0, 99) AS prev_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: PREV in MATCH_RECOGNIZE expects one to three arguments
+
+# CASE_ID: RW-VAL-018
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES NEXT(price
+        ORDER BY
+          price_date) AS next_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE function 'NEXT' does not support function argument clauses
+
+# CASE_ID: RW-VAL-019
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST (price
+        ORDER BY
+          price_date) AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE function 'FIRST' does not support function argument clauses
+
+# CASE_ID: RW-VAL-020
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES PREV(price, -1, 0) AS prev_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  prev_price := PREV(price, -1, 0)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-VAL-021
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST (PREV(price)) AS first_prev_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_prev_price := FIRST(PREV(price))
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-VAL-022
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS current_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price > 100,
+      B AS price > PREV(SUM(B.price))
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  current_price := price
+DEFINE
+  A := price > 100
+  B := (price > PREV(SUM(B.price)))
+
+# CASE_ID: RW-VAL-023
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS current_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price > FIRST (LAG(price))
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  current_price := price
+DEFINE
+  A := (price > FIRST(LAG(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)))
+
+# CASE_ID: RW-VAL-024
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST (DISTINCT A.price) AS first_a_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE function 'first' does not support duplicate treatment

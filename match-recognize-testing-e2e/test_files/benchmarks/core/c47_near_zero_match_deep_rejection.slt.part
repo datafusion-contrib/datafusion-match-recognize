@@ -1,0 +1,39 @@
+# C47: Near-zero-match deep stateful prefix rejection scan over 6M lineitem
+# CASE_ID: BM-CORE-C47
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: patterns-pruning-motifs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIR
+WITH matches AS (
+    SELECT a_cnt, b_cnt, sum_price
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.l_orderkey) AS a_cnt,
+            COUNT(B.l_orderkey) AS b_cnt,
+            SUM(l_extendedprice) AS sum_price
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A{4,12} B{3,8} C)
+        DEFINE
+            A AS l_quantity >= 12 AND SUM(A.l_quantity) <= 450,
+            B AS l_quantity <= 42 AND SUM(B.l_quantity) <= 300,
+            C AS l_quantity = 50
+                AND l_discount = 0.10
+                AND l_tax = 0.08
+                AND l_shipmode = 'AIR'
+                AND l_returnflag = 'R'
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    COALESCE(SUM(a_cnt), 0) AS tot_a,
+    COALESCE(SUM(b_cnt), 0) AS tot_b,
+    COALESCE(SUM(sum_price), 0) AS tot_price
+FROM matches
+----
+0 0 0 0

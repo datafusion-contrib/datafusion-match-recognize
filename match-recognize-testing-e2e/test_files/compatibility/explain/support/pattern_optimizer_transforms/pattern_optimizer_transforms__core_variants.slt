@@ -1,0 +1,35 @@
+# CASE_ID: TCP-POT-001
+# Formatting smoke for an anchored pattern with an excluded repeat.
+# QUERY_LOCAL: formatting smoke for anchored excluded-repeat pattern
+statement ok
+EXPLAIN SELECT m_orderkey, m_pattern_len, m_noise_count, m_total_value
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        FIRST(l_orderkey) AS m_orderkey,
+        COUNT(*) AS m_pattern_len,
+        COUNT(NOISE.l_orderkey) AS m_noise_count,
+        SUM(l_extendedprice) AS m_total_value
+    ONE ROW PER MATCH
+    PATTERN (^ START ({- NOISE -}*) FINISH $)
+    DEFINE
+        START AS l_quantity >= 40,
+        NOISE AS l_discount BETWEEN 0.03 AND 0.05,
+        FINISH AS l_quantity <= 10 AND l_discount >= 0.06
+);
+
+# CASE_ID: TCP-POT-002
+# QUERY_LOCAL: no corresponding execution case exists in the Trino pattern optimizer support shard
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN (A B*)
+    DEFINE
+        A AS l_tax > 0,
+        B AS l_tax > 0 AND l_quantity >= 1
+);

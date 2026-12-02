@@ -1,0 +1,229 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Candidate forks and Deferred path switches must preserve aggregate values.
+# The expected rows follow running aggregate semantics for each chosen path.
+
+# CASE_ID: EXS-DEF-122
+# DIMENSIONS: feature=define,metadata; backend=accumulator; dataset=synthetic; risk=accumulator-fork
+# The chosen Utf8 prefix includes a duplicate and a NULL before the third distinct value.
+query ITI
+WITH t(id, s) AS (VALUES (1, 'x'), (2, 'x'), (3, NULL), (4, 'y'), (5, 'z'), (6, 'w'))
+SELECT id, cls, mn FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (A+ B) DEFINE B AS COUNT(DISTINCT A.s) = 3)
+ORDER BY id;
+----
+1 A 1
+2 A 1
+3 A 1
+4 A 1
+5 A 1
+6 B 1
+
+# CASE_ID: EXS-DEF-123
+# DIMENSIONS: feature=define,metadata; backend=accumulator; dataset=synthetic; risk=accumulator-fork
+# A nonempty A run has a positive DISTINCT count after candidate forks.
+query ITI
+WITH t(id, s) AS (VALUES (1, 'x'), (2, 'y'), (3, 'z'), (4, 'w'), (5, 'q'), (6, 'r'))
+SELECT id, cls, mn FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (A+ B) DEFINE B AS COUNT(DISTINCT A.s) = 0)
+ORDER BY id;
+----
+
+# CASE_ID: EXS-DEF-124
+# DIMENSIONS: feature=define,metadata; backend=accumulator; dataset=synthetic; risk=accumulator-fork
+# The same winning prefix exercises DISTINCT on Utf8View.
+query ITI
+WITH t(id, s) AS (VALUES (1, 'x'), (2, 'x'), (3, NULL), (4, 'y'), (5, 'z'), (6, 'w'))
+SELECT id, cls, mn FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (A+ B)
+ DEFINE B AS COUNT(DISTINCT arrow_cast(A.s, 'Utf8View')) = 3)
+ORDER BY id;
+----
+1 A 1
+2 A 1
+3 A 1
+4 A 1
+5 A 1
+6 B 1
+
+# CASE_ID: EXS-DEF-125
+# DIMENSIONS: feature=define,metadata; evaluator=deferred; dataset=synthetic; risk=path-switch
+# Switching Deferred paths must retain the shared prefix values in ARRAY_AGG.
+# Row 2 passes only while row 1's maximum of 2 survives in the prefix.
+query ITI
+WITH t(id, v) AS (VALUES (1, 2), (2, 1), (3, 3))
+SELECT id, cls, mn FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (B+) DEFINE B AS ARRAY_MAX(ARRAY_AGG(B.v)) = 2)
+ORDER BY id;
+----
+1 B 1
+2 B 1
+
+# CASE_ID: EXS-DEF-126
+# DIMENSIONS: feature=define,metadata; evaluator=deferred; dataset=synthetic; risk=path-switch
+# A later row must not change the verdict for an earlier rejected start.
+query ITI
+WITH t(id, v) AS (VALUES (1, 1), (2, 2), (3, 3), (4, 1))
+SELECT id, cls, mn FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (B+) DEFINE B AS ARRAY_MAX(ARRAY_AGG(B.v)) <= 2)
+ORDER BY id;
+----
+1 B 1
+2 B 1
+4 B 2
+
+# CASE_ID: EXS-DEF-127
+# DIMENSIONS: feature=define,metadata; evaluator=deferred; dataset=synthetic; risk=path-switch
+# ARRAY_SUM must see the values belonging to the current candidate path.
+query ITI
+WITH t(id, v) AS (VALUES (1, 1), (2, 2), (3, 3))
+SELECT id, cls, mn FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (B+) DEFINE B AS ARRAY_SUM(ARRAY_AGG(B.v)) <= 3)
+ORDER BY id;
+----
+1 B 1
+2 B 1
+3 B 2
+
+# CASE_ID: EXS-DEF-128
+# DIMENSIONS: feature=define,metadata; evaluator=deferred; dataset=synthetic; risk=path-switch
+# An ARRAY_SUM path switch must preserve match boundaries on the final row.
+query ITI
+WITH t(id, v) AS (VALUES (1, 1), (2, 2), (3, 3), (4, 1))
+SELECT id, cls, mn FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (B+) DEFINE B AS ARRAY_SUM(ARRAY_AGG(B.v)) <= 3)
+ORDER BY id;
+----
+1 B 1
+2 B 1
+3 B 2
+4 B 3
+
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+# CASE_ID: EXS-DEF-152
+# Overlapping B/C restores XOR state after the greedy B branch consumes C.
+# Parts 6 and 7 reject zero for empty and all-null B input.
+query II
+WITH t(part, id, phase, v, expected) AS (VALUES
+ (1, 1, 'A', 0, 0), (1, 2, 'C', 9, -1),
+ (2, 1, 'A', 0, 0), (2, 2, 'B', NULL, 0), (2, 3, 'C', 9, -1),
+ (3, 1, 'A', 0, 0), (3, 2, 'B', 7, 0), (3, 3, 'B', 7, 0), (3, 4, 'C', 9, 0),
+ (4, 1, 'A', 0, 0), (4, 2, 'B', 0, 0), (4, 3, 'C', 9, 0),
+ (5, 1, 'A', 0, 0), (5, 2, 'B', 7, 0), (5, 3, 'C', 9, 7),
+ (6, 1, 'A', 0, 0), (6, 2, 'C', 9, 0),
+ (7, 1, 'A', 0, 0), (7, 2, 'B', NULL, 0), (7, 3, 'C', 9, 0))
+SELECT part, xor_value FROM t
+MATCH_RECOGNIZE (
+ PARTITION BY part ORDER BY id
+ MEASURES BIT_XOR(B.v) AS xor_value
+ ONE ROW PER MATCH PATTERN (A B* C)
+ DEFINE A AS phase = 'A', B AS phase != 'A',
+ C AS phase = 'C' AND (BIT_XOR(B.v) = expected
+      OR (BIT_XOR(B.v) IS NULL AND expected = -1)))
+ORDER BY part;
+----
+1 NULL
+2 NULL
+3 0
+4 0
+5 7
+
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = true;
+
+# CASE_ID: EXS-DEF-154
+# QUERY_FROM_CASE: EXS-DEF-152
+# QUERY_FROM_FILE: execution/synthetic/clause/define/define__accumulator_contract__exs_def_122_exs_def_128.slt
+# Deferred retracts XOR values and preserves empty, all-null, and real-zero results.
+query II
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 NULL
+2 NULL
+3 0
+4 0
+5 7
+
+# CASE_ID: EXS-DEF-165
+# Deferred must recover the AVG of the shared prefix after rejecting the first branch.
+query I
+WITH input(id, v) AS (VALUES
+    (1, CAST(1 AS DOUBLE)), (2, CAST(1e20 AS DOUBLE)), (3, CAST(0 AS DOUBLE))
+)
+SELECT z
+FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES LAST(Z.id) AS z
+    ONE ROW PER MATCH
+    PATTERN (^ X (X | D) Z)
+    DEFINE X AS id <= 2 AND AVG(X.v) IS NOT NULL,
+           D AS id = 2 AND AVG(X.v) IS NOT NULL,
+           Z AS id = 3 AND AVG(X.v) = 1
+);
+----
+3
+
+# CASE_ID: EXS-DEF-166
+# The first branch's percentile argument must not leak into its sibling.
+query I
+WITH input(id, v) AS (VALUES (1, NULL::DOUBLE), (2, NULL::DOUBLE), (3, NULL::DOUBLE))
+SELECT z
+FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES LAST(Z.id) AS z
+    ONE ROW PER MATCH
+    PATTERN (^ X (X | D) Z)
+    DEFINE
+        X AS id <= 2 AND PERCENTILE_CONT(v, CASE WHEN id = 2 THEN
+            CASE WHEN CLASSIFIER() = 'X' THEN 0.25 ELSE 0.75 END END) IS NULL,
+        D AS id = 2 AND PERCENTILE_CONT(v, CASE WHEN id = 2 THEN
+            CASE WHEN CLASSIFIER() = 'X' THEN 0.25 ELSE 0.75 END END) IS NULL,
+        Z AS id = 3 AND COUNT(X.*) = 1
+);
+----
+3
+
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = false;
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+# CASE_ID: EXS-DEF-161
+# False/NULL masks skip extreme values; selected NULLs preserve an all-NULL result.
+query IIII
+WITH input(part, ord, v, selected) AS (VALUES
+    (1,1,3,true),(1,2,-99,false),(1,3,NULL,true),(1,4,99,NULL),(1,5,-2,true),
+    (2,1,4,false),(2,2,NULL,true),(2,3,5,NULL))
+SELECT part, n, lo, hi FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES COUNT(*) AS n, MIN(A.v) FILTER (WHERE A.selected) AS lo,
+        MAX(A.v) FILTER (WHERE A.selected) AS hi
+    ONE ROW PER MATCH PATTERN (A+)
+    DEFINE A AS COALESCE(MIN(A.v) FILTER (WHERE A.selected), 0) >= -2
+        AND COALESCE(MAX(A.v) FILTER (WHERE A.selected), 0) <= 3
+) ORDER BY part;
+----
+1 5 -2 3
+2 3 NULL NULL

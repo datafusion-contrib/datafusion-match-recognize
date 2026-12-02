@@ -1,0 +1,65 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Known phase sequences exercise concatenation, alternation, quantifiers, anchors, exclusion, and PERMUTE.
+statement ok
+CREATE TABLE synthetic_pattern (
+    part INT,
+    ord INT,
+    tag VARCHAR,
+    score INT
+);
+
+statement ok
+INSERT INTO synthetic_pattern VALUES
+    (1, 1, 'S', 5),
+    (1, 2, 'A', 10),
+    (1, 3, 'B', 20),
+    (1, 4, 'B', 22),
+    (1, 5, 'C', 32),
+    (1, 6, 'A', 11),
+    (1, 7, 'X', 40),
+    (1, 8, 'B', 21),
+    (1, 9, 'C', 34),
+    (1, 10, 'A', 12),
+    (1, 11, 'B', 23),
+    (1, 12, 'E', 50),
+    (2, 1, 'S', 6),
+    (2, 2, 'A', 13),
+    (2, 3, 'B', 24),
+    (2, 4, 'C', 33),
+    (2, 5, 'A', 14),
+    (2, 6, 'X', 41),
+    (2, 7, 'B', 25),
+    (2, 8, 'C', 35),
+    (2, 9, 'E', 51);
+
+# CASE_ID: XPS-PAT-001
+# QUERY_FROM_CASE: EXS-PAT-001
+# QUERY_FROM_FILE: execution/synthetic/clause/pattern/pattern__core_variants__exs_pat_001_exs_pat_010.slt
+# DIMENSIONS: feature=explain,pattern; evaluator=static; dataset=synthetic
+# Explain core case 1: concatenation A B C.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: synthetic_pattern.part ASC NULLS LAST, match_no ASC NULLS LAST
+02)--Projection: synthetic_pattern.part, __mr_count_summary_0 AS start_ord, __mr_count_summary_1 AS mid_ord, __mr_count_summary_2 AS end_ord, __mr_count_summary_3 AS start_tag, __mr_match_number AS match_no
+03)----MatchRecognize: partition_by=[synthetic_pattern.part] order_by=[synthetic_pattern.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_pattern.tag = Utf8("A"), B: synthetic_pattern.tag = Utf8("B"), C: synthetic_pattern.tag = Utf8("C")] selected_summaries=[__mr_count_summary_0: first_value(synthetic_pattern.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: first_value(synthetic_pattern.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_b) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: first_value(synthetic_pattern.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_c) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_3: first_value(synthetic_pattern.tag) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST]] output={passthrough_columns=[synthetic_pattern.part], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int32?,__mr_count_summary_3:Utf8View?]]}
+04)------Projection: synthetic_pattern.part, synthetic_pattern.ord, synthetic_pattern.tag, synthetic_pattern.tag = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_pattern.tag = Utf8View("B") IS TRUE AS __mr_symbol_b, synthetic_pattern.tag = Utf8View("C") IS TRUE AS __mr_symbol_c
+05)--------TableScan: synthetic_pattern projection=[part, ord, tag]
+physical_plan
+01)ProjectionExec: expr=[part@0 as part, __mr_count_summary_0@2 as start_ord, __mr_count_summary_1@3 as mid_ord, __mr_count_summary_2@4 as end_ord, __mr_count_summary_3@5 as start_tag, __mr_match_number@1 as match_no]
+02)--MatchRecognizePatternExec: pattern=[A B C], input_mode=HashGrouped, defines=[A: Static, B: Static, C: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.ord):DirectEdge, __mr_count_summary_1=FIRST(B.ord):DirectEdge, __mr_count_summary_2=FIRST(C.ord):DirectEdge, __mr_count_summary_3=FIRST(A.tag):DirectEdge] output={passthrough_columns=[part], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int32?,__mr_count_summary_3:Utf8View?]]}
+03)----HashGroupedOrderExec: partition=[part@0], order=[ord@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x7, rows>=3]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]

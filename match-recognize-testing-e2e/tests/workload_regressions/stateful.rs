@@ -1,0 +1,326 @@
+// Licensed under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+use super::support::*;
+use datafusion::physical_plan::collect;
+use std::time::Instant;
+
+fn activity_events(cycles_per_account: &[usize]) -> Vec<Event> {
+    let pattern = [
+        ("start", Some(10000), Some(1), Some(0)),
+        ("down", Some(9000), Some(2), Some(1)),
+        ("down", Some(8000), Some(3), Some(1)),
+        ("recover", Some(11000), Some(4), Some(0)),
+        ("start", Some(10000), Some(1), Some(0)),
+        ("down", Some(9500), Some(11), Some(2)),
+        ("recover", Some(10500), Some(1), Some(0)),
+        ("other", None, None, None),
+    ];
+    let mut events = Vec::new();
+    for (index, &cycles) in cycles_per_account.iter().enumerate() {
+        for ord in 0..cycles * pattern.len() {
+            let (phase, price, qty, bucket) = pattern[ord % pattern.len()];
+            events.push(Event {
+                account: index as i32 + 1,
+                ord: ord as i64 + 1,
+                phase,
+                price,
+                qty,
+                bucket,
+            });
+        }
+    }
+    events
+}
+
+fn activity_expected(cycles_per_account: &[usize], price_recovery: bool) -> Vec<String> {
+    let mut expected = Vec::new();
+    for (index, &cycles) in cycles_per_account.iter().enumerate() {
+        let account = index + 1;
+        for cycle in 0..cycles {
+            let start = cycle * 8 + 1;
+            if price_recovery {
+                expected.push(format!("{account} {start} {} 2 80.00 5", start + 3));
+                expected.push(format!(
+                    "{account} {} {} 1 95.00 11",
+                    start + 4,
+                    start + 6
+                ));
+            } else {
+                expected.push(format!("{account} {start} {} 2 1 5", start + 3));
+            }
+        }
+    }
+    expected.sort();
+    expected
+}
+
+async fn check_activity(cycles: &[usize], layouts: &[(usize, usize)]) -> TestResult<()> {
+    let input = batch(&activity_events(cycles))?;
+    for &(batch_rows, partitions) in layouts {
+        let (runtime, pool) = runtime(32 * 1024 * 1024)?;
+        let context = context(runtime, batch_rows, partitions)?;
+        register_batches(&context, &input, batch_rows, partitions)?;
+        for (query, price_recovery) in [(PRICE_RECOVERY, true), (BOUNDED_ACTIVITY, false)]
+        {
+            let rows =
+                run_query_lines_sorted(&context, query, "activity workload").await?;
+            assert_eq!(
+                rows,
+                activity_expected(cycles, price_recovery),
+                "batch_rows={batch_rows}, partitions={partitions}, price_recovery={price_recovery}"
+            );
+            assert_eq!(pool.reserved(), 0, "completed query retains a reservation");
+        }
+    }
+    Ok(())
+}
+
+const PRICE_RECOVERY: &str = "
+SELECT account, first_ord, last_ord, dips, trough, volume
+FROM events MATCH_RECOGNIZE (
+    PARTITION BY account ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(C.ord) AS last_ord,
+        COUNT(B.*) AS dips, MIN(B.price) AS trough, SUM(B.qty) AS volume
+    ONE ROW PER MATCH PATTERN (A B+ C)
+    DEFINE A AS phase = 'start',
+        B AS phase = 'down' AND price < PREV(price),
+        C AS phase = 'recover' AND price >= FIRST(A.price)
+)";
+const BOUNDED_ACTIVITY: &str = "
+SELECT account, first_ord, last_ord, events_seen, categories, volume
+FROM events MATCH_RECOGNIZE (
+    PARTITION BY account ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(C.ord) AS last_ord,
+        COUNT(B.*) AS events_seen, COUNT(DISTINCT B.bucket) AS categories,
+        SUM(B.qty) AS volume
+    ONE ROW PER MATCH PATTERN (A B+ C)
+    DEFINE A AS phase = 'start',
+        B AS phase = 'down' AND SUM(B.qty) <= 6
+            AND COUNT(DISTINCT B.bucket) <= 1,
+        C AS phase = 'recover'
+)";
+#[tokio::test]
+async fn representative_workloads_preserve_full_results_across_layouts() -> TestResult<()>
+{
+    check_activity(&[2, 2, 2], &[(1, 1), (7, 4), (1024, 1)]).await
+}
+
+#[tokio::test]
+async fn skewed_accounts_preserve_matches_and_partition_tails() -> TestResult<()> {
+    let mut cycles = vec![1; 33];
+    cycles[0] = 128;
+    check_activity(&cycles, &[(17, 1), (31, 4)]).await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn running_measures_share_one_worker_with_a_short_query() -> TestResult<()> {
+    const ROWS: usize = 32_768;
+    const MATCHES: usize = ROWS / 8;
+    let (runtime, pool) = runtime(32 * 1024 * 1024)?;
+    let ctx = context(runtime, ROWS, 1)?;
+    let input = retained_events(ROWS)?;
+    let table =
+        MemTable::try_new(input.schema(), vec![vec![input]])?.with_sort_order(vec![
+            vec![
+                col("account").sort(true, false),
+                col("ord").sort(true, false),
+            ],
+        ]);
+    ctx.register_table("events", Arc::new(table))?;
+    let plan = ctx
+        .sql(
+            "SELECT count(*), sum(n) FROM events MATCH_RECOGNIZE (
+            PARTITION BY account ORDER BY ord MEASURES SUM(A.qty) AS n
+            ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS SUM(A.qty) <= 8)",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let display = displayable(plan.as_ref()).indent(true).to_string();
+    let matcher = find_matcher(&plan).expect("running measure matcher");
+    assert!(
+        display.contains("StreamingMatchWindowExec") && display.contains("Incremental"),
+        "{display}"
+    );
+    assert!(!contains_blocking_sort(&plan), "{display}");
+    let peer_plan = ctx
+        .sql("SELECT sum(qty) FROM events WHERE ord <= 12")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let peer_ctx = ctx.task_ctx();
+    let peer_matcher = Arc::clone(&matcher);
+    let peer = tokio::spawn(async move {
+        // Submit real queries while the matcher is in the first and second
+        // halves of one ready batch. The single worker must service both.
+        for (start, end) in [(1, MATCHES / 2), (MATCHES / 2, MATCHES)] {
+            while matcher_metric(&peer_matcher, "output.compact_matches") < start {
+                tokio::task::yield_now().await;
+            }
+            let issued = Instant::now();
+            let short = collect(Arc::clone(&peer_plan), Arc::clone(&peer_ctx)).await?;
+            let response = issued.elapsed();
+            let committed = matcher_metric(&peer_matcher, "output.compact_matches");
+            let max_poll = std::time::Duration::from_nanos(matcher_metric(
+                &peer_matcher,
+                "poll_time_max",
+            ) as u64);
+            assert!(
+                committed < end && !max_poll.is_zero(),
+                "peer at winner {start} finished after {committed}, response {response:?}, longest matcher poll {max_poll:?}"
+            );
+            assert_eq!(
+                convert_batches(short[0].schema().as_ref(), short, false)?,
+                [["12"]]
+            );
+        }
+        TestResult::Ok(())
+    });
+    let (output, peer) = timeout(QUERY_TIMEOUT, async {
+        tokio::join!(collect(plan, ctx.task_ctx()), peer)
+    })
+    .await?;
+    let output = output?;
+    peer??;
+    assert_eq!(matcher_metric(&matcher, "matches_emitted"), MATCHES);
+    assert_eq!(
+        convert_batches(output[0].schema().as_ref(), output, false)?,
+        [[ROWS.to_string(), (MATCHES * 36).to_string()]]
+    );
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cse_stacked_running_measures_use_streaming_windows() -> TestResult<()> {
+    let (runtime, pool) = runtime(32 * 1024 * 1024)?;
+    let ctx = context(runtime, 64, 1)?;
+    let input = retained_events(16)?;
+    let table = MemTable::try_new(input.schema(), vec![vec![input]])?;
+    ctx.register_table("events", Arc::new(table))?;
+    let sql = "SELECT account, ord, mn, run_cnt, run_sum, first_ord, run_min, run_max
+        FROM events
+        MATCH_RECOGNIZE (
+            PARTITION BY account
+            ORDER BY ord
+            MEASURES
+                MATCH_NUMBER() AS mn,
+                COUNT(ord) AS run_cnt,
+                SUM(ord) AS run_sum,
+                FIRST(ord) AS first_ord,
+                MIN(ord) AS run_min,
+                MAX(ord) AS run_max
+            ALL ROWS PER MATCH
+            AFTER MATCH SKIP PAST LAST ROW
+            PATTERN (A B+ C)
+            DEFINE
+                A AS ord % 4 = 1,
+                B AS ord % 4 IN (2, 3),
+                C AS ord % 4 = 0
+        )
+        ORDER BY account, ord";
+    let logical = ctx.sql(sql).await?.into_optimized_plan()?;
+    let plan = ctx.state().create_physical_plan(&logical).await?;
+    let display = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        display.contains("StreamingMatchWindowExec"),
+        "{display}\n{}",
+        logical.display_indent()
+    );
+    let output = collect(plan, ctx.task_ctx()).await?;
+    let rows = convert_batches(output[0].schema().as_ref(), output, false)?;
+    assert_eq!(rows.len(), 16);
+    assert_eq!(rows[0], ["1", "1", "1", "1", "1", "1", "1", "1"]);
+    assert_eq!(rows[3], ["1", "4", "1", "4", "10", "1", "1", "4"]);
+    assert_eq!(rows[4], ["1", "5", "2", "1", "5", "5", "5", "5"]);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+fn matcher_metric(matcher: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
+    matcher
+        .metrics()
+        .and_then(|m| m.sum_by_name(name))
+        .map_or(0, |value| value.as_usize())
+}
+
+#[tokio::test]
+async fn running_windows_release_memory_on_cancellation_and_pool_denial() -> TestResult<()>
+{
+    use datafusion::execution::memory_pool::MemoryConsumer;
+    use std::future::poll_fn;
+
+    const LIMIT: usize = 8 * 1024 * 1024;
+    for deny in [false, true] {
+        let (runtime, pool) = runtime(LIMIT)?;
+        let ctx = context(runtime, 16, 1)?;
+        let input = retained_events(4160)?;
+        let release = register_gated(&ctx, &input, 64)?;
+        let plan = ctx
+            .sql(
+                "SELECT ord, n FROM events MATCH_RECOGNIZE (
+                    PARTITION BY account ORDER BY ord MEASURES SUM(A.qty) AS n
+                    ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS SUM(A.qty) <= 8)",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let display = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(display.contains("StreamingMatchWindowExec"), "{display}");
+        assert!(!contains_blocking_sort(&plan), "{display}");
+        let mut stream = execute_stream(plan, ctx.task_ctx())?;
+        let first = timeout(QUERY_TIMEOUT, poll_fn(|cx| stream.as_mut().poll_next(cx)))
+            .await?
+            .expect("running window must emit before the gated tail")?;
+        let expected = (1..=first.num_rows())
+            .map(|ord| vec![ord.to_string(), ((ord - 1) % 8 + 1).to_string()])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            convert_batches(first.schema().as_ref(), vec![first], false)?,
+            expected
+        );
+        assert!(
+            pool.reserved() > 0,
+            "live windows must retain their reservation"
+        );
+        if deny {
+            let blocker =
+                MemoryConsumer::new("running-window-pool-pressure").register(&pool);
+            blocker.try_grow(LIMIT - pool.reserved())?;
+            release.notify_one();
+            let error = timeout(
+                QUERY_TIMEOUT,
+                datafusion::physical_plan::common::collect(stream),
+            )
+            .await?
+            .expect_err("pool pressure must reject the gated tail");
+            assert!(
+                matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)),
+                "{error}"
+            );
+            assert_eq!(pool.reserved(), blocker.size());
+            drop(blocker);
+        } else {
+            drop(stream);
+        }
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "terminated running windows retain memory"
+        );
+    }
+    Ok(())
+}

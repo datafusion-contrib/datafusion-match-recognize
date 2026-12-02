@@ -1,0 +1,47 @@
+{
+  "input": {
+    "table": "t",
+    "schema": [
+      {"name": "company", "type": "utf8"},
+      {"name": "ts", "type": "i64"},
+      {"name": "price", "type": "i64"},
+      {"name": "flag", "type": "bool"}
+    ]
+  },
+  "extension": {
+    "detail": {
+      "payload": {
+        "schema_version": 0,
+        "required_features": ["match_recognize.extension_v0", "match_recognize.positional_field_refs_v2"],
+        "partition_expressions": [{"kind": "input_field", "index": 0}],
+        "sorts": [
+          {"expr": {"kind": "input_field", "index": 1}, "direction": "asc", "null_ordering": "last"}
+        ],
+        "rows_per_match": "all_rows_show_empty",
+        "after_match_skip": {"kind": "past_last_row"},
+        "pattern": {
+          "kind": "concat",
+          "patterns": [
+            {"kind": "symbol", "name": "A"},
+            {"kind": "exclude", "name": "B"},
+            {"kind": "symbol", "name": "C"}
+          ]
+        },
+        "symbols": ["A", "B", "C"],
+        "definitions": [
+          {"symbol": "A", "predicate": {"kind": "binary", "left": {"kind": "input_field", "index": 2}, "op": "eq", "right": {"kind": "literal", "value": {"i64": 10}}}},
+          {"symbol": "B", "predicate": {"kind": "binary", "left": {"kind": "input_field", "index": 2}, "op": "eq", "right": {"kind": "literal", "value": {"i64": 12}}}},
+          {"symbol": "C", "predicate": {"kind": "binary", "left": {"kind": "input_field", "index": 2}, "op": "eq", "right": {"kind": "literal", "value": {"i64": 14}}}}
+        ],
+        "measures": [],
+        "output_schema": [
+          {"name": "company", "type": "utf8"},
+          {"name": "ts", "type": "i64"},
+          {"name": "price", "type": "i64"},
+          {"name": "flag", "type": "bool"}
+        ],
+        "output_contract": "derived"
+      }
+    }
+  }
+}

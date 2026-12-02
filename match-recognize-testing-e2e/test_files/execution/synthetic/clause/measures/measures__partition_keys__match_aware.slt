@@ -1,0 +1,40 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-MATCH-AWARE
+# Candidate navigation does not change the shared partition-key measure proof.
+query TIII
+WITH t(grp,seq,val) AS (VALUES
+ (CAST(NULL AS VARCHAR),1,10),(NULL,2,20),('p',1,10),('p',2,20))
+SELECT k,n,ac,bc FROM t MATCH_RECOGNIZE (
+ PARTITION BY grp ORDER BY seq
+ MEASURES FIRST(grp) AS k,COUNT(*) AS n,COUNT(A.grp) AS ac,COUNT(B.grp) AS bc
+ ONE ROW PER MATCH PATTERN(A B)
+ DEFINE A AS true,B AS val>=FIRST(A.val))
+ORDER BY k NULLS FIRST;
+----
+NULL 2 0 0
+p 2 1 1
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-SIGNED-ZERO-MATCH-AWARE
+# DEFINE reads candidate A's row across the sign change in the partition key.
+# A boundary between the signed zeros would discard the match.
+query ITT
+WITH t(p,ord) AS (VALUES (CAST('-0' AS DOUBLE),2),(CAST('0' AS DOUBLE),1))
+SELECT n,CAST(first_key AS VARCHAR),CAST(last_key AS VARCHAR)
+FROM t MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES COUNT(*) AS n,FIRST(A.p) AS first_key,LAST(B.p) AS last_key
+ ONE ROW PER MATCH PATTERN(A B) DEFINE A AS TRUE,B AS ord > FIRST(A.ord));
+----
+2 0.0 -0.0

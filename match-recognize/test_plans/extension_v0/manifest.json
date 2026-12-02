@@ -1,0 +1,888 @@
+{
+  "manifest_version": 1,
+  "tables": [
+    {
+      "name": "t",
+      "schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "ts", "type": "i64"},
+        {"name": "price", "type": "i64"},
+        {"name": "flag", "type": "bool"}
+      ],
+      "rows": [
+        ["acme", 1, 10, true],
+        ["acme", 2, 12, true],
+        ["acme", 3, 14, false],
+        ["beta", 1, 5, true],
+        ["beta", 2, 4, false]
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "EXTV0-POS-001",
+      "title": "basic one-row A B+ match",
+      "kind": "positive",
+      "plan_path": "match_aware/plans/positive_basic_one_row_abplus.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "last_price", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [["acme", 14]]
+      }
+    },
+    {
+      "id": "EXTV0-POS-002",
+      "title": "partitioned descending order with nulls first",
+      "kind": "positive",
+      "plan_path": "match_aware/plans/positive_descending_order.mrplan.json",
+      "tables": [
+        {
+          "name": "t",
+          "schema": [
+            {"name": "company", "type": "utf8"},
+            {"name": "ts", "type": "i64"},
+            {"name": "price", "type": "i64"},
+            {"name": "flag", "type": "bool"}
+          ],
+          "rows": [
+            ["acme", 1, 10, true],
+            ["acme", 2, 12, true],
+            ["acme", 3, 14, false],
+            ["acme", null, 7, false],
+            ["beta", 1, 5, true],
+            ["beta", 2, 4, false]
+          ]
+        }
+      ],
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "last_price", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [["acme", 10]]
+      }
+    },
+    {
+      "id": "EXTV0-POS-003",
+      "title": "all rows show empty with metadata",
+      "kind": "positive",
+      "plan_path": "plans/positive_all_rows_show_empty.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "ts", "type": "i64"},
+        {"name": "cls", "type": "utf8"},
+        {"name": "match_no", "type": "i64"},
+        {"name": "seq_no", "type": "i64"},
+        {"name": "price", "type": "i64"},
+        {"name": "flag", "type": "bool"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, "A", 1, 1, 10, true],
+          ["acme", 2, "A", 1, 2, 12, true],
+          ["acme", 3, null, 2, 1, 14, false],
+          ["acme", null, null, 3, 1, null, null],
+          ["beta", 1, "A", 1, 1, 5, true],
+          ["beta", 2, null, 2, 1, 4, false],
+          ["beta", null, null, 3, 1, null, null]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-004",
+      "title": "all rows omit empty",
+      "kind": "positive",
+      "plan_path": "plans/positive_all_rows_omit_empty.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "ts", "type": "i64"},
+        {"name": "cls", "type": "utf8"},
+        {"name": "match_no", "type": "i64"},
+        {"name": "seq_no", "type": "i64"},
+        {"name": "price", "type": "i64"},
+        {"name": "flag", "type": "bool"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, "A", 1, 1, 10, true],
+          ["acme", 2, "A", 1, 2, 12, true],
+          ["beta", 1, "A", 1, 1, 5, true]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-005",
+      "title": "all rows with unmatched rows",
+      "kind": "positive",
+      "plan_path": "plans/positive_all_rows_with_unmatched.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "ts", "type": "i64"},
+        {"name": "cls", "type": "utf8"},
+        {"name": "match_no", "type": "i64"},
+        {"name": "seq_no", "type": "i64"},
+        {"name": "price", "type": "i64"},
+        {"name": "flag", "type": "bool"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, "A", 1, 1, 10, true],
+          ["acme", 2, "A", 1, 2, 12, true],
+          ["acme", 3, null, null, null, 14, false],
+          ["beta", 1, "A", 1, 1, 5, true],
+          ["beta", 2, null, null, null, 4, false]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-006",
+      "title": "after match skip to next row",
+      "kind": "positive",
+      "plan_path": "match_aware/plans/positive_skip_to_next.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "a_ts", "type": "i64"},
+        {"name": "b_ts", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, 2],
+          ["acme", 2, 3]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-006A",
+      "title": "after match skip to first symbol",
+      "kind": "positive",
+      "plan_path": "plans/positive_skip_to_first_symbol.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "tables": [
+        {
+          "name": "t",
+          "schema": [
+            {"name": "company", "type": "utf8"},
+            {"name": "ts", "type": "i64"},
+            {"name": "price", "type": "i64"},
+            {"name": "flag", "type": "bool"}
+          ],
+          "rows": [
+            ["acme", 1, 200, true],
+            ["acme", 2, 90, false],
+            ["acme", 3, 80, false],
+            ["acme", 4, 200, true],
+            ["acme", 5, 90, false],
+            ["acme", 6, 80, false],
+            ["acme", 7, 200, true],
+            ["acme", 8, 90, false],
+            ["acme", 9, 200, true]
+          ]
+        }
+      ],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "a_ts", "type": "i64"},
+        {"name": "b_ts", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, 3],
+          ["acme", 2, 3],
+          ["acme", 4, 6],
+          ["acme", 5, 6],
+          ["acme", 7, 8]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-006B",
+      "title": "after match skip to last symbol",
+      "kind": "positive",
+      "plan_path": "plans/positive_skip_to_last_symbol.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "tables": [
+        {
+          "name": "t",
+          "schema": [
+            {"name": "company", "type": "utf8"},
+            {"name": "ts", "type": "i64"},
+            {"name": "price", "type": "i64"},
+            {"name": "flag", "type": "bool"}
+          ],
+          "rows": [
+            ["acme", 1, 200, true],
+            ["acme", 2, 90, false],
+            ["acme", 3, 80, false],
+            ["acme", 4, 200, true],
+            ["acme", 5, 90, false],
+            ["acme", 6, 80, false],
+            ["acme", 7, 200, true],
+            ["acme", 8, 90, false],
+            ["acme", 9, 200, true]
+          ]
+        }
+      ],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "a_ts", "type": "i64"},
+        {"name": "b_ts", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, 3],
+          ["acme", 4, 6],
+          ["acme", 7, 8]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-007",
+      "title": "navigation-aware DEFINE",
+      "kind": "positive",
+      "plan_path": "plans/positive_navigation_define.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "start_price", "type": "i64"},
+        {"name": "end_price", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [["acme", 10, 14]]
+      }
+    },
+    {
+      "id": "EXTV0-POS-008",
+      "title": "aggregate-aware DEFINE",
+      "kind": "positive",
+      "plan_path": "match_aware/plans/positive_aggregate_define.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "sum_a", "type": "i64"},
+        {"name": "b_price", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [["acme", 22, 14]]
+      }
+    },
+    {
+      "id": "EXTV0-POS-009",
+      "title": "anchors grouping and alternation",
+      "kind": "positive",
+      "plan_path": "match_aware/plans/positive_anchors_alternation.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "c_price", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [["beta", 4]]
+      }
+    },
+    {
+      "id": "EXTV0-POS-010",
+      "title": "symbol exclusion hides the middle matched row",
+      "kind": "positive",
+      "plan_path": "plans/positive_symbol_exclusion.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "ts", "type": "i64"},
+        {"name": "price", "type": "i64"},
+        {"name": "flag", "type": "bool"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, 10, true],
+          ["acme", 3, 14, false]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-011",
+      "title": "symbol-list PERMUTE matches B before A",
+      "kind": "positive",
+      "plan_path": "plans/positive_symbol_permute.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "a_price", "type": "i64"},
+        {"name": "b_price", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [["acme", 12, 10]]
+      }
+    },
+    {
+      "id": "EXTV0-POS-012",
+      "title": "all rows show empty without extension metadata",
+      "kind": "positive",
+      "plan_path": "plans/positive_all_rows_show_empty_portable.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "ts", "type": "i64"},
+        {"name": "price", "type": "i64"},
+        {"name": "flag", "type": "bool"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, 10, true],
+          ["acme", 2, 12, true],
+          ["acme", 3, 14, false],
+          ["acme", null, null, null],
+          ["beta", 1, 5, true],
+          ["beta", 2, 4, false],
+          ["beta", null, null, null]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-013",
+      "title": "one-row portable metadata classifier and match number",
+      "kind": "positive",
+      "plan_path": "match_aware/plans/positive_metadata_classifier_match_number.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "cls", "type": "utf8"},
+        {"name": "match_no", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [["acme", "B", 1]]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-001",
+      "title": "unknown extension detail type URL",
+      "kind": "negative",
+      "plan_path": "plans/negative_unknown_type_url.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.other.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["unknown ExtensionSingleRel type URL"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-002",
+      "title": "missing extension detail",
+      "kind": "negative",
+      "plan_path": "plans/negative_missing_detail.mrplan.json",
+      "expected_type_urls": [],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["ExtensionSingleRel missing detail"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-003",
+      "title": "missing input relation",
+      "kind": "negative",
+      "plan_path": "plans/negative_missing_input.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["MATCH_RECOGNIZE ExtensionSingleRel missing input"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-004",
+      "title": "common emit rejected",
+      "kind": "negative",
+      "plan_path": "plans/negative_common_emit.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["ExtensionSingleRel.common.emit"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-005",
+      "title": "missing base required feature",
+      "kind": "negative",
+      "plan_path": "plans/negative_missing_base_feature.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["missing required feature match_recognize.extension_v0"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-006",
+      "title": "unknown required feature",
+      "kind": "negative",
+      "plan_path": "plans/negative_unknown_required_feature.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["unknown MATCH_RECOGNIZE Substrait required feature"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-007",
+      "title": "missing schema version",
+      "kind": "negative",
+      "plan_path": "plans/negative_missing_schema_version.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["MATCH_RECOGNIZE Substrait payload missing schema_version"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-008",
+      "title": "future schema version",
+      "kind": "negative",
+      "plan_path": "plans/negative_future_schema_version.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["unsupported MATCH_RECOGNIZE Substrait payload schema_version"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-009",
+      "title": "missing rows-per-match",
+      "kind": "negative",
+      "plan_path": "plans/negative_missing_rows_per_match.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["rows_per_match must be explicit"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-010",
+      "title": "missing after-match skip mode",
+      "kind": "negative",
+      "plan_path": "plans/negative_missing_after_skip.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["AFTER MATCH SKIP must be explicit"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-011",
+      "title": "unspecified sort direction",
+      "kind": "negative",
+      "plan_path": "plans/negative_unspecified_sort.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["ORDER BY sort direction is unspecified"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-012",
+      "title": "declared output schema mismatch",
+      "kind": "negative",
+      "plan_path": "plans/negative_output_schema_mismatch.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["output schema mismatch"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-013",
+      "title": "feature-gated metadata without feature string",
+      "kind": "negative",
+      "plan_path": "plans/negative_metadata_feature_missing.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["source adapter does not enable metadata function MATCH_SEQUENCE_NUMBER"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-014",
+      "title": "invalid skip target",
+      "kind": "negative",
+      "plan_path": "plans/negative_invalid_skip_target.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["AFTER MATCH SKIP", "Z"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-014A",
+      "title": "skip to first symbol does not advance",
+      "kind": "negative",
+      "plan_path": "match_aware/plans/negative_skip_to_first_no_progress.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "execution",
+        "contains": ["AFTER MATCH SKIP TO FIRST A", "does not advance past the first row"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-014B",
+      "title": "declared symbol absent from pattern tree",
+      "kind": "negative",
+      "plan_path": "plans/negative_skip_target_not_in_pattern_tree.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["pattern symbols do not match declared symbols", "missing_from_pattern", "U"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-014C",
+      "title": "skip target behind nullable repeated prefix can be first row",
+      "kind": "negative",
+      "plan_path": "plans/negative_skip_nullable_prefix_no_progress.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "execution",
+        "contains": ["AFTER MATCH SKIP TO FIRST B", "does not advance past the first row"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-014D",
+      "title": "skip to last symbol does not advance",
+      "kind": "negative",
+      "plan_path": "match_aware/plans/negative_skip_to_last_no_progress.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "execution",
+        "contains": ["AFTER MATCH SKIP TO LAST A", "does not advance past the first row"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-015",
+      "title": "internal reserved source name",
+      "kind": "negative",
+      "plan_path": "plans/negative_internal_name.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["reserved internal"]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-016",
+      "title": "mixed-symbol aggregate argument",
+      "kind": "negative",
+      "plan_path": "plans/negative_mixed_symbol_aggregate.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {
+        "stage": "import",
+        "contains": ["cannot mix pattern symbols"]
+      }
+    },
+    {
+      "id": "EXTV0-POS-014",
+      "title": "positional input and pattern fields including zero",
+      "kind": "positive",
+      "plan_path": "match_aware/plans/positive_positional_fields.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "last_price", "type": "i64"},
+        {"name": "company_field", "type": "utf8"}
+      ],
+      "expected_rows": {"order": "strict", "rows": [["acme", 14, "acme"]]}
+    },
+    {
+      "id": "EXTV0-NEG-017",
+      "title": "positional input index outside schema",
+      "kind": "negative",
+      "plan_path": "plans/negative_positional_out_of_range.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {"stage": "import", "contains": ["input_field 4 is out of bounds"]}
+    },
+    {
+      "id": "EXTV0-NEG-019",
+      "title": "zero ordinal without positional feature",
+      "kind": "negative",
+      "plan_path": "plans/negative_positional_missing_feature.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "expected_error": {"stage": "import", "contains": ["missing required feature match_recognize.positional_field_refs_v2"]}
+    },
+    {
+      "id": "EXTV0-POS-001S",
+      "title": "static basic one-row A B+ match",
+      "kind": "positive",
+      "plan_path": "plans/positive_basic_one_row_abplus_static.mrplan.json",
+      "expected_type_urls": [
+        "type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"
+      ],
+      "expected_schema": [
+        {
+          "name": "company",
+          "type": "utf8"
+        },
+        {
+          "name": "last_price",
+          "type": "i64"
+        }
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          [
+            "acme",
+            14
+          ]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-006S",
+      "title": "static after match skip to next row",
+      "kind": "positive",
+      "plan_path": "plans/positive_skip_to_next_static.mrplan.json",
+      "expected_type_urls": [
+        "type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"
+      ],
+      "expected_schema": [
+        {
+          "name": "company",
+          "type": "utf8"
+        },
+        {
+          "name": "a_ts",
+          "type": "i64"
+        },
+        {
+          "name": "b_ts",
+          "type": "i64"
+        }
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          [
+            "acme",
+            1,
+            2
+          ],
+          [
+            "acme",
+            2,
+            3
+          ]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-014AS",
+      "title": "static skip to first symbol does not advance",
+      "kind": "negative",
+      "plan_path": "plans/negative_skip_to_first_no_progress_static.mrplan.json",
+      "expected_type_urls": [
+        "type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"
+      ],
+      "expected_error": {
+        "stage": "execution",
+        "contains": [
+          "AFTER MATCH SKIP TO FIRST A",
+          "does not advance past the first row"
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-014DS",
+      "title": "static skip to last symbol does not advance",
+      "kind": "negative",
+      "plan_path": "plans/negative_skip_to_last_no_progress_static.mrplan.json",
+      "expected_type_urls": [
+        "type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"
+      ],
+      "expected_error": {
+        "stage": "execution",
+        "contains": [
+          "AFTER MATCH SKIP TO LAST A",
+          "does not advance past the first row"
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-014S",
+      "title": "static positional input and pattern fields including zero",
+      "kind": "positive",
+      "plan_path": "plans/positive_positional_fields_static.mrplan.json",
+      "expected_type_urls": [
+        "type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"
+      ],
+      "expected_schema": [
+        {
+          "name": "company",
+          "type": "utf8"
+        },
+        {
+          "name": "last_a_price",
+          "type": "i64"
+        },
+        {
+          "name": "company_field",
+          "type": "utf8"
+        }
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          [
+            "acme",
+            10,
+            "acme"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-NEG-021",
+      "title": "match-aware DEFINEs missing required feature declaration",
+      "kind": "negative",
+      "plan_path": "plans/negative_match_aware_marker_missing.mrplan.json",
+      "expected_type_urls": [
+        "type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"
+      ],
+      "expected_error": {
+        "stage": "import",
+        "contains": [
+          "match-aware DEFINEs is missing required feature",
+          "match_recognize.match_aware_defines_v1"
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-015",
+      "title": "NULL sort keys, UNKNOWN DEFINE, and aggregate measure inputs",
+      "kind": "positive",
+      "plan_path": "plans/positive_null_order_predicate_aggregates.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "tables": [
+        {
+          "name": "t",
+          "schema": [
+            {"name": "company", "type": "utf8"},
+            {"name": "ts", "type": "i64"},
+            {"name": "price", "type": "i64"},
+            {"name": "flag", "type": "bool"}
+          ],
+          "rows": [
+            ["acme", null, null, true],
+            ["acme", 1, 10, true],
+            ["acme", 2, 20, null],
+            ["acme", 3, 30, false]
+          ]
+        }
+      ],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "first_ts", "type": "i64"},
+        {"name": "last_ts", "type": "i64"},
+        {"name": "row_count", "type": "i64", "nullable": false},
+        {"name": "non_null_count", "type": "i64", "nullable": false},
+        {"name": "total", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", null, 1, 2, 1, 10]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-016",
+      "title": "PREV default distinguishes missing history from stored NULL",
+      "kind": "positive",
+      "plan_path": "plans/positive_null_navigation_default.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "tables": [
+        {
+          "name": "t",
+          "schema": [
+            {"name": "company", "type": "utf8"},
+            {"name": "ts", "type": "i64"},
+            {"name": "price", "type": "i64"},
+            {"name": "flag", "type": "bool"}
+          ],
+          "rows": [
+            ["acme", 1, 10, true],
+            ["acme", 2, null, true],
+            ["acme", 3, 30, true]
+          ]
+        }
+      ],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "ts", "type": "i64"},
+        {"name": "previous_price", "type": "i64"},
+        {"name": "price", "type": "i64"},
+        {"name": "flag", "type": "bool"}
+      ],
+      "expected_rows": {
+        "order": "strict",
+        "rows": [
+          ["acme", 1, 99, 10, true],
+          ["acme", 2, 10, null, true],
+          ["acme", 3, null, 30, true]
+        ]
+      }
+    },
+    {
+      "id": "EXTV0-POS-017",
+      "title": "Candidate SUM ignores NULL and remains NULL for all-NULL input",
+      "kind": "positive",
+      "plan_path": "match_aware/plans/positive_null_aggregate_define.mrplan.json",
+      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
+      "tables": [
+        {
+          "name": "t",
+          "schema": [
+            {"name": "company", "type": "utf8"},
+            {"name": "ts", "type": "i64"},
+            {"name": "price", "type": "i64"},
+            {"name": "flag", "type": "bool"}
+          ],
+          "rows": [
+            ["acme", 1, null, true],
+            ["acme", 2, 10, true],
+            ["acme", 3, 99, false],
+            ["beta", 1, null, true],
+            ["beta", 2, 99, false]
+          ]
+        }
+      ],
+      "expected_schema": [
+        {"name": "company", "type": "utf8"},
+        {"name": "sum_a", "type": "i64"},
+        {"name": "b_price", "type": "i64"}
+      ],
+      "expected_rows": {
+        "order": "unordered",
+        "rows": [
+          ["acme", 10, 99],
+          ["beta", null, 99]
+        ]
+      }
+    }
+  ]
+}

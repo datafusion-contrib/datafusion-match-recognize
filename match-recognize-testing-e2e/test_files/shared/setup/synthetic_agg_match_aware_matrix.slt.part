@@ -1,0 +1,57 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Phase and value columns form A/B/C runs for aggregate conditions in DEFINE.
+statement ok
+CREATE TABLE synthetic_agg_match_aware_matrix (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT,
+    qty INT,
+    bucket INT,
+    flag BOOLEAN,
+    mask INT,
+    dec_amount DECIMAL(18, 2)
+);
+
+statement ok
+INSERT INTO synthetic_agg_match_aware_matrix VALUES
+    (1, 1, 'A', 100, 2, 1, true, 1, 100.00),
+    (1, 2, 'B', 104, 3, 1, true, 3, 104.25),
+    (1, 3, 'B', 109, 4, 2, false, 2, 109.50),
+    (1, 4, 'C', 111, 2, 2, true, 7, 111.75),
+    (1, 5, 'A', 98, 1, 1, false, 1, 98.00),
+    (1, 6, 'B', 103, 2, 3, true, 4, NULL),
+    (1, 7, 'C', 105, 1, 3, true, 6, 105.00),
+    (1, 8, 'A', 120, 3, 2, true, 8, 120.00),
+    (1, 9, 'B', 124, 2, 2, true, 2, 124.00),
+    (1, 10, 'B', 128, 2, 4, false, 1, 128.25),
+    (1, 11, 'C', 130, 1, 4, true, 3, 130.50),
+    (2, 1, 'A', 90, 2, 1, true, 1, 90.00),
+    (2, 2, 'B', 95, 3, 1, true, 5, 95.50),
+    (2, 3, 'C', 97, 1, 1, false, 4, 97.00),
+    (2, 4, 'A', 110, 4, 2, true, 2, 110.00),
+    (2, 5, 'B', 115, 3, 2, false, 1, 115.25),
+    (2, 6, 'B', 117, 2, 3, true, 7, 117.75),
+    (2, 7, 'C', 119, 1, 3, true, 6, NULL),
+    (2, 8, 'A', 105, 1, 3, false, 4, 105.00),
+    (2, 9, 'C', 107, 1, 4, true, 2, 107.25),
+    (3, 1, 'A', 70, 1, 1, true, 1, 70.00),
+    (3, 2, 'B', 72, 1, 1, true, 2, 72.00),
+    (3, 3, 'B', NULL, 2, 2, false, 4, NULL),
+    (3, 4, 'B', 77, 3, 2, true, 8, 77.50),
+    (3, 5, 'C', 80, 1, 2, true, 3, 80.00),
+    (3, 6, 'A', 85, 2, 3, false, 1, 85.00),
+    (3, 7, 'B', 88, 2, 3, true, 5, 88.25),
+    (3, 8, 'C', 91, 1, 4, true, 7, 91.00);

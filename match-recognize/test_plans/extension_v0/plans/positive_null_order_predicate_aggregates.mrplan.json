@@ -1,0 +1,64 @@
+{
+  "input": {
+    "table": "t",
+    "schema": [
+      {"name": "company", "type": "utf8"},
+      {"name": "ts", "type": "i64"},
+      {"name": "price", "type": "i64"},
+      {"name": "flag", "type": "bool"}
+    ]
+  },
+  "extension": {
+    "detail": {
+      "payload": {
+        "schema_version": 0,
+        "required_features": ["match_recognize.extension_v0", "match_recognize.positional_field_refs_v2"],
+        "partition_expressions": [{"kind": "input_field", "index": 0}],
+        "sorts": [
+          {"expr": {"kind": "input_field", "index": 1}, "direction": "asc", "null_ordering": "first"}
+        ],
+        "rows_per_match": "one_row",
+        "after_match_skip": {"kind": "past_last_row"},
+        "pattern": {
+          "kind": "concat",
+          "patterns": [
+            {"kind": "anchor_start"},
+            {"kind": "repeat", "pattern": {"kind": "symbol", "name": "A"}, "quantifier": "one_or_more"}
+          ]
+        },
+        "symbols": ["A"],
+        "definitions": [
+          {"symbol": "A", "predicate": {"kind": "input_field", "index": 3}}
+        ],
+        "measures": [
+          {
+            "name": "first_ts",
+            "expr": {"kind": "navigation", "function": "first", "expr": {"kind": "pattern_field", "symbol": "A", "input_field": 1}}
+          },
+          {
+            "name": "last_ts",
+            "expr": {"kind": "navigation", "function": "last", "expr": {"kind": "pattern_field", "symbol": "A", "input_field": 1}}
+          },
+          {"name": "row_count", "expr": {"kind": "aggregate", "name": "count", "wildcard_symbol": "A"}},
+          {
+            "name": "non_null_count",
+            "expr": {"kind": "aggregate", "name": "count", "args": [{"kind": "pattern_field", "symbol": "A", "input_field": 2}]}
+          },
+          {
+            "name": "total",
+            "expr": {"kind": "aggregate", "name": "sum", "args": [{"kind": "pattern_field", "symbol": "A", "input_field": 2}]}
+          }
+        ],
+        "output_schema": [
+          {"name": "company", "type": "utf8"},
+          {"name": "first_ts", "type": "i64"},
+          {"name": "last_ts", "type": "i64"},
+          {"name": "row_count", "type": "i64", "nullable": false},
+          {"name": "non_null_count", "type": "i64", "nullable": false},
+          {"name": "total", "type": "i64"}
+        ],
+        "output_contract": "derived"
+      }
+    }
+  }
+}

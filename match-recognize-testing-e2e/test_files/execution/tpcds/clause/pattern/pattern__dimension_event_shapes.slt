@@ -1,0 +1,349 @@
+# CASE_ID: TPCDS-PAT-001
+# TPC-DS clause 03: inventory low-stock then recovery by item and warehouse state.
+query III
+WITH inv AS (
+    SELECT
+        i.inv_item_sk,
+        i.inv_warehouse_sk,
+        i.inv_date_sk,
+        i.inv_quantity_on_hand,
+        w.w_state AS warehouse_state
+    FROM inventory i
+    JOIN warehouse w ON i.inv_warehouse_sk = w.w_warehouse_sk
+    WHERE i.inv_item_sk BETWEEN 1 AND 80
+      AND i.inv_warehouse_sk BETWEEN 1 AND 8
+      AND i.inv_date_sk BETWEEN 2450815 AND 2451400
+),
+matches AS (
+    SELECT
+        matched_warehouse_state,
+        low_days,
+        recovery_rows
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY warehouse_state, inv_item_sk, inv_warehouse_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            FIRST(LOW_STOCK.warehouse_state) AS matched_warehouse_state,
+            COUNT(LOW_STOCK.*) AS low_days,
+            COUNT(RECOVERY.*) AS recovery_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (LOW_STOCK+ RECOVERY)
+        DEFINE
+            LOW_STOCK AS inv_quantity_on_hand < 500,
+            RECOVERY AS inv_quantity_on_hand >= 500
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(low_days), 0) AS low_stock_rows,
+    COALESCE(SUM(recovery_rows), 0) AS recovery_rows
+FROM matches;
+----
+7170 13358 7170
+
+# CASE_ID: TPCDS-PAT-002
+# TPC-DS clause 03: catalog sale and ship events from separate date keys.
+query IIII
+WITH catalog_events AS (
+    SELECT
+        cs_order_number AS order_no,
+        cs_item_sk AS item_sk,
+        cs_sold_date_sk AS event_date_sk,
+        0 AS event_rank,
+        'SOLD' AS event_type,
+        cs_sold_date_sk AS sold_date_sk,
+        cs_ship_date_sk AS ship_date_sk
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 5000
+      AND cs_sold_date_sk IS NOT NULL
+      AND cs_ship_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        cs_order_number AS order_no,
+        cs_item_sk AS item_sk,
+        cs_ship_date_sk AS event_date_sk,
+        1 AS event_rank,
+        'SHIPPED' AS event_type,
+        cs_sold_date_sk AS sold_date_sk,
+        cs_ship_date_sk AS ship_date_sk
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 5000
+      AND cs_sold_date_sk IS NOT NULL
+      AND cs_ship_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        matched_order_no,
+        matched_item_sk,
+        ship_lag_days
+    FROM catalog_events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY event_date_sk, event_rank
+        MEASURES
+            FIRST(SOLD.order_no) AS matched_order_no,
+            FIRST(SOLD.item_sk) AS matched_item_sk,
+            FIRST(SHIPPED.ship_date_sk) - FIRST(SOLD.sold_date_sk) AS ship_lag_days
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SOLD SHIPPED)
+        DEFINE
+            SOLD AS event_type = 'SOLD',
+            SHIPPED AS event_type = 'SHIPPED'
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    MIN(matched_order_no) AS first_order_no,
+    MAX(matched_item_sk) AS max_item_sk,
+    COALESCE(SUM(ship_lag_days), 0) AS total_ship_lag_days
+FROM matches;
+----
+44845 1 17998 2054703
+
+# CASE_ID: TPCDS-PAT-003
+# TPC-DS clause 03: web sale and ship events joined to web page and site dimensions.
+query TIII
+WITH web_events AS (
+    SELECT
+        ws.ws_order_number AS order_no,
+        ws.ws_item_sk AS item_sk,
+        ws.ws_sold_date_sk AS event_date_sk,
+        0 AS event_rank,
+        'SOLD' AS event_type,
+        ws.ws_sold_date_sk AS sold_date_sk,
+        ws.ws_ship_date_sk AS ship_date_sk,
+        COALESCE(wsite.web_class, 'missing') AS web_class
+    FROM web_sales ws
+    LEFT JOIN web_page wp ON ws.ws_web_page_sk = wp.wp_web_page_sk
+    LEFT JOIN web_site wsite ON ws.ws_web_site_sk = wsite.web_site_sk
+    WHERE ws.ws_order_number BETWEEN 1 AND 5000
+      AND ws.ws_sold_date_sk IS NOT NULL
+      AND ws.ws_ship_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        ws.ws_order_number AS order_no,
+        ws.ws_item_sk AS item_sk,
+        ws.ws_ship_date_sk AS event_date_sk,
+        1 AS event_rank,
+        'SHIPPED' AS event_type,
+        ws.ws_sold_date_sk AS sold_date_sk,
+        ws.ws_ship_date_sk AS ship_date_sk,
+        COALESCE(wsite.web_class, 'missing') AS web_class
+    FROM web_sales ws
+    LEFT JOIN web_page wp ON ws.ws_web_page_sk = wp.wp_web_page_sk
+    LEFT JOIN web_site wsite ON ws.ws_web_site_sk = wsite.web_site_sk
+    WHERE ws.ws_order_number BETWEEN 1 AND 5000
+      AND ws.ws_sold_date_sk IS NOT NULL
+      AND ws.ws_ship_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        matched_web_class,
+        matched_order_no,
+        ship_lag_days
+    FROM web_events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY event_date_sk, event_rank
+        MEASURES
+            FIRST(SOLD.web_class) AS matched_web_class,
+            FIRST(SOLD.order_no) AS matched_order_no,
+            FIRST(SHIPPED.ship_date_sk) - FIRST(SOLD.sold_date_sk) AS ship_lag_days
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SOLD SHIPPED)
+        DEFINE
+            SOLD AS event_type = 'SOLD',
+            SHIPPED AS event_type = 'SHIPPED'
+    )
+)
+SELECT
+    matched_web_class,
+    COUNT(*) AS match_count,
+    MIN(matched_order_no) AS first_order_no,
+    MAX(ship_lag_days) AS max_ship_lag_days
+FROM matches
+GROUP BY matched_web_class
+ORDER BY match_count DESC, matched_web_class
+LIMIT 20;
+----
+Unknown 59664 1 120
+missing 2 363 92
+
+# CASE_ID: TPCDS-PAT-004
+# TPC-DS clause 03: store returns by reason description with alternation over loss bands.
+query TIII
+WITH returns AS (
+    SELECT
+        sr.sr_ticket_number,
+        sr.sr_item_sk,
+        sr.sr_returned_date_sk,
+        sr.sr_net_loss,
+        COALESCE(r.r_reason_desc, 'missing') AS reason_desc
+    FROM store_returns sr
+    LEFT JOIN reason r ON sr.sr_reason_sk = r.r_reason_sk
+    WHERE sr.sr_ticket_number BETWEEN 1 AND 5000
+      AND sr.sr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        matched_reason_desc,
+        high_loss_rows,
+        low_loss_rows
+    FROM returns
+    MATCH_RECOGNIZE (
+        PARTITION BY reason_desc
+        ORDER BY sr_returned_date_sk, sr_ticket_number, sr_item_sk
+        MEASURES
+            FIRST(HIGH_LOSS.reason_desc) AS matched_reason_desc,
+            COUNT(HIGH_LOSS.*) AS high_loss_rows,
+            COUNT(LOW_LOSS.*) AS low_loss_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN ((HIGH_LOSS|LOW_LOSS){2,})
+        DEFINE
+            HIGH_LOSS AS sr_net_loss IS NOT NULL AND sr_net_loss >= 100,
+            LOW_LOSS AS sr_net_loss IS NULL OR sr_net_loss < 100
+    )
+)
+SELECT
+    matched_reason_desc,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(high_loss_rows), 0) AS high_loss_rows,
+    COALESCE(SUM(low_loss_rows), 0) AS low_loss_rows
+FROM matches
+GROUP BY matched_reason_desc
+ORDER BY match_count DESC, matched_reason_desc
+LIMIT 20;
+----
+Found a better extended warranty in a store 100 4414 736
+missing 99 1980 3069
+reason 53 92 3427 943
+reason 73 89 3342 752
+reason 44 88 2970 1034
+reason 64 86 3267 560
+reason 69 85 2877 863
+Did not like the warranty 84 3032 622
+Found a better price in a store 84 2656 998
+reason 26 84 2874 780
+reason 56 84 2764 890
+reason 37 83 2667 902
+reason 55 82 2687 798
+reason 58 82 2756 729
+reason 67 82 2969 516
+Did not like the model 81 2813 589
+No service location in my area 81 2417 985
+Package was damaged 81 2556 846
+duplicate purchase 81 2728 674
+reason 38 81 2815 587
+
+# CASE_ID: TPCDS-PAT-005
+# TPC-DS clause 03: customer demographic and income-band purchase-estimate sequence.
+query TIIII
+WITH demo_sales AS (
+    SELECT
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        COALESCE(cd.cd_gender, 'missing') || ':' || COALESCE(cd.cd_marital_status, 'missing') AS demo_bucket,
+        cd.cd_purchase_estimate,
+        ib.ib_upper_bound
+    FROM store_sales ss
+    LEFT JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk
+    LEFT JOIN customer_demographics cd ON c.c_current_cdemo_sk = cd.cd_demo_sk
+    LEFT JOIN household_demographics hd ON c.c_current_hdemo_sk = hd.hd_demo_sk
+    LEFT JOIN income_band ib ON hd.hd_income_band_sk = ib.ib_income_band_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+),
+matches AS (
+    SELECT
+        matched_demo_bucket,
+        first_ticket,
+        low_estimate_rows,
+        high_estimate_rows
+    FROM demo_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY demo_bucket
+        ORDER BY ss_ticket_number, ss_item_sk
+        MEASURES
+            FIRST(LOW_ESTIMATE.demo_bucket) AS matched_demo_bucket,
+            FIRST(LOW_ESTIMATE.ss_ticket_number) AS first_ticket,
+            COUNT(LOW_ESTIMATE.*) AS low_estimate_rows,
+            COUNT(HIGH_ESTIMATE.*) AS high_estimate_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (LOW_ESTIMATE+ HIGH_ESTIMATE)
+        DEFINE
+            LOW_ESTIMATE AS cd_purchase_estimate IS NOT NULL
+                AND cd_purchase_estimate < 5000,
+            HIGH_ESTIMATE AS ib_upper_bound IS NOT NULL
+                AND ib_upper_bound >= 50000
+    )
+)
+SELECT
+    matched_demo_bucket,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(low_estimate_rows), 0) AS low_rows,
+    COALESCE(SUM(high_estimate_rows), 0) AS high_rows,
+    MIN(first_ticket) AS first_ticket
+FROM matches
+GROUP BY matched_demo_bucket
+ORDER BY match_count DESC, matched_demo_bucket
+LIMIT 20;
+----
+M:D 2580 38117 2580 44
+M:M 2563 37098 2563 7
+F:W 2522 37797 2522 14
+F:S 2515 36146 2515 13
+M:W 2338 37655 2338 19
+M:U 2336 32590 2336 2
+F:U 2290 30676 2290 17
+F:D 2103 28958 2103 10
+M:S 2097 32986 2097 41
+F:M 1936 27538 1936 21
+
+# CASE_ID: TPCDS-PAT-006
+# TPC-DS clause 03: promotion channel flags with email-or-catalog alternation.
+query III
+WITH promo_sales AS (
+    SELECT
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        p.p_channel_email,
+        p.p_channel_catalog,
+        p.p_discount_active
+    FROM store_sales ss
+    JOIN promotion p ON ss.ss_promo_sk = p.p_promo_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 200
+      AND p.p_channel_email IS NOT NULL
+      AND p.p_channel_catalog IS NOT NULL
+      AND p.p_discount_active IS NOT NULL
+),
+matches AS (
+    SELECT
+        email_rows,
+        catalog_rows
+    FROM promo_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY p_discount_active, ss_ticket_number
+        ORDER BY ss_ticket_number, ss_item_sk
+        MEASURES
+            COUNT(EMAIL_PROMO.*) AS email_rows,
+            COUNT(CATALOG_PROMO.*) AS catalog_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN ((EMAIL_PROMO|CATALOG_PROMO)+)
+        DEFINE
+            EMAIL_PROMO AS p_channel_email = 'N' AND ss_item_sk % 2 = 0,
+            CATALOG_PROMO AS p_channel_catalog = 'N' AND ss_item_sk % 2 = 1
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(email_rows), 0) AS email_rows,
+    COALESCE(SUM(catalog_rows), 0) AS catalog_rows
+FROM matches;
+----
+2257 6076 8371

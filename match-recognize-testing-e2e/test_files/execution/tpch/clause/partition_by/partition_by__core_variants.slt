@@ -1,0 +1,206 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-PART-001
+# TPCH clause 01: single partition key by ship mode.
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    start_line,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        start_line,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            FIRST(A.l_linenumber) AS start_line,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.04
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+REG AIR 59973 3 2 1525
+REG AIR 59942 5 4 1524
+REG AIR 59875 1 3 1523
+REG AIR 59782 4 4 1522
+REG AIR 59780 2 2 1521
+RAIL 59943 2 2 1520
+REG AIR 59749 3 2 1520
+RAIL 59909 7 3 1519
+REG AIR 59714 6 4 1519
+RAIL 59904 1 4 1518
+REG AIR 59685 3 2 1518
+RAIL 59877 1 4 1517
+REG AIR 59680 1 3 1517
+RAIL 59840 2 4 1516
+REG AIR 59618 5 4 1516
+RAIL 59811 1 2 1515
+REG AIR 59584 7 2 1515
+RAIL 59779 7 3 1514
+REG AIR 59555 7 4 1514
+MAIL 59843 5 2 1513
+
+# CASE_ID: EXT-PART-002
+# TPCH clause 01: multi-key partition by return flag and line status.
+query TTIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_returnflag,
+        l_linestatus,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    return_flag,
+    line_status,
+    start_orderkey,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        return_flag,
+        line_status,
+        start_orderkey,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_returnflag, l_linestatus
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_returnflag) AS return_flag,
+            FIRST(A.l_linestatus) AS line_status,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_discount >= 0.03
+    )
+) q
+ORDER BY match_no DESC, return_flag, line_status, start_orderkey
+LIMIT 20;
+----
+N O 59974 4 5424
+N O 59973 2 5423
+N O 59971 5 5422
+N O 59968 3 5421
+N O 59907 2 5420
+N O 59876 2 5419
+N O 59875 4 5418
+N O 59872 5 5417
+N O 59813 5 5416
+N O 59812 5 5415
+N O 59811 4 5414
+N O 59782 5 5413
+N O 59782 2 5412
+N O 59751 3 5411
+N O 59749 2 5410
+N O 59748 5 5409
+N O 59747 5 5408
+N O 59719 2 5407
+N O 59716 5 5406
+N O 59687 5 5405
+
+# CASE_ID: EXT-PART-003
+# TPCH clause 01: expression-derived partition bucket.
+query TTIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    tax_bucket,
+    start_orderkey,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        tax_bucket,
+        start_orderkey,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode, CASE WHEN l_tax >= 0.05 THEN 'HI_TAX' ELSE 'LO_TAX' END
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(CASE WHEN A.l_tax >= 0.05 THEN 'HI_TAX' ELSE 'LO_TAX' END) AS tax_bucket,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{3,5})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+) q
+ORDER BY match_no DESC, ship_mode, tax_bucket, start_orderkey
+LIMIT 20;
+----
+MAIL LO_TAX 59778 3 774
+MAIL LO_TAX 59745 5 773
+MAIL LO_TAX 59684 5 772
+MAIL LO_TAX 59622 3 771
+MAIL LO_TAX 59520 5 770
+MAIL LO_TAX 59459 5 769
+MAIL LO_TAX 59397 5 768
+MAIL LO_TAX 59393 5 767
+MAIL LO_TAX 59296 5 766
+MAIL LO_TAX 59139 5 765
+MAIL LO_TAX 59079 5 764
+MAIL LO_TAX 59042 5 763
+MAIL LO_TAX 58982 3 762
+MAIL LO_TAX 58948 3 761
+MAIL LO_TAX 58885 5 760
+MAIL LO_TAX 58819 5 759
+MAIL LO_TAX 58759 4 758
+MAIL LO_TAX 58691 5 757
+MAIL LO_TAX 58497 5 756
+MAIL LO_TAX 58406 5 755

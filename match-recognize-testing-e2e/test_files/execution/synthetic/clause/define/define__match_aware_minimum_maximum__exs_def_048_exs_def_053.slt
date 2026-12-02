@@ -1,0 +1,229 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
+
+# B compares MIN(B.price) with FIRST(A.price)
+
+# CASE_ID: EXS-DEF-048
+# The price bound rejects part 3 at ord 1 and accepts equality at ord 6.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND MIN(B.price) >= FIRST(A.price) + 3,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+1 2 5 7 3
+1 3 8 11 4
+2 1 1 3 3
+2 2 4 7 4
+3 1 6 8 3
+
+# CASE_ID: EXS-DEF-049
+# B compares MIN(B.price) with FIRST(A.price) while matching A B{1,2} C.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B{1,2} C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND MIN(B.price) >= FIRST(A.price) + 4,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+1 2 5 7 3
+1 3 8 11 4
+2 1 1 3 3
+2 2 4 7 4
+
+# CASE_ID: EXS-DEF-050
+# B compares MIN(B.price) with FIRST(A.price) while matching A B{2} C.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A B{2} C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND MIN(B.price) >= FIRST(A.price) + 5,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+2 1 4 7 4
+
+# CASE_ID: EXS-DEF-051
+# B compares MIN(B.price) with FIRST(A.price) while matching A B? C.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B? C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND MIN(B.price) >= FIRST(A.price) + 4,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 5 7 3
+2 1 1 3 3
+2 2 8 9 2
+
+# CASE_ID: EXS-DEF-052
+# B compares MIN(B.price) with FIRST(A.price) while matching A B* C, including zero B rows.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM synthetic_agg_match_aware_matrix
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A B* C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND MIN(B.price) >= FIRST(A.price) + 3,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+1 2 5 7 3
+1 3 8 11 4
+2 1 1 3 3
+2 2 4 7 4
+2 3 8 9 2
+3 1 6 8 3
+
+# CASE_ID: EXS-DEF-053
+# B compares MIN(B.price) with FIRST(A.price) while matching A B{1,3} C, including a decreasing-price B run.
+query IIIII
+WITH input_rows(part, ord, phase, price) AS (
+    SELECT part, ord, phase, price FROM synthetic_agg_match_aware_matrix
+    UNION ALL
+    VALUES
+        (4, 1, 'A', 100),
+        (4, 2, 'B', 106),
+        (4, 3, 'B', 101),
+        (4, 4, 'C', 110),
+        (4, 5, 'A', 100),
+        (4, 6, 'B', 106),
+        (4, 7, 'B', 103),
+        (4, 8, 'C', 110)
+)
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord,
+    row_count
+FROM input_rows
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(C.ord) AS end_ord,
+        COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B{1,3} C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND MIN(B.price) >= FIRST(A.price) + 3,
+        C AS phase = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 1 4 4
+1 2 5 7 3
+1 3 8 11 4
+2 1 1 3 3
+2 2 4 7 4
+3 1 6 8 3
+4 1 5 8 4

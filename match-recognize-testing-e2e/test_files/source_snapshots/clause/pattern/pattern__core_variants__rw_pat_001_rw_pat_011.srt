@@ -1,0 +1,359 @@
+# CASE_ID: RW-PAT-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS a_price
+    ONE ROW PER MATCH
+    PATTERN ((A | B) + C)
+    DEFINE A AS price > 100,
+      B AS price > 150,
+      C AS price < 90
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  (A|B)+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  a_price := A.price
+DEFINE
+  A := price > 100
+  B := price > 150
+  C := price < 90
+
+# CASE_ID: RW-PAT-002
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CLASSIFIER() AS matched_symbol
+    ONE ROW PER MATCH
+    PATTERN (A + B + | C +)
+    DEFINE A AS price > 100,
+      B AS price > 150
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A+ B+|C+
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  matched_symbol := CLASSIFIER()
+DEFINE
+  A := price > 100
+  B := price > 150
+
+# CASE_ID: RW-PAT-003
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES COUNT(A.*) AS count_a
+    ONE ROW PER MATCH
+    PATTERN ((A | B) + C)
+    DEFINE A AS price > 100,
+      B AS price > 150,
+      C AS price < 90
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  (A|B)+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  count_a := COUNT(A.*)
+DEFINE
+  A := price > 100
+  B := price > 150
+  C := price < 90
+
+# CASE_ID: RW-PAT-004
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES SUM(A.price) AS sum_a
+    ONE ROW PER MATCH
+    PATTERN ((A | B) + C)
+    DEFINE A AS price > 100,
+      B AS price > 150,
+      C AS price < 90
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  (A|B)+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  sum_a := SUM(A.price)
+DEFINE
+  A := price > 100
+  B := price > 150
+  C := price < 90
+
+# CASE_ID: RW-PAT-005
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price + B.price AS price_sum
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  price_sum := (A.price + B.price)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-PAT-006
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CASE
+        WHEN A.price > 100 THEN 'high'
+        ELSE 'low'
+      END AS price_level
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  price_level := CASE WHEN (A.price > 100) THEN 'high' ELSE 'low' END
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-PAT-007
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS a_price,
+      B.quantity AS b_quantity
+    ONE ROW PER MATCH
+    PATTERN (A B + C)
+    DEFINE B AS price > 100,
+      C AS quantity < 50
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  a_price := A.price
+  b_quantity := B.quantity
+DEFINE
+  B := price > 100
+  C := quantity < 50
+
+# CASE_ID: RW-PAT-008
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST_VALUE(LAG(price, 1, 0)) AS nested_value
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: FIRST_VALUE not allowed in MEASURES. Use FIRST instead.
+
+# CASE_ID: RW-PAT-009
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS current_price
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  current_price := price
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-PAT-010
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price * 1.1 AS marked_up_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  marked_up_price := price * 1.1
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-PAT-011
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CASE
+        WHEN A.price > LAG(price, 1, 0) * 1.1 THEN LEAD(price, 1, 0) - LAG(price, 1, 0)
+        ELSE 0
+      END AS complex_value
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAG not allowed in MEASURES. Use PREV instead.

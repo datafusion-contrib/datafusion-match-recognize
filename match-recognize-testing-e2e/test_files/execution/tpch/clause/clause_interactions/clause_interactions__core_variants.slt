@@ -1,0 +1,132 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-INT-003
+# TPCH clause 10: combine an anchor, excluded rows, and aggregate measures.
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_quantity
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    excluded_rows,
+    total_rows,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        excluded_rows,
+        total_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(B.*) AS excluded_rows,
+            COUNT(*) AS total_rows,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (^ A ({- B -}+) C)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0,
+            C AS l_quantity > 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 1 8708 8710 1
+
+# CASE_ID: EXT-INT-004
+# TPCH clause 10: combine PERMUTE, aggregates, and one-row output.
+query TIIRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    run_len,
+    sum_discount,
+    avg_tax,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        run_len,
+        sum_discount,
+        avg_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(*) AS run_len,
+            SUM(A.l_discount) AS sum_discount,
+            AVG(A.l_tax) AS avg_tax,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (PERMUTE(A, B, C))
+        DEFINE
+            A AS (l_linenumber % 3) = 1,
+            B AS (l_linenumber % 3) = 2,
+            C AS (l_linenumber % 3) = 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+FOB 59970 3 0.1 0.05 1299
+FOB 59943 3 0.09 0.03 1298
+FOB 59941 3 0.07 0.07 1297
+FOB 59911 3 0.07 0.01 1296
+FOB 59875 3 0.1 0.04 1295
+FOB 59872 3 0.07 0.07 1294
+FOB 59781 3 0.01 0.04 1293
+FOB 59714 3 0.08 0.08 1292
+FOB 59654 3 0.03 0.05 1291
+FOB 59649 3 0.03 0.01 1290
+FOB 59459 3 0 0.04 1289
+FOB 59395 3 0.01 0.05 1288
+FOB 59367 3 0.1 0 1287
+FOB 59330 3 0 0.08 1286
+FOB 59299 3 0.09 0.02 1285
+FOB 59267 3 0.1 0.06 1284
+FOB 59235 3 0.08 0.07 1283
+FOB 59170 3 0.04 0.04 1282
+FOB 59107 3 0.06 0.05 1281
+FOB 59104 3 0.01 0.04 1280

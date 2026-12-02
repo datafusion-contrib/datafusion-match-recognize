@@ -1,0 +1,32 @@
+
+# CASE_ID: TCX-DEFMEA-008
+# Test 11: Boolean logic that reads values already assigned to pattern symbols.
+# The price/AVG arm keeps order 39 line 3 in the match that starts at line 1.
+# The quantity/SUM arm admits order 1 line 4.
+query IIR
+SELECT l_orderkey, l_linenumber, m_avg
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        AVG(A.l_extendedprice) AS m_avg
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS (l_quantity > 20 AND SUM(A.l_quantity) < 100) OR (l_extendedprice > 50000 AND AVG(A.l_extendedprice) < 60000)
+)
+WHERE l_orderkey IN (1, 39)
+ORDER BY l_orderkey, l_linenumber, m_avg
+LIMIT 10;
+----
+1 2 56688.12
+1 4 25816.56
+1 5 26603.16
+1 6 29011.71
+39 1 40656.88
+39 2 43310.62
+39 3 53095.35
+39 4 35398.4
+39 5 48799.81
+39 6 57132.41

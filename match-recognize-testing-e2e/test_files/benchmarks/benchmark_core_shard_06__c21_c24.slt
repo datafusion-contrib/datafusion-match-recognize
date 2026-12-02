@@ -1,0 +1,6 @@
+# Core benchmark test shard 06 (scale-skew-stress)
+
+include core/c21_tiny_partitions_stateful_all_rows.slt.part
+include core/c22_three_massive_partitions_long_runs.slt.part
+include core/c23_zipfian_partition_skew.slt.part
+include core/c24_late_failing_prefix_trap.slt.part

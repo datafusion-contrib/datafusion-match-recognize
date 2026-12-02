@@ -1,0 +1,63 @@
+# C20: VARCHAR MIN/MAX in DEFINE with COUNT(DISTINCT) measures
+# CASE_ID: BM-CORE-C20
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: types-exprs-nulls
+# BENCHMARK_TIER: duckdb-portable
+# BENCHMARK_PRESORT: l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+# Trino does not support DISTINCT aggregates inside MATCH_RECOGNIZE.
+skipif trino
+query IIIIIIR
+SELECT
+    l_suppkey,
+    first_ok,
+    last_ok,
+    item_cnt,
+    distinct_modes,
+    distinct_flags,
+    total_rev
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_suppkey
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        FIRST(HEAD.l_orderkey) AS first_ok,
+        LAST(TAIL.l_orderkey) AS last_ok,
+        COUNT(ITEM.l_orderkey) AS item_cnt,
+        COUNT(DISTINCT ITEM.l_shipmode) AS distinct_modes,
+        COUNT(DISTINCT ITEM.l_returnflag) AS distinct_flags,
+        SUM(ITEM.l_extendedprice) AS total_rev
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (HEAD{2} ITEM{2,8} TAIL)
+    DEFINE
+        HEAD AS l_quantity >= 15,
+        ITEM AS l_quantity >= 15
+            AND l_shipmode >= MIN(HEAD.l_shipmode)
+            AND l_shipmode <= MAX(HEAD.l_shipmode),
+        TAIL AS l_shipmode > MIN(ITEM.l_shipmode)
+            AND l_shipmode <= MAX(ITEM.l_shipmode)
+)
+ORDER BY l_suppkey, first_ok, last_ok, item_cnt, distinct_modes, distinct_flags, total_rev
+LIMIT 20
+----
+1 704 676 4 4 1 206965.15
+1 3969 27074 5 4 1 227337.67
+1 9095 57447 3 3 1 144027.49
+1 21378 16320 3 3 1 193381.99
+1 21924 50791 2 2 1 117872.41
+1 24163 59011 7 5 1 335181.53
+1 24581 2305 3 2 2 121639.81
+1 25767 29411 2 2 2 81663.76
+1 27523 35552 3 3 1 131573.68
+1 33863 7430 8 6 2 316363.33
+1 34215 11074 2 2 2 110759.35
+1 35968 32032 2 2 2 74970.36
+1 48101 6887 5 4 1 226491.01
+1 51685 36324 2 2 2 61636
+1 55365 43459 5 3 1 218334.66
+2 8422 59681 8 5 2 368524.22
+2 10179 49860 4 3 1 194484.3
+2 32196 32359 3 3 1 127412.47
+2 42278 7847 3 3 1 140328.27
+2 45638 46754 6 4 1 261106.34

@@ -1,0 +1,48 @@
+# Q10: Computed CASE/COALESCE/guarded-division arithmetic inside DEFINE aggregates
+# CASE_ID: BM-TPCDS-Q10
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-exprs-nulls
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: store_sales | ss_customer_sk; ss_sold_date_sk ASC, ss_sold_time_sk ASC, ss_ticket_number ASC, ss_item_sk ASC
+
+query IIRR
+WITH ss AS (
+    SELECT
+        ss_customer_sk,
+        ss_sold_date_sk,
+        ss_sold_time_sk,
+        ss_ticket_number,
+        ss_item_sk,
+        ss_quantity,
+        ss_net_paid,
+        ss_ext_discount_amt,
+        ss_coupon_amt
+    FROM store_sales
+    WHERE ss_customer_sk IS NOT NULL AND ss_sold_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT run_len, total_disc, avg_unit
+    FROM ss
+    MATCH_RECOGNIZE (
+        PARTITION BY ss_customer_sk
+        ORDER BY ss_sold_date_sk, ss_sold_time_sk, ss_ticket_number, ss_item_sk
+        MEASURES
+            COUNT(*) AS run_len,
+            SUM(CAST(COALESCE(ss_ext_discount_amt, 0) AS DOUBLE) + CAST(COALESCE(ss_coupon_amt, 0) AS DOUBLE)) AS total_disc,
+            AVG(CASE WHEN ss_quantity > 0 AND ss_net_paid IS NOT NULL THEN CAST(ss_net_paid AS DOUBLE) / CAST(ss_quantity AS DOUBLE) ELSE 0.0 END) AS avg_unit
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (DISC_RUN{3,})
+        DEFINE
+            DISC_RUN AS SUM(CAST(COALESCE(ss_ext_discount_amt, 0) AS DOUBLE) + CAST(COALESCE(ss_coupon_amt, 0) AS DOUBLE)) <= 500.0
+                AND AVG(CASE WHEN ss_quantity > 0 AND ss_net_paid IS NOT NULL THEN CAST(ss_net_paid AS DOUBLE) / CAST(ss_quantity AS DOUBLE) ELSE 0.0 END) < 40.0
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(run_len) AS total_rows,
+    ROUND(SUM(total_disc), 2) AS sum_disc,
+    ROUND(AVG(avg_unit), 2) AS mean_unit
+FROM matches
+----
+240830 1676869 26522822.06 25.19

@@ -1,0 +1,363 @@
+# CASE_ID: TDCX-DIM-006
+# TPC-DS Trino compatibility: customer demographic gender/marital partitions.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH sales AS (
+    SELECT
+        cd.cd_gender,
+        cd.cd_marital_status,
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        ss.ss_net_paid
+    FROM store_sales ss
+    JOIN customer_demographics cd ON ss.ss_cdemo_sk = cd.cd_demo_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND cd.cd_gender IS NOT NULL
+      AND cd.cd_marital_status IS NOT NULL
+),
+matches AS (
+    SELECT
+        match_gender,
+        paid_rows
+    FROM sales
+    MATCH_RECOGNIZE (
+        PARTITION BY cd_gender, cd_marital_status
+        ORDER BY ss_ticket_number, ss_item_sk
+        MEASURES
+            FIRST(PAID.cd_gender) AS match_gender,
+            COUNT(PAID.*) AS paid_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (PAID{2,})
+        DEFINE
+            PAID AS ss_net_paid IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(paid_rows), 0) AS matched_rows,
+    COUNT(DISTINCT match_gender) AS gender_count,
+    MAX(paid_rows) AS max_run_len
+FROM matches;
+----
+55041 2520052 2 485
+
+# CASE_ID: TDCX-DIM-007
+# TPC-DS Trino compatibility: household demographics and income-band estimates.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH sales AS (
+    SELECT
+        hd.hd_buy_potential,
+        ib.ib_lower_bound,
+        ib.ib_upper_bound,
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        ss.ss_net_paid
+    FROM store_sales ss
+    JOIN household_demographics hd ON ss.ss_hdemo_sk = hd.hd_demo_sk
+    LEFT JOIN income_band ib ON hd.hd_income_band_sk = ib.ib_income_band_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND hd.hd_buy_potential IS NOT NULL
+),
+matches AS (
+    SELECT
+        lower_bound,
+        row_count
+    FROM sales
+    MATCH_RECOGNIZE (
+        PARTITION BY hd_buy_potential, ib_lower_bound, ib_upper_bound
+        ORDER BY ss_ticket_number, ss_item_sk
+        MEASURES
+            FIRST(A.ib_lower_bound) AS lower_bound,
+            COUNT(A.*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A{2,})
+        DEFINE
+            A AS ss_net_paid IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(row_count), 0) AS matched_rows,
+    SUM(CASE WHEN lower_bound IS NULL THEN 1 ELSE 0 END) AS null_band_matches,
+    MAX(row_count) AS max_run_len
+FROM matches;
+----
+54994 2243151 0 294
+
+# CASE_ID: TDCX-DIM-008
+# TPC-DS Trino compatibility: preferred-customer review-date presence transition.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH customer_rows AS (
+    SELECT
+        c_customer_sk,
+        c_preferred_cust_flag,
+        c_last_review_date_sk
+    FROM customer
+    WHERE c_customer_sk BETWEEN 1 AND 10000
+      AND c_preferred_cust_flag IS NOT NULL
+),
+matches AS (
+    SELECT
+        preferred_flag,
+        missing_review_rows,
+        known_review_rows
+    FROM customer_rows
+    MATCH_RECOGNIZE (
+        PARTITION BY c_preferred_cust_flag
+        ORDER BY c_customer_sk
+        MEASURES
+            FIRST(MISSING_REVIEW.c_preferred_cust_flag) AS preferred_flag,
+            COUNT(MISSING_REVIEW.*) AS missing_review_rows,
+            COUNT(KNOWN_REVIEW.*) AS known_review_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (MISSING_REVIEW+ KNOWN_REVIEW+)
+        DEFINE
+            MISSING_REVIEW AS c_last_review_date_sk IS NULL,
+            KNOWN_REVIEW AS c_last_review_date_sk IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(missing_review_rows), 0) AS missing_review_rows,
+    COALESCE(SUM(known_review_rows), 0) AS known_review_rows,
+    COUNT(DISTINCT preferred_flag) AS preferred_flag_count
+FROM matches;
+----
+158 160 9388 2
+
+# CASE_ID: TDCX-DIM-009
+# TPC-DS Trino compatibility: store geography/division paid-sales streaks.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH sales AS (
+    SELECT
+        s.s_geography_class,
+        s.s_division_id,
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        ss.ss_net_paid
+    FROM store_sales ss
+    JOIN store s ON ss.ss_store_sk = s.s_store_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND s.s_geography_class IS NOT NULL
+      AND s.s_division_id IS NOT NULL
+),
+matches AS (
+    SELECT
+        geography_class,
+        paid_rows
+    FROM sales
+    MATCH_RECOGNIZE (
+        PARTITION BY s_geography_class, s_division_id
+        ORDER BY ss_ticket_number, ss_item_sk
+        MEASURES
+            FIRST(PAID.s_geography_class) AS geography_class,
+            COUNT(PAID.*) AS paid_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (PAID{3,})
+        DEFINE
+            PAID AS ss_net_paid IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(paid_rows), 0) AS matched_rows,
+    COUNT(DISTINCT geography_class) AS geography_class_count,
+    MAX(paid_rows) AS max_run_len
+FROM matches;
+----
+53760 2386377 1 291
+
+# CASE_ID: TDCX-DIM-010
+# TPC-DS Trino compatibility: web page/site type and class partitions.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH sales AS (
+    SELECT
+        wp.wp_type,
+        wsit.web_class,
+        ws.ws_order_number,
+        ws.ws_item_sk,
+        ws.ws_net_paid
+    FROM web_sales ws
+    JOIN web_page wp ON ws.ws_web_page_sk = wp.wp_web_page_sk
+    JOIN web_site wsit ON ws.ws_web_site_sk = wsit.web_site_sk
+    WHERE ws.ws_order_number BETWEEN 1 AND 500
+      AND wp.wp_type IS NOT NULL
+      AND wsit.web_class IS NOT NULL
+),
+matches AS (
+    SELECT
+        page_type,
+        row_count
+    FROM sales
+    MATCH_RECOGNIZE (
+        PARTITION BY wp_type, web_class, ws_order_number
+        ORDER BY ws_order_number, ws_item_sk
+        MEASURES
+            FIRST(A.wp_type) AS page_type,
+            COUNT(A.*) AS row_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A{2,})
+        DEFINE
+            A AS ws_net_paid IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(row_count), 0) AS matched_rows,
+    COUNT(DISTINCT page_type) AS page_type_count,
+    MAX(row_count) AS max_run_len
+FROM matches;
+----
+3247 8949 7 8
+
+# CASE_ID: TDCX-DIM-011
+# TPC-DS Trino compatibility: catalog page department/page-number ordered runs.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH sales AS (
+    SELECT
+        cp.cp_department,
+        cp.cp_catalog_page_number,
+        cp.cp_catalog_page_sk,
+        cs.cs_order_number,
+        cs.cs_item_sk,
+        cs.cs_net_paid
+    FROM catalog_sales cs
+    JOIN catalog_page cp ON cs.cs_catalog_page_sk = cp.cp_catalog_page_sk
+    WHERE cs.cs_order_number BETWEEN 1 AND 500
+      AND cp.cp_department IS NOT NULL
+      AND cp.cp_catalog_page_number IS NOT NULL
+),
+matches AS (
+    SELECT
+        department,
+        run_len
+    FROM sales
+    MATCH_RECOGNIZE (
+        PARTITION BY cp_department, cs_order_number
+        ORDER BY cp_catalog_page_sk, cs_order_number, cs_item_sk
+        MEASURES
+            FIRST(PAGE_ROW.cp_department) AS department,
+            COUNT(PAGE_ROW.*) AS run_len
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (PAGE_ROW{2,})
+        DEFINE
+            PAGE_ROW AS cs_net_paid IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(run_len), 0) AS matched_rows,
+    COUNT(DISTINCT department) AS department_count,
+    MAX(run_len) AS max_run_len
+FROM matches;
+----
+3862 23153 1 14
+
+# CASE_ID: TDCX-DIM-012
+# TPC-DS Trino compatibility: ship mode carrier/type partitions for shipped sales.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH shipped_sales AS (
+    SELECT
+        sm.sm_carrier,
+        sm.sm_type,
+        cs.cs_ship_date_sk,
+        cs.cs_order_number,
+        cs.cs_item_sk,
+        cs.cs_net_paid
+    FROM catalog_sales cs
+    JOIN ship_mode sm ON cs.cs_ship_mode_sk = sm.sm_ship_mode_sk
+    WHERE cs.cs_order_number BETWEEN 1 AND 500
+      AND cs.cs_ship_date_sk IS NOT NULL
+      AND sm.sm_carrier IS NOT NULL
+      AND sm.sm_type IS NOT NULL
+),
+matches AS (
+    SELECT
+        carrier,
+        shipped_rows
+    FROM shipped_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY sm_carrier, sm_type, cs_order_number
+        ORDER BY cs_ship_date_sk, cs_order_number, cs_item_sk
+        MEASURES
+            FIRST(SHIPPED.sm_carrier) AS carrier,
+            COUNT(SHIPPED.*) AS shipped_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SHIPPED{2,})
+        DEFINE
+            SHIPPED AS cs_net_paid IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(shipped_rows), 0) AS matched_rows,
+    COUNT(DISTINCT carrier) AS carrier_count,
+    MAX(shipped_rows) AS max_run_len
+FROM matches;
+----
+852 1854 20 6
+
+# CASE_ID: TDCX-DIM-013
+# TPC-DS Trino compatibility: call-center class/market catalog order partitions.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH catalog_orders AS (
+    SELECT
+        cc.cc_class,
+        cc.cc_mkt_id,
+        cs.cs_order_number,
+        cs.cs_item_sk,
+        cs.cs_net_paid
+    FROM catalog_sales cs
+    JOIN call_center cc ON cs.cs_call_center_sk = cc.cc_call_center_sk
+    WHERE cs.cs_order_number BETWEEN 1 AND 5000
+      AND cc.cc_class IS NOT NULL
+      AND cc.cc_mkt_id IS NOT NULL
+),
+matches AS (
+    SELECT
+        center_class,
+        order_rows
+    FROM catalog_orders
+    MATCH_RECOGNIZE (
+        PARTITION BY cc_class, cc_mkt_id
+        ORDER BY cs_order_number, cs_item_sk
+        MEASURES
+            FIRST(A.cc_class) AS center_class,
+            COUNT(A.*) AS order_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A{2,})
+        DEFINE
+            A AS cs_net_paid IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(order_rows), 0) AS matched_rows,
+    COUNT(DISTINCT center_class) AS center_class_count,
+    MAX(order_rows) AS max_run_len
+FROM matches;
+----
+44706 11010035 2 1227

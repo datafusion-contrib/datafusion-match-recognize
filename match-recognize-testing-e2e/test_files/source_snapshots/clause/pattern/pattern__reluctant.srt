@@ -1,0 +1,45 @@
+# CASE_ID: RW-PAT-REL-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE (
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CLASSIFIER() AS matched_symbol
+    ONE ROW PER MATCH
+    PATTERN (
+        A *? B + ? C ?? D { 2 } ? E { 2,
+        } ? F {,
+        3 } ? G { 1,
+        3 } ? (H +) ? (I + ?) ? (J + ?) ??
+      )
+    DEFINE A AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A*? B+? C?? D{2}? E{2,}? F{,3}? G{1,3}? (H+)? (I+?)? (J+?)??
+SYMBOLS
+  A
+  B
+  C
+  D
+  E
+  F
+  G
+  H
+  I
+  J
+MEASURES
+  matched_symbol := CLASSIFIER()
+DEFINE
+  A := price > 100

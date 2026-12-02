@@ -1,0 +1,1065 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The rows combine aggregate results with ordinary row expressions in DEFINE.
+statement ok
+CREATE TABLE synthetic_vm_edge_mixed_pred_v1 (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    score INT,
+    amount DECIMAL(20, 2)
+);
+
+statement ok
+INSERT INTO synthetic_vm_edge_mixed_pred_v1 VALUES
+    (1, 1, 'A', 10, 10.00),
+    (1, 2, 'B', 11, 12.00),
+    (1, 3, 'B', 13, 14.00),
+    (1, 4, 'C', 15, 16.00),
+    (1, 5, 'A', 20, 20.00),
+    (1, 6, 'B', 21, 22.00),
+    (1, 7, 'C', 22, 24.00),
+    (2, 1, 'A', 5, 5.00),
+    (2, 2, 'B', 6, 7.00),
+    (2, 3, 'B', 8, 9.00),
+    (2, 4, 'C', 10, 11.00),
+    (2, 5, 'A', 30, 30.00),
+    (2, 6, 'B', 31, 33.00),
+    (2, 7, 'C', 34, 36.00);
+
+# CASE_ID: EXS-VME-035
+# Scalar + aggregate arithmetic comparisons in DEFINE.
+query IIIII
+SELECT
+    part,
+    match_no,
+    b_rows,
+    sum_b_score,
+    first_a_score
+FROM (
+    SELECT
+        part,
+        match_no,
+        b_rows,
+        sum_b_score,
+        first_a_score
+    FROM synthetic_vm_edge_mixed_pred_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(B.*) AS b_rows,
+            SUM(B.score) AS sum_b_score,
+            FIRST(A.score) AS first_a_score
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B'
+                AND score >= FIRST(A.score) - 1
+                AND (SUM(B.score) + COUNT(B.*)) >= FIRST(A.score) + 2,
+            C AS phase = 'C' AND score >= LAST(B.score)
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 2 24 10
+1 2 1 21 20
+2 1 2 14 5
+2 2 1 31 30
+
+# CASE_ID: EXS-VME-036
+# Mixed aggregate/scalar DECIMAL comparisons in DEFINE.
+query IIRIR
+SELECT
+    part,
+    match_no,
+    avg_b_amount,
+    b_rows,
+    first_a_amount
+FROM (
+    SELECT
+        part,
+        match_no,
+        avg_b_amount,
+        b_rows,
+        first_a_amount
+    FROM synthetic_vm_edge_mixed_pred_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            AVG(B.amount) AS avg_b_amount,
+            COUNT(B.*) AS b_rows,
+            FIRST(A.amount) AS first_a_amount
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B'
+                AND amount >= FIRST(A.amount) - 1.00
+                AND (AVG(B.amount) + CAST(COUNT(B.*) AS DECIMAL(20, 2))) >= FIRST(A.amount) + 3.00,
+            C AS phase = 'C' AND amount >= LAST(B.amount)
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 13.000000 2 10.00
+1 2 22.000000 1 20.00
+2 1 8.000000 2 5.00
+2 2 33.000000 1 30.00
+
+# CASE_ID: EXS-VME-039
+# Decimal AVG-vs-column comparisons in both operand orders.
+# The bounds independently reject the second run in part 1 and the first in part 2.
+query IIRR
+SELECT
+    part,
+    match_no,
+    avg_b_amount,
+    c_amount
+FROM (
+    SELECT
+        part,
+        match_no,
+        avg_b_amount,
+        c_amount
+    FROM synthetic_vm_edge_mixed_pred_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            AVG(B.amount) AS avg_b_amount,
+            FIRST(C.amount) AS c_amount
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND amount >= FIRST(A.amount) - 1.00,
+            C AS phase = 'C'
+                AND amount >= AVG(B.amount) + 2.50
+                AND AVG(B.amount) >= amount * 0.80
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 13.000000 16.00
+2 1 33.000000 36.00
+
+# CASE_ID: EXS-VME-040
+# DEFINE multiplies and divides FIRST(A.amount) by decimal literals.
+# Multiplication sets the lower AVG bound and division sets the upper bound.
+query IIRR
+SELECT
+    part,
+    match_no,
+    avg_b_amount,
+    first_a_amount
+FROM (
+    SELECT
+        part,
+        match_no,
+        avg_b_amount,
+        first_a_amount
+    FROM synthetic_vm_edge_mixed_pred_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            AVG(B.amount) AS avg_b_amount,
+            FIRST(A.amount) AS first_a_amount
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND amount >= FIRST(A.amount) - 1.00,
+            C AS phase = 'C'
+                AND amount >= LAST(B.amount)
+                AND FIRST(A.amount) * 1.20 <= AVG(B.amount)
+                AND FIRST(A.amount) / 0.64 >= AVG(B.amount)
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 13 10
+
+# CASE_ID: EXS-VME-041
+# C compares SUM(B.score * (100 - B.score)) with a literal threshold.
+query IIII
+SELECT
+    part,
+    match_no,
+    sum_b_net_score,
+    c_score
+FROM (
+    SELECT
+        part,
+        match_no,
+        sum_b_net_score,
+        c_score
+    FROM synthetic_vm_edge_mixed_pred_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            SUM(B.score * (100 - B.score)) AS sum_b_net_score,
+            FIRST(C.score) AS c_score
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND score >= FIRST(A.score) - 1,
+            C AS phase = 'C'
+                AND score >= LAST(B.score)
+                AND SUM(B.score * (100 - B.score)) > 1500
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 2110 15
+1 2 1659 22
+2 1 2139 34
+
+# CASE_ID: EXS-VME-042
+# DEFINE requires at least two equal, positive B amounts.
+# Parts 1 and 2 each contain a varying run and a singleton.
+query IIRRR
+WITH events AS (
+    SELECT part, ord, phase, amount
+    FROM synthetic_vm_edge_mixed_pred_v1
+    UNION ALL
+    SELECT part, ord, phase, CAST(amount AS DECIMAL(20, 2))
+    FROM (VALUES
+        (3, 1, 'A', 0.00),
+        (3, 2, 'B', 3.00),
+        (3, 3, 'B', 3.00),
+        (3, 4, 'C', 4.00)
+    ) AS equal_run(part, ord, phase, amount)
+)
+SELECT
+    part,
+    match_no,
+    min_b_amount,
+    max_b_amount,
+    sum_b_amount
+FROM (
+    SELECT
+        part,
+        match_no,
+        min_b_amount,
+        max_b_amount,
+        sum_b_amount
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            MIN(B.amount) AS min_b_amount,
+            MAX(B.amount) AS max_b_amount,
+            SUM(B.amount) AS sum_b_amount
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND amount >= FIRST(A.amount) - 1.00,
+            C AS phase = 'C'
+                AND amount >= LAST(B.amount)
+                AND MAX(B.amount) = MIN(B.amount)
+                AND SUM(B.amount) > MAX(B.amount)
+    )
+) q
+ORDER BY part, match_no;
+----
+3 1 3 3 6
+
+# These rows compare the distance from the B-row average with the current row's limit.
+statement ok
+CREATE TABLE synthetic_vm_edge_abs_fast_v1 (
+    part INT,
+    ord INT,
+    probe INT,
+    limit_value INT
+);
+
+statement ok
+INSERT INTO synthetic_vm_edge_abs_fast_v1 VALUES
+    (1, 1, 10, 0),
+    (1, 2, 12, 0),
+    (1, 3, 14, 0),
+    (1, 4, 16, 6),
+    (1, 5, 20, 0),
+    (1, 6, 22, 0),
+    (1, 7, 22, 0),
+    (1, 8, 27, 4),
+    (2, 1, 5, 0),
+    (2, 2, 7, 0),
+    (2, 3, 10, 0),
+    (2, 4, 12, 4);
+
+# CASE_ID: EXS-VME-043
+# ABS subtracts AVG(B.probe) from the current probe before applying limit_value.
+query IIRI
+SELECT
+    part,
+    match_no,
+    avg_b_probe,
+    c_probe
+FROM (
+    SELECT
+        part,
+        match_no,
+        avg_b_probe,
+        c_probe
+    FROM synthetic_vm_edge_abs_fast_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            AVG(B.probe) AS avg_b_probe,
+            FIRST(C.probe) AS c_probe
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS ord % 4 = 1,
+            B AS ord % 4 = 2 OR ord % 4 = 3,
+            C AS ABS(probe - AVG(B.probe)) <= limit_value
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 13 16
+1 2 22 22
+2 1 8.5 12
+
+# CASE_ID: EXS-VME-045
+# Reversing the subtraction inside ABS must give the same result.
+query IIRI
+SELECT
+    part,
+    match_no,
+    avg_b_probe,
+    c_probe
+FROM (
+    SELECT
+        part,
+        match_no,
+        avg_b_probe,
+        c_probe
+    FROM synthetic_vm_edge_abs_fast_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            AVG(B.probe) AS avg_b_probe,
+            FIRST(C.probe) AS c_probe
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS ord % 4 = 1,
+            B AS ord % 4 = 2 OR ord % 4 = 3,
+            C AS ABS(AVG(B.probe) - probe) <= limit_value
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 13 16
+1 2 22 22
+2 1 8.5 12
+
+# CASE_ID: EXS-VME-021
+# ABS arithmetic with literal shift in DEFINE.
+query IIRI
+SELECT
+    part,
+    match_no,
+    avg_b_probe,
+    c_probe
+FROM (
+    SELECT
+        part,
+        match_no,
+        avg_b_probe,
+        c_probe
+    FROM synthetic_vm_edge_abs_fast_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            AVG(B.probe) AS avg_b_probe,
+            FIRST(C.probe) AS c_probe
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS ord % 4 = 1,
+            B AS ord % 4 = 2 OR ord % 4 = 3,
+            C AS ABS(probe - AVG(B.probe)) + 1 <= limit_value
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 13.000000 16
+
+# CASE_ID: EXS-VME-022
+# ABS arithmetic with scaled difference and dynamic right side.
+query IIRI
+SELECT
+    part,
+    match_no,
+    avg_b_probe,
+    c_probe
+FROM (
+    SELECT
+        part,
+        match_no,
+        avg_b_probe,
+        c_probe
+    FROM synthetic_vm_edge_abs_fast_v1
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            AVG(B.probe) AS avg_b_probe,
+            FIRST(C.probe) AS c_probe
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS ord % 4 = 1,
+            B AS ord % 4 = 2 OR ord % 4 = 3,
+            C AS ABS(probe - AVG(B.probe)) * 2 <= limit_value + 2
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 13 16
+1 2 22 22
+
+# CASE_ID: EXS-VME-PRED-001
+# Qualified and unqualified row counts include the proposed row exactly once.
+# An aggregate-dependent alternative keeps branch histories live.
+query IIII
+WITH input(ord, phase, x) AS (VALUES
+    (1, 'A', 0), (2, 'B', 1), (3, 'B', 2), (4, 'B', 3),
+    (5, 'A', 0), (6, 'B', 4), (7, 'B', 5))
+SELECT first_ord, last_ord, b_rows, all_rows
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord,
+             COUNT(B.*) AS b_rows, COUNT(*) AS all_rows
+    ONE ROW PER MATCH PATTERN (A (B|C)+)
+    DEFINE A AS phase = 'A',
+        B AS COUNT(B.*) <= 2 AND COUNT(*) <= 3
+            AND COUNT(DISTINCT B.x) <= 2 AND phase = 'B',
+        C AS SUM(C.x) < 0
+)
+ORDER BY first_ord;
+----
+1 3 2 3
+5 7 2 3
+
+# CASE_ID: EXS-VME-PRED-002
+# Other-symbol aggregates stay unchanged while B counts advance; NULL is not true.
+query III
+WITH input(part, ord, phase, x) AS (VALUES
+    (1, 1, 'A', 10), (1, 2, 'B', 1), (1, 3, 'B', 2),
+    (2, 1, 'A', -10), (2, 2, 'B', 1), (2, 3, 'B', 2),
+    (3, 1, 'A', NULL), (3, 2, 'B', 1), (3, 3, 'B', 2))
+SELECT part, last_ord, a_sum
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES LAST(B.ord) AS last_ord, SUM(A.x) AS a_sum
+    ONE ROW PER MATCH PATTERN (A (B|C)+)
+    DEFINE A AS phase = 'A',
+        B AS SUM(A.x) > 0 AND COUNT(B.*) <= 2
+            AND COUNT(DISTINCT B.x) <= 2 AND phase = 'B',
+        C AS SUM(C.x) < 0
+)
+ORDER BY part;
+----
+1 3 10
+
+# CASE_ID: EXS-VME-PRED-003
+# OR preserves UNKNOWN OR TRUE, and nullable COUNT does not advance for NULL.
+query III
+WITH input(part, ord, phase, x) AS (VALUES
+    (1, 1, 'A', NULL), (1, 2, 'B', 7),
+    (2, 1, 'A', NULL), (2, 2, 'B', NULL),
+    (3, 1, 'A', -1), (3, 2, 'B', 7),
+    (4, 1, 'A', 1), (4, 2, 'B', NULL))
+SELECT part, b_rows, non_null_rows
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES COUNT(B.*) AS b_rows, COUNT(B.x) AS non_null_rows
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS phase = 'A',
+        B AS (SUM(A.x) > 0 OR COUNT(B.x) > 0)
+            AND COUNT(B.*) <= 1 AND COUNT(DISTINCT B.x) <= 1
+            AND phase = 'B'
+)
+ORDER BY part;
+----
+1 1 1
+3 1 1
+4 1 0
+
+# CASE_ID: EXS-VME-PRED-004
+# A changing SUM must be updated before comparison with the proposed COUNT.
+query III
+WITH input(ord, phase, x) AS (VALUES
+    (1, 'A', 0), (2, 'B', 5), (3, 'B', 10), (4, 'B', -100))
+SELECT last_ord, b_sum, b_rows
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES LAST(B.ord) AS last_ord, SUM(B.x) AS b_sum,
+             COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH PATTERN (A B+)
+    DEFINE A AS phase = 'A',
+        B AS SUM(B.x) >= COUNT(B.*) * 5
+            AND COUNT(B.*) <= 3 AND COUNT(DISTINCT B.x) <= 3
+            AND phase = 'B'
+)
+ORDER BY last_ord;
+----
+3 15 2
+
+# CASE_ID: EXS-VME-PRED-005
+# Nullable COUNT tracks non-NULL values independently of the row-count limit.
+# Repeating 7 makes only the nullable COUNT reject the final candidate.
+query III
+WITH input(ord, phase, x) AS (VALUES
+    (1, 'A', 0), (2, 'B', NULL), (3, 'B', 7), (4, 'B', NULL), (5, 'B', 7))
+SELECT last_ord, b_rows, non_null_rows
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES LAST(B.ord) AS last_ord, COUNT(B.*) AS b_rows,
+             COUNT(B.x) AS non_null_rows
+    ONE ROW PER MATCH PATTERN (A (B|C)+)
+    DEFINE A AS phase = 'A',
+        B AS COUNT(B.x) <= 1 AND COUNT(B.*) <= 4
+            AND COUNT(DISTINCT B.x) <= 1 AND phase = 'B',
+        C AS SUM(C.x) < 0
+)
+ORDER BY last_ord;
+----
+4 3 1
+
+# CASE_ID: EXS-VME-PRED-006
+# A later false COUNT cannot bypass an error in an earlier changing SUM expression.
+statement error (?is)MATCH_RECOGNIZE DEFINE "B".*divide by zero
+WITH input(ord, phase, x) AS (VALUES
+    (1, 'A', CAST(0 AS BIGINT)), (2, 'B', 1), (3, 'B', 1))
+SELECT first_ord, last_ord
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A (B|C)+)
+    DEFINE A AS phase = 'A',
+        B AS 100 / (2 - SUM(B.x)) > 0 AND COUNT(B.*) <= 1
+            AND COUNT(DISTINCT B.x) <= 2,
+        C AS SUM(C.x) < 0
+)
+ORDER BY first_ord;
+
+# CASE_ID: EXS-VME-PRED-007
+# An error while predicting COUNT arithmetic must defer to ordinary evaluation.
+statement error (?is)MATCH_RECOGNIZE DEFINE "B".*divide by zero
+WITH input(ord, phase, x) AS (VALUES
+    (1, 'A', CAST(0 AS BIGINT)), (2, 'B', 1), (3, 'B', 1))
+SELECT first_ord, last_ord
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A (B|C)+)
+    DEFINE A AS phase = 'A',
+        B AS 100 / (2 - COUNT(B.*)) > 0 AND COUNT(B.*) <= 1
+            AND COUNT(DISTINCT B.x) <= 2,
+        C AS SUM(C.x) < 0
+)
+ORDER BY first_ord;
+
+# CASE_ID: EXS-VME-BUDGET-001
+# A wide COUNT conjunction preserves NULL handling, failed starts, and DISTINCT.
+query IIIII
+WITH input(part, ord, x) AS (VALUES
+    (1,1,1), (1,2,2), (1,3,3), (1,4,4), (1,5,5),
+    (2,1,NULL), (2,2,2), (2,3,3), (2,4,4), (2,5,5), (2,6,6),
+    (3,1,1), (3,2,2), (3,3,3), (3,4,4), (3,5,NULL),
+    (4,1,1), (4,2,NULL), (4,3,3), (4,4,4), (4,5,5))
+SELECT part, first_ord, last_ord, a_non_null, b_distinct
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord,
+             COUNT(A.x) AS a_non_null, COUNT(DISTINCT B.x) AS b_distinct
+    ONE ROW PER MATCH PATTERN (A{4} B)
+    DEFINE
+        A AS COUNT(A.x) % 5 <> 0
+            AND COUNT(A.x) % 6 <> 0
+            AND COUNT(A.x) % 7 <> 0
+            AND COUNT(A.x) % 8 <> 0
+            AND COUNT(A.x) % 9 <> 0
+            AND COUNT(A.x) % 10 <> 0
+            AND COUNT(A.x) % 11 <> 0
+            AND COUNT(A.x) % 12 <> 0
+            AND COUNT(A.x) % 13 <> 0
+            AND COUNT(A.x) % 14 <> 0
+            AND COUNT(A.x) % 15 <> 0
+            AND COUNT(A.x) % 16 <> 0
+            AND COUNT(A.x) % 17 <> 0
+            AND COUNT(A.x) % 18 <> 0
+            AND COUNT(A.x) % 19 <> 0
+            AND COUNT(A.x) % 20 <> 0
+            AND COUNT(A.x) % 21 <> 0
+            AND COUNT(A.x) % 22 <> 0
+            AND COUNT(A.x) % 23 <> 0
+            AND COUNT(A.x) % 24 <> 0
+            AND COUNT(A.x) % 25 <> 0
+            AND COUNT(A.x) % 26 <> 0
+            AND COUNT(A.x) % 27 <> 0
+            AND COUNT(A.x) % 28 <> 0
+            AND COUNT(A.x) % 29 <> 0
+            AND COUNT(A.x) % 30 <> 0
+            AND COUNT(A.x) % 31 <> 0
+            AND COUNT(A.x) % 32 <> 0
+            AND COUNT(A.x) % 33 <> 0
+            AND COUNT(A.x) % 34 <> 0
+            AND COUNT(A.x) % 35 <> 0
+            AND COUNT(A.x) % 36 <> 0
+            AND COUNT(A.x) % 37 <> 0
+            AND COUNT(A.x) % 38 <> 0
+            AND COUNT(A.x) % 39 <> 0
+            AND COUNT(A.x) % 40 <> 0
+            AND COUNT(A.x) % 41 <> 0
+            AND COUNT(A.x) % 42 <> 0
+            AND COUNT(A.x) % 43 <> 0
+            AND COUNT(A.x) % 44 <> 0
+            AND COUNT(A.x) % 45 <> 0
+            AND COUNT(A.x) % 46 <> 0
+            AND COUNT(A.x) % 47 <> 0,
+        B AS COUNT(DISTINCT B.x) >= 1
+)
+ORDER BY part, first_ord;
+----
+1 1 5 4 1
+2 2 6 4 1
+4 1 5 3 1
+
+# CASE_ID: EXS-VME-BUDGET-002
+# Deep left-associated arithmetic needs two live operands and preserves NULLs.
+query IIII
+WITH raw(part, ord, raw_v) AS (VALUES
+    (1,1,1), (1,2,1), (1,3,9),
+    (2,1,1), (2,2,NULL), (2,3,9),
+    (3,1,1), (3,2,2), (3,3,9),
+    (4,1,1), (4,2,1), (4,3,NULL),
+    (5,1,NULL), (5,2,1), (5,3,1), (5,4,9),
+    (6,1,0), (6,2,-1), (6,3,9)),
+input AS (
+    SELECT part, ord, CAST(raw_v AS DOUBLE) AS v,
+           CAST(100 AS DOUBLE) AS v_limit
+    FROM raw
+)
+SELECT part, first_ord, last_ord, a_rows
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord,
+             COUNT(A.*) AS a_rows
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS MAX(A.v) + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v <= v_limit,
+        B AS COUNT(DISTINCT B.v) >= 1
+)
+ORDER BY part, first_ord;
+----
+1 1 3 2
+5 2 4 2
+6 1 3 2
+
+# CASE_ID: EXS-VME-FLOAT-001
+# Float32 rounds after each managed-plus-row addition; NULL cannot accept a row.
+query III
+WITH raw(part, ord, raw_v, raw_expected) AS (VALUES
+    (1,1,1,0), (1,2,1,0), (1,3,9,0),
+    (2,1,1,4), (2,2,1,4), (2,3,9,4),
+    (3,1,NULL,0), (3,2,1,0), (3,3,9,0),
+    (4,1,2,8), (4,2,2,8), (4,3,9,8)),
+input AS (
+    SELECT part, ord, CAST(raw_v AS REAL) AS v,
+           CAST(16777216 AS REAL) AS anchor,
+           CAST(raw_expected AS REAL) AS expected
+    FROM raw
+)
+SELECT part, first_ord, last_ord
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS MAX(A.anchor) + v + v + v + v - MAX(A.anchor) = expected,
+        B AS COUNT(DISTINCT B.v) >= 1
+)
+ORDER BY part, first_ord;
+----
+1 1 3
+4 1 3
+
+# CASE_ID: EXS-VME-FLOAT-002
+# Float64 keeps the same operation order at its integer precision boundary.
+query III
+WITH raw(part, ord, raw_v, raw_expected) AS (VALUES
+    (1,1,1,0), (1,2,1,0), (1,3,9,0),
+    (2,1,1,4), (2,2,1,4), (2,3,9,4),
+    (3,1,NULL,0), (3,2,1,0), (3,3,9,0),
+    (4,1,2,8), (4,2,2,8), (4,3,9,8)),
+input AS (
+    SELECT part, ord, CAST(raw_v AS DOUBLE) AS v,
+           CAST(9007199254740992 AS DOUBLE) AS anchor,
+           CAST(raw_expected AS DOUBLE) AS expected
+    FROM raw
+)
+SELECT part, first_ord, last_ord
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS MAX(A.anchor) + v + v + v + v - MAX(A.anchor) = expected,
+        B AS COUNT(DISTINCT B.v) >= 1
+)
+ORDER BY part, first_ord;
+----
+1 1 3
+4 1 3
+
+# CASE_ID: EXS-VME-FLOAT-003
+# Repeated Float32 row loads distinguish columns, changing rows, and NULLs.
+query III
+WITH raw(part, ord, raw_v, raw_w, raw_expected) AS (VALUES
+    (1,1,1,2,12), (1,2,2,3,14), (1,3,9,4,0),
+    (2,1,NULL,2,NULL), (2,2,2,3,14), (2,3,9,4,0),
+    (3,1,1,NULL,12), (3,2,2,3,14), (3,3,9,4,0),
+    (4,1,1,2,12), (4,2,2,3,12), (4,3,9,4,0)),
+input AS (
+    SELECT part, ord, CAST(raw_w AS REAL) AS w,
+           CAST(raw_expected AS REAL) AS expected,
+           CAST(raw_v AS REAL) AS v, CAST(10 AS REAL) AS anchor
+    FROM raw
+)
+SELECT part, first_ord, last_ord
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS MAX(A.anchor) + v + w + v - w = expected
+                OR (v IS NULL AND MAX(A.anchor) > CAST(0 AS REAL)),
+        B AS COUNT(DISTINCT B.v) >= 1
+)
+ORDER BY part, first_ord;
+----
+1 1 3
+2 1 3
+
+# CASE_ID: EXS-VME-FLOAT-004
+# Float64 SUM and repeated row loads preserve cache and array source semantics.
+query III
+WITH raw(part, ord, raw_v, raw_w, raw_expected) AS (VALUES
+    (1,1,1,2,3), (1,2,2,3,7), (1,3,9,4,0),
+    (2,1,NULL,2,NULL), (2,2,2,3,6), (2,3,9,4,0),
+    (3,1,1,NULL,3), (3,2,2,3,7), (3,3,9,4,0),
+    (4,1,1,2,3), (4,2,2,3,6), (4,3,9,4,0)),
+input AS (
+    SELECT part, ord, CAST(raw_w AS DOUBLE) AS w,
+           CAST(raw_expected AS DOUBLE) AS expected,
+           CAST(raw_v AS DOUBLE) AS v
+    FROM raw
+)
+SELECT part, first_ord, last_ord
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS SUM(A.v) + v + w + v - w = expected OR SUM(A.v) IS NULL,
+        B AS COUNT(DISTINCT B.v) >= 1
+)
+ORDER BY part, first_ord;
+----
+1 1 3
+2 1 3
+
+# CASE_ID: EXS-VME-D256-001
+# Same-scale additions carry across 128 bits, retain cents at precision 76,
+# and distinguish negative values, one-cent mismatches, and NULL operands.
+query III
+WITH raw(part, raw_anchor, raw_v, raw_expected) AS (VALUES
+    (1, '3402823669209384634633746074317682114.55', '0.01', '3402823669209384634633746074317682114.57'),
+    (2, '-3402823669209384634633746074317682114.55', '-0.01', '-3402823669209384634633746074317682114.57'),
+    (3, '3402823669209384634633746074317682114.55', '0.01', '3402823669209384634633746074317682114.56'),
+    (4, '3402823669209384634633746074317682114.55', NULL, '3402823669209384634633746074317682114.55'),
+    (5, NULL, '0.01', '0.02')),
+input AS (
+    SELECT part, ord, CAST(raw_anchor AS DECIMAL(76, 2)) AS anchor,
+           CAST(raw_v AS DECIMAL(76, 2)) AS v,
+           CAST(raw_expected AS DECIMAL(76, 2)) AS expected
+    FROM raw CROSS JOIN (VALUES (1), (2), (3)) AS rows(ord)
+)
+SELECT part, first_ord, last_ord
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS MAX(A.anchor) + v + v = expected,
+        B AS COUNT(DISTINCT B.v) >= 1
+)
+ORDER BY part, first_ord;
+----
+1 1 3
+2 1 3
+
+# CASE_ID: EXS-VME-D256-002
+# A valid wide addition still errors when its declared output cast is too narrow.
+statement error (?is)MATCH_RECOGNIZE DEFINE "A".*cast.*Decimal128
+WITH input(ord, v) AS (
+    SELECT ord, CAST('9999999999999999999999999999999999999999' AS DECIMAL(76, 0))
+    FROM (VALUES (1), (2), (3)) AS rows(ord)
+)
+SELECT COUNT(*) AS matches
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES COUNT(A.*) AS a_rows
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS CAST(MAX(A.v) + v AS DECIMAL(38, 0)) > CAST(0 AS DECIMAL(38, 0)),
+        B AS COUNT(DISTINCT B.v) >= 1
+);
+
+# CASE_ID: EXS-VME-BOOL-001
+# Ordered Boolean comparisons remain inside the mixed AND/OR predicate.
+query III
+WITH input(part, ord, x, left_flag, right_flag) AS (VALUES
+    (1,1,1,false,true),(1,2,2,true,true),
+    (2,1,1,true,false),(2,2,2,true,true),
+    (3,1,1,NULL,true),(3,2,2,true,true),
+    (4,1,1,true,NULL),(4,2,2,true,true),
+    (5,1,1,NULL,NULL),(5,2,2,true,true))
+SELECT part, first_ord, last_ord
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS COUNT(A.x) >= 1
+        AND (COUNT(A.x) > 1 OR left_flag <= right_flag),
+        B AS COUNT(DISTINCT B.x) >= 1
+)
+ORDER BY part;
+----
+1 1 2
+
+# CASE_ID: EXS-VME-BOOL-002
+# A later true Boolean comparison does not hide an earlier division error.
+statement error Divide by zero
+WITH input(ord, x, left_flag, right_flag) AS (VALUES
+    (1,1,false,true),(2,2,true,true))
+SELECT first_ord
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS COUNT(A.x) >= 1
+        AND (COUNT(A.x) / (COUNT(A.x) - COUNT(A.x)) > 0
+             OR left_flag <= right_flag),
+        B AS COUNT(DISTINCT B.x) >= 1
+);
+
+# CASE_ID: EXS-VME-INT-001
+# Zero counts short-circuit zero divisors; reached remainders retain NULLs and signs.
+query IIII
+WITH input(part, ord, v, divisor, expected) AS (VALUES
+    (1,1,10,3,1), (1,2,20,2,0), (1,3,30,3,1),
+    (2,1,NULL,0,0), (2,2,20,2,1), (2,3,30,3,1),
+    (3,1,10,NULL,1), (3,2,20,2,0), (3,3,30,3,1),
+    (4,1,10,3,NULL), (4,2,20,2,0), (4,3,30,3,1),
+    (5,1,10,-3,1), (5,2,20,-2,0), (5,3,30,3,1),
+    (6,1,NULL,0,0), (6,2,NULL,0,0), (6,3,30,3,1))
+SELECT part, first_ord, last_ord, nonnull_rows
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord,
+             COUNT(A.v) AS nonnull_rows
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS COUNT(A.v) = 0 OR COUNT(A.v) % divisor = expected,
+        B AS COUNT(DISTINCT B.v) >= 1
+)
+ORDER BY part;
+----
+1 1 3 2
+2 1 3 1
+5 1 3 2
+6 1 3 0
+
+# CASE_ID: EXS-VME-INT-002
+# A later true count comparison does not hide an earlier remainder error.
+statement error (?is)MATCH_RECOGNIZE DEFINE "A".*divide by zero
+WITH input(ord, v, divisor, expected) AS (VALUES (1,10,0,1), (2,20,2,0))
+SELECT first_ord
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(A.ord) AS first_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS COUNT(A.v) % divisor = expected OR COUNT(A.v) > 0,
+        B AS COUNT(DISTINCT B.v) >= 1
+);
+
+# CASE_ID: EXS-VME-BUDGET-003
+# A false managed guard short-circuits deep integer division by zero.
+query I
+WITH input(ord, v, zero) AS (VALUES
+    (1,CAST(1 AS BIGINT),CAST(0 AS BIGINT)), (2,1,0), (3,9,0))
+SELECT COUNT(*) AS matches
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES COUNT(A.*) AS a_rows
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS MAX(A.v) < 0 AND (MAX(A.v) + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v) / zero > 0,
+        B AS TRUE
+);
+----
+0
+
+# CASE_ID: EXS-VME-BUDGET-004
+# Deep division errors remain visible before a later false managed guard.
+statement error (?is)MATCH_RECOGNIZE DEFINE "A".*divide by zero
+WITH input(ord, v, zero) AS (VALUES
+    (1,CAST(1 AS BIGINT),CAST(0 AS BIGINT)), (2,1,0), (3,9,0))
+SELECT COUNT(*) AS matches
+FROM input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES COUNT(A.*) AS a_rows
+    ONE ROW PER MATCH PATTERN (A{2} B)
+    DEFINE A AS (MAX(A.v) + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v + v) / zero > 0 AND MAX(A.v) < 0,
+        B AS TRUE
+);
+
+# CASE_ID: EXS-VME-MIXED-PREFIX-001
+# A Decimal256 extraction can precede a cached numeric input in the scalar prefix.
+query III
+WITH input(id, v) AS (VALUES (1,1), (2,2), (3,3))
+SELECT s, e, n FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN (A+ B)
+    DEFINE A AS COUNT(A.*) < (CAST(v AS DECIMAL(40, 0)) + 1),
+        B AS COUNT(B.*) < (v + 10)
+);
+----
+1 3 3
+
+# CASE_ID: EXS-VME-MIXED-PREFIX-002
+# A evaluates a volatile Binary expression on demand.
+# B's Direct predicate can still bind its numeric scalar.
+query II
+WITH src(ord, qty, threshold) AS (
+    VALUES (1, CAST(2 AS DOUBLE), CAST(0 AS DOUBLE)),
+           (2, CAST(3 AS DOUBLE), CAST(3 AS DOUBLE)),
+           (3, CAST(3 AS DOUBLE), CAST(0 AS DOUBLE))
+)
+SELECT start_ord, end_ord FROM src MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS start_ord, FIRST(B.ord) AS end_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS (CASE WHEN SUM(A.qty) > 0 THEN X'61' ELSE X'62' END)
+                = (CASE WHEN random() < 2 THEN X'61' ELSE X'62' END),
+           B AS SUM(B.qty) >= (threshold + CAST(1 AS DOUBLE))
+);
+----
+2 3
+
+# CASE_ID: EXS-VME-ZERO-CASE-001
+# A zero-result CASE must still evaluate an implicit string-to-number cast.
+statement error Cannot cast string 'bad' to value of Int64 type
+WITH input(id, text_value) AS (VALUES (1, 'bad'))
+SELECT n FROM input MATCH_RECOGNIZE (
+    ORDER BY id MEASURES COUNT(*) AS n PATTERN (A+)
+    DEFINE A AS AVG(CASE WHEN text_value > 0 THEN 0 ELSE 0 END) IS NULL
+        OR AVG(CASE WHEN text_value > 0 THEN 0 ELSE 0 END) = 0
+);
+
+# CASE_ID: EXS-VME-ZERO-CASE-002
+# Declining the simplification still permits valid numeric text comparisons.
+query I
+WITH input(id, text_value) AS (VALUES (1, '1'), (2, '2'))
+SELECT n FROM input MATCH_RECOGNIZE (
+    ORDER BY id MEASURES COUNT(*) AS n PATTERN (A+)
+    DEFINE A AS AVG(CASE WHEN text_value > 0 THEN 0 ELSE 0 END) IS NULL
+        OR AVG(CASE WHEN text_value > 0 THEN 0 ELSE 0 END) = 0
+);
+----
+2
+
+# CASE_ID: EXS-VME-ZERO-DECIMAL-CAST-001
+# Zero does not bypass the decimal cast's scale validation.
+statement error Value overflows for output scale
+WITH input(id) AS (VALUES (1))
+SELECT n FROM input MATCH_RECOGNIZE (
+    ORDER BY id MEASURES COUNT(*) AS n PATTERN (A+)
+    DEFINE A AS SUM(CAST(CAST(0 AS DECIMAL(19, -10)) AS DECIMAL(38, 29))) IS NULL
+        OR SUM(CAST(CAST(0 AS DECIMAL(19, -10)) AS DECIMAL(38, 29))) = 0
+);
+
+# CASE_ID: EXS-VME-ZERO-DECIMAL-CAST-002
+# TRY_CAST still reports a scale error when the value of CASE is fixed.
+statement error Value overflows for output scale
+WITH input(id, v) AS (VALUES (1, CAST(0 AS DECIMAL(19, -10))))
+SELECT n FROM input MATCH_RECOGNIZE (
+    ORDER BY id MEASURES COUNT(*) AS n PATTERN (A+)
+    DEFINE A AS SUM(CASE WHEN TRY_CAST(v AS DECIMAL(38, 29)) IS NULL THEN 0 ELSE 0 END) IS NULL
+        OR SUM(CASE WHEN TRY_CAST(v AS DECIMAL(38, 29)) IS NULL THEN 0 ELSE 0 END) = 0
+);
+
+# CASE_ID: EXS-VME-ZERO-FLOAT-001
+# Identity casts do not make NaN or infinity times zero equal to zero.
+query II
+WITH input(part, x) AS (VALUES
+    (1, CAST('NaN' AS DOUBLE)), (2, CAST('Infinity' AS DOUBLE)),
+    (3, 1.5), (4, CAST(NULL AS DOUBLE)))
+SELECT part, n FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY x MEASURES COUNT(*) AS n PATTERN (A+)
+    DEFINE A AS SUM(CAST(A.x AS DOUBLE) * 0.0) IS NULL
+        OR SUM(CAST(A.x AS DOUBLE) * 0.0) = 0
+) ORDER BY part;
+----
+3 1
+4 1
+
+# CASE_ID: EXS-VME-ZERO-WINDOW-001
+# A zero-valued window still evaluates its partition key.
+statement error Cannot cast string 'bad' to value of Int64 type
+WITH input(id, text_value) AS (VALUES (1, 'bad'))
+SELECT n FROM input MATCH_RECOGNIZE (
+    ORDER BY id MEASURES COUNT(*) AS n PATTERN (A+)
+    DEFINE A AS SUM(0) OVER (PARTITION BY CAST(text_value AS BIGINT) ORDER BY id) IS NULL
+        OR SUM(0) OVER (PARTITION BY CAST(text_value AS BIGINT) ORDER BY id) = 0
+);
+
+# CASE_ID: EXS-VME-ZERO-WINDOW-002
+# A zero-valued window still evaluates its ordering key.
+statement error Cannot cast string 'bad' to value of Int64 type
+WITH input(id, text_value) AS (VALUES (1, 'bad'))
+SELECT n FROM input MATCH_RECOGNIZE (
+    ORDER BY id MEASURES COUNT(*) AS n PATTERN (A+)
+    DEFINE A AS SUM(0) OVER (ORDER BY CAST(text_value AS BIGINT)) IS NULL
+        OR SUM(0) OVER (ORDER BY CAST(text_value AS BIGINT)) = 0
+);

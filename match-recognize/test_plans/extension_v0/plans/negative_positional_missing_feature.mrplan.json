@@ -1,0 +1,26 @@
+{
+  "input": {
+    "table": "t",
+    "schema": [
+      {"name": "company", "type": "utf8"},
+      {"name": "ts", "type": "i64"},
+      {"name": "price", "type": "i64"},
+      {"name": "flag", "type": "bool"}
+    ]
+  },
+  "extension": {
+    "detail": {
+      "payload": {
+        "schema_version": 0,
+        "required_features": ["match_recognize.extension_v0"],
+        "rows_per_match": "one_row",
+        "after_match_skip": {"kind": "past_last_row"},
+        "pattern": {"kind": "symbol", "name": "A"},
+        "symbols": ["A"],
+        "measures": [{"name": "value", "expr": {"kind": "input_field", "index": 0}}],
+        "output_schema": [{"name": "value", "type": "utf8"}],
+        "output_contract": "derived"
+      }
+    }
+  }
+}

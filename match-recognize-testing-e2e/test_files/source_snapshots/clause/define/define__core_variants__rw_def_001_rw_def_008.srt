@@ -1,0 +1,224 @@
+# CASE_ID: RW-DEF-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > FIRST_VALUE(price, 1) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_price := A.price
+DEFINE
+  B := (price > FIRST_VALUE(price, 1) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+
+# CASE_ID: RW-DEF-002
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > LAG(price, 1, 0) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      )
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_price := A.price
+DEFINE
+  B := (price > LAG(price, 1, 0) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-DEF-003
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price < LEAD(price, 1, 999) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      )
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_price := A.price
+DEFINE
+  B := (price < LEAD(price, 1, 999) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-DEF-004
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > LAG(price) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      )
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_price := A.price
+DEFINE
+  B := (price > LAG(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-DEF-005
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price < LEAD(price) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      )
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_price := A.price
+DEFINE
+  B := (price < LEAD(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-DEF-007
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS COUNT(*) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) > 2
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_price := A.price
+DEFINE
+  B := (COUNT(*) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) > 2)
+
+# CASE_ID: RW-DEF-008
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS FIRST (A.price
+        ORDER BY
+          A.price_date) IGNORE NULLS > 0
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE function 'first' does not support null treatment

@@ -1,0 +1,58 @@
+# C14: ALL ROWS PER MATCH running logical-offset FIRST/LAST and compound PREV/NEXT
+# CASE_ID: BM-CORE-C14
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: output-modes
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+query TIIRRRRRR
+WITH ord AS (
+    SELECT o_custkey, o_orderdate, o_orderkey, CAST(o_totalprice AS DOUBLE) AS p
+    FROM orders
+),
+matched_rows AS (
+    SELECT
+        o_custkey,
+        cls,
+        h_second,
+        h_prev_high,
+        m_second,
+        m_prev,
+        pre_h2,
+        post_h_penult
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            CLASSIFIER() AS cls,
+            FIRST(HIGH.p, 1) AS h_second,
+            LAST(HIGH.p, 1) AS h_prev_high,
+            FIRST(p, 1) AS m_second,
+            LAST(p, 1) AS m_prev,
+            PREV(FIRST(HIGH.p, 1), 1) AS pre_h2,
+            NEXT(LAST(HIGH.p, 1), 1) AS post_h_penult
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (LOW HIGH{2,})
+        DEFINE
+            LOW AS p < 100000.0,
+            HIGH AS p >= 150000.0
+    )
+)
+SELECT
+    cls,
+    COUNT(*) AS row_cnt,
+    COUNT(h_second) AS h2_cnt,
+    ROUND(SUM(COALESCE(h_second, 0.0)), 2) AS sum_h2,
+    ROUND(SUM(COALESCE(h_prev_high, 0.0)), 2) AS sum_hp,
+    ROUND(SUM(COALESCE(m_second, 0.0)), 2) AS sum_m2,
+    ROUND(SUM(COALESCE(m_prev, 0.0)), 2) AS sum_mp,
+    ROUND(SUM(COALESCE(pre_h2, -1.0)), 2) AS sum_pre_h2,
+    ROUND(SUM(COALESCE(post_h_penult, -1.0)), 2) AS sum_post_hp
+FROM matched_rows
+GROUP BY cls
+ORDER BY cls
+----
+HIGH 2513 1584 339998287.94 347008987.16 556860407.52 398167100.5 352167383.97 343077365.89
+LOW 929 0 0 0 0 0 -929 -929

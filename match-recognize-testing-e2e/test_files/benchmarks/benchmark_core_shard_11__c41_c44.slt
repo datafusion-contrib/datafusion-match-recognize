@@ -1,0 +1,6 @@
+# Core benchmark test shard 11 (nav-temporal-strings)
+
+include core/c41_deep_logical_offset_nav.slt.part
+include core/c42_date_rolling_window_sessions.slt.part
+include core/c43_timestamp_burst_detection.slt.part
+include core/c44_multi_string_fn_join_define.slt.part

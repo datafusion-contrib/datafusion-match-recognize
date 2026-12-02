@@ -1,0 +1,6 @@
+# CASE_ID: BM-TPCDS-SHD-003
+
+include queries/q09_all_rows_unmatched_wide_passthrough.slt.part
+include queries/q10_computed_case_coalesce_defines.slt.part
+include queries/q11_unfiltered_null_keys_three_valued.slt.part
+include queries/q12_multistep_prev_next_local_peaks.slt.part

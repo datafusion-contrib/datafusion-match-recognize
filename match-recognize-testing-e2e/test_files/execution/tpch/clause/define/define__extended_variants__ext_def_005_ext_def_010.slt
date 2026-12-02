@@ -1,0 +1,153 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A reference scan of SF 0.01 lineitem orders each ship mode by order key and
+# line number, then takes the longest eligible run the pattern allows and
+# skips past it.
+
+# CASE_ID: EXT-DEF-005
+# TPCH clause 04: static DEFINE predicate with bounded pattern runs.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT l_shipmode, run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.04 AND l_tax <= 0.06
+    )
+)
+SELECT l_shipmode, COUNT(*) AS match_count, SUM(run_len) AS matched_rows
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+MAIL 1119 3055
+TRUCK 1161 3128
+
+# CASE_ID: EXT-DEF-006
+# TPCH clause 04: PREV finds runs of nondecreasing discounts.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT l_shipmode, run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount)
+    )
+)
+SELECT l_shipmode, COUNT(*) AS match_count, SUM(run_len) AS matched_rows
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+TRUCK 2875 4756
+
+# CASE_ID: EXT-DEF-009
+# TPCH clause 04: static DEFINE predicate with discount, tax, and quantity bounds.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_quantity
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT l_shipmode, run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_discount BETWEEN 0.02 AND 0.08 AND l_tax <= 0.05 AND l_quantity <= 40
+    )
+)
+SELECT l_shipmode, COUNT(*) AS match_count, SUM(run_len) AS matched_rows
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+MAIL 629 1585
+TRUCK 699 1731
+
+# CASE_ID: EXT-DEF-010
+# TPCH clause 04: PREV finds runs of nondecreasing tax values.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT l_shipmode, run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS PREV(l_tax) IS NULL OR l_tax >= PREV(l_tax)
+    )
+)
+SELECT l_shipmode, COUNT(*) AS match_count, SUM(run_len) AS matched_rows
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+TRUCK 2861 4822

@@ -1,0 +1,28 @@
+{
+  "input": {
+    "table": "t",
+    "schema": [
+      {"name": "company", "type": "utf8"},
+      {"name": "ts", "type": "i64"},
+      {"name": "price", "type": "i64"},
+      {"name": "flag", "type": "bool"}
+    ]
+  },
+  "extension": {
+    "detail": {
+      "payload": {
+        "schema_version": 0,
+        "required_features": ["match_recognize.extension_v0", "match_recognize.positional_field_refs_v2"],
+        "sorts": [
+          {"expr": {"kind": "input_field", "index": 1}, "direction": "asc", "null_ordering": "last"}
+        ],
+        "rows_per_match": "one_row",
+        "pattern": {"kind": "symbol", "name": "A"},
+        "symbols": ["A"],
+        "definitions": [{"symbol": "A", "predicate": {"kind": "literal", "value": {"bool": true}}}],
+        "output_schema": [{"name": "price", "type": "i64"}],
+        "output_contract": "derived"
+      }
+    }
+  }
+}

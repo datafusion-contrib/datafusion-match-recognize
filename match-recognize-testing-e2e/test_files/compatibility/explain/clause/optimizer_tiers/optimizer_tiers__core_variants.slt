@@ -1,0 +1,27 @@
+# CASE_ID: TCP-OPT-001
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN (A | A B)
+    DEFINE
+        A AS l_discount > 0.04,
+        B AS l_discount > 0.04
+);
+
+# CASE_ID: TCP-OPT-002
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS l_tax > 0.01,
+        B AS l_tax > 0.01 AND l_discount >= 0
+);

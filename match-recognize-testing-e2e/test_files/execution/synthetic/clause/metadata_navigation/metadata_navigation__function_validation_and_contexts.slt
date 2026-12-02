@@ -1,0 +1,394 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Known A/B/C runs make classifier, match number, sequence number, and navigation results easy to check.
+statement ok
+CREATE TABLE synthetic_metadata_navigation (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT
+);
+
+statement ok
+INSERT INTO synthetic_metadata_navigation VALUES
+    (1, 1, 'A', 100),
+    (1, 2, 'B', 104),
+    (1, 3, 'B', 107),
+    (1, 4, 'C', 108),
+    (1, 5, 'A', 95),
+    (1, 6, 'B', 96),
+    (1, 7, 'B', 94),
+    (1, 8, 'C', 97),
+    (1, 9, 'A', 120),
+    (1, 10, 'B', 124),
+    (1, 11, 'C', 122),
+    (1, 12, 'X', 126),
+    (2, 1, 'A', 80),
+    (2, 2, 'B', 83),
+    (2, 3, 'C', 85),
+    (2, 4, 'A', 90),
+    (2, 5, 'B', 93),
+    (2, 6, 'B', 94),
+    (2, 7, 'C', 95),
+    (2, 8, 'X', 88);
+
+include ../../../../shared/setup/sql_adapter.slt.part
+
+# CASE_ID: EXS-META-018
+# Core case 7: PREV measures distinguish NULL offset defaults from explicit offsets.
+query IIIIII
+WITH src(part, ord, phase, score) AS (
+    VALUES
+        (1, 1, 'A', 10),
+        (1, 2, 'A', 20),
+        (1, 3, 'A', 30),
+        (1, 4, 'B', 40)
+)
+SELECT
+    part,
+    match_no,
+    prev_null_default,
+    prev_two_default,
+    start_ord,
+    b_ord
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        PREV(A.score, NULL, 2) AS prev_null_default,
+        PREV(A.score, 2, 90 + 9) AS prev_two_default,
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+)
+ORDER BY match_no;
+----
+1 1 20 10 1 4
+
+# CASE_ID: EXS-META-QUALIFIED-DEFAULT-ALL-ROWS
+# A qualified PREV uses its explicit default until the symbol has an anchor.
+query II
+SELECT ord, prev_b_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        PREV(B.price, 1, -1) AS prev_b_price
+    ALL ROWS PER MATCH
+    PATTERN (^ A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+)
+WHERE part = 1
+ORDER BY ord;
+----
+1 -1
+2 100
+
+# CASE_ID: EXS-META-QUALIFIED-DEFAULT-ONE-ROW
+# Collapsed output anchors the same qualified PREV on the final B row.
+query II
+SELECT part, prev_b_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        PREV(B.price, 1, -1) AS prev_b_price
+    ONE ROW PER MATCH
+    PATTERN (^ A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+)
+WHERE part = 1;
+----
+1 100
+
+# CASE_ID: EXS-META-019
+# PREV checks its default expression even when it finds the requested row.
+query error failed to cast MATCH_RECOGNIZE navigation default
+SELECT prev_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        PREV(price, 1, 'not-an-int') AS prev_price
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+);
+
+# CASE_ID: EXS-META-020
+# NEXT applies the same type check to its default expression as PREV.
+query error failed to cast MATCH_RECOGNIZE navigation default
+SELECT next_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        NEXT(price, 0, 'not-an-int') AS next_price
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+);
+
+# CASE_ID: EXS-META-028
+# Navigation defaults cannot depend on the current input row.
+query error PREV default must be a constant expression that simplifies to a literal
+SELECT prev_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        PREV(price, 1, price) AS prev_price
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+);
+
+# CASE_ID: EXS-META-021
+# FIRST rejects a non-integer logical offset argument.
+query error FIRST offset must be a non-null, non-negative exact integer constant
+SELECT first_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(price, 'not-an-offset') AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+);
+
+# CASE_ID: EXS-META-022
+# LAST rejects a non-integer logical offset argument.
+query error LAST offset must be a non-null, non-negative exact integer constant
+SELECT last_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        LAST(price, 'not-an-offset') AS last_price
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+);
+
+# CASE_ID: EXS-META-021B
+# FIRST rejects zero arguments and three arguments (expects one or two).
+query error FIRST in MATCH_RECOGNIZE expects one or two arguments
+SELECT first_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(price, 1, 0) AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+);
+
+# CASE_ID: EXS-META-022B
+# LAST rejects zero arguments and three arguments (expects one or two).
+query error LAST in MATCH_RECOGNIZE expects one or two arguments
+SELECT last_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        LAST(price, 1, 0) AS last_price
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+);
+
+# CASE_ID: EXS-META-024
+# PATH_ID is internal execution metadata, not a public metadata function.
+query error path_id
+SELECT p
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        PATH_ID() AS p
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE
+        A AS TRUE
+);
+
+# CASE_ID: EXS-META-025
+# MATCH_NUMBER is not valid while partitioning the row pattern input.
+query error metadata function 'match_number' is not valid in PARTITION BY
+SELECT match_no
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY MATCH_NUMBER()
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE
+        A AS TRUE
+);
+
+# CASE_ID: EXS-META-026
+# CLASSIFIER is not valid while ordering the row pattern input.
+query error metadata function 'classifier' is not valid in ORDER BY
+SELECT match_no
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY CLASSIFIER()
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE
+        A AS TRUE
+);
+
+# CASE_ID: EXS-META-027
+# SQL queries cannot refer to raw internal metadata columns.
+query error reserved internal column '__mr_match_number'
+SELECT match_no
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        __mr_match_number AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE
+        A AS TRUE
+);
+
+# CASE_ID: EXS-META-017
+# PREV/NEXT measures evaluate physical offsets without counting overlapping output copies.
+query IIITII
+WITH src AS (
+    SELECT *
+    FROM synthetic_metadata_navigation
+    WHERE part = 1
+)
+SELECT
+    match_no,
+    seq_no,
+    ord,
+    cls,
+    prev_price,
+    next_price
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        CLASSIFIER() AS cls,
+        PREV(price, 1, -1) AS prev_price,
+        NEXT(price, 1, -1) AS next_price
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B)
+    DEFINE
+        A AS TRUE,
+        B AS TRUE
+)
+ORDER BY match_no, seq_no
+LIMIT 8;
+----
+1 1 1 A -1 104
+1 2 2 B 100 107
+2 1 2 A 100 107
+2 2 3 B 104 108
+3 1 3 A 104 108
+3 2 4 B 107 95
+4 1 4 A 107 95
+4 2 5 B 108 96
+
+
+# CASE_ID: EXS-META-029
+# LIKE supports match navigation.
+# Structured source export is unsupported; its error contract has unit coverage.
+skipif substrait
+query ITI
+SELECT ts, cl, mn
+FROM wp08_core2
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES CLASSIFIER() AS cl, MATCH_NUMBER() AS mn
+    ALL ROWS PER MATCH
+    PATTERN (A B)
+    DEFINE A AS v > 0, B AS PREV(s) LIKE 'c%'
+)
+ORDER BY ts;
+----
+2 A 1
+3 B 1
+4 A 2
+5 B 2
+
+# CASE_ID: EXS-META-030
+# LIKE supports navigation in MEASURES.
+# Structured source export is unsupported; its error contract has unit coverage.
+skipif substrait
+query B
+SELECT is_x
+FROM wp08_names
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.name) LIKE 'x%' AS is_x
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE B AS price > PREV(price)
+);
+----
+true

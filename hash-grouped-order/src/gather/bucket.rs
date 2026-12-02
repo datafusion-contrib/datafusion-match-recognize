@@ -1,0 +1,285 @@
+// Licensed under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//! Batch-bucketed and single-batch direct scatter gathers for primitives and
+//! byte views.
+
+use std::sync::Arc;
+
+use crate::sort_partition::RowRef;
+use datafusion::arrow::array::{
+    Array, ArrayRef, ByteView, GenericByteViewArray, NullBufferBuilder, PrimitiveArray,
+};
+use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, ByteViewType, DataType};
+use datafusion::arrow::record_batch::RecordBatch;
+
+use super::byte_view::ByteViewColumnPlan;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BucketEntry {
+    pub(crate) src_row: u32,
+    pub(crate) dst_pos: u32,
+}
+
+/// Reused across columns and output batches. Source batches are visited once per
+/// column; random writes target only the small output buffer.
+pub(crate) struct BatchBucketPlan {
+    offsets: Vec<u32>,
+    cursors: Vec<u32>,
+    entries: Vec<BucketEntry>,
+    non_empty: Vec<u32>,
+}
+
+impl BatchBucketPlan {
+    pub(crate) fn required_bytes(batches: usize, rows: usize) -> usize {
+        (batches * 3 + 1) * size_of::<u32>() + rows * size_of::<BucketEntry>()
+    }
+
+    /// The caller reserves these capacities before allocation.
+    pub(crate) fn new(batches: usize, rows: usize) -> Self {
+        Self {
+            offsets: vec![0; batches + 1],
+            cursors: vec![0; batches],
+            entries: Vec::with_capacity(rows),
+            non_empty: Vec::with_capacity(batches),
+        }
+    }
+
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        (self.offsets.capacity() + self.cursors.capacity() + self.non_empty.capacity())
+            * size_of::<u32>()
+            + self.entries.capacity() * size_of::<BucketEntry>()
+    }
+
+    pub(crate) fn build(&mut self, batches: usize, rows: &[RowRef]) {
+        assert!(rows.len() <= self.entries.capacity() && rows.len() <= u32::MAX as usize);
+        debug_assert_eq!(self.offsets.len(), batches + 1);
+        self.offsets.fill(0);
+        self.non_empty.clear();
+        for row in rows {
+            self.offsets[row.batch_idx as usize + 1] += 1;
+        }
+        for b in 0..batches {
+            if self.offsets[b + 1] != 0 {
+                self.non_empty.push(b as u32);
+            }
+            self.offsets[b + 1] += self.offsets[b];
+        }
+        self.cursors.copy_from_slice(&self.offsets[..batches]);
+        self.entries.resize(rows.len(), BucketEntry::default());
+        for (dst, row) in rows.iter().enumerate() {
+            let cursor = &mut self.cursors[row.batch_idx as usize];
+            self.entries[*cursor as usize] = BucketEntry {
+                src_row: row.row_idx,
+                dst_pos: dst as u32,
+            };
+            *cursor += 1;
+        }
+    }
+
+    fn non_empty(&self) -> &[u32] {
+        &self.non_empty
+    }
+
+    fn entries_for(&self, batch: u32) -> &[BucketEntry] {
+        let b = batch as usize;
+        &self.entries[self.offsets[b] as usize..self.offsets[b + 1] as usize]
+    }
+}
+
+/// Fuse values and validity while the source batch is hot. Batches without nulls
+/// have no per-row validity checks, even within a nullable column.
+fn scatter_values<T: Copy>(
+    src: &[T],
+    nulls: Option<&NullBuffer>,
+    entries: &[BucketEntry],
+    out: &mut [T],
+    validity: &mut [u8],
+    mut map: impl FnMut(T) -> T,
+) -> bool {
+    if let Some(nulls) = nulls.filter(|n| n.null_count() > 0) {
+        let mut any_null = false;
+        for entry in entries {
+            let dst = entry.dst_pos as usize;
+            let row = entry.src_row as usize;
+            if nulls.is_null(row) {
+                validity[dst >> 3] &= !(1u8 << (dst & 7));
+                any_null = true;
+            } else {
+                out[dst] = map(src[row]);
+            }
+        }
+        any_null
+    } else {
+        for entry in entries {
+            out[entry.dst_pos as usize] = map(src[entry.src_row as usize]);
+        }
+        false
+    }
+}
+
+fn gathered_nulls(validity: Vec<u8>, len: usize, any_null: bool) -> Option<NullBuffer> {
+    any_null
+        .then(|| NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(validity), 0, len)))
+}
+
+pub(super) fn gather_primitive_bucketed<T: ArrowPrimitiveType>(
+    batches: &[RecordBatch],
+    column: usize,
+    dt: &DataType,
+    plan: &BatchBucketPlan,
+) -> ArrayRef {
+    let len = plan.entries.len();
+    let any_nulls = plan
+        .non_empty()
+        .iter()
+        .any(|&b| batches[b as usize].column(column).null_count() > 0);
+    let mut out = vec![T::Native::default(); len];
+    let mut validity = if any_nulls {
+        vec![0xff; len.div_ceil(8)]
+    } else {
+        Vec::new()
+    };
+    let mut any_null = false;
+    for &b in plan.non_empty() {
+        let arr = batches[b as usize]
+            .column(column)
+            .as_any()
+            .downcast_ref::<PrimitiveArray<T>>()
+            .expect("primitive schema");
+        debug_assert_eq!(arr.data_type(), dt);
+        any_null |= scatter_values(
+            arr.values().as_ref(),
+            if any_nulls { arr.nulls() } else { None },
+            plan.entries_for(b),
+            &mut out,
+            &mut validity,
+            |v| v,
+        );
+    }
+    let arr = PrimitiveArray::<T>::new(
+        ScalarBuffer::from(out),
+        gathered_nulls(validity, len, any_null),
+    )
+    .with_data_type(dt.clone());
+    debug_assert!(arr.to_data().validate_full().is_ok());
+    Arc::new(arr)
+}
+
+pub(super) fn gather_primitive_single<T: ArrowPrimitiveType>(
+    source: &dyn Array,
+    rows: &[RowRef],
+) -> ArrayRef {
+    let arr = source
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .expect("primitive schema");
+    let src = arr.values().as_ref();
+    let mut values = Vec::with_capacity(rows.len());
+    let nulls = if let Some(nulls) = arr.nulls().filter(|n| n.null_count() > 0) {
+        let mut validity = NullBufferBuilder::new(rows.len());
+        for row in rows {
+            debug_assert_eq!(row.batch_idx, 0);
+            let valid = nulls.is_valid(row.row_idx as usize);
+            validity.append(valid);
+            values.push(if valid {
+                src[row.row_idx as usize]
+            } else {
+                T::Native::default()
+            });
+        }
+        validity.finish()
+    } else {
+        values.extend(rows.iter().map(|r| src[r.row_idx as usize]));
+        None
+    };
+    let out = PrimitiveArray::<T>::new(values.into(), nulls)
+        .with_data_type(arr.data_type().clone());
+    debug_assert!(out.to_data().validate_full().is_ok());
+    Arc::new(out)
+}
+
+pub(super) fn gather_views_bucketed<T: ByteViewType>(
+    batches: &[RecordBatch],
+    column: usize,
+    plan: &BatchBucketPlan,
+    view_plan: &ByteViewColumnPlan,
+) -> ArrayRef {
+    let (any_nulls, shared) = match view_plan {
+        ByteViewColumnPlan::InlineOnly { any_nulls } => (*any_nulls, None),
+        ByteViewColumnPlan::Shared {
+            any_nulls,
+            array_buf_offsets,
+            flat_remap,
+            buffers,
+        } => (*any_nulls, Some((array_buf_offsets, flat_remap, buffers))),
+        ByteViewColumnPlan::Compact { .. } => {
+            unreachable!("compact gather stays sequential")
+        }
+    };
+    let len = plan.entries.len();
+    let mut views = vec![0u128; len];
+    let mut validity = if any_nulls {
+        vec![0xff; len.div_ceil(8)]
+    } else {
+        Vec::new()
+    };
+    let mut any_null = false;
+    let mut any_out_of_line = false;
+    for &b in plan.non_empty() {
+        let arr = batches[b as usize]
+            .column(column)
+            .as_any()
+            .downcast_ref::<GenericByteViewArray<T>>()
+            .expect("byte-view schema");
+        let remap = shared.map(|(offsets, remap, _)| &remap[offsets[b as usize]..]);
+        any_null |= scatter_values(
+            arr.views().as_ref(),
+            if any_nulls { arr.nulls() } else { None },
+            plan.entries_for(b),
+            &mut views,
+            &mut validity,
+            |raw| {
+                if raw as u32 <= 12 {
+                    raw
+                } else {
+                    any_out_of_line = true;
+                    let bv = ByteView::from(raw);
+                    bv.with_buffer_index(
+                        remap.expect("shared out-of-line view")[bv.buffer_index as usize],
+                    )
+                    .as_u128()
+                }
+            },
+        );
+    }
+    let buffers = if any_out_of_line {
+        Arc::clone(shared.expect("shared buffers").2)
+    } else {
+        Arc::from([])
+    };
+    // SAFETY: Inline views are unchanged; out-of-line views only remap buffer
+    // indices into identical shared buffers. Null views remain zero.
+    let out = unsafe {
+        GenericByteViewArray::<T>::new_unchecked(
+            views.into(),
+            buffers,
+            gathered_nulls(validity, len, any_null),
+        )
+    };
+    debug_assert!(out.to_data().validate_full().is_ok());
+    Arc::new(out)
+}

@@ -1,0 +1,124 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE readings(sensor VARCHAR, seq BIGINT, temperature BIGINT);
+
+statement ok
+INSERT INTO readings VALUES
+    ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22),
+    ('alpha', 4, 17), ('alpha', 5, 18), ('alpha', 6, 23),
+    ('beta', 1, 21), ('beta', 2, 17), ('beta', 3, 20);
+
+# CASE_ID: EXS-SMK-WALK-STREAM-001
+# S3: logical keys isolate runs and restart match numbering.
+query TIIIT
+SELECT sensor, seq, temperature, match_no, role
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    MEASURES MATCH_NUMBER() AS match_no, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY sensor, seq;
+----
+alpha 1 18 1 COLD
+alpha 2 19 1 COLD
+alpha 3 22 1 WARM
+alpha 4 17 2 COLD
+alpha 5 18 2 COLD
+alpha 6 23 2 WARM
+beta 2 17 1 COLD
+beta 3 20 1 WARM
+
+# CASE_ID: EXS-SMK-WALK-STREAM-002
+# Input-only NEXT stays Static and cannot read the next SQL partition.
+query TII
+SELECT sensor, seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    ALL ROWS PER MATCH
+    PATTERN (RISING)
+    DEFINE RISING AS temperature < NEXT(temperature)
+)
+ORDER BY sensor, seq;
+----
+alpha 1 18
+alpha 2 19
+alpha 4 17
+alpha 5 18
+beta 2 17
+
+# CASE_ID: EXS-SMK-WALK-STREAM-003
+# Explicit input window/Boolean decomposition of STREAM-002.
+query TII
+WITH future AS (
+    SELECT sensor, seq, temperature,
+        LEAD(temperature) OVER (PARTITION BY sensor ORDER BY seq) AS next_temperature
+    FROM readings
+), symbols AS (
+    SELECT sensor, seq, temperature,
+        (temperature < next_temperature) IS TRUE AS is_rising
+    FROM future
+)
+SELECT sensor, seq, temperature
+FROM symbols MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    ALL ROWS PER MATCH
+    PATTERN (RISING)
+    DEFINE RISING AS is_rising
+)
+ORDER BY sensor, seq;
+----
+alpha 1 18
+alpha 2 19
+alpha 4 17
+alpha 5 18
+beta 2 17
+
+# CASE_ID: EXS-SMK-WALK-STREAM-004
+# An unfinished cold run cannot borrow beta's first warm row.
+query TII
+WITH boundary(sensor, seq, temperature) AS (
+    VALUES ('alpha', 1, 18), ('alpha', 2, 19),
+           ('beta', 1, 22), ('beta', 2, 17), ('beta', 3, 20)
+)
+SELECT sensor, seq, temperature
+FROM boundary MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY sensor, seq;
+----
+beta 2 17
+beta 3 20
+
+# CASE_ID: EXS-SMK-WALK-STREAM-005
+# Missing input lookahead is NULL independently at each key's final row.
+query TII
+SELECT sensor, seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    ALL ROWS PER MATCH
+    PATTERN (TAIL)
+    DEFINE TAIL AS NEXT(temperature) IS NULL
+)
+ORDER BY sensor, seq;
+----
+alpha 6 23
+beta 3 20

@@ -1,0 +1,388 @@
+# CASE_ID: TCX-RPM-001
+# Output Mode Tests for MATCH_RECOGNIZE
+# Tests: ONE ROW PER MATCH vs ALL ROWS PER MATCH
+# Uses shared TPC-H rows and inline data for the match numbering test.
+
+
+# Confirm that the expected TPC-H rows are loaded.
+query I
+SELECT COUNT(*) FROM lineitem;
+----
+60175
+
+# =============================================================================
+# 4.1 ONE ROW PER MATCH - Basic Functionality
+# =============================================================================
+
+# Test 4.1.1: ONE ROW PER MATCH with COUNT
+query IIII
+SELECT m_orderkey, m_first_line, m_count, m_match_num
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MATCH_NUMBER() AS m_match_num
+    ONE ROW PER MATCH
+    PATTERN (A{3,5})
+    DEFINE
+        A AS l_discount > 0.05
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 2 5 1
+3 1 3 1
+7 1 3 1
+35 2 4 1
+39 1 4 1
+69 2 4 1
+164 5 3 1
+166 1 3 1
+192 2 3 1
+224 3 3 1
+
+# Test 4.1.2: ONE ROW PER MATCH with aggregation functions
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-003
+
+query IIRRR
+SELECT m_orderkey, m_count, m_max_qty, m_first_price, m_max_discount
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty,
+        FIRST(l_extendedprice) AS m_first_price,
+        MAX(l_discount) AS m_max_discount
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity > 30
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 1 32 33828.8 0.07
+1 1 36 56688.12 0.09
+2 1 38 36596.28 0
+3 2 49 42436.8 0.1
+5 1 50 63818.5 0.08
+6 1 37 48040.43 0.08
+7 1 46 85051.24 0.1
+7 2 38 53979.38 0.08
+32 1 32 60223.36 0.02
+32 1 44 77433.4 0.05
+
+# Test 4.1.3: ONE ROW PER MATCH computes measures after the match ends
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-004
+
+query IIIRR
+SELECT m_orderkey, m_first_line, m_count, m_first_price, m_last_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        FIRST(l_extendedprice) AS m_first_price,
+        LAST(l_extendedprice) AS m_last_price
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS l_extendedprice < 30000,
+        B AS l_extendedprice BETWEEN 30000 AND 60000,
+        C AS l_extendedprice > 60000
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+71 2 3 4681.98 61642.68
+134 1 4 19047 63094.68
+224 1 3 22456 73877.9
+289 2 3 6114.66 62178.72
+326 4 3 8749.2 60251.96
+354 1 3 19536.86 74129
+358 5 3 21371.04 77887.35
+420 1 3 4550 61941.15
+612 1 3 8759.25 76570.34
+614 4 3 19200.58 60689.28
+
+# Test 4.1.4: ONE ROW PER MATCH with MIN/MAX
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-005
+
+query IIRRR
+SELECT m_orderkey, m_count, m_min_qty, m_max_qty, m_range
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        MIN(l_quantity) AS m_min_qty,
+        MAX(l_quantity) AS m_max_qty,
+        MAX(l_quantity) - MIN(l_quantity) AS m_range
+    ONE ROW PER MATCH
+    PATTERN (A{4,})
+    DEFINE
+        A AS l_quantity BETWEEN 10 AND 40
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+102 4 15 37 22
+129 5 22 36 14
+133 4 11 29 18
+135 5 13 34 21
+164 4 24 38 14
+198 5 15 35 20
+358 5 15 40 25
+359 6 11 38 27
+419 5 15 33 18
+420 4 12 40 28
+
+# Test 4.1.5: ONE ROW PER MATCH - MATCH_NUMBER increments correctly
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-006
+
+# Match numbers increment within an order and restart for the next order.
+query IIIIR
+WITH discounts(l_orderkey, l_linenumber, l_discount) AS (
+    VALUES
+        (1, 1, 0.01), (1, 2, 0.02), (1, 3, 0.05),
+        (1, 4, 0.03), (1, 5, 0.04), (1, 6, 0.02), (1, 7, 0.09),
+        (2, 1, 0.02), (2, 2, 0.03), (2, 3, 0.07)
+)
+SELECT m_orderkey, m_first_line, m_match_num, m_count, m_max_discount
+FROM discounts
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        MATCH_NUMBER() AS m_match_num,
+        COUNT(*) AS m_count,
+        MAX(l_discount) AS m_max_discount
+    ONE ROW PER MATCH
+    PATTERN (A{2,3} B)
+    DEFINE
+        A AS l_discount < 0.05,
+        B AS l_discount >= 0.05
+)
+ORDER BY m_orderkey, m_first_line;
+----
+1 1 1 3 0.05
+1 4 2 4 0.09
+2 1 1 3 0.07
+
+# =============================================================================
+# 4.2 ALL ROWS PER MATCH - Basic Functionality
+# =============================================================================
+
+# Test 4.2.1: ALL ROWS PER MATCH - emits every matched row
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-007
+
+query IIIIRT
+SELECT m_orderkey, m_linenumber, m_match_num, m_row_num, m_qty, m_symbol
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        MATCH_NUMBER() AS m_match_num,
+        COUNT(*) AS m_row_num,
+        l_quantity AS m_qty,
+        CLASSIFIER() AS m_symbol
+    ALL ROWS PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS l_quantity < 25,
+        B AS l_quantity >= 25,
+        C AS l_quantity < 25
+)
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 12;
+----
+1 1 1 1 17 A
+1 2 1 2 36 B
+1 3 1 3 8 C
+32 4 1 1 4 A
+32 5 1 2 44 B
+32 6 1 3 6 C
+35 1 1 1 24 A
+35 2 1 2 34 B
+35 3 1 3 7 C
+67 3 1 1 5 A
+67 4 1 2 44 B
+67 5 1 3 23 C
+
+# Test 4.2.2: ALL ROWS PER MATCH updates measures for each output row
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-008
+
+query IIIRR
+SELECT m_orderkey, m_linenumber, m_running_count, m_max_price, m_first_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        COUNT(*) AS m_running_count,
+        MAX(l_extendedprice) AS m_max_price,
+        FIRST(l_extendedprice) AS m_first_price
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_extendedprice > 40000
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 2 1 56688.12 56688.12
+3 1 1 42436.8 42436.8
+3 2 2 53468.31 42436.8
+3 5 1 48519.24 48519.24
+4 1 1 53456.4 53456.4
+5 3 1 63818.5 63818.5
+6 1 1 48040.43 48040.43
+7 3 1 85051.24 85051.24
+7 4 2 85051.24 85051.24
+7 5 3 85051.24 85051.24
+7 6 4 85051.24 85051.24
+32 1 1 48406.96 48406.96
+32 2 2 60223.36 48406.96
+32 5 1 77433.4 77433.4
+33 1 1 46952.91 46952.91
+
+# Test 4.2.3: ALL ROWS PER MATCH - CLASSIFIER returns symbol for each row
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-009
+
+query IIRTII
+SELECT m_orderkey, m_linenumber, m_discount, m_symbol, m_match_num, m_count
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_discount AS m_discount,
+        CLASSIFIER() AS m_symbol,
+        MATCH_NUMBER() AS m_match_num,
+        COUNT(*) AS m_count
+    ALL ROWS PER MATCH
+    PATTERN (LOW+ HIGH+)
+    DEFINE
+        LOW AS l_discount < 0.05,
+        HIGH AS l_discount >= 0.05
+)
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 15;
+----
+1 1 0.04 LOW 1 1
+1 2 0.09 HIGH 1 2
+1 3 0.1 HIGH 1 3
+1 4 0.09 HIGH 1 4
+1 5 0.1 HIGH 1 5
+1 6 0.07 HIGH 1 6
+3 4 0.01 LOW 1 1
+3 5 0.04 LOW 1 2
+3 6 0.1 HIGH 1 3
+5 1 0.02 LOW 1 1
+5 2 0.07 HIGH 1 2
+5 3 0.08 HIGH 1 3
+7 4 0.03 LOW 1 1
+7 5 0.08 HIGH 1 2
+7 6 0.06 HIGH 1 3
+
+# Test 4.2.4: ALL ROWS PER MATCH with alternation - CLASSIFIER identifies choice
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-010
+
+query IIRTII
+SELECT m_orderkey, m_linenumber, m_qty, m_symbol, m_match_num, m_count
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_qty,
+        CLASSIFIER() AS m_symbol,
+        MATCH_NUMBER() AS m_match_num,
+        COUNT(*) AS m_count
+    ALL ROWS PER MATCH
+    PATTERN (SMALL | MEDIUM | LARGE)
+    DEFINE
+        SMALL AS l_quantity < 20,
+        MEDIUM AS l_quantity BETWEEN 20 AND 40,
+        LARGE AS l_quantity > 40
+)
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 15;
+----
+1 1 17 SMALL 1 1
+1 2 36 MEDIUM 2 1
+1 3 8 SMALL 3 1
+1 4 28 MEDIUM 4 1
+1 5 24 MEDIUM 5 1
+1 6 32 MEDIUM 6 1
+2 1 38 MEDIUM 1 1
+3 1 45 LARGE 1 1
+3 2 49 LARGE 2 1
+3 3 27 MEDIUM 3 1
+3 4 2 SMALL 4 1
+3 5 28 MEDIUM 5 1
+3 6 26 MEDIUM 6 1
+4 1 30 MEDIUM 1 1
+5 1 15 SMALL 1 1
+
+# Test 4.2.5: ALL ROWS PER MATCH - running calculations
+# CASE_ID: TCX-RPM-ONE-ALL-ROWS-011
+
+query IIIRR
+SELECT m_orderkey, m_linenumber, m_row_num, m_max_price, m_first_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        COUNT(*) AS m_row_num,
+        MAX(l_extendedprice) AS m_max_price,
+        FIRST(l_quantity) AS m_first_qty
+    ALL ROWS PER MATCH
+    PATTERN (A{3,5})
+    DEFINE
+        A AS l_tax > 0.03
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+7 2 1 12190.05 9
+7 3 2 85051.24 9
+7 4 3 85051.24 9
+34 1 1 23203.44 13
+34 2 2 39509.58 13
+34 3 3 39509.58 13
+35 2 1 51735.08 34
+35 3 2 51735.08 34
+35 4 3 51735.08 34
+35 5 4 51735.08 34
+39 1 1 40656.88 44
+39 2 2 45964.36 44
+39 3 3 72664.82 44
+39 4 4 72664.82 44
+67 1 1 4468.84 4

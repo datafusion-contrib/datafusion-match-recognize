@@ -1,0 +1,107 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-PERF-001
+# TPCH support 05: one non-VM COUNT DISTINCT condition stays within the benchmark budget.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_suppkey
+    FROM lineitem
+)
+SELECT COUNT(*)
+FROM (
+    SELECT match_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (B+)
+        DEFINE
+            B AS COUNT(DISTINCT B.l_suppkey) < 6
+    )
+) q
+LIMIT 1;
+----
+11681
+
+# CASE_ID: EXT-PERF-002
+# TPCH support 05: COUNT DISTINCT mixed with a boolean condition stays within the benchmark budget.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_suppkey
+    FROM lineitem
+)
+SELECT COUNT(*)
+FROM (
+    SELECT match_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (B+)
+        DEFINE
+            B AS COUNT(DISTINCT B.l_suppkey) < 6
+                AND l_discount >= 0.02
+    )
+) q
+LIMIT 1;
+----
+13911
+
+# CASE_ID: EXT-PERF-003
+# TPCH support 05: overlapping starts remain bounded when COUNT cannot prune before a transition.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT COUNT(*)
+FROM (
+    SELECT match_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (B+)
+        DEFINE
+            B AS l_discount >= 0.02
+                AND COUNT(B.*) < 6
+                AND COUNT(B.*) + 1 IS NOT NULL
+    )
+) q
+LIMIT 1;
+----
+49230

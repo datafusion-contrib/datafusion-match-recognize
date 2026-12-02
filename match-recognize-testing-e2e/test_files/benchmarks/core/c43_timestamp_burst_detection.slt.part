@@ -1,0 +1,53 @@
+# C43: TIMESTAMP burst detection with INTERVAL arithmetic and TIMESTAMP MIN/MAX/FIRST/LAST
+# CASE_ID: BM-CORE-C43
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: nav-temporal-strings
+# BENCHMARK_TIER: portable
+
+query IIPPR
+WITH events AS (
+    SELECT
+        l_suppkey,
+        l_orderkey,
+        l_linenumber,
+        CAST(l_shipdate AS TIMESTAMP)
+            + CASE l_linenumber
+                WHEN 1 THEN INTERVAL '1' HOUR
+                WHEN 2 THEN INTERVAL '4' HOUR
+                WHEN 3 THEN INTERVAL '7' HOUR
+                WHEN 4 THEN INTERVAL '10' HOUR
+                WHEN 5 THEN INTERVAL '13' HOUR
+                WHEN 6 THEN INTERVAL '16' HOUR
+                ELSE INTERVAL '19' HOUR
+            END AS event_ts,
+        l_extendedprice
+    FROM lineitem
+),
+matches AS (
+    SELECT burst_len, burst_start, burst_end, burst_rev
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY event_ts, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(*) AS burst_len,
+            FIRST(B.event_ts) AS burst_start,
+            LAST(B.event_ts) AS burst_end,
+            SUM(l_extendedprice) AS burst_rev
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (B{3,})
+        DEFINE
+            B AS (PREV(event_ts) IS NULL OR event_ts <= PREV(event_ts) + INTERVAL '24' HOUR)
+                AND event_ts <= MIN(B.event_ts) + INTERVAL '72' HOUR
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(burst_len) AS tot_rows,
+    MIN(burst_start) AS earliest_ts,
+    MAX(burst_end) AS latest_ts,
+    ROUND(SUM(burst_rev), 2) AS tot_rev
+FROM matches
+----
+615 2014 1992-01-17T01:00:00 1998-09-27T04:00:00 72471156.76

@@ -1,0 +1,261 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_define.slt.part
+include ../../../../shared/setup/sql_adapter.slt.part
+
+# CASE_ID: EXS-DEF-003
+# Core case 3: cross-symbol FIRST anchor sets B threshold relative to A.
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    a_price,
+    min_b_price,
+    max_b_price,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.price) AS a_price,
+        MIN(B.price) AS min_b_price,
+        MAX(B.price) AS max_b_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND price >= FIRST(A.price) + 3,
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 4 100 104 109 1
+1 5 8 98 102 107 2
+2 1 4 90 95 97 1
+2 5 7 110 115 115 2
+
+# CASE_ID: EXS-DEF-004
+# Core case 4: C predicate references LAST(B.price) from prior symbol rows.
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    last_b_ord,
+    end_ord,
+    last_b_price,
+    c_price,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        LAST(B.ord) AS last_b_ord,
+        FIRST(C.ord) AS end_ord,
+        LAST(B.price) AS last_b_price,
+        FIRST(C.price) AS c_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C' AND price >= LAST(B.price) - 1
+)
+ORDER BY part, match_no;
+----
+1 1 3 4 109 111 1
+1 5 7 8 102 105 2
+2 1 3 4 97 98 1
+2 5 6 7 115 117 2
+
+# CASE_ID: EXS-DEF-005
+# Core case 5: B compares SUM(B.price) with the first A price.
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    a_price,
+    b_sum,
+    b_rows,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.price) AS a_price,
+        SUM(B.price) AS b_sum,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND SUM(B.price) <= FIRST(A.price) + 110,
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 9 11 120 121 1 1
+2 1 4 90 192 2 1
+2 5 7 110 115 1 2
+2 8 10 105 103 1 3
+
+# CASE_ID: EXS-DEF-006
+# Core case 6: PREV condition in B plus a FIRST(A.price) condition in C.
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    a_price,
+    last_b_price,
+    c_price,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.price) AS a_price,
+        LAST(B.price) AS last_b_price,
+        FIRST(C.price) AS c_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND (
+            PREV(B.price) IS NULL OR price <= PREV(B.price) + 5
+        ),
+        C AS kind = 'C' AND price >= FIRST(A.price)
+)
+ORDER BY part, match_no;
+----
+1 1 4 100 109 111 1
+2 1 4 90 97 98 1
+2 5 7 110 115 117 2
+
+# CASE_ID: EXS-DEF-136
+# LIKE supports a pattern-qualified field.
+# Structured source export is unsupported; its error contract has unit coverage.
+skipif substrait
+query II
+SELECT lp, nb
+FROM wp08_names
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.price) AS lp, COUNT(B.*) AS nb
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS B.name LIKE 'x%'
+);
+----
+12 1
+
+# CASE_ID: EXS-DEF-137
+# ILIKE supports a pattern-qualified field.
+# Structured source export is unsupported; its error contract has unit coverage.
+skipif substrait
+query II
+SELECT lp, nb
+FROM wp08_names
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.price) AS lp, COUNT(B.*) AS nb
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS B.name ILIKE 'X%'
+);
+----
+12 1
+
+# CASE_ID: EXS-DEF-140
+# SUBSTRING supports a pattern-qualified field.
+query II
+SELECT lp, nb
+FROM wp08_names
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.price) AS lp, COUNT(B.*) AS nb
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS SUBSTRING(B.name FROM 1 FOR 1) = 'x'
+);
+----
+12 1
+
+include ../../../../shared/setup/fast_route_admission.slt.part
+
+# CASE_ID: EXS-DEF-148
+# A reference to the other symbol still reads its match history.
+query IIT
+SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS B.v > A.v
+) ORDER BY id;
+----
+1 1 A
+2 1 B
+3 1 B
+5 2 A
+6 2 B
+7 2 B
+
+# CASE_ID: EXS-DEF-149
+# COALESCE admits an initial null SUM while retaining the match boundaries.
+query III
+SELECT mn, s, e FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS COALESCE(SUM(A.x), 0) < 10
+) ORDER BY mn;
+----
+1 1 3
+2 4 6
+3 7 7
+4 8 8
+
+# CASE_ID: EXS-DEF-150
+# IS TRUE rejects the initial null SUM without changing later matches.
+query III
+SELECT mn, s, e FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS (SUM(A.x) < 10) IS TRUE
+) ORDER BY mn;
+----
+1 2 3
+2 4 6
+3 7 7
+4 8 8

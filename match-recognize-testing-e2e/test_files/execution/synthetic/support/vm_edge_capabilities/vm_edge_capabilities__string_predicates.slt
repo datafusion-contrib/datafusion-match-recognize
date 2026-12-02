@@ -1,0 +1,209 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE vm_strings AS
+SELECT id, arrow_cast(txt, 'Utf8') AS s8,
+    arrow_cast(txt, 'LargeUtf8') AS large8, arrow_cast(txt, 'Utf8View') AS view8
+FROM (VALUES (1, NULL), (2, NULL), (3, ''), (4, ''),
+    (5, 'alpha'), (6, 'alpha'), (7, 'βeta'), (8, 'βeta'),
+    (9, 'a string longer than the inline view'),
+    (10, 'a string longer than the inline view')) AS t(id, txt);
+
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+# CASE_ID: EXS-VME-STR-001
+# A leading FIRST projection and register-backed COUNT share one Typed predicate.
+# NULL equality remains unknown, so the first two rows form separate matches.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A B*)
+    DEFINE A AS TRUE, B AS s8 = FIRST(A.s8) AND COUNT(B.*) <= 3
+) ORDER BY s;
+----
+1 1 1
+2 2 1
+3 4 2
+5 6 2
+7 8 2
+9 10 2
+
+# CASE_ID: EXS-VME-STR-002
+# Explicit null tests combine the stored-NULL anchor with a NULL input row.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A B*)
+    DEFINE A AS TRUE,
+        B AS large8 = FIRST(A.large8)
+            OR (large8 IS NULL AND FIRST(A.large8) IS NULL)
+) ORDER BY s;
+----
+1 2 2
+3 4 2
+5 6 2
+7 8 2
+9 10 2
+
+# CASE_ID: EXS-VME-STR-003
+# StringView bytes, including non-inline values, work with inequality and NOT.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A B*)
+    DEFINE A AS TRUE,
+        B AS NOT (view8 <> FIRST(A.view8))
+            OR (view8 IS NULL AND FIRST(A.view8) IS NULL)
+) ORDER BY s;
+----
+1 2 2
+3 4 2
+5 6 2
+7 8 2
+9 10 2
+
+# CASE_ID: EXS-VME-STR-004
+# A missing anchor remains NULL; it is distinct from an empty string.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A? B+)
+    DEFINE A AS id < 0,
+        B AS FIRST(A.view8) IS NULL AND view8 IS NOT NULL
+) ORDER BY s;
+----
+3 10 8
+
+# CASE_ID: EXS-VME-STR-005
+# String ordering retains complete Physical evaluation.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A B*)
+    DEFINE A AS TRUE, B AS s8 > FIRST(A.s8)
+) ORDER BY s;
+----
+1 1 1
+2 2 1
+3 3 1
+4 10 7
+
+# CASE_ID: EXS-VME-STR-006
+# An excluded leading symbol still supplies FIRST to its DEFINE successors.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN ({- A -} B+)
+    DEFINE A AS TRUE, B AS view8 = FIRST(A.view8)
+) ORDER BY s;
+----
+3 4 2
+5 6 2
+7 8 2
+9 10 2
+
+# CASE_ID: EXS-VME-STR-007
+# Quoted case-distinct columns must keep their own value domains.
+query IIT
+WITH mixed_names AS (
+    SELECT * FROM (VALUES (1, 'tag', 10), (2, 'tag', 10), (3, 'tag', 20))
+        AS t(id, "x", "X")
+)
+SELECT s, e, tag FROM mixed_names MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, FIRST("x") AS tag
+    ONE ROW PER MATCH
+    PATTERN (A B*)
+    DEFINE A AS TRUE, B AS "X" = FIRST(A."X")
+) ORDER BY s;
+----
+1 2 tag
+3 3 tag
+
+# CASE_ID: EXS-VME-STR-008
+# Later non-NULL A rows cannot replace the NULL at the candidate start.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE A AS id <= 3, B AS FIRST(A.view8) IS NULL AND view8 = ''
+) ORDER BY s;
+----
+1 4 4
+
+# CASE_ID: EXS-VME-STR-009
+# Prepared uppercase bytes differ from the input and share a numeric cache prefix.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN (A+)
+    DEFINE A AS FIRST(A.s8) <> arrow_cast(UPPER(s8), 'Utf8')
+        AND COUNT(A.*) <= id * 10
+) ORDER BY s;
+----
+5 10 6
+
+# CASE_ID: EXS-VME-STR-010
+# Prepared LargeUtf8 values preserve NULLs, Unicode, and non-inline strings.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN (A+)
+    DEFINE A AS FIRST(A.large8) = arrow_cast(LOWER(large8), 'LargeUtf8')
+        AND COUNT(A.*) <= id * 10
+) ORDER BY s;
+----
+3 4 2
+5 6 2
+7 8 2
+9 10 2
+
+# CASE_ID: EXS-VME-STR-011
+# Prepared Utf8View bytes remain readable after each physical input batch.
+query III
+SELECT s, e, n FROM vm_strings MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(id) AS s, LAST(id) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN (A+)
+    DEFINE A AS FIRST(A.view8) = arrow_cast(LOWER(view8), 'Utf8View')
+        AND COUNT(A.*) <= id * 10
+) ORDER BY s;
+----
+3 4 2
+5 6 2
+7 8 2
+9 10 2
+
+statement ok
+SET datafusion.execution.batch_size = 8192;
+
+statement ok
+DROP TABLE vm_strings;

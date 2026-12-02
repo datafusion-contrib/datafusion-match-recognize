@@ -1,0 +1,420 @@
+# 10. Mixed Aggregates + Cross-Symbol Navigation
+# =============================================================================
+
+# Test 10.1: COUNT(*) + cross-symbol FIRST
+# B needs at least 3 total rows AND price < FIRST(A.price)
+# CASE_ID: TCX-META-CROSS-SYMBOL-AGGREGATES-001
+
+query IIIRRT
+SELECT m_orderkey, m_linenumber, m_cnt, m_price, m_a_first_price, m_symbol
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        COUNT(*) AS m_cnt,
+        l_extendedprice AS m_price,
+        FIRST(A.l_extendedprice) AS m_a_first_price,
+        CLASSIFIER() AS m_symbol
+    ALL ROWS PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS l_quantity > 30,
+        B AS COUNT(*) >= 3 AND l_extendedprice < FIRST(A.l_extendedprice)
+)
+ORDER BY 1, 2
+LIMIT 20;
+----
+3 1 1 42436.8 42436.8 A
+3 2 2 53468.31 42436.8 A
+3 3 3 32029.56 42436.8 B
+3 4 4 2388.58 42436.8 B
+7 5 1 53979.38 53979.38 A
+7 6 2 59282.65 53979.38 A
+7 7 3 7372.85 53979.38 B
+33 1 1 46952.91 46952.91 A
+33 2 2 48211.2 46952.91 A
+33 3 3 6381.85 46952.91 B
+37 1 1 45088.8 45088.8 A
+37 2 2 45601.14 45088.8 A
+37 3 3 44295.59 45088.8 B
+39 3 1 72664.82 72664.82 A
+39 4 2 35398.4 72664.82 A
+39 5 3 62201.22 72664.82 B
+68 2 1 76072.5 76072.5 A
+68 3 2 57516.1 76072.5 A
+68 4 3 36978.8 76072.5 B
+68 5 4 46678.14 76072.5 B
+
+# Test 10.2: SUM(B.quantity) + cross-symbol FIRST
+# B stops when its running quantity reaches twice FIRST(A.quantity).
+# CASE_ID: TCX-META-CROSS-SYMBOL-AGGREGATES-002
+
+query IIRRRT
+SELECT m_orderkey, m_linenumber, m_sum_b_qty, m_price, m_a_first_qty, m_symbol
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        SUM(B.l_quantity) AS m_sum_b_qty,
+        l_extendedprice AS m_price,
+        FIRST(A.l_quantity) AS m_a_first_qty,
+        CLASSIFIER() AS m_symbol
+    ALL ROWS PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS l_quantity > 30,
+        B AS SUM(B.l_quantity) < FIRST(A.l_quantity) * 2
+)
+ORDER BY 1, 2
+LIMIT 20;
+----
+1 2 NULL 56688.12 36 A
+1 3 8 12301.04 36 B
+1 4 36 25816.56 36 B
+1 5 60 27389.76 36 B
+3 1 NULL 42436.8 45 A
+3 2 NULL 53468.31 45 A
+3 3 27 32029.56 45 B
+3 4 29 2388.58 45 B
+3 5 57 48519.24 45 B
+3 6 83 39588.12 45 B
+7 3 NULL 85051.24 46 A
+7 4 28 42913.64 46 B
+7 5 66 53979.38 46 B
+7 6 NULL 59282.65 35 A
+7 7 5 7372.85 35 B
+32 2 NULL 60223.36 32 A
+32 3 2 2684.88 32 B
+32 4 6 3712.08 32 B
+32 5 50 77433.4 32 B
+32 6 56 6102.66 32 B
+
+# =============================================================================
+# 11. Larger Result Samples
+# =============================================================================
+
+# Test 11.1: ONE ROW PER MATCH with a larger result limit
+# The larger limit samples additional matches.
+# CASE_ID: TCX-META-CROSS-SYMBOL-AGGREGATES-003
+
+query IRRI
+SELECT m_orderkey, m_a_first_price, m_b_last_price, m_match
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(A.l_extendedprice) AS m_a_first_price,
+        LAST(B.l_extendedprice) AS m_b_last_price,
+        MATCH_NUMBER() AS m_match
+    ONE ROW PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS l_quantity > 30,
+        B AS l_extendedprice < FIRST(A.l_extendedprice)
+)
+ORDER BY 1, 4
+LIMIT 40;
+----
+1 56688.12 33828.8 1
+3 42436.8 2388.58 1
+7 85051.24 7372.85 1
+32 60223.36 3712.08 1
+32 77433.4 6102.66 2
+33 46952.91 6381.85 1
+35 51735.08 33832.4 1
+37 45088.8 44295.59 1
+39 72664.82 62201.22 1
+67 78182.28 48887.62 1
+68 76072.5 53069.99 1
+69 50599.2 3829.11 1
+69 76520.64 24982.14 2
+70 47077.69 27693.45 1
+71 56040.3 36427.17 1
+97 51670.13 31877.63 1
+99 52178.28 35462.88 1
+100 62673.16 53114.61 1
+101 53124.82 15436.56 1
+102 66262.93 22689.15 1
+103 37188.7 27261.44 1
+129 42734.92 1587.68 1
+130 44064.48 13755.95 1
+131 70995.15 7171.56 1
+132 46964.17 27169.44 1
+134 54202.4 46406.88 1
+134 63094.68 14799.96 2
+135 46251.76 39605.58 1
+135 48759.81 13664.95 2
+163 67839.81 36218 1
+164 43975.5 21413.69 1
+165 65300.23 39218.85 1
+166 57336.68 20353.58 1
+166 77817.59 10811.6 2
+194 48724.2 33194.07 1
+195 75437.13 71989.85 1
+197 73553.22 960.05 1
+198 48231.48 30393.66 1
+199 61116 37240.2 1
+224 33594.72 18787.92 1
+
+# Test 11.2: Cross-symbol LAST with larger result set
+# CASE_ID: TCX-META-CROSS-SYMBOL-AGGREGATES-004
+
+query IRRI
+SELECT m_orderkey, m_a_last_price, m_b_last_price, m_match
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        LAST(A.l_extendedprice) AS m_a_last_price,
+        LAST(B.l_extendedprice) AS m_b_last_price,
+        MATCH_NUMBER() AS m_match
+    ONE ROW PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS l_quantity > 30,
+        B AS l_extendedprice < LAST(A.l_extendedprice)
+)
+ORDER BY 1, 4
+LIMIT 40;
+----
+1 56688.12 33828.8 1
+3 53468.31 39588.12 1
+7 85051.24 7372.85 1
+32 60223.36 3712.08 1
+32 77433.4 6102.66 2
+33 48211.2 6381.85 1
+35 51735.08 33832.4 1
+37 45601.14 44295.59 1
+39 72664.82 62201.22 1
+67 78182.28 48887.62 1
+68 57516.1 53069.99 1
+69 30177.28 3829.11 1
+69 76520.64 24982.14 2
+70 47077.69 27693.45 1
+71 61642.68 36427.17 1
+97 51670.13 31877.63 1
+99 52178.28 35462.88 1
+100 62673.16 53114.61 1
+101 55282.68 15436.56 1
+102 54219.46 22689.15 1
+103 37188.7 27261.44 1
+129 42613.9 1587.68 1
+130 44064.48 13755.95 1
+131 67172 7171.56 1
+132 33476.48 27169.44 1
+134 54202.4 46406.88 1
+134 63094.68 14799.96 2
+135 46251.76 39605.58 1
+135 53436.78 13664.95 2
+163 67839.81 36218 1
+164 59231.21 21413.69 1
+165 65300.23 39218.85 1
+166 57336.68 20353.58 1
+166 77817.59 10811.6 2
+194 48724.2 33194.07 1
+195 75437.13 71989.85 1
+197 73553.22 960.05 1
+198 48231.48 30393.66 1
+199 61116 37240.2 1
+224 73877.9 18787.92 1
+
+# =============================================================================
+# 12. FIRST vs LAST Difference
+# =============================================================================
+
+# Test 12.1: The same query produces different results with FIRST and LAST
+# This catches implementations that accidentally return the same value for both.
+# CASE_ID: TCX-META-CROSS-SYMBOL-AGGREGATES-005
+
+query IIRRT
+SELECT m_orderkey, m_linenumber, m_price, m_a_last_price, m_symbol
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_extendedprice AS m_price,
+        LAST(A.l_extendedprice) AS m_a_last_price,
+        CLASSIFIER() AS m_symbol
+    ALL ROWS PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS l_quantity > 30,
+        B AS l_extendedprice < LAST(A.l_extendedprice) - 10000
+)
+ORDER BY 1, 2
+LIMIT 20;
+----
+1 2 56688.12 56688.12 A
+1 3 12301.04 56688.12 B
+1 4 25816.56 56688.12 B
+1 5 27389.76 56688.12 B
+1 6 33828.8 56688.12 B
+3 1 42436.8 42436.8 A
+3 2 53468.31 53468.31 A
+3 3 32029.56 53468.31 B
+3 4 2388.58 53468.31 B
+7 3 85051.24 85051.24 A
+7 4 42913.64 85051.24 B
+7 5 53979.38 85051.24 B
+7 6 59282.65 85051.24 B
+7 7 7372.85 85051.24 B
+32 2 60223.36 60223.36 A
+32 3 2684.88 60223.36 B
+32 4 3712.08 60223.36 B
+32 5 77433.4 77433.4 A
+32 6 6102.66 77433.4 B
+33 1 46952.91 46952.91 A
+
+# =============================================================================
+# 13. Reversed Threshold on Cross-Symbol Navigation
+# =============================================================================
+
+# Test 13.1: literal < FIRST(A.price) - reversed comparison
+# CASE_ID: TCX-META-CROSS-SYMBOL-AGGREGATES-006
+
+query IIRRT
+SELECT m_orderkey, m_linenumber, m_price, m_a_first_price, m_symbol
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_extendedprice AS m_price,
+        FIRST(A.l_extendedprice) AS m_a_first_price,
+        CLASSIFIER() AS m_symbol
+    ALL ROWS PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS l_quantity > 30,
+        B AS 10000 < FIRST(A.l_extendedprice)
+)
+ORDER BY 1, 2
+LIMIT 20;
+----
+1 2 56688.12 56688.12 A
+1 3 12301.04 56688.12 B
+1 4 25816.56 56688.12 B
+1 5 27389.76 56688.12 B
+1 6 33828.8 56688.12 B
+3 1 42436.8 42436.8 A
+3 2 53468.31 42436.8 A
+3 3 32029.56 42436.8 B
+3 4 2388.58 42436.8 B
+3 5 48519.24 42436.8 B
+3 6 39588.12 42436.8 B
+7 3 85051.24 85051.24 A
+7 4 42913.64 85051.24 B
+7 5 53979.38 85051.24 B
+7 6 59282.65 85051.24 B
+7 7 7372.85 85051.24 B
+32 2 60223.36 60223.36 A
+32 3 2684.88 60223.36 B
+32 4 3712.08 60223.36 B
+32 5 77433.4 60223.36 B
+
+# =============================================================================
+# 14. Orders Table - Different Schema
+# =============================================================================
+
+# Test 14.1: Cross-symbol on orders table with different column types
+# CASE_ID: TCX-META-CROSS-SYMBOL-AGGREGATES-007
+
+query IIIIT
+SELECT m_orderkey, m_custkey, m_match, m_a_first_custkey, m_symbol
+FROM orders
+MATCH_RECOGNIZE (
+    ORDER BY o_orderkey
+    MEASURES
+        o_orderkey AS m_orderkey,
+        o_custkey AS m_custkey,
+        MATCH_NUMBER() AS m_match,
+        FIRST(A.o_custkey) AS m_a_first_custkey,
+        CLASSIFIER() AS m_symbol
+    ALL ROWS PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS o_orderstatus = 'O',
+        B AS o_custkey < FIRST(A.o_custkey)
+)
+ORDER BY m_match, m_orderkey
+LIMIT 20;
+----
+4 1369 1 1369 A
+5 445 1 1369 B
+6 557 1 1369 B
+7 392 1 1369 B
+32 1301 1 1369 B
+33 670 1 1369 B
+34 611 1 1369 B
+35 1276 1 1369 B
+36 1153 1 1369 B
+37 862 1 1369 B
+38 1249 1 1369 B
+39 818 1 1369 B
+64 322 1 1369 B
+65 163 1 1369 B
+66 1292 1 1369 B
+67 568 1 1369 B
+68 286 1 1369 B
+69 845 1 1369 B
+70 644 1 1369 B
+71 34 1 1369 B
+
+# Test 14.2: Cross-symbol LAST on orders with totalprice
+# CASE_ID: TCX-META-CROSS-SYMBOL-AGGREGATES-008
+
+query IIRRT
+SELECT m_orderkey, m_custkey, m_totalprice, m_a_last_total, m_symbol
+FROM orders
+MATCH_RECOGNIZE (
+    ORDER BY o_orderkey
+    MEASURES
+        o_orderkey AS m_orderkey,
+        o_custkey AS m_custkey,
+        o_totalprice AS m_totalprice,
+        LAST(A.o_totalprice) AS m_a_last_total,
+        CLASSIFIER() AS m_symbol
+    ALL ROWS PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS o_orderstatus = 'O',
+        B AS o_totalprice < LAST(A.o_totalprice) - 10000
+)
+ORDER BY 1
+LIMIT 20;
+----
+1 370 172799.49 172799.49 A
+2 781 38426.09 172799.49 B
+7 392 271885.66 271885.66 A
+32 1301 198665.57 198665.57 A
+33 670 146567.24 198665.57 B
+34 611 73315.48 198665.57 B
+35 1276 194641.93 194641.93 A
+36 1153 42011.04 194641.93 B
+37 862 131896.49 194641.93 B
+38 1249 71553.08 194641.93 B
+39 818 326565.37 326565.37 A
+64 322 35831.73 326565.37 B
+65 163 95469.44 326565.37 B
+66 1292 104190.66 326565.37 B
+67 568 182481.16 326565.37 B
+68 286 301968.79 326565.37 B
+69 845 204110.73 326565.37 B
+70 644 125705.32 326565.37 B
+71 34 260603.38 326565.37 B
+96 1078 64364.3 326565.37 B

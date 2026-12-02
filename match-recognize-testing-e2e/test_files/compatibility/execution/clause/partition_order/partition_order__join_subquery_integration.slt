@@ -1,0 +1,299 @@
+# CASE_ID: TCX-PART-002
+
+query II
+SELECT l_orderkey, l_linenumber
+FROM lineitem
+ORDER BY l_orderkey, l_linenumber
+LIMIT 20
+----
+1 1
+1 2
+1 3
+1 4
+1 5
+1 6
+2 1
+3 1
+3 2
+3 3
+3 4
+3 5
+3 6
+4 1
+5 1
+5 2
+5 3
+6 1
+7 1
+7 2
+
+# CASE_ID: TCX-PART-003
+# Integration Tests for MATCH_RECOGNIZE
+# Tests: joins, subqueries, CTEs
+# Uses TPC-H rows so DataFusion and Trino evaluate the same input.
+
+
+# Confirm that the expected TPC-H rows are loaded.
+query I
+SELECT COUNT(*) FROM orders;
+----
+15000
+
+query I
+SELECT COUNT(*) FROM customer;
+----
+1500
+
+# =============================================================================
+# 12.1 MATCH_RECOGNIZE with Joins
+# =============================================================================
+
+# Test 12.1.1: MATCH_RECOGNIZE after join
+query ITTIR
+WITH input AS (
+    SELECT *
+    FROM orders o
+    JOIN customer c ON o.o_custkey = c.c_custkey
+)
+SELECT m_orderkey, m_custname, m_segment, m_count, m_max_price
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY o_custkey
+    ORDER BY o_orderkey
+    MEASURES
+        o_orderkey AS m_orderkey,
+        FIRST(c_name) AS m_custname,
+        FIRST(c_mktsegment) AS m_segment,
+        COUNT(*) AS m_count,
+        MAX(o_totalprice) AS m_max_price
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS o_orderstatus = 'F'
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+3 Customer#000001234 FURNITURE 1 205654.3
+6 Customer#000000557 BUILDING 1 45523.1
+33 Customer#000000670 BUILDING 1 146567.24
+69 Customer#000000845 AUTOMOBILE 1 204110.73
+70 Customer#000000644 HOUSEHOLD 1 125705.32
+98 Customer#000001045 HOUSEHOLD 1 71721.4
+129 Customer#000000712 BUILDING 1 254281.41
+132 Customer#000000265 MACHINERY 1 133485.89
+134 Customer#000000062 MACHINERY 1 208201.46
+161 Customer#000000167 AUTOMOBILE 1 17668.6
+
+# Test 12.1.2: Join with MATCH_RECOGNIZE using measures
+# CASE_ID: TCX-PART-JOIN-SUBQUERY-INTEGRATION-005
+
+query ITIRR
+SELECT
+    o.m_orderkey,
+    c.c_name,
+    o.m_count,
+    o.m_max_price,
+    c.c_acctbal
+FROM (
+    SELECT o_custkey, m_orderkey, m_count, m_max_price
+    FROM orders
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderkey
+        MEASURES
+            FIRST(o_orderkey) AS m_orderkey,
+            COUNT(*) AS m_count,
+            MAX(o_totalprice) AS m_max_price
+        ONE ROW PER MATCH
+        PATTERN (A{2,})
+        DEFINE
+            A AS o_orderstatus = 'O'
+    )
+) o
+JOIN customer c ON o.o_custkey = c.c_custkey
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+2 Customer#000000781 2 261004.83 6403.62
+36 Customer#000001153 3 136294.71 6244.03
+68 Customer#000000286 2 301968.79 -109.73
+71 Customer#000000034 3 260603.38 8589.7
+101 Customer#000000280 2 118448.39 3952.84
+103 Customer#000000292 3 145396.99 2975.43
+133 Customer#000000440 4 163532.15 1809.04
+160 Customer#000000826 5 194637.57 8938.14
+227 Customer#000000100 2 78049.89 9889.89
+289 Customer#000001039 2 174624.55 7618.54
+
+# Test 12.1.3: Multiple tables with filters
+# CASE_ID: TCX-PART-JOIN-SUBQUERY-INTEGRATION-006
+
+query ITTIR
+WITH input AS (
+  SELECT
+      o.o_custkey,
+      o.o_orderdate,
+      o.o_orderkey,
+      o.o_totalprice,
+      c.c_name,
+      c.c_mktsegment
+  FROM orders o
+  JOIN customer c ON o.o_custkey = c.c_custkey
+  WHERE c.c_acctbal > 5000
+)
+SELECT
+  m_orderkey,
+  m_custname,
+  m_segment,
+  m_count,
+  m_first_price
+FROM input
+MATCH_RECOGNIZE (
+  PARTITION BY o_custkey
+  ORDER BY o_orderdate
+  MEASURES
+    FIRST(o_orderkey) AS m_orderkey,
+    FIRST(c_name) AS m_custname,
+    FIRST(c_mktsegment) AS m_segment,
+    COUNT(*) AS m_count,
+    FIRST(o_totalprice) AS m_first_price
+  ONE ROW PER MATCH
+  PATTERN (A+)
+  DEFINE
+    A AS o_totalprice > 100000
+) mr
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+5 Customer#000000445 FURNITURE 4 105367.67
+66 Customer#000001292 BUILDING 6 104190.66
+71 Customer#000000034 HOUSEHOLD 1 260603.38
+130 Customer#000000370 FURNITURE 3 140213.54
+163 Customer#000000878 FURNITURE 3 177809.13
+261 Customer#000000461 AUTOMOBILE 4 278279.3
+353 Customer#000000019 HOUSEHOLD 3 224983.69
+387 Customer#000000034 HOUSEHOLD 3 197839.44
+416 Customer#000000403 HOUSEHOLD 8 106818.5
+417 Customer#000000547 BUILDING 3 132531.73
+
+
+# =============================================================================
+# 12.2 MATCH_RECOGNIZE in Subqueries
+# =============================================================================
+
+# Test 12.2.1: MATCH_RECOGNIZE in FROM subquery
+# CASE_ID: TCX-PART-JOIN-SUBQUERY-INTEGRATION-007
+
+query IIIR
+SELECT
+    m_orderkey,
+    m_first_line,
+    m_count,
+    m_max_qty
+FROM (
+    SELECT
+        m_orderkey,
+        m_first_line,
+        m_count,
+        m_max_qty
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            l_orderkey AS m_orderkey,
+            FIRST(l_linenumber) AS m_first_line,
+            COUNT(*) AS m_count,
+            MAX(l_quantity) AS m_max_qty
+        ONE ROW PER MATCH
+        PATTERN (A{3,})
+        DEFINE
+            A AS l_discount > 0.05
+    )
+) subq
+WHERE m_count > 3
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 2 5 36
+35 2 4 34
+39 1 4 46
+69 2 4 42
+226 2 4 46
+387 1 5 42
+484 1 4 50
+549 1 5 38
+581 1 4 49
+675 2 4 46
+
+# Test 12.2.2: Filter on MEASURES results
+# CASE_ID: TCX-PART-JOIN-SUBQUERY-INTEGRATION-008
+
+query IIIR
+SELECT *
+FROM (
+    SELECT
+        m_orderkey,
+        m_first_line,
+        m_count,
+        m_first_price
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            l_orderkey AS m_orderkey,
+            FIRST(l_linenumber) AS m_first_line,
+            COUNT(*) AS m_count,
+            FIRST(l_extendedprice) AS m_first_price
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS l_quantity > 30
+    )
+) matched
+WHERE m_first_price > 50000
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 2 1 56688.12
+5 3 1 63818.5
+7 3 1 85051.24
+7 5 2 53979.38
+32 2 1 60223.36
+32 5 1 77433.4
+33 4 1 50853.94
+35 2 1 51735.08
+38 1 1 73073
+39 3 4 72664.82
+
+# Test 12.2.3: Aggregate over MATCH_RECOGNIZE results
+# CASE_ID: TCX-PART-JOIN-SUBQUERY-INTEGRATION-009
+
+query IIR
+SELECT
+    COUNT(*) AS total_matches,
+    MAX(m_count) AS max_rows,
+    MAX(m_max_qty) AS max_qty_per_match
+FROM (
+    SELECT
+        m_count,
+        m_max_qty
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            COUNT(*) AS m_count,
+            MAX(l_quantity) AS m_max_qty
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_discount < 0.06
+    )
+) matched;
+----
+8307 5 50
+
+# =============================================================================

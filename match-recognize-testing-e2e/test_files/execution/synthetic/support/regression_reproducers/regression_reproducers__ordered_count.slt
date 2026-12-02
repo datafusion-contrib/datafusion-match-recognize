@@ -1,0 +1,103 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE ordered_count_events (
+    part INT, ord INT, v BIGINT, w BIGINT, k BIGINT
+);
+
+statement ok
+INSERT INTO ordered_count_events VALUES
+    (1, 1, 10, 100, NULL),
+    (1, 2, 20, 200, 1),
+    (1, 3, NULL, 300, 2),
+    (1, 4, 40, NULL, 3),
+    (2, 1, NULL, 100, NULL),
+    (2, 2, NULL, 200, 1),
+    (2, 3, NULL, NULL, 2),
+    (2, 4, NULL, NULL, NULL);
+
+# CASE_ID: EXS-COUNT-ORDER-001
+# Null ordering keys are not COUNT arguments. Computed inputs avoid statistics folding.
+query II
+SELECT part, COUNT(v + 0 ORDER BY k DESC NULLS FIRST)
+FROM ordered_count_events
+GROUP BY part
+ORDER BY part;
+----
+1 3
+2 0
+
+# CASE_ID: EXS-COUNT-ORDER-002
+query I
+SELECT COUNT(v + 0 ORDER BY k DESC NULLS FIRST)
+FROM ordered_count_events;
+----
+3
+
+# CASE_ID: EXS-COUNT-ORDER-003
+# Both true arguments must be non-null; the order key may be null.
+query II
+SELECT part, COUNT(v + 0, w + 0 ORDER BY k DESC NULLS FIRST)
+FROM ordered_count_events
+GROUP BY part
+ORDER BY part;
+----
+1 2
+2 0
+
+# CASE_ID: EXS-COUNT-ORDER-004
+query I
+SELECT COUNT(v + 0, w + 0 ORDER BY k DESC NULLS FIRST)
+FROM ordered_count_events;
+----
+2
+
+# CASE_ID: EXS-COUNT-ORDER-005
+# COUNT over a bounded match observes the nullable argument.
+query II
+SELECT part, c
+FROM ordered_count_events
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES COUNT(A.v + 0 ORDER BY k DESC NULLS FIRST) AS c
+    ONE ROW PER MATCH
+    PATTERN (A{4})
+    DEFINE A AS TRUE
+)
+ORDER BY part;
+----
+1 3
+2 0
+
+# CASE_ID: EXS-COUNT-ORDER-006
+# Multi-argument COUNT requires both selected arguments to be non-null.
+query II
+SELECT part, c
+FROM ordered_count_events
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES COUNT(A.v + 0, A.w + 0 ORDER BY k DESC NULLS FIRST) AS c
+    ONE ROW PER MATCH
+    PATTERN (A{4})
+    DEFINE A AS TRUE
+)
+ORDER BY part;
+----
+1 2
+2 0
+
+statement ok
+DROP TABLE ordered_count_events;

@@ -1,0 +1,80 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-REP-007
+# Fuzz seed 1781435126 covers match-aware FIRST and zero-product SUM in DEFINE.
+query IIIII
+WITH input AS (
+    SELECT *
+    FROM lineitem
+    ORDER BY l_orderkey, l_linenumber
+    LIMIT 64
+)
+SELECT
+    m_match,
+    m_start_order,
+    m_start_line,
+    m_rows,
+    m_extra_0
+FROM input
+MATCH_RECOGNIZE (
+    ORDER BY l_orderkey ASC, l_linenumber ASC NULLS FIRST
+    MEASURES
+        MATCH_NUMBER() AS m_match,
+        FIRST(l_orderkey) AS m_start_order,
+        FIRST(l_linenumber) AS m_start_line,
+        COUNT(*) AS m_rows,
+        SUM(C.l_orderkey) AS m_extra_0
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A* (B A){1,2} C+ A)
+    DEFINE
+        A AS (
+                FIRST(A.l_linenumber) IS NULL
+                OR FIRST(A.l_linenumber) >= 1
+             )
+             OR (
+                SUM(CAST(C.l_suppkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(C.l_suppkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             ),
+        B AS (
+                SUM(CAST(C.l_suppkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(C.l_suppkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             ),
+        C AS (
+                NEXT(l_linenumber) IS NULL
+                OR NEXT(l_linenumber) >= l_linenumber
+             )
+             AND (
+                SUM(CAST(B.l_suppkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(B.l_suppkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             )
+)
+ORDER BY
+    m_match ASC NULLS FIRST,
+    m_start_order DESC NULLS LAST,
+    m_start_line ASC NULLS FIRST,
+    m_rows DESC NULLS LAST,
+    m_extra_0 ASC
+LIMIT 10;
+----
+1 1 1 64 67
+2 1 2 63 67
+3 1 3 62 67
+4 1 4 61 67
+5 1 5 60 67
+6 1 6 59 67
+7 2 1 58 67
+8 3 1 57 67
+9 3 2 56 67
+10 3 3 55 67

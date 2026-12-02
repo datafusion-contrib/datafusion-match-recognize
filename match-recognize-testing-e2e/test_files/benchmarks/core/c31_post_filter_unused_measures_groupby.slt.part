@@ -1,0 +1,53 @@
+# C31: Post-match filter and unused-measure pruning into GROUP BY
+# CASE_ID: BM-CORE-C31
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: pipelines-composition
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+query IIRR
+WITH matched AS (
+    SELECT
+        o_custkey,
+        m_start,
+        m_end,
+        m_cnt,
+        m_sum,
+        m_avg,
+        m_min,
+        m_max,
+        m_span
+    FROM orders
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            FIRST(A.o_orderkey) AS m_start,
+            LAST(C.o_orderkey) AS m_end,
+            COUNT(B.o_orderkey) AS m_cnt,
+            SUM(B.o_totalprice) AS m_sum,
+            AVG(CAST(B.o_totalprice AS DOUBLE)) AS m_avg,
+            MIN(B.o_totalprice) AS m_min,
+            MAX(B.o_totalprice) AS m_max,
+            LAST(C.o_totalprice) - FIRST(A.o_totalprice) AS m_span
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A B+ C)
+        DEFINE
+            A AS o_totalprice < 100000,
+            B AS o_totalprice >= 100000 AND o_totalprice < 250000,
+            C AS o_totalprice >= 250000
+    )
+)
+SELECT
+    o_custkey % 10 AS bucket,
+    COUNT(*) AS match_cnt,
+    SUM(m_sum) AS total_mid_sum,
+    ROUND(AVG(CAST(m_cnt AS DOUBLE)), 4) AS avg_mid_len
+FROM matched
+WHERE o_custkey % 5 = 0
+GROUP BY o_custkey % 10
+ORDER BY bucket
+----
+0 44 15798364.43 2.1364
+5 59 19312693.68 1.9322

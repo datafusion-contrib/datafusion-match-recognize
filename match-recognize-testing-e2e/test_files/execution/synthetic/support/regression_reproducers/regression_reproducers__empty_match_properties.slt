@@ -1,0 +1,119 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-EMPTY-PROP-001
+# Sorting input rows cannot place a later virtual NULL before physical rows.
+query I
+WITH t(x) AS (VALUES (2), (1))
+SELECT x FROM t MATCH_RECOGNIZE (
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*) DEFINE A AS TRUE
+)
+ORDER BY x ASC NULLS FIRST;
+----
+NULL
+1
+2
+
+# CASE_ID: EXS-EMPTY-PROP-002
+# The declared chronological order also excludes the terminal virtual row.
+query I
+WITH t(x) AS (VALUES (2), (1))
+SELECT x FROM t MATCH_RECOGNIZE (
+    ORDER BY x ASC NULLS FIRST
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*) DEFINE A AS TRUE
+)
+ORDER BY x ASC NULLS FIRST;
+----
+NULL
+1
+2
+
+# CASE_ID: EXS-EMPTY-PROP-003
+# Equivalent input columns and a non-NULL constant become NULL outside the key.
+query IIII
+WITH t(k) AS (VALUES (1), (2)),
+input AS (SELECT k, k AS copy, 7 AS payload FROM t WHERE k = 1)
+SELECT k, copy, payload, mn FROM input MATCH_RECOGNIZE (
+    PARTITION BY k ORDER BY payload
+    MEASURES MATCH_NUMBER() AS mn
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*) DEFINE A AS TRUE
+)
+WHERE copy IS NULL OR payload IS NULL
+ORDER BY k, mn;
+----
+1 NULL NULL 2
+
+# CASE_ID: EXS-EMPTY-PROP-004
+# OMIT retains the ordinary constant/equality facts and produces no NULL padding.
+query IIII
+WITH t(k) AS (VALUES (1), (2)),
+input AS (SELECT k, k AS copy, 7 AS payload FROM t WHERE k = 1)
+SELECT k, copy, payload, mn FROM input MATCH_RECOGNIZE (
+    PARTITION BY k ORDER BY payload
+    MEASURES MATCH_NUMBER() AS mn
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (A*) DEFINE A AS TRUE
+)
+WHERE copy IS NULL OR payload IS NULL
+ORDER BY k, mn;
+----
+
+# CASE_ID: EXS-EMPTY-PROP-005
+# ONE ROW keeps partition identity while its terminal FIRST value is NULL.
+query III
+WITH t(k, x) AS (VALUES (1, 1), (1, 2))
+SELECT k, first_x, mn FROM t MATCH_RECOGNIZE (
+    PARTITION BY k ORDER BY x
+    MEASURES FIRST(x) AS first_x, MATCH_NUMBER() AS mn
+    ONE ROW PER MATCH
+    PATTERN (A*) DEFINE A AS TRUE
+)
+ORDER BY k, first_x ASC NULLS FIRST, mn;
+----
+1 NULL 2
+1 1 1
+
+# CASE_ID: EXS-EMPTY-PROP-006
+# A two-valued volatile key creates at most two partitions and owns every input row once.
+query II
+WITH t(i) AS (VALUES (1), (2), (3), (4), (5), (6), (7), (8)),
+matches AS (
+    SELECT * FROM t MATCH_RECOGNIZE (
+        PARTITION BY floor(random() * 2) ORDER BY i
+        MEASURES COUNT(*) AS n ONE ROW PER MATCH
+        PATTERN (A+) DEFINE A AS TRUE
+    )
+)
+SELECT CASE WHEN COUNT(*) <= 2 THEN 1 ELSE 0 END, SUM(n)
+FROM matches;
+----
+1 8
+
+# CASE_ID: EXS-EMPTY-PROP-007
+# A volatile ORDER BY also supplies a single input value when there is no PARTITION BY.
+query II
+WITH t(i) AS (VALUES (1), (2)),
+matches AS (
+    SELECT * FROM t MATCH_RECOGNIZE (
+        ORDER BY random(), i
+        MEASURES FIRST(i) AS first_i, COUNT(*) AS n ONE ROW PER MATCH
+        PATTERN (A+) DEFINE A AS TRUE
+    )
+)
+SELECT CASE WHEN first_i IN (1, 2) THEN 1 ELSE 0 END, n
+FROM matches;
+----
+1 2

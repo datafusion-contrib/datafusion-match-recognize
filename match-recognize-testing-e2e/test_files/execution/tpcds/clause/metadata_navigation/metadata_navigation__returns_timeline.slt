@@ -1,0 +1,478 @@
+# CASE_ID: TPCDS-META-001
+# TPC-DS clause 08: metadata and navigation over sale-return timelines.
+query IITTIIRRRR
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        ss_net_paid AS amount
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        sr_net_loss AS amount
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+)
+SELECT
+    order_no,
+    item_sk,
+    event_type,
+    cls,
+    match_no,
+    seq_no,
+    prev_amount,
+    next_amount,
+    first_sale_amount,
+    last_return_amount
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        PREV(amount, 1, 0) AS prev_amount,
+        NEXT(amount, 1, 0) AS next_amount,
+        FIRST(SALE.amount) AS first_sale_amount,
+        LAST(RETURNED.amount) AS last_return_amount
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE RETURNED)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY match_no, order_no, item_sk, seq_no
+LIMIT 30;
+----
+1 4553 SALE SALE 1 1 0 772.63 73 NULL
+1 4553 RETURN RETURNED 1 2 73 0 73 772.63
+1 10993 SALE SALE 1 1 0 148.5 8484.84 NULL
+1 10993 RETURN RETURNED 1 2 8484.84 0 8484.84 148.5
+2 7654 SALE SALE 1 1 0 20.22 891 NULL
+2 7654 RETURN RETURNED 1 2 891 0 891 20.22
+3 10693 SALE SALE 1 1 0 477.79 1494.45 NULL
+3 10693 RETURN RETURNED 1 2 1494.45 0 1494.45 477.79
+3 16869 SALE SALE 1 1 0 81.45 140.56 NULL
+3 16869 RETURN RETURNED 1 2 140.56 0 140.56 81.45
+3 17263 SALE SALE 1 1 0 49.47 1288.43 NULL
+3 17263 RETURN RETURNED 1 2 1288.43 0 1288.43 49.47
+4 5515 SALE SALE 1 1 0 13.33 48.72 NULL
+4 5515 RETURN RETURNED 1 2 48.72 0 48.72 13.33
+4 6988 SALE SALE 1 1 0 318.56 14.62 NULL
+4 6988 RETURN RETURNED 1 2 14.62 0 14.62 318.56
+5 12650 SALE SALE 1 1 0 436.1 395.34 NULL
+5 12650 RETURN RETURNED 1 2 395.34 0 395.34 436.1
+6 10895 SALE SALE 1 1 0 116.93 61.81 NULL
+6 10895 RETURN RETURNED 1 2 61.81 0 61.81 116.93
+7 4795 SALE SALE 1 1 0 163.56 196.93 NULL
+7 4795 RETURN RETURNED 1 2 196.93 0 196.93 163.56
+10 13803 SALE SALE 1 1 0 104.98 5445.66 NULL
+10 13803 RETURN RETURNED 1 2 5445.66 0 5445.66 104.98
+11 1315 SALE SALE 1 1 0 890.98 3187.8 NULL
+11 1315 RETURN RETURNED 1 2 3187.8 0 3187.8 890.98
+12 6148 SALE SALE 1 1 0 2466.64 556.56 NULL
+12 6148 RETURN RETURNED 1 2 556.56 0 556.56 2466.64
+12 15440 SALE SALE 1 1 0 1005.17 2600.73 NULL
+12 15440 RETURN RETURNED 1 2 2600.73 0 2600.73 1005.17
+
+# CASE_ID: TPCDS-META-002
+# TPC-DS clause 08: PREV/NEXT defaults over store sale-return events.
+query IIIRR
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        ss_net_paid AS amount
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        sr_net_loss AS amount
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+)
+SELECT
+    order_no,
+    item_sk,
+    seq_no,
+    prev_amount,
+    next_amount
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        PREV(amount, 1, -1) AS prev_amount,
+        NEXT(amount, 1, -1) AS next_amount
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE RETURNED)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY order_no, item_sk, seq_no
+LIMIT 30;
+----
+1 4553 1 -1 772.63
+1 4553 2 73 -1
+1 10993 1 -1 148.5
+1 10993 2 8484.84 -1
+2 7654 1 -1 20.22
+2 7654 2 891 -1
+3 10693 1 -1 477.79
+3 10693 2 1494.45 -1
+3 16869 1 -1 81.45
+3 16869 2 140.56 -1
+3 17263 1 -1 49.47
+3 17263 2 1288.43 -1
+4 5515 1 -1 13.33
+4 5515 2 48.72 -1
+4 6988 1 -1 318.56
+4 6988 2 14.62 -1
+5 12650 1 -1 436.1
+5 12650 2 395.34 -1
+6 10895 1 -1 116.93
+6 10895 2 61.81 -1
+7 4795 1 -1 163.56
+7 4795 2 196.93 -1
+10 13803 1 -1 104.98
+10 13803 2 5445.66 -1
+11 1315 1 -1 890.98
+11 1315 2 3187.8 -1
+12 6148 1 -1 2466.64
+12 6148 2 556.56 -1
+12 15440 1 -1 1005.17
+12 15440 2 2600.73 -1
+
+# CASE_ID: TPCDS-META-003
+# TPC-DS clause 08: FIRST/LAST nullable money values over return timelines.
+query IIIRR
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        ss_net_paid AS amount
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        sr_net_loss AS amount
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+)
+SELECT
+    match_order_no,
+    match_item_sk,
+    match_no,
+    first_sale_amount,
+    last_return_amount
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        FIRST(SALE.order_no) AS match_order_no,
+        FIRST(SALE.item_sk) AS match_item_sk,
+        MATCH_NUMBER() AS match_no,
+        FIRST(SALE.amount) AS first_sale_amount,
+        LAST(RETURNED.amount) AS last_return_amount
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE RETURNED)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY match_no, match_order_no, match_item_sk
+LIMIT 20;
+----
+1 4553 1 73 772.63
+1 10993 1 8484.84 148.5
+2 7654 1 891 20.22
+3 10693 1 1494.45 477.79
+3 16869 1 140.56 81.45
+3 17263 1 1288.43 49.47
+4 5515 1 48.72 13.33
+4 6988 1 14.62 318.56
+5 12650 1 395.34 436.1
+6 10895 1 61.81 116.93
+7 4795 1 196.93 163.56
+10 13803 1 5445.66 104.98
+11 1315 1 3187.8 890.98
+12 6148 1 556.56 2466.64
+12 15440 1 2600.73 1005.17
+13 2108 1 NULL 282.6
+13 4430 1 51.1 316.99
+13 7723 1 2254.77 109.08
+15 8690 1 301.76 84.7
+16 9769 1 116.99 169.43
+
+# CASE_ID: TPCDS-META-004
+# TPC-DS clause 08: catalog sale-return classifier timeline.
+query IITTIIRR
+WITH events AS (
+    SELECT
+        cs_order_number AS order_no,
+        cs_item_sk AS item_sk,
+        cs_sold_date_sk AS date_sk,
+        cs_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        cs_net_paid AS amount
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 5000
+      AND cs_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        cr_order_number AS order_no,
+        cr_item_sk AS item_sk,
+        cr_returned_date_sk AS date_sk,
+        cr_returned_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        cr_net_loss AS amount
+    FROM catalog_returns
+    WHERE cr_order_number BETWEEN 1 AND 5000
+      AND cr_returned_date_sk IS NOT NULL
+)
+SELECT
+    order_no,
+    item_sk,
+    event_type,
+    cls,
+    match_no,
+    seq_no,
+    prev_amount,
+    next_amount
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        PREV(amount, 1, 0) AS prev_amount,
+        NEXT(amount, 1, 0) AS next_amount
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE RETURNED)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY match_no, order_no, item_sk, seq_no
+LIMIT 30;
+----
+2 6295 SALE SALE 1 1 0 2019.53
+2 6295 RETURN RETURNED 1 2 4777.08 0
+2 17368 SALE SALE 1 1 0 1673.42
+2 17368 RETURN RETURNED 1 2 4881.07 0
+4 3391 SALE SALE 1 1 0 106.07
+4 3391 RETURN RETURNED 1 2 64.32 0
+5 13114 SALE SALE 1 1 0 417.76
+5 13114 RETURN RETURNED 1 2 874.19 0
+6 3614 SALE SALE 1 1 0 240.29
+6 3614 RETURN RETURNED 1 2 2149.76 0
+6 6656 SALE SALE 1 1 0 28.77
+6 6656 RETURN RETURNED 1 2 185.36 0
+9 12422 SALE SALE 1 1 0 185.36
+9 12422 RETURN RETURNED 1 2 827.88 0
+11 8335 SALE SALE 1 1 0 152.02
+11 8335 RETURN RETURNED 1 2 105.92 0
+11 14980 SALE SALE 1 1 0 181.62
+11 14980 RETURN RETURNED 1 2 792.86 0
+12 1940 SALE SALE 1 1 0 386.56
+12 1940 RETURN RETURNED 1 2 2919 0
+13 2389 SALE SALE 1 1 0 153.11
+13 2389 RETURN RETURNED 1 2 203 0
+13 13732 SALE SALE 1 1 0 272.41
+13 13732 RETURN RETURNED 1 2 121.37 0
+16 2128 SALE SALE 1 1 0 331.01
+16 2128 RETURN RETURNED 1 2 703.11 0
+16 9586 SALE SALE 1 1 0 1370.28
+16 9586 RETURN RETURNED 1 2 2991.44 0
+18 4051 SALE SALE 1 1 0 5437.03
+18 4051 RETURN RETURNED 1 2 518.34 0
+
+# CASE_ID: TPCDS-META-005
+# TPC-DS clause 08: web sale-return classifier timeline.
+query IITTIIRR
+WITH events AS (
+    SELECT
+        ws_order_number AS order_no,
+        ws_item_sk AS item_sk,
+        ws_sold_date_sk AS date_sk,
+        ws_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        ws_net_paid AS amount
+    FROM web_sales
+    WHERE ws_order_number BETWEEN 1 AND 5000
+      AND ws_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        wr_order_number AS order_no,
+        wr_item_sk AS item_sk,
+        wr_returned_date_sk AS date_sk,
+        wr_returned_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        wr_net_loss AS amount
+    FROM web_returns
+    WHERE wr_order_number BETWEEN 1 AND 5000
+      AND wr_returned_date_sk IS NOT NULL
+)
+SELECT
+    order_no,
+    item_sk,
+    event_type,
+    cls,
+    match_no,
+    seq_no,
+    prev_amount,
+    next_amount
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        PREV(amount, 1, 0) AS prev_amount,
+        NEXT(amount, 1, 0) AS next_amount
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE RETURNED)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY match_no, order_no, item_sk, seq_no
+LIMIT 30;
+----
+1 10402 SALE SALE 1 1 0 852.89
+1 10402 RETURN RETURNED 1 2 1047.3 0
+1 15464 SALE SALE 1 1 0 820.99
+1 15464 RETURN RETURNED 1 2 1219.57 0
+2 9559 SALE SALE 1 1 0 NULL
+2 9559 RETURN RETURNED 1 2 2697 0
+5 5559 SALE SALE 1 1 0 1125.01
+5 5559 RETURN RETURNED 1 2 4911.02 0
+5 7665 SALE SALE 1 1 0 1385.27
+5 7665 RETURN RETURNED 1 2 323.76 0
+7 1225 SALE SALE 1 1 0 3543.21
+7 1225 RETURN RETURNED 1 2 532.4 0
+7 4856 SALE SALE 1 1 0 186.84
+7 4856 RETURN RETURNED 1 2 153.22 0
+7 7555 SALE SALE 1 1 0 400.8
+7 7555 RETURN RETURNED 1 2 5379 0
+10 6146 SALE SALE 1 1 0 68.31
+10 6146 RETURN RETURNED 1 2 219.12 0
+11 8285 SALE SALE 1 1 0 192.54
+11 8285 RETURN RETURNED 1 2 708.66 0
+11 16559 SALE SALE 1 1 0 427.32
+11 16559 RETURN RETURNED 1 2 862.54 0
+12 97 SALE SALE 1 1 0 365.1
+12 97 RETURN RETURNED 1 2 118.99 0
+13 13172 SALE SALE 1 1 0 586.54
+13 13172 RETURN RETURNED 1 2 600.3 0
+14 9797 SALE SALE 1 1 0 NULL
+14 9797 RETURN RETURNED 1 2 169.26 0
+14 12055 SALE SALE 1 1 0 278.22
+14 12055 RETURN RETURNED 1 2 747.49 0
+
+# CASE_ID: TPCDS-META-006
+# TPC-DS clause 08: aggregate the classifier and sequence values from matched rows.
+query III
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+),
+rows_per_match AS (
+    SELECT
+        cls,
+        seq_no
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE RETURNED)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS output_rows,
+    SUM(CASE WHEN cls = 'SALE' AND seq_no = 1 THEN 1 ELSE 0 END) AS sale_first_rows,
+    SUM(CASE WHEN cls = 'RETURNED' AND seq_no = 2 THEN 1 ELSE 0 END) AS return_second_rows
+FROM rows_per_match;
+----
+10792 5396 5396

@@ -1,0 +1,356 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The input supports both partitioned and unpartitioned scans.
+statement ok
+CREATE TABLE synthetic_runtime_boundaries_core_v2 (
+    stream_id INT,
+    ord INT,
+    stage VARCHAR,
+    load INT
+);
+
+statement ok
+INSERT INTO synthetic_runtime_boundaries_core_v2 VALUES
+    (1, 1, 'A', 10),
+    (1, 2, 'B', 12),
+    (1, 3, 'B', 14),
+    (1, 4, 'C', 15),
+    (1, 5, 'A', 9),
+    (1, 6, 'B', 11),
+    (1, 7, 'C', 12),
+    (1, 8, 'A', 13),
+    (1, 9, 'B', 15),
+    (1, 10, 'C', 16),
+    (1, 11, 'D', 5),
+    (2, 1, 'A', 20),
+    (2, 2, 'B', 22),
+    (2, 3, 'C', 23),
+    (2, 4, 'A', 19),
+    (2, 5, 'B', 18),
+    (2, 6, 'B', 21),
+    (2, 7, 'C', 24),
+    (2, 8, 'D', 17),
+    (2, 9, 'A', 25),
+    (2, 10, 'B', 27),
+    (2, 11, 'C', 29),
+    (3, 1, 'A', 30),
+    (3, 2, 'B', 31),
+    (3, 3, 'C', 32),
+    (3, 4, 'A', 28),
+    (3, 5, 'B', 29),
+    (3, 6, 'C', 30),
+    (3, 7, 'D', 26);
+
+statement ok
+SET datafusion.execution.batch_size = 2;
+
+# CASE_ID: EXS-RUN-001
+# Partitioned A B+ C matches cross batches and keep independent match numbers.
+query IIII
+SELECT
+    stream_id,
+    match_no,
+    start_ord,
+    end_ord
+FROM (
+    SELECT
+        stream_id,
+        match_no,
+        start_ord,
+        end_ord
+    FROM synthetic_runtime_boundaries_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY stream_id
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS stage = 'A',
+            B AS stage = 'B',
+            C AS stage = 'C'
+    )
+) q
+ORDER BY stream_id, match_no;
+----
+1 1 1 4
+1 2 5 7
+1 3 8 10
+2 1 1 3
+2 2 4 7
+2 3 9 11
+3 1 1 3
+3 2 4 6
+
+statement ok
+RESET datafusion.execution.batch_size;
+
+# CASE_ID: EXS-RUN-002
+# Without PARTITION BY, the rows are matched in one global ordering.
+query IIII
+SELECT
+    match_no,
+    start_ord,
+    end_ord,
+    run_len
+FROM (
+    SELECT
+        match_no,
+        start_ord,
+        end_ord,
+        run_len
+    FROM synthetic_runtime_boundaries_core_v2
+    MATCH_RECOGNIZE (
+        ORDER BY stream_id, ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A B C)
+        DEFINE
+            A AS stage = 'A',
+            B AS stage = 'B',
+            C AS stage = 'C'
+    )
+) q
+ORDER BY match_no;
+----
+1 5 7 3
+2 8 10 3
+3 1 3 3
+4 9 11 3
+5 1 3 3
+6 4 6 3
+
+# CASE_ID: EXS-RUN-003
+# SKIP TO NEXT ROW finds overlapping matches in one globally ordered stream.
+# Trino currently does not register MATCH_SEQUENCE_NUMBER().
+skipif trino
+query ITII
+SELECT
+    ord,
+    cls,
+    match_no,
+    seq_no
+FROM (
+    SELECT
+        ord,
+        cls,
+        match_no,
+        seq_no
+    FROM synthetic_runtime_boundaries_core_v2
+    MATCH_RECOGNIZE (
+        ORDER BY stream_id, ord
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B+ C)
+        DEFINE
+            A AS stage IN ('A', 'B'),
+            B AS stage = 'B',
+            C AS stage = 'C'
+    )
+) q
+ORDER BY match_no, seq_no, ord;
+----
+1 A 1 1
+2 B 1 2
+3 B 1 3
+4 C 1 4
+2 A 2 1
+3 B 2 2
+4 C 2 3
+5 A 3 1
+6 B 3 2
+7 C 3 3
+8 A 4 1
+9 B 4 2
+10 C 4 3
+1 A 5 1
+2 B 5 2
+3 C 5 3
+4 A 6 1
+5 B 6 2
+6 B 6 3
+7 C 6 4
+5 A 7 1
+6 B 7 2
+7 C 7 3
+9 A 8 1
+10 B 8 2
+11 C 8 3
+1 A 9 1
+2 B 9 2
+3 C 9 3
+4 A 10 1
+5 B 10 2
+6 C 10 3
+
+# CASE_ID: EXS-RUN-005
+# Start-anchor behavior on global stream order.
+query III
+SELECT
+    match_no,
+    start_ord,
+    run_len
+FROM (
+    SELECT
+        match_no,
+        start_ord,
+        run_len
+    FROM synthetic_runtime_boundaries_core_v2
+    MATCH_RECOGNIZE (
+        ORDER BY stream_id, ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (^ A B+)
+        DEFINE
+            A AS stage = 'A',
+            B AS stage IN ('B', 'C')
+    )
+) q
+ORDER BY match_no;
+----
+1 1 4
+
+# CASE_ID: EXS-RUN-006
+# B uses PREV(B.load) while all input rows share one match stream.
+query III
+SELECT
+    match_no,
+    first_a_load,
+    last_b_load
+FROM (
+    SELECT
+        match_no,
+        first_a_load,
+        last_b_load
+    FROM synthetic_runtime_boundaries_core_v2
+    MATCH_RECOGNIZE (
+        ORDER BY stream_id, ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.load) AS first_a_load,
+            LAST(B.load) AS last_b_load
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS stage = 'A',
+            B AS stage = 'B' AND (
+                PREV(B.load) IS NULL OR load >= PREV(B.load)
+            ),
+            C AS stage = 'C'
+    )
+) q
+ORDER BY match_no;
+----
+1 10 14
+2 9 11
+3 13 15
+4 20 22
+5 25 27
+6 30 31
+7 28 29
+
+# CASE_ID: EXS-RUN-007
+# ALL ROWS output resets match numbers per partition and sequence numbers per match.
+# Trino currently does not register MATCH_SEQUENCE_NUMBER().
+skipif trino
+query IIII
+SELECT
+    stream_id,
+    ord,
+    match_no,
+    seq_no
+FROM (
+    SELECT
+        stream_id,
+        ord,
+        match_no,
+        seq_no
+    FROM synthetic_runtime_boundaries_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY stream_id
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH
+        PATTERN (A B C)
+        DEFINE
+            A AS stage = 'A',
+            B AS stage = 'B',
+            C AS stage = 'C'
+    )
+) q
+ORDER BY stream_id, match_no, seq_no, ord;
+----
+1 5 1 1
+1 6 1 2
+1 7 1 3
+1 8 2 1
+1 9 2 2
+1 10 2 3
+2 1 1 1
+2 2 1 2
+2 3 1 3
+2 9 2 1
+2 10 2 2
+2 11 2 3
+3 1 1 1
+3 2 1 2
+3 3 1 3
+3 4 2 1
+3 5 2 2
+3 6 2 3
+
+statement ok
+SET match_recognize.scheduler.parallel_no_partition_min_rows_per_task = 4;
+
+# CASE_ID: EXS-RUN-010
+# A bounded global pattern finds the two-row B runs in this input.
+query II
+SELECT
+    match_no,
+    b_rows
+FROM synthetic_runtime_boundaries_core_v2
+MATCH_RECOGNIZE (
+    ORDER BY stream_id, ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (B{2,3})
+    DEFINE
+        B AS stage = 'B'
+)
+ORDER BY match_no;
+----
+1 2
+2 2
+
+statement ok
+SET match_recognize.scheduler.parallel_no_partition_min_rows_per_task = 65536;

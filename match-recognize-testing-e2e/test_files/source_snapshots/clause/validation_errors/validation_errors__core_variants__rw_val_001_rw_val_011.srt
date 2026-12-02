@@ -1,0 +1,276 @@
+# CASE_ID: RW-VAL-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS current_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price > 100,
+      B AS price > SUM(A.price) OVER (ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  current_price := price
+DEFINE
+  A := price > 100
+  B := (price > SUM(A.price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW))
+
+# CASE_ID: RW-VAL-002
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS current_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price > 100,
+      B AS price > LAG(A.price)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  current_price := price
+DEFINE
+  A := price > 100
+  B := (price > LAG(A.price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-VAL-003
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS current_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price > 100,
+      B AS price < LEAD(A.price, 2)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  current_price := price
+DEFINE
+  A := price > 100
+  B := (price < LEAD(A.price, 2) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-VAL-004
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE (
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    PATTERN (A)
+    DEFINE A AS price > SUM(A.price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A
+SYMBOLS
+  A
+DEFINE
+  A := (price > SUM(A.price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+
+# CASE_ID: RW-VAL-005
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES SUM(price) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS sum_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE aggregate window 'sum' is not supported in MEASURES
+
+# CASE_ID: RW-VAL-006
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST_VALUE(price) AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: FIRST_VALUE not allowed in MEASURES. Use FIRST instead.
+
+# CASE_ID: RW-VAL-007
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAG(price) AS lag_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAG not allowed in MEASURES. Use PREV instead.
+
+# CASE_ID: RW-VAL-008
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAST_VALUE(price) AS last_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAST_VALUE not allowed in MEASURES. Use LAST instead.
+
+# CASE_ID: RW-VAL-009
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LEAD(price, 2) AS lead_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LEAD not allowed in MEASURES. Use NEXT instead.
+
+# CASE_ID: RW-VAL-010
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    ORDER BY
+      price_date
+    PATTERN (A)
+    DEFINE A AS price > LAST_VALUE(price)
+  )
+----
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A
+SYMBOLS
+  A
+DEFINE
+  A := (price > LAST_VALUE(price) OVER (ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-VAL-011
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST (A.price + B.price) AS combined_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price > 100,
+      B AS price > 50
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  combined_price := FIRST((A.price + B.price))
+DEFINE
+  A := price > 100
+  B := price > 50

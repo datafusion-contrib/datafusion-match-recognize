@@ -1,0 +1,62 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-INT-014
+# TPCH clause 10: aggregate DEFINE constraints combined with boundary measures.
+query IIIRRRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        run_len,
+        first_discount,
+        last_tax,
+        sum_discount
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len,
+            FIRST(A.l_discount) AS first_discount,
+            LAST(A.l_tax) AS last_tax,
+            SUM(A.l_discount) AS sum_discount
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS COUNT(A.*) <= 5 AND SUM(A.l_discount) <= 0.30
+    )
+)
+SELECT
+    COUNT(*) AS matches,
+    SUM(run_len) AS matched_rows,
+    MAX(run_len) AS longest_match,
+    SUM(first_discount) AS total_first_discount,
+    SUM(last_tax) AS total_last_tax,
+    SUM(sum_discount) AS total_discount,
+    MAX(sum_discount) AS max_match_discount,
+    COUNT(*) FILTER (WHERE (
+        run_len <= 5 AND first_discount BETWEEN 0 AND 0.1
+        AND last_tax BETWEEN 0 AND 0.1 AND sum_discount <= 0.30
+    ) IS NOT TRUE) AS invalid_matches
+FROM mr;
+----
+5512 25870 5 310.33 222.78 1294.21 0.3 0

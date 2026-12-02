@@ -1,0 +1,285 @@
+# 3.4 ORDER BY - Ascending (default)
+# =============================================================================
+
+# Test 3.4.1: ORDER BY ascending - chronological patterns
+# CASE_ID: TCX-PART-ORDERING-MODES-001
+
+query IDI?
+SELECT m_orderkey, m_first_date, m_count, m_days_span
+FROM orders
+MATCH_RECOGNIZE (
+    PARTITION BY o_custkey
+    ORDER BY o_orderdate
+    MEASURES
+        FIRST(o_orderkey) AS m_orderkey,
+        FIRST(o_orderdate) AS m_first_date,
+        COUNT(*) AS m_count,
+        CAST(LAST(o_orderdate) AS TIMESTAMP) - CAST(FIRST(o_orderdate) AS TIMESTAMP) AS m_days_span
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS o_totalprice > 50000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+37 1992-06-03 2 34 days 0 hours 0 mins 0 secs
+66 1994-01-20 6 1309 days 0 hours 0 mins 0 secs
+97 1993-01-29 14 1569 days 0 hours 0 mins 0 secs
+98 1994-09-25 7 1381 days 0 hours 0 mins 0 secs
+130 1992-05-08 4 206 days 0 hours 0 mins 0 secs
+163 1997-09-05 3 114 days 0 hours 0 mins 0 secs
+198 1998-01-02 1 0 days 0 hours 0 mins 0 secs
+226 1993-03-10 12 1086 days 0 hours 0 mins 0 secs
+261 1993-06-29 4 547 days 0 hours 0 mins 0 secs
+292 1992-01-13 5 358 days 0 hours 0 mins 0 secs
+
+# Test 3.4.2: ORDER BY with increasing quantity pattern
+# CASE_ID: TCX-PART-ORDERING-MODES-002
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_qty_increase
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        LAST(l_quantity) - FIRST(l_quantity) AS m_qty_increase
+    ONE ROW PER MATCH
+    PATTERN (LOW MID+ HIGH)
+    DEFINE
+        LOW AS l_quantity < 20,
+        MID AS l_quantity BETWEEN 20 AND 35,
+        HIGH AS l_quantity > 35
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+5 1 3 35
+192 4 3 43
+224 1 3 25
+326 4 3 36
+354 1 3 36
+358 5 3 27
+420 1 3 40
+450 2 3 35
+612 1 3 44
+614 4 3 34
+
+# =============================================================================
+# 3.5 ORDER BY - Descending
+# =============================================================================
+
+# Test 3.5.1: ORDER BY DESC - reverse chronological
+# CASE_ID: TCX-PART-ORDERING-MODES-003
+
+query IDIR
+SELECT m_orderkey, m_first_date, m_count, m_first_price
+FROM orders
+MATCH_RECOGNIZE (
+    PARTITION BY o_custkey
+    ORDER BY o_orderdate DESC
+    MEASURES
+        FIRST(o_orderkey) AS m_orderkey,
+        FIRST(o_orderdate) AS m_first_date,
+        COUNT(*) AS m_count,
+        FIRST(o_totalprice) AS m_first_price
+    ONE ROW PER MATCH
+    PATTERN (A{2,4})
+    DEFINE
+        A AS o_orderstatus = 'O'
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+34 1998-07-21 4 73315.48
+68 1998-04-18 4 301968.79
+71 1998-01-24 4 260603.38
+166 1995-09-12 2 158207.39
+198 1998-01-02 4 149551.63
+320 1997-11-21 4 50202.6
+387 1997-01-26 4 197839.44
+451 1998-05-25 4 142756.81
+452 1997-10-14 4 2072.79
+485 1997-03-26 4 142389.7
+
+# Test 3.5.2: ORDER BY DESC with decreasing price pattern
+# CASE_ID: TCX-PART-ORDERING-MODES-004
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_price_drop
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber DESC
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        FIRST(l_extendedprice) - LAST(l_extendedprice) AS m_price_drop
+    ONE ROW PER MATCH
+    PATTERN (HIGH MID+ LOW)
+    DEFINE
+        HIGH AS l_extendedprice > 50000,
+        MID AS l_extendedprice BETWEEN 20000 AND 50000,
+        LOW AS l_extendedprice < 20000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+5 3 3 49012.3
+192 6 3 55326.53
+289 4 3 56064.06
+326 6 3 51502.76
+354 3 3 54592.14
+354 6 3 47641.54
+356 4 4 54222.75
+359 4 3 50216.22
+420 3 3 57391.15
+450 4 3 53722.1
+
+# =============================================================================
+# 3.6 ORDER BY - Multiple Columns
+# =============================================================================
+
+# Test 3.6.1: ORDER BY two columns - tie-breaking
+# CASE_ID: TCX-PART-ORDERING-MODES-005
+
+query IDIR
+SELECT m_orderkey, m_first_date, m_count, m_max_price
+FROM orders
+MATCH_RECOGNIZE (
+    PARTITION BY o_custkey
+    ORDER BY o_orderdate, o_orderkey
+    MEASURES
+        FIRST(o_orderkey) AS m_orderkey,
+        FIRST(o_orderdate) AS m_first_date,
+        COUNT(*) AS m_count,
+        MAX(o_totalprice) AS m_max_price
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS o_totalprice > 80000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+37 1992-06-03 2 162919.96
+66 1994-01-20 6 220449.51
+71 1998-01-24 1 260603.38
+97 1993-01-29 4 315724.81
+103 1996-06-20 1 118745.16
+130 1992-05-08 3 144504.68
+134 1992-05-01 2 208201.46
+135 1995-10-21 1 230472.84
+163 1997-09-05 3 253592.57
+166 1995-09-12 5 201291.21
+
+# Test 3.6.2: ORDER BY three columns with mixed directions
+# CASE_ID: TCX-PART-ORDERING-MODES-006
+
+query IIIR
+SELECT m_custkey, m_orderkey, m_count, m_first_price
+FROM orders
+MATCH_RECOGNIZE (
+    PARTITION BY o_custkey
+    ORDER BY o_orderdate DESC, o_orderpriority, o_orderkey
+    MEASURES
+        o_custkey AS m_custkey,
+        FIRST(o_orderkey) AS m_orderkey,
+        COUNT(*) AS m_count,
+        FIRST(o_totalprice) AS m_first_price
+    ONE ROW PER MATCH
+    PATTERN (A{2,3})
+    DEFINE
+        A AS o_orderstatus = 'F'
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 52263 3 51134.82
+2 29408 2 154867.09
+2 44962 3 45657.87
+4 26852 3 77869.29
+4 44486 3 39197.54
+4 56196 3 199826.92
+5 11682 3 153588.74
+5 54886 2 51363.4
+7 19841 3 250754.5
+7 35844 3 86552.46
+
+# =============================================================================
+# 3.7 Combined PARTITION BY and ORDER BY
+# =============================================================================
+
+# Test 3.7.1: Multiple partitioning and ordering keys
+# CASE_ID: TCX-PART-ORDERING-MODES-007
+
+query IIIIR
+SELECT m_orderkey, m_linenumber, m_match_num, m_count, m_price_range
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey, l_returnflag
+    ORDER BY l_linenumber, l_partkey
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_linenumber,
+        MATCH_NUMBER() AS m_match_num,
+        COUNT(*) AS m_count,
+        MAX(l_extendedprice) - MIN(l_extendedprice) AS m_price_range
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE
+        A AS l_discount < 0.05,
+        B AS l_discount >= 0.05
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 1 1 6 44387.08
+3 4 1 2 37199.54
+5 1 1 2 14866.04
+7 4 1 3 16369.01
+32 2 1 4 74748.52
+33 2 1 2 41829.35
+34 1 1 2 16306.14
+35 1 1 5 43963.68
+39 5 1 2 11596.38
+65 2 1 2 16879.85
+
+# Test 3.7.2: Partition with DESC ordering and anchors
+# CASE_ID: TCX-PART-ORDERING-MODES-008
+
+query IIIIR
+SELECT m_orderkey, m_first_line, m_last_line, m_count, m_max_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber DESC
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        LAST(l_linenumber) AS m_last_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (^ A+ $)
+    DEFINE
+        A AS l_tax > 0.03
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+2 1 1 1 38
+4 1 1 1 30
+34 3 1 3 22
+66 2 1 2 41
+67 6 1 6 44
+96 2 1 2 30
+103 4 1 4 37
+165 5 1 5 49
+193 3 1 3 23
+227 2 1 2 24

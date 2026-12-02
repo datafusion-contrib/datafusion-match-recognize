@@ -1,0 +1,37 @@
+# CASE_ID: RW-RPM-015
+SELECT
+  *
+FROM
+  synthetic_rows_per_match_rewrite MATCH_RECOGNIZE(
+    PARTITION BY
+      part
+    ORDER BY
+      ord
+    MEASURES CLASSIFIER() AS cls,
+      MATCH_NUMBER() AS match_no,
+      SUM(metric) AS running_sum
+    ALL ROWS PER MATCH
+    WITH
+    UNMATCHED ROWS
+    PATTERN (A +)
+    DEFINE A AS metric >= 10
+  )
+----
+PARTITION BY
+  part
+ORDER BY
+  ord ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH WITH UNMATCHED ROWS
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A+
+SYMBOLS
+  A
+MEASURES
+  cls := CLASSIFIER()
+  match_no := MATCH_NUMBER()
+  running_sum := SUM(metric)
+DEFINE
+  A := metric >= 10

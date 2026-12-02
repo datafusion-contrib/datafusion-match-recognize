@@ -1,0 +1,39 @@
+# CASE_ID: RW-PAT-022
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS a_price,
+      B.price AS b_price,
+      PREV(A.price, 1, 0) AS prev_a
+    ONE ROW PER MATCH
+    PATTERN (A B + C)
+    DEFINE B AS price > 105,
+      C AS price < 90
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  a_price := A.price
+  b_price := B.price
+  prev_a := PREV(A.price, 1, 0)
+DEFINE
+  B := price > 105
+  C := price < 90

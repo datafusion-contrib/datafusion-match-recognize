@@ -1,0 +1,36 @@
+# CASE_ID: RW-PAT-024
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS base_price,
+      NEXT(B.price, 1, NULL) AS next_b,
+      price * quantity AS value_score
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  base_price := price
+  next_b := NEXT(B.price, 1, NULL)
+  value_score := price * quantity
+DEFINE
+  B := price > 100

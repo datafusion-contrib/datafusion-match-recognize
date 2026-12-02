@@ -1,0 +1,451 @@
+# CASE_ID: TCX-DEFMEA-002
+# MEASURES Expression Tests for MATCH_RECOGNIZE
+# Tests: basic expressions, aggregates, special functions
+# Uses TPC-H rows so DataFusion and Trino evaluate the same input.
+
+
+# Confirm that the expected TPC-H rows are loaded.
+query I
+SELECT COUNT(*) FROM lineitem;
+----
+60175
+
+# =============================================================================
+# 5.1 Basic MEASURES Expressions
+# =============================================================================
+
+# Test 5.1.1: Simple column references
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_qty, m_price, m_discount
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_qty,
+        l_extendedprice AS m_price,
+        l_discount AS m_discount
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE
+        A AS l_quantity > 30
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 2 36 56688.12 0.09
+1 6 32 33828.8 0.07
+2 1 38 36596.28 0
+3 1 45 42436.8 0.06
+3 2 49 53468.31 0.1
+5 3 50 63818.5 0.08
+6 1 37 48040.43 0.08
+7 3 46 85051.24 0.1
+7 5 38 53979.38 0.08
+7 6 35 59282.65 0.06
+
+# Test 5.1.2: Arithmetic operations
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-003
+
+query IIRRR
+SELECT m_orderkey, m_count, m_max_price, m_first_price, m_max_margin
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        MAX(l_extendedprice) AS m_max_price,
+        FIRST(l_extendedprice) AS m_first_price,
+        MAX(l_extendedprice * (1 - l_discount)) AS m_max_margin
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity > 20
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 1 56688.12 56688.12 51586.1892
+1 3 33828.8 25816.56 31460.784
+2 1 36596.28 36596.28 36596.28
+3 2 48519.24 48519.24 46578.4704
+3 3 53468.31 42436.8 48121.479
+4 1 53456.4 53456.4 51852.708
+5 2 63818.5 29672.24 58713.02
+6 1 48040.43 48040.43 44197.1956
+7 4 85051.24 85051.24 76546.116
+32 1 77433.4 77433.4 73561.73
+
+# Test 5.1.3: CASE expressions
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-004
+
+query IITRR
+SELECT m_orderkey, m_count, m_category, m_max_qty, m_sum_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        CASE
+            WHEN MAX(l_quantity) < 20 THEN 'low'
+            WHEN MAX(l_quantity) > 40 THEN 'high'
+            ELSE 'medium'
+        END AS m_category,
+        MAX(l_quantity) AS m_max_qty,
+        SUM(l_extendedprice) AS m_sum_price
+    ONE ROW PER MATCH
+    PATTERN (A{2,})
+    DEFINE
+        A AS l_discount < 0.07
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+3 3 medium 28 82937.38
+7 2 medium 35 66655.5
+32 2 high 44 83536.06
+32 2 medium 32 108630.32
+33 2 medium 32 54593.05
+35 4 medium 34 125047.73
+37 2 high 43 89896.73
+39 2 high 43 135998.82
+65 2 medium 26 75011.4
+66 2 high 41 99753.58
+
+# Test 5.1.4: String operations
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-005
+
+query ITTTI
+SELECT m_orderkey, m_priority, m_status, m_clerk_prefix, m_count
+FROM orders
+MATCH_RECOGNIZE (
+    ORDER BY o_orderkey
+    MEASURES
+        o_orderkey AS m_orderkey,
+        o_orderpriority AS m_priority,
+        o_orderstatus AS m_status,
+        SUBSTRING(o_clerk, 1, 5) AS m_clerk_prefix,
+        COUNT(*) AS m_count
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS o_totalprice > 100000
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 5-LOW O Clerk 1
+3 5-LOW F Clerk 1
+5 5-LOW F Clerk 1
+33 3-MEDIUM F Clerk 3
+35 4-NOT SPECIFIED O Clerk 1
+37 3-MEDIUM F Clerk 1
+39 3-MEDIUM O Clerk 1
+71 4-NOT SPECIFIED O Clerk 6
+97 3-MEDIUM F Clerk 1
+103 4-NOT SPECIFIED O Clerk 5
+
+# =============================================================================
+# 5.2 Aggregate Functions in MEASURES
+# =============================================================================
+
+# Test 5.2.1: COUNT variants
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-006
+
+query IIIII
+SELECT m_orderkey, m_count_star, m_count_qty, m_count_disc, m_match_num
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count_star,
+        COUNT(l_quantity) AS m_count_qty,
+        COUNT(l_discount) AS m_count_disc,
+        MATCH_NUMBER() AS m_match_num
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_extendedprice > 30000
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 1 1 1 1
+1 1 1 1 2
+2 1 1 1 1
+3 2 2 2 2
+3 3 3 3 1
+4 1 1 1 1
+5 1 1 1 1
+6 1 1 1 1
+7 4 4 4 1
+32 1 1 1 2
+
+# Test 5.2.2: MAX and FIRST aggregate functions
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-007
+
+query IIRRR
+SELECT m_orderkey, m_count, m_max_qty, m_first_qty, m_max_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty,
+        FIRST(l_quantity) AS m_first_qty,
+        MAX(l_extendedprice) AS m_max_price
+    ONE ROW PER MATCH
+    PATTERN (A{2,5})
+    DEFINE
+        A AS l_discount > 0.04
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 5 36 36 56688.12
+3 3 49 45 53468.31
+5 2 50 26 63818.5
+7 2 38 38 59282.65
+7 3 46 12 85051.24
+32 3 44 2 77433.4
+33 2 41 5 50853.94
+35 4 34 34 51735.08
+37 3 43 40 45601.14
+39 4 46 44 72664.82
+
+# Test 5.2.3: MIN and MAX
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-008
+
+query IIRRRRR
+SELECT m_orderkey, m_count, m_min_qty, m_max_qty, m_min_price, m_max_price, m_range
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        MIN(l_quantity) AS m_min_qty,
+        MAX(l_quantity) AS m_max_qty,
+        MIN(l_extendedprice) AS m_min_price,
+        MAX(l_extendedprice) AS m_max_price,
+        MAX(l_extendedprice) - MIN(l_extendedprice) AS m_range
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity BETWEEN 15 AND 45
+)
+ORDER BY 1, 2, 3, 4, 5, 6, 7
+LIMIT 10;
+----
+1 2 17 36 24710.35 56688.12 31977.77
+1 3 24 32 25816.56 33828.8 8012.24
+2 1 38 38 36596.28 36596.28 0
+3 1 27 27 32029.56 32029.56 0
+3 1 45 45 42436.8 42436.8 0
+3 2 26 28 39588.12 48519.24 8931.12
+4 1 30 30 53456.4 53456.4 0
+5 2 15 26 14806.2 29672.24 14866.04
+6 1 37 37 48040.43 48040.43 0
+7 3 28 38 42913.64 59282.65 16369.01
+
+# Test 5.2.4: Multiple aggregates combined
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-009
+
+query IIRRR
+SELECT m_orderkey, m_count, m_max, m_first, m_range
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        MAX(l_extendedprice) AS m_max,
+        FIRST(l_extendedprice) AS m_first,
+        MAX(l_extendedprice) - MIN(l_extendedprice) AS m_range
+    ONE ROW PER MATCH
+    PATTERN (A{3,})
+    DEFINE
+        A AS l_tax BETWEEN 0.02 AND 0.08
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 6 56688.12 24710.35 44387.08
+5 3 63818.5 14806.2 49012.3
+7 4 85051.24 20673.84 72861.19
+32 4 77433.4 2684.88 74748.52
+33 3 48211.2 46952.91 41829.35
+34 3 39509.58 23203.44 29923.44
+35 5 51735.08 51735.08 43963.68
+37 3 45601.14 45088.8 1305.55
+39 4 72664.82 40656.88 37266.42
+65 3 38937.34 38937.34 19743.13
+
+# =============================================================================
+# 5.3 Special Functions
+# =============================================================================
+
+# Test 5.3.1: MATCH_NUMBER function
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-010
+
+query IIIIR
+SELECT m_orderkey, m_first_line, m_match_num, m_count, m_max_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        MATCH_NUMBER() AS m_match_num,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (A{2,} B)
+    DEFINE
+        A AS l_quantity < 30,
+        B AS l_quantity >= 30
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 3 1 4 32
+5 1 1 3 50
+7 1 1 3 46
+32 3 1 3 44
+35 3 1 3 34
+67 1 1 4 44
+68 4 1 3 30
+69 3 1 3 42
+70 1 1 5 37
+71 1 1 3 45
+99 1 1 3 42
+100 1 1 3 46
+130 3 1 3 31
+164 1 1 3 38
+192 1 1 6 45
+
+# Test 5.3.2: CLASSIFIER function with alternation
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-011
+
+query IIIRTIR
+SELECT m_orderkey, m_linenumber, m_match_num, m_qty, m_symbol, m_count, m_first_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        MATCH_NUMBER() AS m_match_num,
+        l_quantity AS m_qty,
+        CLASSIFIER() AS m_symbol,
+        COUNT(*) AS m_count,
+        FIRST(l_extendedprice) AS m_first_price
+    ALL ROWS PER MATCH
+    PATTERN (SMALL | MEDIUM | LARGE)
+    DEFINE
+        SMALL AS l_quantity < 20,
+        MEDIUM AS l_quantity BETWEEN 20 AND 40,
+        LARGE AS l_quantity > 40
+)
+ORDER BY 1, 2, 3, 4, 5, 6, 7
+LIMIT 15;
+----
+1 1 1 17 SMALL 1 24710.35
+1 2 2 36 MEDIUM 1 56688.12
+1 3 3 8 SMALL 1 12301.04
+1 4 4 28 MEDIUM 1 25816.56
+1 5 5 24 MEDIUM 1 27389.76
+1 6 6 32 MEDIUM 1 33828.8
+2 1 1 38 MEDIUM 1 36596.28
+3 1 1 45 LARGE 1 42436.8
+3 2 2 49 LARGE 1 53468.31
+3 3 3 27 MEDIUM 1 32029.56
+3 4 4 2 SMALL 1 2388.58
+3 5 5 28 MEDIUM 1 48519.24
+3 6 6 26 MEDIUM 1 39588.12
+4 1 1 30 MEDIUM 1 53456.4
+5 1 1 15 SMALL 1 14806.2
+
+# Test 5.3.3: FIRST and LAST functions
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-012
+
+query IIIRRR
+SELECT m_orderkey, m_first_line, m_last_line, m_first_qty, m_last_qty, m_qty_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        LAST(l_linenumber) AS m_last_line,
+        FIRST(l_quantity) AS m_first_qty,
+        LAST(l_quantity) AS m_last_qty,
+        LAST(l_quantity) - FIRST(l_quantity) AS m_qty_change
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_discount < 0.08
+)
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 10;
+----
+1 1 1 17 17 0
+1 6 6 32 32 0
+2 1 1 38 38 0
+3 1 1 45 45 0
+3 3 5 27 28 1
+4 1 1 30 30 0
+5 1 2 15 26 11
+7 1 1 12 12 0
+7 4 4 28 28 0
+7 6 7 35 5 -30
+
+# Test 5.3.4: FIRST and LAST with multiple columns
+# CASE_ID: TCX-DEFMEA-MEASURE-FAMILIES-013
+
+query IIRRRR
+SELECT m_orderkey, m_count, m_first_qty, m_last_qty, m_first_price, m_last_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        COUNT(*) AS m_count,
+        FIRST(l_quantity) AS m_first_qty,
+        LAST(l_quantity) AS m_last_qty,
+        FIRST(l_extendedprice) AS m_first_price,
+        LAST(l_extendedprice) AS m_last_price
+    ONE ROW PER MATCH
+    PATTERN (A{3,})
+    DEFINE
+        A AS l_tax > 0.04
+)
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 10;
+----
+34 3 13 6 23203.44 9586.14
+67 5 12 29 13226.4 48887.62
+68 3 27 41 46678.14 53069.99
+70 4 8 11 12341.12 14942.95
+71 3 25 45 38015.5 56040.3
+165 4 3 49 3696.99 63376.11
+193 3 9 23 16451.28 42318.39
+194 3 1 36 1737.83 48724.2
+230 5 6 8 11111.7 9922.72
+260 5 50 44 73027.5 81573.8

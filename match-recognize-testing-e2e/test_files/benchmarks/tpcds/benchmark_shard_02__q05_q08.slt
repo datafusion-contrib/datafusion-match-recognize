@@ -1,0 +1,6 @@
+# CASE_ID: BM-TPCDS-SHD-002
+
+include queries/q05_inventory_end_anchored_decline.slt.part
+include queries/q06_head_and_shoulders_motif.slt.part
+include queries/q07_shipment_interval_coalescing.slt.part
+include queries/q08_wide_16_measure_kpi_summary.slt.part

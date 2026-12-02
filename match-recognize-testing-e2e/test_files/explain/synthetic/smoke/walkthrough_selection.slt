@@ -1,0 +1,115 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: XPS-WALK-SELECT-000
+# QUERY_FROM_CASE: EXS-SMK-WALK-STATIC-001
+# QUERY_FROM_FILE: execution/synthetic/smoke/tutorial_walkthroughs.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.seq ASC NULLS LAST
+02)--MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq,readings.temperature]}
+03)----Projection: readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+04)------SubqueryAlias: readings
+05)--------Projection: column1 AS seq, column2 AS temperature
+06)----------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
+physical_plan
+01)MatchRecognizePatternExec: pattern=[COLD WARM], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq,temperature]}
+02)--ProjectionExec: expr=[column1@0 as seq, column2@1 as temperature]
+03)----SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-SELECT-001
+# QUERY_FROM_CASE: EXS-WALK-SELECT-001
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_selection.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.seq ASC NULLS LAST
+02)--Projection: readings.seq, readings.temperature, __mr_classifier AS role, __mr_match_number AS match_no
+03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq,readings.temperature], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS seq, column2 AS temperature
+07)------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
+physical_plan
+01)ProjectionExec: expr=[seq@0 as seq, temperature@1 as temperature, __mr_classifier@2 as role, __mr_match_number@3 as match_no]
+02)--MatchRecognizePatternExec: pattern=[COLD++ WARM], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq,temperature], metadata=[__mr_classifier,__mr_match_number]}
+03)----ProjectionExec: expr=[column1@0 as seq, column2@1 as temperature]
+04)------SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-SELECT-002
+# QUERY_FROM_CASE: EXS-WALK-SELECT-002
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_selection.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.seq ASC NULLS LAST
+02)--Projection: readings.seq, readings.temperature, __mr_classifier AS role, __mr_match_number AS match_no
+03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(18)] output={passthrough_columns=[readings.seq,readings.temperature], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(18) AS __mr_symbol_warm
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS seq, column2 AS temperature
+07)------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
+physical_plan
+01)ProjectionExec: expr=[seq@0 as seq, temperature@1 as temperature, __mr_classifier@2 as role, __mr_match_number@3 as match_no]
+02)--MatchRecognizePatternExec: pattern=[COLD+ WARM], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq,temperature], metadata=[__mr_classifier,__mr_match_number]}
+03)----ProjectionExec: expr=[column1@0 as seq, column2@1 as temperature]
+04)------SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-SELECT-003
+# QUERY_FROM_CASE: EXS-WALK-SELECT-003
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_selection.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.seq ASC NULLS LAST
+02)--Projection: readings.seq, readings.temperature, __mr_classifier AS role, __mr_match_number AS match_no
+03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD WARM|COLD COLD WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(18)] output={passthrough_columns=[readings.seq,readings.temperature], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(18) AS __mr_symbol_warm
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS seq, column2 AS temperature
+07)------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
+physical_plan
+01)ProjectionExec: expr=[seq@0 as seq, temperature@1 as temperature, __mr_classifier@2 as role, __mr_match_number@3 as match_no]
+02)--MatchRecognizePatternExec: pattern=[COLD (WARM|COLD WARM)], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq,temperature], metadata=[__mr_classifier,__mr_match_number]}
+03)----ProjectionExec: expr=[column1@0 as seq, column2@1 as temperature]
+04)------SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-SELECT-004
+# QUERY_FROM_CASE: EXS-WALK-SELECT-004
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_selection.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.seq ASC NULLS LAST
+02)--Projection: readings.seq, readings.temperature, __mr_classifier AS role, __mr_match_number AS match_no
+03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD COLD WARM|COLD WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(18)] output={passthrough_columns=[readings.seq,readings.temperature], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(18) AS __mr_symbol_warm
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS seq, column2 AS temperature
+07)------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
+physical_plan
+01)ProjectionExec: expr=[seq@0 as seq, temperature@1 as temperature, __mr_classifier@2 as role, __mr_match_number@3 as match_no]
+02)--MatchRecognizePatternExec: pattern=[COLD (COLD WARM|WARM)], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq,temperature], metadata=[__mr_classifier,__mr_match_number]}
+03)----ProjectionExec: expr=[column1@0 as seq, column2@1 as temperature]
+04)------SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]

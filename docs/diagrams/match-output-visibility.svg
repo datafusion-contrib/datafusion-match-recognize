@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1642" height="958" viewBox="0 0 1642 958" role="img" aria-labelledby="title desc">
+  <title id="title">Selected rows and visible output</title>
+  <desc id="desc">The selected COLD, excluded MIDDLE, WARM match contains rows 1, 2, 3 and preserves their sequence numbers. Visible output contains rows 1 and 3. PAST LAST ROW begins the next search at row 4.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --blue-soft-fill: #1b2c42;
+        --blue-fill: #203957;
+        --teal-soft-fill: #142f36;
+        --teal-fill: #173c43;
+        --violet-soft-fill: #2b243c;
+        --violet-fill: #342947;
+        --ink: #e6edf7;
+        --canvas: #151b26;
+        --teal-line: #47bdb5;
+        --blue-line: #6daff5;
+        --violet-line: #b18ae5;
+        --subtle-panel: #1a2433;
+        --soft-line: #526781;
+        --violet-text: #d2b3ff;
+      }
+    }
+  </style>
+  <defs>
+    <linearGradient id="blue" x2="1" y2="1"><stop stop-color="var(--blue-soft-fill, #e8f4ff)"/><stop offset="1" stop-color="var(--blue-fill, #d9ecfe)"/></linearGradient>
+    <linearGradient id="teal" x2="1" y2="1"><stop stop-color="var(--teal-soft-fill, #e9f8f8)"/><stop offset="1" stop-color="var(--teal-fill, #dff2f1)"/></linearGradient>
+    <linearGradient id="violet" x2="1" y2="1"><stop stop-color="var(--violet-soft-fill, #f1eafa)"/><stop offset="1" stop-color="var(--violet-fill, #eae4f8)"/></linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" fill="var(--ink, #082347)"/></marker>
+  </defs>
+  <rect width="1642" height="958" fill="var(--canvas, #fff)"/>
+  <g fill="var(--ink, #082347)" font-family="DejaVu Sans, sans-serif">
+    <text x="38" y="140" font-size="66" font-weight="700">Selected rows and visible output</text>
+    <text x="38" y="206" font-size="43" font-family="DejaVu Sans Mono, monospace">PATTERN (COLD ({- MIDDLE -}) WARM)</text>
+    <rect x="26" y="248" width="1184" height="260" rx="10" fill="var(--teal-soft-fill, #e6f6f7)" stroke="var(--teal-line, #00a0b5)" stroke-width="2.5"/>
+    <text x="48" y="300" font-size="42" font-weight="700">Selected match</text>
+    <rect x="63" y="324" width="321" height="159" rx="6" fill="url(#blue)" stroke="var(--blue-line, #076df0)" stroke-width="2.5"/>
+    <text x="93" y="375" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace">row 1</text>
+    <text x="93" y="419" font-size="31" font-family="DejaVu Sans Mono, monospace">COLD</text>
+    <text x="93" y="457" font-size="31" font-family="DejaVu Sans Mono, monospace">seq_no = 1</text>
+    <rect x="453" y="324" width="351" height="159" rx="6" fill="url(#violet)" stroke="var(--violet-line, #7730bb)" stroke-width="2.5"/>
+    <text x="483" y="375" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace">row 2</text>
+    <text x="483" y="419" font-size="31" font-family="DejaVu Sans Mono, monospace">MIDDLE</text>
+    <text x="483" y="457" font-size="31" font-family="DejaVu Sans Mono, monospace">seq_no = 2</text>
+    <rect x="855" y="324" width="321" height="159" rx="6" fill="url(#blue)" stroke="var(--blue-line, #076df0)" stroke-width="2.5"/>
+    <text x="885" y="375" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace">row 3</text>
+    <text x="885" y="419" font-size="31" font-family="DejaVu Sans Mono, monospace">WARM</text>
+    <text x="885" y="457" font-size="31" font-family="DejaVu Sans Mono, monospace">seq_no = 3</text>
+    <rect x="628" y="338" width="174" height="43" rx="7" fill="#742cc1" stroke="#742cc1" stroke-width="1"/>
+    <text x="715" y="370" font-size="28" font-weight="700" text-anchor="middle" fill="#fff">Excluded</text>
+    <path d="M401 401L449 401" fill="none" stroke="var(--ink, #082347)" stroke-width="3" marker-end="url(#arrow)"/>
+    <path d="M805 401L850 401" fill="none" stroke="var(--ink, #082347)" stroke-width="3" marker-end="url(#arrow)"/>
+    <rect x="1373" y="293" width="244" height="172" rx="5" fill="var(--teal-soft-fill, #e6f6f7)" stroke="var(--teal-line, #00a0b5)" stroke-width="2.5"/>
+    <path d="M1211 388L1369 388" fill="none" stroke="var(--ink, #082347)" stroke-width="3" marker-end="url(#arrow)"/>
+    <text x="1288" y="335" font-size="28" text-anchor="middle">PAST LAST</text>
+    <text x="1288" y="367" font-size="28" text-anchor="middle">ROW</text>
+    <text x="1495" y="358" font-size="32" font-weight="700" text-anchor="middle">Next search</text>
+    <text x="1495" y="410" font-size="35" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">row 4</text>
+    <rect x="29" y="538" width="1181" height="276" rx="8" fill="var(--subtle-panel, #f5faff)" stroke="var(--soft-line, #adcce5)" stroke-width="2.5"/>
+    <text x="49" y="594" font-size="42" font-weight="700">Visible output</text>
+    <rect x="63" y="623" width="321" height="160" rx="6" fill="url(#blue)" stroke="var(--blue-line, #076df0)" stroke-width="2.5"/>
+    <text x="93" y="674" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace">row 1</text>
+    <text x="93" y="718" font-size="31" font-family="DejaVu Sans Mono, monospace">COLD</text>
+    <text x="93" y="756" font-size="31" font-family="DejaVu Sans Mono, monospace">seq_no = 1</text>
+    <rect x="855" y="623" width="321" height="160" rx="6" fill="url(#blue)" stroke="var(--blue-line, #076df0)" stroke-width="2.5"/>
+    <text x="885" y="674" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace">row 3</text>
+    <text x="885" y="718" font-size="31" font-family="DejaVu Sans Mono, monospace">WARM</text>
+    <text x="885" y="756" font-size="31" font-family="DejaVu Sans Mono, monospace">seq_no = 3</text>
+    <text x="628" y="713" font-size="36" font-weight="700" text-anchor="middle" fill="var(--violet-text, #742cc1)">Not emitted</text>
+    <text x="37" y="896" font-size="43" font-weight="700">Exclusion hides a row; its match position stays.</text>
+  </g>
+</svg>

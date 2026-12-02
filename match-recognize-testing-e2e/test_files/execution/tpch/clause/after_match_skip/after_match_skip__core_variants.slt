@@ -1,0 +1,264 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-SKIP-001
+# TPCH clause 07: PAST LAST ROW over a full lineitem scan.
+query TIIIIRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    down_line,
+    run_len,
+    start_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(START.l_shipmode) AS ship_mode,
+        FIRST(START.l_orderkey) AS start_orderkey,
+        FIRST(UP.l_linenumber) AS first_up_line,
+        FIRST(DOWN.l_linenumber) AS down_line,
+        COUNT(UP.*) AS run_len,
+        FIRST(START.l_discount) AS start_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (START UP+ DOWN)
+    DEFINE
+        START AS l_linenumber = 1,
+        UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 2 4 1 0.03 927
+TRUCK 59938 3 1 4 0.01 926
+TRUCK 59842 1 1 3 0.02 925
+TRUCK 59687 6 1 2 0.03 924
+TRUCK 59650 4 1 1 0 923
+TRUCK 59620 3 6 3 0.09 922
+TRUCK 59589 2 2 1 0.06 921
+TRUCK 59557 2 3 2 0.03 920
+TRUCK 59524 1 6 2 0.03 919
+TRUCK 59495 4 1 1 0.03 918
+TRUCK 59460 3 2 2 0.03 917
+TRUCK 59397 5 3 1 0.02 916
+AIR 59940 1 4 1 0 915
+TRUCK 59335 5 4 2 0.01 915
+AIR 59845 3 5 1 0.09 914
+TRUCK 59329 2 3 1 0.03 914
+AIR 59808 4 1 2 0.07 913
+TRUCK 59302 2 3 1 0.03 913
+AIR 59777 4 1 1 0.02 912
+TRUCK 59237 4 2 1 0.06 912
+
+# CASE_ID: EXT-SKIP-002
+# TPCH clause 07: TO NEXT ROW allows overlapping matches without filtering the input.
+query TIIIIRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    down_line,
+    run_len,
+    start_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(START.l_shipmode) AS ship_mode,
+        FIRST(START.l_orderkey) AS start_orderkey,
+        FIRST(UP.l_linenumber) AS first_up_line,
+        FIRST(DOWN.l_linenumber) AS down_line,
+        COUNT(UP.*) AS run_len,
+        FIRST(START.l_discount) AS start_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (START UP+ DOWN)
+    DEFINE
+        START AS l_linenumber = 1,
+        UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 2 4 1 0.03 1197
+TRUCK 59971 5 2 2 0.02 1196
+TRUCK 59968 7 1 1 0.07 1195
+TRUCK 59938 3 1 4 0.01 1194
+TRUCK 59846 4 5 1 0.02 1193
+TRUCK 59843 3 1 2 0.02 1192
+TRUCK 59842 1 1 3 0.02 1191
+TRUCK 59713 4 1 4 0.01 1190
+TRUCK 59687 6 1 2 0.03 1189
+TRUCK 59650 4 1 1 0 1188
+TRUCK 59620 3 6 3 0.09 1187
+TRUCK 59589 2 2 1 0.06 1186
+TRUCK 59557 2 3 2 0.03 1185
+AIR 59940 1 4 1 0 1184
+TRUCK 59527 6 6 1 0.04 1184
+AIR 59845 3 5 1 0.09 1183
+TRUCK 59524 1 6 2 0.03 1183
+AIR 59808 4 1 2 0.07 1182
+TRUCK 59521 2 1 2 0.03 1182
+AIR 59777 4 1 1 0.02 1181
+
+# CASE_ID: EXT-SKIP-003
+# TPCH clause 07: TO FIRST UP symbol-target skip.
+query TIIIIRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    down_line,
+    run_len,
+    start_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(START.l_shipmode) AS ship_mode,
+        FIRST(START.l_orderkey) AS start_orderkey,
+        FIRST(UP.l_linenumber) AS first_up_line,
+        FIRST(DOWN.l_linenumber) AS down_line,
+        COUNT(UP.*) AS run_len,
+        FIRST(START.l_discount) AS start_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO FIRST UP
+    PATTERN (START UP+ DOWN)
+    DEFINE
+        START AS l_linenumber = 1,
+        UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 2 4 1 0.03 1197
+TRUCK 59971 5 2 2 0.02 1196
+TRUCK 59968 7 1 1 0.07 1195
+TRUCK 59938 3 1 4 0.01 1194
+TRUCK 59846 4 5 1 0.02 1193
+TRUCK 59843 3 1 2 0.02 1192
+TRUCK 59842 1 1 3 0.02 1191
+TRUCK 59713 4 1 4 0.01 1190
+TRUCK 59687 6 1 2 0.03 1189
+TRUCK 59650 4 1 1 0 1188
+TRUCK 59620 3 6 3 0.09 1187
+TRUCK 59589 2 2 1 0.06 1186
+TRUCK 59557 2 3 2 0.03 1185
+AIR 59940 1 4 1 0 1184
+TRUCK 59527 6 6 1 0.04 1184
+AIR 59845 3 5 1 0.09 1183
+TRUCK 59524 1 6 2 0.03 1183
+AIR 59808 4 1 2 0.07 1182
+TRUCK 59521 2 1 2 0.03 1182
+AIR 59777 4 1 1 0.02 1181
+
+# CASE_ID: EXT-SKIP-004
+# TPCH clause 07: TO LAST UP symbol-target skip.
+query TIIIIRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    down_line,
+    run_len,
+    start_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(START.l_shipmode) AS ship_mode,
+        FIRST(START.l_orderkey) AS start_orderkey,
+        FIRST(UP.l_linenumber) AS first_up_line,
+        FIRST(DOWN.l_linenumber) AS down_line,
+        COUNT(UP.*) AS run_len,
+        FIRST(START.l_discount) AS start_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO LAST UP
+    PATTERN (START UP+ DOWN)
+    DEFINE
+        START AS l_linenumber = 1,
+        UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 2 4 1 0.03 1058
+TRUCK 59971 5 2 2 0.02 1057
+TRUCK 59938 3 1 4 0.01 1056
+TRUCK 59846 4 5 1 0.02 1055
+TRUCK 59842 1 1 3 0.02 1054
+TRUCK 59713 4 1 4 0.01 1053
+TRUCK 59687 6 1 2 0.03 1052
+TRUCK 59650 4 1 1 0 1051
+TRUCK 59620 3 6 3 0.09 1050
+TRUCK 59589 2 2 1 0.06 1049
+TRUCK 59557 2 3 2 0.03 1048
+TRUCK 59524 1 6 2 0.03 1047
+TRUCK 59521 2 1 2 0.03 1046
+TRUCK 59495 4 1 1 0.03 1045
+TRUCK 59460 3 2 2 0.03 1044
+TRUCK 59397 5 3 1 0.02 1043
+TRUCK 59335 5 4 2 0.01 1042
+TRUCK 59329 2 3 1 0.03 1041
+TRUCK 59302 2 3 1 0.03 1040
+AIR 59940 1 4 1 0 1039

@@ -1,0 +1,153 @@
+# CASE_ID: RW-SKIP-017
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAST(B.price) AS last_b_price
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  last_b_price := LAST(B.price)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-SKIP-018
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAST(B.price) AS last_b_price
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  TO NEXT ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  last_b_price := LAST(B.price)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-SKIP-019
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAST(B.price) AS last_b_price
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO FIRST B
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  TO FIRST B
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  last_b_price := LAST(B.price)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-SKIP-020
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAST(B.price) AS last_b_price
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO LAST B
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  TO LAST B
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  last_b_price := LAST(B.price)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-SKIP-021
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAST(B.price) AS last_b_price
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO LAST C
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: AFTER MATCH SKIP target symbol 'C' is not in MATCH_RECOGNIZE pattern

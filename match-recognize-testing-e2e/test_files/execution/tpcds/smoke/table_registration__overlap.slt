@@ -1,0 +1,21 @@
+# CASE_ID: TPCDS-SMK-003
+# TPC-DS smoke: overlapping customer table name resolves to the TPC-DS schema.
+query III
+SELECT
+    COUNT(*) AS customer_rows,
+    MIN(c_customer_sk) AS first_customer_sk,
+    COUNT(c_last_review_date_sk) AS reviewed_customers
+FROM customer;
+----
+100000 1 96516
+
+# CASE_ID: TPCDS-SMK-004
+# TPC-DS smoke: TPC-DS-only web sales table is registered.
+query III
+SELECT
+    COUNT(*) AS web_sales_rows,
+    COUNT(ws_order_number) AS order_number_rows,
+    SUM(CASE WHEN ws_net_profit IS NULL THEN 1 ELSE 0 END) AS null_profit_rows
+FROM web_sales;
+----
+719384 719384 0

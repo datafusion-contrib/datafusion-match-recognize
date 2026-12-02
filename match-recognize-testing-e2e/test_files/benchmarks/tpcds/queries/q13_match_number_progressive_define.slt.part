@@ -1,0 +1,51 @@
+# Q13: MATCH_NUMBER() progressive threshold gating inside DEFINE
+# CASE_ID: BM-TPCDS-Q13
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-navigation
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: catalog_sales | cs_bill_customer_sk; cs_sold_date_sk ASC, cs_sold_time_sk ASC, cs_order_number ASC, cs_item_sk ASC
+
+query IIIR
+WITH cs AS (
+    SELECT
+        cs_bill_customer_sk,
+        cs_sold_date_sk,
+        cs_sold_time_sk,
+        cs_order_number,
+        cs_item_sk,
+        CAST(cs_net_paid AS DOUBLE) AS paid
+    FROM catalog_sales
+    WHERE cs_bill_customer_sk IS NOT NULL
+        AND cs_sold_date_sk IS NOT NULL
+        AND cs_net_paid IS NOT NULL
+),
+matches AS (
+    SELECT mn, run_len, sum_paid
+    FROM cs
+    MATCH_RECOGNIZE (
+        PARTITION BY cs_bill_customer_sk
+        ORDER BY cs_sold_date_sk, cs_sold_time_sk, cs_order_number, cs_item_sk
+        MEASURES
+            MATCH_NUMBER() AS mn,
+            COUNT(*) AS run_len,
+            SUM(paid) AS sum_paid
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (QUAL{2,})
+        DEFINE
+            QUAL AS MATCH_NUMBER() <= 3
+                AND paid > 1000.0 * CAST(MATCH_NUMBER() AS DOUBLE)
+    )
+)
+SELECT
+    mn,
+    COUNT(*) AS match_cnt,
+    SUM(run_len) AS total_rows,
+    ROUND(SUM(sum_paid), 2) AS tot_paid
+FROM matches
+GROUP BY mn
+ORDER BY mn
+----
+1 72711 220737 892994020.22
+2 39795 99411 522330520.79
+3 13059 30149 192119406.27

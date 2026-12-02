@@ -1,0 +1,86 @@
+# CASE_ID: TCP-OPT-003
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN (A | A B)
+    DEFINE
+        A AS l_discount > 0.03,
+        B AS l_discount > 0.05
+);
+
+# CASE_ID: TCP-OPT-004
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN (A B | A B C)
+    DEFINE
+        A AS l_quantity >= 1,
+        B AS l_quantity >= 1,
+        C AS l_quantity >= 1
+);
+
+# CASE_ID: TCP-OPT-005
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN ((A | B) C)
+    DEFINE
+        A AS l_tax > 0.04,
+        B AS l_tax <= 0.04,
+        C AS l_discount >= 0
+);
+
+# CASE_ID: TCP-OPT-006
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN (A+ | A+ B)
+    DEFINE
+        A AS l_discount > 0.03,
+        B AS l_discount > 0.06
+);
+
+# CASE_ID: TCP-OPT-007
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN (A B*)
+    DEFINE
+        A AS l_quantity > 10,
+        B AS l_quantity > 10
+);
+
+# CASE_ID: TCP-OPT-008
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+statement ok
+EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES FIRST(l_orderkey) AS m_orderkey
+    ONE ROW PER MATCH
+    PATTERN (PERMUTE(A, B) C?)
+    DEFINE
+        A AS l_extendedprice > 5000,
+        B AS l_extendedprice > 8000,
+        C AS l_discount >= 0
+);

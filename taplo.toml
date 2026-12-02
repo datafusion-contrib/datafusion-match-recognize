@@ -1,0 +1,60 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+## https://taplo.tamasfe.dev/configuration/file.html
+
+include = ["**/Cargo.toml"]
+exclude = ["target/*"]
+
+[formatting]
+# Do not add padding to align neighboring entries.
+align_entries = false
+# Add trailing commas to multi-line arrays.
+array_trailing_comma = true
+# Split arrays that are wider than the configured limit.
+array_auto_expand = true
+# Do not collapse multi-line arrays onto one line.
+array_auto_collapse = false
+# Do not pad single-line arrays with spaces.
+compact_arrays = true
+# Keep standard spacing inside inline tables.
+compact_inline_tables = false
+# Use 120 characters as the best-effort line-width limit for arrays.
+column_width = 120
+# Do not add extra indentation based on table nesting.
+indent_tables = false
+# Indent with four spaces.
+indent_string = '    '
+# End the file with a newline.
+trailing_newline = true
+# Keep keys in their declared order.
+reorder_keys = false
+# Allow at most one consecutive blank line. Trailing blank lines are removed.
+allowed_blank_lines = 1
+# Use LF line endings.
+crlf = false
+
+[[rule]]
+keys = [
+    "build-dependencies",
+    "dependencies",
+    "dev-dependencies",
+    "workspace.dependencies",
+]
+formatting = { reorder_keys = true }
+
+[[rule]]
+keys = ["package"]
+formatting = { reorder_keys = false }

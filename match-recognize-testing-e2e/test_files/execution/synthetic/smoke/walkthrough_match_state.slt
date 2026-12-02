@@ -1,0 +1,40 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-SMK-WALK-STATE-001
+# s5 unrestricted: complete rows expose labels and selected boundaries.
+query TIITI
+WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,24),('alpha',8,25),('alpha',9,26),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 20
+) ORDER BY sensor, match_no, seq;
+----
+alpha 1 18 COLD 1
+alpha 2 19 COLD 1
+alpha 3 22 WARM 1
+alpha 4 17 COLD 2
+alpha 5 18 COLD 2
+alpha 6 23 WARM 2
+alpha 7 24 WARM 2
+alpha 8 25 WARM 2
+alpha 9 26 WARM 2
+beta 2 17 COLD 1
+beta 3 20 WARM 1

@@ -1,0 +1,332 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Several key columns show which matches stay separate under PARTITION BY.
+statement ok
+CREATE TABLE synthetic_partition_by (
+    account INT,
+    desk VARCHAR,
+    ts INT,
+    pnl INT
+);
+
+statement ok
+INSERT INTO synthetic_partition_by VALUES
+    (10, 'EQ', 1, 120),
+    (10, 'EQ', 2, 130),
+    (10, 'EQ', 3, 85),
+    (10, 'EQ', 4, 140),
+    (10, 'EQ', 5, 70),
+    (10, 'FX', 1, 105),
+    (10, 'FX', 2, 95),
+    (10, 'FX', 3, 115),
+    (10, 'FX', 4, 80),
+    (20, 'EQ', 1, 150),
+    (20, 'EQ', 2, 90),
+    (20, 'EQ', 3, 160),
+    (20, 'FX', 1, 110),
+    (20, 'FX', 2, 120),
+    (20, 'FX', 3, 88),
+    (20, 'FX', 4, 130),
+    (20, 'FX', 5, 75);
+
+# CASE_ID: EXS-PART-026
+# Core variant 26: account+phase expression partitioning keeps early/late streams independent.
+query ITIIIII
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        CASE
+            WHEN ts <= 2 THEN 'EARLY'
+            ELSE 'LATE'
+        END AS phase_bucket
+    FROM synthetic_partition_by
+)
+SELECT
+    account,
+    phase_bucket,
+    match_no,
+    start_ts,
+    drop_ts,
+    high_rows,
+    run_len
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY account, phase_bucket
+    ORDER BY ts, desk
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(HIGH.ts) AS start_ts,
+        FIRST(LOW.ts) AS drop_ts,
+        COUNT(HIGH.*) AS high_rows,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 100,
+        LOW AS pnl < 100
+)
+ORDER BY account, phase_bucket, match_no;
+----
+10 EARLY 1 1 2 3 4
+10 LATE 1 3 4 2 3
+20 EARLY 1 1 2 2 3
+20 LATE 1 3 3 1 2
+20 LATE 2 4 5 1 2
+
+# CASE_ID: EXS-PART-027
+# Ordering by ts, account, then desk allows matches to span accounts.
+query IIIIIII
+SELECT
+    match_no,
+    start_account,
+    start_ts,
+    low_account,
+    low_ts,
+    high_rows,
+    run_len
+FROM synthetic_partition_by
+MATCH_RECOGNIZE (
+    ORDER BY ts, account, desk
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(HIGH.account) AS start_account,
+        FIRST(HIGH.ts) AS start_ts,
+        FIRST(LOW.account) AS low_account,
+        FIRST(LOW.ts) AS low_ts,
+        COUNT(HIGH.*) AS high_rows,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 100,
+        LOW AS pnl < 100
+)
+ORDER BY match_no;
+----
+1 10 1 10 2 5 6
+2 20 2 10 3 1 2
+3 10 3 20 3 2 3
+4 10 4 10 4 1 2
+5 20 4 10 5 1 2
+
+# CASE_ID: EXS-PART-028
+# Core variant 28: SKIP TO NEXT ROW enables overlapping per-account matches.
+query IIIIII
+SELECT
+    account,
+    match_no,
+    start_ts,
+    drop_ts,
+    high_rows,
+    run_len
+FROM synthetic_partition_by
+MATCH_RECOGNIZE (
+    PARTITION BY account
+    ORDER BY ts, desk
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(HIGH.ts) AS start_ts,
+        FIRST(LOW.ts) AS drop_ts,
+        COUNT(HIGH.*) AS high_rows,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 100,
+        LOW AS pnl < 100
+)
+ORDER BY account, match_no;
+----
+10 1 1 2 3 4
+10 2 1 2 2 3
+10 3 2 2 1 2
+10 4 3 4 2 3
+10 5 4 4 1 2
+20 1 1 2 2 3
+20 2 1 2 1 2
+20 3 2 3 2 3
+20 4 3 3 1 2
+20 5 4 5 1 2
+
+# CASE_ID: EXS-PART-029
+# Each match has one HIGH row followed by one or more LOW rows from the same account.
+query IIIIIII
+SELECT
+    account,
+    match_no,
+    start_ts,
+    first_low_ts,
+    last_low_ts,
+    low_rows,
+    run_len
+FROM synthetic_partition_by
+MATCH_RECOGNIZE (
+    PARTITION BY account
+    ORDER BY ts, desk
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(HIGH.ts) AS start_ts,
+        FIRST(LOW.ts) AS first_low_ts,
+        LAST(LOW.ts) AS last_low_ts,
+        COUNT(LOW.*) AS low_rows,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH LOW+)
+    DEFINE
+        HIGH AS pnl >= 100,
+        LOW AS pnl < 100
+)
+ORDER BY account, match_no;
+----
+10 1 2 2 3 2 3
+10 2 4 4 5 2 3
+20 1 1 2 2 1 2
+20 2 3 3 3 1 2
+20 3 4 5 5 1 2
+
+# CASE_ID: EXS-PART-030
+# Core variant 30: ALL ROWS per account+desk partitions verifies local sequence numbering.
+query ITIIITI
+SELECT
+    account,
+    desk,
+    match_no,
+    seq_no,
+    ts,
+    cls,
+    first_high_ts
+FROM synthetic_partition_by
+MATCH_RECOGNIZE (
+    PARTITION BY account, desk
+    ORDER BY ts
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        CLASSIFIER() AS cls,
+        FIRST(HIGH.ts) AS first_high_ts
+    ALL ROWS PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 100,
+        LOW AS pnl < 100
+)
+ORDER BY account, desk, match_no, seq_no, ts;
+----
+10 EQ 1 1 1 HIGH 1
+10 EQ 1 2 2 HIGH 1
+10 EQ 1 3 3 LOW 1
+10 EQ 2 1 4 HIGH 4
+10 EQ 2 2 5 LOW 4
+10 FX 1 1 1 HIGH 1
+10 FX 1 2 2 LOW 1
+10 FX 2 1 3 HIGH 3
+10 FX 2 2 4 LOW 3
+20 EQ 1 1 1 HIGH 1
+20 EQ 1 2 2 LOW 1
+20 FX 1 1 1 HIGH 1
+20 FX 1 2 2 HIGH 1
+20 FX 1 3 3 LOW 1
+20 FX 2 1 4 HIGH 4
+20 FX 2 2 5 LOW 4
+
+# CASE_ID: EXS-PART-031
+# Each account/desk partition is matched in descending timestamp order.
+query ITIIIII
+SELECT
+    account,
+    desk,
+    match_no,
+    start_ts,
+    drop_ts,
+    high_rows,
+    run_len
+FROM synthetic_partition_by
+MATCH_RECOGNIZE (
+    PARTITION BY account, desk
+    ORDER BY ts DESC
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(HIGH.ts) AS start_ts,
+        FIRST(LOW.ts) AS drop_ts,
+        COUNT(HIGH.*) AS high_rows,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 100,
+        LOW AS pnl < 100
+)
+ORDER BY account, desk, match_no;
+----
+10 EQ 1 4 3 1 2
+10 FX 1 3 2 1 2
+20 EQ 1 3 2 1 2
+20 FX 1 4 3 1 2
+
+# CASE_ID: EXS-PART-032
+# The partition key is zero for every input row, creating a single partition.
+query IIITIITIII
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        account - account AS part_key
+    FROM synthetic_partition_by
+)
+SELECT
+    part_key,
+    match_no,
+    start_account,
+    start_desk,
+    start_ts,
+    low_account,
+    low_desk,
+    low_ts,
+    high_rows,
+    run_len
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part_key
+    ORDER BY desk, account, ts
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(HIGH.account) AS start_account,
+        FIRST(HIGH.desk) AS start_desk,
+        FIRST(HIGH.ts) AS start_ts,
+        FIRST(LOW.account) AS low_account,
+        FIRST(LOW.desk) AS low_desk,
+        FIRST(LOW.ts) AS low_ts,
+        COUNT(HIGH.*) AS high_rows,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS pnl >= 100,
+        LOW AS pnl < 100
+)
+ORDER BY match_no;
+----
+0 1 10 EQ 1 10 EQ 3 2 3
+0 2 10 EQ 4 10 EQ 5 1 2
+0 3 20 EQ 1 20 EQ 2 1 2
+0 4 20 EQ 3 10 FX 2 2 3
+0 5 10 FX 3 10 FX 4 1 2
+0 6 20 FX 1 20 FX 3 2 3
+0 7 20 FX 4 20 FX 5 1 2

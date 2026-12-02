@@ -1,0 +1,166 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional A/B/C runs combine DEFINE conditions with navigation and aggregates.
+statement ok
+CREATE TABLE synthetic_define_ext (
+    part INT,
+    ord INT,
+    kind VARCHAR,
+    price INT,
+    qty INT
+);
+
+statement ok
+INSERT INTO synthetic_define_ext VALUES
+    (1, 1, 'A', 100, 5),
+    (1, 2, 'B', 104, 6),
+    (1, 3, 'B', 109, 7),
+    (1, 4, 'C', 111, 4),
+    (1, 5, 'A', 98, 5),
+    (1, 6, 'B', 107, 6),
+    (1, 7, 'B', 102, 5),
+    (1, 8, 'C', 105, 3),
+    (1, 9, 'A', 120, 4),
+    (1, 10, 'B', 121, 4),
+    (1, 11, 'C', 119, 2),
+    (2, 1, 'A', 90, 5),
+    (2, 2, 'B', 95, 6),
+    (2, 3, 'B', 97, 6),
+    (2, 4, 'C', 98, 4),
+    (2, 5, 'A', 110, 5),
+    (2, 6, 'B', 115, 7),
+    (2, 7, 'C', 117, 4),
+    (2, 8, 'A', 105, 3),
+    (2, 9, 'B', 103, 3),
+    (2, 10, 'C', 101, 2);
+
+# CASE_ID: EXS-DEF-012
+# B rejects the drop from 107 to 102 in partition 1, ending that candidate.
+query IIII
+SELECT part, match_no, last_b_price, c_price
+FROM synthetic_define_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        LAST(B.price) AS last_b_price,
+        FIRST(C.price) AS c_price
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND (
+            PREV(B.price) IS NULL
+            OR price BETWEEN PREV(B.price) - 4 AND PREV(B.price) + 10
+        ),
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 109 111
+1 2 121 119
+2 1 97 98
+2 2 115 117
+2 3 103 101
+
+# CASE_ID: EXS-DEF-016
+# Extended variant 16 reports AVG(B.price) and the first C price for each match.
+query IIRI
+SELECT part, match_no, avg_b_price, c_price
+FROM synthetic_define_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        AVG(B.price) AS avg_b_price,
+        FIRST(C.price) AS c_price
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 106.5 111
+1 2 104.5 105
+1 3 121 119
+2 1 96 98
+2 2 115 117
+2 3 103 101
+
+# CASE_ID: EXS-DEF-017
+# Extended variant 17: unqualified NEXT offset 2 in DEFINE uses the second following row.
+query IIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    a_price,
+    b_rows,
+    match_no
+FROM synthetic_define_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.price) AS a_price,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A' AND NEXT(price, 2) = 109,
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 4 100 2 1
+
+# CASE_ID: EXS-DEF-018
+# Extended variant 18: symbol-qualified NEXT offset 2 in DEFINE uses the second following row.
+query IIIIII
+SELECT
+    part,
+    start_ord,
+    b_ord,
+    end_ord,
+    b_price,
+    match_no
+FROM synthetic_define_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS b_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(B.price) AS b_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND NEXT(B.price, 2) = 105,
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+2 5 6 7 115 1

@@ -1,0 +1,285 @@
+# =============================================================================
+# 8.3 Implicit Definitions
+# =============================================================================
+
+# Test 8.3.1: Undefined symbol defaults to TRUE
+# CASE_ID: TCX-DEFMEA-DEFINE-PATTERNS-001
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_max_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS l_quantity < 25,
+        C AS l_quantity > 35
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+5 1 3 50
+7 1 3 46
+32 3 3 44
+67 2 3 44
+68 1 3 46
+69 3 3 42
+70 3 3 37
+99 1 3 42
+192 4 3 45
+194 2 3 36
+
+# Test 8.3.2: Explicitly TRUE symbol
+# CASE_ID: TCX-DEFMEA-DEFINE-PATTERNS-002
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_first_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        FIRST(l_extendedprice) AS m_first_price
+    ONE ROW PER MATCH
+    PATTERN (ANY+)
+    DEFINE
+        ANY AS TRUE
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 1 6 24710.35
+2 1 1 36596.28
+3 1 6 42436.8
+4 1 1 53456.4
+5 1 3 14806.2
+6 1 1 48040.43
+7 1 7 20673.84
+32 1 6 48406.96
+33 1 4 46952.91
+34 1 3 23203.44
+
+# Test 8.3.3: Mix of defined and undefined symbols
+# CASE_ID: TCX-DEFMEA-DEFINE-PATTERNS-003
+
+query IIIRT
+SELECT m_orderkey, m_first_line, m_count, m_max_discount, m_pattern
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_discount) AS m_max_discount,
+        CLASSIFIER() AS m_pattern
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS l_discount < 0.03,
+        C AS l_discount > 0.07
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+3 4 3 0.1 C
+5 1 3 0.08 C
+32 2 3 0.09 C
+33 2 3 0.09 C
+35 1 5 0.08 C
+68 2 6 0.09 C
+69 1 4 0.09 C
+71 3 3 0.08 C
+99 1 4 0.09 C
+132 1 4 0.1 C
+
+# =============================================================================
+# 8.4 Complex Pattern Predicates
+# =============================================================================
+
+# Test 8.4.1: Moderate price range pattern
+# CASE_ID: TCX-DEFMEA-DEFINE-PATTERNS-004
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_price_range
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_extendedprice) - MIN(l_extendedprice) AS m_price_range
+    ONE ROW PER MATCH
+    PATTERN (LOW MID+ HIGH)
+    DEFINE
+        LOW AS l_extendedprice < 30000,
+        MID AS l_extendedprice BETWEEN 30000 AND 60000,
+        HIGH AS l_extendedprice > 40000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+71 2 3 56960.7
+134 1 4 44047.68
+164 2 4 33186.89
+192 4 3 55326.53
+224 1 3 51421.9
+226 1 4 51413.14
+289 2 3 56064.06
+326 4 3 51502.76
+354 1 3 54592.14
+356 1 5 54222.75
+
+# Test 8.4.2: Multiple symbols with different conditions
+# CASE_ID: TCX-DEFMEA-DEFINE-PATTERNS-005
+
+query IIIRT
+SELECT m_orderkey, m_first_line, m_count, m_price_movement, m_pattern
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        LAST(l_extendedprice) - FIRST(l_extendedprice) AS m_price_movement,
+        CLASSIFIER() AS m_pattern
+    ONE ROW PER MATCH
+    PATTERN (LOW+ MED+ HIGH+)
+    DEFINE
+        LOW AS l_extendedprice < 30000,
+        MED AS l_extendedprice BETWEEN 30000 AND 60000,
+        HIGH AS l_extendedprice > 60000
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+71 2 3 56960.7 HIGH
+134 1 4 44047.68 HIGH
+224 1 3 51421.9 HIGH
+289 2 3 56064.06 HIGH
+326 4 4 53404.54 HIGH
+354 1 3 54592.14 HIGH
+358 4 4 49882.95 HIGH
+420 1 3 57391.15 HIGH
+612 1 3 67811.09 HIGH
+614 4 3 41488.7 HIGH
+
+# Test 8.4.3: Quantity growth pattern
+# CASE_ID: TCX-DEFMEA-DEFINE-PATTERNS-006
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_qty_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        LAST(l_quantity) - FIRST(l_quantity) AS m_qty_change
+    ONE ROW PER MATCH
+    PATTERN (LOW MED+ HIGH)
+    DEFINE
+        LOW AS l_quantity > 10 AND l_quantity < 20,
+        MED AS l_quantity BETWEEN 20 AND 35,
+        HIGH AS l_quantity > 35
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+5 1 3 35
+224 1 3 25
+354 1 3 36
+358 5 3 27
+614 4 3 34
+710 5 3 34
+896 4 3 33
+995 1 3 30
+1095 3 3 27
+1122 5 3 23
+
+# Test 8.4.4: Complex boolean logic
+# CASE_ID: TCX-DEFMEA-DEFINE-PATTERNS-007
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_max_value
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_extendedprice * (1 - l_discount)) AS m_max_value
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS (l_quantity > 25 AND l_discount < 0.05) OR
+             (l_quantity BETWEEN 15 AND 25 AND l_discount BETWEEN 0.05 AND 0.08) OR
+             (l_quantity < 15 AND l_discount > 0.08)
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 3 1 11070.936
+2 1 1 36596.28
+3 5 1 46578.4704
+4 1 1 51852.708
+7 4 1 41626.2308
+32 2 3 59018.8928
+33 2 1 47246.976
+34 2 1 36348.8136
+35 4 1 41191.975
+35 6 1 32817.428
+
+# Test 8.4.5: Price momentum pattern
+# CASE_ID: TCX-DEFMEA-DEFINE-PATTERNS-008
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_momentum
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        LAST(l_extendedprice) - FIRST(l_extendedprice) AS m_momentum
+    ONE ROW PER MATCH
+    PATTERN (LOW MID+ HIGH)
+    DEFINE
+        LOW AS l_extendedprice < 25000,
+        MID AS l_extendedprice BETWEEN 25000 AND 50000,
+        HIGH AS l_extendedprice > 50000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+5 1 3 49012.3
+192 4 3 55326.53
+224 1 3 51421.9
+289 2 3 56064.06
+326 4 3 51502.76
+354 1 3 54592.14
+356 1 4 54222.75
+358 5 3 56516.31
+420 1 3 57391.15
+450 2 3 53722.1

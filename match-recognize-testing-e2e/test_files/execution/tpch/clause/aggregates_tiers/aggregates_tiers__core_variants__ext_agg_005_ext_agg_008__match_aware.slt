@@ -1,0 +1,80 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-AGG-008
+# TPCH clause 09: bounded COUNT and SUM predicates in DEFINE.
+query TIIRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    run_len,
+    sum_discount,
+    avg_tax,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        run_len,
+        sum_discount,
+        avg_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(A.*) AS run_len,
+            SUM(A.l_discount) AS sum_discount,
+            AVG(A.l_tax) AS avg_tax,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS COUNT(A.*) <= 5 AND SUM(A.l_discount) <= 0.30
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 59909 5 0.12 0.046 1853
+MAIL 59845 5 0.25 0.052 1852
+MAIL 59841 5 0.22 0.06 1851
+TRUCK 60000 1 0.04 0.08 1851
+MAIL 59813 5 0.24 0.032 1850
+TRUCK 59973 5 0.12 0.058 1850
+MAIL 59777 4 0.22 0.03 1849
+TRUCK 59969 5 0.3 0.032 1849
+MAIL 59744 5 0.26 0.024 1848
+TRUCK 59937 5 0.23 0.038 1848
+MAIL 59687 5 0.22 0.048 1847
+TRUCK 59875 5 0.2 0.04 1847
+MAIL 59683 5 0.2 0.048 1846
+TRUCK 59845 5 0.18 0.028 1846
+MAIL 59651 5 0.12 0.04 1845
+REG AIR 59975 1 0.06 0.06 1845
+TRUCK 59841 5 0.11 0.048 1845
+MAIL 59622 5 0.22 0.048 1844
+REG AIR 59969 4 0.25 0.0625 1844
+TRUCK 59812 5 0.29 0.016 1844

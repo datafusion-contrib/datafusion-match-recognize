@@ -1,0 +1,378 @@
+# CASE_ID: TPCDS-MEAS-001
+# TPC-DS clause 05: catalog sale-to-ship lag measure.
+query TIIII
+WITH catalog_events AS (
+    SELECT
+        cs.cs_order_number AS order_no,
+        cs.cs_item_sk AS item_sk,
+        cs.cs_sold_date_sk AS event_date_sk,
+        0 AS event_rank,
+        'SOLD' AS event_type,
+        cs.cs_sold_date_sk AS sold_date_sk,
+        cs.cs_ship_date_sk AS ship_date_sk,
+        COALESCE(cp.cp_department, 'missing') AS department
+    FROM catalog_sales cs
+    LEFT JOIN catalog_page cp ON cs.cs_catalog_page_sk = cp.cp_catalog_page_sk
+    WHERE cs.cs_order_number BETWEEN 1 AND 2000
+      AND cs.cs_sold_date_sk IS NOT NULL
+      AND cs.cs_ship_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        cs.cs_order_number AS order_no,
+        cs.cs_item_sk AS item_sk,
+        cs.cs_ship_date_sk AS event_date_sk,
+        1 AS event_rank,
+        'SHIPPED' AS event_type,
+        cs.cs_sold_date_sk AS sold_date_sk,
+        cs.cs_ship_date_sk AS ship_date_sk,
+        COALESCE(cp.cp_department, 'missing') AS department
+    FROM catalog_sales cs
+    LEFT JOIN catalog_page cp ON cs.cs_catalog_page_sk = cp.cp_catalog_page_sk
+    WHERE cs.cs_order_number BETWEEN 1 AND 2000
+      AND cs.cs_sold_date_sk IS NOT NULL
+      AND cs.cs_ship_date_sk IS NOT NULL
+)
+SELECT
+    matched_department,
+    matched_order_no,
+    matched_item_sk,
+    matched_sold_date_sk,
+    ship_lag_days
+FROM catalog_events
+MATCH_RECOGNIZE (
+    PARTITION BY order_no, item_sk
+    ORDER BY event_date_sk, event_rank
+    MEASURES
+        FIRST(SOLD.department) AS matched_department,
+        FIRST(SOLD.order_no) AS matched_order_no,
+        FIRST(SOLD.item_sk) AS matched_item_sk,
+        FIRST(SOLD.sold_date_sk) AS matched_sold_date_sk,
+        FIRST(SHIPPED.ship_date_sk) - FIRST(SOLD.sold_date_sk) AS ship_lag_days
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SOLD SHIPPED)
+    DEFINE
+        SOLD AS event_type = 'SOLD',
+        SHIPPED AS event_type = 'SHIPPED'
+)
+ORDER BY matched_order_no, matched_item_sk
+LIMIT 20;
+----
+DEPARTMENT 1 6020 2450815 31
+DEPARTMENT 1 6200 2450815 36
+DEPARTMENT 1 16198 2450815 53
+DEPARTMENT 1 16930 2450815 71
+DEPARTMENT 2 6230 2450815 77
+DEPARTMENT 2 6235 2450815 10
+DEPARTMENT 2 6295 2450815 80
+DEPARTMENT 2 8707 2450815 22
+DEPARTMENT 2 8770 2450815 16
+DEPARTMENT 2 9248 2450815 75
+DEPARTMENT 2 12248 2450815 53
+DEPARTMENT 2 13831 2450815 89
+DEPARTMENT 2 13858 2450815 24
+DEPARTMENT 2 14458 2450815 47
+DEPARTMENT 2 15668 2450815 34
+DEPARTMENT 2 15992 2450815 74
+DEPARTMENT 2 17368 2450815 7
+DEPARTMENT 2 17671 2450815 19
+DEPARTMENT 3 512 2450815 31
+DEPARTMENT 3 1358 2450815 78
+
+# CASE_ID: TPCDS-MEAS-002
+# TPC-DS clause 05: web margin measure using net paid and wholesale cost.
+query TIIIR
+WITH web_sales_bounded AS (
+    SELECT
+        ws.ws_order_number,
+        ws.ws_item_sk,
+        ws.ws_net_paid,
+        ws.ws_ext_wholesale_cost,
+        COALESCE(wp.wp_type, 'missing') AS web_page_type
+    FROM web_sales ws
+    LEFT JOIN web_page wp ON ws.ws_web_page_sk = wp.wp_web_page_sk
+    WHERE ws.ws_order_number BETWEEN 1 AND 1000
+      AND ws.ws_net_paid IS NOT NULL
+      AND ws.ws_ext_wholesale_cost IS NOT NULL
+)
+SELECT
+    matched_web_page_type,
+    order_no,
+    item_sk,
+    paid_rows,
+    margin_amount
+FROM web_sales_bounded
+MATCH_RECOGNIZE (
+    PARTITION BY web_page_type
+    ORDER BY ws_order_number, ws_item_sk
+    MEASURES
+        FIRST(PAID.web_page_type) AS matched_web_page_type,
+        FIRST(PAID.ws_order_number) AS order_no,
+        FIRST(PAID.ws_item_sk) AS item_sk,
+        COUNT(PAID.*) AS paid_rows,
+        SUM(PAID.ws_net_paid - PAID.ws_ext_wholesale_cost) AS margin_amount
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (PAID{2})
+    DEFINE
+        PAID AS ws_net_paid IS NOT NULL AND ws_ext_wholesale_cost IS NOT NULL
+)
+ORDER BY paid_rows DESC, matched_web_page_type, order_no, item_sk
+LIMIT 20;
+----
+ad 1 4591 2 620.63
+ad 1 7286 2 -1906.24
+ad 2 9559 2 -3448.2
+ad 2 12453 2 420.51
+ad 2 13831 2 154.12
+ad 3 1874 2 -299.53
+ad 3 5324 2 -7.52
+ad 3 8281 2 -506.52
+ad 3 12475 2 2518.74
+ad 3 12782 2 11696.47
+ad 3 12977 2 8623.87
+ad 4 520 2 -664.65
+ad 4 997 2 -818.03
+ad 4 7636 2 -1997.03
+ad 5 3175 2 -2944.53
+ad 5 6215 2 -745.32
+ad 6 4879 2 -3726.5
+ad 6 7712 2 -5067.76
+ad 6 11413 2 -6790.7
+ad 6 13015 2 -5837.4
+
+# CASE_ID: TPCDS-MEAS-003
+# TPC-DS clause 05: first store state and tax percent, and first and last day names.
+# The first four tickets provide matches that start and end on different days.
+query TTTIR
+WITH store_day_sales AS (
+    SELECT
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        s.s_state,
+        s.s_tax_precentage,
+        d.d_day_name,
+        ss.ss_net_paid
+    FROM store_sales ss
+    JOIN store s ON ss.ss_store_sk = s.s_store_sk
+    JOIN date_dim d ON ss.ss_sold_date_sk = d.d_date_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 4
+      AND s.s_state IS NOT NULL
+      AND d.d_day_name IS NOT NULL
+)
+SELECT DISTINCT
+    first_state,
+    first_day_name,
+    last_day_name,
+    paid_rows,
+    tax_percent
+FROM store_day_sales
+MATCH_RECOGNIZE (
+    PARTITION BY s_state
+    ORDER BY ss_ticket_number, ss_item_sk
+    MEASURES
+        FIRST(PAID.s_state) AS first_state,
+        FIRST(PAID.d_day_name) AS first_day_name,
+        LAST(PAID.d_day_name) AS last_day_name,
+        COUNT(PAID.*) AS paid_rows,
+        FIRST(PAID.s_tax_precentage) AS tax_percent
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (PAID{3})
+    DEFINE
+        PAID AS ss_net_paid IS NOT NULL
+)
+WHERE first_day_name <> last_day_name
+ORDER BY first_state, first_day_name, last_day_name, tax_percent;
+----
+TN Monday Saturday 3 0.06
+TN Saturday Sunday 3 0.06
+TN Sunday Thursday 3 0.03
+
+# CASE_ID: TPCDS-MEAS-004
+# TPC-DS clause 05: demographic labels from customer demographic joins.
+query TTTII
+WITH demo_sales AS (
+    SELECT
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        cd.cd_gender,
+        cd.cd_marital_status,
+        hd.hd_buy_potential,
+        ss.ss_net_paid
+    FROM store_sales ss
+    LEFT JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk
+    LEFT JOIN customer_demographics cd ON c.c_current_cdemo_sk = cd.cd_demo_sk
+    LEFT JOIN household_demographics hd ON c.c_current_hdemo_sk = hd.hd_demo_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 1000
+)
+SELECT
+    gender,
+    marital_status,
+    buy_potential,
+    first_ticket,
+    demo_rows
+FROM demo_sales
+MATCH_RECOGNIZE (
+    PARTITION BY cd_gender, cd_marital_status, hd_buy_potential
+    ORDER BY ss_ticket_number, ss_item_sk
+    MEASURES
+        FIRST(DEMO.cd_gender) AS gender,
+        FIRST(DEMO.cd_marital_status) AS marital_status,
+        FIRST(DEMO.hd_buy_potential) AS buy_potential,
+        FIRST(DEMO.ss_ticket_number) AS first_ticket,
+        COUNT(DEMO.*) AS demo_rows
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (DEMO{2})
+    DEFINE
+        DEMO AS cd_gender IS NOT NULL
+            AND cd_marital_status IS NOT NULL
+            AND hd_buy_potential IS NOT NULL
+            AND ss_net_paid IS NOT NULL
+)
+ORDER BY demo_rows DESC, gender, marital_status, buy_potential, first_ticket
+LIMIT 20;
+----
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 1 2
+F D 0-500 32 2
+F D 0-500 32 2
+F D 0-500 32 2
+F D 0-500 32 2
+F D 0-500 32 2
+F D 0-500 32 2
+
+# CASE_ID: TPCDS-MEAS-005
+# TPC-DS clause 05: COALESCE over nullable return amounts grouped by reason.
+query TRRI
+WITH return_reason AS (
+    SELECT
+        sr.sr_ticket_number,
+        sr.sr_item_sk,
+        COALESCE(r.r_reason_desc, 'missing') AS reason_desc,
+        sr.sr_return_amt,
+        sr.sr_net_loss
+    FROM store_returns sr
+    LEFT JOIN reason r ON sr.sr_reason_sk = r.r_reason_sk
+    WHERE sr.sr_ticket_number BETWEEN 1 AND 1000
+)
+SELECT
+    matched_reason_desc,
+    total_return_amt,
+    total_net_loss,
+    return_rows
+FROM return_reason
+MATCH_RECOGNIZE (
+    PARTITION BY reason_desc
+    ORDER BY sr_ticket_number, sr_item_sk
+    MEASURES
+        FIRST(RETURNED.reason_desc) AS matched_reason_desc,
+        SUM(COALESCE(RETURNED.sr_return_amt, 0)) AS total_return_amt,
+        SUM(COALESCE(RETURNED.sr_net_loss, 0)) AS total_net_loss,
+        COUNT(RETURNED.*) AS return_rows
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (RETURNED{2})
+    DEFINE
+        RETURNED AS sr_return_amt IS NULL OR sr_net_loss IS NULL OR sr_return_amt >= 0
+)
+ORDER BY return_rows DESC, matched_reason_desc, total_return_amt, total_net_loss
+LIMIT 20;
+----
+Did not fit 678.6 393.92 2
+Did not fit 971.95 641.39 2
+Did not fit 994.85 380.28 2
+Did not fit 1708.62 1183.8 2
+Did not fit 2738.07 1818.08 2
+Did not fit 2958.14 1593.72 2
+Did not fit 6586.52 3491.16 2
+Did not fit 6793.97 2177.71 2
+Did not fit 11330.87 4706.35 2
+Did not get it on time 368.72 253.79 2
+Did not get it on time 544.88 482.13 2
+Did not get it on time 693.87 471.07 2
+Did not get it on time 947.4 909.01 2
+Did not get it on time 1028.68 741.19 2
+Did not get it on time 1047.32 551.43 2
+Did not get it on time 1067.78 517.08 2
+Did not get it on time 1071.02 692.69 2
+Did not get it on time 1071.77 695.68 2
+Did not get it on time 1846.86 540.17 2
+Did not like the color 344.09 2657.2 2
+
+# CASE_ID: TPCDS-MEAS-006
+# TPC-DS clause 05: inventory min/max quantity by warehouse state.
+query TIIIII
+WITH inv AS (
+    SELECT
+        i.inv_item_sk,
+        i.inv_warehouse_sk,
+        i.inv_date_sk,
+        i.inv_quantity_on_hand,
+        w.w_state AS warehouse_state
+    FROM inventory i
+    JOIN warehouse w ON i.inv_warehouse_sk = w.w_warehouse_sk
+    WHERE i.inv_item_sk BETWEEN 1 AND 40
+      AND i.inv_warehouse_sk BETWEEN 1 AND 6
+      AND i.inv_date_sk BETWEEN 2450815 AND 2451100
+)
+SELECT
+    matched_warehouse_state,
+    item_sk,
+    warehouse_sk,
+    min_quantity,
+    max_quantity,
+    stock_rows
+FROM inv
+MATCH_RECOGNIZE (
+    PARTITION BY warehouse_state, inv_item_sk, inv_warehouse_sk
+    ORDER BY inv_date_sk
+    MEASURES
+        FIRST(STOCKED.warehouse_state) AS matched_warehouse_state,
+        FIRST(STOCKED.inv_item_sk) AS item_sk,
+        FIRST(STOCKED.inv_warehouse_sk) AS warehouse_sk,
+        MIN(STOCKED.inv_quantity_on_hand) AS min_quantity,
+        MAX(STOCKED.inv_quantity_on_hand) AS max_quantity,
+        COUNT(STOCKED.*) AS stock_rows
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (STOCKED{3,})
+    DEFINE
+        STOCKED AS inv_quantity_on_hand IS NOT NULL
+)
+ORDER BY stock_rows DESC, matched_warehouse_state, item_sk, warehouse_sk
+LIMIT 20;
+----
+TN 1 1 63 995 41
+TN 2 2 4 996 41
+TN 4 3 10 981 41
+TN 8 5 0 967 41
+TN 13 4 4 982 41
+TN 14 1 7 977 41
+TN 19 2 56 986 41
+TN 26 5 0 988 41
+TN 34 5 7 983 41
+TN 40 2 14 955 41
+TN 1 1 63 995 40
+TN 1 3 36 937 40
+TN 2 2 4 996 40
+TN 4 3 10 981 40
+TN 8 5 0 967 40
+TN 13 4 4 982 40
+TN 14 1 7 977 40
+TN 19 2 56 986 40
+TN 26 5 0 988 40
+TN 34 5 7 983 40

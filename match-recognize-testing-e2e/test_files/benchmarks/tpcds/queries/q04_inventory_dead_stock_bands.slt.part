@@ -1,0 +1,43 @@
+# Q04: Inventory dead-stock stagnation bands with running MAX - MIN range check
+# CASE_ID: BM-TPCDS-Q04
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-inventory
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: inventory | inv_warehouse_sk, inv_item_sk; inv_date_sk ASC
+
+query IIIII
+WITH inv AS (
+    SELECT inv_warehouse_sk, inv_item_sk, inv_date_sk, inv_quantity_on_hand AS qty
+    FROM inventory
+),
+matches AS (
+    SELECT inv_warehouse_sk, run_len, band_width
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_warehouse_sk, inv_item_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            COUNT(*) AS run_len,
+            MAX(STABLE.qty) - MIN(STABLE.qty) AS band_width
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (STABLE{4,})
+        DEFINE
+            STABLE AS qty IS NOT NULL AND MAX(STABLE.qty) - MIN(STABLE.qty) <= 40
+    )
+)
+SELECT
+    inv_warehouse_sk,
+    COUNT(*) AS match_cnt,
+    SUM(run_len) AS total_rows,
+    MAX(run_len) AS max_run,
+    SUM(band_width) AS sum_width
+FROM matches
+GROUP BY inv_warehouse_sk
+ORDER BY inv_warehouse_sk
+----
+1 445 1802 5 13630
+2 462 1871 6 14509
+3 505 2046 6 15570
+4 446 1801 5 13252
+5 443 1793 6 13442

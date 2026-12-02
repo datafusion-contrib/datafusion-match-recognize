@@ -1,0 +1,336 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-PAT-007
+# TPCH clause 03: concatenation pattern START UP+ DOWN.
+query IIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT up_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(UP.*) AS up_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    SUM(up_rows) AS total_up_rows,
+    MIN(up_rows) AS shortest_up_run,
+    MAX(up_rows) AS longest_up_run,
+    COUNT(*) FILTER (WHERE (up_rows >= 1) IS NOT TRUE) AS invalid_matches
+FROM mr;
+----
+1197 1900 1 6 0
+
+# CASE_ID: EXT-PAT-008
+# TPCH clause 03: alternation pattern HIGH | MID.
+query TI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls
+        ONE ROW PER MATCH
+        PATTERN (HIGH | MID)
+        DEFINE
+            HIGH AS l_discount >= 0.07,
+            MID AS l_discount >= 0.03 AND l_discount < 0.07
+    )
+)
+SELECT cls, COUNT(*) AS match_count
+FROM mr
+GROUP BY cls
+ORDER BY cls;
+----
+HIGH 3135
+MID 3194
+
+# CASE_ID: EXT-PAT-009
+# TPCH clause 03: bounded quantifier pattern A{4,6}.
+query II
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{4,6})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+)
+SELECT run_len, COUNT(*) AS match_count
+FROM mr
+GROUP BY run_len
+ORDER BY run_len;
+----
+4 387
+5 305
+6 1341
+
+# CASE_ID: EXT-PAT-010
+# TPCH clause 03: anchored start pattern ^ A B.
+# The anchor permits exactly one match in each of AIR, FOB and MAIL.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'FOB', 'MAIL')
+),
+mr AS (
+    SELECT run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (^ A B)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 3
+         AND SUM(CASE WHEN run_len = 2 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-PAT-011
+# TPCH clause 03: exclusion pattern A ({- B -}+) C.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_quantity
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+),
+mr AS (
+    SELECT
+        excluded_rows,
+        total_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(B.*) AS excluded_rows,
+            COUNT(*) AS total_rows
+        ONE ROW PER MATCH
+        PATTERN (A ({- B -}+) C)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0,
+            C AS l_quantity > 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN excluded_rows > 0 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN total_rows = excluded_rows + 2 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-PAT-012
+# TPCH clause 03: permutation pattern PERMUTE(A, B, C).
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+),
+mr AS (
+    SELECT run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (PERMUTE(A, B, C))
+        DEFINE
+            A AS (l_linenumber % 3) = 1,
+            B AS (l_linenumber % 3) = 2,
+            C AS (l_linenumber % 3) = 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len = 3 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-PAT-013
+# TPCH clause 03: concatenation pattern A B C with symbol-qualified row counts.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        a_rows,
+        b_rows,
+        c_rows,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS a_rows,
+            COUNT(B.*) AS b_rows,
+            COUNT(C.*) AS c_rows,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A B C)
+        DEFINE
+            A AS (l_linenumber % 3) = 1,
+            B AS (l_linenumber % 3) = 2,
+            C AS (l_linenumber % 3) = 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN a_rows = 1 AND b_rows = 1 AND c_rows = 1 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN run_len = 3 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-PAT-014
+# TPCH clause 03: alternation pattern A B | C D keeps fixed match width.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A B | C D)
+        DEFINE
+            A AS l_discount >= 0.07,
+            B AS l_discount >= 0.03,
+            C AS l_discount < 0.07,
+            D AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len = 2 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1

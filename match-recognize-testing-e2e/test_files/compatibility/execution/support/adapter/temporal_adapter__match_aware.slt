@@ -1,0 +1,17 @@
+# TPC_DATASET: none
+# CASE_ID: SHARED-ADAPTER-MATCH-AWARE
+
+include temporal_adapter.slt
+
+query I
+WITH input(ts, v) AS (VALUES
+    (TIMESTAMP '2024-01-01 00:00:00', 2),
+    (TIMESTAMP '2024-01-01 00:00:01', 3),
+    (TIMESTAMP '2024-01-01 00:00:02', 7))
+SELECT n FROM input MATCH_RECOGNIZE (
+    ORDER BY ts MEASURES COUNT(*) AS n
+    ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+ B) DEFINE A AS SUM(A.v) <= 5, B AS v >= 5
+);
+----
+3

@@ -1,0 +1,45 @@
+# Q07: Classic SQL:2016 shipment interval coalescing (NEXT(s) <= MAX(e))
+# CASE_ID: BM-TPCDS-Q07
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-motifs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: web_sales | ws_bill_customer_sk; ws_sold_date_sk ASC, ws_ship_date_sk ASC, ws_order_number ASC, ws_item_sk ASC
+
+query IIII
+WITH spans AS (
+    SELECT
+        ws_bill_customer_sk AS cust_sk,
+        ws_sold_date_sk AS s,
+        ws_ship_date_sk AS e,
+        ws_order_number AS ord,
+        ws_item_sk AS item_sk
+    FROM web_sales
+    WHERE ws_bill_customer_sk IS NOT NULL
+        AND ws_sold_date_sk IS NOT NULL
+        AND ws_ship_date_sk IS NOT NULL
+),
+merged AS (
+    SELECT cust_sk, span_s, span_e, merged_cnt
+    FROM spans
+    MATCH_RECOGNIZE (
+        PARTITION BY cust_sk
+        ORDER BY s, e, ord, item_sk
+        MEASURES
+            FIRST(s) AS span_s,
+            MAX(e) AS span_e,
+            COUNT(*) AS merged_cnt
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (MERGED* LAST_SPAN)
+        DEFINE
+            MERGED AS NEXT(s) <= MAX(e)
+    )
+)
+SELECT
+    COUNT(*) AS coalesced_spans,
+    SUM(merged_cnt) AS total_input_rows,
+    MAX(merged_cnt) AS max_merged,
+    MAX(span_e - span_s) AS max_span_days
+FROM merged
+----
+57716 719065 51 341

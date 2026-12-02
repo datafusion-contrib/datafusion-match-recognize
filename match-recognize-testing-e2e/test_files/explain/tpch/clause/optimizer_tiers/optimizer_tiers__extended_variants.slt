@@ -1,0 +1,123 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: XPT-OPT-006
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+# A and B use static evaluation with discount and tax constraints.
+query TT
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_tax,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    stop_orderkey,
+    run_rows,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(B.l_orderkey) AS stop_orderkey,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS l_discount >= 0.02 AND l_tax <= 0.06,
+        B AS l_discount < 0.02
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+logical_plan
+01)Sort: match_no DESC NULLS FIRST, ship_mode ASC NULLS LAST, start_orderkey ASC NULLS LAST, fetch=20
+02)--Projection: __mr_count_summary_0 AS ship_mode, __mr_count_summary_1 AS start_orderkey, __mr_count_summary_2 AS stop_orderkey, __mr_count_summary_3 AS run_rows, __mr_match_number AS match_no
+03)----MatchRecognize: partition_by=[li.l_shipmode] order_by=[li.l_orderkey ASC NULLS LAST, li.l_linenumber ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+ B] symbols=[A,B] rows_per_match=[ONE ROW PER MATCH] defines=[A: li.l_discount >= Float64(0.02) AND li.l_tax <= Float64(0.06), B: li.l_discount < Float64(0.02)] selected_summaries=[__mr_count_summary_0: first_value(li.l_shipmode) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: first_value(li.l_orderkey) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: first_value(li.l_orderkey) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_b) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_3: count(Int64(1)) FILTER (WHERE __mr_classifier_a)] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Utf8View?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64?,__mr_count_summary_3:Int64]]}
+04)------Projection: li.l_orderkey, li.l_linenumber, li.l_shipmode, li.l_discount >= Decimal128(0.02,15,2) AND li.l_tax <= Decimal128(0.06,15,2) AS __mr_symbol_a, li.l_discount < Decimal128(0.02,15,2) AS __mr_symbol_b
+05)--------SubqueryAlias: li
+06)----------Projection: lineitem.l_orderkey, lineitem.l_linenumber, lineitem.l_shipmode, lineitem.l_tax, lineitem.l_discount
+07)------------TableScan: lineitem projection=[l_orderkey, l_linenumber, l_discount, l_tax, l_shipmode]
+physical_plan
+01)SortPreservingMergeExec: [match_no@4 DESC, ship_mode@0 ASC NULLS LAST, start_orderkey@1 ASC NULLS LAST], fetch=20
+02)--ProjectionExec: expr=[__mr_count_summary_0@1 as ship_mode, __mr_count_summary_1@2 as start_orderkey, __mr_count_summary_2@3 as stop_orderkey, __mr_count_summary_3@4 as run_rows, __mr_match_number@0 as match_no]
+03)----SortExec: TopK(fetch=20), expr=[__mr_match_number@0 DESC, __mr_count_summary_0@1 ASC NULLS LAST, __mr_count_summary_1@2 ASC NULLS LAST], preserve_partitioning=[true]
+04)------MatchRecognizePatternExec: pattern=[A++ B], input_mode=HashGrouped, defines=[A: Static, B: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.l_shipmode):DirectEdge, __mr_count_summary_1=FIRST(A.l_orderkey):DirectEdge, __mr_count_summary_2=FIRST(B.l_orderkey):DirectEdge, __mr_count_summary_3=COUNT(A.*):DirectCount] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Utf8View?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64?,__mr_count_summary_3:Int64]]}
+05)--------HashGroupedOrderExec: partition=[l_shipmode@2], order=[l_orderkey@0 ASC NULLS LAST, l_linenumber@1 ASC NULLS LAST], emit=unordered, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+06)----------RepartitionExec: partitioning=Hash([l_shipmode@2], 4), input_partitions=4
+07)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:0..793367], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:793367..1586734], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:1586734..2380101], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:2380101..3173466]]}, projection=[l_orderkey, l_linenumber, l_shipmode, l_discount, l_tax], file_type=parquet
+
+# CASE_ID: XPT-OPT-009
+# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
+# A and B use static evaluation with a quantity constraint on A and tax constraints on both.
+query TT
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_quantity
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    stop_orderkey,
+    run_rows,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(B.l_orderkey) AS stop_orderkey,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS l_discount >= 0.02 AND l_tax <= 0.06 AND l_quantity >= 5,
+        B AS l_discount < 0.02 AND l_tax <= 0.08
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+logical_plan
+01)Sort: match_no DESC NULLS FIRST, ship_mode ASC NULLS LAST, start_orderkey ASC NULLS LAST, fetch=20
+02)--Projection: __mr_count_summary_0 AS ship_mode, __mr_count_summary_1 AS start_orderkey, __mr_count_summary_2 AS stop_orderkey, __mr_count_summary_3 AS run_rows, __mr_match_number AS match_no
+03)----MatchRecognize: partition_by=[li.l_shipmode] order_by=[li.l_orderkey ASC NULLS LAST, li.l_linenumber ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+ B] symbols=[A,B] rows_per_match=[ONE ROW PER MATCH] defines=[A: li.l_discount >= Float64(0.02) AND li.l_tax <= Float64(0.06) AND li.l_quantity >= Int64(5), B: li.l_discount < Float64(0.02) AND li.l_tax <= Float64(0.08)] selected_summaries=[__mr_count_summary_0: first_value(li.l_shipmode) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: first_value(li.l_orderkey) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: first_value(li.l_orderkey) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_b) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_3: count(Int64(1)) FILTER (WHERE __mr_classifier_a)] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Utf8View?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64?,__mr_count_summary_3:Int64]]}
+04)------Projection: li.l_orderkey, li.l_linenumber, li.l_shipmode, li.l_discount >= Decimal128(0.02,15,2) AND li.l_tax <= Decimal128(0.06,15,2) AND li.l_quantity >= Decimal128(5.00,15,2) AS __mr_symbol_a, li.l_discount < Decimal128(0.02,15,2) AND li.l_tax <= Decimal128(0.08,15,2) AS __mr_symbol_b
+05)--------SubqueryAlias: li
+06)----------Projection: lineitem.l_orderkey, lineitem.l_linenumber, lineitem.l_shipmode, lineitem.l_discount, lineitem.l_tax, lineitem.l_quantity
+07)------------TableScan: lineitem projection=[l_orderkey, l_linenumber, l_quantity, l_discount, l_tax, l_shipmode]
+physical_plan
+01)SortPreservingMergeExec: [match_no@4 DESC, ship_mode@0 ASC NULLS LAST, start_orderkey@1 ASC NULLS LAST], fetch=20
+02)--ProjectionExec: expr=[__mr_count_summary_0@1 as ship_mode, __mr_count_summary_1@2 as start_orderkey, __mr_count_summary_2@3 as stop_orderkey, __mr_count_summary_3@4 as run_rows, __mr_match_number@0 as match_no]
+03)----SortExec: TopK(fetch=20), expr=[__mr_match_number@0 DESC, __mr_count_summary_0@1 ASC NULLS LAST, __mr_count_summary_1@2 ASC NULLS LAST], preserve_partitioning=[true]
+04)------MatchRecognizePatternExec: pattern=[A++ B], input_mode=HashGrouped, defines=[A: Static, B: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.l_shipmode):DirectEdge, __mr_count_summary_1=FIRST(A.l_orderkey):DirectEdge, __mr_count_summary_2=FIRST(B.l_orderkey):DirectEdge, __mr_count_summary_3=COUNT(A.*):DirectCount] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Utf8View?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64?,__mr_count_summary_3:Int64]]}
+05)--------HashGroupedOrderExec: partition=[l_shipmode@2], order=[l_orderkey@0 ASC NULLS LAST, l_linenumber@1 ASC NULLS LAST], emit=unordered, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+06)----------RepartitionExec: partitioning=Hash([l_shipmode@2], 4), input_partitions=4
+07)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:0..793367], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:793367..1586734], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:1586734..2380101], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:2380101..3173466]]}, projection=[l_orderkey, l_linenumber, l_shipmode, l_discount, l_tax, l_quantity], file_type=parquet

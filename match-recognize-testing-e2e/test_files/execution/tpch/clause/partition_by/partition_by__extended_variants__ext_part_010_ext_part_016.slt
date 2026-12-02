@@ -1,0 +1,443 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-PART-010
+# TPCH clause 01: multi-key partitioning by ship mode and ship instruction.
+query TTII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipinstruct,
+        l_shipdate,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT l_shipmode, l_shipinstruct, run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode, l_shipinstruct
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+)
+SELECT l_shipmode, l_shipinstruct, run_len, COUNT(*) AS matches
+FROM mr
+GROUP BY l_shipmode, l_shipinstruct, run_len
+ORDER BY l_shipmode, l_shipinstruct, run_len;
+----
+AIR COLLECT COD 2 36
+AIR COLLECT COD 3 29
+AIR COLLECT COD 4 28
+AIR COLLECT COD 5 318
+AIR DELIVER IN PERSON 2 35
+AIR DELIVER IN PERSON 3 24
+AIR DELIVER IN PERSON 4 39
+AIR DELIVER IN PERSON 5 307
+AIR NONE 2 40
+AIR NONE 3 25
+AIR NONE 4 37
+AIR NONE 5 334
+AIR TAKE BACK RETURN 2 37
+AIR TAKE BACK RETURN 3 32
+AIR TAKE BACK RETURN 4 34
+AIR TAKE BACK RETURN 5 324
+MAIL COLLECT COD 2 48
+MAIL COLLECT COD 3 38
+MAIL COLLECT COD 4 30
+MAIL COLLECT COD 5 321
+MAIL DELIVER IN PERSON 2 36
+MAIL DELIVER IN PERSON 3 37
+MAIL DELIVER IN PERSON 4 37
+MAIL DELIVER IN PERSON 5 321
+MAIL NONE 2 29
+MAIL NONE 3 24
+MAIL NONE 4 31
+MAIL NONE 5 333
+MAIL TAKE BACK RETURN 2 46
+MAIL TAKE BACK RETURN 3 35
+MAIL TAKE BACK RETURN 4 34
+MAIL TAKE BACK RETURN 5 322
+TRUCK COLLECT COD 2 37
+TRUCK COLLECT COD 3 31
+TRUCK COLLECT COD 4 29
+TRUCK COLLECT COD 5 340
+TRUCK DELIVER IN PERSON 2 32
+TRUCK DELIVER IN PERSON 3 36
+TRUCK DELIVER IN PERSON 4 32
+TRUCK DELIVER IN PERSON 5 330
+TRUCK NONE 2 33
+TRUCK NONE 3 51
+TRUCK NONE 4 29
+TRUCK NONE 5 313
+TRUCK TAKE BACK RETURN 2 35
+TRUCK TAKE BACK RETURN 3 48
+TRUCK TAKE BACK RETURN 4 32
+TRUCK TAKE BACK RETURN 5 311
+
+# CASE_ID: EXT-PART-011
+# TPCH clause 01: partitioning by computed parity bucket from order key.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_tax
+    FROM lineitem
+),
+mr AS (
+    SELECT bucket, run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY CASE WHEN (l_orderkey % 2) = 0 THEN 'EVEN' ELSE 'ODD' END
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_orderkey) % 2 AS bucket,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{3,6})
+        DEFINE
+            A AS l_tax >= 0
+    )
+),
+actual AS (
+    SELECT bucket, COUNT(*) AS match_count, SUM(run_len) AS selected_rows,
+           BOOL_AND(run_len BETWEEN 3 AND 6) AS valid_lengths
+    FROM mr
+    GROUP BY bucket
+),
+sizes AS (
+    SELECT l_orderkey % 2 AS bucket, COUNT(*) AS n
+    FROM li
+    GROUP BY l_orderkey % 2
+),
+expected AS (
+    -- Greedy all-eligible runs consume six rows, then a remainder of at least three.
+    SELECT bucket,
+           n / 6 + CASE WHEN n % 6 >= 3 THEN 1 ELSE 0 END AS match_count,
+           n - CASE WHEN n % 6 < 3 THEN n % 6 ELSE 0 END AS selected_rows
+    FROM sizes
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN actual.match_count IS DISTINCT FROM expected.match_count
+                       OR actual.selected_rows IS DISTINCT FROM expected.selected_rows
+                       OR actual.valid_lengths IS DISTINCT FROM TRUE
+                      THEN 1 ELSE 0 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM actual FULL OUTER JOIN expected USING (bucket)
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-PART-012
+# TPCH clause 01: partitioning by return flag with quantity bucket expression.
+query TTII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_returnflag,
+        l_quantity,
+        l_discount
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        l_returnflag,
+        CASE WHEN first_quantity >= 30 THEN 'HI_QTY' ELSE 'LO_QTY' END AS quantity_band,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_returnflag, CASE WHEN l_quantity >= 30 THEN 'HI_QTY' ELSE 'LO_QTY' END
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_quantity) AS first_quantity,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.03
+    )
+)
+SELECT l_returnflag, quantity_band, run_len, COUNT(*) AS matches
+FROM mr
+GROUP BY l_returnflag, quantity_band, run_len
+ORDER BY l_returnflag, quantity_band, run_len;
+----
+A HI_QTY 2 329
+A HI_QTY 3 247
+A HI_QTY 4 675
+A LO_QTY 2 459
+A LO_QTY 3 336
+A LO_QTY 4 930
+N HI_QTY 2 683
+N HI_QTY 3 473
+N HI_QTY 4 1344
+N LO_QTY 2 921
+N LO_QTY 3 672
+N LO_QTY 4 1929
+R HI_QTY 2 352
+R HI_QTY 3 254
+R HI_QTY 4 643
+R LO_QTY 2 477
+R LO_QTY 3 335
+R LO_QTY 4 917
+
+# CASE_ID: EXT-PART-013
+# TPCH clause 01: partitioning by line status and discount band.
+query TTII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_linestatus,
+        l_discount,
+        l_tax
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        l_linestatus,
+        CASE WHEN first_discount >= 0.05 THEN 'HI_DISC' ELSE 'LO_DISC' END AS discount_band,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_linestatus, CASE WHEN l_discount >= 0.05 THEN 'HI_DISC' ELSE 'LO_DISC' END
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_discount) AS first_discount,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_tax >= 0.01
+    )
+)
+SELECT l_linestatus, discount_band, run_len, COUNT(*) AS matches
+FROM mr
+GROUP BY l_linestatus, discount_band, run_len
+ORDER BY l_linestatus, discount_band, run_len;
+----
+F HI_DISC 2 358
+F HI_DISC 3 335
+F HI_DISC 4 293
+F HI_DISC 5 2258
+F LO_DISC 2 287
+F LO_DISC 3 273
+F LO_DISC 4 225
+F LO_DISC 5 1917
+O HI_DISC 2 348
+O HI_DISC 3 293
+O HI_DISC 4 300
+O HI_DISC 5 2272
+O LO_DISC 2 301
+O LO_DISC 3 260
+O LO_DISC 4 217
+O LO_DISC 5 1935
+
+# CASE_ID: EXT-PART-014
+# TPCH clause 01: PREV finds nondecreasing discounts in ship-mode and modulo partitions.
+query TIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT l_shipmode, order_bucket, up_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode, (l_orderkey % 3)
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(START.l_orderkey) % 3 AS order_bucket,
+            COUNT(UP.*) AS up_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+)
+SELECT l_shipmode, order_bucket, up_rows, COUNT(*) AS matches
+FROM mr
+GROUP BY l_shipmode, order_bucket, up_rows
+ORDER BY l_shipmode, order_bucket, up_rows;
+----
+MAIL 0 1 227
+MAIL 0 2 106
+MAIL 0 3 39
+MAIL 0 4 11
+MAIL 0 5 3
+MAIL 0 6 2
+MAIL 1 1 223
+MAIL 1 2 94
+MAIL 1 3 34
+MAIL 1 4 9
+MAIL 1 5 2
+MAIL 2 1 231
+MAIL 2 2 113
+MAIL 2 3 42
+MAIL 2 4 16
+MAIL 2 5 1
+MAIL 2 6 1
+TRUCK 0 1 234
+TRUCK 0 2 114
+TRUCK 0 3 36
+TRUCK 0 4 11
+TRUCK 0 5 2
+TRUCK 0 6 1
+TRUCK 1 1 256
+TRUCK 1 2 114
+TRUCK 1 3 39
+TRUCK 1 4 7
+TRUCK 1 6 1
+TRUCK 1 7 1
+TRUCK 2 1 225
+TRUCK 2 2 107
+TRUCK 2 3 40
+TRUCK 2 4 14
+TRUCK 2 5 1
+TRUCK 2 6 1
+
+# CASE_ID: EXT-PART-015
+# TPCH clause 01: partitioning by early/late ship-date expression.
+# The cutoff falls inside an eligible run.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipdate,
+        l_discount
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        CASE WHEN first_shipdate <= DATE '1995-07-01' THEN 'EARLY' ELSE 'LATE' END AS ship_period,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY CASE WHEN l_shipdate <= DATE '1995-07-01' THEN 'EARLY' ELSE 'LATE' END
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipdate) AS first_shipdate,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,3})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+)
+SELECT ship_period, run_len, COUNT(*) AS matches
+FROM mr
+GROUP BY ship_period, run_len
+ORDER BY ship_period, run_len;
+----
+EARLY 2 1472
+EARLY 3 6723
+LATE 2 1405
+LATE 3 6584
+
+# CASE_ID: EXT-PART-016
+# TPCH clause 01: three-key partitioning by ship mode, line status, and tax band.
+query TTTII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_linestatus,
+        l_tax,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        l_linestatus,
+        CASE WHEN first_tax >= 0.05 THEN 'HI_TAX' ELSE 'LO_TAX' END AS tax_band,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode, l_linestatus, CASE WHEN l_tax >= 0.05 THEN 'HI_TAX' ELSE 'LO_TAX' END
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_tax) AS first_tax,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+)
+SELECT l_shipmode, l_linestatus, tax_band, run_len, COUNT(*) AS matches
+FROM mr
+GROUP BY l_shipmode, l_linestatus, tax_band, run_len
+ORDER BY l_shipmode, l_linestatus, tax_band, run_len;
+----
+AIR F HI_TAX 2 42
+AIR F HI_TAX 3 38
+AIR F HI_TAX 4 371
+AIR F LO_TAX 2 44
+AIR F LO_TAX 3 43
+AIR F LO_TAX 4 459
+AIR O HI_TAX 2 33
+AIR O HI_TAX 3 32
+AIR O HI_TAX 4 387
+AIR O LO_TAX 2 49
+AIR O LO_TAX 3 47
+AIR O LO_TAX 4 471
+MAIL F HI_TAX 2 38
+MAIL F HI_TAX 3 34
+MAIL F HI_TAX 4 396
+MAIL F LO_TAX 2 48
+MAIL F LO_TAX 3 44
+MAIL F LO_TAX 4 476
+MAIL O HI_TAX 2 43
+MAIL O HI_TAX 3 46
+MAIL O HI_TAX 4 373
+MAIL O LO_TAX 2 57
+MAIL O LO_TAX 3 48
+MAIL O LO_TAX 4 461
+TRUCK F HI_TAX 2 49
+TRUCK F HI_TAX 3 34
+TRUCK F HI_TAX 4 377
+TRUCK F LO_TAX 2 46
+TRUCK F LO_TAX 3 44
+TRUCK F LO_TAX 4 488
+TRUCK O HI_TAX 2 55
+TRUCK O HI_TAX 3 29
+TRUCK O HI_TAX 4 373
+TRUCK O LO_TAX 2 50
+TRUCK O LO_TAX 3 43
+TRUCK O LO_TAX 4 465

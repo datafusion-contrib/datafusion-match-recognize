@@ -1,0 +1,35 @@
+# CASE_ID: RW-ORD-007
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date,
+      region
+    MEASURES LEAD(price, 2, 0) AS lead_price_2
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LEAD not allowed in MEASURES. Use NEXT instead.
+
+# CASE_ID: RW-ORD-008
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date,
+      region DESC
+    MEASURES LAG(price, 3, 0) AS lag_price_3
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAG not allowed in MEASURES. Use PREV instead.

@@ -1,0 +1,28 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-META-061
+# Input PREV shares history across 'a' and 'A' and isolates 'b'.
+# The running COUNT then splits the three eligible rows into two matches.
+query TII
+WITH t(sensor,seq,val) AS (VALUES ('b',0,100),('a',1,10),('A',2,20),('a',3,30))
+SELECT "upper(t.sensor)", first_seq, n FROM t MATCH_RECOGNIZE (
+ PARTITION BY upper(sensor) ORDER BY seq
+ MEASURES FIRST(A.seq) AS first_seq, COUNT(*) AS n
+ ONE ROW PER MATCH PATTERN(A+)
+ DEFINE A AS upper(sensor)='A' AND COUNT(A.*)<=2
+     AND (PREV(val) IS NULL OR val=PREV(val)+10))
+ORDER BY first_seq;
+----
+A 1 2
+A 3 1

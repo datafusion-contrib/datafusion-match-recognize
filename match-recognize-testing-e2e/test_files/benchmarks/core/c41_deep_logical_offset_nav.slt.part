@@ -1,0 +1,47 @@
+# C41: Deep logical offsets LAST(A.p, 10) and FIRST(A.p, 5) in circular prev buffer
+# CASE_ID: BM-CORE-C41
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: nav-temporal-strings
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_returnflag, l_shipmode; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIRRR
+WITH l AS (
+    SELECT
+        l_returnflag,
+        l_shipmode,
+        l_shipdate,
+        l_orderkey,
+        l_linenumber,
+        CAST(l_quantity AS DOUBLE) AS qty,
+        CAST(l_extendedprice AS DOUBLE) AS p
+    FROM lineitem
+),
+matches AS (
+    SELECT a_cnt, first5, last10, b_p
+    FROM l
+    MATCH_RECOGNIZE (
+        PARTITION BY l_returnflag, l_shipmode
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.p) AS a_cnt,
+            FIRST(A.p, 5) AS first5,
+            LAST(A.p, 10) AS last10,
+            LAST(B.p) AS b_p
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A{12,25} B)
+        DEFINE
+            A AS qty >= 6.0 AND qty <= 46.0,
+            B AS p > LAST(A.p, 10) AND p >= FIRST(A.p, 5)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(a_cnt) AS tot_a,
+    ROUND(SUM(first5) / 1000.0, 2) AS sum_first5_k,
+    ROUND(SUM(last10) / 1000.0, 2) AS sum_last10_k,
+    ROUND(SUM(b_p) / 1000.0, 2) AS sum_b_k
+FROM matches
+----
+787 12671 25426.47 24335.83 47599.35

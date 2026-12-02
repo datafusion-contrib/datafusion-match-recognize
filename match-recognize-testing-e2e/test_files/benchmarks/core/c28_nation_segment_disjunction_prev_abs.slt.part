@@ -1,0 +1,56 @@
+# C28: Composite VARCHAR nation/segment partitions with disjunctions, LIKE, IN, and ABS(p - PREV(p))
+# CASE_ID: BM-CORE-C28
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: ordering-and-streams
+# BENCHMARK_TIER: portable
+
+query TIIR
+WITH ord AS (
+    SELECT
+        n.n_name,
+        c.c_mktsegment,
+        o.o_orderdate,
+        o.o_orderkey,
+        o.o_orderpriority,
+        o.o_orderstatus,
+        o.o_clerk,
+        CAST(o.o_totalprice AS DOUBLE) AS p
+    FROM orders o
+    JOIN customer c ON o.o_custkey = c.c_custkey
+    JOIN nation n ON c.c_nationkey = n.n_nationkey
+),
+matches AS (
+    SELECT c_mktsegment, high_cnt, sum_p
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY n_name, c_mktsegment
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            COUNT(HIGH_VAL.p) AS high_cnt,
+            SUM(HIGH_VAL.p) AS sum_p
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (URGENT_LOW HIGH_VAL+)
+        DEFINE
+            URGENT_LOW AS o_orderpriority IN ('1-URGENT', '2-HIGH')
+                AND (o_orderstatus = 'O' OR o_clerk LIKE '%000001%')
+                AND p < 120000.0,
+            HIGH_VAL AS o_orderpriority IN ('3-MEDIUM', '4-NOT SPECIFIED', '5-LOW')
+                AND p > 180000.0
+                AND ABS(p - PREV(p)) > 50000.0
+    )
+)
+SELECT
+    c_mktsegment,
+    COUNT(*) AS match_cnt,
+    SUM(high_cnt) AS total_high,
+    ROUND(SUM(sum_p), 2) AS tot_p
+FROM matches
+GROUP BY c_mktsegment
+ORDER BY c_mktsegment
+----
+AUTOMOBILE 56 67 16743806.44
+BUILDING 70 76 18906323.43
+FURNITURE 52 57 13982884.49
+HOUSEHOLD 60 65 15746651.7
+MACHINERY 48 54 13020815.36

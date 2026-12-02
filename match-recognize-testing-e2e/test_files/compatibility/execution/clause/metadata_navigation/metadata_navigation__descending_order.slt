@@ -1,0 +1,251 @@
+# =============================================================================
+# 6.7 Navigation Functions - Descending Output Order
+# Navigation on rows selected by descending output order
+# =============================================================================
+
+# Test 6.7.1: PREV on rows selected by descending output order
+# CASE_ID: TCX-META-DESCENDING-ORDER-001
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_price, m_prev_price, m_price_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_extendedprice AS m_curr_price,
+        PREV(l_extendedprice, 1) AS m_prev_price,
+        l_extendedprice - PREV(l_extendedprice, 1) AS m_price_change
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity > 20
+)
+ORDER BY 1 DESC, 2 DESC, 3 DESC, 4 DESC, 5 DESC
+LIMIT 15;
+----
+60000 6 78157.35 46052.98 32104.37
+60000 5 46052.98 33966.83 12086.15
+60000 4 33966.83 43112.25 -9145.42
+60000 3 43112.25 40131.32 2980.93
+60000 2 40131.32 53653.05 -13521.73
+60000 1 53653.05 NULL NULL
+59975 2 49299.84 8378.94 40920.9
+59974 1 52580.16 NULL NULL
+59973 7 42220.5 12227.88 29992.62
+59973 4 38077.44 21874.15 16203.29
+59973 3 21874.15 41085.45 -19211.3
+59973 2 41085.45 54078.09 -12992.64
+59973 1 54078.09 NULL NULL
+59972 2 49460.48 48014.68 1445.8
+59972 1 48014.68 NULL NULL
+
+# Test 6.7.2: NEXT on rows selected by descending output order
+# CASE_ID: TCX-META-DESCENDING-ORDER-002
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_qty, m_next_qty, m_future_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_curr_qty,
+        NEXT(l_quantity, 1) AS m_next_qty,
+        NEXT(l_quantity, 1) - l_quantity AS m_future_change
+    ALL ROWS PER MATCH
+    PATTERN (A{3,})
+    DEFINE
+        A AS l_quantity BETWEEN 15 AND 45
+)
+ORDER BY 1 DESC, 2 DESC, 3 DESC, 4 DESC, 5 DESC
+LIMIT 15;
+----
+60000 6 45 NULL NULL
+60000 5 31 45 14
+60000 4 29 31 2
+60000 3 45 29 -16
+60000 2 23 45 22
+60000 1 45 23 -22
+59973 4 37 10 -27
+59973 3 23 37 14
+59973 2 45 23 -22
+59973 1 33 45 12
+59971 4 43 8 -35
+59971 3 34 43 9
+59971 2 40 34 -6
+59942 6 35 NULL NULL
+59942 5 30 35 5
+
+# Test 6.7.3: FIRST and LAST on rows selected by descending output order
+# CASE_ID: TCX-META-DESCENDING-ORDER-003
+
+query IIIRR
+SELECT m_orderkey, m_curr_line, m_last_line, m_curr_price, m_last_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_curr_line,
+        LAST(l_linenumber) AS m_last_line,
+        l_extendedprice AS m_curr_price,
+        LAST(l_extendedprice) AS m_last_price
+    ALL ROWS PER MATCH
+    PATTERN (A{4,})
+    DEFINE
+        A AS l_tax BETWEEN 0.02 AND 0.08
+)
+ORDER BY 1 DESC, 2 DESC, 3 DESC, 4 DESC, 5 DESC
+LIMIT 15;
+----
+59973 5 5 18849.8 18849.8
+59973 4 4 38077.44 38077.44
+59973 3 3 21874.15 21874.15
+59973 2 2 41085.45 41085.45
+59971 7 7 39593.76 39593.76
+59971 6 6 35657.6 35657.6
+59971 5 5 13262 13262
+59971 4 4 51569.47 51569.47
+59971 3 3 51769.08 51769.08
+59971 2 2 36440.4 36440.4
+59971 1 1 12343.23 12343.23
+59969 6 6 32434.4 32434.4
+59969 5 5 47380.7 47380.7
+59969 4 4 24560.28 24560.28
+59969 3 3 24307.92 24307.92
+
+# Test 6.7.4: Combined navigation on rows selected by descending output order
+# CASE_ID: TCX-META-DESCENDING-ORDER-004
+
+query IIRRRRR
+SELECT m_orderkey, m_linenumber, m_first_price, m_prev_price, m_curr_price, m_next_price, m_last_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        FIRST(l_extendedprice) AS m_first_price,
+        PREV(l_extendedprice, 1) AS m_prev_price,
+        l_extendedprice AS m_curr_price,
+        NEXT(l_extendedprice, 1) AS m_next_price,
+        LAST(l_extendedprice) AS m_last_price
+    ALL ROWS PER MATCH
+    PATTERN (A{5,})
+    DEFINE
+        A AS l_quantity BETWEEN 20 AND 40
+)
+ORDER BY 1 DESC, 2 DESC, 3 DESC, 4 DESC, 5 DESC, 6 DESC, 7 DESC
+LIMIT 15;
+----
+59425 5 53913.12 47475.75 33081.62 NULL 33081.62
+59425 4 53913.12 38407.32 47475.75 33081.62 47475.75
+59425 3 53913.12 50033.2 38407.32 47475.75 38407.32
+59425 2 53913.12 53913.12 50033.2 38407.32 50033.2
+59425 1 53913.12 NULL 53913.12 50033.2 53913.12
+59332 6 35800.8 61638.94 48384.96 NULL 48384.96
+59332 5 35800.8 39677.32 61638.94 48384.96 61638.94
+59332 4 35800.8 49590.39 39677.32 61638.94 39677.32
+59332 3 35800.8 35800.8 49590.39 39677.32 49590.39
+59332 2 35800.8 23632.83 35800.8 49590.39 35800.8
+59331 5 48652.4 43035.9 40039.09 23951.2 40039.09
+59331 4 48652.4 38601.6 43035.9 40039.09 43035.9
+59331 3 48652.4 20413.47 38601.6 43035.9 38601.6
+59331 2 48652.4 48652.4 20413.47 38601.6 20413.47
+59331 1 48652.4 NULL 48652.4 20413.47 48652.4
+
+# Test 6.7.5: PREV offsets on rows selected by descending output order
+# CASE_ID: TCX-META-DESCENDING-ORDER-005
+
+query IIIRRRI
+SELECT m_orderkey, m_mn, m_linenumber, m_prev1_qty, m_prev2_qty, m_sum_qty, m_count
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        MATCH_NUMBER() AS m_mn,
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        PREV(l_quantity, 1) AS m_prev1_qty,
+        PREV(l_quantity, 2) AS m_prev2_qty,
+        SUM(l_quantity) AS m_sum_qty,
+        COUNT(*) AS m_count
+    ALL ROWS PER MATCH
+    PATTERN (A{4,})
+    DEFINE
+        A AS l_discount < 0.06
+)
+ORDER BY 1 DESC, 2 DESC, 3 DESC, 4 DESC, 5 DESC, 6 DESC, 7 DESC
+LIMIT 20;
+----
+60000 1 6 31 29 218 6
+60000 1 5 29 45 173 5
+60000 1 4 45 23 142 4
+60000 1 3 23 45 113 3
+60000 1 2 45 NULL 68 2
+60000 1 1 NULL NULL 45 1
+59875 1 5 23 2 72 5
+59875 1 4 2 13 71 4
+59875 1 3 13 33 48 3
+59875 1 2 33 NULL 46 2
+59875 1 1 NULL NULL 33 1
+59841 1 6 49 50 269 6
+59841 1 5 50 39 222 5
+59841 1 4 39 41 173 4
+59841 1 3 41 43 123 3
+59841 1 2 43 NULL 84 2
+59841 1 1 NULL NULL 43 1
+59814 1 7 10 40 70 4
+59814 1 6 40 10 60 3
+59814 1 5 10 10 50 2
+
+# Test 6.7.6: NEXT and aggregates on rows selected by descending output order
+# CASE_ID: TCX-META-DESCENDING-ORDER-006
+
+query IIIRRRRRR
+SELECT m_orderkey, m_mn, m_linenumber, m_prev_price, m_next_price, m_first_price, m_last_price, m_sum_price, m_avg_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        MATCH_NUMBER() AS m_mn,
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        PREV(l_extendedprice, 1) AS m_prev_price,
+        NEXT(l_extendedprice, 1) AS m_next_price,
+        FIRST(l_extendedprice) AS m_first_price,
+        LAST(l_extendedprice) AS m_last_price,
+        SUM(l_extendedprice) AS m_sum_price,
+        AVG(l_extendedprice) AS m_avg_price
+    ALL ROWS PER MATCH
+    PATTERN (A{3,})
+    DEFINE
+        A AS l_discount < 0.08
+)
+ORDER BY 1 DESC, 2 DESC, 3 DESC, 4 DESC, 5 DESC, 6 DESC, 7 DESC, 8 DESC, 9 DESC
+LIMIT 15;
+----
+60000 1 6 46052.98 NULL 53653.05 78157.35 295073.78 49178.96
+60000 1 5 33966.83 78157.35 53653.05 46052.98 216916.43 43383.29
+60000 1 4 43112.25 46052.98 53653.05 33966.83 170863.45 42715.86
+60000 1 3 40131.32 33966.83 53653.05 43112.25 136896.62 45632.21
+60000 1 2 53653.05 43112.25 53653.05 40131.32 93784.37 46892.18
+60000 1 1 NULL 40131.32 53653.05 53653.05 53653.05 53653.05
+59973 1 7 12227.88 NULL 54078.09 42220.5 228413.31 32630.47
+59973 1 6 18849.8 42220.5 54078.09 12227.88 186192.81 31032.14
+59973 1 5 38077.44 12227.88 54078.09 18849.8 173964.93 34792.99
+59973 1 4 21874.15 18849.8 54078.09 38077.44 155115.13 38778.78
+59973 1 3 41085.45 38077.44 54078.09 21874.15 117037.69 39012.56
+59973 1 2 54078.09 21874.15 54078.09 41085.45 95163.54 47581.77
+59973 1 1 NULL 41085.45 54078.09 54078.09 54078.09 54078.09
+59971 1 6 13262 39593.76 12343.23 35657.6 201041.78 33506.96
+59971 1 5 51569.47 35657.6 12343.23 13262 165384.18 33076.84

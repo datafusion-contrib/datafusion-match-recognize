@@ -1,0 +1,530 @@
+// Licensed under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//! Recover the current source input without moving row-changing boundaries.
+
+use super::*;
+use crate::core::{MatchMetadataColumn, classifier_bits_col_name, symbol_col_name};
+use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::{ExprSchemable, Operator, Projection, Volatility, lit};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
+
+/// Derive the input relation to use when exporting a matcher node.
+///
+/// This removes identity projections and generated windows used to prepare
+/// matching. Filters and other source operators remain in their current place.
+/// Custom producers must export this relation alongside the detail returned by
+/// [`encode_match_recognize_detail`].
+///
+/// # Errors
+///
+/// Returns an error if the node has no retained source, source references cannot
+/// be recovered, or a rewrite interleaves row-changing operations with matcher
+/// preparation. Recomputing navigation across such a boundary can change rows.
+pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
+    let source = node.bound_source().ok_or_else(|| {
+        datafusion::common::DataFusionError::Plan(
+            "MATCH_RECOGNIZE Substrait export requires the logical node's retained BoundMatchSource"
+                .into(),
+        )
+    })?;
+    let spec = source.canonical_spec().as_spec();
+    let mut required = BTreeSet::new();
+    for expression in spec
+        .partition_by
+        .iter()
+        .chain(spec.order_by.iter().map(|sort| &sort.expr))
+        .chain(
+            spec.definitions
+                .iter()
+                .map(|definition| &definition.predicate),
+        )
+        .chain(spec.measures.iter().map(|measure| &measure.expression))
+    {
+        collect_columns(expression, &mut required)?;
+    }
+    if let MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) =
+        &spec.output
+    {
+        for expression in expressions {
+            collect_columns(&expression.expression, &mut required)?;
+        }
+    }
+    // Visible source values matter even when no predicate or measure uses them.
+    for &index in node.program().output().spec().passthrough_input_indices() {
+        let (qualifier, field) = node.input().schema().qualified_field(index);
+        let column = Column::new(qualifier.cloned(), field.name());
+        if source
+            .input()
+            .schema()
+            .qualified_field_from_column(&column)
+            .is_ok()
+        {
+            required.insert(column);
+        }
+    }
+
+    let mut input = node.input();
+    loop {
+        // A source projection or window can itself expose only source fields.
+        // Keep it rather than peeling into columns excluded by its contract.
+        if has_columns(input.schema(), &required)
+            && source_fields_only(input.schema(), source.input().schema())
+        {
+            return Ok(input.clone());
+        }
+        let child = match input {
+            LogicalPlan::Projection(projection)
+                if can_peel_projection(
+                    projection,
+                    &required,
+                    node,
+                    source.input().schema(),
+                )? =>
+            {
+                &projection.input
+            }
+            LogicalPlan::Window(window) => {
+                // Source windows remain above the boundary checked earlier.
+                // Every expression in a peeled window must be reproducible from preparation.
+                for expr in &window.window_expr {
+                    let (_, name) = expr.qualified_name();
+                    let unchanged = match node.prepared_expr(&name) {
+                        Some(expected) => same_prepared_expression(
+                            &expr.clone().unalias(),
+                            expected,
+                            window.input.schema(),
+                        )?,
+                        None => false,
+                    };
+                    if !unchanged {
+                        return plan_err!(
+                            "MATCH_RECOGNIZE Substrait export cannot preserve rewritten prepared window '{name}'"
+                        );
+                    }
+                }
+                &window.input
+            }
+            _ => break,
+        };
+        input = child;
+    }
+    for column in &required {
+        input.schema().qualified_field_from_column(column).map_err(|error| {
+            datafusion::common::DataFusionError::Plan(format!(
+                "MATCH_RECOGNIZE Substrait export cannot recover source column '{column}' from the current input: {error}"
+            ))
+        })?;
+    }
+    // A retained boundary above prepared fields would change when those fields
+    // are recalculated. In particular, LAG/LEAD must see the same row population.
+    for (qualifier, field) in input.schema().iter() {
+        let column = Column::new(qualifier.cloned(), field.name());
+        if source
+            .input()
+            .schema()
+            .qualified_field_from_column(&column)
+            .is_err()
+        {
+            return plan_err!(
+                "MATCH_RECOGNIZE Substrait export cannot preserve a rewritten input boundary containing prepared column '{column}'"
+            );
+        }
+    }
+    Ok(input.clone())
+}
+
+fn collect_columns(
+    expression: &BoundMatchExpr,
+    columns: &mut BTreeSet<Column>,
+) -> Result<()> {
+    match expression {
+        BoundMatchExpr::InputExpr(expression) => {
+            columns.extend(expression.column_refs().into_iter().cloned());
+        }
+        BoundMatchExpr::InputColumn(column) => {
+            columns.insert(column.clone());
+        }
+        BoundMatchExpr::PatternField(field) => {
+            columns.insert(field.column.clone());
+        }
+        _ => {}
+    }
+    expression.try_for_each_child(|child| collect_columns(child, columns))
+}
+
+fn has_columns(schema: &DFSchema, columns: &BTreeSet<Column>) -> bool {
+    columns
+        .iter()
+        .all(|column| schema.qualified_field_from_column(column).is_ok())
+}
+
+fn source_fields_only(schema: &DFSchema, source: &DFSchema) -> bool {
+    schema.iter().all(|(qualifier, field)| {
+        source
+            .qualified_field_from_column(&Column::new(qualifier.cloned(), field.name()))
+            .is_ok()
+    })
+}
+
+fn can_peel_projection(
+    projection: &Projection,
+    required: &BTreeSet<Column>,
+    node: &MatchRecognize,
+    source: &DFSchema,
+) -> Result<bool> {
+    let child = projection.input.schema();
+    // Required source columns can be pruned across several preparation layers.
+    // Validate each layer, then require those columns at the recovered boundary.
+    validate_prepared_projection(projection, node, source)?;
+    for column in required {
+        // Optimizer pruning can remove a DEFINE input here while its child still
+        // supplies it to a static predicate. Recover it by peeling this layer.
+        let Ok(index) = projection.schema.index_of_column(column) else {
+            continue;
+        };
+        let Expr::Column(projected) = projection.expr[index].clone().unalias() else {
+            return Ok(false);
+        };
+        let (Ok(projected_field), Ok(required_field)) = (
+            child.qualified_field_from_column(&projected),
+            child.qualified_field_from_column(column),
+        ) else {
+            return Ok(false);
+        };
+        if projected_field != required_field {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn validate_prepared_projection(
+    projection: &Projection,
+    node: &MatchRecognize,
+    source: &DFSchema,
+) -> Result<()> {
+    let child = projection.input.schema();
+    for (index, (qualifier, field)) in projection.schema.iter().enumerate() {
+        let column = Column::new(qualifier.cloned(), field.name());
+        if source.qualified_field_from_column(&column).is_ok() {
+            continue;
+        }
+        let actual = projection.expr[index].clone().unalias();
+        let unchanged = if let Ok(original) = child.qualified_field_from_column(&column) {
+            matches!(&actual, Expr::Column(projected)
+                if child.qualified_field_from_column(projected)? == original)
+        } else if let Some(symbol) = node
+            .program()
+            .symbols()
+            .iter()
+            .find(|symbol| symbol_col_name(symbol.name()) == *field.name())
+        {
+            let expected = match symbol.predicate().static_expr() {
+                _ if symbol.demanded_expr().is_some() => lit(true),
+                Some(expr) if expr.nullable(child)? => {
+                    Expr::IsTrue(Box::new(expr.clone()))
+                }
+                Some(expr) => expr.clone(),
+                None => lit(true),
+            };
+            same_prepared_expression(&actual, &expected, child)?
+        } else if let Some(expected) = prepared_expression(node, field.name()) {
+            same_prepared_expression(&actual, expected, child)?
+        } else {
+            // Initial preparation also introduces runtime-owned literal placeholders.
+            is_runtime_placeholder_column(node, field.name())
+                && matches!(actual, Expr::Literal(..))
+        };
+        if !unchanged {
+            return plan_err!(
+                "MATCH_RECOGNIZE Substrait export cannot preserve rewritten prepared column '{column}': current expression {actual:?}, retained preparation {:?}",
+                prepared_expression(node, field.name())
+            );
+        }
+    }
+    Ok(())
+}
+
+fn is_runtime_placeholder_column(node: &MatchRecognize, name: &str) -> bool {
+    MatchMetadataColumn::all()
+        .iter()
+        .any(|column| column.as_ref() == name)
+        || node
+            .program()
+            .symbols()
+            .iter()
+            .any(|symbol| classifier_bits_col_name(symbol.name()) == name)
+        || node
+            .program()
+            .managed_aggregates()
+            .iter()
+            .any(|aggregate| aggregate.column_name() == name)
+}
+
+/// Compare retained preparation at the current input types.
+///
+/// First apply DataFusion's type coercion to the retained expression. If the
+/// optimized projection still differs, delegate safe, non-fallible subtrees
+/// (bound columns, lossless widening casts, pure literal expressions,
+/// comparisons, Boolean connectives, `BETWEEN`, and `IN` lists) directly to
+/// DataFusion's own [`ExprSimplifier`] so optimizer rewrites stay in lockstep
+/// without simplifying functions, volatile expressions, or fallible casts.
+pub(super) fn same_prepared_expression(
+    actual: &Expr,
+    expected: &Expr,
+    schema: &DFSchema,
+) -> Result<bool> {
+    if actual == expected {
+        return Ok(true);
+    }
+    let context = SimplifyContext::builder()
+        .with_schema(Arc::new(schema.clone()))
+        .build();
+    let simplifier = ExprSimplifier::new(context);
+    let coerced = simplifier.coerce(expected.clone(), schema)?;
+    if actual == &coerced {
+        return Ok(true);
+    }
+    let actual = canonical_prepared_tree(actual.clone(), schema, &simplifier)?;
+    let coerced = canonical_prepared_tree(coerced, schema, &simplifier)?;
+    Ok(actual == coerced)
+}
+
+fn simplify_to_fixpoint(
+    mut expr: Expr,
+    simplifier: &ExprSimplifier,
+) -> Transformed<Expr> {
+    let mut changed = false;
+    for _ in 0..4 {
+        let Ok(next) = simplifier.simplify(expr.clone()) else {
+            return Transformed::new(
+                expr,
+                changed,
+                if changed {
+                    TreeNodeRecursion::Jump
+                } else {
+                    TreeNodeRecursion::Continue
+                },
+            );
+        };
+        if next == expr {
+            break;
+        }
+        expr = next;
+        changed = true;
+    }
+    Transformed::new(expr, changed, TreeNodeRecursion::Jump)
+}
+
+fn canonical_prepared_tree(
+    expression: Expr,
+    schema: &DFSchema,
+    simplifier: &ExprSimplifier,
+) -> Result<Expr> {
+    Ok(expression
+        .transform_down_up(
+            |node| {
+                if is_simplifier_safe_expr(&node, schema)? {
+                    return Ok(simplify_to_fixpoint(node, simplifier));
+                }
+                Ok(Transformed::no(node))
+            },
+            |node| {
+                if let Expr::BinaryExpr(binary) = &node
+                    && let Some(identity) = match binary.op {
+                        Operator::And => Some(true),
+                        Operator::Or => Some(false),
+                        _ => None,
+                    }
+                {
+                    let (left, right) = (binary.left.as_ref(), binary.right.as_ref());
+                    for (literal, other) in [(left, right), (right, left)] {
+                        if matches!(
+                            literal,
+                            Expr::Literal(ScalarValue::Boolean(Some(v)), None) if *v == identity
+                        ) && other.get_type(schema)? == DataType::Boolean
+                        {
+                            return Ok(Transformed::yes(other.clone()));
+                        }
+                    }
+                }
+                Ok(Transformed::no(node))
+            },
+        )?
+        .data)
+}
+
+fn is_default_cast_field(field: &Field) -> bool {
+    field == &Field::new("", field.data_type().clone(), true)
+}
+
+fn is_pure_literal_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(..) => true,
+        Expr::Cast(cast) => {
+            is_default_cast_field(&cast.field) && is_pure_literal_expr(&cast.expr)
+        }
+        Expr::TryCast(cast) => {
+            is_default_cast_field(&cast.field) && is_pure_literal_expr(&cast.expr)
+        }
+        Expr::Negative(inner)
+        | Expr::Not(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner) => is_pure_literal_expr(inner),
+        Expr::BinaryExpr(binary) => {
+            is_pure_literal_expr(&binary.left) && is_pure_literal_expr(&binary.right)
+        }
+        Expr::Between(between) => {
+            is_pure_literal_expr(&between.expr)
+                && is_pure_literal_expr(&between.low)
+                && is_pure_literal_expr(&between.high)
+        }
+        Expr::InList(in_list) => {
+            is_pure_literal_expr(&in_list.expr)
+                && in_list.list.iter().all(is_pure_literal_expr)
+        }
+        Expr::Like(like) => {
+            is_pure_literal_expr(&like.expr) && is_pure_literal_expr(&like.pattern)
+        }
+        Expr::SimilarTo(like) => {
+            is_pure_literal_expr(&like.expr) && is_pure_literal_expr(&like.pattern)
+        }
+        Expr::Case(case) => {
+            case.expr.as_deref().is_none_or(is_pure_literal_expr)
+                && case
+                    .when_then_expr
+                    .iter()
+                    .all(|(w, t)| is_pure_literal_expr(w) && is_pure_literal_expr(t))
+                && case.else_expr.as_deref().is_none_or(is_pure_literal_expr)
+        }
+        Expr::ScalarFunction(func)
+            if func.func.signature().volatility == Volatility::Immutable =>
+        {
+            func.args.iter().all(is_pure_literal_expr)
+        }
+        _ => false,
+    }
+}
+
+fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
+    if is_pure_literal_expr(expr) {
+        return Ok(true);
+    }
+    match expr {
+        Expr::Column(_) => Ok(true),
+        Expr::Cast(cast) => {
+            if !is_default_cast_field(&cast.field) {
+                return Ok(false);
+            }
+            let Expr::Column(column) = cast.expr.as_ref() else {
+                return Ok(false);
+            };
+            let source_type = schema.qualified_field_from_column(column)?.1.data_type();
+            Ok(source_type == cast.field.data_type()
+                || lossless_integer_widening(source_type, cast.field.data_type())
+                || matches!(
+                    (source_type, cast.field.data_type()),
+                    (DataType::Float32, DataType::Float64)
+                ))
+        }
+        Expr::Not(inner)
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner)
+        | Expr::IsTrue(inner)
+        | Expr::IsFalse(inner)
+        | Expr::IsNotTrue(inner)
+        | Expr::IsNotFalse(inner)
+        | Expr::IsUnknown(inner)
+        | Expr::IsNotUnknown(inner) => is_simplifier_safe_expr(inner, schema),
+        Expr::Between(between) => Ok(is_simplifier_safe_expr(&between.expr, schema)?
+            && is_simplifier_safe_expr(&between.low, schema)?
+            && is_simplifier_safe_expr(&between.high, schema)?),
+        Expr::InList(in_list) => {
+            if !is_simplifier_safe_expr(&in_list.expr, schema)? {
+                return Ok(false);
+            }
+            for item in &in_list.list {
+                if !is_simplifier_safe_expr(item, schema)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Expr::BinaryExpr(binary)
+            if matches!(
+                binary.op,
+                Operator::Eq
+                    | Operator::NotEq
+                    | Operator::Lt
+                    | Operator::LtEq
+                    | Operator::Gt
+                    | Operator::GtEq
+                    | Operator::And
+                    | Operator::Or
+                    | Operator::IsDistinctFrom
+                    | Operator::IsNotDistinctFrom
+            ) =>
+        {
+            Ok(is_simplifier_safe_expr(&binary.left, schema)?
+                && is_simplifier_safe_expr(&binary.right, schema)?)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn integer_domain(data_type: &DataType) -> Option<(bool, u8)> {
+    match data_type {
+        DataType::Int8 => Some((true, 8)),
+        DataType::Int16 => Some((true, 16)),
+        DataType::Int32 => Some((true, 32)),
+        DataType::Int64 => Some((true, 64)),
+        DataType::UInt8 => Some((false, 8)),
+        DataType::UInt16 => Some((false, 16)),
+        DataType::UInt32 => Some((false, 32)),
+        DataType::UInt64 => Some((false, 64)),
+        _ => None,
+    }
+}
+
+fn lossless_integer_widening(source: &DataType, target: &DataType) -> bool {
+    let (Some((source_signed, source_bits)), Some((target_signed, target_bits))) =
+        (integer_domain(source), integer_domain(target))
+    else {
+        return false;
+    };
+    match (source_signed, target_signed) {
+        (true, true) | (false, false) => source_bits <= target_bits,
+        (false, true) => source_bits < target_bits,
+        (true, false) => false,
+    }
+}
+
+fn prepared_expression<'a>(node: &'a MatchRecognize, name: &str) -> Option<&'a Expr> {
+    node.program()
+        .static_extractions()
+        .iter()
+        .find(|extraction| extraction.column_name() == name)
+        .map(|extraction| extraction.expr())
+        .or_else(|| node.prepared_expr(name))
+}

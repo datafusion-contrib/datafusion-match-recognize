@@ -1,0 +1,42 @@
+# CASE_ID: RW-PART-007
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company,
+      region
+    ORDER BY
+      price_date
+    MEASURES ROW_NUMBER() OVER (
+        PARTITION BY
+          region
+        ORDER BY
+          price_date
+      ) AS regional_row_num
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: Standard window function ROW_NUMBER not allowed in MEASURES. Use MATCH_RECOGNIZE-specific functions instead.
+
+# CASE_ID: RW-PART-008
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES AVG(price) OVER (
+        ORDER BY
+          price_date ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+      ) AS centered_avg
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE aggregate window 'avg' is not supported in MEASURES

@@ -1,0 +1,474 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_define.slt.part
+include ../../../../shared/setup/sql_adapter.slt.part
+
+# CASE_ID: EXS-DEF-001
+# Core case 1: symbol-local DEFINE predicates over A/B/C classes.
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    a_price,
+    last_b_price,
+    b_rows,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.price) AS a_price,
+        LAST(B.price) AS last_b_price,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 4 100 109 2 1
+1 5 8 98 102 2 2
+1 9 11 120 121 1 3
+2 1 4 90 97 2 1
+2 5 7 110 115 1 2
+2 8 10 105 103 1 3
+
+# CASE_ID: EXS-DEF-002
+# DIMENSIONS: feature=define,navigation; evaluator=static; dataset=synthetic; risk=null-boundary
+# Core case 2: same-symbol PREV condition in DEFINE B enforces strict increase.
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    b_rows,
+    first_b_price,
+    last_b_price,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows,
+        FIRST(B.price) AS first_b_price,
+        LAST(B.price) AS last_b_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND (
+            PREV(B.price) IS NULL OR price > PREV(B.price)
+        ),
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 4 2 104 109 1
+1 9 11 1 121 121 2
+2 1 4 2 95 97 1
+2 5 7 1 115 115 2
+
+# CASE_ID: EXS-DEF-116
+# DEFINE labels must be declared in PATTERN.
+query error MATCH_RECOGNIZE DEFINE symbol 'Z' is not in MATCH_RECOGNIZE pattern
+SELECT
+    part,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE
+        A AS kind = 'A',
+        Z AS kind = 'Z'
+);
+
+# CASE_ID: EXS-SOURCE-UNUSED-QUALIFIER-ERROR-ORDER
+# An unused symbol collision does not mask an ordinary binding error.
+query error No field named missing_col
+WITH a(price) AS (VALUES (1))
+SELECT * FROM a MATCH_RECOGNIZE (
+    PARTITION BY missing_col
+    MEASURES price AS m
+    PATTERN (A)
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-SOURCE-USED-QUALIFIER-ERROR-ORDER
+# A referenced symbol collision is rejected before ordinary binding.
+query error MATCH_RECOGNIZE pattern symbol 'A' is ambiguous with an input qualifier
+WITH a(price) AS (VALUES (1))
+SELECT * FROM a MATCH_RECOGNIZE (
+    PARTITION BY missing_col
+    MEASURES A.price AS m
+    PATTERN (A)
+    DEFINE A AS TRUE
+);
+
+
+# CASE_ID: EXS-DEF-DOTTED-INPUT-QUALIFIER
+# The dot belongs to the quoted input name, not a pattern-symbol qualifier.
+query II
+WITH "src.A"(seq, v) AS (VALUES (1, 1), (2, 0), (3, 2))
+SELECT seq, v
+FROM "src.A" MATCH_RECOGNIZE (
+    ORDER BY seq
+    ALL ROWS PER MATCH
+    PATTERN (A)
+    DEFINE A AS v > 0
+)
+ORDER BY seq;
+----
+1 1
+3 2
+
+# CASE_ID: EXS-DEF-133
+# DEFINE casts use the same timestamp precision as ordinary SQL.
+query I
+SELECT lp
+FROM wp08_casts
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.price) AS lp
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE B AS CAST(PREV(ts) AS TIMESTAMP(3)) = TIMESTAMP '1970-01-01 00:00:01'
+);
+----
+20
+
+# CASE_ID: EXS-DEF-134
+# Unquoted pattern-qualified columns normalize their spelling.
+query I
+SELECT lp
+FROM wp08_prices
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.PRICE) AS lp
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS B.PRICE > PREV(B.Price)
+);
+----
+40
+
+# CASE_ID: EXS-DEF-135
+# An unquoted field cannot bind a differently cased quoted name.
+query error No field named price
+SELECT lp
+FROM wp08_quoted
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B."Price") AS lp
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS B.Price > PREV(B.Price)
+);
+
+# CASE_ID: EXS-DEF-138
+# IS DISTINCT FROM supports navigation and SQL null semantics.
+# Structured source export is unsupported; its error contract has unit coverage.
+skipif substrait
+query ITI
+SELECT ts, cl, mn
+FROM wp08_nulls
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES CLASSIFIER() AS cl, MATCH_NUMBER() AS mn
+    ALL ROWS PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS price IS DISTINCT FROM PREV(price)
+)
+ORDER BY ts;
+----
+2 A 1
+3 B 1
+4 A 2
+5 B 2
+
+# CASE_ID: EXS-DEF-139
+# The double-colon cast supports navigation.
+query II
+SELECT lp, nb
+FROM wp08_names
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.price) AS lp, COUNT(B.*) AS nb
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS PREV(price)::DOUBLE < price
+);
+----
+15 2
+
+# CASE_ID: EXS-DEF-141
+# Unsupported TRY_CAST names the MATCH_RECOGNIZE boundary.
+query error MATCH_RECOGNIZE DEFINE does not support TRY_CAST
+SELECT lp
+FROM wp08_names
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.price) AS lp
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS TRY_CAST(B.price AS DOUBLE) > 1.0
+);
+
+# CASE_ID: EXS-DEF-142
+# Unsupported tuple comparisons name the MATCH_RECOGNIZE boundary.
+query error MATCH_RECOGNIZE DEFINE does not support tuple
+SELECT lp
+FROM wp08_names
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES LAST(B.price) AS lp
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS (B.price, B.ts) = (12, 2)
+);
+
+
+# CASE_ID: EXS-DEF-145
+# Quoted pattern-qualified fields preserve their case.
+query I
+SELECT lp FROM wp08_quoted MATCH_RECOGNIZE (
+    ORDER BY ts MEASURES LAST(B."Price") AS lp
+    ONE ROW PER MATCH PATTERN (A B+)
+    DEFINE B AS B."Price" > PREV(B."Price")
+);
+----
+30
+
+# CASE_ID: EXS-DEF-146
+# An ordinary LIKE remains eligible for Static DEFINE extraction.
+query II
+SELECT lp, nb FROM wp08_names MATCH_RECOGNIZE (
+    ORDER BY ts MEASURES LAST(B.price) AS lp, COUNT(B.*) AS nb
+    ONE ROW PER MATCH PATTERN (A B+) DEFINE B AS name LIKE 'x%'
+);
+----
+12 1
+
+include ../../../../shared/setup/fast_route_admission.slt.part
+
+# CASE_ID: EXS-DEF-147
+# Null values reject the affected current-row PREV comparisons.
+query IIT
+SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS B.v > PREV(B.v)
+) ORDER BY id;
+----
+1 1 A
+2 1 B
+5 2 A
+6 2 B
+7 2 B
+
+# CASE_ID: EXS-DEF-167
+# Array comparisons are ordinary row predicates.
+# Input 3 fails ALL but would pass ANY, and is not captured by A.
+query TI
+WITH events(id) AS (VALUES (0), (1), (2), (3), (4))
+SELECT label, id FROM events MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES CLASSIFIER() AS label
+    ALL ROWS PER MATCH
+    PATTERN (A | B)
+    DEFINE A AS id = ANY(ARRAY[1, 2]), B AS id > ALL(ARRAY[0, 3])
+) ORDER BY id;
+----
+A 1
+A 2
+B 4
+
+# CASE_ID: EXS-DEF-168
+# ANY with a SELECT still requires a subquery.
+query error MATCH_RECOGNIZE DEFINE expression cannot contain subqueries
+WITH events(id) AS (VALUES (1), (2))
+SELECT * FROM events MATCH_RECOGNIZE (
+    ORDER BY id PATTERN (A) DEFINE A AS id = ANY(SELECT id FROM events)
+);
+
+# CASE_ID: EXS-DEF-169
+# ALL with a SELECT still requires a subquery.
+query error MATCH_RECOGNIZE DEFINE expression cannot contain subqueries
+WITH events(id) AS (VALUES (1), (2))
+SELECT * FROM events MATCH_RECOGNIZE (
+    ORDER BY id PATTERN (A) DEFINE A AS id > ALL(SELECT id FROM events)
+);
+
+# CASE_ID: EXS-DEF-NAMED-SCALAR-UNARY-PLUS
+# Ordinary named arguments use SQL resolution. Unary plus retains typed NULL.
+query III
+WITH events(id, value, label) AS (
+    VALUES (1, 10, 'alpha'), (2, CAST(NULL AS INT), 'atom'), (3, 20, 'beta')
+)
+SELECT first_id, signed_value, first_value
+FROM events MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES FIRST(A.id) AS first_id,
+             +FIRST(A.value) AS signed_value,
+             FIRST(A.value) AS first_value
+    PATTERN (A)
+    DEFINE A AS substr(length => 1, str => label, start_pos => 1) = 'a'
+)
+ORDER BY first_id;
+----
+1 10 10
+2 NULL NULL
+
+# CASE_ID: EXS-DEF-UNARY-PLUS-TEXT
+query error only supports numeric, interval and timestamp types
+WITH events(id, label) AS (VALUES (1, 'alpha'))
+SELECT * FROM events MATCH_RECOGNIZE (
+    ORDER BY id MEASURES +FIRST(A.label) AS signed_label
+    PATTERN (A) DEFINE A AS true
+);
+
+# CASE_ID: EXS-DEF-NAMED-MATCHER-ARGUMENT
+query error only supports positional expression arguments with matcher expressions
+WITH events(id, label) AS (VALUES (1, 'alpha'))
+SELECT * FROM events MATCH_RECOGNIZE (
+    ORDER BY id PATTERN (A)
+    DEFINE A AS substr(length => 1, str => A.label, start_pos => 1) = 'a'
+);
+
+# CASE_ID: EXS-DEF-PREV-UNTYPED-NULL-IS-NULL
+# Arrow NullArray has no physical validity bitmap yet every row is logically NULL.
+query I
+WITH events(id, x) AS (VALUES (1, NULL), (2, NULL), (3, NULL))
+SELECT id
+FROM events MATCH_RECOGNIZE (
+    ORDER BY id
+    ALL ROWS PER MATCH
+    PATTERN (A)
+    DEFINE A AS PREV(x) IS NULL
+)
+ORDER BY id;
+----
+1
+2
+3
+
+# CASE_ID: EXS-DEF-PREV-UNTYPED-NULL-IS-NOT-NULL
+query I
+WITH events(id, x) AS (VALUES (1, NULL), (2, NULL), (3, NULL))
+SELECT id
+FROM events MATCH_RECOGNIZE (
+    ORDER BY id
+    ALL ROWS PER MATCH
+    PATTERN (A)
+    DEFINE A AS PREV(x) IS NOT NULL
+)
+ORDER BY id;
+----
+
+# Row 48 is the third row of its three-row partition, after the first work chunk.
+statement ok
+CREATE TABLE shifted_error_rows AS
+SELECT (value - 1) / 3 AS p, (value - 1) % 3 + 1 AS k, value AS v,
+       CASE WHEN value = 48 THEN 0 ELSE 1 END AS d
+FROM generate_series(1, 96);
+
+# CASE_ID: EXS-DEF-SHIFTED-DIVISION-UNREACHED
+query I
+SELECT COUNT(*) FROM shifted_error_rows MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY k ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS k = 1, B AS PREV(v) / d > 0
+);
+----
+32
+
+# CASE_ID: EXS-DEF-SHIFTED-DIVISION-REACHED
+statement error (?i)divide by zero
+SELECT COUNT(*) FROM shifted_error_rows MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY k ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS k = 2, B AS PREV(v) / d > 0
+);
+
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+# CASE_ID: EXS-DEF-OPEN-ALTERNATIVE-ERROR
+# B and A match the first row. The preferred B C alternative stays open across
+# the head boundary and must still demand the fallible C DEFINE on the next
+# input head before the scan can fall back to A.
+statement error (?i)divide by zero
+WITH t(p,id,v) AS (VALUES (1,1,11),(1,2,0),(1,3,9))
+SELECT p,id,c,n FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY id
+    MEASURES CLASSIFIER() AS c, MATCH_NUMBER() AS n
+    ALL ROWS PER MATCH PATTERN ((B C | A)?)
+    DEFINE A AS v >= 11, B AS v > 10, C AS 10 / v > 1
+) ORDER BY id;
+
+# CASE_ID: EXS-DEF-PREFERRED-ALTERNATIVE-SHORT-CIRCUIT
+# When preferred branch A already accepts on row 1, lower-priority B C cannot
+# beat it, so C is not demanded on row 2 regardless of Arrow batch size.
+query IITI
+WITH t(p,id,v) AS (VALUES (1,1,11),(1,2,0),(1,3,9))
+SELECT p,id,c,n FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY id
+    MEASURES CLASSIFIER() AS c, MATCH_NUMBER() AS n
+    ALL ROWS PER MATCH PATTERN ((A | B C)?)
+    DEFINE A AS v >= 11, B AS v > 10, C AS 10 / v > 1
+) ORDER BY id NULLS LAST;
+----
+1 1 A 1
+1 2 NULL 2
+1 3 NULL 3
+1 NULL NULL 4
+
+# CASE_ID: EXS-DEF-FILTERED-EMPTY-OPEN-ERROR
+# The output filter discards empty matches. Both the pending static alternative
+# and a reached match-aware DEFINE must still evaluate on the next physical head.
+statement error (?i)divide by zero
+WITH t(p,id,v) AS (VALUES (1,1,11),(1,2,0),(1,3,9))
+SELECT p,id,c FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY id MEASURES CLASSIFIER() AS c
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((B C | A)?)
+    DEFINE A AS v >= 11, B AS v > 10, C AS 10 / v > 1
+) WHERE c IS NOT NULL;
+
+# CASE_ID: EXS-DEF-FILTERED-EMPTY-MATCH-AWARE-ERROR
+statement error (?i)divide by zero
+WITH t(p,id,v) AS (VALUES (1,1,11),(1,2,0),(1,3,9))
+SELECT p,id,c FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY id MEASURES CLASSIFIER() AS c
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS PATTERN (A*)
+    DEFINE A AS SUM(A.v) >= 0 AND 10 / v >= 0
+) WHERE c IS NOT NULL;
+
+statement ok
+SET datafusion.execution.batch_size = 8192;

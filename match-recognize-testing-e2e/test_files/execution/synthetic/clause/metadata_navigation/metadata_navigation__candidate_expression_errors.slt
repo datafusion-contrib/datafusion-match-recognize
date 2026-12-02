@@ -1,0 +1,246 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Navigation targets and candidates cross input batch boundaries.
+skipif trino
+statement ok
+SET datafusion.execution.batch_size = 1;
+
+# CASE_ID: EXS-META-034
+# Only ids 3 and 4 are proposed as A and B; row 1 must not divide by zero.
+query I
+WITH t(id,v) AS (VALUES (1,1),(2,2),(3,3),(4,4))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS LAST(B.v/(B.v-1))=1);
+----
+2
+
+# CASE_ID: EXS-META-035
+# Bare pattern fields retain the same candidate scope as explicit LAST.
+query I
+WITH t(id,v) AS (VALUES (1,1),(2,2),(3,3),(4,4))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS B.v/(B.v-1)=1);
+----
+2
+
+# CASE_ID: EXS-META-036
+# A plain LAST column still protects a fallible enclosing expression.
+query I
+WITH t(id,v) AS (VALUES (1,1),(2,2),(3,3),(4,4))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS LAST(B.v)/(LAST(B.v)-1)=1);
+----
+2
+
+# CASE_ID: EXS-META-037
+# Neither the explicit nor implicit navigation may cast irrelevant bad text.
+query I
+WITH t(id,v) AS (VALUES (1,'bad'),(2,'7'),(3,'8'),(4,'9'))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3,
+ B AS LAST(CAST(B.v AS BIGINT))=CAST(B.v AS BIGINT));
+----
+2
+
+# CASE_ID: EXS-META-038
+# The same division must fail when the proposed B row is the erroring row.
+statement error (?i)divide by zero
+WITH t(id,v) AS (VALUES (1,2),(2,3),(3,4),(4,1))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS LAST(B.v/(B.v-1))=1);
+
+# CASE_ID: EXS-META-039
+# An aggregate route must not prepare its fallible scalar comparand eagerly.
+query I
+WITH t(id,v) AS (VALUES (1,1),(2,2),(3,3),(4,4))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS SUM(B.v)>B.v/(B.v-1));
+----
+2
+
+# CASE_ID: EXS-META-040
+statement error (?i)cast
+WITH t(id,v) AS (VALUES (1,'7'),(2,'bad'))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=1, B AS CAST(B.v AS BIGINT)>0);
+
+# CASE_ID: EXS-META-041
+# PREV uses physical row 2 before A at row 3, without evaluating row 1.
+query I
+WITH t(id,v) AS (VALUES (1,1),(2,2),(3,3),(4,4))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS PREV(A.v/(A.v-1))=2);
+----
+2
+
+# CASE_ID: EXS-META-042
+# A fallible PREV value must fail when its actual physical target is selected.
+statement error (?i)divide by zero
+WITH t(id,v) AS (VALUES (1,2),(2,1),(3,3),(4,4))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS PREV(A.v/(A.v-1))=2);
+
+# CASE_ID: EXS-META-043
+# Missing anchors and targets use the default without dividing NULL inputs by 0.
+query IIII
+WITH t(id,v,w) AS (VALUES (1,10,1),(2,20,2),(3,30,3))
+SELECT first_id,last_id,n,pv FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES FIRST(id) AS first_id, LAST(id) AS last_id,
+ COUNT(*) AS n, PREV(COALESCE(A.v,1)/COALESCE(A.w,0),2,CAST(99 AS BIGINT)) AS pv
+ ONE ROW PER MATCH PATTERN(A? B)
+ DEFINE A AS id=2, B AS PREV(COALESCE(A.v,1)/COALESCE(A.w,0),2,CAST(99 AS BIGINT))=99)
+ORDER BY first_id;
+----
+1 1 1 99
+2 3 2 99
+
+# CASE_ID: EXS-META-044
+# A present target with NULL input evaluates COALESCE, rather than defaulting.
+query II
+WITH t(id,v,w) AS (VALUES (1,NULL,NULL),(2,20,2),(3,30,3))
+SELECT n,pv FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n,
+ PREV(COALESCE(A.v,CAST(40 AS BIGINT))+COALESCE(A.w,CAST(7 AS BIGINT)),1,CAST(99 AS BIGINT)) AS pv
+ ONE ROW PER MATCH PATTERN(A B) DEFINE A AS id=2,
+ B AS PREV(COALESCE(A.v,CAST(40 AS BIGINT))+COALESCE(A.w,CAST(7 AS BIGINT)),1,CAST(99 AS BIGINT))=47);
+----
+2 47
+
+# CASE_ID: EXS-META-045
+# Both columns use the same physical target; offset 2 cannot cross a partition.
+query IIII
+WITH t(p,id,v,w) AS (VALUES
+ (1,1,10,1),(1,2,20,2),(1,3,30,3),(2,1,40,4),(2,2,50,5),(2,3,60,6))
+SELECT p,n,pv,before_partition FROM t MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY id MEASURES COUNT(*) AS n,
+ PREV(A.v+A.w,1,CAST(-7 AS BIGINT)) AS pv,
+ PREV(A.v+A.w,2,CAST(-7 AS BIGINT)) AS before_partition
+ ONE ROW PER MATCH PATTERN(A B) DEFINE A AS id=2,
+ B AS PREV(A.v+A.w,1,CAST(-7 AS BIGINT))=p*33-22
+ AND PREV(A.v+A.w,2,CAST(-7 AS BIGINT))=-7)
+ORDER BY p;
+----
+1 2 11 -7
+2 2 44 -7
+
+# CASE_ID: EXS-META-046
+# Comparing text to a number inserts a fallible cast after source lowering.
+query I
+WITH t(id,v) AS (VALUES (1,'bad'),(2,'7'),(3,'8'),(4,'9'))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS B.v=9);
+----
+2
+
+# CASE_ID: EXS-META-047
+statement error (?i)cast
+WITH t(id,v) AS (VALUES (1,'7'),(2,'bad'))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=1, B AS B.v=9);
+
+# CASE_ID: EXS-META-048
+# IN-list coercion considers both the text and numeric list entries.
+query I
+WITH t(id,v,s,n) AS (VALUES
+ (1,CAST(NULL AS BIGINT),'bad',1),(2,NULL,'7',7),
+ (3,NULL,'8',8),(4,NULL,'9',9))
+SELECT matched_count FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS matched_count ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS (B.v IN(s,n)) IS NULL);
+----
+2
+
+# CASE_ID: EXS-META-049
+# Safe decimal preparation retains missing-anchor/target defaults, real NULLs,
+# and the largest admitted coefficients. Batch size 1 also splits each target.
+query IITT
+WITH t(id,s) AS (VALUES (1,NULL),
+ (2,'9999999999999999999999999999999999999'),
+ (3,'9999999999999999999999999999999999999'),
+ (4,'9999999999999999999999999999999999999'),(5,'1')),
+d AS (SELECT id,CAST(s AS DECIMAL(37,0)) AS v FROM t)
+SELECT first_id,n,CAST(pv AS VARCHAR),CAST(pv2 AS VARCHAR)
+FROM d MATCH_RECOGNIZE (
+ ORDER BY id MEASURES FIRST(id) AS first_id, COUNT(*) AS n,
+ PREV(A.v+A.v,1,CAST(99 AS DECIMAL(38,2))) AS pv,
+ PREV(A.v-A.v,2,CAST(99 AS DECIMAL(38,2))) AS pv2
+ ONE ROW PER MATCH PATTERN(A? B) DEFINE A AS id IN(2,4),
+ B AS PREV(A.v+A.v,1,CAST(99 AS DECIMAL(38,2))) IS NULL
+ OR PREV(A.v+A.v,1,CAST(99 AS DECIMAL(38,2)))>0)
+ORDER BY first_id;
+----
+1 1 99 99
+2 2 NULL 99
+4 2 19999999999999999999999999999999999998 0
+
+# CASE_ID: EXS-META-050
+# Precision 38 addition can overflow, so unrelated targets remain unevaluated.
+query I
+WITH t(id,s) AS (VALUES
+ (1,'99999999999999999999999999999999999999'),(2,'1'),(3,'2'),(4,'3')),
+d AS (SELECT id,CAST(s AS DECIMAL(38,0)) AS v FROM t)
+SELECT n FROM d MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS PREV(A.v+A.v)=2);
+----
+2
+
+# CASE_ID: EXS-META-051
+statement error (?i)overflow
+WITH t(id,s) AS (VALUES
+ (1,'1'),(2,'99999999999999999999999999999999999999'),(3,'2'),(4,'3')),
+d AS (SELECT id,CAST(s AS DECIMAL(38,0)) AS v FROM t)
+SELECT n FROM d MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3, B AS PREV(A.v+A.v)=2);
+
+# CASE_ID: EXS-META-052
+# Cast and plain navigation values must not collide in input window names.
+query I
+WITH t(id,v) AS (VALUES (1,1),(2,2),(3,3),(4,4))
+SELECT n FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=3,
+ B AS PREV(CAST(A.v AS DOUBLE))=CAST(PREV(A.v) AS DOUBLE) AND PREV(A.v)=2);
+----
+2
+
+# CASE_ID: EXS-META-067
+# A's row does not contribute to B's SUM.
+query I
+WITH t(id,n,d) AS (VALUES (1,10,0),(2,10,1))
+SELECT matched_rows FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS matched_rows ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=1, B AS SUM(B.n/B.d)>0);
+----
+2
+
+# CASE_ID: EXS-META-068
+# A contributing B row still reports its argument error.
+statement error (?i)divide by zero
+WITH t(id,n,d) AS (VALUES (1,10,1),(2,10,0))
+SELECT matched_rows FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES COUNT(*) AS matched_rows ONE ROW PER MATCH
+ PATTERN(A B) DEFINE A AS id=1, B AS SUM(B.n/B.d)>0);

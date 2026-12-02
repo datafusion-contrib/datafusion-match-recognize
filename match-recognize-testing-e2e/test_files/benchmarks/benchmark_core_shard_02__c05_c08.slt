@@ -1,0 +1,6 @@
+# Core benchmark test shard 02 (pattern-algebra)
+
+include core/c05_permute_four_overlapping.slt.part
+include core/c06_reluctant_delay_escalation.slt.part
+include core/c07_cyclic_branch_loop.slt.part
+include core/c08_overlapping_greedy_backtracking.slt.part

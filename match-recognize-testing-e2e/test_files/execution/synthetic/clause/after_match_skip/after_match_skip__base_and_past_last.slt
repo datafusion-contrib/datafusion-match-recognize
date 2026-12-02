@@ -1,0 +1,437 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# These A/B runs compare output and restart positions for each skip option.
+statement ok
+CREATE TABLE synthetic_after_match_skip_ext (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT
+);
+
+statement ok
+INSERT INTO synthetic_after_match_skip_ext VALUES
+    (1, 1, 'A', 10),
+    (1, 2, 'A', 11),
+    (1, 3, 'B', 10),
+    (1, 4, 'B', 9),
+    (1, 5, 'A', 12),
+    (1, 6, 'A', 13),
+    (1, 7, 'B', 12),
+    (1, 8, 'B', 11),
+    (1, 9, 'A', 14),
+    (2, 1, 'A', 200),
+    (2, 2, 'B', 199),
+    (2, 3, 'B', 198),
+    (2, 4, 'A', 205),
+    (2, 5, 'B', 204),
+    (2, 6, 'B', 203),
+    (2, 7, 'B', 202),
+    (2, 8, 'A', 210),
+    (2, 9, 'B', 209);
+
+# CASE_ID: EXS-SKIP-005
+# Extended variant 5: ONE ROW PER MATCH + PAST LAST ROW
+query IIIIII
+SELECT part, start_ord, first_b_ord, last_b_ord, b_rows, match_no
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS first_b_ord,
+        LAST(B.ord) AS last_b_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B+)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B' AND (PREV(B.price) IS NULL OR price <= PREV(B.price))
+)
+WHERE part = 2
+ORDER BY match_no;
+----
+2 1 2 3 2 1
+2 4 5 7 3 2
+2 8 9 9 1 3
+
+# CASE_ID: EXS-SKIP-006
+# Extended variant 6: ONE ROW PER MATCH + TO NEXT ROW
+query IIIIII
+SELECT part, start_ord, first_b_ord, last_b_ord, b_rows, match_no
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS first_b_ord,
+        LAST(B.ord) AS last_b_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B+)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B' AND (PREV(B.price) IS NULL OR price <= PREV(B.price))
+)
+WHERE part = 2
+ORDER BY match_no;
+----
+2 1 2 3 2 1
+2 2 3 3 1 2
+2 4 5 7 3 3
+2 5 6 7 2 4
+2 6 7 7 1 5
+2 8 9 9 1 6
+
+# CASE_ID: EXS-SKIP-007
+# Extended variant 7: ONE ROW PER MATCH + TO FIRST B over A{1,2} B+
+query IIIIII
+SELECT part, start_ord, first_b_ord, last_b_ord, b_rows, match_no
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS first_b_ord,
+        LAST(B.ord) AS last_b_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO FIRST B
+    PATTERN (A{1,2} B+)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B' AND (PREV(B.price) IS NULL OR price <= PREV(B.price))
+)
+WHERE part = 2
+ORDER BY match_no;
+----
+2 1 3 3 1 1
+2 3 5 7 3 2
+2 5 7 7 1 3
+2 7 9 9 1 4
+
+# CASE_ID: EXS-SKIP-008
+# Extended variant 8: ONE ROW PER MATCH + TO LAST B over A B{1,2}
+query IIIIII
+SELECT part, start_ord, first_b_ord, last_b_ord, b_rows, match_no
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS first_b_ord,
+        LAST(B.ord) AS last_b_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO LAST B
+    PATTERN (A B{1,2})
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B' AND (PREV(B.price) IS NULL OR price <= PREV(B.price))
+)
+WHERE part = 2
+ORDER BY match_no;
+----
+2 1 2 3 2 1
+2 4 5 6 2 2
+2 6 7 7 1 3
+2 8 9 9 1 4
+
+# CASE_ID: EXS-SKIP-009
+# Extended variant 9: ALL ROWS PER MATCH + PAST LAST ROW over A+ B+ C
+query IITTIIII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no,
+    first_b_ord,
+    last_b_ord
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(B.ord) AS first_b_ord,
+        LAST(B.ord) AS last_b_ord
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+ B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND (PREV(B.price) IS NULL OR price <= PREV(B.price)),
+        C AS phase = 'A'
+)
+WHERE part = 1
+ORDER BY match_no, seq_no, ord;
+----
+1 1 A A 1 1 NULL NULL
+1 2 A A 1 2 NULL NULL
+1 3 B B 1 3 3 3
+1 4 B B 1 4 3 4
+1 5 A C 1 5 3 4
+1 6 A A 2 1 NULL NULL
+1 7 B B 2 2 7 7
+1 8 B B 2 3 7 8
+1 9 A C 2 4 7 8
+
+# CASE_ID: EXS-SKIP-010
+# Extended variant 10: ALL ROWS PER MATCH + TO NEXT ROW over A+ B+ C
+query IITTIIII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no,
+    first_b_ord,
+    last_b_ord
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(B.ord) AS first_b_ord,
+        LAST(B.ord) AS last_b_ord
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A+ B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND (PREV(B.price) IS NULL OR price <= PREV(B.price)),
+        C AS phase = 'A'
+)
+WHERE part = 1
+ORDER BY match_no, seq_no, ord;
+----
+1 1 A A 1 1 NULL NULL
+1 2 A A 1 2 NULL NULL
+1 3 B B 1 3 3 3
+1 4 B B 1 4 3 4
+1 5 A C 1 5 3 4
+1 2 A A 2 1 NULL NULL
+1 3 B B 2 2 3 3
+1 4 B B 2 3 3 4
+1 5 A C 2 4 3 4
+1 5 A A 3 1 NULL NULL
+1 6 A A 3 2 NULL NULL
+1 7 B B 3 3 7 7
+1 8 B B 3 4 7 8
+1 9 A C 3 5 7 8
+1 6 A A 4 1 NULL NULL
+1 7 B B 4 2 7 7
+1 8 B B 4 3 7 8
+1 9 A C 4 4 7 8
+
+# CASE_ID: EXS-SKIP-011
+# Extended variant 11: ALL ROWS PER MATCH + TO FIRST B over A+ B+ C
+query IITTIIII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no,
+    first_b_ord,
+    last_b_ord
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(B.ord) AS first_b_ord,
+        LAST(B.ord) AS last_b_ord
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO FIRST B
+    PATTERN (A+ B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND (PREV(B.price) IS NULL OR price <= PREV(B.price)),
+        C AS phase = 'A'
+)
+WHERE part = 1
+ORDER BY match_no, seq_no, ord;
+----
+1 1 A A 1 1 NULL NULL
+1 2 A A 1 2 NULL NULL
+1 3 B B 1 3 3 3
+1 4 B B 1 4 3 4
+1 5 A C 1 5 3 4
+1 5 A A 2 1 NULL NULL
+1 6 A A 2 2 NULL NULL
+1 7 B B 2 3 7 7
+1 8 B B 2 4 7 8
+1 9 A C 2 5 7 8
+
+# CASE_ID: EXS-SKIP-013
+# Additional variant 13: ONE ROW PER MATCH + PAST LAST ROW over A B+.
+query IIIIII
+SELECT part, start_ord, first_b_ord, last_b_ord, b_rows, match_no
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS first_b_ord,
+        LAST(B.ord) AS last_b_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B+)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B'
+)
+WHERE part = 1
+ORDER BY match_no;
+----
+1 2 3 4 2 1
+1 6 7 8 2 2
+
+# CASE_ID: EXS-SKIP-014
+# Additional variant 14: ALL ROWS SHOW EMPTY + PAST LAST ROW over (A B+)?.
+query IITTII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B+)?)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B'
+)
+WHERE part = 1
+ORDER BY match_no, seq_no, ord;
+----
+1 1 A NULL 1 1
+1 2 A A 2 1
+1 3 B B 2 2
+1 4 B B 2 3
+1 5 A NULL 3 1
+1 6 A A 4 1
+1 7 B B 4 2
+1 8 B B 4 3
+1 9 A NULL 5 1
+1 NULL NULL NULL 6 1
+
+# CASE_ID: EXS-SKIP-015
+# Additional variant 15: ALL ROWS OMIT EMPTY + PAST LAST ROW over (A B+)?.
+query IITTII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A B+)?)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B'
+)
+WHERE part = 1
+ORDER BY match_no, seq_no, ord;
+----
+1 2 A A 2 1
+1 3 B B 2 2
+1 4 B B 2 3
+1 6 A A 4 1
+1 7 B B 4 2
+1 8 B B 4 3
+
+# CASE_ID: EXS-SKIP-016
+# Additional variant 16: ALL ROWS WITH UNMATCHED + PAST LAST ROW over A B+.
+query IITTII
+SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_after_match_skip_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B+)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B'
+)
+WHERE part = 1
+ORDER BY ord;
+----
+1 1 A NULL NULL NULL
+1 2 A A 1 1
+1 3 B B 1 2
+1 4 B B 1 3
+1 5 A NULL NULL NULL
+1 6 A A 2 1
+1 7 B B 2 2
+1 8 B B 2 3
+1 9 A NULL NULL NULL

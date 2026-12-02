@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="row-pattern-overview" width="1825" height="862" viewBox="0 0 1825 862" role="img" aria-labelledby="row-pattern-overview-title row-pattern-overview-desc">
+  <title id="row-pattern-overview-title">A falling and rising price pattern</title>
+  <desc id="row-pattern-overview-desc">PATTERN (DOWN+ UP+) selects timestamps 2 through 5 from prices 120, 95, 90, 98, and 105. Timestamp 1 is context. The result is start_ts 2, bottom_ts 3, and end_ts 5. Right-pointing arrows follow input order; DOWN falls from the preceding price and UP rises from it.</desc>
+  <defs>
+    <linearGradient id="row-pattern-overview-card" x2="0" y2="1"><stop stop-color="var(--panel-top, #e9f4fc)"/><stop offset="1" stop-color="var(--panel-bottom, #f9fcfe)"/></linearGradient>
+    <linearGradient id="row-pattern-overview-blue" x2="0" y2="1"><stop stop-color="var(--blue-point, #8fcdf5)"/><stop offset="1" stop-color="var(--blue-point-bottom, #83c5ee)"/></linearGradient>
+    <linearGradient id="row-pattern-overview-amber" x2="0" y2="1"><stop stop-color="var(--amber-point, #fff0c5)"/><stop offset="1" stop-color="var(--amber-point-bottom, #ffe3a6)"/></linearGradient>
+    <style>
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #e6edf7;
+          --canvas: #151b26;
+          --panel-top: #1d293b;
+          --panel-bottom: #1a2433;
+          --blue-point: #8ac4ff;
+          --blue-point-bottom: #6daff5;
+          --amber-point: #ffdda7;
+          --amber-point-bottom: #ffc56d;
+          --blue-line: #6daff5;
+          --amber-line: #ffc56d;
+          --context-fill: #526781;
+          --context-line: #b9c7da;
+          --blue-outline: #b3d9ff;
+          --amber-outline: #ffc56d;
+          --blue-fill: #203957;
+          --amber-fill: #49371e;
+          --panel-line: #6daff5;
+        }
+      }
+      #row-pattern-overview text { font-family: 'DejaVu Sans Mono', monospace; fill: var(--ink, #103553); }
+      #row-pattern-overview .number { font-size: 35px; font-weight: 700; text-anchor: middle; }
+      #row-pattern-overview .label { font-size: 30px; text-anchor: middle; }
+      #row-pattern-overview .symbol { font-size: 33px; font-weight: 700; text-anchor: middle; }
+    </style>
+  </defs>
+  <rect width="1825" height="862" fill="var(--canvas, white)"/>
+  <text x="54" y="152" font-size="66" font-weight="700">PATTERN (DOWN+ UP+)</text>
+  <g fill="none" stroke-width="6" stroke-linejoin="round">
+    <path d="M174 274 L403 455 L634 500" stroke="var(--blue-line, #659fcc)"/>
+    <path d="M634 500 L863 411 L1093 340" stroke="var(--amber-line, #ce841d)"/>
+  </g>
+  <!-- Arrowheads follow input order: each row falls or rises from the preceding row. -->
+  <g fill="none" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M286.86 379.78 L311.40 382.60 L302.99 359.38" stroke="var(--blue-line, #659fcc)"/>
+    <path d="M518.50 490.74 L541.60 482.00 L523.47 465.22" stroke="var(--blue-line, #659fcc)"/>
+    <path d="M756.54 466.32 L771.40 446.60 L747.12 442.09" stroke="var(--amber-line, #ce841d)"/>
+    <path d="M984.77 387.02 L1001.00 368.40 L977.10 362.17" stroke="var(--amber-line, #ce841d)"/>
+  </g>
+  <g stroke-width="4">
+    <circle cx="174" cy="274" r="18" fill="var(--context-fill, #e1e9ef)" stroke="var(--context-line, #566c80)"/>
+    <circle cx="403" cy="455" r="18" fill="url(#row-pattern-overview-blue)" stroke="var(--blue-outline, #427fa8)"/>
+    <circle cx="634" cy="500" r="18" fill="url(#row-pattern-overview-blue)" stroke="var(--blue-outline, #427fa8)"/>
+    <circle cx="863" cy="411" r="18" fill="url(#row-pattern-overview-amber)" stroke="var(--amber-outline, #92631f)"/>
+    <circle cx="1093" cy="340" r="18" fill="url(#row-pattern-overview-amber)" stroke="var(--amber-outline, #92631f)"/>
+  </g>
+  <g class="number">
+    <text x="174" y="236">120</text><text x="403" y="417">95</text><text x="634" y="466">90</text><text x="863" y="377">98</text><text x="1093" y="303">105</text>
+  </g>
+  <text x="43" y="609" font-size="32">ts</text>
+  <g class="number" font-size="35">
+    <text x="174" y="609">1</text><text x="403" y="609">2</text><text x="634" y="609">3</text><text x="863" y="609">4</text><text x="1093" y="609">5</text>
+  </g>
+  <rect x="318" y="630" width="171" height="62" rx="11" fill="var(--blue-fill, #e5f3fe)"/>
+  <rect x="548" y="630" width="171" height="62" rx="11" fill="var(--blue-fill, #e5f3fe)"/>
+  <rect x="778" y="630" width="171" height="62" rx="11" fill="var(--amber-fill, #fff0d5)"/>
+  <rect x="1008" y="630" width="171" height="62" rx="11" fill="var(--amber-fill, #fff0d5)"/>
+  <text class="label" x="174" y="674">Context</text>
+  <g class="symbol">
+    <text x="403" y="674">↘ DOWN</text><text x="634" y="674">↘ DOWN</text><text x="863" y="674">↗ UP</text><text x="1093" y="674">↗ UP</text>
+  </g>
+  <path d="M372 709 V732 H1126 V709" fill="none" stroke="var(--amber-line, #d88e21)" stroke-width="6"/>
+  <text class="label" x="749" y="780">Selected rows</text>
+  <rect x="1246" y="208" width="536" height="447" rx="10" fill="url(#row-pattern-overview-card)" stroke="var(--panel-line, #4c88b6)" stroke-width="3.5"/>
+  <path d="M1247 318 H1781" fill="none" stroke="var(--panel-line, #4c88b6)" stroke-width="2"/>
+  <text x="1285" y="285" font-size="49" font-weight="700">Result</text>
+  <g font-size="40">
+    <text x="1288" y="408">start_ts</text><text x="1288" y="499">bottom_ts</text><text x="1288" y="590">end_ts</text>
+  </g>
+  <g font-size="48" text-anchor="end">
+    <text x="1734" y="408">2</text><text x="1734" y="499">3</text><text x="1734" y="590">5</text>
+  </g>
+</svg>

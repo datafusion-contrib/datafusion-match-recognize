@@ -1,0 +1,65 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Known A/B/C runs make classifier, match number, sequence number, and navigation results easy to check.
+statement ok
+CREATE TABLE synthetic_metadata_navigation (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT
+);
+
+statement ok
+INSERT INTO synthetic_metadata_navigation VALUES
+    (1, 1, 'A', 100),
+    (1, 2, 'B', 104),
+    (1, 3, 'B', 107),
+    (1, 4, 'C', 108),
+    (1, 5, 'A', 95),
+    (1, 6, 'B', 96),
+    (1, 7, 'B', 94),
+    (1, 8, 'C', 97),
+    (1, 9, 'A', 120),
+    (1, 10, 'B', 124),
+    (1, 11, 'C', 122),
+    (1, 12, 'X', 126),
+    (2, 1, 'A', 80),
+    (2, 2, 'B', 83),
+    (2, 3, 'C', 85),
+    (2, 4, 'A', 90),
+    (2, 5, 'B', 93),
+    (2, 6, 'B', 94),
+    (2, 7, 'C', 95),
+    (2, 8, 'X', 88);
+
+# CASE_ID: XPS-META-001
+# QUERY_FROM_CASE: EXS-META-001
+# QUERY_FROM_FILE: execution/synthetic/clause/metadata_navigation/metadata_navigation__core_variants__exs_meta_001_exs_meta_006.slt
+# Explain core case 1: row-level metadata with FIRST and LAST values.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: synthetic_metadata_navigation.part ASC NULLS LAST, match_no ASC NULLS LAST, seq_no ASC NULLS LAST, synthetic_metadata_navigation.ord ASC NULLS LAST
+02)--Projection: synthetic_metadata_navigation.part, synthetic_metadata_navigation.ord, synthetic_metadata_navigation.phase, __mr_classifier AS cls, __mr_match_number AS match_no, __mr_match_sequence_number AS seq_no, __mr_expr_0 AS start_ord, __mr_expr_1 AS last_b_ord, __mr_expr_2 AS anchor_price
+03)----WindowAggr: windowExpr=[[first(synthetic_metadata_navigation.ord, __mr_classifier_a) PARTITION BY [synthetic_metadata_navigation.part, __mr_match_number] ORDER BY [__mr_match_sequence_number ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_0, last(synthetic_metadata_navigation.ord, __mr_classifier_b) PARTITION BY [synthetic_metadata_navigation.part, __mr_match_number] ORDER BY [__mr_match_sequence_number ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_1, first(synthetic_metadata_navigation.price, __mr_classifier_a) PARTITION BY [synthetic_metadata_navigation.part, __mr_match_number] ORDER BY [__mr_match_sequence_number ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_2]]
+04)------MatchRecognize: partition_by=[synthetic_metadata_navigation.part] order_by=[synthetic_metadata_navigation.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: synthetic_metadata_navigation.phase = Utf8("A"), B: synthetic_metadata_navigation.phase = Utf8("B"), C: synthetic_metadata_navigation.phase = Utf8("C")] output={passthrough_columns=[synthetic_metadata_navigation.part,synthetic_metadata_navigation.ord,synthetic_metadata_navigation.phase,synthetic_metadata_navigation.price], metadata=[__mr_classifier,__mr_match_number,__mr_match_sequence_number], classifier_flags=[A,B]}
+05)--------Projection: synthetic_metadata_navigation.part, synthetic_metadata_navigation.ord, synthetic_metadata_navigation.phase, synthetic_metadata_navigation.price, synthetic_metadata_navigation.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_metadata_navigation.phase = Utf8View("B") IS TRUE AS __mr_symbol_b, synthetic_metadata_navigation.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
+06)----------TableScan: synthetic_metadata_navigation projection=[part, ord, phase, price]
+physical_plan
+01)ProjectionExec: expr=[part@0 as part, ord@1 as ord, phase@2 as phase, __mr_classifier@4 as cls, __mr_match_number@5 as match_no, __mr_match_sequence_number@6 as seq_no, __mr_expr_0@9 as start_ord, __mr_expr_1@10 as last_b_ord, __mr_expr_2@11 as anchor_price]
+02)--StreamingMatchWindowExec: exprs=[__mr_expr_0, __mr_expr_1, __mr_expr_2]
+03)----MatchRecognizePatternExec: pattern=[A B++ C], input_mode=HashGrouped, defines=[A: Static, B: Static, C: Static], static_input=PackedComparisons output={passthrough_columns=[part,ord,phase,price], metadata=[__mr_classifier,__mr_match_number,__mr_match_sequence_number], classifier_flags=[A,B]}
+04)------HashGroupedOrderExec: partition=[part@0], order=[ord@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x7, rows>=3]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]

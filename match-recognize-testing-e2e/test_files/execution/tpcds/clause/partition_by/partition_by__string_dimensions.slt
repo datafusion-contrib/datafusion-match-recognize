@@ -1,0 +1,243 @@
+# CASE_ID: TPCDS-PART-001
+# TPC-DS clause 01: string dimension partitions over item categories.
+query TIII
+WITH item_sales AS (
+    SELECT
+        i.i_category,
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        ss.ss_net_paid
+    FROM store_sales ss
+    JOIN item i ON ss.ss_item_sk = i.i_item_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND i.i_category IS NOT NULL
+)
+SELECT
+    category,
+    start_ticket,
+    run_len,
+    match_no
+FROM item_sales
+MATCH_RECOGNIZE (
+    PARTITION BY i_category
+    ORDER BY ss_ticket_number, ss_item_sk
+    MEASURES
+        FIRST(A.i_category) AS category,
+        FIRST(A.ss_ticket_number) AS start_ticket,
+        COUNT(A.*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{3,})
+    DEFINE
+        A AS ss_net_paid IS NOT NULL
+)
+ORDER BY match_no, category, start_ticket
+LIMIT 20;
+----
+Books 1 42 1
+Children 1 3 1
+Electronics 1 13 1
+Home 1 4 1
+Jewelry 1 36 1
+Men 1 59 1
+Music 3 98 1
+Shoes 1 18 1
+Sports 2 7 1
+Women 1 27 1
+Books 1 41 2
+Children 3 7 2
+Electronics 2 12 2
+Home 2 3 2
+Jewelry 1 35 2
+Men 1 58 2
+Music 5 97 2
+Shoes 4 17 2
+Sports 3 6 2
+Women 1 26 2
+
+# CASE_ID: TPCDS-PART-002
+# TPC-DS clause 01: customer address state partitions after dimension joins.
+query TIII
+WITH customer_sales AS (
+    SELECT
+        ca.ca_state,
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        ss.ss_net_paid
+    FROM store_sales ss
+    JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk
+    JOIN customer_address ca ON c.c_current_addr_sk = ca.ca_address_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND ca.ca_state IS NOT NULL
+)
+SELECT
+    state,
+    first_ticket,
+    row_count,
+    match_no
+FROM customer_sales
+MATCH_RECOGNIZE (
+    PARTITION BY ca_state
+    ORDER BY ss_ticket_number, ss_item_sk
+    MEASURES
+        FIRST(A.ca_state) AS state,
+        FIRST(A.ss_ticket_number) AS first_ticket,
+        COUNT(A.*) AS row_count,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{2,})
+    DEFINE
+        A AS ss_net_paid IS NOT NULL
+)
+ORDER BY match_no, state, first_ticket
+LIMIT 20;
+----
+AK 78 87 1
+AL 2 84 1
+AR 19 8 1
+AZ 383 4 1
+CA 62 17 1
+CO 1 55 1
+CT 44 39 1
+DE 625 9 1
+FL 6 5 1
+GA 5 27 1
+HI 178 58 1
+IA 41 26 1
+ID 81 9 1
+IL 55 29 1
+IN 40 7 1
+KS 21 39 1
+KY 8 18 1
+LA 3 153 1
+MA 17 136 1
+MD 262 64 1
+
+# CASE_ID: TPCDS-PART-003
+# TPC-DS clause 01: promotion channel flag partitions.
+query TTTII
+WITH promo_sales AS (
+    SELECT
+        p.p_channel_email,
+        p.p_channel_catalog,
+        p.p_discount_active,
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        ss.ss_net_paid
+    FROM store_sales ss
+    JOIN promotion p ON ss.ss_promo_sk = p.p_promo_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND p.p_channel_email IS NOT NULL
+      AND p.p_channel_catalog IS NOT NULL
+      AND p.p_discount_active IS NOT NULL
+)
+SELECT
+    email_flag,
+    catalog_flag,
+    active_flag,
+    first_ticket,
+    row_count
+FROM promo_sales
+MATCH_RECOGNIZE (
+    PARTITION BY p_channel_email, p_channel_catalog, p_discount_active
+    ORDER BY ss_ticket_number, ss_item_sk
+    MEASURES
+        FIRST(A.p_channel_email) AS email_flag,
+        FIRST(A.p_channel_catalog) AS catalog_flag,
+        FIRST(A.p_discount_active) AS active_flag,
+        FIRST(A.ss_ticket_number) AS first_ticket,
+        COUNT(A.*) AS row_count
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{2,})
+    DEFINE
+        A AS ss_net_paid IS NOT NULL
+)
+ORDER BY row_count DESC, email_flag, catalog_flag, active_flag, first_ticket
+LIMIT 20;
+----
+N N N 2497 297
+N N N 2497 296
+N N N 2498 295
+N N N 2498 294
+N N N 2498 293
+N N N 2498 292
+N N N 2498 291
+N N N 2498 290
+N N N 2498 289
+N N N 2498 288
+N N N 2498 287
+N N N 2498 286
+N N N 2498 285
+N N N 2498 284
+N N N 2498 283
+N N N 2498 282
+N N N 2499 281
+N N N 2499 280
+N N N 2499 279
+N N N 2499 278
+
+# CASE_ID: TPCDS-PART-004
+# TPC-DS clause 01: composite item/customer string partitions.
+query TTIII
+WITH classified_sales AS (
+    SELECT
+        i.i_category,
+        c.c_preferred_cust_flag,
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        ss.ss_net_paid
+    FROM store_sales ss
+    JOIN item i ON ss.ss_item_sk = i.i_item_sk
+    JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND i.i_category IS NOT NULL
+      AND c.c_preferred_cust_flag IS NOT NULL
+)
+SELECT
+    category,
+    preferred_flag,
+    first_ticket,
+    paid_rows,
+    match_no
+FROM classified_sales
+MATCH_RECOGNIZE (
+    PARTITION BY i_category, c_preferred_cust_flag
+    ORDER BY ss_ticket_number, ss_item_sk
+    MEASURES
+        FIRST(A.i_category) AS category,
+        FIRST(A.c_preferred_cust_flag) AS preferred_flag,
+        FIRST(A.ss_ticket_number) AS first_ticket,
+        COUNT(A.*) AS paid_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{3,})
+    DEFINE
+        A AS ss_net_paid IS NOT NULL
+)
+ORDER BY match_no, category, preferred_flag, first_ticket
+LIMIT 20;
+----
+Books N 2 23 1
+Books Y 1 81 1
+Children N 2 4 1
+Children Y 1 80 1
+Electronics N 2 57 1
+Electronics Y 1 5 1
+Home N 2 50 1
+Home Y 1 96 1
+Jewelry N 2 17 1
+Jewelry Y 1 145 1
+Men N 2 37 1
+Men Y 1 64 1
+Music N 5 45 1
+Music Y 3 102 1
+Shoes N 5 216 1
+Shoes Y 1 7 1
+Sports N 7 5 1
+Sports Y 3 13 1
+Women N 2 21 1
+Women Y 1 20 1

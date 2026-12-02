@@ -1,0 +1,136 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: SMK-EXT-001
+
+# QUERY_FROM_CASE: EXT-SKIP-002
+# QUERY_FROM_FILE: execution/tpch/clause/after_match_skip/after_match_skip__core_variants.slt
+# TPCH smoke: one-row summaries using a full lineitem scan.
+# No tiny-window input caps; final ordering uses descending match number
+# so the query validates tail behavior rather than an early prefix.
+query TIIIIRI
+/* DERIVED_QUERY */ SELECT 1;
+----
+TRUCK 59973 2 4 1 0.03 1197
+TRUCK 59971 5 2 2 0.02 1196
+TRUCK 59968 7 1 1 0.07 1195
+TRUCK 59938 3 1 4 0.01 1194
+TRUCK 59846 4 5 1 0.02 1193
+TRUCK 59843 3 1 2 0.02 1192
+TRUCK 59842 1 1 3 0.02 1191
+TRUCK 59713 4 1 4 0.01 1190
+TRUCK 59687 6 1 2 0.03 1189
+TRUCK 59650 4 1 1 0 1188
+TRUCK 59620 3 6 3 0.09 1187
+TRUCK 59589 2 2 1 0.06 1186
+TRUCK 59557 2 3 2 0.03 1185
+AIR 59940 1 4 1 0 1184
+TRUCK 59527 6 6 1 0.04 1184
+AIR 59845 3 5 1 0.09 1183
+TRUCK 59524 1 6 2 0.03 1183
+AIR 59808 4 1 2 0.07 1182
+TRUCK 59521 2 1 2 0.03 1182
+AIR 59777 4 1 1 0.02 1181
+
+# TPCH smoke: all-rows traces with classifier and navigation metadata.
+# This keeps bounded output while still exercising large-table matching.
+# CASE_ID: SMK-EXT-002
+
+query TIITIIIRRR
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_shipdate
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no,
+    run_len,
+    prev_discount,
+    next_tax,
+    last_up_discount
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(START.l_shipmode) AS ship_mode,
+        FIRST(START.l_orderkey) AS start_orderkey,
+        l_linenumber AS line_no,
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        COUNT(UP.*) AS run_len,
+        PREV(l_discount, 1, 0) AS prev_discount,
+        NEXT(l_tax, 1, 0) AS next_tax,
+        LAST(UP.l_discount) AS last_up_discount
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (START UP+ DOWN)
+    DEFINE
+        START AS l_linenumber = 1,
+        UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+)
+ORDER BY match_no DESC, ship_mode, seq_no, start_orderkey
+LIMIT 40;
+----
+TRUCK 59973 1 START 1197 1 0 0.03 0.08 NULL
+TRUCK 59973 2 UP 1197 2 1 0.03 0.08 0.04
+TRUCK 59973 4 DOWN 1197 3 1 0.04 0.07 0.04
+TRUCK 59971 1 START 1196 1 0 0.08 0.05 NULL
+TRUCK 59971 5 UP 1196 2 1 0.02 0.02 0.07
+TRUCK 59971 7 UP 1196 3 2 0.07 0.06 0.1
+TRUCK 59971 2 DOWN 1196 4 2 0.1 0.01 0.1
+TRUCK 59968 1 START 1195 1 0 0.06 0.01 NULL
+TRUCK 59968 7 UP 1195 2 1 0.07 0.02 0.08
+TRUCK 59968 1 DOWN 1195 3 1 0.08 0.05 0.08
+TRUCK 59938 1 START 1194 1 0 0.08 0.02 NULL
+TRUCK 59938 3 UP 1194 2 1 0.01 0.08 0.01
+TRUCK 59938 2 UP 1194 3 2 0.01 0.04 0.06
+TRUCK 59938 1 UP 1194 4 3 0.06 0.01 0.07
+TRUCK 59938 7 UP 1194 5 4 0.07 0.02 0.08
+TRUCK 59938 1 DOWN 1194 6 4 0.08 0.05 0.08
+TRUCK 59846 1 START 1193 1 0 0.04 0.02 NULL
+TRUCK 59846 4 UP 1193 2 1 0.02 0.02 0.07
+TRUCK 59846 5 DOWN 1193 3 1 0.07 0.01 0.07
+TRUCK 59843 1 START 1192 1 0 0.02 0.07 NULL
+TRUCK 59843 3 UP 1192 2 1 0.02 0.02 0.03
+TRUCK 59843 7 UP 1192 3 2 0.03 0.07 0.04
+TRUCK 59843 1 DOWN 1192 4 2 0.04 0.02 0.04
+TRUCK 59842 1 START 1191 1 0 0.04 0.04 NULL
+TRUCK 59842 1 UP 1191 2 1 0.02 0.07 0.02
+TRUCK 59842 3 UP 1191 3 2 0.02 0.02 0.03
+TRUCK 59842 7 UP 1191 4 3 0.03 0.07 0.04
+TRUCK 59842 1 DOWN 1191 5 3 0.04 0.02 0.04
+TRUCK 59713 1 START 1190 1 0 0.03 0.01 NULL
+TRUCK 59713 4 UP 1190 2 1 0.01 0.05 0.01
+TRUCK 59713 5 UP 1190 3 2 0.01 0 0.09
+TRUCK 59713 2 UP 1190 4 3 0.09 0.02 0.09
+TRUCK 59713 4 UP 1190 5 4 0.09 0.05 0.09
+TRUCK 59713 1 DOWN 1190 6 4 0.09 0.02 0.09
+TRUCK 59687 1 START 1189 1 0 0.07 0.03 NULL
+TRUCK 59687 6 UP 1189 2 1 0.03 0 0.03
+TRUCK 59687 1 UP 1189 3 2 0.03 0.03 0.03
+TRUCK 59687 1 DOWN 1189 4 2 0.03 0.01 0.03
+TRUCK 59650 1 START 1188 1 0 0.03 0.03 NULL
+TRUCK 59650 4 UP 1188 2 1 0 0.05 0.1

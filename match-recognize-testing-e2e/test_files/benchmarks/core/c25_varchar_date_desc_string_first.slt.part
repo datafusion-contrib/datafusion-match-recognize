@@ -1,0 +1,53 @@
+# C25: VARCHAR and DATE DESC ordering with cross-row string FIRST() equality
+# CASE_ID: BM-CORE-C25
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: ordering-and-streams
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipmode ASC, l_returnflag ASC, l_shipdate DESC, l_orderkey ASC, l_linenumber ASC
+
+query TIIR
+WITH l AS (
+    SELECT
+        l_suppkey,
+        l_shipmode,
+        l_returnflag,
+        l_shipdate,
+        l_orderkey,
+        l_linenumber,
+        CAST(l_extendedprice AS DOUBLE) AS p
+    FROM lineitem
+),
+matches AS (
+    SELECT shipmode, run_len, sum_p
+    FROM l
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipmode, l_returnflag, l_shipdate DESC, l_orderkey, l_linenumber
+        MEASURES
+            FIRST(MODE_RUN.l_shipmode) AS shipmode,
+            COUNT(*) AS run_len,
+            SUM(p) AS sum_p
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (MODE_RUN{5,})
+        DEFINE
+            MODE_RUN AS l_shipmode = FIRST(MODE_RUN.l_shipmode)
+                AND (PREV(p) IS NULL OR p >= 0.85 * PREV(p))
+    )
+)
+SELECT
+    shipmode,
+    COUNT(*) AS match_cnt,
+    SUM(run_len) AS total_rows,
+    ROUND(SUM(sum_p), 2) AS tot_p
+FROM matches
+GROUP BY shipmode
+ORDER BY shipmode
+----
+AIR 38 209 8394800.97
+FOB 52 277 12143849.6
+MAIL 40 212 9386220.09
+RAIL 58 317 13744372.6
+REG AIR 37 203 8047208.15
+SHIP 54 290 12878558.09
+TRUCK 52 284 12515171.52

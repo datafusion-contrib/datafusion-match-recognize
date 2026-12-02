@@ -1,0 +1,400 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_define.slt.part
+include ../../../../shared/setup/sql_adapter.slt.part
+
+# CASE_ID: EXS-DEF-117
+# Table-qualified input columns are not treated as pattern-symbol navigation.
+query IIII
+SELECT
+    part,
+    match_no,
+    qualified_price,
+    plain_price
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        synthetic_define.price AS qualified_price,
+        price AS plain_price
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B'
+)
+ORDER BY part, match_no;
+----
+1 1 109 109
+1 2 102 102
+1 3 121 121
+2 1 97 97
+2 2 115 115
+2 3 103 103
+
+# CASE_ID: EXS-DEF-118
+# FIRST_VALUE in DEFINE uses the input partition's window bounds.
+query IIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C' AND price < FIRST_VALUE(price) + 10
+)
+ORDER BY part, match_no;
+----
+1 5 8 1
+2 1 4 1
+
+# CASE_ID: EXS-DEF-119
+# ROW_NUMBER, RANK, and DENSE_RANK in DEFINE use the input partition.
+# Part 3's B ranks are 2, 3, 3; part 4's are 2, 2, 4, so only part 4 fails.
+# Both added C rows have DENSE_RANK 4. Tied rows are identical B rows.
+query IIIII
+WITH input AS (
+    SELECT part, ord, kind FROM synthetic_define
+    UNION ALL
+    SELECT * FROM (VALUES
+        (3, 1, 'A'), (3, 2, 'B'), (3, 3, 'B'), (3, 3, 'B'), (3, 4, 'C'),
+        (4, 1, 'A'), (4, 2, 'B'), (4, 2, 'B'), (4, 3, 'B'), (4, 4, 'C')
+    ) AS rank_boundaries(part, ord, kind)
+)
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    b_rows,
+    match_no
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A' AND ROW_NUMBER() = 1,
+        B AS kind = 'B' AND RANK() <= 3,
+        C AS kind = 'C' AND DENSE_RANK() <= 4
+)
+ORDER BY part, match_no;
+----
+1 1 4 2 1
+2 1 4 2 1
+3 1 4 3 1
+
+# CASE_ID: EXS-DEF-119-DENSE-RANK
+# Only C's DENSE_RANK bound rejects part 2 (rank 5); part 1 meets it (rank 4).
+# Tied B rows make C's ordinary RANK 5 and 6, respectively.
+query IIIII
+WITH input(part, ord, kind) AS (VALUES
+    (1, 1, 'A'), (1, 2, 'B'), (1, 2, 'B'), (1, 3, 'B'), (1, 4, 'C'),
+    (2, 1, 'A'), (2, 2, 'B'), (2, 2, 'B'), (2, 3, 'B'), (2, 4, 'B'), (2, 5, 'C')
+)
+SELECT part, start_ord, end_ord, b_rows, match_no
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES FIRST(A.ord) AS start_ord, FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows, MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH PATTERN (A B+ C)
+    DEFINE A AS kind = 'A' AND ROW_NUMBER() = 1,
+        B AS kind = 'B',
+        C AS kind = 'C' AND DENSE_RANK() <= 4
+)
+ORDER BY part, match_no;
+----
+1 1 4 3 1
+
+# CASE_ID: EXS-DEF-019
+# NTILE, CUME_DIST, and PERCENT_RANK in DEFINE use the input partition.
+query IIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    b_rows,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A' AND NTILE(2) = 1,
+        B AS kind = 'B' AND CUME_DIST() <= 0.4,
+        C AS kind = 'C' AND PERCENT_RANK() <= 0.4
+)
+ORDER BY part, match_no;
+----
+1 1 4 2 1
+2 1 4 2 1
+
+# CASE_ID: EXS-DEF-021
+# An aggregate with OVER in DEFINE remains a standard window over the input partition.
+query IIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    b_rows,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A'
+             AND SUM(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) >= price,
+        B AS kind = 'B'
+             AND AVG(price) OVER (ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) >= 100,
+        C AS kind = 'C'
+             AND COUNT(*) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) >= 4
+)
+ORDER BY part, match_no;
+----
+1 1 4 2 1
+1 5 8 2 2
+1 9 11 1 3
+2 5 7 1 1
+2 8 10 1 2
+
+# CASE_ID: EXS-DEF-023
+# Aggregate ORDER BY clauses cannot use pattern-qualified sort expressions.
+query error DataFusion error: Error during planning: MATCH_RECOGNIZE source DEFINE aggregate ORDER BY cannot contain pattern field references
+SELECT
+    part,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+             AND COALESCE(SUM(B.price ORDER BY B.qty DESC), 0) >= 200
+);
+
+
+# CASE_ID: EXS-DEF-129
+# An explicit window ORDER BY retains its running default frame.
+query III
+SELECT s, e, n
+FROM wp08_prices
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES FIRST(A.ts) AS s, LAST(A.ts) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS SUM(price) OVER (ORDER BY ts) <= 30
+);
+----
+1 2 2
+
+# CASE_ID: EXS-DEF-130
+# LAST_VALUE follows the frame of the user-written window.
+query III
+SELECT s, e, n
+FROM wp08_prices
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES FIRST(A.ts) AS s, LAST(A.ts) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS last_value(price) OVER (ORDER BY ts) = price
+);
+----
+1 4 4
+
+# CASE_ID: EXS-DEF-131
+# Injected LAG uses the matcher's DESC NULLS LAST ordering.
+query IITI
+SELECT ts, price, cls, mn
+FROM wp08_desc
+MATCH_RECOGNIZE (
+    ORDER BY ts DESC
+    MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS mn
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (A B+)
+    DEFINE B AS price > LAG(price)
+)
+ORDER BY price;
+----
+3 10 A 1
+2 20 B 1
+1 30 B 1
+NULL 100 B 1
+
+# CASE_ID: EXS-DEF-132
+# Injected FIRST_VALUE shares the matcher's resolved ordering.
+query II
+SELECT s, p
+FROM wp08_desc
+MATCH_RECOGNIZE (
+    ORDER BY ts DESC
+    MEASURES FIRST(A.ts) AS s, A.price AS p
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE A AS price = first_value(price)
+);
+----
+3 10
+
+# CASE_ID: EXS-DEF-143
+# Injecting ORDER BY preserves a whole-partition frame.
+query III
+SELECT s, e, n FROM wp08_prices MATCH_RECOGNIZE (
+    ORDER BY ts MEASURES FIRST(A.ts) AS s, LAST(A.ts) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN (A+)
+    DEFINE A AS SUM(price) OVER () = 100
+);
+----
+1 4 4
+
+# CASE_ID: EXS-DEF-144
+# Injecting ORDER BY preserves a whole-partition frame.
+query III
+SELECT s, e, n FROM wp08_prices MATCH_RECOGNIZE (
+    ORDER BY ts MEASURES FIRST(A.ts) AS s, LAST(A.ts) AS e, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN (A+)
+    DEFINE A AS SUM(price) OVER (PARTITION BY 1) = 100
+);
+----
+1 4 4
+
+# CASE_ID: EXS-DEF-WINDOW-DEFAULTS
+# A direct window inherits the matcher partition. A fully scoped window can use TRY_CAST.
+query I
+WITH t(part, ord) AS (VALUES (1, 1), (2, 1))
+SELECT COUNT(*) FROM t MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    PATTERN (A)
+    DEFINE A AS COUNT(*) OVER () = 1
+        AND TRY_CAST(COUNT(*) OVER (PARTITION BY part ORDER BY ord) AS BIGINT) = 1
+);
+----
+2
+
+# CASE_ID: EXS-DEF-WRAPPED-WINDOW-DEFAULTS
+# Planning rejects this wrapper because its window needs the matcher partition.
+query error MATCH_RECOGNIZE DEFINE does not support TRY_CAST
+WITH t(part, ord) AS (VALUES (1, 1), (2, 1))
+SELECT COUNT(*) FROM t MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    PATTERN (A)
+    DEFINE A AS TRY_CAST(COUNT(*) OVER () AS BIGINT) = 1
+);
+
+# CASE_ID: EXS-DEF-NAMED-WINDOW
+query error MATCH_RECOGNIZE DEFINE does not support named window 'newest'
+SELECT ts FROM wp08_prices MATCH_RECOGNIZE (
+    ORDER BY ts
+    ALL ROWS PER MATCH PATTERN (A)
+    DEFINE A AS ROW_NUMBER() OVER newest = 1
+) WINDOW newest AS (ORDER BY ts DESC);
+
+# CASE_ID: EXS-DEF-PARENTHESIZED-NAMED-WINDOW
+query error MATCH_RECOGNIZE DEFINE does not support named window 'newest'
+SELECT ts FROM wp08_prices MATCH_RECOGNIZE (
+    ORDER BY ts
+    ALL ROWS PER MATCH PATTERN (A)
+    DEFINE A AS ROW_NUMBER() OVER (newest) = 1
+) WINDOW newest AS (ORDER BY ts DESC);
+
+# CASE_ID: EXS-DEF-COUNT-INVALID-WINDOW-FRAME
+# A constant COUNT condition must preserve validation of an ordinary window.
+query error Invalid window frame: start bound
+WITH t(v) AS (VALUES (1))
+SELECT m FROM t MATCH_RECOGNIZE (
+    MEASURES MATCH_NUMBER() AS m
+    PATTERN (A)
+    DEFINE A AS COUNT(v) OVER (
+        ORDER BY v ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING
+    ) >= 0
+);
+
+# CASE_ID: EXS-DEF-SUM-INVALID-WINDOW-FRAME
+# A zero-or-NULL SUM condition must preserve the same frame error.
+query error Invalid window frame: start bound
+WITH t(v) AS (VALUES (1))
+SELECT m FROM t MATCH_RECOGNIZE (
+    MEASURES MATCH_NUMBER() AS m
+    PATTERN (A)
+    DEFINE A AS SUM(0) OVER (
+        ORDER BY v ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING
+    ) IS NULL OR SUM(0) OVER (
+        ORDER BY v ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING
+    ) = 0
+);
+
+# CASE_ID: EXS-DEF-ZERO-WINDOW-DECIMAL-COERCION
+# DataFusion rounds the tiny literal to decimal zero before comparing.
+query I
+WITH t(v) AS (VALUES (1))
+SELECT COUNT(*) FROM t MATCH_RECOGNIZE (
+    PATTERN (A)
+    DEFINE A AS AVG(CAST(0 AS DECIMAL(10, 2))) OVER (ORDER BY v) IS NULL
+        OR AVG(CAST(0 AS DECIMAL(10, 2))) OVER (ORDER BY v) < 1e-20
+);
+----
+0
+
+# CASE_ID: EXS-DEF-ZERO-SUM-UNSUPPORTED-TRY-CAST
+# A zero-or-NULL SUM condition preserves validation of the argument's cast.
+query error requires match-aware DEFINEs|Unsupported TRY_CAST from List\(Int64\) to Int64
+WITH t(ord, items) AS (VALUES (1, ARRAY[1]))
+SELECT COUNT(*) FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    PATTERN (A)
+    DEFINE A AS
+        SUM(CASE WHEN TRY_CAST(items AS BIGINT) IS NULL THEN 0 ELSE 0 END) IS NULL
+        OR SUM(CASE WHEN TRY_CAST(items AS BIGINT) IS NULL THEN 0 ELSE 0 END) = 0
+);

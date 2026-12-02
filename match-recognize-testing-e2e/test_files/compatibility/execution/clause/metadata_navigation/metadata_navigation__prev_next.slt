@@ -1,0 +1,369 @@
+# CASE_ID: TCX-META-001
+# Navigation Function Tests for MATCH_RECOGNIZE
+# Tests: PREV, NEXT, FIRST, LAST functions
+# Uses TPC-H rows so DataFusion and Trino evaluate the same input.
+
+
+# Confirm that the expected TPC-H rows are loaded.
+query I
+SELECT COUNT(*) FROM lineitem;
+----
+60175
+
+# =============================================================================
+# 6.1 PREV Function
+# =============================================================================
+
+# Test 6.1.1: PREV with offset 1 (previous row)
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_price, m_prev_price, m_price_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_extendedprice AS m_curr_price,
+        PREV(l_extendedprice, 1) AS m_prev_price,
+        l_extendedprice - PREV(l_extendedprice, 1) AS m_price_change
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity > 20
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 2 56688.12 24710.35 31977.77
+1 4 25816.56 12301.04 13515.52
+1 5 27389.76 25816.56 1573.2
+1 6 33828.8 27389.76 6439.04
+2 1 36596.28 NULL NULL
+3 1 42436.8 NULL NULL
+3 2 53468.31 42436.8 11031.51
+3 3 32029.56 53468.31 -21438.75
+3 5 48519.24 2388.58 46130.66
+3 6 39588.12 48519.24 -8931.12
+4 1 53456.4 NULL NULL
+5 2 29672.24 14806.2 14866.04
+5 3 63818.5 29672.24 34146.26
+6 1 48040.43 NULL NULL
+7 3 85051.24 12190.05 72861.19
+
+# Test 6.1.2: PREV with offset 2
+# CASE_ID: TCX-META-PREV-NEXT-003
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_qty, m_prev1_qty, m_prev2_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_curr_qty,
+        PREV(l_quantity, 1) AS m_prev1_qty,
+        PREV(l_quantity, 2) AS m_prev2_qty
+    ALL ROWS PER MATCH
+    PATTERN (A{4,})
+    DEFINE
+        A AS l_discount < 0.08
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+35 1 24 NULL NULL
+35 2 34 24 NULL
+35 3 7 34 24
+35 4 25 7 34
+39 3 46 26 44
+39 4 32 46 26
+39 5 43 32 46
+39 6 40 43 32
+68 1 3 NULL NULL
+68 2 46 3 NULL
+68 3 46 46 3
+68 4 20 46 46
+68 5 27 20 46
+68 6 30 27 20
+70 1 8 NULL NULL
+
+# Test 6.1.3: PREV offsets on price values
+# CASE_ID: TCX-META-PREV-NEXT-004
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_price, m_prev_price, m_prev2_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_extendedprice AS m_curr_price,
+        PREV(l_extendedprice, 1) AS m_prev_price,
+        PREV(l_extendedprice, 2) AS m_prev2_price
+    ALL ROWS PER MATCH
+    PATTERN (A{3,5})
+    DEFINE
+        A AS l_tax > 0.03
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+7 2 12190.05 20673.84 NULL
+7 3 85051.24 12190.05 20673.84
+7 4 42913.64 85051.24 12190.05
+34 1 23203.44 NULL NULL
+34 2 39509.58 23203.44 NULL
+34 3 9586.14 39509.58 23203.44
+35 2 51735.08 21720 NULL
+35 3 7771.4 51735.08 21720
+35 4 43821.25 7771.4 51735.08
+35 5 37440.8 43821.25 7771.4
+39 1 40656.88 NULL NULL
+39 2 45964.36 40656.88 NULL
+39 3 72664.82 45964.36 40656.88
+39 4 35398.4 72664.82 45964.36
+67 1 4468.84 NULL NULL
+
+# Test 6.1.4: PREV in calculations (deltas)
+# CASE_ID: TCX-META-PREV-NEXT-005
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_discount, m_prev_discount, m_discount_delta
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_discount AS m_discount,
+        PREV(l_discount, 1) AS m_prev_discount,
+        l_discount - PREV(l_discount, 1) AS m_discount_delta
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_extendedprice > 30000
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 2 0.09 0.04 0.05
+1 6 0.07 0.1 -0.03
+2 1 0 NULL NULL
+3 1 0.06 NULL NULL
+3 2 0.1 0.06 0.04
+3 3 0.06 0.1 -0.04
+3 5 0.04 0.01 0.03
+3 6 0.1 0.04 0.06
+4 1 0.03 NULL NULL
+5 3 0.08 0.07 0.01
+6 1 0.08 NULL NULL
+7 3 0.1 0.08 0.02
+7 4 0.03 0.1 -0.07
+7 5 0.08 0.03 0.05
+7 6 0.06 0.08 -0.02
+
+# Test 6.1.5: PREV in DEFINE: basic rising pattern
+# CASE_ID: TCX-META-PREV-NEXT-006
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_qty, m_prev_qty, m_qty_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_curr_qty,
+        PREV(l_quantity, 1) AS m_prev_qty,
+        l_quantity - PREV(l_quantity, 1) AS m_qty_change
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity > PREV(l_quantity, 1)
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 2 36 17 19
+1 4 28 8 20
+1 6 32 24 8
+3 2 49 45 4
+3 5 28 2 26
+5 2 26 15 11
+5 3 50 26 24
+7 3 46 9 37
+7 5 38 28 10
+32 2 32 28 4
+32 4 4 2 2
+32 5 44 4 40
+33 2 32 31 1
+33 4 41 5 36
+34 2 22 13 9
+
+# Test 6.1.6: NEXT in DEFINE: basic rising pattern
+# CASE_ID: TCX-META-PREV-NEXT-007
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_qty, m_next_qty, m_future_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_curr_qty,
+        NEXT(l_quantity, 1) AS m_next_qty,
+        NEXT(l_quantity, 1) - l_quantity AS m_future_change
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS NEXT(l_quantity, 1) > l_quantity
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 1 17 36 19
+1 3 8 28 20
+1 5 24 32 8
+3 1 45 49 4
+3 4 2 28 26
+5 1 15 26 11
+5 2 26 50 24
+7 2 9 46 37
+7 4 28 38 10
+32 1 28 32 4
+32 3 2 4 2
+32 4 4 44 40
+33 1 31 32 1
+33 3 5 41 36
+34 1 13 22 9
+
+# =============================================================================
+# 6.2 NEXT Function
+# =============================================================================
+
+# Test 6.2.1: NEXT with offset 1 (next row)
+# CASE_ID: TCX-META-PREV-NEXT-008
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_qty, m_next_qty, m_future_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_curr_qty,
+        NEXT(l_quantity, 1) AS m_next_qty,
+        NEXT(l_quantity, 1) - l_quantity AS m_future_change
+    ALL ROWS PER MATCH
+    PATTERN (A{3,})
+    DEFINE
+        A AS l_quantity BETWEEN 15 AND 45
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+1 4 28 24 -4
+1 5 24 32 8
+1 6 32 NULL NULL
+7 4 28 38 10
+7 5 38 35 -3
+7 6 35 5 -30
+35 4 25 34 9
+35 5 34 28 -6
+35 6 28 NULL NULL
+37 1 40 39 -1
+37 2 39 43 4
+37 3 43 NULL NULL
+39 4 32 43 11
+39 5 43 40 -3
+39 6 40 NULL NULL
+
+# Test 6.2.2: NEXT with larger offsets
+# CASE_ID: TCX-META-PREV-NEXT-009
+
+query IIRRRR
+SELECT m_orderkey, m_linenumber, m_curr_price, m_next1, m_next2, m_next3
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_extendedprice AS m_curr_price,
+        NEXT(l_extendedprice, 1) AS m_next1,
+        NEXT(l_extendedprice, 2) AS m_next2,
+        NEXT(l_extendedprice, 3) AS m_next3
+    ALL ROWS PER MATCH
+    PATTERN (A{5,})
+    DEFINE
+        A AS l_discount > 0.04
+)
+ORDER BY 1, 2, 3, 4, 5, 6
+LIMIT 15;
+----
+1 2 56688.12 12301.04 25816.56 27389.76
+1 3 12301.04 25816.56 27389.76 33828.8
+1 4 25816.56 27389.76 33828.8 NULL
+1 5 27389.76 33828.8 NULL NULL
+1 6 33828.8 NULL NULL NULL
+69 2 30177.28 21664.29 3829.11 76520.64
+69 3 21664.29 3829.11 76520.64 24982.14
+69 4 3829.11 76520.64 24982.14 NULL
+69 5 76520.64 24982.14 NULL NULL
+69 6 24982.14 NULL NULL NULL
+387 1 1268.36 60039.84 74598.4 27750.64
+387 2 60039.84 74598.4 27750.64 44335.36
+387 3 74598.4 27750.64 44335.36 NULL
+387 4 27750.64 44335.36 NULL NULL
+387 5 44335.36 NULL NULL NULL
+
+# Test 6.2.3: NEXT offsets on tax values
+# CASE_ID: TCX-META-PREV-NEXT-010
+
+query IIRRR
+SELECT m_orderkey, m_linenumber, m_curr_tax, m_next_tax, m_next2_tax
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_tax AS m_curr_tax,
+        NEXT(l_tax, 1) AS m_next_tax,
+        NEXT(l_tax, 2) AS m_next2_tax
+    ALL ROWS PER MATCH
+    PATTERN (A{2,4})
+    DEFINE
+        A AS l_quantity > 25
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;
+----
+3 1 0 0 0.07
+3 2 0 0.07 0.06
+3 3 0.07 0.06 0
+3 5 0 0.02 NULL
+3 6 0.02 NULL NULL
+5 2 0.08 0.03 NULL
+5 3 0.03 NULL NULL
+7 3 0.07 0.04 0.01
+7 4 0.04 0.01 0.03
+7 5 0.01 0.03 0.02
+7 6 0.03 0.02 NULL
+32 1 0.08 0 0.02
+32 2 0 0.02 0.03
+33 1 0.04 0.05 0.03
+33 2 0.05 0.03 0

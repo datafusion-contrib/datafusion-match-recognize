@@ -1,0 +1,154 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-DEF-012
+# TPCH clause 04: cross-symbol DEFINE with a fresh FIRST(A.l_discount) threshold for each order.
+query II
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT b_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            COUNT(B.*) AS b_rows
+        ONE ROW PER MATCH
+        PATTERN (A B+)
+        DEFINE
+            A AS l_linenumber = 1,
+            B AS l_discount >= FIRST(A.l_discount) - 0.03
+    )
+)
+SELECT COUNT(*) AS match_count, SUM(b_rows) AS matched_b_rows
+FROM mr;
+----
+562 687
+
+# CASE_ID: EXT-DEF-013
+# TPCH clause 04: cross-symbol DEFINE with a fresh LAST(A.l_tax) threshold for each order.
+query II
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+),
+mr AS (
+    SELECT b_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            COUNT(B.*) AS b_rows
+        ONE ROW PER MATCH
+        PATTERN (A+ B+)
+        DEFINE
+            A AS l_linenumber <= 4,
+            B AS l_tax <= LAST(A.l_tax) + 0.02
+    )
+)
+SELECT COUNT(*) AS match_count, SUM(b_rows) AS matched_b_rows
+FROM mr;
+----
+1233 1325
+
+# CASE_ID: EXT-DEF-014
+# TPCH clause 04: aggregate DEFINE predicate with COUNT and AVG constraints.
+# On SF0.01, the tax cap rejects extensions and still allows multirow matches.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('RAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS COUNT(A.*) <= 6 AND AVG(A.l_tax) <= 0.06
+    )
+)
+SELECT
+    l_shipmode,
+    COUNT(*) AS match_count,
+    SUM(run_len) AS matched_rows
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+RAIL 1417 8046
+TRUCK 1455 8168
+
+# CASE_ID: EXT-DEF-015
+# TPCH clause 04: aggregate DEFINE predicate with MIN/MAX bounded spread.
+# Match and row totals distinguish greedy runs from valid singleton matches.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS COUNT(A.*) <= 5 AND (MAX(A.l_discount) - MIN(A.l_discount)) <= 0.08
+    )
+)
+SELECT
+    l_shipmode,
+    COUNT(*) AS match_count,
+    SUM(run_len) AS matched_rows
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+MAIL 2106 8669
+TRUCK 2139 8710

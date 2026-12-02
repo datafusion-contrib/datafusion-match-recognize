@@ -1,0 +1,442 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-PAT-054
+# Reluctant plus leaves its first successful continuation; unmatched trailing A is omitted.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 B
+3 2 A
+4 2 B
+
+# CASE_ID: EXS-PAT-055
+# Reluctant star prefers zero A rows when B can consume the next row.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A*? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 B
+2 2 B
+3 3 B
+4 4 B
+5 5 B
+
+# CASE_ID: EXS-PAT-056
+# Reluctant optional similarly prefers the absent A branch.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A?? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 B
+2 2 B
+3 3 B
+4 4 B
+5 5 B
+
+# CASE_ID: EXS-PAT-057
+# A reluctant range stops at its lower bound when the suffix succeeds.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A{1,3}? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 B
+3 2 A
+4 2 B
+
+# CASE_ID: EXS-PAT-058
+# The first match takes the reluctant branch, and the second prefers X.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((X | A+?) B)
+    DEFINE A AS TRUE, X AS id = 3
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 B
+3 2 X
+4 2 B
+
+# CASE_ID: EXS-PAT-REL-001
+# Reluctance preserves the required exact count.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A{2}? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 A
+3 1 B
+
+# CASE_ID: EXS-PAT-REL-002
+# An unbounded reluctant lower bound consumes its required copies first.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A{2,}? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 A
+3 1 B
+
+# CASE_ID: EXS-PAT-REL-003
+# A reluctant upper bound allows zero copies.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A{,2}? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 B
+2 2 B
+3 3 B
+4 4 B
+5 5 B
+
+# CASE_ID: EXS-PAT-REL-004
+# Greedy control for the same all-true input consumes the longest valid A prefix.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+ B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 A
+3 1 A
+4 1 A
+5 1 B
+
+# CASE_ID: EXS-PAT-REL-005
+# Reluctant repetition grows until the closing role accepts.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5), (6))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+? B)
+    DEFINE A AS TRUE, B AS id % 3 = 0
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 A
+3 1 B
+4 2 A
+5 2 A
+6 2 B
+
+# CASE_ID: EXS-PAT-REL-006
+# Reluctance is local: the following greedy repetition still consumes every row.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A*? B+)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 B
+2 1 B
+3 1 B
+4 1 B
+5 1 B
+
+# CASE_ID: EXS-PAT-REL-007
+# An earlier branch wins even when its reluctant repetition yields a longer match.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A+? B | C))
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 B
+3 2 A
+4 2 B
+5 3 C
+
+# CASE_ID: EXS-PAT-REL-008
+# A reluctant outer repeat retains the greedy choices of its first inner run.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A+ B)+? C)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 A
+3 1 A
+4 1 B
+5 1 C
+
+# CASE_ID: EXS-PAT-REL-009
+# A greedy outer repeat outranks its inner reluctant exit and takes a second group.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A+? B)+ C)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 B
+3 1 A
+4 1 B
+5 1 C
+
+# CASE_ID: EXS-PAT-REL-010
+# An end anchor forces a reluctant repeat to keep consuming.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (^ A*? $)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 A
+3 1 A
+4 1 A
+5 1 A
+
+# CASE_ID: EXS-PAT-REL-011
+# Reluctant nullable repetition selects an empty match at each start and at partition end.
+query IIT
+WITH input(id) AS (VALUES (1), (2))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A*?)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 NULL
+2 2 NULL
+NULL 3 NULL
+
+# CASE_ID: EXS-PAT-REL-012
+# Omitting empty output does not let the later consuming alternative win.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A*? | B))
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+
+
+# CASE_ID: EXS-PAT-REL-013
+# NEXT ROW restart overlaps the independently selected shortest matches.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A+? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 A
+2 1 B
+2 2 A
+3 2 B
+3 3 A
+4 3 B
+4 4 A
+5 4 B
+
+# CASE_ID: EXS-PAT-REL-014
+# FIRST B resumes at the first row of the following greedy B run.
+query III
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT mn, start_id, end_id FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(id) AS start_id, LAST(id) AS end_id
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO FIRST B
+    PATTERN (A+? B+ C)
+    DEFINE A AS TRUE
+) ORDER BY mn;
+----
+1 1 5
+2 2 5
+3 3 5
+
+# CASE_ID: EXS-PAT-REL-015
+# LAST B skips the earlier valid starts in that same selected B run.
+query III
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT mn, start_id, end_id FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(id) AS start_id, LAST(id) AS end_id
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO LAST B
+    PATTERN (A+? B+ C)
+    DEFINE A AS TRUE
+) ORDER BY mn;
+----
+1 1 5
+
+# CASE_ID: EXS-PAT-REL-016
+# Excluded repeated rows participate in selection but remain hidden from row output.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (({- A -})+? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+2 1 B
+4 2 B
+
+# CASE_ID: EXS-PAT-REL-021
+# A repeated nullable reluctant group can leave without consuming A.
+query IIT
+WITH input(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((A??)+? B)
+    DEFINE A AS TRUE
+) ORDER BY mn, id;
+----
+1 1 B
+2 2 B
+3 3 B
+4 4 B
+5 5 B
+
+# CASE_ID: EXS-PAT-REL-020
+# The walkthrough overlapping COLD/WARM conditions with reluctant COLD repetition.
+query IITI
+WITH input(id, temperature) AS (VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23))
+SELECT id, temperature, role, match_no FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+? WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 18
+) ORDER BY id;
+----
+1 18 COLD 1
+2 19 WARM 1
+4 17 COLD 2
+5 18 WARM 2
+
+# CASE_ID: EXS-PAT-REL-023
+# A reluctant optional prefix may leave a named skip target absent even when A is true.
+query error AFTER MATCH SKIP TO FIRST A: symbol not found in match
+WITH input(id) AS (VALUES (1), (2))
+SELECT id FROM input MATCH_RECOGNIZE (
+    ORDER BY id
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO FIRST A
+    PATTERN (A*? B)
+    DEFINE A AS TRUE
+);

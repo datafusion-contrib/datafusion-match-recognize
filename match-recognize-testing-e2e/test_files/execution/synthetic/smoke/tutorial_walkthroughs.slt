@@ -1,0 +1,267 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-SMK-DOC-001
+# Exact result test files for the public MATCH_RECOGNIZE tutorial walkthroughs.
+statement ok
+CREATE TABLE ticks (
+    ticker VARCHAR,
+    ts INT,
+    price INT
+);
+
+statement ok
+INSERT INTO ticks VALUES
+    ('ACME', 1, 120),
+    ('ACME', 2, 95),
+    ('ACME', 3, 90),
+    ('ACME', 4, 98),
+    ('ACME', 5, 105),
+    ('ACME', 6, 101),
+    ('ACME', 7, 108),
+    ('ACME', 8, 99),
+    ('ACME', 9, 111);
+
+# Tutorial: Find the First Visible Pattern.
+query TII
+SELECT ticker, ts, price
+FROM ticks
+MATCH_RECOGNIZE (
+    PARTITION BY ticker
+    ORDER BY ts
+    ALL ROWS PER MATCH
+    PATTERN (LOW)
+    DEFINE
+        LOW AS price < 100
+)
+ORDER BY ticker, ts;
+----
+ACME 2 95
+ACME 3 90
+ACME 4 98
+ACME 8 99
+
+# Tutorial: Turn One Row into a Run.
+# CASE_ID: EXS-SMK-DOC-TUTORIAL-WALKTHROUGHS-004
+
+query TIII
+SELECT ticker, start_ts, end_ts, run_len
+FROM ticks
+MATCH_RECOGNIZE (
+    PARTITION BY ticker
+    ORDER BY ts
+    MEASURES
+        FIRST(RISE.ts) AS start_ts,
+        LAST(RISE.ts) AS end_ts,
+        COUNT(RISE.*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (RISE+)
+    DEFINE
+        RISE AS PREV(price) IS NULL OR price > PREV(price)
+)
+ORDER BY ticker, start_ts;
+----
+ACME 1 1 1
+ACME 4 5 2
+ACME 7 7 1
+ACME 9 9 1
+
+# Tutorial: Inspect a Two-Part Match.
+# CASE_ID: EXS-SMK-DOC-TUTORIAL-WALKTHROUGHS-005
+
+query TIITII
+SELECT ticker, ts, price, cls, match_no, seq_no
+FROM ticks
+MATCH_RECOGNIZE (
+    PARTITION BY ticker
+    ORDER BY ts
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    PATTERN (DOWN+ UP+)
+    DEFINE
+        DOWN AS price < PREV(price),
+        UP AS price > PREV(price)
+)
+ORDER BY ticker, match_no, seq_no;
+----
+ACME 2 95 DOWN 1 1
+ACME 3 90 DOWN 1 2
+ACME 4 98 UP 1 3
+ACME 5 105 UP 1 4
+ACME 6 101 DOWN 2 1
+ACME 7 108 UP 2 2
+ACME 8 99 DOWN 3 1
+ACME 9 111 UP 3 2
+
+# Tutorial: Summarize the Same Matches.
+# CASE_ID: EXS-SMK-DOC-TUTORIAL-WALKTHROUGHS-006
+
+query TIIIIIII
+SELECT
+    ticker,
+    start_ts,
+    bottom_ts,
+    end_ts,
+    start_price,
+    bottom_price,
+    end_price,
+    match_no
+FROM ticks
+MATCH_RECOGNIZE (
+    PARTITION BY ticker
+    ORDER BY ts
+    MEASURES
+        FIRST(DOWN.ts) AS start_ts,
+        LAST(DOWN.ts) AS bottom_ts,
+        LAST(UP.ts) AS end_ts,
+        FIRST(DOWN.price) AS start_price,
+        LAST(DOWN.price) AS bottom_price,
+        LAST(UP.price) AS end_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (DOWN+ UP+)
+    DEFINE
+        DOWN AS price < PREV(price),
+        UP AS price > PREV(price)
+)
+ORDER BY ticker, match_no;
+----
+ACME 2 3 5 95 90 105 1
+ACME 6 6 7 101 101 108 2
+ACME 8 8 9 99 99 111 3
+
+# Tutorial: Allow Matches to Overlap.
+# CASE_ID: EXS-SMK-DOC-TUTORIAL-WALKTHROUGHS-007
+
+query TITI
+SELECT ticker, ts, cls, match_no
+FROM ticks
+MATCH_RECOGNIZE (
+    PARTITION BY ticker
+    ORDER BY ts
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (DOWN+ UP+)
+    DEFINE
+        DOWN AS price < PREV(price),
+        UP AS price > PREV(price)
+)
+ORDER BY ticker, match_no, ts;
+----
+ACME 2 DOWN 1
+ACME 3 DOWN 1
+ACME 4 UP 1
+ACME 5 UP 1
+ACME 3 DOWN 2
+ACME 4 UP 2
+ACME 5 UP 2
+ACME 6 DOWN 3
+ACME 7 UP 3
+ACME 8 DOWN 4
+ACME 9 UP 4
+
+# Tutorial: Let Aggregates Set the Match Boundary.
+# CASE_ID: EXS-SMK-WALK-STATIC-001
+# Implementation walkthrough: adjacent cold/warm readings with Static DEFINEs.
+query II
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY seq;
+----
+2 19
+3 22
+5 18
+6 23
+
+# CASE_ID: EXS-SMK-WALK-STATIC-002
+# A NULL row cannot satisfy either symbol or be skipped within the pair.
+query II
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, CAST(NULL AS BIGINT)), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY seq;
+----
+5 18
+6 23
+
+# CASE_ID: EXS-SMK-WALK-STATIC-003
+# Input-only PREV remains Static; row 3 supplies history outside the selected pair.
+query II
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (DOWN UP)
+    DEFINE DOWN AS temperature < PREV(temperature),
+           UP AS temperature > PREV(temperature)
+)
+ORDER BY seq;
+----
+4 17
+5 18
+
+# CASE_ID: EXS-SMK-WALK-STATIC-004
+# The explicit window/Boolean decomposition has the same selected rows.
+query II
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+), history AS (
+    SELECT seq, temperature,
+           LAG(temperature) OVER (ORDER BY seq) AS previous_temperature
+    FROM readings
+), symbols AS (
+    SELECT seq, temperature,
+           (temperature < previous_temperature) IS TRUE AS is_down,
+           (temperature > previous_temperature) IS TRUE AS is_up
+    FROM history
+)
+SELECT seq, temperature
+FROM symbols MATCH_RECOGNIZE (
+    ORDER BY seq
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (DOWN UP)
+    DEFINE DOWN AS is_down, UP AS is_up
+)
+ORDER BY seq;
+----
+4 17
+5 18

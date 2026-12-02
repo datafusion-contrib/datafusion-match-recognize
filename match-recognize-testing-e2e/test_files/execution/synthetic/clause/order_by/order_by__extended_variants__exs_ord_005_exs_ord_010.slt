@@ -1,0 +1,205 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# These additional rows exercise ties, reverse order, and expressions in ORDER BY.
+statement ok
+CREATE TABLE synthetic_order_by_ext (
+    part INT,
+    ord INT,
+    grp INT,
+    tie INT,
+    price INT,
+    qty INT
+);
+
+statement ok
+INSERT INTO synthetic_order_by_ext VALUES
+    (1, 1, 10, 1, 80, 5),
+    (1, 2, 10, 2, 92, 7),
+    (1, 3, 20, 1, 110, 9),
+    (1, 4, 20, 2, 95, 4),
+    (1, 5, 30, 1, 105, 6),
+    (1, 6, 30, 2, 70, 3),
+    (1, 7, 40, 1, 120, 8),
+    (1, 8, 40, 2, 90, 2),
+    (2, 1, 10, 1, 88, 6),
+    (2, 2, 10, 2, 102, 7),
+    (2, 3, 20, 1, 99, 5),
+    (2, 4, 20, 2, 111, 9),
+    (2, 5, 30, 1, 85, 4),
+    (2, 6, 30, 2, 115, 10);
+
+# CASE_ID: EXS-ORD-005
+# Extended variant 5: ascending global ordering over non-empty LOW+HIGH runs.
+query I
+WITH mr AS (
+    SELECT
+        match_no,
+        low_rows
+    FROM synthetic_order_by_ext
+    MATCH_RECOGNIZE (
+        ORDER BY part, ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(LOW.*) AS low_rows
+        ONE ROW PER MATCH
+        PATTERN (LOW+ HIGH)
+        DEFINE
+            LOW AS price < 100,
+            HIGH AS price >= 100
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 6
+         AND MIN(match_no) = 1
+         AND MAX(match_no) = 6
+         AND SUM(low_rows) = 8
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-ORD-006
+# Extended variant 6: descending per-partition ordering resets match numbering.
+query I
+WITH mr AS (
+    SELECT
+        part,
+        match_no,
+        low_rows
+    FROM synthetic_order_by_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord DESC
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(LOW.*) AS low_rows
+        ONE ROW PER MATCH
+        PATTERN (LOW+ HIGH)
+        DEFINE
+            LOW AS price < 100,
+            HIGH AS price >= 100
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 5
+         AND MAX(match_no) = 3
+         AND SUM(low_rows) = 5
+         AND SUM(CASE WHEN part = 1 AND match_no = 3 THEN 1 ELSE 0 END) = 1
+         AND SUM(CASE WHEN part = 2 AND match_no = 2 THEN 1 ELSE 0 END) = 1
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-ORD-007
+# Extended variant 7: explicit tie-break ordering inside part=1 stream.
+query I
+WITH mr AS (
+    SELECT
+        match_no,
+        high_ord,
+        low_rows
+    FROM synthetic_order_by_ext
+    MATCH_RECOGNIZE (
+        ORDER BY part, grp, tie DESC, ord
+        MEASURES
+            FIRST(HIGH.part) AS part,
+            MATCH_NUMBER() AS match_no,
+            FIRST(HIGH.ord) AS high_ord,
+            COUNT(LOW.*) AS low_rows
+        ONE ROW PER MATCH
+        PATTERN (LOW+ HIGH)
+        DEFINE
+            LOW AS price < 100,
+            HIGH AS price >= 100
+    )
+    WHERE part = 1
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 3
+         AND MAX(match_no) = 3
+         AND SUM(high_ord) = 15
+         AND SUM(low_rows) = 5
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-ORD-009
+# Extended variant 9: global ordering with a fixed LOW-HIGH-LOW pattern.
+query IIIIIII
+SELECT match_no, first_low_part, first_low_ord, last_low_ord, run_len, low_rows, high_rows
+FROM synthetic_order_by_ext
+MATCH_RECOGNIZE (
+    ORDER BY part, ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(LOW.part) AS first_low_part,
+        FIRST(LOW.ord) AS first_low_ord,
+        LAST(LOW.ord) AS last_low_ord,
+        COUNT(*) AS run_len,
+        COUNT(LOW.*) AS low_rows,
+        COUNT(HIGH.*) AS high_rows
+    ONE ROW PER MATCH
+    PATTERN (LOW HIGH LOW)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+ORDER BY match_no;
+----
+1 1 2 4 3 2 1
+2 1 6 8 3 2 1
+3 2 1 3 3 2 1
+
+
+# CASE_ID: EXS-ORD-010
+# Extended variant 10: descending per-partition ordering with HIGH then LOW+ runs.
+query IIIII
+SELECT part, match_no, first_high_ord, last_low_ord, low_rows
+FROM synthetic_order_by_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord DESC
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(HIGH.ord) AS first_high_ord,
+        LAST(LOW.ord) AS last_low_ord,
+        COUNT(LOW.*) AS low_rows
+    ONE ROW PER MATCH
+    PATTERN (HIGH LOW+)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+ORDER BY part, match_no;
+----
+1 1 7 6 1
+1 2 5 4 1
+1 3 3 1 2
+2 1 6 5 1
+2 2 4 3 1
+2 3 2 1 1

@@ -1,0 +1,51 @@
+# Q16: Inventory 3-arg PREV/NEXT defaults in DEFINE and ONE ROW MEASURES with FIRST(var, 1)
+# CASE_ID: BM-TPCDS-Q16
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-navigation
+# BENCHMARK_TIER: datafusion-only
+# BENCHMARK_PRESORT: inventory | inv_warehouse_sk, inv_item_sk; inv_date_sk ASC
+
+skipif trino
+skipif duckdb
+query IIIIIII
+WITH inv AS (
+    SELECT inv_warehouse_sk, inv_item_sk, inv_date_sk, inv_quantity_on_hand AS qty
+    FROM inventory
+),
+matches AS (
+    SELECT inv_warehouse_sk, surge_cnt, s0, s1, prev2_def, next1_def
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_warehouse_sk, inv_item_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            COUNT(SURGE.qty) AS surge_cnt,
+            FIRST(SURGE.qty, 0) AS s0,
+            FIRST(SURGE.qty, 1) AS s1,
+            PREV(SURGE.qty, 2, -1) AS prev2_def,
+            NEXT(SURGE.qty, 1, -1) AS next1_def
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (DROP_PT SURGE{2,4})
+        DEFINE
+            DROP_PT AS PREV(qty, 2, -1) >= 500 AND (qty IS NULL OR qty < 50),
+            SURGE AS qty > 600 AND NEXT(qty, 1, 0) >= 0
+    )
+)
+SELECT
+    inv_warehouse_sk,
+    COUNT(*) AS match_cnt,
+    SUM(surge_cnt) AS sum_surges,
+    SUM(s0) AS sum_s0,
+    SUM(s1) AS sum_s1,
+    SUM(COALESCE(prev2_def, -9)) AS sum_p2,
+    SUM(COALESCE(next1_def, -9)) AS sum_n1
+FROM matches
+GROUP BY inv_warehouse_sk
+ORDER BY inv_warehouse_sk
+----
+1 14520 36492 11619114 11626355 4393394 4895829
+2 14449 36403 11554781 11586966 4449982 4876200
+3 14601 36827 11674692 11678258 4477018 4993552
+4 14348 36153 11487503 11479921 4390350 4847593
+5 14570 36611 11661336 11661117 4422564 4915260

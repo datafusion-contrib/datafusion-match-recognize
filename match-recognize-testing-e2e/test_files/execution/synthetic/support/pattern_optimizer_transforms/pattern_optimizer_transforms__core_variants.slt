@@ -1,0 +1,355 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A/B/C sequences check match boundaries and pattern preference after optimization.
+statement ok
+CREATE TABLE synthetic_pattern_optimizer_core_v2 (
+    part INT,
+    ord INT,
+    sym VARCHAR,
+    val INT
+);
+
+statement ok
+INSERT INTO synthetic_pattern_optimizer_core_v2 VALUES
+    (1, 1, 'A', 10),
+    (1, 2, 'B', 11),
+    (1, 3, 'C', 12),
+    (1, 4, 'A', 13),
+    (1, 5, 'C', 14),
+    (1, 6, 'B', 15),
+    (1, 7, 'A', 16),
+    (1, 8, 'A', 17),
+    (1, 9, 'B', 18),
+    (1, 10, 'C', 19),
+    (1, 11, 'D', 20),
+    (2, 1, 'A', 20),
+    (2, 2, 'B', 21),
+    (2, 3, 'C', 22),
+    (2, 4, 'B', 23),
+    (2, 5, 'A', 24),
+    (2, 6, 'C', 25);
+
+# CASE_ID: EXS-POT-001
+# A B C verifies that concatenation rewrites keep the same start and end rows.
+query IIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord
+    FROM synthetic_pattern_optimizer_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord
+        ONE ROW PER MATCH
+        PATTERN (A B C)
+        DEFINE
+            A AS sym = 'A',
+            B AS sym = 'B',
+            C AS sym = 'C'
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 1 3
+1 2 8 10
+2 1 1 3
+
+# CASE_ID: EXS-POT-002
+# (A B) | (A C) shares an A prefix and must choose the matching suffix.
+query IIII
+SELECT
+    part,
+    match_no,
+    run_len,
+    start_ord
+FROM (
+    SELECT
+        part,
+        match_no,
+        run_len,
+        start_ord
+    FROM synthetic_pattern_optimizer_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS run_len,
+            FIRST(A.ord) AS start_ord
+        ONE ROW PER MATCH
+        PATTERN ((A B) | (A C))
+        DEFINE
+            A AS sym = 'A',
+            B AS sym = 'B',
+            C AS sym = 'C'
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 2 1
+1 2 2 4
+1 3 2 8
+2 1 2 1
+2 2 2 5
+
+# CASE_ID: EXS-POT-003
+# A+ B? C reports A and B row counts for each selected match.
+query IIII
+SELECT
+    part,
+    match_no,
+    a_rows,
+    b_rows
+FROM (
+    SELECT
+        part,
+        match_no,
+        a_rows,
+        b_rows
+    FROM synthetic_pattern_optimizer_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(A.*) AS a_rows,
+            COUNT(B.*) AS b_rows
+        ONE ROW PER MATCH
+        PATTERN (A+ B? C)
+        DEFINE
+            A AS sym = 'A',
+            B AS sym = 'B',
+            C AS sym = 'C'
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 1 1
+1 2 1 0
+1 3 2 1
+2 1 1 1
+2 2 1 0
+
+# CASE_ID: EXS-POT-004
+# PERMUTE(A, B, C) reports the positions of A and C, regardless of their order.
+query IIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    end_ord
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        end_ord
+    FROM synthetic_pattern_optimizer_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(C.ord) AS end_ord
+        ONE ROW PER MATCH
+        PATTERN (PERMUTE(A, B, C))
+        DEFINE
+            A AS sym = 'A',
+            B AS sym = 'B',
+            C AS sym = 'C'
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 1 3
+1 2 4 5
+1 3 8 10
+2 1 1 3
+2 2 5 6
+
+# CASE_ID: EXS-POT-005
+# A greedy repeated branch can backtrack when the following symbol matches the same row.
+query IIIII
+SELECT
+    part,
+    match_no,
+    first_a_ord,
+    last_b_ord,
+    rows_in_match
+FROM (
+    SELECT
+        part,
+        match_no,
+        first_a_ord,
+        last_b_ord,
+        rows_in_match
+    FROM synthetic_pattern_optimizer_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS first_a_ord,
+            LAST(B.ord) AS last_b_ord,
+            COUNT(*) AS rows_in_match
+        ONE ROW PER MATCH
+        PATTERN ((A | B)+ B)
+        DEFINE
+            A AS sym = 'A',
+            B AS sym = 'B'
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 1 2 2
+1 2 7 9 4
+2 1 1 2 2
+
+# CASE_ID: EXS-POT-006
+# An always-true alternative keeps its longer choice when the pattern ends with `$`.
+query IIII
+WITH input(pos, partkey) AS (
+    VALUES
+        (1, 782),
+        (2, 860),
+        (3, 99),
+        (4, 1010),
+        (5, 1091),
+        (6, 529)
+)
+SELECT
+    start_pos,
+    rows_in_match,
+    min_b_partkey,
+    c_rows
+FROM (
+    SELECT
+        start_pos,
+        rows_in_match,
+        min_b_partkey,
+        c_rows
+    FROM input
+    MATCH_RECOGNIZE (
+        ORDER BY pos
+        MEASURES
+            FIRST(pos) AS start_pos,
+            COUNT(*) AS rows_in_match,
+            MIN(B.partkey) AS min_b_partkey,
+            COUNT(C.*) AS c_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN ((E | E C) (C | C B){1,2} $)
+        DEFINE
+            B AS TRUE,
+            C AS TRUE,
+            E AS TRUE
+    )
+) q
+ORDER BY start_pos;
+----
+1 6 529 3
+
+statement ok
+CREATE TABLE wp04_rows (id INT, v INT) AS VALUES
+    (1, 1),
+    (2, 3),
+    (3, 10),
+    (4, 11),
+    (5, 12);
+
+# CASE_ID: EXS-POT-008
+# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=stale-facts
+# Duplicate branch removal must leave Z+ able to backtrack before an overlapping Z.
+query III
+SELECT mn, s, e
+FROM wp04_rows
+MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(id) AS s, LAST(id) AS e
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((X+ Q | X+ Q) Z+ Z)
+    DEFINE X AS v = 1, Q AS v = 3, Z AS v >= 10
+);
+----
+1 1 5
+
+# CASE_ID: EXS-POT-009
+# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=stale-facts
+# Branches that normalize to the same quantifier must preserve the same match.
+query III
+SELECT mn, s, e
+FROM wp04_rows
+MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(id) AS s, LAST(id) AS e
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((X+ Q | X{1,} Q) Z+ Z)
+    DEFINE X AS v = 1, Q AS v = 3, Z AS v >= 10
+);
+----
+1 1 5
+
+# CASE_ID: EXS-POT-010
+# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=stale-facts
+# A nullable Z* tail must leave the final Z in the greedy match.
+query IIT
+SELECT id, mn, cls
+FROM wp04_rows
+MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((X+ Q | X+ Q) Z* Z)
+    DEFINE X AS v = 1, Q AS v = 3, Z AS v >= 10
+)
+ORDER BY id;
+----
+1 1 X
+2 1 Q
+3 1 Z
+4 1 Z
+5 1 Z
+
+statement ok
+DROP TABLE wp04_rows;
+
+# CASE_ID: EXS-POT-011
+# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=structural-anchors
+# The impossible grouped anchor must normalize before the large repeat exceeds compile limits.
+query I
+WITH input(pos) AS (VALUES (1))
+SELECT COUNT(*)
+FROM input
+MATCH_RECOGNIZE (
+    ORDER BY pos
+    PATTERN (A{200000} (^))
+    DEFINE A AS TRUE
+);
+----
+0

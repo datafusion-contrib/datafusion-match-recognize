@@ -1,0 +1,94 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+[package]
+name = "match-recognize-test-utils"
+description = "Shared testing infrastructure for MATCH_RECOGNIZE (TPC data generation, test engines)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = []
+substrait = ["datafusion-match-recognize/substrait"]
+
+[dependencies]
+anyhow = "1.0"
+async-trait = { workspace = true }
+base64 = "0.22"
+clap = { version = "4.5.47", features = ["derive"] }
+flate2 = "1.0"
+futures = { workspace = true }
+glob = "0.3"
+indicatif = "0.18"
+libc = "0.2"
+rand = "0.9"
+rand_chacha = "0.9"
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+tar = "0.4"
+uuid = { version = "1.10", features = ["v4"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# Core library
+datafusion-match-recognize = { workspace = true, default-features = false, features = ["sql", "test-support"] }
+
+# DataFusion
+datafusion = { workspace = true, features = ["parquet", "unicode_expressions", "sql"] }
+datafusion-sqllogictest = { workspace = true }
+
+# TPC-derived data generation
+tpcdsgen = { git = "https://github.com/datafusion-contrib/tpcgen-rs.git", rev = "cbe3699dbcc9f528ece7ce8c65a319f3bd79c1dd", package = "tpcdsgen" }
+tpchgen = "4.0"
+tpchgen-arrow = "4.0"
+
+# Test data generation
+bigdecimal = "0.4.8"
+
+# Runtime
+tokio = { workspace = true, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "process",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+
+# Logging
+env_logger = { workspace = true }
+log = { workspace = true }
+
+# Testing
+sqllogictest = "0.29.1"
+
+# Utilities
+num_cpus = "1.16"
+regex = "1.11"
+tempfile = "3.17"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
+
+[lints.rust]
+# Apple ld emits `__eh_frame section too large (max 16MB)` on large DataFusion
+# binaries (release and debug/test); tracked in rust-lang/rust#159105.
+linker_messages = "allow"

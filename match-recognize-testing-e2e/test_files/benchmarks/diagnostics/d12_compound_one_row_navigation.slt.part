@@ -1,0 +1,49 @@
+# D12: ONE ROW PER MATCH compound PREV(FIRST(..., lo), po, def) and NEXT(LAST(..., lo), po, def)
+# CASE_ID: BM-DIAG-D12
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: compound-navigation
+# BENCHMARK_TIER: datafusion-only
+# DIAGNOSTIC_TARGET: compound-one-row-navigation
+# DIAGNOSTIC_CONTROL: without-compact-paths
+# Compound physical-over-logical shift summaries with 3-arg defaults and halo.
+# without-compact-paths forces full match-path materialization instead of compact DirectEdge summary emission.
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+skipif trino
+skipif duckdb
+query IIRRRRR
+WITH ord AS (
+    SELECT o_custkey, o_orderdate, o_orderkey, CAST(o_totalprice AS DOUBLE) AS p
+    FROM orders
+),
+matches AS (
+    SELECT o_custkey, cnt, p0, pre2, before_second, after_penult, post2
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            COUNT(*) AS cnt,
+            FIRST(PEAK.p) AS p0,
+            PREV(FIRST(PEAK.p, 0), 2, -1.0) AS pre2,
+            PREV(FIRST(PEAK.p, 1), 1, -1.0) AS before_second,
+            NEXT(LAST(PEAK.p, 1), 1, -1.0) AS after_penult,
+            NEXT(LAST(PEAK.p, 0), 2, -1.0) AS post2
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (PEAK{3,})
+        DEFINE
+            PEAK AS p > 180000.0
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(cnt) AS sum_cnt,
+    ROUND(SUM(p0), 2) AS sum_p0,
+    ROUND(SUM(pre2), 2) AS sum_pre2,
+    ROUND(SUM(before_second), 2) AS sum_bs,
+    ROUND(SUM(after_penult), 2) AS sum_ap,
+    ROUND(SUM(post2), 2) AS sum_post2
+FROM matches
+----
+290 1008 70546498.85 32019076.28 70546498.85 68983376.64 33456834.57

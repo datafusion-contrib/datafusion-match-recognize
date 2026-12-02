@@ -1,0 +1,238 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-AGG-009
+# TPCH clause 09: COUNT aggregates with fixed-width pattern matches.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        total_rows,
+        a_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(*) AS total_rows,
+            COUNT(A.*) AS a_rows
+        ONE ROW PER MATCH
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN total_rows = 3 AND a_rows = 3 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-AGG-010
+# TPCH clause 09: SUM and AVG aggregates over bounded runs.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        run_len,
+        sum_discount,
+        avg_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len,
+            SUM(A.l_discount) AS sum_discount,
+            AVG(A.l_tax) AS avg_tax
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len = 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN sum_discount BETWEEN 0 AND 0.4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN avg_tax BETWEEN 0 AND 0.1 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-AGG-011
+# TPCH clause 09: MIN/MAX/AVG aggregate bounds.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        min_discount,
+        max_discount,
+        avg_tax,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MIN(A.l_discount) AS min_discount,
+            MAX(A.l_discount) AS max_discount,
+            AVG(A.l_tax) AS avg_tax,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len = 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN min_discount <= max_discount THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN avg_tax BETWEEN 0 AND 0.1 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-AGG-012
+# TPCH clause 09: VAR_POP and STDDEV_POP are nonnegative.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        run_len,
+        var_discount,
+        std_discount
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len,
+            VAR_POP(A.l_discount) AS var_discount,
+            STDDEV_POP(A.l_discount) AS std_discount
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len = 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN var_discount >= 0 AND std_discount >= 0 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-AGG-015
+# TPCH clause 09: regression spread aggregates REGR_SXX/REGR_SYY/REGR_SXY.
+# The input has complete pairs, variation in each argument, and both signs of REGR_SXY.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        regr_count_val,
+        regr_sxx_val,
+        regr_syy_val,
+        regr_sxy_val
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            REGR_COUNT(A.l_tax, A.l_discount) AS regr_count_val,
+            REGR_SXX(A.l_tax, A.l_discount) AS regr_sxx_val,
+            REGR_SYY(A.l_tax, A.l_discount) AS regr_syy_val,
+            REGR_SXY(A.l_tax, A.l_discount) AS regr_sxy_val
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(regr_sxy_val) = COUNT(*)
+         AND SUM(CASE WHEN regr_count_val = 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN regr_sxx_val >= 0 AND regr_syy_val >= 0 THEN 0 ELSE 1 END) = 0
+         AND MAX(regr_sxx_val) > 0
+         AND MAX(regr_syy_val) > 0
+         AND MIN(regr_sxy_val) < 0
+         AND MAX(regr_sxy_val) > 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1

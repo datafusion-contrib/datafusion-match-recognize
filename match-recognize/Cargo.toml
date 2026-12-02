@@ -1,0 +1,125 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+[package]
+name = "datafusion-match-recognize"
+description = "MATCH_RECOGNIZE extension for DataFusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords.workspace = true
+categories.workspace = true
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/NOTICE",
+    "/README.md",
+    "examples/**",
+    "proto/**/*.proto",
+    "src/**/*.rs",
+    "test_plans/**/*.json",
+    "test_plans/**/*.md",
+    "tests/**",
+]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[example]]
+name = "quickstart"
+required-features = ["sql"]
+
+[[example]]
+name = "incident_escalation"
+required-features = ["sql"]
+
+[[example]]
+name = "running_count"
+required-features = ["sql"]
+
+[[example]]
+name = "temperature_alerts_csv"
+required-features = ["sql"]
+
+[[test]]
+name = "effects"
+path = "tests/effects.rs"
+required-features = ["sql"]
+
+[[test]]
+name = "pattern_fact_cache_address_reuse"
+path = "tests/pattern_fact_cache_address_reuse.rs"
+required-features = ["test-support"]
+
+[features]
+default = ["sql"]
+sql = ["datafusion/sql"]
+substrait = ["dep:datafusion-substrait", "dep:pbjson-types", "dep:prost"]
+# Workspace-only construction and read-only observation hooks for benchmarks and devtools.
+internal-bench = []
+# Workspace-only reference matcher and test inspection hooks.
+test-support = []
+
+[dependencies]
+# Workspace dependencies
+datafusion-hash-grouped-order = { workspace = true }
+
+# DataFusion core. Keep default-features = false SQL-free: do not enable `datafusion/sql` here.
+datafusion = { workspace = true, features = ["unicode_expressions"] }
+datafusion-common = { workspace = true }
+datafusion-execution = { workspace = true }
+datafusion-expr = { workspace = true }
+datafusion-functions = { workspace = true }
+datafusion-functions-aggregate = { workspace = true }
+datafusion-functions-aggregate-common = { workspace = true }
+datafusion-functions-window = { workspace = true }
+datafusion-functions-window-common = { workspace = true }
+datafusion-optimizer = { workspace = true }
+datafusion-physical-expr = { workspace = true }
+datafusion-physical-expr-common = { workspace = true }
+datafusion-physical-plan = { workspace = true }
+datafusion-pruning = { workspace = true }
+
+# Optional Substrait interchange
+datafusion-substrait = { workspace = true, optional = true }
+pbjson-types = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+
+# Async & utilities
+arrayvec = { version = "0.7", default-features = false }
+async-trait = { workspace = true }
+futures = { workspace = true }
+hashbrown = "0.17.1"
+log = { workspace = true }
+parking_lot = { workspace = true }
+smallvec = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+datafusion = { workspace = true, features = ["unicode_expressions", "sql", "nested_expressions"] }
+prost-build = { version = "0.14", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+substrait = { version = "0.63", features = ["embed-descriptor"] }
+syn = { version = "2", features = ["full"] }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

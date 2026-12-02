@@ -1,0 +1,428 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-SMK-WALK-STATE-002
+# s5: complete rows expose labels and selected boundaries.
+query TIITI
+WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,24),('alpha',8,25),('alpha',9,26),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 20 AND COUNT(WARM.*) <= 3
+) ORDER BY sensor, match_no, seq;
+----
+alpha 1 18 COLD 1
+alpha 2 19 COLD 1
+alpha 3 22 WARM 1
+alpha 4 17 COLD 2
+alpha 5 18 COLD 2
+alpha 6 23 WARM 2
+alpha 7 24 WARM 2
+alpha 8 25 WARM 2
+beta 2 17 COLD 1
+beta 3 20 WARM 1
+
+# CASE_ID: EXS-SMK-WALK-STATE-003
+# s6: complete rows expose labels and selected boundaries.
+query TIITI
+WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,24),('alpha',8,25),('alpha',9,26),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 20 AND COUNT(WARM.*) <= 3 AND temperature >= FIRST(COLD.temperature) + 5
+) ORDER BY sensor, match_no, seq;
+----
+alpha 4 17 COLD 1
+alpha 5 18 COLD 1
+alpha 6 23 WARM 1
+alpha 7 24 WARM 1
+alpha 8 25 WARM 1
+
+# CASE_ID: EXS-SMK-WALK-STATE-004
+# overlap: complete rows expose labels and selected boundaries.
+query TIITI
+WITH readings(sensor,seq,temperature) AS (VALUES ('alpha',1,18),('alpha',2,19),('alpha',3,19),('alpha',4,21))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 18 AND COUNT(WARM.*) <= 2
+) ORDER BY sensor, match_no, seq;
+----
+alpha 1 18 COLD 1
+alpha 2 19 COLD 1
+alpha 3 19 COLD 1
+alpha 4 21 WARM 1
+
+# CASE_ID: EXS-SMK-WALK-STATE-005
+# s7 before: complete rows expose labels and selected boundaries.
+query TIITI
+WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,23),('alpha',8,23),('alpha',9,24),('alpha',10,25),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 20 AND COUNT(WARM.*) <= 3
+) ORDER BY sensor, match_no, seq;
+----
+alpha 1 18 COLD 1
+alpha 2 19 COLD 1
+alpha 3 22 WARM 1
+alpha 4 17 COLD 2
+alpha 5 18 COLD 2
+alpha 6 23 WARM 2
+alpha 7 23 WARM 2
+alpha 8 23 WARM 2
+beta 2 17 COLD 1
+beta 3 20 WARM 1
+
+# CASE_ID: EXS-SMK-WALK-STATE-006
+# s7: complete rows expose labels and selected boundaries.
+query TIITI
+WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,23),('alpha',8,23),('alpha',9,24),('alpha',10,25),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 20 AND COUNT(DISTINCT WARM.temperature) <= 2
+) ORDER BY sensor, match_no, seq;
+----
+alpha 1 18 COLD 1
+alpha 2 19 COLD 1
+alpha 3 22 WARM 1
+alpha 4 17 COLD 2
+alpha 5 18 COLD 2
+alpha 6 23 WARM 2
+alpha 7 23 WARM 2
+alpha 8 23 WARM 2
+alpha 9 24 WARM 2
+beta 2 17 COLD 1
+beta 3 20 WARM 1
+
+# CASE_ID: EXS-SMK-WALK-STATE-007
+# s7 null: complete rows expose labels and selected boundaries.
+query TIITI
+WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,CAST(NULL AS BIGINT)),('alpha',8,23),('alpha',9,24),('alpha',10,25),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS (temperature IS NULL OR temperature >= 20) AND COUNT(DISTINCT WARM.temperature) <= 2
+) ORDER BY sensor, match_no, seq;
+----
+alpha 1 18 COLD 1
+alpha 2 19 COLD 1
+alpha 3 22 WARM 1
+alpha 4 17 COLD 2
+alpha 5 18 COLD 2
+alpha 6 23 WARM 2
+alpha 7 NULL WARM 2
+alpha 8 23 WARM 2
+alpha 9 24 WARM 2
+beta 2 17 COLD 1
+beta 3 20 WARM 1
+
+# CASE_ID: EXS-SMK-WALK-STATE-008
+query TIIII
+WITH events(sensor, seq, phase, temperature) AS (VALUES
+ ('ok',1,'A',18),('ok',2,'B',23),('ok',3,'B',24),('ok',4,'C',25),
+ ('low',1,'A',0),('low',2,'B',23),('low',3,'B',24),('low',4,'C',25))
+SELECT sensor, match_no, first_seq, last_seq, b_rows FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C)
+ DEFINE A AS phase = 'A' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ B AS phase = 'B' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ C AS phase = 'C'
+) ORDER BY sensor, match_no;
+----
+low 1 1 4 2
+ok 1 1 4 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-009
+query TIIII
+WITH events(sensor, seq, phase, temperature) AS (VALUES
+ ('ok',1,'A',18),('ok',2,'B',23),('ok',3,'B',24),('ok',4,'C',25),
+ ('low',1,'A',0),('low',2,'B',23),('low',3,'B',24),('low',4,'C',25))
+SELECT sensor, match_no, first_seq, last_seq, b_rows FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C)
+ DEFINE A AS phase = 'A' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ B AS phase = 'B' AND SUM(A.temperature) >= 1,
+ C AS phase = 'C'
+) ORDER BY sensor, match_no;
+----
+ok 1 1 4 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-010
+query TIIII
+WITH events(sensor, seq, phase, temperature) AS (VALUES
+ ('ok',1,'A',18),('ok',2,'B',23),('ok',3,'B',24),('ok',4,'C',25),
+ ('low',1,'A',0),('low',2,'B',23),('low',3,'B',24),('low',4,'C',25))
+SELECT sensor, match_no, first_seq, last_seq, b_rows FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C)
+ DEFINE A AS phase = 'A' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ B AS phase = 'B' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) <= 2,
+ C AS phase = 'C'
+) ORDER BY sensor, match_no;
+----
+
+
+# CASE_ID: EXS-SMK-WALK-STATE-011
+query TIIII
+WITH events(sensor, seq, phase, temperature) AS (VALUES
+ ('ok',1,'A',18),('ok',2,'B',23),('ok',3,'B',24),('ok',4,'C',25),
+ ('bad',1,'A',18),('bad',2,'B',-1),('bad',3,'C',25),
+ ('low',1,'A',0),('low',2,'B',23),('low',3,'B',24),('low',4,'C',25))
+SELECT sensor, match_no, first_seq, last_seq, b_rows FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C)
+ DEFINE A AS phase = 'A' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ B AS phase = 'B' AND ((temperature >= 20 AND temperature < 24) OR (temperature >= 24 AND SUM(A.temperature) >= 1)),
+ C AS phase = 'C'
+) ORDER BY sensor, match_no;
+----
+ok 1 1 4 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-012
+query II
+WITH input(ord, x) AS (VALUES (1, CAST(NULL AS BIGINT)), (2, 2))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS FIRST(A.x) IS NULL OR 10 / FIRST(A.x) > 0
+) ORDER BY ord;
+----
+1 NULL
+2 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-013
+query II
+WITH input(ord, x) AS (VALUES (1, CAST(NULL AS BIGINT)), (2, 2))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS FIRST(A.x) > 0 OR FALSE
+) ORDER BY ord;
+----
+2 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-014
+query II
+WITH input(ord, x) AS (VALUES (1, 0), (2, 2))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS FIRST(A.x) = 0 OR 10 / FIRST(A.x) > 0
+) ORDER BY ord;
+----
+1 0
+2 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-015
+statement error (?is)MATCH_RECOGNIZE DEFINE "A".*divide by zero
+WITH input(ord, x) AS (VALUES (1, CAST(NULL AS BIGINT)), (2, 2))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS FIRST(A.x) > 0 OR 10 / (COUNT(A.*) - 1) > 0
+) ORDER BY ord;
+
+# CASE_ID: EXS-SMK-WALK-STATE-016
+# Equal amounts, different assignments: spending cannot exceed earlier funding.
+query TIIIIII
+WITH events(sensor, seq, phase, amount) AS (VALUES
+ ('ok',1,'fund',3),('ok',2,'fund',3),('ok',3,'spend',5),('ok',4,'close',0),
+ ('over',1,'fund',3),('over',2,'spend',3),('over',3,'spend',5),('over',4,'close',0))
+SELECT sensor, match_no, first_seq, last_seq, b_rows, funded, spent
+FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows,
+          SUM(A.amount) AS funded, SUM(B.amount) AS spent
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B+ C)
+ DEFINE A AS phase = 'fund',
+ B AS phase = 'spend' AND SUM(CASE
+     WHEN CLASSIFIER() = 'A' THEN amount
+     WHEN CLASSIFIER() = 'B' THEN -amount
+     ELSE 0 END) >= 0,
+ C AS phase = 'close'
+) ORDER BY sensor, match_no;
+----
+ok 1 1 4 1 6 5
+
+# CASE_ID: EXS-SMK-WALK-STATE-017
+# A locally maintained equivalent of the classified-history budget.
+query TIIIIII
+WITH events(sensor, seq, phase, amount) AS (VALUES
+ ('ok',1,'fund',3),('ok',2,'fund',3),('ok',3,'spend',5),('ok',4,'close',0),
+ ('over',1,'fund',3),('over',2,'spend',3),('over',3,'spend',5),('over',4,'close',0))
+SELECT sensor, match_no, first_seq, last_seq, b_rows, funded, spent
+FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows,
+          SUM(A.amount) AS funded, SUM(B.amount) AS spent
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B+ C)
+ DEFINE A AS phase = 'fund',
+ B AS phase = 'spend' AND SUM(A.amount) - SUM(B.amount) >= 0,
+ C AS phase = 'close'
+) ORDER BY sensor, match_no;
+----
+ok 1 1 4 1 6 5
+
+# CASE_ID: EXS-SMK-WALK-STATE-018
+# The classified-history budget accepts a final spend that leaves zero.
+query I
+WITH events(seq, phase, amount) AS (VALUES
+ (1,'fund',3),(2,'spend',1),(3,'spend',2),(4,'close',0))
+SELECT last_seq
+FROM events MATCH_RECOGNIZE (
+ ORDER BY seq
+ MEASURES LAST(C.seq) AS last_seq
+ ONE ROW PER MATCH PATTERN (A+ B+ C)
+ DEFINE A AS phase = 'fund',
+ B AS phase = 'spend' AND SUM(CASE
+     WHEN CLASSIFIER() = 'A' THEN amount
+     WHEN CLASSIFIER() = 'B' THEN -amount
+     ELSE 0 END) >= 0,
+ C AS phase = 'close'
+);
+----
+4
+
+# CASE_ID: EXS-SMK-WALK-STATE-019
+# The local budget also accepts a final spend that leaves zero.
+query I
+WITH events(seq, phase, amount) AS (VALUES
+ (1,'fund',3),(2,'spend',1),(3,'spend',2),(4,'close',0))
+SELECT last_seq
+FROM events MATCH_RECOGNIZE (
+ ORDER BY seq
+ MEASURES LAST(C.seq) AS last_seq
+ ONE ROW PER MATCH PATTERN (A+ B+ C)
+ DEFINE A AS phase = 'fund',
+ B AS phase = 'spend' AND SUM(A.amount) - SUM(B.amount) >= 0,
+ C AS phase = 'close'
+);
+----
+4
+
+# CASE_ID: EXS-SMK-WALK-STATE-020
+# The leading input flag skips division on the first candidate.
+query II
+WITH input(ord, x, flag) AS (VALUES (1, 0, TRUE), (2, 2, FALSE))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS flag OR 10 / FIRST(A.x) > 0
+) ORDER BY ord;
+----
+1 0
+2 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-021
+# A true input term on the right cannot bypass a failing candidate term.
+statement error (?is)MATCH_RECOGNIZE DEFINE "A".*divide by zero
+WITH input(ord, x) AS (VALUES (1, 0), (2, 2))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS 10 / FIRST(A.x) > 0 OR ord = 1
+) ORDER BY ord;
+
+# CASE_ID: EXS-SMK-WALK-STATE-022
+# UNKNOWN in a leading prepared AND guard still reaches the division.
+statement error (?is)MATCH_RECOGNIZE DEFINE "A".*divide by zero
+WITH input(ord, x, gate) AS (VALUES (1, 0, CAST(NULL AS BIGINT)), (2, 2, 1))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS gate > 0 AND 10 / FIRST(A.x) > 0
+) ORDER BY ord;
+
+# CASE_ID: EXS-SMK-WALK-STATE-023
+# The later input division stays within the short-circuit expression.
+query II
+WITH input(ord, x) AS (VALUES (1, 0), (2, 2))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS FIRST(A.x) = 0 OR 10 / x > 0
+) ORDER BY ord;
+----
+1 0
+2 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-024
+# A fallible input operand in a mixed comparison must stay conditional, too.
+query II
+WITH input(ord, x, flag) AS (VALUES (1, 0, TRUE), (2, 2, FALSE))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS flag OR FIRST(A.x) > 10 / x
+) ORDER BY ord;
+----
+1 0
+
+# CASE_ID: EXS-SMK-WALK-STATE-025
+# A prepared prefix must not evaluate a conditional division over the batch.
+query II
+WITH input(ord, x, flag) AS (VALUES (1, 0, TRUE), (2, 2, CAST(NULL AS BOOLEAN)))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS flag OR 10 / x > 0 OR FIRST(A.x) > 0
+) ORDER BY ord;
+----
+1 0
+2 2
+
+# CASE_ID: EXS-SMK-WALK-STATE-026
+# Volatility must not lift a skipped division into the input projection.
+query II
+WITH input(ord, x, flag) AS (VALUES (1, 0, TRUE), (2, 2, FALSE))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS flag OR FIRST(A.x) > (10 / x + CAST(random() AS BIGINT))
+) ORDER BY ord;
+----
+1 0

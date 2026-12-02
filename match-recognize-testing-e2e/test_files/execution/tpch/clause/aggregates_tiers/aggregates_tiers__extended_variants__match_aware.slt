@@ -1,0 +1,66 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-AGG-016
+# Each of the three running aggregate limits can reject a row.
+query TIIIRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        run_len,
+        sum_discount,
+        avg_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len,
+            SUM(A.l_discount) AS sum_discount,
+            AVG(A.l_tax) AS avg_tax
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS COUNT(A.*) <= 5 AND SUM(A.l_discount) <= 0.30 AND AVG(A.l_tax) <= 0.06
+    )
+)
+SELECT
+    l_shipmode,
+    COUNT(*) AS matches,
+    SUM(run_len) AS matched_rows,
+    MAX(run_len) AS longest_run,
+    SUM(sum_discount) AS total_discount,
+    MAX(avg_tax) AS highest_average_tax,
+    COUNT(*) FILTER (WHERE (
+        run_len BETWEEN 1 AND 5 AND sum_discount <= 0.30 AND avg_tax <= 0.06
+    ) IS NOT TRUE) AS invalid_runs
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+AIR 1755 7888 5 393.98 0.06 0
+FOB 1800 8028 5 394.86 0.06 0
+MAIL 1795 8045 5 400.48 0.06 0
+RAIL 1775 7935 5 392.89 0.06 0
+REG AIR 1807 7923 5 397.17 0.06 0
+SHIP 1784 7873 5 388.48 0.06 0
+TRUCK 1804 8044 5 398.77 0.06 0

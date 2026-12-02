@@ -1,0 +1,13 @@
+# CASE_ID: TCP-PAT-001
+# Formatting smoke: Format an unpartitioned one-row matcher plan.
+# QUERY_FROM_CASE: TCX-PAT-001
+# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__single_and_concatenation.slt
+statement ok
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+
+# CASE_ID: TCP-PAT-002
+# Formatting smoke: Format partitioned repeated concatenation and aggregate measures.
+# QUERY_FROM_CASE: TCX-PAT-002
+# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__mixed_nested_permute.slt
+statement ok
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;

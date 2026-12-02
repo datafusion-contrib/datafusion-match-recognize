@@ -1,0 +1,131 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/fast_route_admission.slt.part
+
+statement ok
+SET datafusion.explain.physical_plan_only = false;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# CASE_ID: XPS-DEF-050
+# QUERY_LOCAL: Pin Static admission for a defining-symbol field with PREV.
+query TT
+EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS B.v > PREV(B.v)
+);
+----
+logical_plan
+01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+] symbols=[A,B] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: Boolean(true), B: wp14_t.v > __mr_expr_0] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
+03)----Projection: wp14_t.id, Boolean(true) AS __mr_symbol_a, wp14_t.v > __mr_expr_0 IS TRUE AS __mr_symbol_b
+04)------WindowAggr: windowExpr=[[lag(wp14_t.v, UInt64(1), NULL) ORDER BY [wp14_t.id ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_0]]
+05)--------TableScan: wp14_t projection=[id, v]
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __mr_match_number@2 as mn, __mr_classifier@1 as cls]
+02)--MatchRecognizePatternExec: pattern=[A B+], defines=[A: Static, B: Static], static_input=PackedNavigation output={passthrough_columns=[id], metadata=[__mr_classifier,__mr_match_number]}
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-051
+# QUERY_LOCAL: Pin Static admission for a defining-symbol field.
+query TT
+EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS B.v > 11
+);
+----
+logical_plan
+01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+] symbols=[A,B] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: Boolean(true), B: wp14_t.v > Int64(11)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
+03)----Projection: wp14_t.id, Boolean(true) AS __mr_symbol_a, wp14_t.v > Int64(11) IS TRUE AS __mr_symbol_b
+04)------TableScan: wp14_t projection=[id, v]
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __mr_match_number@2 as mn, __mr_classifier@1 as cls]
+02)--MatchRecognizePatternExec: pattern=[A B+], defines=[A: Static, B: Static], static_input=PackedComparisons output={passthrough_columns=[id], metadata=[__mr_classifier,__mr_match_number]}
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-052
+# QUERY_LOCAL: Pin Static admission for LAST of the defining symbol.
+query TT
+EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS LAST(B.v) > 11
+);
+----
+logical_plan
+01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+] symbols=[A,B] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: Boolean(true), B: wp14_t.v > Int64(11)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
+03)----Projection: wp14_t.id, Boolean(true) AS __mr_symbol_a, wp14_t.v > Int64(11) IS TRUE AS __mr_symbol_b
+04)------TableScan: wp14_t projection=[id, v]
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __mr_match_number@2 as mn, __mr_classifier@1 as cls]
+02)--MatchRecognizePatternExec: pattern=[A B+], defines=[A: Static, B: Static], static_input=PackedComparisons output={passthrough_columns=[id], metadata=[__mr_classifier,__mr_match_number]}
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-053
+# QUERY_LOCAL: Pin Static admission for unqualified LAST in DEFINE.
+query TT
+EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B+)
+    DEFINE B AS LAST(v) > 11
+);
+----
+logical_plan
+01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+] symbols=[A,B] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: Boolean(true), B: wp14_t.v > Int64(11)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
+03)----Projection: wp14_t.id, Boolean(true) AS __mr_symbol_a, wp14_t.v > Int64(11) IS TRUE AS __mr_symbol_b
+04)------TableScan: wp14_t projection=[id, v]
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __mr_match_number@2 as mn, __mr_classifier@1 as cls]
+02)--MatchRecognizePatternExec: pattern=[A B+], defines=[A: Static, B: Static], static_input=PackedComparisons output={passthrough_columns=[id], metadata=[__mr_classifier,__mr_match_number]}
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-054
+# QUERY_LOCAL: Pin Static admission for defining-symbol string LAST.
+query TT
+EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE A AS LAST(A.k) = 'a'
+);
+----
+logical_plan
+01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+] symbols=[A] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: wp14_t.k = Utf8("a")] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
+03)----Projection: wp14_t.id, wp14_t.k = Utf8View("a") IS TRUE AS __mr_symbol_a
+04)------TableScan: wp14_t projection=[id, k]
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __mr_match_number@2 as mn, __mr_classifier@1 as cls]
+02)--MatchRecognizePatternExec: pattern=[A+], defines=[A: Static], static_input=PackedComparisons output={passthrough_columns=[id], metadata=[__mr_classifier,__mr_match_number]}
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]

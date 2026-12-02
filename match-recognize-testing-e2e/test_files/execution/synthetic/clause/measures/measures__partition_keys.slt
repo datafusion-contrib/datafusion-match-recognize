@@ -1,0 +1,223 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE partition_measure_events (id INT, grp VARCHAR, seq INT, val INT);
+
+statement ok
+INSERT INTO partition_measure_events VALUES
+ (1,NULL,1,10),(2,NULL,2,20),
+ (3,'a',1,10),(4,'A',2,20),(5,'b',1,10),(6,'B',2,20),(7,'x',1,30),
+ (8,'p',1,10),(9,'p',2,11),(10,'p',3,20);
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-COUNTS
+# A NULL key still matches; COUNT(symbol.key) must stay zero for that partition.
+query TTIII
+SELECT k,last_key,n,ac,bc FROM partition_measure_events MATCH_RECOGNIZE (
+ PARTITION BY grp ORDER BY seq
+ MEASURES FIRST(grp) AS k,LAST(grp) AS last_key,COUNT(*) AS n,
+  COUNT(A.grp) AS ac,COUNT(B.grp) AS bc
+ ONE ROW PER MATCH PATTERN(A+ B?) DEFINE A AS val<20,B AS val>=20)
+ORDER BY k NULLS FIRST;
+----
+NULL NULL 2 0 0
+a a 1 1 0
+b b 1 1 0
+p p 3 2 1
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-UPPER
+# Only UPPER(grp) is constant: its underlying mixed-case source values differ.
+query TTTTII
+SELECT k,last_key,raw_first,raw_last,n,ac
+FROM partition_measure_events MATCH_RECOGNIZE (
+ PARTITION BY upper(grp) ORDER BY seq
+ MEASURES FIRST(upper(grp)) AS k,LAST(upper(grp)) AS last_key,
+  FIRST(grp) AS raw_first,LAST(grp) AS raw_last,COUNT(*) AS n,
+  COUNT(upper(A.grp)) AS ac
+ ONE ROW PER MATCH PATTERN(A+ B?) DEFINE A AS val<20,B AS val>=20)
+ORDER BY k NULLS FIRST;
+----
+NULL NULL NULL NULL 2 0
+A A a A 2 1
+B B b B 2 1
+P P p p 3 2
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-MODULO
+query IIIII
+SELECT k,last_key,raw_first,raw_last,n
+FROM partition_measure_events MATCH_RECOGNIZE (
+ PARTITION BY id%2 ORDER BY id
+ MEASURES FIRST(id%2) AS k,LAST(id%2) AS last_key,
+  FIRST(id) AS raw_first,LAST(id) AS raw_last,COUNT(A.id%2) AS n
+ ONE ROW PER MATCH PATTERN(A+) DEFINE A AS true)
+ORDER BY k;
+----
+0 0 2 10 5
+1 1 1 9 5
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-QUALIFIED-DECORATED
+# An absent B has no FIRST/LAST value. DISTINCT and FILTER retain their work.
+query TTTII
+SELECT grp,first_b,last_b,distinct_a,filtered_a
+FROM partition_measure_events MATCH_RECOGNIZE (
+ PARTITION BY grp ORDER BY seq
+ MEASURES FIRST(B.grp) AS first_b,LAST(B.grp) AS last_b,
+  COUNT(DISTINCT A.grp) AS distinct_a,
+  COUNT(A.grp) FILTER (WHERE val>=11) AS filtered_a
+ ONE ROW PER MATCH PATTERN(A+ B?) DEFINE A AS val<20,B AS val>=20)
+ORDER BY grp NULLS FIRST;
+----
+NULL NULL NULL 0 0
+a NULL NULL 1 0
+b NULL NULL 1 0
+p p p 1 1
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-EMPTY
+# The terminal empty match keeps its partition key but FIRST/LAST stay NULL.
+query TTII
+WITH t AS (SELECT * FROM partition_measure_events WHERE grp='p')
+SELECT k,last_key,n,rows_in_match
+FROM t
+MATCH_RECOGNIZE (
+ PARTITION BY grp ORDER BY seq
+ MEASURES FIRST(grp) AS k,LAST(grp) AS last_key,
+  COUNT(A.grp) AS n,COUNT(*) AS rows_in_match
+ ONE ROW PER MATCH PATTERN(A*) DEFINE A AS true)
+ORDER BY n;
+----
+NULL NULL 0 0
+p p 3 3
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-NONNULL
+# Excluded rows remain measure inputs when the partition key is nonnull.
+query III
+WITH t(p,ord) AS (VALUES (1,1),(1,2))
+SELECT k,last_key,n FROM t MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES FIRST(p) AS k,LAST(p) AS last_key,COUNT(A.p) AS n
+ ONE ROW PER MATCH PATTERN(({- A -})+) DEFINE A AS true);
+----
+1 1 2
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-NONNULL-COMPUTED-EMPTY
+# A required computed key needs no count guard, including absent and empty paths.
+query III
+WITH t(p,ord) AS (VALUES (1,1),(3,2))
+SELECT n,absent_n,rows_in_match FROM t MATCH_RECOGNIZE (
+ PARTITION BY p%2 ORDER BY ord
+ MEASURES COUNT(A.p%2) AS n,COUNT(B.p%2) AS absent_n,COUNT(*) AS rows_in_match
+ ONE ROW PER MATCH PATTERN(A* B?) DEFINE A AS true,B AS false)
+ORDER BY n;
+----
+0 0 0
+2 0 2
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-FLOAT-FALLBACK
+# Unbounded ARRAY_AGG requires downstream grouping. FIRST and LAST retain
+# the selected input value even when the group key canonicalizes signed zero.
+query TT?
+WITH t(p, ord) AS (VALUES (CAST('-0' AS DOUBLE), 1), (CAST('-0' AS DOUBLE), 2))
+SELECT CAST(first_key AS VARCHAR), CAST(last_key AS VARCHAR), ords
+FROM t MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES FIRST(p) AS first_key, LAST(p) AS last_key,
+  ARRAY_AGG(ord ORDER BY ord) AS ords
+ ONE ROW PER MATCH PATTERN(A+) DEFINE A AS TRUE)
+----
+-0.0 -0.0 [1, 2]
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-SIGNED-ZERO
+# The order deliberately disagrees with Arrow's bitwise sort of the key.
+# Match across the sign change and preserve the raw values in the measures.
+query IITT
+WITH t(p, ord) AS (VALUES (CAST('-0' AS DOUBLE), 2), (CAST('0' AS DOUBLE), 1))
+SELECT first_ord,last_ord,CAST(first_key AS VARCHAR),CAST(last_key AS VARCHAR)
+FROM t MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES FIRST(A.ord) AS first_ord,LAST(B.ord) AS last_ord,
+          FIRST(p) AS first_key,LAST(p) AS last_key
+ ONE ROW PER MATCH PATTERN(A B) DEFINE A AS TRUE,B AS ord = PREV(ord) + 1)
+----
+1 2 0.0 -0.0
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-NESTED-ZERO
+query II
+WITH t(p, ord) AS (VALUES (CAST('-0' AS DOUBLE), 2), (CAST('0' AS DOUBLE), 1))
+SELECT COUNT(*), SUM(n)
+FROM t MATCH_RECOGNIZE (
+ PARTITION BY make_array(p) ORDER BY ord MEASURES COUNT(*) AS n
+ ONE ROW PER MATCH PATTERN(A+) DEFINE A AS TRUE)
+----
+1 2
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-VOLATILE-FLOAT
+# FLOOR(RANDOM()) is always zero and gives PREV a volatile, floating-point key.
+query I
+WITH t(i) AS (VALUES (1), (2), (3))
+SELECT n FROM t MATCH_RECOGNIZE (
+ PARTITION BY FLOOR(RANDOM()) ORDER BY i MEASURES COUNT(*) AS n
+ ONE ROW PER MATCH PATTERN(A B+) DEFINE A AS TRUE, B AS i = PREV(i)+1);
+----
+3
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-FLOAT-TERMINAL
+# Empty rows retain the named key p. The input q of the computed key is not
+# a partition column. Matched rows preserve the original signs of both inputs.
+query TTII
+WITH t(p, q, ord) AS (VALUES
+ (CAST('-0' AS DOUBLE), CAST('-4' AS DOUBLE), 1),
+ (CAST('0' AS DOUBLE), CAST('4' AS DOUBLE), 2),
+ (CAST('2.5' AS DOUBLE), CAST('-4' AS DOUBLE), 1))
+SELECT CAST(CASE WHEN ord IS NULL THEN ABS(p) ELSE p END AS VARCHAR) AS key_text,
+       CAST(q AS VARCHAR) AS q_text, ord, mn
+FROM t MATCH_RECOGNIZE (
+ PARTITION BY p, ABS(q) ORDER BY ord MEASURES MATCH_NUMBER() AS mn
+ ALL ROWS PER MATCH PATTERN(A* $) DEFINE A AS true)
+ORDER BY ABS(p), mn, ord;
+----
+-0.0 -4.0 1 1
+0.0 4.0 2 1
+0.0 NULL NULL 2
+2.5 -4.0 1 1
+2.5 NULL NULL 2
+
+statement ok
+DROP TABLE partition_measure_events;
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-FLOAT-RUNNING-SUM
+# Keep one running prefix across signed zeros while returning the raw key.
+query ITI
+WITH t(p, seq, v) AS (VALUES
+    (CAST('-0' AS DOUBLE), 2, 30),
+    (CAST('0' AS DOUBLE), 1, 5),
+    (CAST('0' AS DOUBLE), 3, CAST(NULL AS BIGINT)))
+SELECT seq, CAST(p AS VARCHAR), running_total
+FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY seq MEASURES SUM(v) AS running_total
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (a+) DEFINE a AS TRUE)
+ORDER BY seq;
+----
+1 0.0 5
+2 -0.0 35
+3 0.0 35
+
+# CASE_ID: EXS-MEASURES-PARTITION-KEY-FLOAT-PRUNED-COUNT
+query I
+WITH t(p, seq) AS (VALUES (CAST('-0' AS DOUBLE), 2), (CAST('0' AS DOUBLE), 1))
+SELECT COUNT(*)
+FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY seq MEASURES ARRAY_AGG(seq ORDER BY seq) AS ords
+    ONE ROW PER MATCH PATTERN (a+) DEFINE a AS TRUE);
+----
+1

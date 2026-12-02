@@ -1,0 +1,40 @@
+# TPC_DATASET: none
+
+include ../../../../shared/setup/tcx_meta_prev_self_symbol_define.slt.part
+
+# CASE_ID: TCX-META-EXTENDED-VARIANTS-TCX-META-008-TCX-META-009-005
+
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    a_price,
+    last_b_price,
+    c_price,
+    match_no
+FROM tcx_meta_prev_self_symbol_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.price) AS a_price,
+        LAST(B.price) AS last_b_price,
+        FIRST(C.price) AS c_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND (
+            PREV(B.price) IS NULL OR price <= PREV(B.price) + 5
+        ),
+        C AS kind = 'C' AND price >= FIRST(A.price)
+)
+ORDER BY part, match_no;
+----
+1 1 4 100 109 111 1
+2 1 4 90 97 98 1
+2 5 7 110 115 117 2

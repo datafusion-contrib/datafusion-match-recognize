@@ -1,0 +1,140 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_agg_tiers_core_v2.slt.part
+
+# CASE_ID: XPS-AGG-017
+# QUERY_LOCAL: no corresponding execution case exists in synthetic aggregates core shard
+# Explain extended variant 17: decimal AVG-vs-column comparisons in both operand orders.
+query TT
+EXPLAIN SELECT
+    part,
+    match_no,
+    avg_b_amount,
+    c_amount
+FROM synthetic_agg_tiers_core_v2
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        AVG(B.dec_amount) AS avg_b_amount,
+        FIRST(C.dec_amount) AS c_amount
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A' AND dec_amount IS NOT NULL,
+        B AS phase = 'B' AND dec_amount IS NOT NULL,
+        C AS phase = 'C' AND dec_amount IS NOT NULL
+            AND dec_amount >= AVG(B.dec_amount)
+            AND AVG(B.dec_amount) <= dec_amount
+)
+ORDER BY part, match_no;
+----
+logical_plan
+01)Sort: synthetic_agg_tiers_core_v2.part ASC NULLS LAST, match_no ASC NULLS LAST
+02)--Projection: synthetic_agg_tiers_core_v2.part, __mr_match_number AS match_no, __mr_count_summary_0 AS avg_b_amount, __mr_count_summary_1 AS c_amount
+03)----MatchRecognize: partition_by=[synthetic_agg_tiers_core_v2.part] order_by=[synthetic_agg_tiers_core_v2.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_agg_tiers_core_v2.phase = Utf8("A") AND synthetic_agg_tiers_core_v2.dec_amount IS NOT NULL, B: synthetic_agg_tiers_core_v2.phase = Utf8("B") AND synthetic_agg_tiers_core_v2.dec_amount IS NOT NULL] static_extractions=[__mr_static_predicate_and_0 (and_bool): synthetic_agg_tiers_core_v2.phase = Utf8("C") AND synthetic_agg_tiers_core_v2.dec_amount IS NOT NULL] incremental_defines=[C: __mr_static_predicate_and_0 AND CAST(synthetic_agg_tiers_core_v2.dec_amount AS Decimal128(22, 6)) >= __mr_managed_agg_0 AND __mr_managed_agg_0 <= CAST(synthetic_agg_tiers_core_v2.dec_amount AS Decimal128(22, 6))] managed_aggregates=[__mr_managed_agg_0: avg(synthetic_agg_tiers_core_v2.dec_amount)] selected_summaries=[__mr_count_summary_0: avg(synthetic_agg_tiers_core_v2.dec_amount) FILTER (WHERE __mr_classifier_b), __mr_count_summary_1: first_value(synthetic_agg_tiers_core_v2.dec_amount) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_c) ORDER BY [__mr_match_sequence_number ASC NULLS LAST]] output={passthrough_columns=[synthetic_agg_tiers_core_v2.part], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Decimal128(22, 6)?,__mr_count_summary_1:Decimal128(18, 2)?]]}
+04)------Projection: synthetic_agg_tiers_core_v2.part, synthetic_agg_tiers_core_v2.ord, synthetic_agg_tiers_core_v2.dec_amount, Decimal128(NULL,22,6) AS __mr_managed_agg_0, synthetic_agg_tiers_core_v2.phase = Utf8View("C") AND synthetic_agg_tiers_core_v2.dec_amount IS NOT NULL AS __mr_static_predicate_and_0, synthetic_agg_tiers_core_v2.phase = Utf8View("A") AND synthetic_agg_tiers_core_v2.dec_amount IS NOT NULL IS TRUE AS __mr_symbol_a, synthetic_agg_tiers_core_v2.phase = Utf8View("B") AND synthetic_agg_tiers_core_v2.dec_amount IS NOT NULL IS TRUE AS __mr_symbol_b
+05)--------TableScan: synthetic_agg_tiers_core_v2 projection=[part, ord, phase, dec_amount]
+physical_plan
+01)ProjectionExec: expr=[part@0 as part, __mr_match_number@1 as match_no, __mr_count_summary_0@2 as avg_b_amount, __mr_count_summary_1@3 as c_amount]
+02)--MatchRecognizePatternExec: pattern=[A B++ C], input_mode=HashGrouped, defines=[A: Static, B: Static, C: Incremental{vm:direct-expr} [__mr_static_predicate_and_0@3 AND CAST(dec_amount@2 AS Decimal128(22, 6)) >= __mr_managed_agg_0@7 AND __mr_managed_agg_0@7 <= CAST(dec_amount@2 AS Decimal128(22, 6))] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_0=synthetic_agg_tiers_core_v2.phase = Utf8("C") AND synthetic_agg_tiers_core_v2.dec_amount IS NOT NULL)], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=avg(synthetic_agg_tiers_core_v2.dec_amount)@B:Registers[Compact]], selected_summaries=[__mr_count_summary_0=AVG(B.dec_amount):DirectRegister, __mr_count_summary_1=FIRST(C.dec_amount):DirectEdge], register_writers=[B[AddD128 r0 <- decimal[0], count r2 if value[0] is valid]] output={passthrough_columns=[part], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Decimal128(22, 6)?,__mr_count_summary_1:Decimal128(18, 2)?]]}
+03)----HashGroupedOrderExec: partition=[part@0], order=[ord@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+04)------ProjectionExec: expr=[part@0 as part, ord@1 as ord, dec_amount@3 as dec_amount, phase@2 = C AND dec_amount@3 IS NOT NULL as __mr_static_predicate_and_0, phase@2 as phase]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-AGG-018
+# QUERY_LOCAL: no corresponding execution case exists in synthetic aggregates core shard
+# Explain extended variant 18: decimal navigation arithmetic with nav-on-left literal multiply/divide.
+statement ok
+EXPLAIN SELECT
+    part,
+    match_no,
+    avg_b_amount,
+    first_a_amount
+FROM synthetic_agg_tiers_core_v2
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        AVG(B.dec_amount) AS avg_b_amount,
+        FIRST(A.dec_amount) AS first_a_amount
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A' AND dec_amount IS NOT NULL,
+        B AS phase = 'B' AND dec_amount IS NOT NULL,
+        C AS phase = 'C' AND dec_amount IS NOT NULL
+            AND FIRST(A.dec_amount) * 0.20 <= AVG(B.dec_amount)
+            AND FIRST(A.dec_amount) / 5.00 <= AVG(B.dec_amount)
+)
+ORDER BY part, match_no;
+
+# CASE_ID: XPS-AGG-019
+# QUERY_LOCAL: no corresponding execution case exists in synthetic aggregates core shard
+# Explain extended variant 19: the VM compares SUM(expression) with a literal threshold.
+statement ok
+EXPLAIN SELECT
+    part,
+    match_no,
+    sum_b_net_value,
+    c_price
+FROM synthetic_agg_tiers_core_v2
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        SUM(B.price * (100 - B.qty)) AS sum_b_net_value,
+        FIRST(C.price) AS c_price
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND price IS NOT NULL,
+        C AS phase = 'C' AND price IS NOT NULL
+            AND SUM(B.price * (100 - B.qty)) > 10000
+)
+ORDER BY part, match_no;
+
+# CASE_ID: XPS-AGG-020
+# QUERY_LOCAL: no corresponding execution case exists in synthetic aggregates core shard
+# Explain extended variant 20: compare two Decimal aggregate results directly.
+statement ok
+EXPLAIN SELECT
+    part,
+    match_no,
+    min_b_amount,
+    max_b_amount,
+    sum_b_amount
+FROM synthetic_agg_tiers_core_v2
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        MIN(B.dec_amount) AS min_b_amount,
+        MAX(B.dec_amount) AS max_b_amount,
+        SUM(B.dec_amount) AS sum_b_amount
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A' AND dec_amount IS NOT NULL,
+        B AS phase = 'B' AND dec_amount IS NOT NULL,
+        C AS phase = 'C' AND dec_amount IS NOT NULL
+            AND MAX(B.dec_amount) >= MIN(B.dec_amount)
+            AND SUM(B.dec_amount) >= MAX(B.dec_amount)
+)
+ORDER BY part, match_no;

@@ -1,0 +1,6 @@
+# CASE_ID: BM-TPCDS-SHD-004
+
+include queries/q13_match_number_progressive_define.slt.part
+include queries/q14_natural_skew_skip_next_row.slt.part
+include queries/q15_left_join_whole_order_all_rows.slt.part
+include queries/q16_inventory_shift_defaults_offset_first.slt.part

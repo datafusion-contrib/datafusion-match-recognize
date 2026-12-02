@@ -1,0 +1,412 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-RPM-006
+# TPCH clause 06: ALL ROWS PER MATCH SHOW EMPTY MATCHES counts classified and empty rows.
+query TI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls
+        ALL ROWS PER MATCH SHOW EMPTY MATCHES
+        PATTERN (A*)
+        DEFINE
+            A AS l_discount >= 0.08
+    )
+)
+SELECT cls, COUNT(*) AS row_count
+FROM mr
+GROUP BY cls
+ORDER BY cls NULLS LAST;
+----
+A 2357
+NULL 6354
+
+# CASE_ID: EXT-RPM-007
+# TPCH clause 06: ALL ROWS PER MATCH OMIT EMPTY MATCHES yields only classified rows.
+query TI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        PATTERN (A*)
+        DEFINE
+            A AS l_discount >= 0.08
+    )
+)
+SELECT cls, COUNT(*) AS row_count
+FROM mr
+GROUP BY cls
+ORDER BY cls NULLS LAST;
+----
+A 2357
+
+# CASE_ID: EXT-RPM-008
+# TPCH clause 06: ALL ROWS PER MATCH WITH UNMATCHED ROWS preserves matched and unmatched row counts per ship mode.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('REG AIR', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        match_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no
+        ALL ROWS PER MATCH WITH UNMATCHED ROWS
+        PATTERN (A+)
+        DEFINE
+            A AS l_discount >= 0.08
+    )
+)
+SELECT
+    l_shipmode,
+    COUNT(match_no) AS matched_rows,
+    COUNT(*) FILTER (WHERE match_no IS NULL) AS unmatched_rows
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+REG AIR 2425 6191
+TRUCK 2357 6353
+
+# CASE_ID: EXT-RPM-009
+# TPCH clause 06: ONE ROW PER MATCH with exact-width pattern A{3}.
+query TII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+)
+SELECT
+    l_shipmode,
+    run_len,
+    COUNT(*) AS match_count
+FROM mr
+GROUP BY l_shipmode, run_len
+ORDER BY l_shipmode, run_len;
+----
+AIR 3 2360
+MAIL 3 2391
+TRUCK 3 2381
+
+# CASE_ID: EXT-RPM-010
+# QUERY_FROM_CASE: EXT-PAT-007
+# QUERY_FROM_FILE: execution/tpch/clause/pattern/pattern__extended_variants__ext_pat_007_ext_pat_014.slt
+# TPCH clause 06: ONE ROW PER MATCH with overlapping matches from SKIP TO NEXT ROW.
+query IIIII
+/* DERIVED_QUERY */ SELECT 1;
+----
+1197 1900 1 6 0
+
+# CASE_ID: EXT-RPM-012
+# TPCH clause 06: ALL ROWS PER MATCH SHOW EMPTY MATCHES keeps classified and empty rows together per ship mode.
+query TTI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('REG AIR', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls
+        ALL ROWS PER MATCH SHOW EMPTY MATCHES
+        PATTERN (A*)
+        DEFINE
+            A AS l_discount >= 0.08
+    )
+)
+SELECT
+    l_shipmode,
+    cls,
+    COUNT(*) AS row_count
+FROM mr
+GROUP BY l_shipmode, cls
+ORDER BY l_shipmode, cls NULLS LAST;
+----
+REG AIR A 2425
+REG AIR NULL 6192
+TRUCK A 2357
+TRUCK NULL 6354
+
+# CASE_ID: EXT-RPM-014
+# TPCH clause 06: ALL ROWS PER MATCH OMIT EMPTY MATCHES with fixed-length matches.
+query TTII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        cls,
+        seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    l_shipmode,
+    cls,
+    seq_no,
+    COUNT(*) AS row_count
+FROM mr
+GROUP BY l_shipmode, cls, seq_no
+ORDER BY l_shipmode, cls NULLS LAST, seq_no NULLS LAST;
+----
+AIR A 1 2830
+AIR A 2 2830
+AIR A 3 2830
+MAIL A 1 2889
+MAIL A 2 2889
+MAIL A 3 2889
+TRUCK A 1 2903
+TRUCK A 2 2903
+TRUCK A 3 2903
+
+# CASE_ID: EXT-RPM-015
+# TPCH clause 06: ALL ROWS PER MATCH WITH UNMATCHED ROWS and an always-true DEFINE predicate.
+query TTIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        match_no,
+        cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no
+        ALL ROWS PER MATCH WITH UNMATCHED ROWS
+        PATTERN (A+)
+        DEFINE
+            A AS l_discount >= 0
+    )
+)
+SELECT
+    l_shipmode,
+    cls,
+    COUNT(match_no) AS matched_rows,
+    COUNT(*) FILTER (WHERE match_no IS NULL) AS unmatched_rows,
+    MIN(match_no) AS min_match_no,
+    MAX(match_no) AS max_match_no
+FROM mr
+GROUP BY l_shipmode, cls
+ORDER BY l_shipmode, cls NULLS LAST;
+----
+AIR A 8491 0 1 1
+MAIL A 8669 0 1 1
+TRUCK A 8710 0 1 1
+
+# CASE_ID: EXT-RPM-016
+# TPCH clause 06: ALL ROWS PER MATCH WITH UNMATCHED ROWS with bounded runs across both ship modes.
+query TTIITII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('REG AIR', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode AS ship_mode,
+        l_orderkey AS orderkey,
+        l_linenumber AS line_no,
+        match_no,
+        cls,
+        seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH WITH UNMATCHED ROWS
+        PATTERN (A{2,3})
+        DEFINE
+            A AS l_discount >= 0.08
+    )
+),
+matched_ranked AS (
+    SELECT
+        'matched' AS sample_kind,
+        ship_mode,
+        orderkey,
+        line_no,
+        cls,
+        match_no,
+        seq_no,
+        ROW_NUMBER() OVER (
+            PARTITION BY ship_mode
+            ORDER BY match_no DESC, orderkey, line_no
+        ) AS rn
+    FROM mr
+    WHERE match_no IS NOT NULL
+),
+unmatched_ranked AS (
+    SELECT
+        'unmatched' AS sample_kind,
+        ship_mode,
+        orderkey,
+        line_no,
+        cls,
+        match_no,
+        seq_no,
+        ROW_NUMBER() OVER (
+            PARTITION BY ship_mode
+            ORDER BY orderkey, line_no
+        ) AS rn
+    FROM mr
+    WHERE match_no IS NULL
+)
+SELECT
+    sample_kind,
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no
+FROM matched_ranked
+WHERE rn <= 5
+UNION ALL
+SELECT
+    sample_kind,
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no
+FROM unmatched_ranked
+WHERE rn <= 5
+ORDER BY sample_kind, ship_mode, match_no DESC NULLS LAST, orderkey, line_no;
+----
+matched REG AIR 59942 5 A 530 1
+matched REG AIR 59943 3 A 530 2
+matched REG AIR 59969 4 A 530 3
+matched REG AIR 59782 4 A 529 1
+matched REG AIR 59809 2 A 529 2
+matched TRUCK 59713 5 A 472 1
+matched TRUCK 59715 2 A 472 2
+matched TRUCK 59715 4 A 472 3
+matched TRUCK 59620 1 A 471 1
+matched TRUCK 59622 3 A 471 2
+unmatched REG AIR 1 3 NULL NULL NULL
+unmatched REG AIR 4 1 NULL NULL NULL
+unmatched REG AIR 32 4 NULL NULL NULL
+unmatched REG AIR 34 1 NULL NULL NULL
+unmatched REG AIR 37 1 NULL NULL NULL
+unmatched TRUCK 1 1 NULL NULL NULL
+unmatched TRUCK 3 4 NULL NULL NULL
+unmatched TRUCK 32 1 NULL NULL NULL
+unmatched TRUCK 33 1 NULL NULL NULL
+unmatched TRUCK 37 3 NULL NULL NULL

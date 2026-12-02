@@ -1,0 +1,233 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-META-002
+# TPCH clause 08: metadata summaries in ONE ROW PER MATCH mode.
+query TIITII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    end_orderkey,
+    last_cls,
+    match_no,
+    last_seq_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        end_orderkey,
+        last_cls,
+        last_seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(START.l_shipmode) AS ship_mode,
+            FIRST(START.l_orderkey) AS start_orderkey,
+            LAST(DOWN.l_orderkey) AS end_orderkey,
+            CLASSIFIER() AS last_cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS last_seq_no
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 59973 DOWN 1197 3
+TRUCK 59971 59972 DOWN 1196 4
+TRUCK 59968 59971 DOWN 1195 3
+TRUCK 59938 59971 DOWN 1194 6
+TRUCK 59846 59873 DOWN 1193 3
+TRUCK 59843 59846 DOWN 1192 4
+TRUCK 59842 59846 DOWN 1191 5
+TRUCK 59713 59719 DOWN 1190 6
+TRUCK 59687 59713 DOWN 1189 4
+TRUCK 59650 59684 DOWN 1188 3
+TRUCK 59620 59649 DOWN 1187 5
+TRUCK 59589 59617 DOWN 1186 3
+TRUCK 59557 59559 DOWN 1185 4
+AIR 59940 59942 DOWN 1184 3
+TRUCK 59527 59553 DOWN 1184 3
+AIR 59845 59878 DOWN 1183 3
+TRUCK 59524 59553 DOWN 1183 4
+AIR 59808 59813 DOWN 1182 4
+TRUCK 59521 59524 DOWN 1182 4
+AIR 59777 59778 DOWN 1181 3
+
+# CASE_ID: EXT-META-003
+# TPCH clause 08: PREV/NEXT offsets with explicit defaults.
+query TIIRRII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    prev2_discount,
+    next2_tax,
+    match_no,
+    seq_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        seq_no,
+        orderkey,
+        line_no,
+        prev2_discount,
+        next2_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            l_orderkey AS orderkey,
+            l_linenumber AS line_no,
+            PREV(A.l_discount, 2, -1) AS prev2_discount,
+            NEXT(A.l_tax, 2, -1) AS next2_tax,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+----
+TRUCK 59973 1 0.1 0.08 2177 1
+TRUCK 59973 2 0.03 0.07 2177 2
+TRUCK 59973 4 0.03 0.05 2177 3
+TRUCK 59973 5 0.04 0.08 2177 4
+TRUCK 59971 1 0.07 0.02 2176 1
+TRUCK 59971 5 0.08 0.06 2176 2
+TRUCK 59971 7 0.02 0.01 2176 3
+TRUCK 59972 2 0.07 0.08 2176 4
+TRUCK 59938 3 0.08 0.04 2175 1
+TRUCK 59939 2 0.01 0.01 2175 2
+TRUCK 59968 1 0.01 0.02 2175 3
+TRUCK 59969 7 0.06 0.05 2175 4
+TRUCK 59906 6 0.02 0.04 2174 1
+TRUCK 59909 4 0.08 0.01 2174 2
+TRUCK 59937 1 0 0.02 2174 3
+TRUCK 59938 1 0.06 0.08 2174 4
+TRUCK 59875 4 0.07 0.04 2173 1
+TRUCK 59875 5 0.01 0.05 2173 2
+TRUCK 59876 2 0.04 0.01 2173 3
+TRUCK 59906 1 0.04 0.06 2173 4
+TRUCK 59845 7 0.02 0.02 2172 1
+TRUCK 59846 1 0.03 0.02 2172 2
+TRUCK 59873 4 0.04 0.01 2172 3
+TRUCK 59873 5 0.02 0.04 2172 4
+TRUCK 59841 5 0.01 0.04 2171 1
+TRUCK 59842 1 0 0.07 2171 2
+TRUCK 59843 1 0.04 0.02 2171 3
+TRUCK 59845 3 0.02 0.07 2171 4
+TRUCK 59814 6 0.09 0.05 2170 1
+TRUCK 59815 5 0.04 0.07 2170 2
+
+# CASE_ID: EXT-META-004
+# TPCH clause 08: FIRST/LAST boundaries over symbol-qualified values.
+query TIRRII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_discount,
+    last_tax,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        first_discount,
+        last_tax,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            FIRST(A.l_discount) AS first_discount,
+            LAST(A.l_tax) AS last_tax,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{3,5})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59972 0.03 0.08 3 1574
+TRUCK 59968 0.07 0.02 5 1573
+TRUCK 59909 0.06 0.08 5 1572
+TRUCK 59846 0.02 0.04 5 1571
+TRUCK 59841 0.04 0.02 5 1570
+TRUCK 59781 0.01 0.03 5 1569
+TRUCK 59744 0.08 0.03 5 1568
+TRUCK 59715 0.09 0.05 3 1567
+TRUCK 59687 0.03 0.05 5 1566
+TRUCK 59683 0.1 0.01 5 1565
+TRUCK 59620 0.09 0.01 5 1564
+TRUCK 59559 0.02 0 5 1563
+TRUCK 59554 0.06 0.06 5 1562
+TRUCK 59495 0.08 0.03 5 1561
+TRUCK 59463 0.1 0.02 5 1560
+TRUCK 59457 0.08 0.05 5 1559
+TRUCK 59425 0.1 0.02 5 1558
+TRUCK 59366 0.07 0.02 5 1557
+TRUCK 59335 0.01 0.04 3 1556
+TRUCK 59329 0.05 0.03 5 1555

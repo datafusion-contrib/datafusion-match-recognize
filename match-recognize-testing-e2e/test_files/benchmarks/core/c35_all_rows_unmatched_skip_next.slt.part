@@ -1,0 +1,40 @@
+# C35: ALL ROWS PER MATCH WITH UNMATCHED ROWS combined with SKIP TO NEXT ROW rewinds
+# CASE_ID: BM-CORE-C35
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: streaming-and-unmatched
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_partkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query TIIR
+WITH matched_rows AS (
+    SELECT cls, mn, run_sum
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_partkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS mn,
+            SUM(l_extendedprice) AS run_sum
+        ALL ROWS PER MATCH WITH UNMATCHED ROWS
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (HEAD MID{1,2} TAIL)
+        DEFINE
+            HEAD AS l_quantity <= 22,
+            MID AS l_quantity > 15 AND l_quantity < 40,
+            TAIL AS l_quantity >= 32
+    )
+)
+SELECT
+    COALESCE(cls, 'UNMATCHED') AS bucket,
+    COUNT(*) AS row_cnt,
+    COUNT(mn) AS matched_cnt,
+    ROUND(COALESCE(SUM(run_sum), 0), 2) AS tot_run_sum
+FROM matched_rows
+GROUP BY COALESCE(cls, 'UNMATCHED')
+ORDER BY bucket
+----
+HEAD 5882 5882 94770192.84
+MID 7999 7999 520005990
+TAIL 5882 5882 746573853.73
+UNMATCHED 42589 0 0

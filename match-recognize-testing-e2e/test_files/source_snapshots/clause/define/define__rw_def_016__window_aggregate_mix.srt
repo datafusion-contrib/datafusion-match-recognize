@@ -1,0 +1,39 @@
+# CASE_ID: RW-DEF-016
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price,
+      SUM(B.price) AS sum_b
+    ONE ROW PER MATCH
+    PATTERN (A B + C)
+    DEFINE A AS price > 90,
+      B AS price > AVG(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+      C AS price < SUM(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  first_price := A.price
+  sum_b := SUM(B.price)
+DEFINE
+  A := price > 90
+  B := (price > AVG(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+  C := (price < SUM(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))

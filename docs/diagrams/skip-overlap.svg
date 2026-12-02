@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="skip-overlap" width="1505" height="1045" viewBox="0 0 1505 1045" role="img" aria-labelledby="skip-overlap-title skip-overlap-desc">
+  <title id="skip-overlap-title">Skip rules choose the next match start</title>
+  <desc id="skip-overlap-desc">Prices 120, 95, 90, 98, and 105 at timestamps 1–5 contain a DOWN+ UP+ match at rows 2–5. PAST LAST ROW yields this one match. TO NEXT ROW resumes at timestamp 3 and also finds a match at rows 3–5. Timestamp 1 is context. Right-pointing arrows follow input order; DOWN falls from the preceding price and UP rises from it.</desc>
+  <defs>
+    <style>
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #e6edf7;
+          --canvas: #151b26;
+          --blue-line: #6daff5;
+          --amber-line: #ffc56d;
+          --context-fill: #526781;
+          --context-line: #b9c7da;
+          --blue-point: #8ac4ff;
+          --blue-outline: #b3d9ff;
+          --amber-point: #ffdda7;
+          --amber-outline: #ffc56d;
+          --blue-fill: #203957;
+          --amber-fill: #49371e;
+        }
+      }
+      #skip-overlap text { font-family: 'DejaVu Sans Mono', monospace; fill: var(--ink, #103553); }
+      #skip-overlap .number { font-size: 34px; font-weight: 700; text-anchor: middle; }
+      #skip-overlap .label { font-size: 32px; text-anchor: middle; }
+      #skip-overlap .symbol { font-size: 32px; font-weight: 700; text-anchor: middle; }
+    </style>
+  </defs>
+  <rect width="1505" height="1045" fill="var(--canvas, white)"/>
+  <text x="45" y="77" font-size="54" font-weight="700">PATTERN (DOWN+ UP+)</text>
+  <g fill="none" stroke-width="5" stroke-linejoin="round">
+    <path d="M227 173 L517 330 L800 375" stroke="var(--blue-line, #69a3d2)"/>
+    <path d="M800 375 L1080 300 L1358 242" stroke="var(--amber-line, #dc8d1d)"/>
+  </g>
+  <!-- Arrowheads follow input order: each row falls or rises from the preceding row. -->
+  <g fill="none" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M376.34 268.63 L401.00 267.20 L388.72 245.77" stroke="var(--blue-line, #69a3d2)"/>
+    <path d="M664.02 366.54 L686.80 357.00 L668.10 340.86" stroke="var(--blue-line, #69a3d2)"/>
+    <path d="M951.08 347.99 L968.00 330.00 L944.35 322.88" stroke="var(--amber-line, #dc8d1d)"/>
+    <path d="M1228.90 282.21 L1246.80 265.20 L1223.59 256.76" stroke="var(--amber-line, #dc8d1d)"/>
+  </g>
+  <g stroke-width="3.5">
+    <circle cx="227" cy="173" r="17" fill="var(--context-fill, #dfe8f1)" stroke="var(--context-line, #72869a)"/>
+    <circle cx="517" cy="330" r="17" fill="var(--blue-point, #91d0f8)" stroke="var(--blue-outline, #4a95c3)"/>
+    <circle cx="800" cy="375" r="17" fill="var(--blue-point, #91d0f8)" stroke="var(--blue-outline, #4a95c3)"/>
+    <circle cx="1080" cy="300" r="17" fill="var(--amber-point, #ffe7ae)" stroke="var(--amber-outline, #b67a17)"/>
+    <circle cx="1358" cy="242" r="17" fill="var(--amber-point, #ffe7ae)" stroke="var(--amber-outline, #b67a17)"/>
+  </g>
+  <g class="number">
+    <text x="227" y="142">120</text><text x="517" y="298">95</text><text x="800" y="348">90</text><text x="1080" y="271">98</text><text x="1358" y="212">105</text>
+  </g>
+  <text x="41" y="454" font-size="32">ts</text>
+  <g class="number">
+    <text x="227" y="454">1</text><text x="517" y="454">2</text><text x="800" y="454">3</text><text x="1080" y="454">4</text><text x="1358" y="454">5</text>
+  </g>
+  <rect x="431" y="474" width="176" height="58" rx="8" fill="var(--blue-fill, #e3f1fd)"/>
+  <rect x="712" y="474" width="176" height="58" rx="8" fill="var(--blue-fill, #e3f1fd)"/>
+  <rect x="991" y="474" width="176" height="58" rx="8" fill="var(--amber-fill, #fff0d7)"/>
+  <rect x="1270" y="474" width="178" height="58" rx="8" fill="var(--amber-fill, #fff0d7)"/>
+  <text class="label" x="231" y="515">Context</text>
+  <g class="symbol">
+    <text x="517" y="517">↘ DOWN</text><text x="800" y="517">↘ DOWN</text><text x="1080" y="517">↗ UP</text><text x="1358" y="517">↗ UP</text>
+  </g>
+  <g font-size="34" font-weight="700">
+    <text x="41" y="643">PAST LAST</text><text x="41" y="681">ROW</text>
+    <text x="41" y="799">TO NEXT</text><text x="41" y="837">ROW</text>
+  </g>
+  <g fill="none" stroke="var(--amber-line, #e39422)" stroke-width="5">
+    <path d="M517 593 V622 H1358 V593"/>
+    <path d="M517 735 V763 H1358 V735"/>
+    <path d="M800 833 V859 H1358 V833"/>
+  </g>
+  <g class="label">
+    <text x="938" y="669">Match 1: rows 2–5</text><text x="938" y="805">Match 1: rows 2–5</text><text x="1080" y="903">Match 2: rows 3–5</text>
+  </g>
+  <text x="41" y="997" font-size="30">TO NEXT ROW resumes at ts 3 after the first match.</text>
+</svg>

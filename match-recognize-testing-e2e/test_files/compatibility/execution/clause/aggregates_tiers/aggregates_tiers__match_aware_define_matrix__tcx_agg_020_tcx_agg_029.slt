@@ -1,0 +1,267 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# DEFINE conditions that use aggregates over TPC-H lineitem rows in both engines.
+
+# C compares its price with the average price of B rows
+
+# CASE_ID: TCX-AGG-020
+# C compares l_extendedprice with AVG(B.l_extendedprice) while matching A B? C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B? C)
+        DEFINE
+            A AS l_discount >= 0.00,
+            B AS l_quantity >= 1,
+            C AS l_extendedprice >= AVG(B.l_extendedprice)
+    )
+) q;
+----
+11028 33084
+
+# CASE_ID: TCX-AGG-021
+# C compares l_extendedprice with AVG(B.l_extendedprice) while matching A B* C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B* C)
+        DEFINE
+            A AS l_discount >= 0.00,
+            B AS l_quantity >= 1,
+            C AS l_extendedprice >= AVG(B.l_extendedprice)
+    )
+) q;
+----
+23425 97693
+
+# C checks the minimum and maximum discount among B rows
+
+# CASE_ID: TCX-AGG-022
+# C checks MIN and MAX of B.l_discount while matching A B+ C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B+ C)
+        DEFINE
+            A AS l_discount >= 0.00,
+            B AS l_quantity >= 1,
+            C AS MIN(B.l_discount) >= FIRST(A.l_discount) AND MAX(B.l_discount) <= FIRST(A.l_discount) + 0.05
+    )
+) q;
+----
+13392 46138
+
+# CASE_ID: TCX-AGG-023
+# C checks MIN and MAX of B.l_discount while matching A B{1,2} C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS l_discount >= 0.00,
+            B AS l_quantity >= 1,
+            C AS MIN(B.l_discount) >= FIRST(A.l_discount) AND MAX(B.l_discount) <= FIRST(A.l_discount) + 0.05
+    )
+) q;
+----
+8801 29382
+
+# CASE_ID: TCX-AGG-024
+# C checks MIN and MAX of B.l_discount while matching A B? C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B? C)
+        DEFINE
+            A AS l_discount >= 0.00,
+            B AS l_quantity >= 1,
+            C AS MIN(B.l_discount) >= FIRST(A.l_discount) AND MAX(B.l_discount) <= FIRST(A.l_discount) + 0.05
+    )
+) q;
+----
+13392 40176
+
+# CASE_ID: TCX-AGG-025
+# C checks MIN and MAX of B.l_discount while matching A B* C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B* C)
+        DEFINE
+            A AS l_discount >= 0.00,
+            B AS l_quantity >= 1,
+            C AS MIN(B.l_discount) >= FIRST(A.l_discount) AND MAX(B.l_discount) <= FIRST(A.l_discount) + 0.05
+    )
+) q;
+----
+8713 30453
+
+# C checks the population standard deviation of B quantities
+
+# CASE_ID: TCX-AGG-026
+# C checks STDDEV_POP(B.l_quantity) while matching A B+ C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1,
+            C AS STDDEV_POP(B.l_quantity) IS NULL OR STDDEV_POP(B.l_quantity) <= 6
+    )
+) q;
+----
+13634 47048
+
+# CASE_ID: TCX-AGG-027
+# C checks STDDEV_POP(B.l_quantity) while matching A B{1,2} C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1,
+            C AS STDDEV_POP(B.l_quantity) IS NULL OR STDDEV_POP(B.l_quantity) <= 8
+    )
+) q;
+----
+32275 108663
+
+# CASE_ID: TCX-AGG-028
+# C requires an empty B history for quantities through 25 and a singleton for
+# higher quantities. STDDEV_POP returns NULL for the former and zero for the latter.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B? C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1,
+            C AS (l_quantity <= 25 AND STDDEV_POP(B.l_quantity) IS NULL)
+              OR (l_quantity > 25 AND STDDEV_POP(B.l_quantity) = 0)
+    )
+) q;
+----
+18006 45112
+
+# CASE_ID: TCX-AGG-029
+# C checks STDDEV_POP(B.l_quantity) while matching A B* C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B* C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1,
+            C AS STDDEV_POP(B.l_quantity) IS NULL OR STDDEV_POP(B.l_quantity) <= 12
+    )
+) q;
+----
+45175 151578

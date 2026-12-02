@@ -1,0 +1,69 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# TPC_DATASET: none
+
+statement ok
+CREATE TABLE partition_reduction_events (p INT, flag BOOLEAN, raw VARCHAR, seq INT);
+
+statement ok
+INSERT INTO partition_reduction_events VALUES
+    (3, TRUE, 'alpha', 1), (3, TRUE, 'ALPHA', 2),
+    (NULL, NULL, 'beta', 1), (NULL, NULL, 'BETA', 2),
+    (5, FALSE, 'gamma', 1), (5, FALSE, 'GAMMA', 2);
+
+# CASE_ID: EXS-MEA-PARTITION-REDUCTIONS-001
+# The exact computed key is constant; its mixed-case input is not. Absent
+# symbols and filters can leave an aggregate empty even on a nonempty match.
+query TTTTIIBBIIII
+SELECT min_name, max_name, min_raw, max_raw, min_p, max_p,
+       all_flags, any_flags, all_bits, any_bits, absent_p, filtered_p
+FROM partition_reduction_events MATCH_RECOGNIZE (
+    PARTITION BY p, flag, UPPER(raw) ORDER BY seq
+    MEASURES MIN(UPPER(raw)) AS min_name, MAX(UPPER(raw)) AS max_name,
+             MIN(raw) AS min_raw, MAX(raw) AS max_raw,
+             MIN(p) AS min_p, MAX(p) AS max_p,
+             BOOL_AND(flag) AS all_flags, BOOL_OR(flag) AS any_flags,
+             BIT_AND(p) AS all_bits, BIT_OR(p) AS any_bits,
+             MIN(B.p) AS absent_p, MIN(p) FILTER (WHERE seq > 10) AS filtered_p
+    ONE ROW PER MATCH PATTERN (A+ B?) DEFINE A AS TRUE, B AS FALSE
+)
+ORDER BY min_name;
+----
+ALPHA ALPHA ALPHA alpha 3 3 true true 3 3 NULL NULL
+BETA BETA BETA beta NULL NULL NULL NULL NULL NULL NULL NULL
+GAMMA GAMMA GAMMA gamma 5 5 false false 5 5 NULL NULL
+
+# CASE_ID: EXS-MEA-PARTITION-REDUCTIONS-002
+# A terminal empty match retains its partition key, but none of these reductions
+# receives a selected row. The reductions must return NULL rather than the key.
+query IIIIIBBIITTTT
+WITH selected_partition AS (SELECT * FROM partition_reduction_events WHERE p = 3)
+SELECT p, mn, n, min_p, max_p, all_flags, any_flags, all_bits, any_bits,
+       min_name, max_name, min_raw, max_raw
+FROM selected_partition MATCH_RECOGNIZE (
+    PARTITION BY p, flag, UPPER(raw) ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS n,
+             MIN(p) AS min_p, MAX(p) AS max_p,
+             BOOL_AND(flag) AS all_flags, BOOL_OR(flag) AS any_flags,
+             BIT_AND(p) AS all_bits, BIT_OR(p) AS any_bits,
+             MIN(UPPER(raw)) AS min_name, MAX(UPPER(raw)) AS max_name,
+             MIN(raw) AS min_raw, MAX(raw) AS max_raw
+    ONE ROW PER MATCH PATTERN (A*) DEFINE A AS TRUE
+)
+ORDER BY mn;
+----
+3 1 2 3 3 true true 3 3 ALPHA ALPHA ALPHA alpha
+3 2 0 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
+
+statement ok
+DROP TABLE partition_reduction_events;

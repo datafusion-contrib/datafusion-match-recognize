@@ -1,0 +1,790 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# SQL:2016 FIRST/LAST logical offsets and compound PREV/NEXT(FIRST/LAST(...))
+# navigation across ONE ROW, ALL ROWS, DEFINE, and validation rules.
+
+statement ok
+CREATE TABLE t_nav_offsets (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT,
+    note VARCHAR
+);
+
+statement ok
+INSERT INTO t_nav_offsets VALUES
+    (1, 1, 'X', 50, 'x1'),
+    (1, 2, 'A', 100, 'a1'),
+    (1, 3, 'B', 110, 'b1'),
+    (1, 4, 'B', NULL, NULL),
+    (1, 5, 'B', 130, 'b3'),
+    (1, 6, 'C', 140, 'c1'),
+    (1, 7, 'Y', 150, 'y1'),
+    (1, 8, 'Y', 160, 'y2'),
+    (2, 1, 'A', 200, 'p2a1'),
+    (2, 2, 'B', 210, 'p2b1'),
+    (2, 3, 'C', 220, 'p2c1');
+
+# CASE_ID: EXS-META-FL-001
+# ONE ROW PER MATCH: FIRST/LAST logical offsets (0, 1, 2, 3, 100, folded, scale-0 decimal),
+# RESPECT NULLS vs out-of-bounds NULL, and partition-key non-folding on positive offsets.
+query IIIIIIIIIIII
+SELECT
+    part,
+    fb0, fb1, fb2, fb3,
+    lb0, lb1, lb2, lb100,
+    fp1, lp1, fp_part_oob
+FROM t_nav_offsets
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(B.price, 0) AS fb0,
+        FIRST(B.price, 1) AS fb1,
+        FIRST(B.price, 2) AS fb2,
+        FIRST(B.price, 3) AS fb3,
+        LAST(B.price, 0) AS lb0,
+        LAST(B.price, 1) AS lb1,
+        LAST(B.price, 1 + 1) AS lb2,
+        LAST(B.price, 100) AS lb100,
+        FIRST(price, CAST(1 AS DECIMAL(10, 0))) AS fp1,
+        LAST(price, 1) AS lp1,
+        FIRST(part, 10) AS fp_part_oob
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part;
+----
+1 110 NULL 130 NULL 130 NULL 110 NULL 110 130 NULL
+2 210 NULL NULL NULL 210 NULL NULL NULL 210 210 NULL
+
+# CASE_ID: EXS-META-FL-002
+# ALL ROWS PER MATCH: running FIRST/LAST logical offsets (qualified & unqualified).
+query IIIIIIII
+SELECT
+    part,
+    ord,
+    fp1,
+    lp1,
+    fb_ord1,
+    lb_ord1,
+    fb_price1,
+    lb_price1
+FROM t_nav_offsets
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(price, 1) AS fp1,
+        LAST(price, 1) AS lp1,
+        FIRST(B.ord, 1) AS fb_ord1,
+        LAST(B.ord, 1) AS lb_ord1,
+        FIRST(B.price, 1) AS fb_price1,
+        LAST(B.price, 1) AS lb_price1
+    ALL ROWS PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part, ord;
+----
+1 2 NULL NULL NULL NULL NULL NULL
+1 3 110 100 NULL NULL NULL NULL
+1 4 110 110 4 3 NULL 110
+1 5 110 NULL 4 4 NULL NULL
+1 6 110 130 4 4 NULL NULL
+2 1 NULL NULL NULL NULL NULL NULL
+2 2 210 200 NULL NULL NULL NULL
+2 3 210 210 NULL NULL NULL NULL
+
+# CASE_ID: EXS-META-FL-003
+# ONE ROW PER MATCH: compound PREV/NEXT wrapping FIRST/LAST across halo boundaries,
+# SQL NULL vs missing-anchor default, po=0 with default, and canonicalized forms.
+query IIIIIIIIIIIIII
+SELECT
+    part,
+    pf_a,
+    pf_unq,
+    pf_b1_p1,
+    pf_b2_p1_null,
+    pf_b5_def,
+    nf_a,
+    nl_c,
+    nl_unq2,
+    nl_b1_n1,
+    pf_b5_p0_def,
+    nf_b5_p0_def,
+    pl_0_p1,
+    pf_b1_p0
+FROM t_nav_offsets
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        PREV(FIRST(A.price), 1, -1) AS pf_a,
+        PREV(FIRST(price), 1, -1) AS pf_unq,
+        PREV(FIRST(B.price, 1), 1, -1) AS pf_b1_p1,
+        PREV(FIRST(B.price, 2), 1, -1) AS pf_b2_p1_null,
+        PREV(FIRST(B.price, 5), 1, -1) AS pf_b5_def,
+        NEXT(FIRST(A.price), 1, -1) AS nf_a,
+        NEXT(LAST(C.price), 1, -1) AS nl_c,
+        NEXT(LAST(price), 2, -1) AS nl_unq2,
+        NEXT(LAST(B.price, 1), 1, -1) AS nl_b1_n1,
+        PREV(FIRST(B.price, 5), 0, -1) AS pf_b5_p0_def,
+        NEXT(FIRST(B.price, 5), 0, -1) AS nf_b5_p0_def,
+        PREV(LAST(price, 0), 1, -1) AS pl_0_p1,
+        PREV(FIRST(B.price, 1), 0) AS pf_b1_p0
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part;
+----
+1 50 50 110 NULL -1 110 150 160 130 -1 -1 130 NULL
+2 -1 -1 -1 -1 -1 210 -1 -1 -1 -1 -1 210 NULL
+
+# CASE_ID: EXS-META-FL-004
+# ALL ROWS PER MATCH: compound PREV/NEXT wrapping FIRST/LAST with running anchors
+# and halo rows before match start / after match end.
+query IIIIIIIII
+SELECT
+    part,
+    ord,
+    pf_a,
+    pf_unq,
+    pf_b1_p1,
+    nf_a,
+    nl_unq1,
+    nl_b1_n1,
+    pf_b1_p0_def
+FROM t_nav_offsets
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        PREV(FIRST(A.price), 1, -1) AS pf_a,
+        PREV(FIRST(price), 1, -1) AS pf_unq,
+        PREV(FIRST(B.price, 1), 1, -1) AS pf_b1_p1,
+        NEXT(FIRST(A.price), 1, -1) AS nf_a,
+        NEXT(LAST(price), 1, -1) AS nl_unq1,
+        NEXT(LAST(B.price, 1), 1, -1) AS nl_b1_n1,
+        PREV(FIRST(B.price, 1), 0, -9) AS pf_b1_p0_def
+    ALL ROWS PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part, ord;
+----
+1 2 50 50 -1 110 110 -1 -9
+1 3 50 50 -1 110 NULL -1 -9
+1 4 50 50 110 110 130 NULL NULL
+1 5 50 50 110 110 140 130 NULL
+1 6 50 50 110 110 150 130 NULL
+2 1 -1 -1 -1 210 210 -1 -9
+2 2 -1 -1 -1 210 220 -1 -9
+2 3 -1 -1 -1 210 -1 -1 -9
+
+# CASE_ID: EXS-META-FL-005
+# Excluded rows ({- B -}) still participate in logical offsets and compound anchors.
+query IIIII
+SELECT
+    part,
+    ord,
+    fb1,
+    lb1,
+    pf_b1_p1
+FROM t_nav_offsets
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(B.ord, 1) AS fb1,
+        LAST(B.ord, 1) AS lb1,
+        PREV(FIRST(B.ord, 1), 1, -1) AS pf_b1_p1
+    ALL ROWS PER MATCH
+    PATTERN (A ({- B -})+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part, ord;
+----
+1 2 NULL NULL -1
+1 6 4 4 3
+2 1 NULL NULL -1
+2 3 NULL NULL -1
+
+# CASE_ID: EXS-META-FL-006
+# SHOW EMPTY MATCHES and OMIT EMPTY MATCHES preserve NULL on empty matches
+# even when a non-null default is declared, and evaluate RUNNING semantics on non-empty rows.
+query IIIIII
+WITH s(ord, v) AS (VALUES (1, 10), (2, 20), (3, 30))
+SELECT ord, mn, f1, l1, pf, nl
+FROM s
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS mn,
+        FIRST(A.v, 1) AS f1,
+        LAST(A.v, 1) AS l1,
+        PREV(FIRST(A.v), 1, -1) AS pf,
+        NEXT(LAST(A.v), 1, -1) AS nl
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE A AS v >= 20
+)
+ORDER BY mn, ord NULLS LAST;
+----
+1 1 NULL NULL NULL NULL
+2 2 NULL NULL 10 30
+3 2 30 20 10 -1
+NULL 3 NULL NULL NULL NULL
+
+# CASE_ID: EXS-META-FL-016
+# OMIT EMPTY MATCHES omits empty matches while evaluating RUNNING semantics on non-empty rows.
+query IIIIII
+WITH s(ord, v) AS (VALUES (1, 10), (2, 20), (3, 30))
+SELECT ord, mn, f1, l1, pf, nl
+FROM s
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS mn,
+        FIRST(A.v, 1) AS f1,
+        LAST(A.v, 1) AS l1,
+        PREV(FIRST(A.v), 1, -1) AS pf,
+        NEXT(LAST(A.v), 1, -1) AS nl
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE A AS v >= 20
+)
+ORDER BY mn, ord;
+----
+2 2 NULL NULL 10 30
+3 2 30 20 10 -1
+
+# CASE_ID: EXS-META-FL-007
+# WITH UNMATCHED ROWS returns NULL measures on unmatched rows and real values on matches.
+query IIIII
+WITH s(ord, v) AS (VALUES (1, 10), (2, 20), (3, 30), (4, 40))
+SELECT ord, mn, f1, pf, nl
+FROM s
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS mn,
+        FIRST(v, 1) AS f1,
+        PREV(FIRST(v), 1, -1) AS pf,
+        NEXT(LAST(v), 1, -1) AS nl
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (A+)
+    DEFINE A AS v IN (20, 30)
+)
+ORDER BY ord;
+----
+1 NULL NULL NULL NULL
+2 1 NULL 10 30
+3 1 30 10 40
+4 NULL NULL NULL NULL
+
+# CASE_ID: EXS-META-FL-008
+# AFTER MATCH SKIP TO NEXT ROW produces overlapping matches with independent logical offsets.
+query IIIII
+WITH s(ord, v) AS (VALUES (1, 10), (2, 20), (3, 30), (4, 40))
+SELECT mn, f0, f1, l1, pf
+FROM s
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS mn,
+        FIRST(v, 0) AS f0,
+        FIRST(v, 1) AS f1,
+        LAST(v, 1) AS l1,
+        PREV(FIRST(v), 1, -1) AS pf
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A{3})
+    DEFINE A AS TRUE
+)
+ORDER BY mn;
+----
+1 10 20 20 -1
+2 20 30 30 10
+
+# CASE_ID: EXS-META-FL-009
+# Non-primitive types (Boolean, Decimal, String, Timestamp), metadata (CLASSIFIER,
+# MATCH_SEQUENCE_NUMBER), and fallible expressions guarded by symbol FILTER in ONE ROW.
+query BRTPTII
+WITH typed(ord, phase, flag, amt, label, ts, num) AS (
+    VALUES
+        (1, 'A', true,  CAST(1.25 AS DECIMAL(6, 2)), 'alpha', TIMESTAMP '2024-01-01 00:00:00', 0),
+        (2, 'B', false, CAST(2.50 AS DECIMAL(6, 2)), 'beta',  TIMESTAMP '2024-01-02 00:00:00', 10),
+        (3, 'B', true,  CAST(3.75 AS DECIMAL(6, 2)), 'gamma', TIMESTAMP '2024-01-03 00:00:00', 24)
+)
+SELECT f_flag, l_amt, f_label, l_ts, f_cls, l_seq, f_safe_div
+FROM typed
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES
+        FIRST(B.flag, 1) AS f_flag,
+        LAST(B.amt, 1) AS l_amt,
+        FIRST(label, 1) AS f_label,
+        LAST(ts, 1) AS l_ts,
+        FIRST(CLASSIFIER(), 1) AS f_cls,
+        LAST(MATCH_SEQUENCE_NUMBER(), 1) AS l_seq,
+        FIRST(B.num / (B.ord - 1), 1) AS f_safe_div
+    ONE ROW PER MATCH
+    PATTERN (A B+)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+);
+----
+true 2.50 beta 2024-01-02T00:00:00 B 2 12
+
+# CASE_ID: EXS-META-FL-010
+# DEFINE: LAST(A.v, 1) is NOT collapsed to current row; unqualified LAST(v, 1) stays inside match.
+query III
+WITH seq(ord, v) AS (VALUES (1, 100), (2, 10), (3, 12), (4, 15), (5, 14), (6, 20))
+SELECT mn, f_ord, l_ord
+FROM seq
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS mn,
+        FIRST(ord) AS f_ord,
+        LAST(ord) AS l_ord
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS v < 50 AND (LAST(A.v, 1) IS NULL OR v > LAST(A.v, 1))
+)
+ORDER BY mn;
+----
+1 2 4
+2 5 6
+
+# CASE_ID: EXS-META-FL-011
+# DEFINE: Unqualified LAST(v, 1) is NULL on the first row of a match even when earlier partition rows exist.
+query II
+WITH seq(ord, v) AS (VALUES (1, 99), (2, 10), (3, 20), (4, 30))
+SELECT mn, f_ord
+FROM seq
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS mn,
+        FIRST(ord) AS f_ord
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS ord >= 2 AND LAST(v, 1) IS NULL,
+        B AS LAST(v, 1) = 10
+)
+ORDER BY mn;
+----
+1 2
+
+# CASE_ID: EXS-META-FL-012
+# DEFINE: Cross-symbol FIRST/LAST with positive logical offset combined with SUM and NEXT lookahead.
+query II
+SELECT part, l_ord
+FROM t_nav_offsets
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        LAST(ord) AS l_ord
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+            AND FIRST(B.ord, 1) = 4
+            AND LAST(B.ord, 1) = 4
+            AND SUM(B.ord) = 12
+            AND NEXT(price, 1, -1) = 150
+)
+ORDER BY part;
+----
+1 6
+
+# CASE_ID: EXS-META-FL-013
+# DEFINE: Compound PREV(FIRST(...), 1) reaches physical rows before match start (qualified & unqualified),
+# clips at partition boundary, and compound NEXT reaches past match end.
+query III
+SELECT part, mn, start_ord
+FROM t_nav_offsets
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS mn,
+        FIRST(ord) AS start_ord
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+            AND (
+                (part = 1
+                    AND PREV(FIRST(A.price), 1, -1) = 50
+                    AND PREV(FIRST(price), 1, -1) = 50
+                    AND PREV(FIRST(B.price, 1), 1, -1) = 110
+                    AND NEXT(LAST(C.price), 1, -1) = 150
+                    AND NEXT(LAST(B.price, 1), 1, -1) = 130
+                    AND NEXT(FIRST(B.price, 5), 0, -7) = -7)
+                OR
+                (part = 2
+                    AND PREV(FIRST(A.price), 1, -1) = -1
+                    AND PREV(FIRST(price), 1, -1) = -1
+                    AND NEXT(LAST(C.price), 1, -1) = -1)
+            )
+)
+ORDER BY part, mn;
+----
+1 1 2
+2 1 1
+
+# CASE_ID: EXS-META-FL-014
+# DEFINE: Fallible expression inside compound PREV(FIRST(...), 1) evaluates only at selected anchor.
+query II
+WITH s(ord, phase, n) AS (
+    VALUES (1, 'X', 10), (2, 'A', 0), (3, 'B', 20)
+)
+SELECT f_ord, l_ord
+FROM s
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(ord) AS f_ord, LAST(ord) AS l_ord
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND PREV(FIRST(A.n / (A.ord - 2)), 1, -1) = -10
+);
+----
+2 3
+
+# CASE_ID: EXS-META-FL-015
+# DEFINE: Compound navigation stays consistent with managed aggregates disabled.
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = true;
+
+query II
+SELECT part, start_ord
+FROM t_nav_offsets
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES FIRST(ord) AS start_ord
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+            AND PREV(FIRST(A.price), 1, -1) = 50
+            AND NEXT(LAST(C.price), 1, -1) = 150
+)
+ORDER BY part;
+----
+1 2
+
+statement ok
+SET match_recognize.diagnostics.disable_managed_aggregates = false;
+
+# ==============================================================================
+# Validation & SQL:2016 error cases
+# ==============================================================================
+
+# CASE_ID: EXS-META-FL-ERR-001
+# Zero-argument FIRST/LAST are rejected.
+query error FIRST in MATCH_RECOGNIZE expects one or two arguments
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST() AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-011
+query error LAST in MATCH_RECOGNIZE expects one or two arguments
+SELECT l FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST() AS l ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-002
+# Negative logical offsets are rejected.
+query error FIRST offset must be a non-null, non-negative exact integer constant
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, -1) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-012
+query error LAST offset must be a non-null, non-negative exact integer constant
+SELECT l FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(price, -2) AS l ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-003
+# NULL logical offsets are rejected (unlike PREV/NEXT where NULL defaults to 1).
+query error FIRST offset must be a non-null, non-negative exact integer constant
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, NULL) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-013
+query error LAST offset must be a non-null, non-negative exact integer constant
+SELECT l FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(price, CAST(NULL AS INT)) AS l ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-004
+# Fractional, non-scale-0 decimal, and floating-point logical offsets are rejected.
+query error is not an integer
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, 1.5) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-014
+query error is not an integer
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, 1.0) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-015
+query error LAST offset must be a non-null, non-negative exact integer constant
+SELECT l FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(price, CAST(1.0 AS DECIMAL(10, 1))) AS l ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-016
+query error LAST offset must be a non-null, non-negative exact integer constant
+SELECT l FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(price, CAST(1 AS DOUBLE)) AS l ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-005
+# Column, pattern-variable, metadata, and volatile logical offsets are rejected.
+query error FIRST offset must be a non-null, non-negative exact integer constant
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, ord) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-017
+query error cannot contain pattern field references
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(A.price, A.ord) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-018
+query error cannot contain pattern field references
+SELECT ord FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(ord) AS ord ONE ROW PER MATCH PATTERN (A) DEFINE A AS FIRST(A.price, A.ord) > 0
+);
+
+# CASE_ID: EXS-META-FL-ERR-019
+query error FIRST offset must be a non-null, non-negative exact integer constant
+SELECT ord FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(ord) AS ord ONE ROW PER MATCH PATTERN (A) DEFINE A AS FIRST(price, LENGTH(CLASSIFIER())) > 0
+);
+
+# CASE_ID: EXS-META-FL-ERR-020
+query error FIRST offset must be a non-null, non-negative exact integer constant
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, MATCH_NUMBER()) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-021
+query error FIRST offset must be a non-null, non-negative exact integer constant
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, CAST(RANDOM() AS INT)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-006
+# Logical offset exceeding MAX_NAVIGATION_OFFSET is rejected.
+query error exceeds the maximum supported navigation offset
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, 4611686018427387904) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-007
+# Invalid nested navigation forms are rejected (only direct PREV/NEXT wrapping FIRST/LAST is valid).
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(LAST(price)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-022
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(FIRST(price)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-023
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(PREV(price)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-024
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(NEXT(price)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-025
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES PREV(PREV(price)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-026
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES NEXT(NEXT(price)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-027
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES PREV(NEXT(price)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-028
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES PREV(FIRST(price) + 1) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-029
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES PREV(FIRST(LAST(price))) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-030
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES PREV(price, FIRST(ord)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-031
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES PREV(price, 1, FIRST(price)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-032
+query error only PREV/NEXT may directly wrap FIRST/LAST
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, PREV(ord)) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-008
+# Navigation inside aggregates (including offset FIRST/LAST and compound) is rejected.
+query error aggregates cannot contain navigation
+SELECT s FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES SUM(FIRST(price, 1)) AS s ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-033
+query error aggregates cannot contain navigation
+SELECT s FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES SUM(PREV(FIRST(price), 1)) AS s ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-009
+# Single-RPV rule: mixing multiple pattern symbols or mixing unqualified and symbol-qualified
+# references inside navigation is rejected.
+query error cannot mix pattern symbols
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(A.price + B.price, 1) AS f ONE ROW PER MATCH PATTERN (A B) DEFINE A AS TRUE, B AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-034
+query error cannot mix unqualified and symbol-qualified references
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price + A.price) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-035
+query error cannot mix unqualified and symbol-qualified references
+SELECT l FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(price + A.price, 1) AS l ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-036
+query error cannot mix unqualified and symbol-qualified references
+SELECT l FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES LAST(CLASSIFIER() || A.phase, 1) AS l ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-037
+query error cannot mix unqualified and symbol-qualified references
+SELECT p FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES PREV(FIRST(price + A.price, 1), 1) AS p ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-038
+query error cannot mix unqualified and symbol-qualified references
+SELECT p FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES PREV(price + A.price, 1) AS p ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-010
+# Navigation with logical offsets or compound form is rejected in PARTITION BY / ORDER BY
+# and with aggregate/window modifiers (DISTINCT, FILTER, OVER).
+query error PARTITION BY expression cannot contain MATCH_RECOGNIZE constructs
+SELECT ord FROM t_nav_offsets MATCH_RECOGNIZE (
+    PARTITION BY FIRST(price, 1) ORDER BY ord MEASURES LAST(ord) AS ord ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-039
+query error ORDER BY expression cannot contain MATCH_RECOGNIZE constructs
+SELECT ord FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY PREV(FIRST(price), 1) MEASURES LAST(ord) AS ord ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-040
+query error MATCH_RECOGNIZE function 'first' does not support duplicate treatment
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(DISTINCT price) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-041
+query error MATCH_RECOGNIZE function 'first' does not support FILTER
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, 1) FILTER (WHERE true) AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-META-FL-ERR-042
+query error MATCH_RECOGNIZE function 'first' does not support OVER
+SELECT f FROM t_nav_offsets MATCH_RECOGNIZE (
+    ORDER BY ord MEASURES FIRST(price, 1) OVER () AS f ONE ROW PER MATCH PATTERN (A) DEFINE A AS TRUE
+);

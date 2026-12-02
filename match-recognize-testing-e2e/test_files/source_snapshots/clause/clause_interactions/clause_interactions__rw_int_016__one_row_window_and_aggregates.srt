@@ -1,0 +1,43 @@
+# CASE_ID: RW-INT-016
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS a_price,
+      B.price AS b_price,
+      SUM(price) AS total_price,
+      COUNT(*) AS row_count
+    ONE ROW PER MATCH
+    PATTERN (A B + C)
+    DEFINE A AS price >= 80,
+      B AS price > 100,
+      C AS price < AVG(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  a_price := A.price
+  b_price := B.price
+  total_price := SUM(price)
+  row_count := COUNT(1)
+DEFINE
+  A := price >= 80
+  B := price > 100
+  C := (price < AVG(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))

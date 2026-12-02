@@ -1,0 +1,381 @@
+# CASE_ID: TPCDS-DIMREG-001
+# TPC-DS support: nullable customer demographic joins do not satisfy demo predicates.
+query III
+WITH demo_sales AS (
+    SELECT
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        cd.cd_gender,
+        cd.cd_marital_status
+    FROM store_sales ss
+    LEFT JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk
+    LEFT JOIN customer_demographics cd ON c.c_current_cdemo_sk = cd.cd_demo_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 1000
+),
+matches AS (
+    SELECT
+        demo_rows,
+        nullable_rows
+    FROM demo_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY ss_ticket_number
+        ORDER BY ss_item_sk
+        MEASURES
+            COUNT(FEMALE_DEMO.*) AS demo_rows,
+            SUM(CASE
+                WHEN FEMALE_DEMO.cd_gender IS NULL
+                    OR FEMALE_DEMO.cd_marital_status IS NULL
+                THEN 1 ELSE 0
+            END) AS nullable_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (FEMALE_DEMO+)
+        DEFINE
+            FEMALE_DEMO AS cd_gender = 'F' AND cd_marital_status IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(demo_rows), 0) AS demo_rows,
+    COALESCE(SUM(nullable_rows), 0) AS nullable_rows
+FROM matches;
+----
+5388 30493 0
+
+# CASE_ID: TPCDS-DIMREG-002
+# TPC-DS support: household-demographic joins keep missing income bands as NULL.
+query III
+WITH household_sales AS (
+    SELECT
+        ss.ss_ticket_number,
+        ss.ss_item_sk,
+        hd.hd_buy_potential,
+        ib.ib_lower_bound,
+        ib.ib_upper_bound
+    FROM store_sales ss
+    LEFT JOIN customer c ON ss.ss_customer_sk = c.c_customer_sk
+    LEFT JOIN household_demographics hd ON c.c_current_hdemo_sk = hd.hd_demo_sk
+    LEFT JOIN income_band ib ON hd.hd_income_band_sk = ib.ib_income_band_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 1000
+),
+matches AS (
+    SELECT
+        known_band_rows,
+        missing_band_rows
+    FROM household_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY hd_buy_potential
+        ORDER BY ss_ticket_number, ss_item_sk
+        MEASURES
+            COUNT(KNOWN_BAND.*) AS known_band_rows,
+            COUNT(MISSING_BAND.*) AS missing_band_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (KNOWN_BAND{2} | MISSING_BAND)
+        DEFINE
+            KNOWN_BAND AS ib_lower_bound IS NOT NULL AND ib_upper_bound IS NOT NULL,
+            MISSING_BAND AS ib_lower_bound IS NULL OR ib_upper_bound IS NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(known_band_rows), 0) AS known_band_rows,
+    COALESCE(SUM(missing_band_rows), 0) AS missing_band_rows
+FROM matches;
+----
+11947 22232 831
+
+# CASE_ID: TPCDS-DIMREG-003
+# TPC-DS support: catalog returns left joins to call center, page, ship mode, and warehouse.
+query IIII
+WITH return_context AS (
+    SELECT
+        cr.cr_order_number,
+        cr.cr_item_sk,
+        cc.cc_class,
+        cp.cp_department,
+        sm.sm_carrier,
+        w.w_state
+    FROM catalog_returns cr
+    LEFT JOIN call_center cc ON cr.cr_call_center_sk = cc.cc_call_center_sk
+    LEFT JOIN catalog_page cp ON cr.cr_catalog_page_sk = cp.cp_catalog_page_sk
+    LEFT JOIN ship_mode sm ON cr.cr_ship_mode_sk = sm.sm_ship_mode_sk
+    LEFT JOIN warehouse w ON cr.cr_warehouse_sk = w.w_warehouse_sk
+    WHERE cr.cr_order_number BETWEEN 1 AND 1000
+),
+matches AS (
+    SELECT
+        missing_context_rows,
+        complete_context_rows
+    FROM return_context
+    MATCH_RECOGNIZE (
+        PARTITION BY cr_order_number
+        ORDER BY cr_item_sk
+        MEASURES
+            COUNT(MISSING_CONTEXT.*) AS missing_context_rows,
+            COUNT(COMPLETE_CONTEXT.*) AS complete_context_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN ((MISSING_CONTEXT|COMPLETE_CONTEXT))
+        DEFINE
+            MISSING_CONTEXT AS cc_class IS NULL
+                OR cp_department IS NULL
+                OR sm_carrier IS NULL
+                OR w_state IS NULL,
+            COMPLETE_CONTEXT AS cc_class IS NOT NULL
+                AND cp_department IS NOT NULL
+                AND sm_carrier IS NOT NULL
+                AND w_state IS NOT NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(missing_context_rows), 0) AS missing_context_rows,
+    COALESCE(SUM(complete_context_rows), 0) AS complete_context_rows,
+    SUM(CASE WHEN missing_context_rows > 0 THEN 1 ELSE 0 END) AS matches_with_missing_context
+FROM matches;
+----
+840 37 803 37
+
+# CASE_ID: TPCDS-DIMREG-004
+# TPC-DS support: web returns left joins to web page and reason.
+query III
+WITH web_return_context AS (
+    SELECT
+        wr.wr_order_number,
+        wr.wr_item_sk,
+        wp.wp_type,
+        r.r_reason_desc
+    FROM web_returns wr
+    LEFT JOIN web_page wp ON wr.wr_web_page_sk = wp.wp_web_page_sk
+    LEFT JOIN reason r ON wr.wr_reason_sk = r.r_reason_sk
+    WHERE wr.wr_order_number BETWEEN 1 AND 1000
+),
+matches AS (
+    SELECT
+        page_reason_rows,
+        missing_rows
+    FROM web_return_context
+    MATCH_RECOGNIZE (
+        PARTITION BY wr_order_number
+        ORDER BY wr_item_sk
+        MEASURES
+            COUNT(PAGE_REASON.*) AS page_reason_rows,
+            COUNT(MISSING_CONTEXT.*) AS missing_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN ((PAGE_REASON|MISSING_CONTEXT))
+        DEFINE
+            PAGE_REASON AS wp_type IS NOT NULL AND r_reason_desc IS NOT NULL,
+            MISSING_CONTEXT AS wp_type IS NULL OR r_reason_desc IS NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(page_reason_rows), 0) AS page_reason_rows,
+    COALESCE(SUM(missing_rows), 0) AS missing_rows
+FROM matches;
+----
+1152 1049 103
+
+# CASE_ID: TPCDS-DIMREG-005
+# TPC-DS support: store closed-date nullable join to date_dim.
+query III
+WITH store_closed_dates AS (
+    SELECT
+        s.s_store_sk,
+        s.s_closed_date_sk,
+        d.d_date_sk
+    FROM store s
+    LEFT JOIN date_dim d ON s.s_closed_date_sk = d.d_date_sk
+),
+matches AS (
+    SELECT
+        closed_rows,
+        open_rows
+    FROM store_closed_dates
+    MATCH_RECOGNIZE (
+        ORDER BY s_store_sk
+        MEASURES
+            COUNT(CLOSED_STORE.*) AS closed_rows,
+            COUNT(OPEN_STORE.*) AS open_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN ((CLOSED_STORE|OPEN_STORE))
+        DEFINE
+            CLOSED_STORE AS s_closed_date_sk IS NOT NULL AND d_date_sk IS NOT NULL,
+            OPEN_STORE AS s_closed_date_sk IS NULL AND d_date_sk IS NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(closed_rows), 0) AS closed_rows,
+    COALESCE(SUM(open_rows), 0) AS open_rows
+FROM matches;
+----
+12 3 9
+
+# CASE_ID: TPCDS-DIMREG-006
+# TPC-DS support: warehouse GMT offset decimal partitions over inventory.
+query RIII
+WITH inv_warehouse AS (
+    SELECT
+        i.inv_item_sk,
+        i.inv_warehouse_sk,
+        i.inv_date_sk,
+        i.inv_quantity_on_hand,
+        w.w_gmt_offset
+    FROM inventory i
+    JOIN warehouse w ON i.inv_warehouse_sk = w.w_warehouse_sk
+    WHERE i.inv_item_sk BETWEEN 1 AND 30
+      AND i.inv_warehouse_sk BETWEEN 1 AND 6
+      AND i.inv_date_sk BETWEEN 2450815 AND 2451000
+),
+matches AS (
+    SELECT
+        gmt_offset,
+        stock_rows
+    FROM inv_warehouse
+    MATCH_RECOGNIZE (
+        PARTITION BY w_gmt_offset
+        ORDER BY inv_item_sk, inv_warehouse_sk, inv_date_sk
+        MEASURES
+            FIRST(STOCKED.w_gmt_offset) AS gmt_offset,
+            COUNT(STOCKED.*) AS stock_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (STOCKED{3,})
+        DEFINE
+            STOCKED AS inv_quantity_on_hand IS NOT NULL
+    )
+)
+SELECT
+    gmt_offset,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(stock_rows), 0) AS stock_rows,
+    MAX(stock_rows) AS max_stock_run
+FROM matches
+GROUP BY gmt_offset
+ORDER BY match_count DESC, gmt_offset
+LIMIT 20;
+----
+-5 1343 28754 92
+NULL 316 4114 48
+
+# CASE_ID: TPCDS-DIMREG-007
+# TPC-DS support: ship-mode carrier and code string values.
+query TTIII
+WITH shipped_sales AS (
+    SELECT
+        cs.cs_order_number,
+        cs.cs_item_sk,
+        COALESCE(sm.sm_carrier, 'missing') AS carrier,
+        COALESCE(sm.sm_code, 'missing') AS ship_code,
+        cs.cs_ship_date_sk
+    FROM catalog_sales cs
+    LEFT JOIN ship_mode sm ON cs.cs_ship_mode_sk = sm.sm_ship_mode_sk
+    WHERE cs.cs_order_number BETWEEN 1 AND 1000
+      AND cs.cs_ship_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        matched_carrier,
+        matched_ship_code,
+        shipped_rows
+    FROM shipped_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY carrier, ship_code
+        ORDER BY cs_ship_date_sk, cs_order_number, cs_item_sk
+        MEASURES
+            FIRST(SHIPPED.carrier) AS matched_carrier,
+            FIRST(SHIPPED.ship_code) AS matched_ship_code,
+            COUNT(SHIPPED.*) AS shipped_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SHIPPED{2})
+        DEFINE
+            SHIPPED AS ship_code <> 'missing'
+    )
+)
+SELECT
+    matched_carrier,
+    matched_ship_code,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(shipped_rows), 0) AS shipped_rows,
+    MAX(shipped_rows) AS max_run_rows
+FROM matches
+GROUP BY matched_carrier, matched_ship_code
+ORDER BY match_count DESC, matched_carrier, matched_ship_code
+LIMIT 20;
+----
+FEDEX AIR 464 928 2
+GERMA BIKE 461 922 2
+ZHOU SURFACE 458 916 2
+BARIAN SEA 455 910 2
+DIAMOND SEA 452 904 2
+AIRBORNE AIR 446 892 2
+DHL AIR 446 892 2
+ZOUROS SURFACE 445 890 2
+ORIENTAL SEA 443 886 2
+HARMSTORF BIKE 441 882 2
+USPS AIR 437 874 2
+GREAT EASTERN SEA 436 872 2
+BOXBUNDLES SEA 434 868 2
+RUPEKSA SEA 434 868 2
+TBS SURFACE 434 868 2
+MSC SURFACE 428 856 2
+LATVIAN SURFACE 423 846 2
+UPS AIR 418 836 2
+ALLIANCE SURFACE 410 820 2
+PRIVATECARRIER BIKE 404 808 2
+
+# CASE_ID: TPCDS-DIMREG-008
+# TPC-DS support: catalog page department and page-number ordering.
+query TIIII
+WITH page_sales AS (
+    SELECT
+        cs.cs_order_number,
+        cs.cs_item_sk,
+        cp.cp_department,
+        cp.cp_catalog_page_number,
+        cs.cs_net_paid
+    FROM catalog_sales cs
+    LEFT JOIN catalog_page cp ON cs.cs_catalog_page_sk = cp.cp_catalog_page_sk
+    WHERE cs.cs_order_number BETWEEN 1 AND 1000
+      AND cp.cp_department IS NOT NULL
+      AND cp.cp_catalog_page_number IS NOT NULL
+),
+matches AS (
+    SELECT
+        department,
+        first_page_number,
+        page_rows,
+        first_order_no
+    FROM page_sales
+    MATCH_RECOGNIZE (
+        PARTITION BY cp_department
+        ORDER BY cp_catalog_page_number, cs_order_number, cs_item_sk
+        MEASURES
+            FIRST(PAGE_ROW.cp_department) AS department,
+            FIRST(PAGE_ROW.cp_catalog_page_number) AS first_page_number,
+            COUNT(PAGE_ROW.*) AS page_rows,
+            FIRST(PAGE_ROW.cs_order_number) AS first_order_no
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (PAGE_ROW{2})
+        DEFINE
+            PAGE_ROW AS cs_net_paid IS NOT NULL
+    )
+)
+SELECT
+    department,
+    COUNT(*) AS match_count,
+    MIN(first_page_number) AS first_page_number,
+    COALESCE(SUM(page_rows), 0) AS page_rows,
+    MIN(first_order_no) AS first_order_no
+FROM matches
+GROUP BY department
+ORDER BY match_count DESC, department
+LIMIT 20;
+----
+DEPARTMENT 8678 1 17356 1

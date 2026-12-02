@@ -1,0 +1,60 @@
+# C11: Non-contiguous symbol navigation with MAX/SUM/FIRST and SKIP TO FIRST
+# CASE_ID: BM-CORE-C11
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: stateful-defines
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: l_partkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIIIIR
+SELECT
+    l_partkey,
+    anchor_ok,
+    first_chk_ok,
+    last_chk_ok,
+    chk_cnt,
+    gap_cnt,
+    qty_gain
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_partkey
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        FIRST(ANCHOR.l_orderkey) AS anchor_ok,
+        FIRST(CHECK_ROW.l_orderkey) AS first_chk_ok,
+        LAST(CHECK_ROW.l_orderkey) AS last_chk_ok,
+        COUNT(CHECK_ROW.l_orderkey) AS chk_cnt,
+        COUNT(GAP.l_orderkey) AS gap_cnt,
+        LAST(CHECK_ROW.l_quantity) - FIRST(CHECK_ROW.l_quantity) AS qty_gain
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO FIRST CHECK_ROW
+    PATTERN (ANCHOR GAP{0,4} CHECK_ROW (GAP{0,4} CHECK_ROW)+)
+    DEFINE
+        ANCHOR AS l_quantity >= 35,
+        GAP AS l_quantity < 35,
+        CHECK_ROW AS l_quantity >= 35
+            AND l_quantity >= MAX(CHECK_ROW.l_quantity)
+            AND SUM(GAP.l_quantity) <= FIRST(ANCHOR.l_quantity) * 4
+)
+ORDER BY l_partkey, anchor_ok, first_chk_ok, last_chk_ok, chk_cnt, gap_cnt
+LIMIT 20
+----
+1 12005 59202 47620 2 2 3
+2 37123 54086 4452 5 5 5
+2 41415 50499 44103 3 4 15
+2 50499 28900 44103 2 1 8
+2 54086 27969 4452 4 4 3
+2 55136 43650 4452 2 1 1
+3 50375 1122 34755 2 2 5
+4 13698 51714 21636 2 2 1
+4 21636 34213 36837 2 4 5
+4 31553 36706 13698 2 3 12
+4 45760 31553 13698 3 4 12
+5 46624 37218 7907 2 6 14
+6 22404 25731 55648 2 1 9
+6 37127 22404 55648 3 2 10
+6 42951 37127 55648 4 6 12
+6 55303 12294 25701 2 5 4
+7 15716 44324 40387 3 2 14
+8 11011 2885 42178 2 2 4
+9 2534 49061 48834 2 3 12
+9 49126 9927 2534 2 2 7

@@ -1,0 +1,228 @@
+# CASE_ID: RW-PAT-012
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES ABS(price - LAG(price, 1, 0)) AS abs_change
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAG not allowed in MEASURES. Use PREV instead.
+
+# CASE_ID: RW-PAT-013
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES DENSE_RANK() AS dense_rank_val
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: Standard window function DENSE_RANK not allowed in MEASURES. Use MATCH_RECOGNIZE-specific functions instead.
+
+# CASE_ID: RW-PAT-014
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LEAD(price) - price AS price_increase
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LEAD not allowed in MEASURES. Use NEXT instead.
+
+# CASE_ID: RW-PAT-015
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS a_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  a_price := A.price
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-PAT-016
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CAST(AVG(price) AS INTEGER) AS avg_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  avg_price := CAST(AVG(price) AS INTEGER)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-PAT-017
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CLASSIFIER() AS symbol,
+      A.price AS start_price,
+      LAST(B.price) AS end_price,
+      COUNT(*) AS match_length,
+      SUM(B.price) AS total_b_price,
+      PREV(price) AS prev_price
+    ONE ROW PER MATCH
+    PATTERN (A B + C)
+    DEFINE B AS price > FIRST_VALUE(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+      C AS price < LAG(price) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      )
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  symbol := CLASSIFIER()
+  start_price := A.price
+  end_price := LAST(B.price)
+  match_length := COUNT(1)
+  total_b_price := SUM(B.price)
+  prev_price := PREV(price)
+DEFINE
+  B := (price > FIRST_VALUE(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+  C := (price < LAG(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-PAT-018
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES SUM(
+        CASE
+          WHEN A.price > 100 THEN FIRST_VALUE(LAG(price, 1, 0))
+          ELSE 0
+        END
+      ) AS complex_calc
+    ONE ROW PER MATCH
+    PATTERN (A B + C)
+    DEFINE B AS price > LAG(price, 1, 0) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      ),
+      C AS price < 90
+  )
+----
+ERROR: Error during planning: FIRST_VALUE not allowed in MEASURES. Use FIRST instead.
+
+# CASE_ID: RW-PAT-020
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS simple_price,
+      SUM(price) AS total_price,
+      COUNT(*) AS row_count,
+      price * 2 AS doubled
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  simple_price := price
+  total_price := SUM(price)
+  row_count := COUNT(1)
+  doubled := price * 2
+DEFINE
+  B := price > 100

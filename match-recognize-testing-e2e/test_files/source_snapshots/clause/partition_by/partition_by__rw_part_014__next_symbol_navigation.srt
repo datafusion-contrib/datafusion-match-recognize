@@ -1,0 +1,34 @@
+# CASE_ID: RW-PART-014
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company,
+      region
+    ORDER BY
+      price_date
+    MEASURES NEXT(B.price, 1, NULL) AS next_b_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+  region
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  next_b_price := NEXT(B.price, 1, NULL)
+DEFINE
+  B := price > 100

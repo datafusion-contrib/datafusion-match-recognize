@@ -1,0 +1,239 @@
+name: Extended CI
+
+on:
+  schedule:
+  - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.repository }}-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  msrv:
+    name: Minimum Rust facade builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - name: Read minimum supported Rust version
+      id: msrv
+      run: |
+        msrv=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["rust-version"])')
+        printf 'version=%s\n' "$msrv" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      with:
+        toolchain: ${{ steps.msrv.outputs.version }}
+    - name: Select minimum Rust toolchain for cache and commands
+      run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${{ steps.msrv.outputs.version }}" >> "$GITHUB_ENV"
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        cache-on-failure: true
+        key: public-api-msrv
+        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS CC CFLAGS CXX CMAKE RUST'
+    - name: Install protobuf compiler
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install --no-install-recommends -y -qq protobuf-compiler libprotobuf-dev
+    - name: Check minimal and complete facade features
+      run: ci/scripts/modules/rust_msrv.sh
+    - name: Summarize minimum Rust checks
+      if: always()
+      env:
+        CHECK_STATUS: ${{ job.status }}
+        MSRV_VERSION: ${{ steps.msrv.outputs.version }}
+      run: |
+        {
+          printf '## Minimum Rust compatibility\n\n'
+          printf 'Result: **%s**. Compiler: **%s**.\n\n' "$CHECK_STATUS" "$MSRV_VERSION"
+          printf 'Public facade checked with no default features and with all features; runtime suites run in ordinary CI.\n'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+  integration:
+    name: Extended suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FUZZ_ITERATIONS: '40'
+      FUZZ_TIMEOUT: '5'
+      MATCHTOOL: target/release/matchtool
+    steps:
+    - name: Select differential seed range
+      run: |
+        printf 'FUZZ_SEED=%s\n' "$((GITHUB_RUN_NUMBER * 10000))" >> "$GITHUB_ENV"
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+    - name: Free disk space
+      run: ci/scripts/free_disk_space.sh
+    - name: Configure swap
+      run: |
+        sudo fallocate -l 4G /mnt/swapfile
+        sudo chmod 600 /mnt/swapfile
+        sudo mkswap /mnt/swapfile
+        sudo swapon /mnt/swapfile
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        cache-all-crates: true
+        cache-on-failure: true
+        key: extended-integration
+        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS CC CFLAGS CXX CMAKE RUST'
+    - name: Install protobuf compiler
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install --no-install-recommends -y -qq protobuf-compiler libprotobuf-dev
+    - name: Execute synthetic Substrait round trips
+      id: substrait
+      run: |
+        mkdir -p target/extended-ci
+        cargo test --locked -p match-recognize-testing-e2e --test sqltests -- \
+          --substrait execution/synthetic --test-threads 4 --timeout 60 \
+          2>&1 | tee target/extended-ci/substrait.log
+    - name: Execute explicit TPC-DS DataFusion and EXPLAIN test files
+      id: tpcds
+      run: |
+        cargo test --locked -p match-recognize-testing-e2e --test sqltests -- \
+          tpcds --test-threads 4 --timeout 120 \
+          2>&1 | tee target/extended-ci/tpcds-datafusion.log
+    - name: Build the differential testing tool
+      id: matchtool
+      run: |
+        cargo build --release --locked -p match-recognize-devtools --bin matchtool
+    - name: Run static grammar differential fuzz profiles
+      id: static-fuzz
+      run: |
+        timeout 45m bash ci/scripts/fuzz_differential.sh nightly static \
+          2>&1 | tee target/extended-ci/fuzz-static.log
+    - name: Run match-aware grammar differential fuzz profiles
+      id: fuzz
+      if: ${{ !cancelled() && steps.matchtool.outcome == 'success' }}
+      run: |
+        timeout 45m bash ci/scripts/fuzz_differential.sh nightly match-aware \
+          2>&1 | tee target/extended-ci/fuzz-match-aware.log
+    - name: Preserve failure diagnostics
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: extended-failures
+        path: |
+          target/extended-ci/
+          target/match-recognize-fuzz-corpus/
+        if-no-files-found: ignore
+        retention-days: 7
+    - name: Summarize extended suites
+      if: always()
+      env:
+        CHECK_STATUS: ${{ job.status }}
+        SUBSTRAIT_RESULT: ${{ steps.substrait.outcome }}
+        TPCDS_RESULT: ${{ steps.tpcds.outcome }}
+        STATIC_FUZZ_RESULT: ${{ steps.static-fuzz.outcome }}
+        FUZZ_RESULT: ${{ steps.fuzz.outcome }}
+      run: |
+        {
+          printf '## Extended suites\n\n'
+          printf 'Result: **%s**. Differential seed: **%s**.\n\n' "$CHECK_STATUS" "$FUZZ_SEED"
+          printf '| Stage | Result |\n| --- | --- |\n'
+          printf '| Substrait | %s |\n' "${SUBSTRAIT_RESULT:-not run}"
+          printf '| TPC-DS DataFusion/EXPLAIN | %s |\n' "${TPCDS_RESULT:-not run}"
+          printf '| Static grammar differential profiles | %s |\n' "${STATIC_FUZZ_RESULT:-not run}"
+          printf '| Match-aware grammar differential profiles | %s |\n\n' "${FUZZ_RESULT:-not run}"
+          printf 'Selected suites and bounds:\n\n'
+          printf -- '- Synthetic execution test files through Substrait export/import.\n'
+          printf -- '- Explicit TPC-DS DataFusion execution and EXPLAIN test files (SF1).\n'
+          printf -- '- Differential profiles: 40 cases/profile, 5s/query, 45m campaign limit.\n'
+          printf '\nQuery timeouts are reported by the fuzz driver; mismatches and other failures fail the job. Failure artifacts retain SQL reproductions and logs for seven days.\n'
+          for report in target/extended-ci/*.log; do
+            [ -f "$report" ] || continue
+            printf '\n### %s\n\n```text\n' "$(basename "$report")"
+            tail -n 8 "$report"
+            printf '```\n'
+          done
+        } >> "$GITHUB_STEP_SUMMARY"
+
+  coverage:
+    name: Publishable-package Rust-test coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+    - name: Free disk space
+      run: ci/scripts/free_disk_space.sh
+    - name: Configure swap
+      run: |
+        sudo fallocate -l 4G /mnt/swapfile
+        sudo chmod 600 /mnt/swapfile
+        sudo mkswap /mnt/swapfile
+        sudo swapon /mnt/swapfile
+    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+        components: llvm-tools-preview
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      with:
+        cache-all-crates: true
+        cache-on-failure: true
+        key: extended-coverage
+        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS CARGO_LLVM_COV_VERSION CC CFLAGS CXX CMAKE RUST LLVM_COV'
+    - name: Install coverage tools and protobuf compiler
+      run: |
+        cargo install --locked cargo-llvm-cov@${{ env.CARGO_LLVM_COV_VERSION }}
+        sudo apt-get update -qq
+        sudo apt-get install --no-install-recommends -y -qq protobuf-compiler libprotobuf-dev
+    - name: Generate publishable-package Rust-test coverage
+      run: ci/scripts/modules/rust_coverage.sh
+    - name: Upload coverage reports
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: publishable-package-rust-coverage
+        path: |
+          target/coverage/html/
+          target/coverage/coverage.json
+          target/coverage/summary.txt
+        retention-days: 14
+    - name: Summarize coverage scope and result
+      if: always()
+      env:
+        CHECK_STATUS: ${{ job.status }}
+      run: |
+        python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+
+        lines = [
+            '## Publishable-package Rust-test coverage',
+            '',
+            f'Result: **{os.environ["CHECK_STATUS"]}**.',
+            '',
+            'E2E and developer-tool tests are excluded from this instrumented run. '
+            'The percentage does not include the SQL compatibility campaign.',
+        ]
+        report = Path('target/coverage/coverage.json')
+        if report.exists():
+            totals = json.loads(report.read_text())['data'][0]['totals']
+            lines += ['', '| Metric | Coverage |', '| --- | ---: |']
+            for key in ('lines', 'functions', 'regions'):
+                lines.append(f'| {key.title()} | {totals[key]["percent"]:.2f}% |')
+            lines += ['', 'HTML, text, and JSON summary reports are available in the coverage artifact.']
+        with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as output:
+            output.write('\n'.join(lines) + '\n')
+        PY

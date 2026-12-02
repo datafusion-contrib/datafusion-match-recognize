@@ -1,0 +1,288 @@
+# CASE_ID: TDCX-META-001
+# TPC-DS Trino compatibility: ALL ROWS sale-return classifier aggregation.
+query IIII
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+),
+matched_rows AS (
+    SELECT
+        cls,
+        match_no
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE RETURNED)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS emitted_rows,
+    SUM(CASE WHEN cls = 'SALE' THEN 1 ELSE 0 END) AS sale_rows,
+    SUM(CASE WHEN cls = 'RETURNED' THEN 1 ELSE 0 END) AS return_rows,
+    COALESCE(SUM(match_no), 0) AS match_no_sum
+FROM matched_rows;
+----
+10792 5396 5396 10792
+
+# CASE_ID: TDCX-META-002
+# TPC-DS Trino compatibility: PREV/NEXT boundary values over normalized events.
+# Sum neighbor columns separately so boundary NULLs do not hide interior values.
+query IIIR
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        COALESCE(ss_net_paid, CAST(0 AS DECIMAL(7, 2))) AS amount
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        COALESCE(sr_net_loss, CAST(0 AS DECIMAL(7, 2))) AS amount
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+),
+matched_rows AS (
+    SELECT
+        cls,
+        prev_amount,
+        next_amount
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            CLASSIFIER() AS cls,
+            PREV(amount, 1) AS prev_amount,
+            NEXT(amount, 1) AS next_amount
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE RETURNED)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS emitted_rows,
+    SUM(CASE WHEN prev_amount IS NULL THEN 1 ELSE 0 END) AS prev_default_rows,
+    SUM(CASE WHEN next_amount IS NULL THEN 1 ELSE 0 END) AS next_default_rows,
+    COALESCE(SUM(prev_amount), CAST(0 AS DECIMAL(18, 2)))
+        + COALESCE(SUM(next_amount), CAST(0 AS DECIMAL(18, 2))) AS neighbor_amount_sum
+FROM matched_rows
+WHERE cls IS NOT NULL;
+----
+10792 5396 5396 11894860.49
+
+# CASE_ID: TDCX-META-003
+# TPC-DS Trino compatibility: FIRST/LAST nullable return amounts after reason join.
+query TIII
+WITH returns AS (
+    SELECT
+        r.r_reason_desc,
+        sr.sr_ticket_number,
+        sr.sr_item_sk,
+        sr.sr_returned_date_sk,
+        sr.sr_return_time_sk,
+        sr.sr_return_amt
+    FROM store_returns sr
+    LEFT JOIN reason r ON sr.sr_reason_sk = r.r_reason_sk
+    WHERE sr.sr_ticket_number BETWEEN 1 AND 5000
+      AND sr.sr_returned_date_sk IS NOT NULL
+),
+matched_rows AS (
+    SELECT
+        reason_desc,
+        first_return_amt,
+        last_return_amt
+    FROM returns
+    MATCH_RECOGNIZE (
+        PARTITION BY r_reason_desc
+        ORDER BY sr_ticket_number, sr_item_sk, sr_returned_date_sk, sr_return_time_sk
+        MEASURES
+            FIRST(RETURNED.r_reason_desc) AS reason_desc,
+            FIRST(RETURNED.sr_return_amt) AS first_return_amt,
+            LAST(RETURNED.sr_return_amt) AS last_return_amt
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (RETURNED{2,})
+        DEFINE
+            RETURNED AS sr_return_amt IS NOT NULL OR sr_return_amt IS NULL
+    )
+)
+SELECT
+    reason_desc,
+    COUNT(*) AS emitted_rows,
+    SUM(CASE WHEN first_return_amt IS NULL THEN 1 ELSE 0 END) AS null_first_rows,
+    SUM(CASE WHEN last_return_amt IS NULL THEN 1 ELSE 0 END) AS null_last_rows
+FROM matched_rows
+GROUP BY reason_desc
+ORDER BY reason_desc;
+----
+Did not fit                                                                                          1710 0 0
+Did not get it on time                                                                               2345 0 0
+Did not like the color                                                                               1710 0 0
+Did not like the make                                                                                3002 0 0
+Did not like the model                                                                               3402 0 0
+Did not like the warranty                                                                            3654 62 24
+Does not work with a product that I have                                                             2555 50 94
+Found a better extended warranty in a store                                                          5150 13 89
+Found a better price in a store                                                                      3654 91 81
+Gift exchange                                                                                        3239 0 0
+Lost my job                                                                                          3002 0 0
+No service location in my area                                                                       3402 65 18
+Not the product that was ordred                                                                      3159 0 0
+Not working any more                                                                                 2555 128 16
+Package was damaged                                                                                  3402 0 0
+Parts missing                                                                                        2345 0 67
+Stopped working                                                                                      2627 71 75
+Wrong size                                                                                           3402 20 63
+duplicate purchase                                                                                   3402 0 0
+it is a girl                                                                                         2484 0 0
+its is a boy                                                                                         2345 0 0
+reason 23                                                                                            1890 0 0
+reason 24                                                                                            1769 0 0
+reason 25                                                                                            2414 25 45
+reason 26                                                                                            3654 0 0
+reason 27                                                                                            2210 0 0
+reason 28                                                                                            2345 60 9
+reason 29                                                                                            3239 122 40
+reason 30                                                                                            1769 34 26
+reason 31                                                                                            2015 0 0
+reason 32                                                                                            2774 51 97
+reason 33                                                                                            2144 0 0
+reason 34                                                                                            1652 15 43
+reason 35                                                                                            2079 55 10
+reason 36                                                                                            2277 23 45
+reason 37                                                                                            3569 0 0
+reason 38                                                                                            3402 0 0
+reason 39                                                                                            3320 0 0
+reason 40                                                                                            2849 0 0
+reason 41                                                                                            2555 66 6
+reason 42                                                                                            3239 141 102
+reason 43                                                                                            2414 7 63
+reason 44                                                                                            4004 46 44
+reason 45                                                                                            2484 0 0
+reason 46                                                                                            2849 0 0
+reason 47                                                                                            2345 0 0
+reason 48                                                                                            2555 71 73
+reason 49                                                                                            2774 0 0
+reason 50                                                                                            2925 59 18
+reason 51                                                                                            1952 75 51
+reason 52                                                                                            2277 0 0
+reason 53                                                                                            4370 92 2
+reason 54                                                                                            2774 130 20
+reason 55                                                                                            3485 5 79
+reason 56                                                                                            3654 0 0
+reason 57                                                                                            2774 145 80
+reason 58                                                                                            3485 0 0
+reason 59                                                                                            2700 0 0
+reason 60                                                                                            3080 0 0
+reason 61                                                                                            2345 0 0
+reason 62                                                                                            2849 72 80
+reason 63                                                                                            2277 0 0
+reason 64                                                                                            3827 8 80
+reason 65                                                                                            3080 0 0
+reason 66                                                                                            1710 73 104
+reason 67                                                                                            3485 10 74
+reason 68                                                                                            2925 75 79
+reason 69                                                                                            3740 0 0
+reason 70                                                                                            2079 40 25
+reason 71                                                                                            2345 42 27
+reason 72                                                                                            3159 6 74
+reason 73                                                                                            4094 0 0
+reason 74                                                                                            2700 98 50
+reason 75                                                                                            2345 0 0
+unauthoized purchase                                                                                 1890 18 44
+NULL 5049 2535 2311
+
+# CASE_ID: TDCX-META-004
+# TPC-DS Trino compatibility: WITH UNMATCHED ROWS over sale events missing returns.
+query IIII
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 2000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 1000
+      AND sr_returned_date_sk IS NOT NULL
+),
+rows_with_unmatched AS (
+    SELECT
+        cls
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            CLASSIFIER() AS cls
+        ALL ROWS PER MATCH WITH UNMATCHED ROWS
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE RETURNED)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS emitted_rows,
+    SUM(CASE WHEN cls = 'SALE' THEN 1 ELSE 0 END) AS sale_rows,
+    SUM(CASE WHEN cls = 'RETURNED' THEN 1 ELSE 0 END) AS return_rows,
+    SUM(CASE WHEN cls IS NULL THEN 1 ELSE 0 END) AS unmatched_rows
+FROM rows_with_unmatched;
+----
+24117 1054 1054 22009

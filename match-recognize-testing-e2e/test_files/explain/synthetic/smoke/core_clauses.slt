@@ -1,0 +1,73 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Import common test data
+include ../../../shared/setup/init_data.slt.part
+
+# CASE_ID: SMK-XPS-001
+# QUERY_FROM_CASE: SMK-EXS-001
+
+# Smoke explain: ONE ROW PER MATCH with mixed clauses and advancing skip
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: stock_price.company ASC NULLS LAST, start_date ASC NULLS LAST, match_no ASC NULLS LAST
+02)--Projection: stock_price.company, __mr_count_summary_0 AS start_date, __mr_count_summary_1 AS first_breakout, __mr_count_summary_2 AS consolidation_end, __mr_count_summary_3 AS consolidation_sum, __mr_match_number AS match_no
+03)----MatchRecognize: partition_by=[stock_price.company] order_by=[stock_price.price_date ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[A B+ (C|D)] symbols=[A,B,C,D] rows_per_match=[ONE ROW PER MATCH] defines=[A: __mr_expr_0 IS NULL OR stock_price.price > __mr_expr_0, C: __mr_expr_0 IS NOT NULL AND stock_price.price < __mr_expr_0] incremental_defines=[B: __mr_managed_agg_0 <= Int64(3) AND CAST(stock_price.price AS Float64) >= __mr_managed_agg_1, D: stock_price.price >= __mr_managed_agg_2] managed_aggregates=[__mr_managed_agg_0: count(Int64(1)), __mr_managed_agg_1: avg(CAST(stock_price.price AS Float64)), __mr_managed_agg_2: first_value(stock_price.price)] selected_summaries=[__mr_count_summary_0: first_value(stock_price.price_date) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: first_value(stock_price.price) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: last_value(stock_price.price) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_b) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_3: sum(CAST(stock_price.price AS Int64)) FILTER (WHERE __mr_classifier_b)] output={passthrough_columns=[stock_price.company], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Date32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int32?,__mr_count_summary_3:Int64?]]}
+04)------Projection: stock_price.company, stock_price.price_date, stock_price.price, __mr_managed_agg_0, __mr_managed_agg_1, __mr_managed_agg_2, __mr_expr_0 IS NULL OR stock_price.price > __mr_expr_0 IS TRUE AS __mr_symbol_a, __mr_expr_0 IS NOT NULL AND stock_price.price < __mr_expr_0 IS TRUE AS __mr_symbol_c
+05)--------WindowAggr: windowExpr=[[lag(stock_price.price, UInt64(1), NULL) PARTITION BY [stock_price.company] ORDER BY [stock_price.price_date ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_0]]
+06)----------Projection: stock_price.company, stock_price.price_date, stock_price.price, Int64(NULL) AS __mr_managed_agg_0, Float64(NULL) AS __mr_managed_agg_1, Int32(NULL) AS __mr_managed_agg_2
+07)------------Filter: stock_price.company = Utf8View("AAPL") OR stock_price.company = Utf8View("DDOG") OR stock_price.company = Utf8View("MSFT")
+08)--------------TableScan: stock_price projection=[company, price_date, price]
+physical_plan
+01)SortPreservingMergeExec: [company@0 ASC NULLS LAST, start_date@1 ASC NULLS LAST, match_no@5 ASC NULLS LAST], schema=[company:Utf8View;N, start_date:Date32;N, first_breakout:Int32;N, consolidation_end:Int32;N, consolidation_sum:Int64;N, match_no:Int64;N]
+02)--ProjectionExec: expr=[company@0 as company, __mr_count_summary_0@2 as start_date, __mr_count_summary_1@3 as first_breakout, __mr_count_summary_2@4 as consolidation_end, __mr_count_summary_3@5 as consolidation_sum, __mr_match_number@1 as match_no], schema=[company:Utf8View;N, start_date:Date32;N, first_breakout:Int32;N, consolidation_end:Int32;N, consolidation_sum:Int64;N, match_no:Int64;N]
+03)----SortExec: expr=[company@0 ASC NULLS LAST, __mr_count_summary_0@2 ASC NULLS LAST, __mr_match_number@1 ASC NULLS LAST], preserve_partitioning=[true], schema=[company:Utf8View;N, __mr_match_number:Int64;N, __mr_count_summary_0:Date32;N, __mr_count_summary_1:Int32;N, __mr_count_summary_2:Int32;N, __mr_count_summary_3:Int64;N]
+04)------MatchRecognizePatternExec: pattern=[A B+ (C|D)], input_mode=HashGrouped, defines=[A: Static, B: Incremental{vm:direct-expr} [__mr_managed_agg_0@6 <= 3 AND CAST(price@2 AS Float64) >= __mr_managed_agg_1@7] +DirectPredicateExpr, C: Static, D: Incremental{vm:direct-expr} [price@2 >= __mr_managed_agg_2@8] +DirectPredicateExpr], static_input=PackedNavigation, aggregates=[__mr_managed_agg_0=count(Int64(1))@B:Registers[Compact], __mr_managed_agg_1=avg(CAST(stock_price.price AS Float64))@A:Registers[Compact], __mr_managed_agg_2=first_value(stock_price.price)@A:Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(A.price_date):DirectEdge, __mr_count_summary_1=FIRST(A.price):DirectEdge, __mr_count_summary_2=LAST(B.price):DirectEdge, __mr_count_summary_3=SUM(B.price):DirectSliceAgg], register_writers=[A[AddF64 r1 <- value[0], count r2 if value[0] is valid], B[Inc r0]] output={passthrough_columns=[company], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Date32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int32?,__mr_count_summary_3:Int64?]]}, schema=[company:Utf8View;N, __mr_match_number:Int64;N, __mr_count_summary_0:Date32;N, __mr_count_summary_1:Int32;N, __mr_count_summary_2:Int32;N, __mr_count_summary_3:Int64;N]
+05)--------HashGroupedOrderExec: partition=[company@0], order=[price_date@1 ASC NULLS LAST], emit=unordered, input=unsorted, schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N]
+06)----------RepartitionExec: partitioning=Hash([company@0], 4), input_partitions=1, schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N]
+07)------------FilterExec: company@0 = AAPL OR company@0 = DDOG OR company@0 = MSFT, schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1], schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N]
+
+# Smoke explain: ALL ROWS PER MATCH with classifier metadata and navigation
+# CASE_ID: SMK-XPS-002
+# QUERY_FROM_CASE: SMK-EXS-CORE-CLAUSES-002
+# QUERY_FROM_FILE: execution/synthetic/smoke/core_clauses.slt
+
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: stock_price.company ASC NULLS LAST, match_no ASC NULLS LAST, seq_no ASC NULLS LAST
+02)--Projection: stock_price.company, stock_price.price_date, stock_price.price, __mr_classifier AS cls, __mr_match_number AS match_no, __mr_match_sequence_number AS seq_no, CASE WHEN __mr_classifier IS NOT NULL THEN __mr_expr_0_ END AS prev_price, __mr_expr_0__ AS up_leg_sum
+03)----WindowAggr: windowExpr=[[sum(CAST(stock_price.price AS Int64)) FILTER (WHERE __mr_classifier_up) PARTITION BY [stock_price.company, __mr_match_number] ORDER BY [__mr_match_sequence_number ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_0__]]
+04)------Filter: __mr_match_sequence_number >= Int64(0)
+05)--------WindowAggr: windowExpr=[[prev(stock_price.price, UInt64(1), NULL) PARTITION BY [stock_price.company, __mr_match_number] ORDER BY [__mr_match_sequence_number ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_0_]]
+06)----------MatchRecognize: partition_by=[stock_price.company] order_by=[stock_price.price_date ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[UP+ DOWN?] symbols=[DOWN,UP] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[DOWN: __mr_expr_0 IS NOT NULL AND stock_price.price < __mr_expr_0] incremental_defines=[UP: __mr_managed_agg_0 <= Int64(4) AND (__mr_expr_0 IS NULL OR stock_price.price >= __mr_expr_0)] managed_aggregates=[__mr_managed_agg_0: count(Int64(1))] output={passthrough_columns=[stock_price.company,stock_price.price_date,stock_price.price], metadata=[__mr_classifier,__mr_match_number,__mr_match_sequence_number], classifier_flags=[UP]}
+07)------------Projection: stock_price.company, stock_price.price_date, stock_price.price, __mr_managed_agg_0, __mr_expr_0, __mr_expr_0 IS NOT NULL AND stock_price.price < __mr_expr_0 IS TRUE AS __mr_symbol_down
+08)--------------WindowAggr: windowExpr=[[lag(stock_price.price, UInt64(1), NULL) PARTITION BY [stock_price.company] ORDER BY [stock_price.price_date ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_0]]
+09)----------------Projection: stock_price.company, stock_price.price_date, stock_price.price, Int64(NULL) AS __mr_managed_agg_0
+10)------------------Filter: stock_price.company = Utf8View("AAPL") OR stock_price.company = Utf8View("DDOG")
+11)--------------------TableScan: stock_price projection=[company, price_date, price]
+physical_plan
+01)SortPreservingMergeExec: [company@0 ASC NULLS LAST, match_no@4 ASC NULLS LAST, seq_no@5 ASC NULLS LAST], schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N, cls:Utf8;N, match_no:Int64;N, seq_no:Int64;N, prev_price:Int32;N, up_leg_sum:Int64;N]
+02)--ProjectionExec: expr=[company@0 as company, price_date@1 as price_date, price@2 as price, __mr_classifier@3 as cls, __mr_match_number@4 as match_no, __mr_match_sequence_number@5 as seq_no, CASE WHEN __mr_classifier@3 IS NOT NULL THEN __mr_expr_0_@7 END as prev_price, __mr_expr_0__@8 as up_leg_sum], schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N, cls:Utf8;N, match_no:Int64;N, seq_no:Int64;N, prev_price:Int32;N, up_leg_sum:Int64;N]
+03)----StreamingMatchWindowExec: exprs=[__mr_expr_0__], schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N, __mr_classifier:Utf8;N, __mr_match_number:Int64;N, __mr_match_sequence_number:Int64;N, __mr_classifier_up:Boolean;N, __mr_expr_0_:Int32;N, __mr_expr_0__:Int64;N]
+04)------FilterExec: __mr_match_sequence_number@5 >= 0, schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N, __mr_classifier:Utf8;N, __mr_match_number:Int64;N, __mr_match_sequence_number:Int64;N, __mr_classifier_up:Boolean;N, __mr_expr_0_:Int32;N]
+05)--------StreamingMatchWindowExec: exprs=[__mr_expr_0_], schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N, __mr_classifier:Utf8;N, __mr_match_number:Int64;N, __mr_match_sequence_number:Int64;N, __mr_classifier_up:Boolean;N, __mr_expr_0_:Int32;N]
+06)----------MatchRecognizePatternExec: pattern=[UP+ DOWN?], input_mode=HashGrouped, defines=[DOWN: Static, UP: Incremental{vm:direct-expr} [__mr_managed_agg_0@6 <= 4 AND (__mr_expr_0@3 IS NULL OR price@2 >= __mr_expr_0@3)] +DirectPredicateExpr], physical_offsets=[__mr_expr_0=PREV(price, 1)], static_input=PackedNavigation, aggregates=[__mr_managed_agg_0=count(Int64(1))@UP:Registers[Compact]], register_writers=[UP[Inc r0]] output={passthrough_columns=[company,price_date,price], metadata=[__mr_classifier,__mr_match_number,__mr_match_sequence_number], classifier_flags=[UP]}, schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N, __mr_classifier:Utf8;N, __mr_match_number:Int64;N, __mr_match_sequence_number:Int64;N, __mr_classifier_up:Boolean;N]
+07)------------HashGroupedOrderExec: partition=[company@0], order=[price_date@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N]
+08)--------------RepartitionExec: partitioning=Hash([company@0], 4), input_partitions=1, schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N]
+09)----------------FilterExec: company@0 = AAPL OR company@0 = DDOG, schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N]
+10)------------------DataSourceExec: partitions=1, partition_sizes=[1], schema=[company:Utf8View;N, price_date:Date32;N, price:Int32;N]

@@ -1,0 +1,37 @@
+{
+  "input": {
+    "table": "t",
+    "schema": [
+      {"name": "company", "type": "utf8"},
+      {"name": "ts", "type": "i64"},
+      {"name": "price", "type": "i64"},
+      {"name": "flag", "type": "bool"}
+    ]
+  },
+  "extension": {
+    "detail": {
+      "payload": {
+        "schema_version": 0,
+        "required_features": ["match_recognize.extension_v0", "match_recognize.positional_field_refs_v2"],
+        "partition_expressions": [{"kind": "input_field", "index": 0}],
+        "sorts": [
+          {"expr": {"kind": "input_field", "index": 1}, "direction": "asc", "null_ordering": "last"}
+        ],
+        "rows_per_match": "all_rows_show_empty",
+        "after_match_skip": {"kind": "past_last_row"},
+        "pattern": {"kind": "symbol", "name": "A"},
+        "symbols": ["A"],
+        "definitions": [{"symbol": "A", "predicate": {"kind": "literal", "value": {"bool": true}}}],
+        "measures": [{"name": "seq_no", "expr": {"kind": "metadata", "function": "match_sequence_number"}}],
+        "output_schema": [
+          {"name": "company", "type": "utf8"},
+          {"name": "ts", "type": "i64"},
+          {"name": "price", "type": "i64"},
+          {"name": "flag", "type": "bool"},
+          {"name": "seq_no", "type": "i64"}
+        ],
+        "output_contract": "derived"
+      }
+    }
+  }
+}

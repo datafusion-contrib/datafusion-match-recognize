@@ -1,0 +1,194 @@
+# CASE_ID: TCX-PAT-001
+# Basic MATCH_RECOGNIZE pattern behavior over TPC-H data.
+# 1.1 Single Symbol Patterns
+# =============================================================================
+
+# Test 1.1.1: Single symbol match - orders with 'O' status
+query IIT
+SELECT m_orderkey, m_custkey, m_status
+FROM orders
+MATCH_RECOGNIZE (
+    ORDER BY o_orderkey
+    MEASURES
+        o_orderkey AS m_orderkey,
+        o_custkey AS m_custkey,
+        o_orderstatus AS m_status
+    ONE ROW PER MATCH
+    PATTERN (OPEN)
+    DEFINE
+        OPEN AS o_orderstatus = 'O'
+)
+ORDER BY 1, 2, 3
+LIMIT 10;
+----
+1 370 O
+2 781 O
+4 1369 O
+7 392 O
+32 1301 O
+34 611 O
+35 1276 O
+36 1153 O
+38 1249 O
+39 818 O
+
+# Test 1.1.2: Single symbol match - orders with 'F' status
+# CASE_ID: TCX-PAT-SINGLE-AND-CONCATENATION-002
+
+query IIT
+SELECT m_orderkey, m_custkey, m_status
+FROM orders
+MATCH_RECOGNIZE (
+    ORDER BY o_orderkey
+    MEASURES
+        o_orderkey AS m_orderkey,
+        o_custkey AS m_custkey,
+        o_orderstatus AS m_status
+    ONE ROW PER MATCH
+    PATTERN (FULFILLED)
+    DEFINE
+        FULFILLED AS o_orderstatus = 'F'
+)
+ORDER BY 1, 2, 3
+LIMIT 10;
+----
+3 1234 F
+5 445 F
+6 557 F
+33 670 F
+37 862 F
+64 322 F
+66 1292 F
+69 845 F
+70 644 F
+96 1078 F
+
+# Test 1.1.3: Single symbol - no matches case
+# CASE_ID: TCX-PAT-SINGLE-AND-CONCATENATION-003
+
+query IIT
+SELECT m_orderkey, m_custkey, m_status
+FROM orders
+MATCH_RECOGNIZE (
+    ORDER BY o_orderkey
+    MEASURES
+        o_orderkey AS m_orderkey,
+        o_custkey AS m_custkey,
+        o_orderstatus AS m_status
+    ONE ROW PER MATCH
+    PATTERN (INVALID)
+    DEFINE
+        INVALID AS o_orderstatus = 'X'
+)
+ORDER BY 1, 2, 3
+LIMIT 10;
+----
+
+# Test 1.1.4: Two-symbol concatenation - consecutive lineitems
+# CASE_ID: TCX-PAT-SINGLE-AND-CONCATENATION-004
+
+query IIRR
+SELECT m_orderkey, m_linenumber, m_first_qty, m_second_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        FIRST(l_orderkey) AS m_orderkey,
+        FIRST(l_linenumber) AS m_linenumber,
+        FIRST(l_quantity) AS m_first_qty,
+        LAST(l_quantity) AS m_second_qty
+    ONE ROW PER MATCH
+    PATTERN (LOW HIGH)
+    DEFINE
+        LOW AS TRUE,
+        HIGH AS l_quantity > 40
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+3 1 45 49
+5 2 26 50
+7 2 9 46
+32 4 4 44
+33 3 5 41
+37 2 39 43
+39 2 26 46
+39 4 32 43
+66 1 31 41
+67 3 5 44
+
+# Test 1.1.5: Three-symbol concatenation - lineitem sequences: low -> medium -> high price
+# CASE_ID: TCX-PAT-SINGLE-AND-CONCATENATION-005
+
+query IIIRR
+SELECT m_orderkey, m_linenumber, m_seq_num, m_first_price, m_last_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_linenumber,
+        COUNT(*) AS m_seq_num,
+        FIRST(l_extendedprice) AS m_first_price,
+        LAST(l_extendedprice) AS m_last_price
+    ONE ROW PER MATCH
+    PATTERN (LOW MED HIGH)
+    DEFINE
+        LOW AS l_extendedprice < 20000,
+        MED AS l_extendedprice BETWEEN 20000 AND 50000,
+        HIGH AS l_extendedprice > 50000
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+5 1 3 14806.2 63818.5
+192 4 3 3731.92 59058.45
+289 2 3 6114.66 62178.72
+326 4 3 8749.2 60251.96
+354 1 3 19536.86 74129
+354 4 3 6776.42 54417.96
+359 2 3 18217.98 68434.2
+420 1 3 4550 61941.15
+450 2 3 4820.3 58542.4
+481 1 3 18482.06 73913.7
+
+# Test 1.1.6: Four-symbol concatenation - alternating sequence
+# CASE_ID: TCX-PAT-SINGLE-AND-CONCATENATION-006
+
+query IIIIR
+SELECT m_orderkey, m_linenumber, m_len, m_match_num, m_first_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_linenumber,
+        COUNT(*) AS m_len,
+        MATCH_NUMBER() AS m_match_num,
+        FIRST(l_quantity) AS m_first_qty
+    ONE ROW PER MATCH
+    PATTERN (A B C D)
+    DEFINE
+        A AS l_quantity < 25,
+        B AS l_quantity >= 25,
+        C AS l_quantity < 25,
+        D AS l_quantity >= 25
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 10;
+----
+1 1 4 1 17
+35 1 4 1 24
+67 3 4 1 5
+100 2 4 1 22
+103 1 4 1 6
+165 1 4 1 3
+225 2 4 1 3
+353 3 4 1 12
+420 2 4 1 22
+481 2 4 1 19
+
+# =============================================================================

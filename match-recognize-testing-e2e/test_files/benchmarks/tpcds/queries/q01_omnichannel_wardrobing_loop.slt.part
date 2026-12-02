@@ -1,0 +1,54 @@
+# Q01: Omnichannel four-table UNION ALL wardrobing return-rebuy fraud loop
+# CASE_ID: BM-TPCDS-Q01
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-omnichannel
+# BENCHMARK_TIER: portable
+
+query IIIRRI
+WITH events AS (
+    SELECT ss_customer_sk AS cust_sk, ss_sold_date_sk AS date_sk, ss_sold_time_sk AS time_sk, 0 AS is_ret, ss_ticket_number AS order_no, ss_item_sk AS item_sk, CAST(ss_net_paid AS DOUBLE) AS amt
+    FROM store_sales
+    WHERE ss_customer_sk IS NOT NULL AND ss_sold_date_sk IS NOT NULL AND ss_net_paid IS NOT NULL
+    UNION ALL
+    SELECT sr_customer_sk AS cust_sk, sr_returned_date_sk AS date_sk, sr_return_time_sk AS time_sk, 1 AS is_ret, sr_ticket_number AS order_no, sr_item_sk AS item_sk, CAST(sr_return_amt AS DOUBLE) AS amt
+    FROM store_returns
+    WHERE sr_customer_sk IS NOT NULL AND sr_returned_date_sk IS NOT NULL AND sr_return_amt IS NOT NULL
+    UNION ALL
+    SELECT ws_bill_customer_sk AS cust_sk, ws_sold_date_sk AS date_sk, ws_sold_time_sk AS time_sk, 0 AS is_ret, ws_order_number AS order_no, ws_item_sk AS item_sk, CAST(ws_net_paid AS DOUBLE) AS amt
+    FROM web_sales
+    WHERE ws_bill_customer_sk IS NOT NULL AND ws_sold_date_sk IS NOT NULL AND ws_net_paid IS NOT NULL
+    UNION ALL
+    SELECT wr_returning_customer_sk AS cust_sk, wr_returned_date_sk AS date_sk, wr_returned_time_sk AS time_sk, 1 AS is_ret, wr_order_number AS order_no, wr_item_sk AS item_sk, CAST(wr_return_amt AS DOUBLE) AS amt
+    FROM web_returns
+    WHERE wr_returning_customer_sk IS NOT NULL AND wr_returned_date_sk IS NOT NULL AND wr_return_amt IS NOT NULL
+),
+matches AS (
+    SELECT cust_sk, buy_cnt, ret_cnt, buy_amt, ret_amt, span_days
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY cust_sk
+        ORDER BY date_sk, time_sk, is_ret, order_no, item_sk
+        MEASURES
+            COUNT(BUY.amt) AS buy_cnt,
+            COUNT(RET.amt) AS ret_cnt,
+            SUM(BUY.amt) AS buy_amt,
+            SUM(RET.amt) AS ret_amt,
+            LAST(date_sk) - FIRST(date_sk) AS span_days
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (BUY+ RET BUY+ RET?)
+        DEFINE
+            BUY AS is_ret = 0 AND amt > 100.0,
+            RET AS is_ret = 1 AND amt >= 0.5 * LAST(BUY.amt)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(buy_cnt) AS buys,
+    SUM(ret_cnt) AS rets,
+    ROUND(SUM(buy_amt), 2) AS sum_buy,
+    ROUND(SUM(ret_amt), 2) AS sum_ret,
+    MAX(span_days) AS max_span
+FROM matches
+----
+18457 225707 19580 466925609.05 37729679.67 1822

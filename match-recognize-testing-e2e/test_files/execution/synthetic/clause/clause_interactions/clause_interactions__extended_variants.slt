@@ -1,0 +1,330 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional rows combine anchors, exclusions, metadata, output, and skip clauses.
+statement ok
+CREATE TABLE synthetic_clause_interactions_ext (
+    part INT,
+    ord INT,
+    tag VARCHAR,
+    metric INT,
+    region VARCHAR
+);
+
+statement ok
+INSERT INTO synthetic_clause_interactions_ext VALUES
+    (1, 1, 'A', 10, 'N'),
+    (1, 2, 'B', 12, 'N'),
+    (1, 3, 'B', 13, 'N'),
+    (1, 4, 'C', 14, 'N'),
+    (1, 5, 'A', 9, 'N'),
+    (1, 6, 'B', 11, 'N'),
+    (1, 7, 'C', 12, 'N'),
+    (1, 8, 'X', 8, 'N'),
+    (2, 1, 'A', 20, 'S'),
+    (2, 2, 'B', 23, 'S'),
+    (2, 3, 'C', 24, 'S'),
+    (2, 4, 'A', 18, 'S'),
+    (2, 5, 'B', 19, 'S'),
+    (2, 6, 'B', 21, 'S'),
+    (2, 7, 'C', 22, 'S'),
+    (2, 8, 'X', 17, 'S'),
+    (3, 3, 'C', 31, 'N'),
+    (3, 2, 'B', 32, 'N'),
+    (3, 1, 'A', 30, 'N');
+
+# CASE_ID: EXS-INT-007
+# Overlapping NEXT ROW matches keep match numbering and duplicate row 5.
+query IIII
+SELECT COUNT(*) AS row_cnt, MIN(match_no) AS min_match_no,
+    MAX(match_no) AS max_match_no,
+    SUM(CASE WHEN ord = 5 THEN 1 ELSE 0 END) AS ord5_rows
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B+ C)
+    DEFINE
+        A AS tag IN ('A', 'B'),
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+WHERE part = 2;
+----
+10 1 3 2
+
+# CASE_ID: EXS-INT-008
+# An anchored excluded run retains count-only ONE ROW summaries.
+query II
+SELECT excluded_rows, total_rows
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        COUNT(B.*) AS excluded_rows,
+        COUNT(*) AS total_rows
+    ONE ROW PER MATCH
+    PATTERN (^ A ({- B -}+) C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY excluded_rows, total_rows;
+----
+1 3
+1 3
+2 4
+
+# CASE_ID: EXS-INT-009
+# Each overlapping match retains its sequence extent and row-5 occurrence.
+query IIIII
+SELECT match_no, COUNT(*) AS run_len, MIN(seq_no) AS min_seq,
+    MAX(seq_no) AS max_seq,
+    SUM(CASE WHEN ord = 5 THEN 1 ELSE 0 END) AS ord5_rows
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B+ C)
+    DEFINE
+        A AS tag IN ('A', 'B'),
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+WHERE part = 2
+GROUP BY match_no
+ORDER BY match_no;
+----
+1 3 1 3 0
+2 4 1 4 1
+3 3 1 3 1
+
+# CASE_ID: EXS-INT-010
+# FIRST and count summaries include the anchored excluded B run.
+query III
+SELECT start_ord, excluded_rows, total_rows
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        COUNT(B.*) AS excluded_rows,
+        COUNT(*) AS total_rows
+    ONE ROW PER MATCH
+    PATTERN (^ A ({- B -}+) C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY start_ord, excluded_rows, total_rows;
+----
+1 1 3
+1 1 3
+1 2 4
+
+# CASE_ID: EXS-INT-011
+# Metadata-only WITH UNMATCHED ROWS preserves NULL match and sequence numbers.
+query IIII
+SELECT COUNT(*) AS row_count,
+    SUM(CASE WHEN cls IS NULL THEN 1 ELSE 0 END) AS unmatched_rows,
+    SUM(CASE WHEN cls IS NULL AND match_no IS NULL AND seq_no IS NULL
+        THEN 1 ELSE 0 END) AS unmatched_null_metadata,
+    SUM(CASE WHEN cls IS NULL THEN 0
+        WHEN match_no IS NOT NULL AND seq_no IS NOT NULL THEN 0
+        ELSE 1 END) AS bad_matched_metadata
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (A B C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+);
+----
+19 10 10 0
+
+# CASE_ID: EXS-INT-012
+# Region partitions keep independent match numbering. The rows for part 3
+# arrive in descending ord and need the second order key to match A B C.
+query TIII
+SELECT region, match_no, start_part, end_part
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY region
+    ORDER BY part, ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.part) AS start_part,
+        FIRST(C.part) AS end_part
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY region, match_no;
+----
+N 1 1 1
+N 2 3 3
+S 1 2 2
+
+# CASE_ID: EXS-INT-013
+# The start anchor admits only the first A B+ C run in each partition.
+query IIIT
+SELECT part, match_no, seq_no, cls
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    PATTERN (^ A B+ C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no, seq_no;
+----
+1 1 1 A
+1 1 2 B
+1 1 3 B
+1 1 4 C
+2 1 1 A
+2 1 2 B
+2 1 3 C
+3 1 1 A
+3 1 2 B
+3 1 3 C
+
+# CASE_ID: EXS-INT-014
+# Both disjoint alternatives win on their own A B C / A X C input.
+query IIII
+WITH alternation_input(part, ord, tag) AS (
+    VALUES (1, 1, 'A'), (1, 2, 'B'), (1, 3, 'C'),
+           (2, 1, 'A'), (2, 2, 'X'), (2, 3, 'C')
+)
+SELECT part, run_len, mid_b_rows, mid_x_rows
+FROM alternation_input
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        COUNT(*) AS run_len,
+        COUNT(B.*) AS mid_b_rows,
+        COUNT(X.*) AS mid_x_rows
+    ONE ROW PER MATCH
+    PATTERN (A (B|X) C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C',
+        X AS tag = 'X'
+)
+ORDER BY part;
+----
+1 3 1 0
+2 3 0 1
+
+# CASE_ID: EXS-INT-015
+# NEXT ROW can restart on an excluded B row. Excluded positions still count
+# toward each match's sequence numbers.
+query IIIT
+SELECT part, match_no, seq_no, cls
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A ({- B -}+) C)
+    DEFINE
+        A AS tag IN ('A', 'B'),
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no, seq_no;
+----
+1 1 1 A
+1 1 4 C
+1 2 1 A
+1 2 3 C
+1 3 1 A
+1 3 3 C
+2 1 1 A
+2 1 3 C
+2 2 1 A
+2 2 4 C
+2 3 1 A
+2 3 3 C
+3 1 1 A
+3 1 3 C
+
+# CASE_ID: EXS-INT-016
+# ONE ROW and NEXT ROW preserve the match numbers and counts of overlapping runs.
+query III
+SELECT match_no, b_rows, total_rows
+FROM synthetic_clause_interactions_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(B.*) AS b_rows,
+        COUNT(*) AS total_rows
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B+ C)
+    DEFINE
+        A AS tag IN ('A', 'B'),
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY match_no, b_rows, total_rows;
+----
+1 1 3
+1 1 3
+1 2 4
+2 1 3
+2 2 4
+3 1 3
+3 1 3

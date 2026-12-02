@@ -1,0 +1,340 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE synthetic_vm_null_identity_v1 (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    score BIGINT,
+    bits BIGINT,
+    flag BOOLEAN
+);
+
+statement ok
+INSERT INTO synthetic_vm_null_identity_v1 VALUES
+    (1, 1, 'A', NULL, NULL, NULL),
+    (1, 2, 'B', NULL, NULL, NULL),
+    (1, 3, 'C', NULL, NULL, NULL);
+
+# CASE_ID: EXS-VME-015
+# Numeric and bitwise VM aggregates return NULL when no non-NULL value exists.
+query II
+SELECT 1 AS label, COUNT(*) AS matches
+FROM synthetic_vm_null_identity_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND SUM(B.score) = 0
+)
+UNION ALL
+SELECT 2 AS label, COUNT(*) AS matches
+FROM synthetic_vm_null_identity_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND MIN(B.score) = 9223372036854775807
+)
+UNION ALL
+SELECT 3 AS label, COUNT(*) AS matches
+FROM synthetic_vm_null_identity_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND MAX(B.score) = -9223372036854775808
+)
+UNION ALL
+SELECT 4 AS label, COUNT(*) AS matches
+FROM synthetic_vm_null_identity_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND BIT_OR(B.bits) = 0
+)
+UNION ALL
+SELECT 5 AS label, COUNT(*) AS matches
+FROM synthetic_vm_null_identity_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND BIT_AND(B.bits) = -1
+)
+UNION ALL
+SELECT 6 AS label, COUNT(*) AS matches
+FROM synthetic_vm_null_identity_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND BIT_XOR(B.bits) = 0
+)
+ORDER BY label;
+----
+1 0
+2 0
+3 0
+4 0
+5 0
+6 0
+
+# CASE_ID: EXS-VME-016
+# Boolean VM aggregates return NULL when no non-NULL value exists.
+query II
+SELECT 1 AS label, COUNT(*) AS matches
+FROM synthetic_vm_null_identity_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND BOOL_AND(B.flag) = TRUE
+)
+UNION ALL
+SELECT 2 AS label, COUNT(*) AS matches
+FROM synthetic_vm_null_identity_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND BOOL_OR(B.flag) = FALSE
+)
+ORDER BY label;
+----
+1 0
+2 0
+
+statement ok
+CREATE TABLE synthetic_vm_integer_overflow_v1 (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    value BIGINT
+);
+
+statement ok
+INSERT INTO synthetic_vm_integer_overflow_v1 VALUES
+    (1, 1, 'A', 0),
+    (1, 2, 'B', 9223372036854775807),
+    (1, 3, 'B', 1),
+    (1, 4, 'C', 0),
+    (2, 1, 'A', 0),
+    (2, 2, 'B', CAST('-9223372036854775808' AS BIGINT)),
+    (2, 3, 'B', -1),
+    (2, 4, 'C', 0),
+    (3, 1, 'A', 0),
+    (3, 2, 'B', 9223372036854775806),
+    (3, 3, 'B', 1),
+    (3, 4, 'C', 0);
+
+# CASE_ID: EXS-VME-017
+# Int64 SUM follows DataFusion's wrapping behavior at the positive boundary.
+query III
+WITH src AS (
+    SELECT *
+    FROM synthetic_vm_integer_overflow_v1
+    WHERE part = 1
+)
+SELECT
+    part,
+    match_no,
+    sum_value
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        SUM(B.value) AS sum_value
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND SUM(B.value) < 0
+)
+ORDER BY part, match_no;
+----
+1 1 -9223372036854775808
+
+# CASE_ID: EXS-VME-018
+# Int64 SUM follows DataFusion's wrapping behavior at the negative boundary.
+query III
+WITH src AS (
+    SELECT *
+    FROM synthetic_vm_integer_overflow_v1
+    WHERE part = 2
+)
+SELECT
+    part,
+    match_no,
+    sum_value
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        SUM(B.value) AS sum_value
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND SUM(B.value) > 0
+)
+ORDER BY part, match_no;
+----
+2 1 9223372036854775807
+
+# CASE_ID: EXS-VME-019
+# Int64 SUM still accepts the exact positive boundary when it does not overflow.
+query III
+WITH src AS (
+    SELECT *
+    FROM synthetic_vm_integer_overflow_v1
+    WHERE part = 3
+)
+SELECT
+    part,
+    match_no,
+    sum_value
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        SUM(B.value) AS sum_value
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND SUM(B.value) = 9223372036854775807
+)
+ORDER BY part, match_no;
+----
+3 1 9223372036854775807
+
+# CASE_ID: EXS-VME-020
+# Int64 AVG coerces to Float64 and does not inherit Int64 SUM wrapping.
+query II
+WITH src AS (
+    SELECT *
+    FROM synthetic_vm_integer_overflow_v1
+    WHERE part = 1
+)
+SELECT
+    part,
+    match_no
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND AVG(B.value) > 4000000000000000000.0
+)
+ORDER BY part, match_no;
+----
+1 1
+
+statement ok
+CREATE TABLE synthetic_vm_nullable_static_scalar_v1 (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    qty BIGINT,
+    threshold BIGINT
+);
+
+statement ok
+INSERT INTO synthetic_vm_nullable_static_scalar_v1 VALUES
+    (1, 1, 'A', 0, NULL),
+    (1, 2, 'B', 5, NULL),
+    (1, 3, 'C', 0, NULL),
+    (2, 1, 'A', 0, 4),
+    (2, 2, 'B', 5, 4),
+    (2, 3, 'C', 0, 4);
+
+# CASE_ID: EXS-VME-032
+# A nullable static scalar remains SQL NULL in a typed VM comparison. Part 1
+# must reject UNKNOWN instead of treating the threshold as numeric zero.
+query II
+SELECT
+    part,
+    match_no
+FROM synthetic_vm_nullable_static_scalar_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C' AND SUM(B.qty) > threshold
+)
+ORDER BY part, match_no;
+----
+2 1

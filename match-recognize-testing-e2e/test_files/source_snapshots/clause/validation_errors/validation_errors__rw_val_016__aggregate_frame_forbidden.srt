@@ -1,0 +1,18 @@
+# CASE_ID: RW-VAL-016
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES SUM(price) OVER (
+        ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING
+      ) AS sum_with_frame
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE aggregate window 'sum' is not supported in MEASURES

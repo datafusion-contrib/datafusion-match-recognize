@@ -1,0 +1,134 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/synthetic_agg_tiers_core_v2.slt.part
+
+# CASE_ID: EXS-AGG-001
+# COUNT and SUM over B rows.
+query IIII
+SELECT
+    part,
+    match_no,
+    b_rows,
+    sum_price
+FROM (
+    SELECT
+        part,
+        match_no,
+        b_rows,
+        sum_price
+    FROM synthetic_agg_tiers_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(B.*) AS b_rows,
+            SUM(B.price) AS sum_price
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C'
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 2 230
+1 2 1 95
+1 3 1 150
+1 4 1 NULL
+2 1 2 150
+2 2 1 65
+2 3 1 NULL
+
+# CASE_ID: EXS-AGG-002
+# PREV requires nondecreasing B prices while aggregates summarize the match.
+query IIIII
+SELECT
+    part,
+    match_no,
+    start_ord,
+    last_b_ord,
+    run_len
+FROM (
+    SELECT
+        part,
+        match_no,
+        start_ord,
+        last_b_ord,
+        run_len
+    FROM synthetic_agg_tiers_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            LAST(B.ord) AS last_b_ord,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND (
+                PREV(B.price) IS NULL OR price >= PREV(B.price)
+            ),
+            C AS phase = 'C'
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 1 3 4
+1 2 5 6 3
+1 3 8 9 3
+2 1 1 3 4
+2 2 5 6 3
+
+# CASE_ID: EXS-AGG-004
+# Decimal aggregates over non-null B rows.
+query IIRR
+SELECT
+    part,
+    match_no,
+    sum_dec,
+    avg_dec
+FROM (
+    SELECT
+        part,
+        match_no,
+        sum_dec,
+        avg_dec
+    FROM synthetic_agg_tiers_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            SUM(B.dec_amount) AS sum_dec,
+            AVG(B.dec_amount) AS avg_dec
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B' AND dec_amount IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q
+ORDER BY part, match_no;
+----
+1 1 95.25 95.25
+1 2 150.00 150.00
+2 1 150.00 75.00
+2 2 65.00 65.00

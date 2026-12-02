@@ -1,0 +1,64 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+include ../../../../shared/setup/fast_route_admission.slt.part
+
+statement ok
+SET datafusion.explain.physical_plan_only = false;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# CASE_ID: XPS-DEF-055
+# QUERY_LOCAL: Pin Typed admission for COALESCE over a managed aggregate.
+query TT
+EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE A AS COALESCE(SUM(A.x), 0) < 10
+);
+----
+logical_plan
+01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+] symbols=[A] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] incremental_defines=[A: CASE WHEN __mr_managed_agg_0 IS NOT NULL THEN __mr_managed_agg_0 ELSE Int64(0) END < Int64(10)] managed_aggregates=[__mr_managed_agg_0: sum(wp14_t.x)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
+03)----Projection: wp14_t.id, wp14_t.x, Int64(NULL) AS __mr_managed_agg_0
+04)------TableScan: wp14_t projection=[id, x]
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __mr_match_number@2 as mn, __mr_classifier@1 as cls]
+02)--MatchRecognizePatternExec: pattern=[A+], defines=[A: Incremental{vm:direct-expr} [CASE WHEN __mr_managed_agg_0@2 IS NOT NULL THEN __mr_managed_agg_0@2 ELSE 0 END < 10] +DirectPredicateExpr], aggregates=[__mr_managed_agg_0=sum(wp14_t.x)@A:Registers[Compact]], register_writers=[A[Add r0 <- value[0], count r1 if value[0] is valid]] output={passthrough_columns=[id], metadata=[__mr_classifier,__mr_match_number]}
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-056
+# QUERY_LOCAL: Pin Typed admission for IS TRUE over a managed aggregate.
+query TT
+EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE A AS (SUM(A.x) < 10) IS TRUE
+);
+----
+logical_plan
+01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+] symbols=[A] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] incremental_defines=[A: __mr_managed_agg_0 < Int64(10) IS TRUE] managed_aggregates=[__mr_managed_agg_0: sum(wp14_t.x)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
+03)----Projection: wp14_t.id, wp14_t.x, Int64(NULL) AS __mr_managed_agg_0
+04)------TableScan: wp14_t projection=[id, x]
+physical_plan
+01)ProjectionExec: expr=[id@0 as id, __mr_match_number@2 as mn, __mr_classifier@1 as cls]
+02)--MatchRecognizePatternExec: pattern=[A+], lane_scan=[generic:evaluator], defines=[A: Incremental{vm:fallback:emission} [(__mr_managed_agg_0@2 < 10) IS NOT DISTINCT FROM true]], aggregates=[__mr_managed_agg_0=sum(wp14_t.x)@A:Registers[Compact]], register_writers=[A[Add r0 <- value[0], count r1 if value[0] is valid]] output={passthrough_columns=[id], metadata=[__mr_classifier,__mr_match_number]}
+03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]

@@ -1,0 +1,60 @@
+# C30: Join matches from independently ordered views of shared events
+# CASE_ID: BM-CORE-C30
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: pipelines-composition
+# BENCHMARK_TIER: portable
+
+query IIII
+WITH events AS (
+    SELECT l_orderkey, l_linenumber, l_suppkey, l_returnflag, l_shipmode,
+        l_shipdate, l_receiptdate, l_commitdate, CAST(l_quantity AS BIGINT) AS qty
+    FROM lineitem
+    WHERE l_suppkey % 4 = 0
+),
+quantity_pairs AS (
+    SELECT order_id, line_id, lift_qty
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            LAST(LOWER_ROW.l_orderkey) AS order_id,
+            LAST(LOWER_ROW.l_linenumber) AS line_id,
+            FIRST(LIFT_ROW.qty) AS lift_qty
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (LIFT_ROW LOWER_ROW)
+        DEFINE LIFT_ROW AS qty >= 25, LOWER_ROW AS qty <= 22
+    )
+),
+receipt_pairs AS (
+    SELECT order_id, line_id, earlier_qty
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY l_returnflag, l_shipmode
+        ORDER BY l_receiptdate, l_orderkey, l_linenumber
+        MEASURES
+            LAST(DELAYED.l_orderkey) AS order_id,
+            LAST(DELAYED.l_linenumber) AS line_id,
+            FIRST(ON_TIME.qty) AS earlier_qty
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (ON_TIME DELAYED)
+        DEFINE ON_TIME AS l_receiptdate <= l_commitdate,
+            DELAYED AS l_receiptdate > l_commitdate
+    )
+)
+SELECT q.order_id, q.line_id, q.lift_qty, r.earlier_qty
+FROM quantity_pairs q
+JOIN receipt_pairs r ON q.order_id = r.order_id AND q.line_id = r.line_id
+ORDER BY q.order_id, q.line_id
+LIMIT 8
+----
+65 2 25 11
+65 3 28 39
+98 2 35 32
+290 2 33 50
+419 4 48 42
+611 2 35 10
+613 1 33 46
+704 2 46 40

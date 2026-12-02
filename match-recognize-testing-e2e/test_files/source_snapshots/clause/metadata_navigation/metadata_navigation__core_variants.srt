@@ -1,0 +1,320 @@
+# CASE_ID: RW-META-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CLASSIFIER() AS symbol
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  symbol := CLASSIFIER()
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-META-002
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES MATCH_NUMBER() AS match_num
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  match_num := MATCH_NUMBER()
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-META-003
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES MATCH_SEQUENCE_NUMBER() AS seq_num
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  seq_num := MATCH_SEQUENCE_NUMBER()
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-META-004
+SELECT
+  *
+FROM
+  synthetic_after_match_skip MATCH_RECOGNIZE(
+    PARTITION BY
+      part
+    ORDER BY
+      ord
+    MEASURES CLASSIFIER() AS cls,
+      MATCH_NUMBER() AS match_no,
+      MATCH_SEQUENCE_NUMBER() AS seq_no,
+      FIRST (A.ord) AS first_a_ord,
+      LAST(B.ord) AS last_b_ord
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS phase IN ('A', 'B'),
+      B AS phase = 'B'
+      AND (
+        PREV(B.price) IS NULL
+        OR price <= PREV(B.price)
+      )
+  )
+----
+PARTITION BY
+  part
+ORDER BY
+  ord ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  cls := CLASSIFIER()
+  match_no := MATCH_NUMBER()
+  seq_no := MATCH_SEQUENCE_NUMBER()
+  first_a_ord := FIRST(A.ord)
+  last_b_ord := LAST(B.ord)
+DEFINE
+  A := phase IN ('A', 'B')
+  B := (phase = 'B' AND (PREV(B.price) IS NULL OR (price <= PREV(B.price))))
+
+# CASE_ID: RW-META-005
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES RANK() AS rank_val
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: Standard window function RANK not allowed in MEASURES. Use MATCH_RECOGNIZE-specific functions instead.
+
+# CASE_ID: RW-META-006
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES CAST(price AS BIGINT) AS price_bigint
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  price_bigint := CAST(price AS BIGINT)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-META-007
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES SUM(A.price) AS sum_a,
+      AVG(B.quantity) AS avg_b
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  sum_a := SUM(A.price)
+  avg_b := AVG(B.quantity)
+DEFINE
+  B := price > 100
+
+# CASE_ID: RW-META-008
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    ORDER BY
+      price_date
+    PATTERN (A)
+    DEFINE A AS price > FIRST_VALUE(price)
+  )
+----
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A
+SYMBOLS
+  A
+DEFINE
+  A := (price > FIRST_VALUE(price) OVER (ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+
+# CASE_ID: RW-META-009
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price < LAST_VALUE(price) OVER (ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_price := A.price
+DEFINE
+  A := (price < LAST_VALUE(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW))
+
+# CASE_ID: RW-META-010
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price + NEXT(B.price) AS price_plus_next_b
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  price_plus_next_b := (price + NEXT(B.price))
+DEFINE
+  B := price > 100

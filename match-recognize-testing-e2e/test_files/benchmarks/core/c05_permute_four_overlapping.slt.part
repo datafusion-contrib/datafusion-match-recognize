@@ -1,0 +1,57 @@
+# C05: Unordered four-event overlapping PERMUTE (24 branches, SKIP TO NEXT)
+# CASE_ID: BM-CORE-C05
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: pattern-algebra
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: l_partkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIIIR
+SELECT
+    l_partkey,
+    s1_ok,
+    s2_ok,
+    s3_ok,
+    s4_ok,
+    match_rev
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_partkey
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        FIRST(S1.l_orderkey) AS s1_ok,
+        FIRST(S2.l_orderkey) AS s2_ok,
+        FIRST(S3.l_orderkey) AS s3_ok,
+        FIRST(S4.l_orderkey) AS s4_ok,
+        SUM(l_extendedprice) AS match_rev
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (PERMUTE(S1, S2, S3, S4))
+    DEFINE
+        S1 AS l_discount >= 0.07,
+        S2 AS l_quantity >= 38,
+        S3 AS l_tax >= 0.06,
+        S4 AS l_returnflag = 'R'
+)
+ORDER BY l_partkey, s1_ok, s2_ok, s3_ok, s4_ok, match_rev
+LIMIT 20
+----
+1 42758 47620 16135 34692 114427
+1 42758 59202 16135 47620 148665
+1 42758 59202 26756 47620 136952
+2 807 27969 55136 43650 139810
+2 807 55136 4452 43650 142516
+2 7458 54086 54630 30597 65846
+3 32932 18017 51397 30021 118293
+3 34401 50531 9413 52103 109263
+4 2374 45760 321 31553 115712
+4 2374 45760 321 47078 85880
+4 4323 31553 36706 37474 123848
+4 4323 36706 37474 5984 96728
+4 5984 13698 36706 37474 112096
+4 5984 13698 37474 36896 84072
+4 36896 13698 51714 23493 116616
+4 36896 51714 21636 23493 109384
+5 640 46624 27617 34402 106790
+5 640 46624 59906 34402 130320
+6 7842 3175 40803 57827 47112
+6 7842 55303 40803 13569 75198

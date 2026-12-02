@@ -1,0 +1,1688 @@
+// Licensed under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+//! Causal and bounded-lookahead windows over the matcher's contiguous
+//! selected-row stream.
+//!
+//! Only the current match survives a batch boundary. Navigation keeps row
+//! indices within a batch and materializes just its bounded carry afterwards;
+//! bounded `NEXT(..., k)` windows retain at most `k` compacted tail rows.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array,
+    FixedSizeListArray, Float64Array, GenericStringBuilder, Int32Array, Int64Array,
+    LargeListArray, LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray,
+    StringViewArray, StringViewBuilder, StructArray, UInt64Array, new_null_array,
+};
+use datafusion::arrow::compute::{cast, concat, concat_batches, take};
+use datafusion::arrow::datatypes::{DataType, Decimal128Type, Schema, SchemaRef};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion_common::{Result, ScalarValue, exec_err, tree_node::TreeNodeRecursion};
+use datafusion_execution::{
+    TaskContext,
+    memory_pool::{MemoryConsumer, MemoryReservation},
+};
+use datafusion_expr::ColumnarValue;
+use datafusion_functions_aggregate_common::utils::DecimalAverager;
+use datafusion_physical_expr::window::WindowExpr;
+use datafusion_physical_expr::{
+    Distribution, LexRequirement, OrderingRequirements, PhysicalExpr,
+    PhysicalSortRequirement, expressions::Column, projection::ProjectionMapping,
+};
+use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
+    SendableRecordBatchStream,
+};
+use futures::StreamExt;
+
+use crate::functions::navigation_common::LogicalAnchor;
+
+mod admission;
+#[cfg(test)]
+pub(super) use admission::wrap;
+pub(crate) use admission::{MatchWindow, plan, wrap_cow};
+
+/// Maximum physical shift or logical `LAST` offset admitted to streaming windows.
+/// Bounds the navigation scalar carry and the `NEXT` tail lookahead buffer.
+const MAX_STREAMING_SHIFT_OFFSET: usize = 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+    First(usize),
+    Last(usize),
+    ShiftPrev {
+        anchor: Option<LogicalAnchor>,
+        offset: usize,
+    },
+    ShiftNext {
+        anchor: Option<LogicalAnchor>,
+        offset: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Measure {
+    op: Operation,
+    value: Arc<dyn PhysicalExpr>,
+    mask: Option<Arc<dyn PhysicalExpr>>,
+    output: DataType,
+    default_value: Option<ScalarValue>,
+}
+
+/// Linear running measures on already contiguous matches; never groups or sorts.
+#[derive(Debug)]
+pub(crate) struct StreamingMatchWindowExec {
+    input: Arc<dyn ExecutionPlan>,
+    exprs: Vec<Arc<dyn WindowExpr>>,
+    measures: Vec<Measure>,
+    keys: Vec<usize>,
+    mn: usize,
+    seq: usize,
+    unmatched: bool,
+    unordered_grouped: bool,
+    cache: Arc<PlanProperties>,
+}
+
+impl StreamingMatchWindowExec {
+    pub(crate) fn input(&self) -> &Arc<dyn ExecutionPlan> {
+        &self.input
+    }
+    pub(crate) fn window_expr(&self) -> &[Arc<dyn WindowExpr>] {
+        &self.exprs
+    }
+
+    pub(crate) fn with_unordered_grouped(&self) -> Result<Arc<Self>> {
+        Self::new_with_flags(
+            Arc::clone(&self.input),
+            self.exprs.clone(),
+            self.measures.clone(),
+            self.keys.clone(),
+            self.mn,
+            self.seq,
+            self.unmatched,
+            true,
+        )
+        .map(Arc::new)
+    }
+
+    pub(crate) fn input_uses_unordered_grouped_matcher(&self) -> bool {
+        fn walk(plan: &dyn ExecutionPlan) -> bool {
+            if let Some(m) = plan
+                .downcast_ref::<crate::execution::physical::MatchRecognizePatternExec>()
+            {
+                return m.uses_unordered_grouped_input();
+            }
+            if plan.is::<datafusion_physical_plan::projection::ProjectionExec>()
+                || plan.is::<datafusion_physical_plan::filter::FilterExec>()
+                || plan.is::<StreamingMatchWindowExec>()
+            {
+                return plan.children().first().is_some_and(|c| walk(c.as_ref()));
+            }
+            false
+        }
+        walk(self.input.as_ref())
+    }
+
+    fn new(
+        input: Arc<dyn ExecutionPlan>,
+        exprs: Vec<Arc<dyn WindowExpr>>,
+        measures: Vec<Measure>,
+        keys: Vec<usize>,
+        mn: usize,
+        seq: usize,
+        unmatched: bool,
+    ) -> Result<Self> {
+        Self::new_with_flags(input, exprs, measures, keys, mn, seq, unmatched, false)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn new_with_flags(
+        input: Arc<dyn ExecutionPlan>,
+        exprs: Vec<Arc<dyn WindowExpr>>,
+        measures: Vec<Measure>,
+        keys: Vec<usize>,
+        mn: usize,
+        seq: usize,
+        unmatched: bool,
+        unordered_grouped: bool,
+    ) -> Result<Self> {
+        let mut fields = input.schema().fields().to_vec();
+        fields.extend(
+            exprs
+                .iter()
+                .map(|e| e.field())
+                .collect::<Result<Vec<_>>>()?,
+        );
+        let schema = Arc::new(Schema::new_with_metadata(
+            fields,
+            input.schema().metadata().clone(),
+        ));
+        let mapping = ProjectionMapping::from_indices(
+            &(0..input.schema().fields().len()).collect::<Vec<_>>(),
+            &input.schema(),
+        )?;
+        let eq = input.equivalence_properties().project(&mapping, schema);
+        let cache = input.properties().as_ref().clone().with_eq_properties(eq);
+        Ok(Self {
+            input,
+            exprs,
+            measures,
+            keys,
+            mn,
+            seq,
+            unmatched,
+            unordered_grouped,
+            cache: Arc::new(cache),
+        })
+    }
+}
+
+impl DisplayAs for StreamingMatchWindowExec {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "StreamingMatchWindowExec: exprs=[{}]",
+            self.exprs
+                .iter()
+                .map(|e| e.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+impl ExecutionPlan for StreamingMatchWindowExec {
+    fn name(&self) -> &str {
+        "StreamingMatchWindowExec"
+    }
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.cache
+    }
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        datafusion_physical_plan::apply_expression_roots(
+            self.measures
+                .iter()
+                .flat_map(|m| std::iter::once(&m.value).chain(m.mask.iter()))
+                .chain(self.exprs.iter().flat_map(|e| {
+                    e.partition_by()
+                        .iter()
+                        .chain(e.order_by().iter().map(|s| &s.expr))
+                })),
+            f,
+        )
+    }
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+    fn required_input_distribution(&self) -> Vec<Distribution> {
+        // Mirror `required_input_ordering()`: `MatchRecognizePatternExec`
+        // already enforces partition locality and `admission.rs` ensures no
+        // repartitionable operator sits between it and this window under
+        // `WITH UNMATCHED ROWS`. Requiring `KeyPartitioned` without an input
+        // ordering would let `EnforceDistribution` / `EnsureRequirements`
+        // insert an unordered `RepartitionExec` below this node and scramble
+        // match contiguity.
+        if self.unmatched || self.unordered_grouped {
+            return vec![Distribution::UnspecifiedDistribution];
+        }
+        vec![if self.keys.is_empty() {
+            Distribution::SinglePartition
+        } else {
+            let schema = self.input.schema();
+            let exprs = self
+                .keys
+                .iter()
+                .map(|&idx| {
+                    Arc::new(Column::new(schema.field(idx).name(), idx))
+                        as Arc<dyn PhysicalExpr>
+                })
+                .collect();
+            Distribution::KeyPartitioned(exprs)
+        }]
+    }
+    fn child_stats_requests(
+        &self,
+        partition: Option<usize>,
+    ) -> Vec<datafusion_physical_plan::statistics::ChildStats> {
+        vec![datafusion_physical_plan::statistics::ChildStats::At(
+            partition,
+        )]
+    }
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<datafusion_common::Statistics>],
+        _args: &datafusion_physical_plan::statistics::StatisticsArgs,
+    ) -> Result<Arc<datafusion_common::Statistics>> {
+        let [input_stats] = input_stats else {
+            return datafusion_common::internal_err!(
+                "StreamingMatchWindowExec expected statistics for 1 child, got {}",
+                input_stats.len()
+            );
+        };
+        let mut stats = input_stats.as_ref().clone();
+        let extra = self.exprs.len();
+        stats
+            .column_statistics
+            .resize_with(stats.column_statistics.len() + extra, Default::default);
+        stats.total_byte_size = datafusion_common::stats::Precision::Absent;
+        Ok(Arc::new(stats))
+    }
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        // When `HashGroupedOrderExec(emit=unordered)` feeds the matcher, global
+        // cross-partition order is intentionally cleared while contiguous
+        // within-partition `(mn, seq)` order is preserved by the grouped stream.
+        // For `WITH UNMATCHED ROWS`, `mn` is NULL on unmatched rows so the
+        // matcher does not advertise `(mn, seq)` ordering.
+        if self.unordered_grouped || self.unmatched {
+            return vec![None];
+        }
+        let schema = self.input.schema();
+        let make_col = |idx: usize| -> Arc<dyn PhysicalExpr> {
+            Arc::new(Column::new(schema.field(idx).name(), idx))
+        };
+        let asc_nulls_last = datafusion::arrow::compute::SortOptions {
+            descending: false,
+            nulls_first: false,
+        };
+        let tail = [
+            PhysicalSortRequirement::new(make_col(self.mn), Some(asc_nulls_last)),
+            PhysicalSortRequirement::new(make_col(self.seq), Some(asc_nulls_last)),
+        ];
+        if self.keys.is_empty() {
+            let req = LexRequirement::new(tail).expect("non-empty tail");
+            return vec![Some(OrderingRequirements::from(req))];
+        }
+        // Accept any partition-key permutation (matching `WindowAggExec` /
+        // `MatchRecognizePatternExec`) for up to 3 keys so pre-sorted inputs
+        // never pay an unnecessary sort, while preventing `EnforceDistribution`
+        // from inserting unordered `RoundRobinBatch` + `CoalescePartitionsExec`
+        // between a matcher/filter and this streaming window.
+        let key_reqs: Vec<PhysicalSortRequirement> = self
+            .keys
+            .iter()
+            .map(|&idx| PhysicalSortRequirement::new(make_col(idx), None))
+            .collect();
+        if key_reqs.len() <= 3 {
+            let mut alts = Vec::new();
+            let mut indices: Vec<usize> = (0..key_reqs.len()).collect();
+            fn permute(
+                start: usize,
+                indices: &mut [usize],
+                key_reqs: &[PhysicalSortRequirement],
+                tail: &[PhysicalSortRequirement; 2],
+                out: &mut Vec<LexRequirement>,
+            ) {
+                if start == indices.len() {
+                    let mut req = Vec::with_capacity(indices.len() + 2);
+                    for &i in indices.iter() {
+                        req.push(key_reqs[i].clone());
+                    }
+                    req.extend(tail.iter().cloned());
+                    if let Some(lex) = LexRequirement::new(req) {
+                        out.push(lex);
+                    }
+                    return;
+                }
+                for i in start..indices.len() {
+                    indices.swap(start, i);
+                    permute(start + 1, indices, key_reqs, tail, out);
+                    indices.swap(start, i);
+                }
+            }
+            permute(0, &mut indices, &key_reqs, &tail, &mut alts);
+            vec![OrderingRequirements::new_alternatives(alts, false)]
+        } else {
+            let mut req = key_reqs;
+            req.extend(tail);
+            let lex = LexRequirement::new(req).expect("non-empty req");
+            vec![Some(OrderingRequirements::from(lex))]
+        }
+    }
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [child] = children.as_slice() else {
+            return datafusion_common::internal_err!(
+                "StreamingMatchWindowExec requires exactly one child, got {}",
+                children.len()
+            );
+        };
+        Ok(Arc::new(Self::new_with_flags(
+            Arc::clone(child),
+            self.exprs.clone(),
+            self.measures.clone(),
+            self.keys.clone(),
+            self.mn,
+            self.seq,
+            self.unmatched,
+            self.unordered_grouped,
+        )?))
+    }
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let input = self.input.execute(partition, Arc::clone(&context))?;
+        let input_schema = self.input.schema();
+        let schema = self.schema();
+        let max_lookahead = self
+            .measures
+            .iter()
+            .map(|m| match m.op {
+                Operation::ShiftNext { offset, .. } => offset,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        let state = RunningState {
+            measures: self.measures.clone(),
+            states: self.measures.iter().map(|_| Carry::default()).collect(),
+            keys: self.keys.clone(),
+            mn: self.mn,
+            seq: self.seq,
+            previous: None,
+            pending: None,
+            max_lookahead,
+            input_schema,
+            reservation: MemoryConsumer::new("StreamingMatchWindowExec")
+                .register(context.memory_pool()),
+        };
+        let output_schema = Arc::clone(&schema);
+        let stream = futures::stream::try_unfold(
+            (input, state, output_schema, false),
+            |(mut input, mut state, output_schema, done)| async move {
+                if done {
+                    return Ok(None);
+                }
+                loop {
+                    match input.next().await {
+                        Some(Ok(incoming)) => {
+                            let out = if state.max_lookahead == 0 {
+                                Some(state.batch(incoming, Arc::clone(&output_schema))?)
+                            } else if incoming.num_rows() == 0 {
+                                Some(RecordBatch::new_empty(Arc::clone(&output_schema)))
+                            } else {
+                                state.push_with_lookahead(
+                                    incoming,
+                                    Arc::clone(&output_schema),
+                                )?
+                            };
+                            if let Some(out) = out {
+                                return Ok(Some((
+                                    out,
+                                    (input, state, output_schema, false),
+                                )));
+                            }
+                        }
+                        Some(Err(err)) => return Err(err),
+                        None => {
+                            let flushed =
+                                state.flush_pending(Arc::clone(&output_schema))?;
+                            state.clear_carry();
+                            state.reservation.free();
+                            return Ok(flushed
+                                .map(|out| (out, (input, state, output_schema, true))));
+                        }
+                    }
+                }
+            },
+        );
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+#[derive(Default)]
+struct Carry {
+    value: Option<ScalarValue>,
+    count: u64,
+    history: VecDeque<ScalarValue>,
+    prev_window: VecDeque<ScalarValue>,
+    shift_history: VecDeque<Option<ScalarValue>>,
+}
+
+impl Carry {
+    fn retained_bytes(&self) -> usize {
+        self.value.as_ref().map_or(0, ScalarValue::size)
+            + ScalarValue::size_of_vec_deque(&self.history)
+            + ScalarValue::size_of_vec_deque(&self.prev_window)
+            + self.shift_history.capacity() * size_of::<Option<ScalarValue>>()
+            + self
+                .shift_history
+                .iter()
+                .flatten()
+                .map(|value| value.size() - size_of::<ScalarValue>())
+                .sum::<usize>()
+    }
+}
+
+struct RunningState {
+    measures: Vec<Measure>,
+    states: Vec<Carry>,
+    keys: Vec<usize>,
+    mn: usize,
+    seq: usize,
+    previous: Option<(i64, i64, Vec<ScalarValue>)>,
+    pending: Option<RecordBatch>,
+    max_lookahead: usize,
+    input_schema: SchemaRef,
+    reservation: MemoryReservation,
+}
+
+impl RunningState {
+    fn clear_carry(&mut self) {
+        self.states.clear();
+        self.previous = None;
+        self.pending = None;
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.states.iter().map(Carry::retained_bytes).sum::<usize>()
+            + self
+                .previous
+                .as_ref()
+                .map_or(0, |(_, _, k)| ScalarValue::size_of_vec(k))
+            + self
+                .pending
+                .as_ref()
+                .map_or(0, RecordBatch::get_array_memory_size)
+    }
+
+    fn batch(&mut self, batch: RecordBatch, schema: SchemaRef) -> Result<RecordBatch> {
+        let rows = batch.num_rows();
+        if rows == 0 {
+            return Ok(RecordBatch::new_empty(schema));
+        }
+        let out = self.process_chunk(&batch, rows, schema)?;
+        self.reservation.try_resize(self.retained_bytes())?;
+        Ok(out)
+    }
+
+    fn push_with_lookahead(
+        &mut self,
+        incoming: RecordBatch,
+        schema: SchemaRef,
+    ) -> Result<Option<RecordBatch>> {
+        let combined = match self.pending.take() {
+            Some(prev) if prev.num_rows() > 0 => {
+                let combined = concat_batches(&self.input_schema, [&prev, &incoming])?;
+                self.reservation
+                    .try_grow(combined.get_array_memory_size())?;
+                combined
+            }
+            _ => incoming,
+        };
+        let total = combined.num_rows();
+        if total <= self.max_lookahead {
+            let compacted = compact_batch(&combined)?;
+            self.pending = Some(compacted);
+            drop(combined);
+            self.reservation.try_resize(self.retained_bytes())?;
+            return Ok(None);
+        }
+        let emit_len = total - self.max_lookahead;
+        let out = self.process_chunk(&combined, emit_len, schema)?;
+        let tail = combined.slice(emit_len, self.max_lookahead);
+        self.pending = Some(compact_batch(&tail)?);
+        drop(tail);
+        drop(combined);
+        self.reservation.try_resize(self.retained_bytes())?;
+        Ok(Some(out))
+    }
+
+    fn flush_pending(&mut self, schema: SchemaRef) -> Result<Option<RecordBatch>> {
+        let Some(tail) = self.pending.take() else {
+            return Ok(None);
+        };
+        let rows = tail.num_rows();
+        if rows == 0 {
+            return Ok(None);
+        }
+        let out = self.process_chunk(&tail, rows, schema)?;
+        self.reservation.try_resize(self.retained_bytes())?;
+        Ok(Some(out))
+    }
+
+    fn process_chunk(
+        &mut self,
+        combined: &RecordBatch,
+        emit_len: usize,
+        schema: SchemaRef,
+    ) -> Result<RecordBatch> {
+        let total = combined.num_rows();
+        let mn = combined
+            .column(self.mn)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let seq = combined
+            .column(self.seq)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let mut reset = Vec::with_capacity(total);
+        for row in 0..total {
+            let previous = if row == 0 {
+                self.previous.as_ref().map(|(m, s, _)| (*m, *s))
+            } else if mn.is_valid(row - 1) {
+                Some((mn.value(row - 1), seq.value(row - 1)))
+            } else {
+                None
+            };
+            let mut new = mn.is_null(row)
+                || previous
+                    .is_none_or(|(m, s)| m != mn.value(row) || seq.value(row) <= s);
+            // Match numbers normally distinguish boundaries by themselves. Keys
+            // are consulted only when both metadata counters could continue.
+            if !new {
+                for (key, &column) in self.keys.iter().enumerate() {
+                    let col = combined.column(column);
+                    let differs = if row > 0 {
+                        if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+                            a.is_null(row) != a.is_null(row - 1)
+                                || (a.is_valid(row) && a.value(row) != a.value(row - 1))
+                        } else if let Some(a) = col.as_any().downcast_ref::<Int32Array>()
+                        {
+                            a.is_null(row) != a.is_null(row - 1)
+                                || (a.is_valid(row) && a.value(row) != a.value(row - 1))
+                        } else {
+                            ScalarValue::try_from_array(col, row)?
+                                != ScalarValue::try_from_array(col, row - 1)?
+                        }
+                    } else {
+                        ScalarValue::try_from_array(col, 0)?
+                            != self.previous.as_ref().unwrap().2[key]
+                    };
+                    if differs {
+                        new = true;
+                        break;
+                    }
+                }
+            }
+            reset.push(new);
+        }
+        let last_emitted = emit_len - 1;
+        self.previous = None;
+        if !mn.is_null(last_emitted) {
+            self.previous = Some((
+                mn.value(last_emitted),
+                seq.value(last_emitted),
+                self.keys
+                    .iter()
+                    .map(|&k| compact_scalar(combined.column(k), last_emitted))
+                    .collect::<Result<_>>()?,
+            ));
+        }
+        // Account for compacted keys and carry at batch boundaries. Kernel
+        // allocations are measured after materialization, without forecasting
+        // Arrow's take/concat/gc buffer layouts.
+        self.reservation.try_resize(self.retained_bytes())?;
+        let match_end = if self.max_lookahead > 0 {
+            let mut next_r = total;
+            let mut ends = vec![0usize; total];
+            for i in (0..total).rev() {
+                ends[i] = next_r;
+                if reset[i] {
+                    next_r = i;
+                }
+            }
+            ends
+        } else {
+            Vec::new()
+        };
+        let emit_batch = if emit_len == total {
+            combined.clone()
+        } else {
+            combined.slice(0, emit_len)
+        };
+        // The output holds the passthrough columns as well as each built measure.
+        self.reservation
+            .try_grow(emit_batch.get_array_memory_size())?;
+        let mut columns = emit_batch.columns().to_vec();
+        for (measure, state) in self.measures.iter().zip(&mut self.states) {
+            let previous_carry_bytes = state.retained_bytes();
+            let mask = measure
+                .mask
+                .as_ref()
+                .map(|m| m.evaluate(&emit_batch)?.into_array(emit_len))
+                .transpose()?;
+            let mask = mask
+                .as_ref()
+                .map(|m| m.as_any().downcast_ref::<BooleanArray>().unwrap());
+            let selected = |row| {
+                !mn.is_null(row) && mask.is_none_or(|m| m.is_valid(row) && m.value(row))
+            };
+            let output = match measure.op {
+                Operation::First(offset) | Operation::Last(offset) => {
+                    let values = navigation_values(
+                        measure.value.evaluate(&emit_batch)?,
+                        &self.reservation,
+                    )?;
+                    navigation(
+                        measure.op,
+                        offset,
+                        state,
+                        &values,
+                        &reset[..emit_len],
+                        selected,
+                        &self.reservation,
+                    )?
+                }
+                Operation::ShiftPrev { anchor, offset } => {
+                    let values = navigation_values(
+                        measure.value.evaluate(&emit_batch)?,
+                        &self.reservation,
+                    )?;
+                    shift(
+                        ShiftDirection::Prev,
+                        anchor,
+                        offset,
+                        measure,
+                        state,
+                        &values,
+                        &reset[..emit_len],
+                        selected,
+                        &self.reservation,
+                    )?
+                }
+                Operation::ShiftNext { anchor, offset } => {
+                    let values = navigation_values(
+                        measure.value.evaluate(combined)?,
+                        &self.reservation,
+                    )?;
+                    shift(
+                        ShiftDirection::Next(&match_end),
+                        anchor,
+                        offset,
+                        measure,
+                        state,
+                        &values,
+                        &reset[..emit_len],
+                        selected,
+                        &self.reservation,
+                    )?
+                }
+                Operation::Count => {
+                    let values = measure.value.evaluate(&emit_batch)?;
+                    let nulls = match &values {
+                        ColumnarValue::Array(array) => array.logical_nulls(),
+                        ColumnarValue::Scalar(_) => None,
+                    };
+                    count(state, &reset[..emit_len], |row| {
+                        selected(row)
+                            && match &values {
+                                ColumnarValue::Scalar(scalar) => !scalar.is_null(),
+                                ColumnarValue::Array(_) => {
+                                    nulls.as_ref().is_none_or(|n| n.is_valid(row))
+                                }
+                            }
+                    })
+                }
+                _ => {
+                    let values =
+                        measure.value.evaluate(&emit_batch)?.into_array(emit_len)?;
+                    numeric(measure, state, &values, &reset[..emit_len], selected)?
+                }
+            };
+            self.reservation.shrink(previous_carry_bytes);
+            self.reservation
+                .try_grow(state.retained_bytes() + output.get_array_memory_size())?;
+            columns.push(output);
+        }
+        Ok(RecordBatch::try_new(schema, columns)?)
+    }
+}
+
+// Navigation broadcasts a one-row input over the logical rows in `reset`.
+// Materialize just that one row, avoiding a repeated input payload.
+fn navigation_values(
+    values: ColumnarValue,
+    reservation: &MemoryReservation,
+) -> Result<ArrayRef> {
+    match values {
+        ColumnarValue::Array(values) => Ok(values),
+        ColumnarValue::Scalar(scalar) => {
+            let array = scalar.to_array_of_size(1)?;
+            reservation.try_grow(array.get_array_memory_size())?;
+            Ok(array)
+        }
+    }
+}
+
+fn navigation(
+    op: Operation,
+    offset: usize,
+    state: &mut Carry,
+    values: &ArrayRef,
+    reset: &[bool],
+    selected: impl Fn(usize) -> bool,
+    reservation: &MemoryReservation,
+) -> Result<ArrayRef> {
+    let first = matches!(op, Operation::First(_));
+    // A new match cannot use the previous batch's carry. Avoid materializing
+    // that dead payload into the output array (especially view backing buffers).
+    let carry = if reset.first().copied().unwrap_or(false) {
+        Vec::new()
+    } else if first {
+        state.value.iter().cloned().collect::<Vec<_>>()
+    } else {
+        state.history.iter().cloned().collect()
+    };
+    let prefix = carry.len();
+    let mut history: VecDeque<usize> = (0..prefix).collect();
+    let mut indices = Vec::with_capacity(reset.len());
+    for (row, &new) in reset.iter().enumerate() {
+        let index = prefix + if values.len() == 1 { 0 } else { row };
+        if new {
+            history.clear();
+            state.count = 0;
+        }
+        if selected(row) {
+            if first {
+                if state.count == offset as u64 {
+                    history.push_back(index);
+                }
+                state.count = state.count.saturating_add(1);
+            } else {
+                if history.len() > offset {
+                    history.pop_front();
+                }
+                history.push_back(index);
+            }
+        }
+        indices.push(if first || history.len() > offset {
+            history.front().copied()
+        } else {
+            None
+        });
+    }
+    state.value = None;
+    state.history.clear();
+    if first {
+        state.value = history
+            .front()
+            .map(|&i| carry_scalar(&carry, values, i))
+            .transpose()?;
+    } else {
+        for i in history {
+            state.history.push_back(carry_scalar(&carry, values, i)?);
+        }
+    }
+    take_with_carry(carry, values, &indices, None, reservation)
+}
+
+fn normalize_shift_values(values: &ArrayRef, output: &DataType) -> Result<ArrayRef> {
+    if values.data_type() == output {
+        Ok(Arc::clone(values))
+    } else if values.data_type().is_null() {
+        Ok(new_null_array(output, values.len()))
+    } else {
+        Ok(cast(values, output)?)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ShiftDirection<'a> {
+    Prev,
+    Next(&'a [usize]),
+}
+
+#[expect(clippy::too_many_arguments)]
+fn shift(
+    direction: ShiftDirection<'_>,
+    anchor: Option<LogicalAnchor>,
+    offset: usize,
+    measure: &Measure,
+    state: &mut Carry,
+    values: &ArrayRef,
+    reset: &[bool],
+    selected: impl Fn(usize) -> bool,
+    reservation: &MemoryReservation,
+) -> Result<ArrayRef> {
+    let values = normalize_shift_values(values, &measure.output)?;
+    let default_val = measure
+        .default_value
+        .as_ref()
+        .expect("shift measure requires resolved default_value");
+    let is_prev = matches!(direction, ShiftDirection::Prev);
+
+    // Indices address compact carry scalars followed by the current values.
+    // For `Next`, match_end bounds `row + offset` within the combined input,
+    // including lookahead, without carrying unresolved future anchors across
+    // batches. A one-row scalar input broadcasts over these logical positions.
+    let mut carry: Vec<ScalarValue> = Vec::new();
+    let mut window = VecDeque::new();
+    let mut first_target: Option<usize> = None;
+    let mut anchors: VecDeque<Option<usize>> = VecDeque::new();
+    if !reset.first().copied().unwrap_or(false) {
+        if is_prev {
+            carry.extend(state.prev_window.iter().cloned());
+            window.extend(0..carry.len());
+        }
+        match anchor {
+            Some(LogicalAnchor::First(_)) => {
+                if let Some(v) = &state.value {
+                    let idx = carry.len();
+                    carry.push(v.clone());
+                    first_target = Some(idx);
+                }
+            }
+            Some(LogicalAnchor::Last(_)) => {
+                for opt_v in &state.shift_history {
+                    if let Some(v) = opt_v {
+                        let idx = carry.len();
+                        carry.push(v.clone());
+                        anchors.push_back(Some(idx));
+                    } else {
+                        anchors.push_back(None);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    let data_base = carry.len();
+    let mut indices = Vec::with_capacity(reset.len());
+    let mut needs_default = false;
+    for (row, &new) in reset.iter().enumerate() {
+        if new {
+            window.clear();
+            anchors.clear();
+            first_target = None;
+            state.count = 0;
+        }
+        // A scalar supplies one physical row for every logical input row.
+        let value_index = |row| data_base + if values.len() == 1 { 0 } else { row };
+        let cur = value_index(row);
+        let target_at_row = if offset == 0 {
+            Some(cur)
+        } else {
+            match direction {
+                ShiftDirection::Prev => {
+                    if window.len() == offset {
+                        window.front().copied()
+                    } else {
+                        None
+                    }
+                }
+                ShiftDirection::Next(match_end) => row
+                    .checked_add(offset)
+                    .filter(|&target| target < match_end[row])
+                    .map(value_index),
+            }
+        };
+        let emit = match anchor {
+            None => selected(row).then_some(target_at_row).flatten(),
+            Some(LogicalAnchor::First(lo)) => {
+                if selected(row) {
+                    if state.count == lo as u64 {
+                        first_target = target_at_row;
+                    }
+                    state.count = state.count.saturating_add(1);
+                }
+                first_target
+            }
+            Some(LogicalAnchor::Last(lo)) => {
+                if selected(row) {
+                    if anchors.len() > lo {
+                        anchors.pop_front();
+                    }
+                    anchors.push_back(target_at_row);
+                }
+                if anchors.len() > lo {
+                    anchors.front().copied().flatten()
+                } else {
+                    None
+                }
+            }
+        };
+        needs_default |= emit.is_none();
+        indices.push(emit);
+        if is_prev && offset > 0 {
+            if window.len() == offset {
+                window.pop_front();
+            }
+            window.push_back(cur);
+        }
+    }
+
+    if is_prev {
+        state.prev_window.clear();
+        for idx in window {
+            state
+                .prev_window
+                .push_back(carry_scalar(&carry, &values, idx)?);
+        }
+    }
+    state.value = None;
+    state.shift_history.clear();
+    match anchor {
+        Some(LogicalAnchor::First(_)) => {
+            state.value = first_target
+                .map(|idx| carry_scalar(&carry, &values, idx))
+                .transpose()?;
+        }
+        Some(LogicalAnchor::Last(_)) => {
+            for opt_idx in anchors {
+                state.shift_history.push_back(
+                    opt_idx
+                        .map(|idx| carry_scalar(&carry, &values, idx))
+                        .transpose()?,
+                );
+            }
+        }
+        None => {}
+    }
+
+    take_with_carry(
+        carry,
+        &values,
+        &indices,
+        needs_default.then_some(default_val),
+        reservation,
+    )
+}
+
+// Carry entries were extracted with `compact_scalar`, so cloning one cannot
+// retain an earlier batch's backing buffers.
+fn carry_scalar(
+    carry: &[ScalarValue],
+    values: &ArrayRef,
+    idx: usize,
+) -> Result<ScalarValue> {
+    if idx < carry.len() {
+        Ok(carry[idx].clone())
+    } else {
+        compact_scalar(values, idx - carry.len())
+    }
+}
+
+fn take_with_carry(
+    carry: Vec<ScalarValue>,
+    values: &ArrayRef,
+    indices: &[Option<usize>],
+    default_val: Option<&ScalarValue>,
+    reservation: &MemoryReservation,
+) -> Result<ArrayRef> {
+    let prefix = carry.len();
+    let (mut uses_carry, mut uses_values, mut has_none) = (false, false, false);
+    for &opt in indices {
+        match opt {
+            Some(i) if i < prefix => uses_carry = true,
+            Some(_) => uses_values = true,
+            None => has_none = true,
+        }
+    }
+    let default_val = default_val.filter(|v| has_none && !v.is_null());
+    if !uses_carry && !uses_values {
+        return match default_val {
+            Some(v) => v.to_array_of_size(indices.len()),
+            None => Ok(new_null_array(values.data_type(), indices.len())),
+        };
+    }
+    // Unreferenced carry or values must not enter a view array's retained buffer list.
+    let (carry, shift) = if uses_carry {
+        (carry, 0)
+    } else {
+        (Vec::new(), prefix)
+    };
+    let default_idx = default_val
+        .map(|_| (carry.len() + if uses_values { values.len() } else { 0 }) as u64);
+    let idx = UInt64Array::from_iter(
+        indices
+            .iter()
+            .map(|&opt| opt.map(|i| (i - shift) as u64).or(default_idx)),
+    );
+    let mut arrays = Vec::with_capacity(3);
+    if !carry.is_empty() {
+        let array = ScalarValue::iter_to_array(carry)?;
+        reservation.try_grow(array.get_array_memory_size())?;
+        arrays.push(array);
+    }
+    if uses_values {
+        arrays.push(Arc::clone(values));
+    }
+    if let Some(default_val) = default_val {
+        let array = default_val.to_array_of_size(1)?;
+        reservation.try_grow(array.get_array_memory_size())?;
+        arrays.push(array);
+    }
+    if arrays.len() == 1 {
+        return Ok(take(arrays[0].as_ref(), &idx, None)?);
+    }
+    let data = concat(&arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>())?;
+    Ok(take(data.as_ref(), &idx, None)?)
+}
+
+/// Retained keys, navigation values, and lookahead tails must support compact
+/// scalar extraction and `take` without keeping unreferenced payloads.
+fn supports_streaming_compaction(dt: &DataType) -> bool {
+    match dt {
+        DataType::Dictionary(_, _)
+        | DataType::ListView(_)
+        | DataType::LargeListView(_)
+        | DataType::Union(_, _)
+        | DataType::RunEndEncoded(_, _) => false,
+        DataType::Struct(fields) => fields
+            .iter()
+            .all(|f| supports_streaming_compaction(f.data_type())),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => supports_streaming_compaction(f.data_type()),
+        _ => true,
+    }
+}
+
+// `take` copies nested offsets and fixed-width buffers, but byte views still
+// share their old backing buffers. Collect them recursively before retention.
+fn compact_array(array: &ArrayRef) -> Result<ArrayRef> {
+    Ok(match array.data_type() {
+        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
+        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
+        DataType::Struct(fields) => {
+            let a = array.as_struct();
+            Arc::new(StructArray::try_new_with_length(
+                fields.clone(),
+                a.columns()
+                    .iter()
+                    .map(compact_array)
+                    .collect::<Result<_>>()?,
+                a.nulls().cloned(),
+                a.len(),
+            )?)
+        }
+        DataType::List(field) => {
+            let a = array.as_list::<i32>();
+            Arc::new(ListArray::try_new(
+                Arc::clone(field),
+                a.offsets().clone(),
+                compact_array(a.values())?,
+                a.nulls().cloned(),
+            )?)
+        }
+        DataType::LargeList(field) => {
+            let a = array.as_list::<i64>();
+            Arc::new(LargeListArray::try_new(
+                Arc::clone(field),
+                a.offsets().clone(),
+                compact_array(a.values())?,
+                a.nulls().cloned(),
+            )?)
+        }
+        DataType::FixedSizeList(field, size) => {
+            let a = array.as_fixed_size_list();
+            Arc::new(FixedSizeListArray::try_new_with_length(
+                Arc::clone(field),
+                *size,
+                compact_array(a.values())?,
+                a.nulls().cloned(),
+                a.len(),
+            )?)
+        }
+        DataType::Map(field, ordered) => {
+            let a = array.as_map();
+            let entries = compact_array(&(Arc::new(a.entries().clone()) as ArrayRef))?;
+            Arc::new(MapArray::try_new(
+                Arc::clone(field),
+                a.offsets().clone(),
+                entries.as_struct().clone(),
+                a.nulls().cloned(),
+                *ordered,
+            )?)
+        }
+        _ => Arc::clone(array),
+    })
+}
+
+fn compact_batch(batch: &RecordBatch) -> Result<RecordBatch> {
+    let rows = batch.num_rows();
+    if rows == 0 {
+        return Ok(RecordBatch::new_empty(batch.schema()));
+    }
+    let idx = UInt64Array::from_iter_values(0..rows as u64);
+    let cols = batch
+        .columns()
+        .iter()
+        .map(|col| compact_array(&take(col.as_ref(), &idx, None)?))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(batch.schema(), cols)?)
+}
+
+fn count(
+    state: &mut Carry,
+    reset: &[bool],
+    selected: impl Fn(usize) -> bool,
+) -> ArrayRef {
+    let mut out = Vec::with_capacity(reset.len());
+    for (row, &new) in reset.iter().enumerate() {
+        if new {
+            state.count = 0;
+        }
+        if selected(row) {
+            state.count += 1;
+        }
+        out.push(state.count as i64);
+    }
+    Arc::new(Int64Array::from(out))
+}
+
+fn numeric(
+    measure: &Measure,
+    state: &mut Carry,
+    values: &ArrayRef,
+    reset: &[bool],
+    selected: impl Fn(usize) -> bool,
+) -> Result<ArrayRef> {
+    let average = if let (
+        Operation::Avg,
+        DataType::Decimal128(p, s),
+        DataType::Decimal128(_, input_scale),
+    ) = (measure.op, &measure.output, values.data_type())
+    {
+        Some(DecimalAverager::<Decimal128Type>::try_new(
+            *input_scale,
+            *p,
+            *s,
+        )?)
+    } else {
+        None
+    };
+    let values = if average.is_none() && values.data_type() != &measure.output {
+        cast(values, &measure.output)?
+    } else {
+        Arc::clone(values)
+    };
+    if matches!(measure.op, Operation::Sum | Operation::Avg)
+        && let Some(arr) = values.as_any().downcast_ref::<Float64Array>()
+    {
+        let mut sum = match state.value {
+            Some(ScalarValue::Float64(v)) => v,
+            _ => None,
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for (row, &new) in reset.iter().enumerate() {
+            if new {
+                sum = None;
+                state.count = 0;
+            }
+            if selected(row) && arr.is_valid(row) {
+                let v = arr.value(row);
+                state.count += 1;
+                sum = Some(match sum {
+                    None => 0.0 + v,
+                    // Keep the accumulated NaN, as the native running SUM
+                    // does. Hardware addition can otherwise select the newer
+                    // operand's payload when both operands are NaNs.
+                    Some(old) if old.is_nan() => old,
+                    Some(old) => old + v,
+                });
+            }
+            out.push(match (measure.op, sum) {
+                (Operation::Avg, Some(s)) => Some(s / state.count as f64),
+                (_, s) => s,
+            });
+        }
+        state.value = sum.map(|v| ScalarValue::Float64(Some(v)));
+        return Ok(Arc::new(Float64Array::from(out)));
+    }
+    if measure.op == Operation::Sum
+        && let Some(arr) = values.as_any().downcast_ref::<Int64Array>()
+    {
+        let mut sum = match state.value {
+            Some(ScalarValue::Int64(v)) => v,
+            _ => None,
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for (row, &new) in reset.iter().enumerate() {
+            if new {
+                sum = None;
+                state.count = 0;
+            }
+            if selected(row) && arr.is_valid(row) {
+                let v = arr.value(row);
+                state.count += 1;
+                sum = Some(sum.map_or(v, |old| old.wrapping_add(v)));
+            }
+            out.push(sum);
+        }
+        state.value = sum.map(|v| ScalarValue::Int64(Some(v)));
+        return Ok(Arc::new(Int64Array::from(out)));
+    }
+    if (measure.op == Operation::Sum || average.is_some())
+        && let (Some(arr), DataType::Decimal128(out_p, out_s)) = (
+            values.as_any().downcast_ref::<Decimal128Array>(),
+            &measure.output,
+        )
+    {
+        let mut sum = match state.value {
+            Some(ScalarValue::Decimal128(v, _, _)) => v,
+            _ => None,
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for (row, &new) in reset.iter().enumerate() {
+            if new {
+                sum = None;
+                state.count = 0;
+            }
+            if selected(row) && arr.is_valid(row) {
+                let v = arr.value(row);
+                state.count += 1;
+                sum = Some(match (sum, &average) {
+                    (None, _) => v,
+                    // Match DataFusion's native SumAccumulator<Decimal128Type>:
+                    // wrapping addition without precision-value validation.
+                    (Some(old), None) => old.wrapping_add(v),
+                    (Some(old), Some(_)) => {
+                        let Some(next) = old.checked_add(v) else {
+                            return exec_err!("Arithmetic Overflow in AvgAccumulator");
+                        };
+                        next
+                    }
+                });
+            }
+            out.push(match (&average, sum) {
+                (Some(avg), Some(v)) => Some(avg.avg(v, state.count as i128)?),
+                (_, s) => s,
+            });
+        }
+        state.value =
+            sum.map(|v| ScalarValue::Decimal128(Some(v), arr.precision(), arr.scale()));
+        return Ok(Arc::new(
+            Decimal128Array::from(out).with_precision_and_scale(*out_p, *out_s)?,
+        ));
+    }
+    if matches!(measure.op, Operation::Min | Operation::Max) {
+        let is_min = measure.op == Operation::Min;
+        if let Some(arr) = running_min_max_fast(
+            &values,
+            &measure.output,
+            is_min,
+            state,
+            reset,
+            &selected,
+        )? {
+            return Ok(arr);
+        }
+    }
+    datafusion_common::internal_err!(
+        "unsupported streaming numeric measure {:?} for {}",
+        measure.op,
+        measure.output
+    )
+}
+
+fn running_min_max_fast(
+    values: &ArrayRef,
+    output_type: &DataType,
+    is_min: bool,
+    state: &mut Carry,
+    reset: &[bool],
+    selected: &impl Fn(usize) -> bool,
+) -> Result<Option<ArrayRef>> {
+    use datafusion::arrow::datatypes::{
+        Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
+        DurationNanosecondType, DurationSecondType, Float32Type, Float64Type, Int8Type,
+        Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
+        Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
+        TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    };
+    use std::cmp::Ordering;
+    let ord_cmp = |a: Ordering| {
+        if is_min {
+            a == Ordering::Less
+        } else {
+            a == Ordering::Greater
+        }
+    };
+
+    macro_rules! prim_min_max {
+        ($ty:ty, $variant:ident) => {
+            primitive_min_max::<$ty>(
+                values,
+                output_type,
+                state,
+                reset,
+                selected,
+                |v| match v {
+                    ScalarValue::$variant(x) => x,
+                    _ => None,
+                },
+                |x| ScalarValue::$variant(Some(x)),
+                |a, b| ord_cmp(a.cmp(&b)),
+            )?
+        };
+        (float $ty:ty, $variant:ident) => {
+            primitive_min_max::<$ty>(
+                values,
+                output_type,
+                state,
+                reset,
+                selected,
+                |v| match v {
+                    ScalarValue::$variant(x) => x,
+                    _ => None,
+                },
+                |x| ScalarValue::$variant(Some(x)),
+                |a, b| ord_cmp(a.total_cmp(&b)),
+            )?
+        };
+        (ts $ty:ty, $variant:ident, $tz:expr) => {{
+            let tz = $tz.clone();
+            primitive_min_max::<$ty>(
+                values,
+                output_type,
+                state,
+                reset,
+                selected,
+                |v| match v {
+                    ScalarValue::$variant(x, _) => x,
+                    _ => None,
+                },
+                move |x| ScalarValue::$variant(Some(x), tz.clone()),
+                |a, b| ord_cmp(a.cmp(&b)),
+            )?
+        }};
+    }
+
+    macro_rules! str_min_max {
+        (@push bytes $b:ident) => {
+            |val, n| -> Result<()> {
+                match val {
+                    Some(s) => $b.append_value_n(s, n),
+                    None => $b.append_nulls(n),
+                }
+                Ok(())
+            }
+        };
+        (@push view $b:ident) => {
+            |val, n| -> Result<()> {
+                match val {
+                    Some(s) => $b.try_append_value_n(s, n)?,
+                    None => {
+                        for _ in 0..n {
+                            $b.append_null();
+                        }
+                    }
+                }
+                Ok(())
+            }
+        };
+        ($kind:ident $arr_ty:ty, $variant:ident, $builder:expr) => {{
+            let Some(arr) = values.as_any().downcast_ref::<$arr_ty>() else {
+                return Ok(None);
+            };
+            let carried = match state.value.take() {
+                Some(ScalarValue::$variant(v)) => v,
+                _ => None,
+            };
+            let mut builder = $builder(arr.len());
+            let next_carry = string_min_max_loop(
+                arr.len(),
+                |row| arr.is_valid(row).then(|| arr.value(row)),
+                carried,
+                is_min,
+                &mut state.count,
+                reset,
+                selected,
+                str_min_max!(@push $kind builder),
+            )?;
+            state.value = next_carry.map(|s| ScalarValue::$variant(Some(s)));
+            Arc::new(builder.finish())
+        }};
+    }
+
+    let array: ArrayRef = match output_type {
+        DataType::Boolean => {
+            let Some(arr) = values.as_any().downcast_ref::<BooleanArray>() else {
+                return Ok(None);
+            };
+            let mut best = match state.value.take() {
+                Some(ScalarValue::Boolean(v)) => v,
+                _ => None,
+            };
+            let mut out = Vec::with_capacity(arr.len());
+            for (row, &new) in reset.iter().enumerate() {
+                if new {
+                    best = None;
+                    state.count = 0;
+                }
+                if selected(row) && arr.is_valid(row) {
+                    let v = arr.value(row);
+                    state.count += 1;
+                    best =
+                        Some(best.map_or(v, |old| {
+                            if is_min { old.min(v) } else { old.max(v) }
+                        }));
+                }
+                out.push(best);
+            }
+            state.value = best.map(|v| ScalarValue::Boolean(Some(v)));
+            Arc::new(BooleanArray::from(out))
+        }
+        DataType::Int8 => prim_min_max!(Int8Type, Int8),
+        DataType::Int16 => prim_min_max!(Int16Type, Int16),
+        DataType::Int32 => prim_min_max!(Int32Type, Int32),
+        DataType::Int64 => prim_min_max!(Int64Type, Int64),
+        DataType::UInt8 => prim_min_max!(UInt8Type, UInt8),
+        DataType::UInt16 => prim_min_max!(UInt16Type, UInt16),
+        DataType::UInt32 => prim_min_max!(UInt32Type, UInt32),
+        DataType::UInt64 => prim_min_max!(UInt64Type, UInt64),
+        DataType::Float32 => prim_min_max!(float Float32Type, Float32),
+        DataType::Float64 => prim_min_max!(float Float64Type, Float64),
+        DataType::Decimal128(p, s) => {
+            let (p, s) = (*p, *s);
+            primitive_min_max::<Decimal128Type>(
+                values,
+                output_type,
+                state,
+                reset,
+                selected,
+                |v| match v {
+                    ScalarValue::Decimal128(x, _, _) => x,
+                    _ => None,
+                },
+                move |x| ScalarValue::Decimal128(Some(x), p, s),
+                |a, b| ord_cmp(a.cmp(&b)),
+            )?
+        }
+        DataType::Date32 => prim_min_max!(Date32Type, Date32),
+        DataType::Date64 => prim_min_max!(Date64Type, Date64),
+        DataType::Time32(TimeUnit::Second) => {
+            prim_min_max!(Time32SecondType, Time32Second)
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            prim_min_max!(Time32MillisecondType, Time32Millisecond)
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            prim_min_max!(Time64MicrosecondType, Time64Microsecond)
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            prim_min_max!(Time64NanosecondType, Time64Nanosecond)
+        }
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            prim_min_max!(ts TimestampSecondType, TimestampSecond, tz)
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            prim_min_max!(ts TimestampMillisecondType, TimestampMillisecond, tz)
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            prim_min_max!(ts TimestampMicrosecondType, TimestampMicrosecond, tz)
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            prim_min_max!(ts TimestampNanosecondType, TimestampNanosecond, tz)
+        }
+        DataType::Duration(TimeUnit::Second) => {
+            prim_min_max!(DurationSecondType, DurationSecond)
+        }
+        DataType::Duration(TimeUnit::Millisecond) => {
+            prim_min_max!(DurationMillisecondType, DurationMillisecond)
+        }
+        DataType::Duration(TimeUnit::Microsecond) => {
+            prim_min_max!(DurationMicrosecondType, DurationMicrosecond)
+        }
+        DataType::Duration(TimeUnit::Nanosecond) => {
+            prim_min_max!(DurationNanosecondType, DurationNanosecond)
+        }
+        DataType::Utf8 => str_min_max!(bytes StringArray, Utf8, |n| {
+            GenericStringBuilder::<i32>::with_capacity(n, 0)
+        }),
+        DataType::LargeUtf8 => str_min_max!(bytes LargeStringArray, LargeUtf8, |n| {
+            GenericStringBuilder::<i64>::with_capacity(n, 0)
+        }),
+        DataType::Utf8View => {
+            str_min_max!(view StringViewArray, Utf8View, StringViewBuilder::with_capacity)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(array))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn primitive_min_max<T: ArrowPrimitiveType>(
+    values: &ArrayRef,
+    output_type: &DataType,
+    state: &mut Carry,
+    reset: &[bool],
+    selected: &impl Fn(usize) -> bool,
+    extract: impl FnOnce(ScalarValue) -> Option<T::Native>,
+    wrap: impl FnOnce(T::Native) -> ScalarValue,
+    is_better: impl Fn(T::Native, T::Native) -> bool,
+) -> Result<ArrayRef> {
+    let arr = values
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .expect("running_window primitive min/max array matches output type");
+    let mut best = state.value.take().and_then(extract);
+    let mut out = Vec::with_capacity(arr.len());
+    for (row, &new) in reset.iter().enumerate() {
+        if new {
+            best = None;
+            state.count = 0;
+        }
+        if selected(row) && arr.is_valid(row) {
+            let v = arr.value(row);
+            state.count += 1;
+            best = Some(match best {
+                None => v,
+                Some(old) if is_better(v, old) => v,
+                Some(old) => old,
+            });
+        }
+        out.push(best);
+    }
+    state.value = best.map(wrap);
+    Ok(Arc::new(
+        PrimitiveArray::<T>::from_iter(out).with_data_type(output_type.clone()),
+    ))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn string_min_max_loop<'a>(
+    len: usize,
+    value_at: impl Fn(usize) -> Option<&'a str>,
+    carried: Option<String>,
+    is_min: bool,
+    count: &mut u64,
+    reset: &[bool],
+    selected: &impl Fn(usize) -> bool,
+    mut push_run: impl FnMut(Option<&str>, usize) -> Result<()>,
+) -> Result<Option<String>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Best {
+        None,
+        Carried,
+        Batch(usize),
+    }
+
+    let resolve = |b: Best| match b {
+        Best::None => None,
+        Best::Carried => carried.as_deref(),
+        Best::Batch(idx) => value_at(idx),
+    };
+
+    let mut best = if carried.is_some() {
+        Best::Carried
+    } else {
+        Best::None
+    };
+    let mut run_best = Best::None;
+    let mut run_len = 0usize;
+    for (row, &new) in reset.iter().enumerate().take(len) {
+        if new {
+            best = Best::None;
+            *count = 0;
+        }
+        if selected(row)
+            && let Some(v) = value_at(row)
+        {
+            *count += 1;
+            if resolve(best).is_none_or(|old| if is_min { v < old } else { v > old }) {
+                best = Best::Batch(row);
+            }
+        }
+        if run_len == 0 {
+            run_best = best;
+            run_len = 1;
+        } else if best == run_best || (new && resolve(best) == resolve(run_best)) {
+            run_best = best;
+            run_len += 1;
+        } else {
+            push_run(resolve(run_best), run_len)?;
+            run_best = best;
+            run_len = 1;
+        }
+    }
+    if run_len > 0 {
+        push_run(resolve(run_best), run_len)?;
+    }
+    Ok(match best {
+        Best::None => None,
+        Best::Carried => carried,
+        Best::Batch(idx) => value_at(idx).map(str::to_owned),
+    })
+}
+
+// Nested ScalarValue variants can retain their source buffers. Compact the
+// selected row before retaining it across batches, including nested children.
+fn compact_scalar(array: &ArrayRef, row: usize) -> Result<ScalarValue> {
+    let compact = take(array.as_ref(), &UInt64Array::from(vec![row as u64]), None)?;
+    ScalarValue::try_from_array(&compact_array(&compact)?, 0)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,137 @@
+# CASE_ID: RW-PART-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES SUM(price) OVER (
+        PARTITION BY
+          region
+        ORDER BY
+          price_date
+      ) AS regional_sum
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE aggregate window 'sum' is not supported in MEASURES
+
+# CASE_ID: RW-PART-002
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES ROW_NUMBER() AS row_num
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: Standard window function ROW_NUMBER not allowed in MEASURES. Use MATCH_RECOGNIZE-specific functions instead.
+
+# CASE_ID: RW-PART-003
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES AVG(price) OVER (ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING) AS moving_avg
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE aggregate window 'avg' is not supported in MEASURES
+
+# CASE_ID: RW-PART-004
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES SUM(price) OVER w AS total_price
+    ALL ROWS PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: MATCH_RECOGNIZE aggregate window 'sum' is not supported in MEASURES
+
+# CASE_ID: RW-PART-005
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES LAG(price, 2, NULL) AS lag_with_null,
+      PREV(price, 1, NULL) AS prev_with_null
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE B AS price > 100
+  )
+----
+ERROR: Error during planning: LAG not allowed in MEASURES. Use PREV instead.
+
+# CASE_ID: RW-PART-006
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST (A.price) AS first_a,
+      LAST(B.price) AS last_b,
+      COUNT(*) AS count_rows,
+      SUM(B.price) AS sum_b,
+      CLASSIFIER() AS symbol
+    ONE ROW PER MATCH
+    PATTERN (A B + C)
+    DEFINE B AS price > LAG(price, 1, 0) OVER (
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+      )
+      AND price < FIRST_VALUE(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) * 1.5,
+      C AS price < SUM(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) / COUNT(*) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+ C
+SYMBOLS
+  A
+  B
+  C
+MEASURES
+  first_a := FIRST(A.price)
+  last_b := LAST(B.price)
+  count_rows := COUNT(1)
+  sum_b := SUM(B.price)
+  symbol := CLASSIFIER()
+DEFINE
+  B := ((price > LAG(price, 1, 0) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) AND (price < (FIRST_VALUE(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) * 1.5)))
+  C := (price < (SUM(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) / COUNT(*) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)))

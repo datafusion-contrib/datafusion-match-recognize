@@ -1,0 +1,138 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-VME-006
+# TPCH support 03: inclusive MIN/MAX boundary edges in DEFINE.
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        CAST(l_discount * 100 AS INT) AS discount_bp,
+        CAST(l_tax * 100 AS INT) AS tax_bp
+    FROM lineitem
+)
+SELECT ship_mode, match_no, start_orderkey, min_b_discount_bp, max_b_discount_bp
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        min_b_discount_bp,
+        max_b_discount_bp
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            MIN(B.discount_bp) AS min_b_discount_bp,
+            MAX(B.discount_bp) AS max_b_discount_bp
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS discount_bp >= 0,
+            B AS MIN(B.discount_bp) >= FIRST(A.discount_bp)
+                AND MAX(B.discount_bp) <= FIRST(A.discount_bp) + 4,
+            C AS discount_bp >= MAX(B.discount_bp)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+RAIL 1126 59909 6 7
+RAIL 1125 59904 7 7
+SHIP 1125 59941 4 4
+RAIL 1124 59875 3 3
+SHIP 1124 59846 3 6
+RAIL 1123 59840 9 9
+SHIP 1123 59842 6 6
+RAIL 1122 59748 5 5
+SHIP 1122 59841 3 3
+RAIL 1121 59714 3 4
+SHIP 1121 59812 1 5
+RAIL 1120 59559 4 4
+SHIP 1120 59779 7 8
+RAIL 1119 59462 7 9
+SHIP 1119 59686 3 3
+RAIL 1118 59392 5 5
+SHIP 1118 59621 0 0
+RAIL 1117 59329 4 4
+REG AIR 1117 59942 10 10
+SHIP 1117 59618 6 6
+
+# CASE_ID: EXT-VME-007
+# TPCH support 03: MIN and MAX comparisons at the exact lower limit in DEFINE.
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        CAST(l_discount * 100 AS INT) AS discount_bp,
+        CAST(l_tax * 100 AS INT) AS tax_bp
+    FROM lineitem
+)
+SELECT ship_mode, match_no, start_orderkey, min_b_tax_bp, max_b_tax_bp
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        min_b_tax_bp,
+        max_b_tax_bp
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            MIN(B.tax_bp) AS min_b_tax_bp,
+            MAX(B.tax_bp) AS max_b_tax_bp
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS tax_bp >= 0,
+            B AS MIN(B.tax_bp) = FIRST(A.tax_bp)
+                AND MAX(B.tax_bp) <= FIRST(A.tax_bp) + 3,
+            C AS tax_bp >= MAX(B.tax_bp)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+FOB 459 59811 1 1
+FOB 458 59654 0 0
+FOB 457 59620 4 4
+FOB 456 59557 0 1
+FOB 455 59459 4 6
+FOB 454 59361 1 1
+FOB 453 59332 4 4
+FOB 452 59074 5 5
+FOB 451 58884 1 1
+MAIL 451 59620 4 4
+FOB 450 58598 3 5
+MAIL 450 59554 4 4
+FOB 449 58464 2 2
+MAIL 449 59428 3 3
+FOB 448 58371 4 4
+MAIL 448 59271 2 2
+FOB 447 58308 1 4
+MAIL 447 59266 6 6
+FOB 446 58277 0 3
+MAIL 446 59205 6 6

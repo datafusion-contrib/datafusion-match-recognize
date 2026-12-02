@@ -1,0 +1,7 @@
+# CASE_ID: TDCP-RET-001
+# Formatting smoke: Format a composite-key sales/returns event stream.
+# QUERY_FROM_CASE: TDCX-RET-001
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+statement ok
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;

@@ -1,0 +1,218 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-INT-011
+# An anchored match counts the excluded B rows in its aggregate measures.
+query IIR
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_quantity
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+)
+SELECT excluded_rows, total_rows, sum_discount
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        COUNT(B.*) AS excluded_rows,
+        COUNT(*) AS total_rows,
+        SUM(A.l_discount) AS sum_discount
+    ONE ROW PER MATCH
+    PATTERN (^ A ({- B -}+) C)
+    DEFINE
+        A AS l_discount >= 0,
+        B AS l_tax >= 0,
+        C AS l_quantity > 0
+);
+----
+8667 8669 0.09
+
+# CASE_ID: EXT-INT-013
+# WITH UNMATCHED ROWS retains every input row with the appropriate metadata.
+query TIIIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('REG AIR', 'TRUCK')
+),
+mr AS (
+    SELECT
+        l_shipmode,
+        cls,
+        match_no,
+        seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH WITH UNMATCHED ROWS
+        PATTERN (A{2,3})
+        DEFINE
+            A AS l_discount >= 0.08
+    )
+)
+SELECT
+    l_shipmode,
+    COUNT(match_no) AS matched_rows,
+    COUNT(*) FILTER (WHERE match_no IS NULL) AS unmatched_rows,
+    MAX(match_no) AS last_match_no,
+    SUM(match_no) AS match_no_total,
+    SUM(seq_no) AS sequence_total,
+    COUNT(*) FILTER (WHERE (
+        (match_no IS NULL AND cls IS NULL AND seq_no IS NULL)
+        OR (match_no IS NOT NULL AND cls = 'A' AND seq_no BETWEEN 1 AND 3)
+    ) IS NOT TRUE) AS invalid_metadata
+FROM mr
+GROUP BY l_shipmode
+ORDER BY l_shipmode;
+----
+REG AIR 1179 7437 530 313452 1947 0
+TRUCK 1065 7645 472 252666 1779 0
+
+# CASE_ID: EXT-INT-015
+# The anchored funnel produces one match with a START, an UP run, and a DOWN.
+query TIIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT
+        cls,
+        match_no,
+        seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        AFTER MATCH SKIP TO FIRST UP
+        PATTERN (^ START UP+ DOWN)
+        DEFINE
+            START AS l_discount >= 0,
+            UP AS l_discount >= 0,
+            DOWN AS l_discount >= 0
+    )
+)
+SELECT
+    cls,
+    match_no,
+    COUNT(*) AS rows_per_class,
+    MIN(seq_no) AS first_sequence,
+    MAX(seq_no) AS last_sequence,
+    COUNT(*) FILTER (WHERE seq_no IS NULL) AS null_sequences
+FROM mr
+GROUP BY cls, match_no
+ORDER BY match_no, first_sequence;
+----
+START 1 1 1 1 0
+UP 1 8708 2 8709 0
+DOWN 1 1 8710 8710 0
+
+# CASE_ID: EXT-INT-016
+# TPCH clause 10: expression partitions, mixed sort directions, and a bounded pattern.
+query TTIIIRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipdate,
+        l_discount,
+        l_tax
+    FROM lineitem
+),
+mr AS (
+    SELECT
+        ship_mode,
+        run_len,
+        first_orderkey,
+        last_orderkey,
+        avg_tax,
+        match_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode, CASE WHEN (l_orderkey % 2) = 0 THEN 'EVEN' ELSE 'ODD' END
+        ORDER BY l_shipdate DESC, l_orderkey DESC, l_linenumber DESC
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            COUNT(A.*) AS run_len,
+            FIRST(A.l_orderkey) AS first_orderkey,
+            LAST(A.l_orderkey) AS last_orderkey,
+            AVG(A.l_tax) AS avg_tax,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+)
+SELECT
+    ship_mode,
+    CASE
+        WHEN (first_orderkey % 2) = 0 THEN 'EVEN'
+        ELSE 'ODD'
+    END AS order_parity,
+    run_len,
+    first_orderkey,
+    last_orderkey,
+    avg_tax,
+    match_no
+FROM mr
+ORDER BY match_no DESC, ship_mode, order_parity, first_orderkey DESC
+LIMIT 20;
+----
+FOB ODD 2 15491 27137 0.025 1041
+FOB ODD 4 59969 58915 0.0475 1040
+FOB ODD 4 46563 54177 0.025 1039
+MAIL EVEN 2 5382 52516 0.055 1039
+FOB ODD 4 48003 37377 0.0425 1038
+MAIL EVEN 3 6278 7042 0.036666 1038
+FOB ODD 4 51269 13157 0.045 1037
+MAIL EVEN 4 21382 54786 0.03 1037
+FOB ODD 4 21537 54307 0.03 1036
+MAIL EVEN 4 39648 20742 0.025 1036
+FOB ODD 4 7973 59489 0.0525 1035
+MAIL EVEN 4 56292 31106 0.04 1035
+FOB ODD 2 34211 16807 0.05 1034
+MAIL EVEN 4 34470 58562 0.04 1034
+FOB ODD 4 13157 56007 0.055 1033
+MAIL EVEN 4 25314 20742 0.045 1033
+FOB ODD 4 11683 42753 0.0325 1032
+MAIL EVEN 4 4998 19332 0.035 1032
+FOB ODD 3 31555 56645 0.04 1031
+MAIL EVEN 2 31622 13444 0.055 1031

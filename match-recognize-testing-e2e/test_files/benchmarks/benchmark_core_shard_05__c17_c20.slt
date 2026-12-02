@@ -1,0 +1,6 @@
+# Core benchmark test shard 05 (types-exprs-nulls)
+
+include core/c17_string_funcs_precompute_min_max.slt.part
+include core/c18_complex_non_fastpath_defines.slt.part
+include core/c19_nullable_keys_ordering_aggs.slt.part
+include core/c20_distinct_agg_measures_varchar_define.slt.part

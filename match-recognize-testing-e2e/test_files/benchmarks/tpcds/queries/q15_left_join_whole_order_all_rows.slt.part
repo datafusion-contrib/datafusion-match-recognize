@@ -1,0 +1,41 @@
+# Q15: LEFT JOIN web_sales/web_returns into whole-order ^ ... $ ALL ROWS PER MATCH
+# CASE_ID: BM-TPCDS-Q15
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-anchors
+# BENCHMARK_TIER: portable
+
+query TIRR
+WITH order_lines AS (
+    SELECT ws.ws_order_number, ws.ws_item_sk, ws.ws_net_paid, wr.wr_return_amt
+    FROM web_sales ws
+    LEFT JOIN web_returns wr
+        ON ws.ws_order_number = wr.wr_order_number
+        AND ws.ws_item_sk = wr.wr_item_sk
+),
+matched_rows AS (
+    SELECT cls, ws_net_paid, wr_return_amt
+    FROM order_lines
+    MATCH_RECOGNIZE (
+        PARTITION BY ws_order_number
+        ORDER BY ws_item_sk
+        MEASURES
+            CLASSIFIER() AS cls
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (^ NO_RET* HAS_RET+ NO_RET* $)
+        DEFINE
+            NO_RET AS wr_return_amt IS NULL,
+            HAS_RET AS wr_return_amt IS NOT NULL
+    )
+)
+SELECT
+    cls,
+    COUNT(*) AS row_cnt,
+    SUM(COALESCE(ws_net_paid, 0)) AS sum_paid,
+    SUM(COALESCE(wr_return_amt, 0)) AS sum_ret
+FROM matched_rows
+GROUP BY cls
+ORDER BY cls
+----
+HAS_RET 26957 62096839.69 35380319.04
+NO_RET 263899 606861714.2 0

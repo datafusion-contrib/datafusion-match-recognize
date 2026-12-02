@@ -1,0 +1,126 @@
+# CASE_ID: RW-PAT-019
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES price AS p
+    ALL ROWS PER MATCH
+    PATTERN (
+        A B C D E F G H I J K L M N O P Q R S T U V W X Y Z AA AB AC AD AE
+      )
+    DEFINE A AS price > 100,
+      B AS price > FIRST (price),
+      C AS price > FIRST (A.price),
+      D AS price > LAST(price),
+      E AS price > A.price,
+      F AS price > LAST(A.price),
+      G AS price > PREV(price),
+      H AS price > PREV(A.price),
+      I AS price > NEXT(price),
+      J AS price > NEXT(A.price),
+      K AS MATCH_NUMBER() <> 42,
+      L AS MATCH_SEQUENCE_NUMBER() <> 73,
+      M AS CLASSIFIER() <> 'A',
+      O AS EXCLUDED(),
+      P AS price > FIRST_VALUE(price),
+      Q AS price > LAST_VALUE(price),
+      R AS price > LAG(price),
+      S AS price > LEAD(price),
+      T AS price > COUNT(*),
+      U AS price > COUNT(A.*),
+      V AS price > SUM(price),
+      W AS price > SUM(A.price),
+      X AS price > AVG(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+      Y AS price > AVG(price) OVER (
+        PARTITION BY
+          company
+        ORDER BY
+          price_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ),
+      Z AS price > PREV(price, 2),
+      AA AS price > PREV(price, 2, 0),
+      AB AS price > NEXT(price, 2),
+      AC AS price > NEXT(price, 1, 100),
+      AD AS price > PREV(A.price, 2),
+      AE AS price > NEXT(A.price, 2)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B C D E F G H I J K L M N O P Q R S T U V W X Y Z AA AB AC AD AE
+SYMBOLS
+  A
+  AA
+  AB
+  AC
+  AD
+  AE
+  B
+  C
+  D
+  E
+  F
+  G
+  H
+  I
+  J
+  K
+  L
+  M
+  N
+  O
+  P
+  Q
+  R
+  S
+  T
+  U
+  V
+  W
+  X
+  Y
+  Z
+MEASURES
+  p := price
+DEFINE
+  A := price > 100
+  B := (price > FIRST(price))
+  C := (price > FIRST(A.price))
+  D := (price > LAST(price))
+  E := (price > A.price)
+  F := (price > LAST(A.price))
+  G := (price > PREV(price))
+  H := (price > PREV(A.price))
+  I := (price > NEXT(price))
+  J := (price > NEXT(A.price))
+  K := (MATCH_NUMBER() != 42)
+  L := (MATCH_SEQUENCE_NUMBER() != 73)
+  M := (CLASSIFIER() != 'A')
+  O := EXCLUDED()
+  P := (price > FIRST_VALUE(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+  Q := (price > LAST_VALUE(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+  R := (price > LAG(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+  S := (price > LEAD(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+  T := (price > COUNT(1))
+  U := (price > COUNT(A.*))
+  V := (price > SUM(price))
+  W := (price > SUM(A.price))
+  X := (price > AVG(price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+  Y := (price > AVG(price) OVER (PARTITION BY company ORDER BY price_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+  Z := (price > PREV(price, 2))
+  AA := (price > PREV(price, 2, 0))
+  AB := (price > NEXT(price, 2))
+  AC := (price > NEXT(price, 1, 100))
+  AD := (price > PREV(A.price, 2))
+  AE := (price > NEXT(A.price, 2))

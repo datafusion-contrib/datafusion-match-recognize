@@ -1,0 +1,44 @@
+# C21: Ultra-tiny four-row order partitions with stateful running AVG and ALL ROWS PER MATCH
+# CASE_ID: BM-CORE-C21
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: scale-skew-stress
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_orderkey; l_linenumber ASC
+
+query TIRR
+WITH l AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        CAST(l_discount AS DOUBLE) AS disc,
+        CAST(l_extendedprice AS DOUBLE) AS price
+    FROM lineitem
+),
+matched_rows AS (
+    SELECT cls, price, running_avg
+    FROM l
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            AVG(B.price) AS running_avg
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A B+)
+        DEFINE
+            A AS disc <= 0.02,
+            B AS price >= AVG(B.price)
+    )
+)
+SELECT
+    cls,
+    COUNT(*) AS row_cnt,
+    ROUND(SUM(price), 2) AS sum_price,
+    ROUND(SUM(COALESCE(running_avg, 0.0)), 2) AS sum_avg
+FROM matched_rows
+GROUP BY cls
+ORDER BY cls
+----
+A 9539 333712408.99 0
+B 14588 589485039.73 522336291.87

@@ -1,0 +1,168 @@
+# Terminal-empty records keep Trino goldens; native cases derive their SQL.
+# CASE_ID: TCX-RPM-003
+
+# Test COUNT(*) consistency across different match scenarios
+
+# Test 1: COUNT(*) with empty optional pattern (zero-length match)
+# Pattern (B+)? where B never matches - should produce empty match
+skipif DataFusion
+skipif substrait
+query IIIRI
+SELECT l_orderkey, l_linenumber, cnt, min_qty, cnt_b
+FROM lineitem
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey, l_linenumber
+  ORDER BY l_linestatus ASC
+  MEASURES
+    COUNT(*) AS cnt,
+    MIN(l_quantity) AS min_qty,
+    COUNT(B.l_orderkey) AS cnt_b
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN ((B+)?)
+  DEFINE
+    B AS NEXT(l_linestatus, 3) != 'O'
+)
+ORDER BY l_orderkey DESC, l_linenumber DESC
+LIMIT 5
+----
+60000 6 0 NULL 0
+60000 5 0 NULL 0
+60000 4 0 NULL 0
+60000 3 0 NULL 0
+60000 2 0 NULL 0
+
+# Test 2: COUNT(*) with non-empty match
+# CASE_ID: TCX-RPM-REGRESSIONS-002
+
+query IIR
+WITH filtered AS (
+  SELECT * FROM lineitem WHERE l_orderkey IN (1, 2, 3)
+)
+SELECT l_orderkey, cnt, min_qty
+FROM filtered
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey
+  ORDER BY l_linenumber ASC
+  MEASURES
+    COUNT(*) AS cnt,
+    MIN(l_quantity) AS min_qty
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN (A+)
+  DEFINE
+    A AS l_quantity > 0
+)
+ORDER BY l_orderkey, cnt DESC, min_qty
+----
+1 6 8
+1 5 8
+1 4 8
+1 3 24
+1 2 24
+1 1 32
+2 1 38
+3 6 2
+3 5 2
+3 4 2
+3 3 2
+3 2 26
+3 1 26
+
+# Test 3: COUNT(*) in ALL ROWS PER MATCH mode with empty matches
+# CASE_ID: TCX-RPM-REGRESSIONS-003
+
+query IIIRI
+WITH filtered AS (
+  SELECT * FROM lineitem WHERE l_orderkey = 60000
+)
+SELECT l_orderkey, l_linenumber, cnt, min_qty, cnt_b
+FROM filtered
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey
+  ORDER BY l_linenumber ASC
+  MEASURES
+    COUNT(*) AS cnt,
+    MIN(l_quantity) AS min_qty,
+    COUNT(B.l_orderkey) AS cnt_b
+  ALL ROWS PER MATCH SHOW EMPTY MATCHES
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN ((B+)?)
+  DEFINE
+    B AS NEXT(l_linestatus, 3) != 'O'
+)
+ORDER BY l_linenumber
+LIMIT 5
+----
+60000 1 0 NULL 0
+60000 2 0 NULL 0
+60000 3 0 NULL 0
+60000 4 0 NULL 0
+60000 5 0 NULL 0
+
+# Test 4: COUNT(*) vs COUNT(column) on empty matches
+# CASE_ID: TCX-RPM-REGRESSIONS-004
+
+skipif DataFusion
+skipif substrait
+query IIIIII
+SELECT l_orderkey, l_linenumber, cnt_star, cnt_qty, cnt_b_order, cnt_b_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey, l_linenumber
+  ORDER BY l_linestatus ASC
+  MEASURES
+    COUNT(*) AS cnt_star,
+    COUNT(l_quantity) AS cnt_qty,
+    COUNT(B.l_orderkey) AS cnt_b_order,
+    COUNT(B.l_quantity) AS cnt_b_qty
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN ((B+)?)
+  DEFINE
+    B AS NEXT(l_linestatus, 3) != 'O'
+)
+ORDER BY l_orderkey DESC, l_linenumber DESC
+LIMIT 5
+----
+60000 6 0 0 0 0
+60000 5 0 0 0 0
+60000 4 0 0 0 0
+60000 3 0 0 0 0
+60000 2 0 0 0 0
+
+# Test 5: COUNT(*) with D* pattern (zero or more)
+# CASE_ID: TCX-RPM-REGRESSIONS-005
+
+skipif DataFusion
+skipif substrait
+query IIR
+WITH filtered AS (
+  SELECT * FROM lineitem WHERE l_orderkey IN (60000, 59975, 59974)
+)
+SELECT l_orderkey, cnt, min_qty
+FROM filtered
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey
+  ORDER BY l_linestatus ASC
+  MEASURES
+    COUNT(*) AS cnt,
+    MIN(l_quantity) AS min_qty
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN (D*)
+  DEFINE
+    D AS l_returnflag = 'F'
+)
+ORDER BY l_orderkey DESC
+----
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+60000 0 NULL
+59975 0 NULL
+59975 0 NULL
+59974 0 NULL
+59974 0 NULL

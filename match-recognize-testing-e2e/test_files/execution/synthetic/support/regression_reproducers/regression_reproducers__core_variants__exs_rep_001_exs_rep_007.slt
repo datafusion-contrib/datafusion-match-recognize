@@ -1,0 +1,238 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A/B/C runs with missing, repeated, and NULL-valued B rows.
+statement ok
+CREATE TABLE synthetic_regression_reproducers_core_v2 (
+    grp INT,
+    ord INT,
+    evt VARCHAR,
+    val INT
+);
+
+statement ok
+INSERT INTO synthetic_regression_reproducers_core_v2 VALUES
+    (1, 1, 'A', 10),
+    (1, 2, 'B', 12),
+    (1, 3, 'C', 13),
+    (1, 4, 'A', 9),
+    (1, 5, 'B', 8),
+    (1, 6, 'C', 7),
+    (1, 7, 'A', 11),
+    (1, 8, 'B', 11),
+    (1, 9, 'C', 12),
+    (1, 10, 'X', 0),
+    (2, 1, 'A', 20),
+    (2, 2, 'B', 22),
+    (2, 3, 'B', 23),
+    (2, 4, 'C', 24),
+    (2, 5, 'A', 19),
+    (2, 6, 'B', NULL),
+    (2, 7, 'C', 21),
+    (2, 8, 'A', 18),
+    (2, 9, 'B', 17),
+    (2, 10, 'C', 16),
+    (3, 1, 'A', 30),
+    (3, 2, 'C', 31),
+    (3, 3, 'A', 32),
+    (3, 4, 'B', 33),
+    (3, 5, 'C', 34);
+
+# CASE_ID: EXS-REP-001
+# Partitioned A B+ C produces one summary row for each match.
+query IIII
+SELECT
+    grp,
+    match_no,
+    start_ord,
+    end_ord
+FROM (
+    SELECT
+        grp,
+        match_no,
+        start_ord,
+        end_ord
+    FROM synthetic_regression_reproducers_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY grp
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS evt = 'A',
+            B AS evt = 'B',
+            C AS evt = 'C'
+    )
+) q
+ORDER BY grp, match_no;
+----
+1 1 1 3
+1 2 4 6
+1 3 7 9
+2 1 1 4
+2 2 5 7
+2 3 8 10
+3 1 3 5
+
+# CASE_ID: EXS-REP-002
+# One summary row per A run.
+query III
+SELECT
+    grp,
+    match_no,
+    a_rows
+FROM (
+    SELECT
+        grp,
+        match_no,
+        a_rows
+    FROM synthetic_regression_reproducers_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY grp
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(A.*) AS a_rows
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS evt = 'A'
+    )
+) q
+ORDER BY grp, match_no;
+----
+1 1 1
+1 2 1
+1 3 1
+2 1 1
+2 2 1
+2 3 1
+3 1 1
+3 2 1
+
+# CASE_ID: EXS-REP-005
+# SKIP TO NEXT ROW finds overlapping A B C matches starting at ord 1 and 2 in group 2.
+# Shared rows have a classifier and sequence number for each match.
+query ITII
+SELECT
+    ord,
+    cls,
+    match_no,
+    seq_no
+FROM (
+    SELECT
+        ord,
+        cls,
+        match_no,
+        seq_no
+    FROM synthetic_regression_reproducers_core_v2
+    MATCH_RECOGNIZE (
+        ORDER BY grp, ord
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B C)
+        DEFINE
+            A AS evt = 'A' OR (grp = 2 AND ord = 2),
+            B AS evt = 'B',
+            C AS evt = 'C' OR (grp = 2 AND ord = 3)
+    )
+) q
+ORDER BY match_no, seq_no, ord;
+----
+1 A 1 1
+2 B 1 2
+3 C 1 3
+4 A 2 1
+5 B 2 2
+6 C 2 3
+7 A 3 1
+8 B 3 2
+9 C 3 3
+1 A 4 1
+2 B 4 2
+3 C 4 3
+2 A 5 1
+3 B 5 2
+4 C 5 3
+5 A 6 1
+6 B 6 2
+7 C 6 3
+8 A 7 1
+9 B 7 2
+10 C 7 3
+3 A 8 1
+4 B 8 2
+5 C 8 3
+
+# CASE_ID: EXS-REP-006
+# Without PARTITION BY, the start anchor allows a match only at the first input row.
+query III
+SELECT
+    match_no,
+    start_ord,
+    run_len
+FROM synthetic_regression_reproducers_core_v2
+MATCH_RECOGNIZE (
+    ORDER BY grp, ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (^ A B+)
+    DEFINE
+        A AS evt = 'A',
+        B AS evt IN ('B', 'C')
+)
+ORDER BY match_no;
+----
+1 1 3
+
+# CASE_ID: EXS-REP-007
+# The left alternative wins when both alternatives can match.
+query III
+SELECT
+    grp,
+    match_no,
+    run_len
+FROM synthetic_regression_reproducers_core_v2
+MATCH_RECOGNIZE (
+    PARTITION BY grp
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN ((A B) | (A B C))
+    DEFINE
+        A AS evt = 'A',
+        B AS evt = 'B',
+        C AS evt = 'C'
+)
+ORDER BY grp, match_no;
+----
+1 1 2
+1 2 2
+1 3 2
+2 1 2
+2 2 2
+2 3 2
+3 1 2

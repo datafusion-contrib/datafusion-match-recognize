@@ -1,0 +1,263 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-RPM-001
+# TPCH clause 06: ONE ROW PER MATCH over a full lineitem scan.
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    start_line,
+    run_len,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(A.l_linenumber) AS start_line,
+        COUNT(A.*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A{2,4})
+    DEFINE
+        A AS l_discount >= 0.04
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+REG AIR 59973 3 2 1525
+REG AIR 59942 5 4 1524
+REG AIR 59875 1 3 1523
+REG AIR 59782 4 4 1522
+REG AIR 59780 2 2 1521
+RAIL 59943 2 2 1520
+REG AIR 59749 3 2 1520
+RAIL 59909 7 3 1519
+REG AIR 59714 6 4 1519
+RAIL 59904 1 4 1518
+REG AIR 59685 3 2 1518
+RAIL 59877 1 4 1517
+REG AIR 59680 1 3 1517
+RAIL 59840 2 4 1516
+REG AIR 59618 5 4 1516
+RAIL 59811 1 2 1515
+REG AIR 59584 7 2 1515
+RAIL 59779 7 3 1514
+REG AIR 59555 7 4 1514
+MAIL 59843 5 2 1513
+
+# CASE_ID: EXT-RPM-002
+# TPCH clause 06: ALL ROWS PER MATCH SHOW EMPTY MATCHES.
+query TIITII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    l_shipmode AS ship_mode,
+    l_orderkey AS orderkey,
+    l_linenumber AS line_no,
+    cls,
+    match_no,
+    seq_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE
+        A AS l_discount >= 0.08
+)
+ORDER BY match_no DESC, ship_mode, COALESCE(seq_no, -1), orderkey, line_no
+LIMIT 30;
+----
+TRUCK NULL NULL NULL 8080 1
+TRUCK 60000 6 NULL 8079 1
+TRUCK 60000 5 NULL 8078 1
+TRUCK 59973 5 NULL 8077 1
+TRUCK 59973 4 NULL 8076 1
+TRUCK 59973 2 NULL 8075 1
+TRUCK 59973 1 NULL 8074 1
+TRUCK 59972 2 NULL 8073 1
+TRUCK 59971 7 A 8072 1
+TRUCK 59971 5 NULL 8071 1
+TRUCK 59971 1 NULL 8070 1
+TRUCK 59969 7 A 8069 1
+TRUCK 59968 1 NULL 8068 1
+TRUCK 59939 2 NULL 8067 1
+TRUCK 59938 3 NULL 8066 1
+TRUCK 59938 1 NULL 8065 1
+TRUCK 59937 1 A 8064 1
+TRUCK 59909 4 NULL 8063 1
+TRUCK 59906 6 NULL 8062 1
+TRUCK 59906 1 A 8061 1
+TRUCK 59876 2 NULL 8060 1
+TRUCK 59875 5 NULL 8059 1
+TRUCK 59875 4 NULL 8058 1
+TRUCK 59873 5 NULL 8057 1
+TRUCK 59873 4 NULL 8056 1
+TRUCK 59846 1 NULL 8055 1
+TRUCK 59845 7 NULL 8054 1
+TRUCK 59845 3 NULL 8053 1
+TRUCK 59843 1 NULL 8052 1
+TRUCK 59842 1 NULL 8051 1
+
+# CASE_ID: EXT-RPM-003
+# TPCH clause 06: ALL ROWS PER MATCH OMIT EMPTY MATCHES.
+query TIITII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    l_shipmode AS ship_mode,
+    l_orderkey AS orderkey,
+    l_linenumber AS line_no,
+    cls,
+    match_no,
+    seq_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE
+        A AS l_discount >= 0.08
+)
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+----
+TRUCK 59971 7 A 8072 1
+TRUCK 59969 7 A 8069 1
+TRUCK 59937 1 A 8064 1
+TRUCK 59906 1 A 8061 1
+TRUCK 59815 5 A 8047 1
+TRUCK 59812 4 A 8044 1
+FOB 59970 1 A 8038 1
+FOB 59943 1 A 8036 1
+FOB 59969 1 A 8036 2
+TRUCK 59744 3 A 8036 1
+TRUCK 59713 5 A 8033 1
+TRUCK 59715 2 A 8033 2
+TRUCK 59715 4 A 8033 3
+TRUCK 59683 4 A 8024 1
+FOB 59874 3 A 8021 1
+FOB 59875 7 A 8021 2
+TRUCK 59620 1 A 8021 1
+TRUCK 59622 3 A 8021 2
+TRUCK 59622 4 A 8021 3
+TRUCK 59623 4 A 8021 4
+TRUCK 59590 2 A 8019 1
+TRUCK 59617 2 A 8019 2
+FOB 59847 2 A 8018 1
+FOB 59840 1 A 8016 1
+TRUCK 59557 2 A 8016 1
+TRUCK 59558 1 A 8016 2
+TRUCK 59527 6 A 8011 1
+TRUCK 59521 2 A 8008 1
+TRUCK 59522 2 A 8008 2
+FOB 59776 3 A 8006 1
+
+# CASE_ID: EXT-RPM-004
+# TPCH clause 06: ALL ROWS PER MATCH WITH UNMATCHED ROWS.
+query TIITII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    l_shipmode AS ship_mode,
+    l_orderkey AS orderkey,
+    l_linenumber AS line_no,
+    cls,
+    match_no,
+    seq_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (A+)
+    DEFINE
+        A AS l_discount >= 0.08
+)
+ORDER BY COALESCE(match_no, -1) ASC, ship_mode, COALESCE(seq_no, -1), orderkey, line_no
+LIMIT 30;
+----
+AIR 3 1 NULL NULL NULL
+AIR 5 1 NULL NULL NULL
+AIR 32 2 NULL NULL NULL
+AIR 32 5 NULL NULL NULL
+AIR 33 3 NULL NULL NULL
+AIR 39 3 NULL NULL NULL
+AIR 39 6 NULL NULL NULL
+AIR 66 2 NULL NULL NULL
+AIR 70 2 NULL NULL NULL
+AIR 98 3 NULL NULL NULL
+AIR 101 2 NULL NULL NULL
+AIR 130 2 NULL NULL NULL
+AIR 164 2 NULL NULL NULL
+AIR 164 3 NULL NULL NULL
+AIR 192 1 NULL NULL NULL
+AIR 194 1 NULL NULL NULL
+AIR 197 1 NULL NULL NULL
+AIR 224 5 NULL NULL NULL
+AIR 231 1 NULL NULL NULL
+AIR 261 6 NULL NULL NULL
+AIR 288 1 NULL NULL NULL
+AIR 290 4 NULL NULL NULL
+AIR 294 1 NULL NULL NULL
+AIR 295 2 NULL NULL NULL
+AIR 320 2 NULL NULL NULL
+AIR 322 4 NULL NULL NULL
+AIR 326 3 NULL NULL NULL
+AIR 353 1 NULL NULL NULL
+AIR 354 2 NULL NULL NULL
+AIR 354 6 NULL NULL NULL

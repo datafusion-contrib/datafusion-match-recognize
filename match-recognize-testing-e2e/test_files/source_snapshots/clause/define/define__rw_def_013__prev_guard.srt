@@ -1,0 +1,35 @@
+# CASE_ID: RW-DEF-013
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES A.price AS first_price
+    ONE ROW PER MATCH
+    PATTERN (A B +)
+    DEFINE A AS price >= 90,
+      B AS PREV(B.price, 1, NULL) IS NULL
+      OR price >= PREV(B.price, 1, NULL)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+
+SYMBOLS
+  A
+  B
+MEASURES
+  first_price := A.price
+DEFINE
+  A := price >= 90
+  B := (PREV(B.price, 1, NULL) IS NULL OR (price >= PREV(B.price, 1, NULL)))

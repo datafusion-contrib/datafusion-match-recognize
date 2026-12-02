@@ -1,0 +1,45 @@
+# C33: Running ALL ROWS string FIRST/LAST/MIN and DATE MIN/MAX across long runs
+# CASE_ID: BM-CORE-C33
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: streaming-and-unmatched
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query TITTTDD
+WITH matched_rows AS (
+    SELECT cls, first_mode, last_flag, min_mode, min_ship, max_rcpt
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            FIRST(l_shipmode) AS first_mode,
+            LAST(l_returnflag) AS last_flag,
+            MIN(l_shipmode) AS min_mode,
+            MIN(l_shipdate) AS min_ship,
+            MAX(l_receiptdate) AS max_rcpt
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (OPEN_R MID_R{2,8} CLOSE_R)
+        DEFINE
+            OPEN_R AS l_quantity <= 18,
+            MID_R AS l_quantity > 18 AND l_quantity <= 40,
+            CLOSE_R AS l_quantity > 40
+    )
+)
+SELECT
+    cls,
+    COUNT(*) AS row_cnt,
+    MIN(first_mode) AS g_min_first_mode,
+    MAX(last_flag) AS g_max_last_flag,
+    MAX(min_mode) AS g_max_min_mode,
+    MIN(min_ship) AS g_min_ship,
+    MAX(max_rcpt) AS g_max_rcpt
+FROM matched_rows
+GROUP BY cls
+ORDER BY cls
+----
+CLOSE_R 1458 AIR R SHIP 1992-01-28 1998-11-30
+MID_R 3945 AIR R TRUCK 1992-01-28 1998-11-19
+OPEN_R 1458 AIR R TRUCK 1992-01-28 1998-11-07

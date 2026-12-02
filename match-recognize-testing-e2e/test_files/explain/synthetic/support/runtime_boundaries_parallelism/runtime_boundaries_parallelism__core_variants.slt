@@ -1,0 +1,105 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The rows cross partition and batch boundaries and also support an unpartitioned scan.
+statement ok
+CREATE TABLE synthetic_runtime_boundaries_core_v2 (
+    stream_id INT,
+    ord INT,
+    stage VARCHAR,
+    load INT
+);
+
+statement ok
+INSERT INTO synthetic_runtime_boundaries_core_v2 VALUES
+    (1, 1, 'A', 10),
+    (1, 2, 'B', 12),
+    (1, 3, 'B', 14),
+    (1, 4, 'C', 15),
+    (1, 5, 'A', 9),
+    (1, 6, 'B', 11),
+    (1, 7, 'C', 12),
+    (1, 8, 'A', 13),
+    (1, 9, 'B', 15),
+    (1, 10, 'C', 16),
+    (1, 11, 'D', 5),
+    (2, 1, 'A', 20),
+    (2, 2, 'B', 22),
+    (2, 3, 'C', 23),
+    (2, 4, 'A', 19),
+    (2, 5, 'B', 18),
+    (2, 6, 'B', 21),
+    (2, 7, 'C', 24),
+    (2, 8, 'D', 17),
+    (2, 9, 'A', 25),
+    (2, 10, 'B', 27),
+    (2, 11, 'C', 29),
+    (3, 1, 'A', 30),
+    (3, 2, 'B', 31),
+    (3, 3, 'C', 32),
+    (3, 4, 'A', 28),
+    (3, 5, 'B', 29),
+    (3, 6, 'C', 30),
+    (3, 7, 'D', 26);
+
+# CASE_ID: XPS-RUN-001
+# QUERY_FROM_CASE: EXS-RUN-001
+# QUERY_FROM_FILE: execution/synthetic/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt
+# Explain core case 1: partitioned A B+ C matches with per-stream state.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: q.stream_id ASC NULLS LAST, q.match_no ASC NULLS LAST
+02)--SubqueryAlias: q
+03)----Projection: synthetic_runtime_boundaries_core_v2.stream_id, __mr_match_number AS match_no, __mr_count_summary_0 AS start_ord, __mr_count_summary_1 AS end_ord
+04)------MatchRecognize: partition_by=[synthetic_runtime_boundaries_core_v2.stream_id] order_by=[synthetic_runtime_boundaries_core_v2.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_runtime_boundaries_core_v2.stage = Utf8("A"), B: synthetic_runtime_boundaries_core_v2.stage = Utf8("B"), C: synthetic_runtime_boundaries_core_v2.stage = Utf8("C")] selected_summaries=[__mr_count_summary_0: first_value(synthetic_runtime_boundaries_core_v2.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: first_value(synthetic_runtime_boundaries_core_v2.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_c) ORDER BY [__mr_match_sequence_number ASC NULLS LAST]] output={passthrough_columns=[synthetic_runtime_boundaries_core_v2.stream_id], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?]]}
+05)--------Projection: synthetic_runtime_boundaries_core_v2.stream_id, synthetic_runtime_boundaries_core_v2.ord, synthetic_runtime_boundaries_core_v2.stage = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_runtime_boundaries_core_v2.stage = Utf8View("B") IS TRUE AS __mr_symbol_b, synthetic_runtime_boundaries_core_v2.stage = Utf8View("C") IS TRUE AS __mr_symbol_c
+06)----------TableScan: synthetic_runtime_boundaries_core_v2 projection=[stream_id, ord, stage]
+physical_plan
+01)ProjectionExec: expr=[stream_id@0 as stream_id, __mr_match_number@1 as match_no, __mr_count_summary_0@2 as start_ord, __mr_count_summary_1@3 as end_ord]
+02)--MatchRecognizePatternExec: pattern=[A B++ C], input_mode=HashGrouped, defines=[A: Static, B: Static, C: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.ord):DirectEdge, __mr_count_summary_1=FIRST(C.ord):DirectEdge] output={passthrough_columns=[stream_id], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?]]}
+03)----HashGroupedOrderExec: partition=[stream_id@0], order=[ord@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x7, rows>=3]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET match_recognize.scheduler.parallel_no_partition_min_rows_per_task = 4;
+
+# CASE_ID: XPS-RUN-010
+# QUERY_FROM_CASE: EXS-RUN-010
+# QUERY_FROM_FILE: execution/synthetic/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt
+# A bounded global pattern snapshots the physical Halo pipeline.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: match_no ASC NULLS LAST
+02)--Projection: __mr_match_number AS match_no, __mr_count_summary_0 AS b_rows
+03)----MatchRecognize: order_by=[synthetic_runtime_boundaries_core_v2.stream_id ASC NULLS LAST, synthetic_runtime_boundaries_core_v2.ord ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[B{2,3}] symbols=[B] rows_per_match=[ONE ROW PER MATCH] defines=[B: synthetic_runtime_boundaries_core_v2.stage = Utf8("B")] selected_summaries=[__mr_count_summary_0: count(Int64(1)) FILTER (WHERE __mr_classifier_b)] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64]]}
+04)------Projection: synthetic_runtime_boundaries_core_v2.stream_id, synthetic_runtime_boundaries_core_v2.ord, synthetic_runtime_boundaries_core_v2.stage = Utf8View("B") IS TRUE AS __mr_symbol_b
+05)--------TableScan: synthetic_runtime_boundaries_core_v2 projection=[stream_id, ord, stage]
+physical_plan
+01)ProjectionExec: expr=[__mr_match_number@0 as match_no, __mr_count_summary_0@1 as b_rows]
+02)--SortExec: expr=[__mr_match_number@0 ASC NULLS LAST], preserve_partitioning=[false]
+03)----HaloFinalizeExec: renumber_match_number=true
+04)------SortPreservingMergeExec: [__mr_halo_chunk_id@0 ASC NULLS LAST]
+05)--------MatchRecognizeBufferExec: capacity=268435456, memory=headroom-bounded
+06)----------MatchRecognizePatternExec: pattern=[B{2,3}], defines=[B: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=COUNT(B.*):DirectCount] output={passthrough_columns=[__mr_halo_chunk_id], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64]]}
+07)------------RepartitionExec: partitioning=Hash([__mr_halo_chunk_id@5], 4), input_partitions=1, maintains_sort_order=true
+08)--------------HaloChunkExec: core_rows=4, halo_rows=2
+09)----------------SortExec: expr=[stream_id@0 ASC NULLS LAST, ord@1 ASC NULLS LAST], preserve_partitioning=[false]
+10)------------------ProjectionExec: expr=[stream_id@0 as stream_id, ord@1 as ord, false as __mr_symbol_b, stage@2 as stage, NULL as __mr_packed_eligible]
+11)--------------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET match_recognize.scheduler.parallel_no_partition_min_rows_per_task = 65536;

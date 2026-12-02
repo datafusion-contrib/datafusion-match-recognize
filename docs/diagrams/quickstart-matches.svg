@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="quickstart-matches" width="1578" height="997" viewBox="0 0 1578 997" role="img" aria-labelledby="quickstart-matches-title quickstart-matches-desc">
+  <title id="quickstart-matches-title">Three matches in the complete quickstart</title>
+  <desc id="quickstart-matches-desc">PATTERN (DOWN+ UP+) matches timestamps 2–5, 6–7, and 8–9 in nine prices. The result rows (match_no, start_ts, bottom_ts, end_ts) are (1, 2, 3, 5), (2, 6, 6, 7), and (3, 8, 8, 9). Timestamp 1 is context. Right-pointing arrows follow input order; DOWN falls from the preceding price and UP rises from it.</desc>
+  <defs>
+    <style>
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #e6edf7;
+          --canvas: #151b26;
+          --blue-line: #6daff5;
+          --amber-line: #ffc56d;
+          --context-fill: #526781;
+          --context-line: #b9c7da;
+          --blue-point: #8ac4ff;
+          --blue-outline: #b3d9ff;
+          --amber-point: #ffdda7;
+          --amber-outline: #ffc56d;
+          --blue-fill: #203957;
+          --amber-fill: #49371e;
+          --muted-line: #526781;
+        }
+      }
+      #quickstart-matches text { font-family: 'DejaVu Sans Mono', monospace; fill: var(--ink, #103553); }
+      #quickstart-matches .number { font-size: 29px; font-weight: 700; text-anchor: middle; }
+      #quickstart-matches .label { font-size: 28px; text-anchor: middle; }
+      #quickstart-matches .symbol { font-size: 28px; font-weight: 700; text-anchor: middle; }
+    </style>
+  </defs>
+  <rect width="1578" height="997" fill="var(--canvas, white)"/>
+  <text x="42" y="69" font-size="50" font-weight="700">PATTERN (DOWN+ UP+)</text>
+  <g fill="none" stroke-width="4.5" stroke-linejoin="round">
+    <path d="M104 160 L277 358 L446 406" stroke="var(--blue-line, #679fcc)"/>
+    <path d="M446 406 L619 324 L791 255" stroke="var(--amber-line, #d48b22)"/>
+    <path d="M791 255 L962 299" stroke="var(--blue-line, #679fcc)"/>
+    <path d="M962 299 L1135 226" stroke="var(--amber-line, #d48b22)"/>
+    <path d="M1135 226 L1305 316" stroke="var(--blue-line, #679fcc)"/>
+    <path d="M1305 316 L1481 197" stroke="var(--amber-line, #d48b22)"/>
+  </g>
+  <!-- Arrowheads follow input order: each row falls or rises from the preceding row. -->
+  <g fill="none" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M187.67 272.48 L207.80 278.80 L204.24 258.01" stroke="var(--blue-line, #679fcc)"/>
+    <path d="M358.08 392.46 L378.40 386.80 L364.09 371.30" stroke="var(--blue-line, #679fcc)"/>
+    <path d="M538.25 374.45 L549.80 356.80 L528.82 354.57" stroke="var(--amber-line, #d48b22)"/>
+    <path d="M709.59 299.51 L722.20 282.60 L701.40 279.09" stroke="var(--amber-line, #d48b22)"/>
+    <path d="M873.43 287.57 L893.60 281.40 L878.91 266.26" stroke="var(--blue-line, #679fcc)"/>
+    <path d="M1053.49 272.33 L1065.80 255.20 L1044.94 252.06" stroke="var(--amber-line, #d48b22)"/>
+    <path d="M1215.95 281.30 L1237.00 280.00 L1226.24 261.86" stroke="var(--blue-line, #679fcc)"/>
+    <path d="M1401.85 263.79 L1410.60 244.60 L1389.53 245.57" stroke="var(--amber-line, #d48b22)"/>
+  </g>
+  <g stroke-width="3">
+    <circle cx="104" cy="160" r="15" fill="var(--context-fill, #e3eaf0)" stroke="var(--context-line, #687c8e)"/>
+    <g fill="var(--blue-point, #94d2f8)" stroke="var(--blue-outline, #4a90bc)">
+      <circle cx="277" cy="358" r="15"/><circle cx="446" cy="406" r="15"/><circle cx="962" cy="299" r="15"/><circle cx="1305" cy="316" r="15"/>
+    </g>
+    <g fill="var(--amber-point, #ffe5ac)" stroke="var(--amber-outline, #9a651b)">
+      <circle cx="619" cy="324" r="15"/><circle cx="791" cy="255" r="15"/><circle cx="1135" cy="226" r="15"/><circle cx="1481" cy="197" r="15"/>
+    </g>
+  </g>
+  <g class="number">
+    <text x="104" y="127">120</text><text x="277" y="330">95</text><text x="446" y="379">90</text><text x="619" y="298">98</text><text x="791" y="226">105</text><text x="962" y="271">101</text><text x="1135" y="198">108</text><text x="1305" y="288">99</text><text x="1481" y="169">111</text>
+  </g>
+  <text x="18" y="481" font-size="28">ts</text>
+  <g class="number">
+    <text x="104" y="481">1</text><text x="277" y="481">2</text><text x="446" y="481">3</text><text x="619" y="481">4</text><text x="791" y="481">5</text><text x="962" y="481">6</text><text x="1135" y="481">7</text><text x="1305" y="481">8</text><text x="1481" y="481">9</text>
+  </g>
+  <g fill="var(--blue-fill, #e5f3fe)">
+    <rect x="206" y="497" width="141" height="55" rx="8"/><rect x="377" y="497" width="141" height="55" rx="8"/><rect x="892" y="497" width="141" height="55" rx="8"/><rect x="1235" y="497" width="142" height="55" rx="8"/>
+  </g>
+  <g fill="var(--amber-fill, #fff1db)">
+    <rect x="549" y="497" width="141" height="55" rx="8"/><rect x="720" y="497" width="141" height="55" rx="8"/><rect x="1064" y="497" width="142" height="55" rx="8"/><rect x="1409" y="497" width="141" height="55" rx="8"/>
+  </g>
+  <text class="label" x="106" y="535">Context</text>
+  <g class="symbol">
+    <text x="277" y="537">↘ DOWN</text><text x="446" y="537">↘ DOWN</text><text x="619" y="537">↗ UP</text><text x="791" y="537">↗ UP</text><text x="962" y="537">↘ DOWN</text><text x="1135" y="537">↗ UP</text><text x="1305" y="537">↘ DOWN</text><text x="1481" y="537">↗ UP</text>
+  </g>
+  <g fill="none" stroke="var(--amber-line, #d48b22)" stroke-width="4.5">
+    <path d="M253 566 V586 H806 V566"/><path d="M927 566 V586 H1158 V566"/><path d="M1268 566 V586 H1508 V566"/>
+  </g>
+  <g class="label">
+    <text x="524" y="630">Match 1</text><text x="1040" y="630">Match 2</text><text x="1389" y="630">Match 3</text>
+  </g>
+  <text x="42" y="727" font-size="37" font-weight="700">Results</text>
+  <g stroke="var(--muted-line, #cbdbe6)" stroke-width="1.8">
+    <path d="M42 746 H1537"/><path d="M42 805 H1537"/><path d="M42 857 H1537"/><path d="M42 911 H1537"/><path d="M42 967 H1537"/>
+  </g>
+  <g text-anchor="middle" font-size="31" font-weight="700">
+    <text x="128" y="787">match_no</text><text x="480" y="787">start_ts</text><text x="913" y="787">bottom_ts</text><text x="1277" y="787">end_ts</text>
+  </g>
+  <g text-anchor="middle" font-size="31">
+    <text x="120" y="842">1</text><text x="472" y="842">2</text><text x="910" y="842">3</text><text x="1277" y="842">5</text>
+    <text x="120" y="895">2</text><text x="472" y="895">6</text><text x="910" y="895">6</text><text x="1277" y="895">7</text>
+    <text x="120" y="949">3</text><text x="472" y="949">8</text><text x="910" y="949">8</text><text x="1277" y="949">9</text>
+  </g>
+</svg>

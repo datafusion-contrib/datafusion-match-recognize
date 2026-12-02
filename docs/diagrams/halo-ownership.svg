@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1604" height="980" viewBox="0 0 1604 980" role="img" aria-labelledby="title description">
+  <title id="title">Shared rows, distinct match starts</title>
+  <desc id="description">Six input rows form three chunks with two core rows and one forward halo row. Chunk 0 has core rows 1–2 and halo row 3. Chunk 1 has core rows 3–4 and halo row 5. Chunk 2 has core rows 5–6. Match 2–3 belongs to chunk 0; match 5–6 belongs to chunk 2. Core rows may start a match, while halo rows provide completion only.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #151b26;
+        --ink: #e6edf7;
+        --line: #8497b0;
+        --blue-fill: #203957;
+        --panel: #1d293b;
+        --teal-fill: #173c43;
+        --teal-line: #47bdb5;
+        --violet-fill: #342947;
+        --violet-line: #b18ae5;
+        --teal-text: #80dfd7;
+        --violet-text: #d2b3ff;
+      }
+    }
+  </style>
+  <rect width="1604" height="980" fill="var(--canvas, #fff)"/>
+  <g font-family="DejaVu Sans, Arial, sans-serif" fill="var(--ink, #071b40)">
+    <text x="36" y="91" font-size="76" font-weight="700">Shared rows, distinct match starts</text>
+    <g stroke="var(--line, #22456d)" stroke-width="1.3">
+      <g fill="var(--blue-fill, #e8f3fd)"><rect x="37" y="142" width="250" height="81" rx="3"/><rect x="293" y="142" width="1275" height="81" rx="2"/><rect x="37" y="279" width="250" height="85" rx="2"/><rect x="37" y="485" width="250" height="85" rx="2"/><rect x="37" y="638" width="250" height="85" rx="2"/></g>
+      <g fill="var(--panel, #fff)"><rect x="293" y="280" width="1275" height="83"/><rect x="293" y="485" width="1275" height="85"/><rect x="293" y="638" width="1275" height="85"/></g>
+      <path d="M504 142V223M716 142V223M928 142V223M1141 142V223M1356 142V223M504 280V363M716 280V363M928 280V363M1141 280V363M1356 280V363M504 485V570M716 485V570M928 485V570M1141 485V570M1356 485V570M504 638V723M716 638V723M928 638V723M1141 638V723M1356 638V723" fill="none"/>
+    </g>
+    <g fill="var(--teal-fill, #dcf3f1)" stroke="var(--teal-line, #00848f)" stroke-width="2.5"><rect x="293" y="280" width="211" height="83" rx="3"/><rect x="504" y="280" width="212" height="83" rx="3"/><rect x="716" y="485" width="212" height="85" rx="3"/><rect x="928" y="485" width="213" height="85" rx="3"/><rect x="1141" y="638" width="215" height="85" rx="3"/><rect x="1356" y="638" width="212" height="85" rx="3"/></g>
+    <g fill="var(--violet-fill, #eee3fa)" stroke="var(--violet-line, #721abc)" stroke-width="2.5"><rect x="716" y="280" width="212" height="83" rx="3"/><rect x="1141" y="485" width="215" height="85" rx="3"/></g>
+    <g font-size="40" font-weight="700" text-anchor="middle">
+      <text x="162" y="198">Input row</text>
+      <text x="399" y="198">1</text><text x="610" y="198">2</text><text x="822" y="198">3</text><text x="1035" y="198">4</text><text x="1249" y="198">5</text><text x="1462" y="198">6</text>
+      <text x="162" y="337">Chunk 0</text><text x="162" y="543">Chunk 1</text><text x="162" y="696">Chunk 2</text>
+      <g fill="var(--teal-text, #003a52)"><text x="399" y="337">1</text><text x="610" y="337">2</text><text x="822" y="543">3</text><text x="1035" y="543">4</text><text x="1249" y="696">5</text><text x="1462" y="696">6</text></g>
+      <g fill="var(--violet-text, #221147)"><text x="822" y="337">3</text><text x="1249" y="543">5</text></g>
+    </g>
+    <g fill="none" stroke-width="3"><g stroke="var(--teal-line, #007480)"><path d="M300 275V260H708V275"/><path d="M724 480V465H1131V480"/><path d="M1149 633V620H1560V633"/></g><g stroke="var(--violet-line, #711cbb)"><path d="M724 275V260H920V275"/><path d="M1149 480V465H1347V480"/></g><g stroke="var(--ink, #091b42)"><path d="M571 371V388H874V371"/><path d="M1204 731V749H1507V731"/></g></g>
+    <g font-size="27" font-weight="700" text-anchor="middle"><g fill="var(--teal-text, #006072)"><text x="504" y="253">Core</text><text x="928" y="459">Core</text><text x="1354" y="612">Core</text></g><g fill="var(--violet-text, #6912b2)"><text x="822" y="253">Halo</text><text x="1249" y="459">Halo</text></g></g>
+    <g font-size="23" text-anchor="middle"><text x="723" y="420">Match 2–3 belongs to chunk 0</text><text x="1356" y="781">Match 5–6 belongs to chunk 2</text></g>
+    <rect x="307" y="818" width="88" height="48" rx="4" fill="var(--teal-fill, #dcf3f1)" stroke="var(--teal-line, #00848f)" stroke-width="2.3"/><rect x="881" y="818" width="88" height="48" rx="4" fill="var(--violet-fill, #eee3fa)" stroke="var(--violet-line, #721abc)" stroke-width="2.3"/>
+    <text x="417" y="853" font-size="34"><tspan font-weight="700">Core:</tspan> may start a match</text><text x="999" y="853" font-size="34"><tspan font-weight="700">Halo:</tspan> completion only</text>
+    <text x="36" y="946" font-size="38" font-weight="700">A start belongs to one core, even when its match crosses a boundary.</text>
+  </g>
+</svg>

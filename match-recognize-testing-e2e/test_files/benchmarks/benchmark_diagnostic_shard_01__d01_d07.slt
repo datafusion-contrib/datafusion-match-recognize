@@ -1,0 +1,10 @@
+# CASE_ID: BM-DIAG-SHD-001
+# Suite B (Optimization Diagnostics) shard 1: D01-D07
+
+include diagnostics/d01_packed_comparisons.slt.part
+include diagnostics/d02_offset_absorption_defaults.slt.part
+include diagnostics/d03_hash_grouped_ordering.slt.part
+include diagnostics/d04_exact_statistics_pruning.slt.part
+include diagnostics/d05_pre_sort_partition_pruning.slt.part
+include diagnostics/d06_sparse_extreme_price_anchors.slt.part
+include diagnostics/d07_direct_linear_match_loop.slt.part

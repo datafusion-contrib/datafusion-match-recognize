@@ -1,0 +1,277 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-AGG-001
+# TPCH clause 09: COUNT aggregates.
+query TIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    total_rows,
+    a_rows,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        total_rows,
+        a_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(*) AS total_rows,
+            COUNT(A.*) AS a_rows,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 3 3 2903
+TRUCK 59972 3 3 2902
+TRUCK 59971 3 3 2901
+TRUCK 59939 3 3 2900
+TRUCK 59937 3 3 2899
+TRUCK 59906 3 3 2898
+TRUCK 59875 3 3 2897
+TRUCK 59846 3 3 2896
+TRUCK 59843 3 3 2895
+TRUCK 59841 3 3 2894
+TRUCK 59814 3 3 2893
+TRUCK 59782 3 3 2892
+TRUCK 59776 3 3 2891
+TRUCK 59748 3 3 2890
+MAIL 59909 3 3 2889
+TRUCK 59719 3 3 2889
+MAIL 59874 3 3 2888
+TRUCK 59713 3 3 2888
+MAIL 59844 3 3 2887
+TRUCK 59712 3 3 2887
+
+# CASE_ID: EXT-AGG-002
+# TPCH clause 09: SUM aggregates.
+query TIRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    sum_discount,
+    sum_tax,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        sum_discount,
+        sum_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            SUM(A.l_discount) AS sum_discount,
+            SUM(A.l_tax) AS sum_tax,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 59971 0.08 0.17 2391
+MAIL 59906 0.13 0.11 2390
+MAIL 59873 0.06 0.13 2389
+FOB 59969 0.19 0.13 2388
+MAIL 59843 0.2 0.22 2388
+FOB 59942 0.19 0.15 2387
+MAIL 59841 0.12 0.16 2387
+FOB 59940 0.12 0.18 2386
+MAIL 59813 0.2 0.1 2386
+FOB 59911 0.14 0.07 2385
+MAIL 59778 0.17 0.12 2385
+FOB 59907 0.11 0.13 2384
+MAIL 59750 0.11 0.03 2384
+FOB 59904 0.12 0.18 2383
+MAIL 59744 0.2 0.09 2383
+FOB 59873 0.2 0.09 2382
+MAIL 59715 0.19 0.12 2382
+FOB 59847 0.16 0.1 2381
+MAIL 59684 0.14 0.15 2381
+TRUCK 59971 0.16 0.09 2381
+
+# CASE_ID: EXT-AGG-003
+# TPCH clause 09: AVG aggregates.
+query TIRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    avg_discount,
+    avg_tax,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        avg_discount,
+        avg_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            AVG(A.l_discount) AS avg_discount,
+            AVG(A.l_tax) AS avg_tax,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{3})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 59971 0.026666 0.056666 2391
+MAIL 59906 0.043333 0.036666 2390
+MAIL 59873 0.02 0.043333 2389
+FOB 59969 0.063333 0.043333 2388
+MAIL 59843 0.066666 0.073333 2388
+FOB 59942 0.063333 0.05 2387
+MAIL 59841 0.04 0.053333 2387
+FOB 59940 0.04 0.06 2386
+MAIL 59813 0.066666 0.033333 2386
+FOB 59911 0.046666 0.023333 2385
+MAIL 59778 0.056666 0.04 2385
+FOB 59907 0.036666 0.043333 2384
+MAIL 59750 0.036666 0.01 2384
+FOB 59904 0.04 0.06 2383
+MAIL 59744 0.066666 0.03 2383
+FOB 59873 0.066666 0.03 2382
+MAIL 59715 0.063333 0.04 2382
+FOB 59847 0.053333 0.033333 2381
+MAIL 59684 0.046666 0.05 2381
+TRUCK 59971 0.053333 0.03 2381
+
+# CASE_ID: EXT-AGG-004
+# TPCH clause 09: MIN/MAX aggregates.
+query TIRRRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    min_discount,
+    max_discount,
+    min_tax,
+    max_tax,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        min_discount,
+        max_discount,
+        min_tax,
+        max_tax
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            MIN(A.l_discount) AS min_discount,
+            MAX(A.l_discount) AS max_discount,
+            MIN(A.l_tax) AS min_tax,
+            MAX(A.l_tax) AS max_tax,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 0 0.05 0.01 0.08 2177
+TRUCK 59971 0.02 0.1 0.02 0.06 2176
+TRUCK 59938 0.01 0.08 0.01 0.08 2175
+TRUCK 59906 0 0.08 0.01 0.06 2174
+TRUCK 59875 0.02 0.08 0.01 0.05 2173
+TRUCK 59845 0.01 0.07 0.02 0.07 2172
+TRUCK 59841 0.02 0.04 0 0.07 2171
+TRUCK 59814 0 0.1 0 0.07 2170
+TRUCK 59781 0.01 0.09 0 0.06 2169
+TRUCK 59750 0 0.07 0.02 0.08 2168
+MAIL 59909 0.01 0.03 0.02 0.08 2167
+TRUCK 59719 0 0.08 0.02 0.05 2167
+MAIL 59873 0.01 0.09 0 0.08 2166
+TRUCK 59713 0.01 0.09 0 0.05 2166
+MAIL 59843 0.03 0.1 0.04 0.08 2165
+TRUCK 59687 0.01 0.03 0 0.03 2165
+MAIL 59815 0 0.04 0.01 0.07 2164
+TRUCK 59683 0.01 0.1 0 0.05 2164
+MAIL 59781 0.03 0.1 0 0.08 2163
+TRUCK 59622 0 0.09 0.01 0.05 2163

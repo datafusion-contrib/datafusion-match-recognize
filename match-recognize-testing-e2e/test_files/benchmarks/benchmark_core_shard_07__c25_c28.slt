@@ -1,0 +1,6 @@
+# Core benchmark test shard 07 (ordering-and-streams)
+
+include core/c25_varchar_date_desc_string_first.slt.part
+include core/c26_unpartitioned_unbounded_stateful.slt.part
+include core/c27_string_dispatch_receipt_correlation.slt.part
+include core/c28_nation_segment_disjunction_prev_abs.slt.part

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 290" role="img" aria-labelledby="title description">
+  <title id="title">DataFusion MATCH_RECOGNIZE</title>
+  <desc id="description">An atom beside an ordered row stream, with three consecutive rows highlighted as a match.</desc>
+  <style>
+    .ink { fill: #173c58; }
+    .orbit { fill: #25608b; }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #dcebf5; }
+      .orbit { fill: #8abbd9; }
+    }
+  </style>
+  <defs>
+    <path id="row" d="M0 -2.5H50L70 25 50 52.5H0L20 25Z"/>
+    <!-- The offset cutout tapers each ribbon and weights the upright orange orbit at lower left. -->
+    <path id="orbit-band" fill-rule="evenodd"
+          d="M0 -86 a37 86 0 0 1 0 172 a37 86 0 0 1 0 -172 Z
+             M-4 -75 a29 78 0 0 1 0 156 a29 78 0 0 1 0 -156 Z"/>
+    <path id="orbit-near" d="M0 -86 A37 86 0 0 1 0 86 L-4 81 A29 78 0 0 0 -4 -75 Z"/>
+  </defs>
+  <g transform="translate(158 105)">
+    <!-- Draw whole bands largest first to join the tips seamlessly.
+         Redraw their near halves smallest first to resolve the crossings. -->
+    <use href="#orbit-band" class="orbit" transform="rotate(120) scale(1.025)"/>
+    <use href="#orbit-band" fill="#ed9232" transform="rotate(180)"/>
+    <use href="#orbit-band" fill="#69a7d0" transform="rotate(60) scale(.975)"/>
+    <circle cx="2.68" cy="-5.55" r="20" fill="#ed9232"/>
+    <use href="#orbit-near" fill="#69a7d0" transform="rotate(60) scale(.975)"/>
+    <use href="#orbit-near" fill="#ed9232" transform="rotate(180)"/>
+    <use href="#orbit-near" class="orbit" transform="rotate(120) scale(1.025)"/>
+  </g>
+  <g fill="#5c96bc" transform="translate(-7)">
+    <use href="#row" x="255.4" y="80"/><use href="#row" x="316.2" y="80"/>
+    <use href="#row" x="571.4" y="80"/><use href="#row" x="632.2" y="80"/>
+  </g>
+  <g transform="translate(471 105) scale(1.08) translate(-478 -105)">
+    <g fill="#efad44">
+      <use href="#row" x="383" y="80"/><use href="#row" x="443" y="80"/><use href="#row" x="503" y="80"/>
+    </g>
+    <!-- Balance the enclosed space and ink of the marks. The left notch
+         shifts each optical center according to its outline. -->
+    <g fill="none" stroke="#173c58" stroke-linejoin="round">
+      <circle cx="422.5" cy="105" r="12" stroke-width="3.5"/>
+      <path d="M481.5 90.5 496 115.5H467Z" stroke-width="3.2"/>
+      <rect x="532" y="94.5" width="21" height="21" rx="2" stroke-width="3.3"/>
+    </g>
+  </g>
+  <text x="380" y="245" font-family="Roboto, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="42" font-weight="650" text-anchor="middle">
+    <tspan class="ink" letter-spacing="-0.7">DataFusion</tspan><tspan fill="#c58122" letter-spacing="0.4" dx="17">MATCH_RECOGNIZE</tspan>
+  </text>
+</svg>

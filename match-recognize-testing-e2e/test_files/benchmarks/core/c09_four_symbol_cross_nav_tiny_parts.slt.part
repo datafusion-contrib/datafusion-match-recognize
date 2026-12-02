@@ -1,0 +1,49 @@
+# C09: Four-symbol non-adjacent cross-variable navigation over tiny order partitions
+# CASE_ID: BM-CORE-C09
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: stateful-defines
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_orderkey; l_linenumber ASC
+
+query IIIR
+WITH l AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        CAST(l_quantity AS DOUBLE) AS qty,
+        CAST(l_discount AS DOUBLE) AS disc,
+        CAST(l_extendedprice AS DOUBLE) AS price,
+        CAST(l_tax AS DOUBLE) AS tax
+    FROM lineitem
+),
+matches AS (
+    SELECT b_cnt, c_cnt, a_price, d_price
+    FROM l
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            COUNT(B.price) AS b_cnt,
+            COUNT(C.price) AS c_cnt,
+            FIRST(A.price) AS a_price,
+            LAST(D.price) AS d_price
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A B+ C+ D)
+        DEFINE
+            A AS qty >= 10.0,
+            B AS disc >= FIRST(A.disc),
+            C AS price > LAST(B.price),
+            D AS tax >= FIRST(A.tax)
+                AND qty <= MAX(B.qty)
+                AND price >= 0.8 * AVG(C.price)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(b_cnt) AS sum_b,
+    SUM(c_cnt) AS sum_c,
+    ROUND(SUM(d_price - a_price), 2) AS sum_diff
+FROM matches
+----
+348 780 426 380894.02

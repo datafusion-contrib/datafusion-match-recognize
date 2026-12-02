@@ -1,0 +1,57 @@
+# C15: ALL ROWS PER MATCH with {- ... -} exclusion and SKIP TO FIRST
+# CASE_ID: BM-CORE-C15
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: output-modes
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: l_partkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIITIR
+SELECT
+    l_partkey,
+    l_orderkey,
+    l_linenumber,
+    mn,
+    cls,
+    start_ok,
+    run_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_partkey
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        MATCH_NUMBER() AS mn,
+        CLASSIFIER() AS cls,
+        FIRST(START_L.l_orderkey) AS start_ok,
+        SUM(l_extendedprice) AS run_price
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO FIRST PIVOT_L
+    PATTERN (START_L ({- NOISE_L -}){0,2} PIVOT_L END_L)
+    DEFINE
+        START_L AS l_quantity <= 15,
+        NOISE_L AS l_quantity > 15 AND l_quantity < 35,
+        PIVOT_L AS l_quantity >= 35,
+        END_L AS l_discount >= 0.04
+)
+ORDER BY l_partkey, mn, l_orderkey, l_linenumber
+LIMIT 20
+----
+1 5121 6 1 END_L 51970 55862
+1 12005 7 1 PIVOT_L 51970 54060
+1 51970 7 1 START_L 51970 12614
+2 7458 2 1 START_L 7458 11726
+2 54086 1 1 PIVOT_L 7458 49610
+2 54630 5 1 END_L 7458 53218
+2 2528 1 2 START_L 2528 9020
+2 4102 5 2 END_L 2528 88396
+2 50499 5 2 PIVOT_L 2528 59532
+3 34401 1 1 END_L 52103 109263
+3 50531 1 1 PIVOT_L 52103 64113
+3 52103 1 1 START_L 52103 10836
+4 2374 5 1 END_L 47078 85880
+4 45760 5 1 PIVOT_L 47078 63280
+4 47078 4 1 START_L 47078 4520
+4 5984 3 2 START_L 5984 7232
+4 13698 1 2 PIVOT_L 5984 52432
+4 36896 2 2 END_L 5984 58760
+4 21636 3 3 END_L 36896 109384
+4 36896 2 3 START_L 36896 6328

@@ -1,0 +1,47 @@
+# C45: Deep nested bounded quantifiers ((UP{1,3} FLAT{,2}){2,4} DROP) with PREV
+# CASE_ID: BM-CORE-C45
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: patterns-pruning-motifs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIIR
+WITH l AS (
+    SELECT
+        l_suppkey,
+        l_shipdate,
+        l_orderkey,
+        l_linenumber,
+        CAST(l_quantity AS INTEGER) AS qty,
+        l_extendedprice
+    FROM lineitem
+),
+matches AS (
+    SELECT up_cnt, flat_cnt, tot_len, sum_price
+    FROM l
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(UP.l_orderkey) AS up_cnt,
+            COUNT(FLAT.l_orderkey) AS flat_cnt,
+            COUNT(*) AS tot_len,
+            SUM(l_extendedprice) AS sum_price
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN ((UP{1,3} FLAT{,2}){2,4} DROP_R)
+        DEFINE
+            UP AS PREV(qty) IS NULL OR qty > PREV(qty),
+            FLAT AS qty >= PREV(qty) - 5 AND qty <= PREV(qty) + 5,
+            DROP_R AS qty < PREV(qty) - 10
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(up_cnt) AS tot_up,
+    SUM(flat_cnt) AS tot_flat,
+    SUM(tot_len) AS tot_len,
+    ROUND(SUM(sum_price), 2) AS tot_price
+FROM matches
+----
+6589 15590 2288 24467 952666653.7

@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="temperature-alerts" width="1774" height="887" viewBox="0 0 1774 887" role="img" aria-labelledby="temperature-alerts-title temperature-alerts-desc">
+  <title id="temperature-alerts-title">Consecutive cold readings produce an alert</title>
+  <desc id="temperature-alerts-desc">For compressor-2, PATTERN (COLD{2,}) selects temperatures -2, -5, and -1 at timestamps 4–6. The isolated -1 at timestamp 2 is too short. The result is first_ts 4, last_ts 6, and breach_count 3.</desc>
+  <defs>
+    <linearGradient id="temperature-alerts-card" x2="0" y2="1"><stop stop-color="var(--panel-top, #e7f3fc)"/><stop offset="1" stop-color="var(--panel-bottom, #f6fbfe)"/></linearGradient>
+    <style>
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #e6edf7;
+          --canvas: #151b26;
+          --panel-top: #1d293b;
+          --panel-bottom: #1a2433;
+          --zero-line: #8497b0;
+          --blue-line: #6daff5;
+          --blue-point: #8ac4ff;
+          --blue-outline: #b3d9ff;
+          --amber-line: #ffc56d;
+          --panel-line: #6daff5;
+        }
+      }
+      #temperature-alerts text { font-family: 'DejaVu Sans Mono', monospace; fill: var(--ink, #103553); }
+      #temperature-alerts .number { font-size: 34px; font-weight: 700; text-anchor: middle; }
+      #temperature-alerts .label { font-size: 30px; text-anchor: middle; }
+    </style>
+  </defs>
+  <rect width="1774" height="887" fill="var(--canvas, white)"/>
+  <text x="53" y="119" font-size="60" font-weight="700">PATTERN (COLD{2,})</text>
+  <text x="55" y="162" font-size="40" font-weight="700">compressor-2</text>
+  <text x="55" y="235" font-size="34">temperature</text>
+  <path d="M66 432 H1207" fill="none" stroke="var(--zero-line, #a1aab4)" stroke-width="2.5" stroke-dasharray="12 9"/>
+  <text x="31" y="444" font-size="33">0</text>
+  <path d="M157 318 L320 470 L483 394 L646 508 L809 622 L972 470 L1135 356" fill="none" stroke="var(--blue-line, #69a3d2)" stroke-width="5.5" stroke-linejoin="round"/>
+  <g fill="var(--blue-point, #93cdf4)" stroke="var(--blue-outline, #3f86b5)" stroke-width="3.5">
+    <circle cx="157" cy="318" r="15"/><circle cx="320" cy="470" r="15"/><circle cx="483" cy="394" r="15"/><circle cx="646" cy="508" r="15"/><circle cx="809" cy="622" r="15"/><circle cx="972" cy="470" r="15"/><circle cx="1135" cy="356" r="15"/>
+  </g>
+  <g class="number">
+    <text x="157" y="292">3</text><text x="320" y="521">-1</text><text x="483" y="368">1</text><text x="646" y="559">-2</text><text x="809" y="673">-5</text><text x="972" y="521">-1</text><text x="1135" y="330">2</text>
+  </g>
+  <text x="38" y="711" font-size="32">ts</text>
+  <g class="number">
+    <text x="157" y="711">1</text><text x="320" y="711">2</text><text x="483" y="711">3</text><text x="646" y="711">4</text><text x="809" y="711">5</text><text x="972" y="711">6</text><text x="1135" y="711">7</text>
+  </g>
+  <text class="label" x="320" y="763">Too short</text>
+  <path d="M646 735 V756 H972 V735" fill="none" stroke="var(--amber-line, #e9a034)" stroke-width="6"/>
+  <text class="label" x="809" y="801">Selected rows</text>
+  <rect x="1244" y="242" width="491" height="410" rx="10" fill="url(#temperature-alerts-card)" stroke="var(--panel-line, #428fc1)" stroke-width="3.5"/>
+  <path d="M1246 350 H1733" fill="none" stroke="var(--panel-line, #428fc1)" stroke-width="2"/>
+  <text x="1276" y="317" font-size="52" font-weight="700">Result</text>
+  <g font-size="40">
+    <text x="1281" y="430">first_ts</text><text x="1281" y="508">last_ts</text><text x="1281" y="585">breach_count</text>
+  </g>
+  <g font-size="47" text-anchor="end">
+    <text x="1695" y="433">4</text><text x="1695" y="511">6</text><text x="1695" y="589">3</text>
+  </g>
+</svg>

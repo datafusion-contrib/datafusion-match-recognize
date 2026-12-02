@@ -1,0 +1,47 @@
+# Q03: Inventory drain into NULL/low stockout and emergency restock
+# CASE_ID: BM-TPCDS-Q03
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-inventory
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: inventory | inv_warehouse_sk, inv_item_sk; inv_date_sk ASC
+
+query IIIII
+WITH inv AS (
+    SELECT inv_warehouse_sk, inv_item_sk, inv_date_sk, inv_quantity_on_hand AS qty
+    FROM inventory
+),
+matches AS (
+    SELECT inv_warehouse_sk, drain_len, low_len, restock_qty, span_weeks
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_warehouse_sk, inv_item_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            COUNT(DRAIN.inv_date_sk) AS drain_len,
+            COUNT(LOW.inv_date_sk) AS low_len,
+            LAST(RESTOCK.qty) AS restock_qty,
+            COUNT(*) AS span_weeks
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (DRAIN{2,} LOW+ RESTOCK)
+        DEFINE
+            DRAIN AS qty IS NOT NULL AND PREV(qty) IS NOT NULL AND qty < PREV(qty),
+            LOW AS qty IS NULL OR qty < 100,
+            RESTOCK AS qty >= 700
+    )
+)
+SELECT
+    inv_warehouse_sk,
+    COUNT(*) AS match_cnt,
+    SUM(drain_len) AS total_drain,
+    SUM(low_len) AS total_low,
+    SUM(restock_qty) AS sum_restock
+FROM matches
+GROUP BY inv_warehouse_sk
+ORDER BY inv_warehouse_sk
+----
+1 14271 32666 15458 12136437
+2 14320 32779 15493 12178365
+3 14438 33077 15642 12284743
+4 14431 33072 15585 12254902
+5 14499 33158 15674 12327348

@@ -1,0 +1,232 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# These ordered A/B runs make each AFTER MATCH SKIP restart position visible.
+statement ok
+CREATE TABLE synthetic_after_match_skip (
+    part INT,
+    ord INT,
+    phase VARCHAR,
+    price INT
+);
+
+statement ok
+INSERT INTO synthetic_after_match_skip VALUES
+    (1, 1, 'A', 110),
+    (1, 2, 'A', 112),
+    (1, 3, 'B', 111),
+    (1, 4, 'B', 109),
+    (1, 5, 'A', 115),
+    (1, 6, 'A', 117),
+    (1, 7, 'B', 116),
+    (1, 8, 'B', 114);
+
+# CASE_ID: EXS-SKIP-001
+# Variant 1: default non-overlapping advancement
+query ITITIIII
+SELECT
+    ord,
+    phase,
+    price,
+    cls,
+    match_no,
+    seq_no,
+    first_a_ord,
+    last_b_ord
+FROM synthetic_after_match_skip
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.ord) AS first_a_ord,
+        LAST(B.ord) AS last_b_ord
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B+)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B' AND (
+            PREV(B.price) IS NULL OR price <= PREV(B.price)
+        )
+)
+WHERE part = 1
+ORDER BY match_no, seq_no, ord;
+----
+2 A 112 A 1 1 2 NULL
+3 B 111 B 1 2 2 3
+4 B 109 B 1 3 2 4
+6 A 117 A 2 1 6 NULL
+7 B 116 B 2 2 6 7
+8 B 114 B 2 3 6 8
+
+# CASE_ID: EXS-SKIP-033
+# AFTER MATCH SKIP TO FIRST/LAST must name a label from PATTERN.
+query error AFTER MATCH SKIP target symbol 'Z' is not in MATCH_RECOGNIZE pattern
+SELECT
+    part,
+    match_no
+FROM synthetic_after_match_skip
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO FIRST Z
+    PATTERN (A B+)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+);
+
+# CASE_ID: EXS-SKIP-034
+# Matching fails if a skip target would restart at the same row.
+query error AFTER MATCH SKIP TO FIRST A: skip target at row .* does not advance past the first row
+SELECT
+    part,
+    match_no
+FROM synthetic_after_match_skip
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO FIRST A
+    PATTERN (A B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+);
+
+# CASE_ID: EXS-SKIP-002
+# Variant 2: overlapping advancement from next row
+query ITITIIII
+SELECT
+    ord,
+    phase,
+    price,
+    cls,
+    match_no,
+    seq_no,
+    first_a_ord,
+    last_b_ord
+FROM synthetic_after_match_skip
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.ord) AS first_a_ord,
+        LAST(B.ord) AS last_b_ord
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B+)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B' AND (
+            PREV(B.price) IS NULL OR price <= PREV(B.price)
+        )
+)
+WHERE part = 1
+ORDER BY match_no, seq_no, ord;
+----
+2 A 112 A 1 1 2 NULL
+3 B 111 B 1 2 2 3
+4 B 109 B 1 3 2 4
+3 B 111 A 2 1 3 NULL
+4 B 109 B 2 2 3 4
+6 A 117 A 3 1 6 NULL
+7 B 116 B 3 2 6 7
+8 B 114 B 3 3 6 8
+7 B 116 A 4 1 7 NULL
+8 B 114 B 4 2 7 8
+
+# CASE_ID: EXS-SKIP-003
+# Variant 3: restarting at the first B skips the second A of a longer match.
+query ITITIIII
+SELECT
+    ord,
+    phase,
+    price,
+    cls,
+    match_no,
+    seq_no,
+    first_a_ord,
+    last_b_ord
+FROM synthetic_after_match_skip
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.ord) AS first_a_ord,
+        LAST(B.ord) AS last_b_ord
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO FIRST B
+    PATTERN (A{1,2} B+)
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B' AND (
+            PREV(B.price) IS NULL OR price <= PREV(B.price)
+        )
+)
+WHERE part = 1
+ORDER BY match_no, seq_no, ord;
+----
+1 A 110 A 1 1 1 NULL
+2 A 112 A 1 2 1 NULL
+3 B 111 B 1 3 1 3
+4 B 109 B 1 4 1 4
+3 B 111 A 2 1 3 NULL
+4 B 109 B 2 2 3 4
+5 A 115 A 3 1 5 NULL
+6 A 117 A 3 2 5 NULL
+7 B 116 B 3 3 5 7
+8 B 114 B 3 4 5 8
+7 B 116 A 4 1 7 NULL
+8 B 114 B 4 2 7 8
+
+# CASE_ID: EXS-SKIP-004
+# The first B run stops at row 3, which must be reused as A.
+query IIT
+WITH last_skip_input(ord, phase) AS (
+    VALUES (1, 'A'), (2, 'B'), (3, 'B'), (4, 'B')
+)
+SELECT match_no, ord, cls
+FROM last_skip_input MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO LAST B
+    PATTERN (A B{1,2})
+    DEFINE
+        A AS phase IN ('A', 'B'),
+        B AS phase = 'B'
+)
+ORDER BY match_no, ord;
+----
+1 1 A
+1 2 B
+1 3 B
+2 3 A
+2 4 B

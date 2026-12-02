@@ -1,0 +1,112 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE synthetic_optimizer_tiers_ext (
+    part INT,
+    ord INT,
+    val INT,
+    qty INT,
+    side VARCHAR
+);
+
+statement ok
+INSERT INTO synthetic_optimizer_tiers_ext VALUES
+    (1, 1, 10, 1, 'A'),
+    (1, 2, 12, 2, 'A'),
+    (1, 3, 15, 2, 'A'),
+    (1, 4, 9, 1, 'B'),
+    (1, 5, 8, 1, 'B'),
+    (2, 1, 20, 1, 'A'),
+    (2, 2, 22, 1, 'A'),
+    (2, 3, 24, 2, 'A'),
+    (2, 4, 18, 1, 'B'),
+    (2, 5, 16, 1, 'B');
+
+# These cases check that the query shapes compile. The core variant snapshots
+# the static evaluator selection.
+# CASE_ID: XPS-OPT-006
+# QUERY_LOCAL: Plan partitioned one-row output with a value-only terminal DEFINE.
+statement ok
+EXPLAIN SELECT
+    part,
+    start_ord,
+    stop_ord,
+    run_rows,
+    match_no
+FROM synthetic_optimizer_tiers_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS stop_ord,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS val >= 10 AND side = 'A',
+        B AS val < 10
+)
+ORDER BY part, match_no;
+
+# CASE_ID: XPS-OPT-009
+# QUERY_LOCAL: Plan partitioned one-row output with side and value tests in both DEFINEs.
+statement ok
+EXPLAIN SELECT
+    part,
+    start_ord,
+    stop_ord,
+    run_rows,
+    match_no
+FROM synthetic_optimizer_tiers_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS stop_ord,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS side = 'A' AND val >= 10,
+        B AS side = 'B' AND val <= 18
+)
+ORDER BY part, match_no;
+
+# CASE_ID: XPS-OPT-014
+# QUERY_LOCAL: Plan one-row output ordered by two columns without PARTITION BY.
+statement ok
+EXPLAIN SELECT
+    start_part,
+    stop_part,
+    run_rows,
+    match_no
+FROM synthetic_optimizer_tiers_ext
+MATCH_RECOGNIZE (
+    ORDER BY part, ord
+    MEASURES
+        FIRST(A.part) AS start_part,
+        FIRST(B.part) AS stop_part,
+        COUNT(A.*) AS run_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS side = 'A',
+        B AS side = 'B'
+)
+ORDER BY match_no;

@@ -1,0 +1,393 @@
+# CASE_ID: TPCDS-INT-001
+# TPC-DS clause 10: store sales and returns use the same event columns.
+query TIIIII
+WITH events AS (
+    SELECT
+        'store' AS channel,
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        'store' AS channel,
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+)
+SELECT
+    m_channel,
+    m_order_no,
+    m_item_sk,
+    sale_count,
+    return_count,
+    match_no
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY channel, order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        FIRST(SALE.channel) AS m_channel,
+        FIRST(SALE.order_no) AS m_order_no,
+        FIRST(SALE.item_sk) AS m_item_sk,
+        COUNT(SALE.*) AS sale_count,
+        COUNT(RETURNED.*) AS return_count,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE+ RETURNED+)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY m_order_no, m_item_sk, match_no
+LIMIT 20;
+----
+store 1 4553 1 1 1
+store 1 10993 1 1 1
+store 2 7654 1 1 1
+store 3 10693 1 1 1
+store 3 16869 1 1 1
+store 3 17263 1 1 1
+store 4 5515 1 1 1
+store 4 6988 1 1 1
+store 5 12650 1 1 1
+store 6 10895 1 1 1
+store 7 4795 1 1 1
+store 10 13803 1 1 1
+store 11 1315 1 1 1
+store 12 6148 1 1 1
+store 12 15440 1 1 1
+store 13 2108 1 1 1
+store 13 4430 1 1 1
+store 13 7723 1 1 1
+store 15 8690 1 1 1
+store 16 9769 1 1 1
+
+# CASE_ID: TPCDS-INT-002
+# TPC-DS clause 10: catalog sales and returns use the same event columns.
+query TIIIII
+WITH events AS (
+    SELECT
+        'catalog' AS channel,
+        cs_order_number AS order_no,
+        cs_item_sk AS item_sk,
+        cs_sold_date_sk AS date_sk,
+        cs_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 5000
+      AND cs_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        'catalog' AS channel,
+        cr_order_number AS order_no,
+        cr_item_sk AS item_sk,
+        cr_returned_date_sk AS date_sk,
+        cr_returned_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM catalog_returns
+    WHERE cr_order_number BETWEEN 1 AND 5000
+      AND cr_returned_date_sk IS NOT NULL
+)
+SELECT
+    m_channel,
+    m_order_no,
+    m_item_sk,
+    sale_count,
+    return_count,
+    match_no
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY channel, order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        FIRST(SALE.channel) AS m_channel,
+        FIRST(SALE.order_no) AS m_order_no,
+        FIRST(SALE.item_sk) AS m_item_sk,
+        COUNT(SALE.*) AS sale_count,
+        COUNT(RETURNED.*) AS return_count,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE+ RETURNED+)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY m_order_no, m_item_sk, match_no
+LIMIT 20;
+----
+catalog 2 6295 1 1 1
+catalog 2 17368 1 1 1
+catalog 4 3391 1 1 1
+catalog 5 13114 1 1 1
+catalog 6 3614 1 1 1
+catalog 6 6656 1 1 1
+catalog 9 12422 1 1 1
+catalog 11 8335 1 1 1
+catalog 11 14980 1 1 1
+catalog 12 1940 1 1 1
+catalog 13 2389 1 1 1
+catalog 13 13732 1 1 1
+catalog 16 2128 1 1 1
+catalog 16 9586 1 1 1
+catalog 18 4051 1 1 1
+catalog 18 5185 1 1 1
+catalog 19 11774 1 1 1
+catalog 21 5074 1 1 1
+catalog 22 6014 1 1 1
+catalog 22 9415 1 1 1
+
+# CASE_ID: TPCDS-INT-003
+# TPC-DS clause 10: web sales and returns use the same event columns.
+query TIIIII
+WITH events AS (
+    SELECT
+        'web' AS channel,
+        ws_order_number AS order_no,
+        ws_item_sk AS item_sk,
+        ws_sold_date_sk AS date_sk,
+        ws_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM web_sales
+    WHERE ws_order_number BETWEEN 1 AND 5000
+      AND ws_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        'web' AS channel,
+        wr_order_number AS order_no,
+        wr_item_sk AS item_sk,
+        wr_returned_date_sk AS date_sk,
+        wr_returned_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM web_returns
+    WHERE wr_order_number BETWEEN 1 AND 5000
+      AND wr_returned_date_sk IS NOT NULL
+)
+SELECT
+    m_channel,
+    m_order_no,
+    m_item_sk,
+    sale_count,
+    return_count,
+    match_no
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY channel, order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        FIRST(SALE.channel) AS m_channel,
+        FIRST(SALE.order_no) AS m_order_no,
+        FIRST(SALE.item_sk) AS m_item_sk,
+        COUNT(SALE.*) AS sale_count,
+        COUNT(RETURNED.*) AS return_count,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE+ RETURNED+)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY m_order_no, m_item_sk, match_no
+LIMIT 20;
+----
+web 1 10402 1 1 1
+web 1 15464 1 1 1
+web 2 9559 1 1 1
+web 5 5559 1 1 1
+web 5 7665 1 1 1
+web 7 1225 1 1 1
+web 7 4856 1 1 1
+web 7 7555 1 1 1
+web 10 6146 1 1 1
+web 11 8285 1 1 1
+web 11 16559 1 1 1
+web 12 97 1 1 1
+web 13 13172 1 1 1
+web 14 9797 1 1 1
+web 14 12055 1 1 1
+web 16 5107 1 1 1
+web 17 5703 1 1 1
+web 18 8533 1 1 1
+web 18 14911 1 1 1
+web 22 2288 1 1 1
+
+# CASE_ID: TPCDS-INT-004
+# TPC-DS clause 10: cross-channel sale-return aggregate summary.
+query TIII
+WITH events AS (
+    SELECT 'store' AS channel, ss_ticket_number AS order_no, ss_item_sk AS item_sk, ss_sold_date_sk AS date_sk, ss_sold_time_sk AS time_sk, 0 AS event_rank, 'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000 AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'store' AS channel, sr_ticket_number AS order_no, sr_item_sk AS item_sk, sr_returned_date_sk AS date_sk, sr_return_time_sk AS time_sk, 1 AS event_rank, 'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000 AND sr_returned_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'catalog' AS channel, cs_order_number AS order_no, cs_item_sk AS item_sk, cs_sold_date_sk AS date_sk, cs_sold_time_sk AS time_sk, 0 AS event_rank, 'SALE' AS event_type
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 5000 AND cs_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'catalog' AS channel, cr_order_number AS order_no, cr_item_sk AS item_sk, cr_returned_date_sk AS date_sk, cr_returned_time_sk AS time_sk, 1 AS event_rank, 'RETURN' AS event_type
+    FROM catalog_returns
+    WHERE cr_order_number BETWEEN 1 AND 5000 AND cr_returned_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'web' AS channel, ws_order_number AS order_no, ws_item_sk AS item_sk, ws_sold_date_sk AS date_sk, ws_sold_time_sk AS time_sk, 0 AS event_rank, 'SALE' AS event_type
+    FROM web_sales
+    WHERE ws_order_number BETWEEN 1 AND 5000 AND ws_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT 'web' AS channel, wr_order_number AS order_no, wr_item_sk AS item_sk, wr_returned_date_sk AS date_sk, wr_returned_time_sk AS time_sk, 1 AS event_rank, 'RETURN' AS event_type
+    FROM web_returns
+    WHERE wr_order_number BETWEEN 1 AND 5000 AND wr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        m_channel,
+        sale_count,
+        return_count
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY channel, order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            FIRST(SALE.channel) AS m_channel,
+            COUNT(SALE.*) AS sale_count,
+            COUNT(RETURNED.*) AS return_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    m_channel,
+    COUNT(*) AS matched_items,
+    SUM(sale_count) AS sale_rows,
+    SUM(return_count) AS return_rows
+FROM matches
+GROUP BY m_channel
+ORDER BY m_channel;
+----
+catalog 4395 4395 4395
+store 5396 5396 5396
+web 5562 5562 5562
+
+# CASE_ID: TPCDS-INT-005
+# TPC-DS clause 10: sale-to-return date-key gaps.
+query IIII
+WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+)
+SELECT
+    match_order_no,
+    match_item_sk,
+    return_gap,
+    match_no
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        FIRST(SALE.order_no) AS match_order_no,
+        FIRST(SALE.item_sk) AS match_item_sk,
+        LAST(RETURNED.date_sk) - FIRST(SALE.date_sk) AS return_gap,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE+ RETURNED+)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY return_gap DESC, match_order_no, match_item_sk
+LIMIT 20;
+----
+101 4264 180 1
+578 8147 180 1
+721 17656 180 1
+1365 9362 180 1
+1502 8932 180 1
+1563 9389 180 1
+1645 12095 180 1
+1652 6064 180 1
+1905 9001 180 1
+2019 14295 180 1
+2364 5339 180 1
+2450 13530 180 1
+2874 17805 180 1
+3170 15811 180 1
+3463 13555 180 1
+3845 12614 180 1
+4083 8065 180 1
+4276 13027 180 1
+4486 17677 180 1
+4669 8342 180 1
+
+# CASE_ID: TPCDS-INT-006
+# TPC-DS clause 10: sale/return events with disjoint keys do not match.
+query II
+WITH events(order_no, item_sk, date_sk, time_sk, event_rank, event_type) AS (
+    VALUES
+        (100, 10, 2450815, 36000, 0, 'SALE'),
+        (200, 10, 2450816, 36100, 1, 'RETURN'),
+        (300, 20, 2450817, 36200, 0, 'SALE'),
+        (300, 21, 2450818, 36300, 1, 'RETURN')
+)
+SELECT
+    matched_order_no,
+    matched_item_sk
+FROM events
+MATCH_RECOGNIZE (
+    PARTITION BY order_no, item_sk
+    ORDER BY date_sk, time_sk, event_rank
+    MEASURES
+        FIRST(SALE.order_no) AS matched_order_no,
+        FIRST(SALE.item_sk) AS matched_item_sk
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (SALE RETURNED)
+    DEFINE
+        SALE AS event_type = 'SALE',
+        RETURNED AS event_type = 'RETURN'
+)
+ORDER BY matched_order_no, matched_item_sk;
+----

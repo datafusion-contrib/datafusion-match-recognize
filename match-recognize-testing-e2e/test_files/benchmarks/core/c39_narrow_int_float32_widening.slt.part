@@ -1,0 +1,48 @@
+# C39: Narrow SMALLINT/INT and REAL (Float32) mixed-width widening in DEFINE and MEASURES
+# CASE_ID: BM-CORE-C39
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: types-predicates-regs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIRR
+WITH narrow AS (
+    SELECT
+        l_suppkey,
+        l_shipdate,
+        l_orderkey,
+        l_linenumber,
+        CAST(l_quantity AS SMALLINT) AS qty_i16,
+        CAST(l_linenumber AS INTEGER) AS ln_i32,
+        CAST(l_extendedprice AS REAL) AS price_f32,
+        CAST(l_discount AS REAL) AS disc_f32
+    FROM lineitem
+),
+matches AS (
+    SELECT b_cnt, sum_qty, avg_p, max_p
+    FROM narrow
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(B.ln_i32) AS b_cnt,
+            SUM(B.qty_i16) AS sum_qty,
+            AVG(B.price_f32) AS avg_p,
+            MAX(B.price_f32) AS max_p
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A{2} B{1,6})
+        DEFINE
+            A AS qty_i16 <= 25 AND disc_f32 <= 0.06,
+            B AS qty_i16 > AVG(A.qty_i16) AND price_f32 >= MAX(A.price_f32)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(b_cnt) AS tot_b,
+    SUM(sum_qty) AS tot_qty,
+    ROUND(SUM(CAST(avg_p AS DOUBLE)) / 1000.0, 2) AS sum_avg_k,
+    ROUND(SUM(CAST(max_p AS DOUBLE)) / 1000.0, 2) AS sum_max_k
+FROM matches
+----
+3138 9512 306540 148579.8 186602.79

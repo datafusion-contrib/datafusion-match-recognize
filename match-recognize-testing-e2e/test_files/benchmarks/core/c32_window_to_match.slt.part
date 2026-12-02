@@ -1,0 +1,48 @@
+# C32: Order reuse from a SQL window into row pattern matching
+# CASE_ID: BM-CORE-C32
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: pipelines-composition
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: l_shipmode, l_returnflag; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query TTIIII
+WITH shipment_steps AS (
+    SELECT
+        l_shipmode,
+        l_returnflag,
+        l_shipdate,
+        l_orderkey,
+        l_linenumber,
+        CAST(l_quantity AS BIGINT) AS qty,
+        LAG(CAST(l_quantity AS BIGINT)) OVER (
+            PARTITION BY l_shipmode, l_returnflag
+            ORDER BY l_shipdate, l_orderkey, l_linenumber
+        ) AS previous_qty
+    FROM lineitem
+)
+SELECT l_shipmode, l_returnflag, jump_order, jump_line, drop_order, span
+FROM shipment_steps
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode, l_returnflag
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        FIRST(JUMP_ROW.l_orderkey) AS jump_order,
+        FIRST(JUMP_ROW.l_linenumber) AS jump_line,
+        LAST(DROP_ROW.l_orderkey) AS drop_order,
+        COUNT(*) AS span
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (JUMP_ROW HOLD_ROW{0,2} DROP_ROW)
+    DEFINE
+        JUMP_ROW AS qty > previous_qty + 5,
+        HOLD_ROW AS qty <= previous_qty + 5,
+        DROP_ROW AS qty < previous_qty - 3
+)
+ORDER BY l_shipmode, l_returnflag, jump_order, jump_line
+LIMIT 5
+----
+AIR A 5 3 12642 2
+AIR A 66 2 7746 2
+AIR A 99 4 22562 4
+AIR A 384 2 12352 2
+AIR A 677 5 24262 4

@@ -1,0 +1,604 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Known A/B/C runs make navigation, aggregate, and metadata measures easy to verify.
+statement ok
+CREATE TABLE synthetic_measures (
+    part INT,
+    ord INT,
+    kind VARCHAR,
+    price INT,
+    qty INT
+);
+
+statement ok
+INSERT INTO synthetic_measures VALUES
+    (1, 1, 'A', 100, 2),
+    (1, 2, 'B', 105, 3),
+    (1, 3, 'B', 108, 4),
+    (1, 4, 'C', 111, 5),
+    (1, 5, 'A', 95, 2),
+    (1, 6, 'B', 97, 3),
+    (1, 7, 'C', 103, 4),
+    (1, 8, 'A', 120, 1),
+    (1, 9, 'B', 125, 2),
+    (1, 10, 'B', 130, 3),
+    (1, 11, 'C', 128, 4),
+    (2, 1, 'A', 80, 5),
+    (2, 2, 'B', 82, 4),
+    (2, 3, 'C', 85, 3),
+    (2, 4, 'A', 90, 2),
+    (2, 5, 'B', 95, 2),
+    (2, 6, 'B', 93, 1),
+    (2, 7, 'C', 99, 4);
+
+include ../../../../shared/setup/sql_adapter.slt.part
+
+# CASE_ID: EXS-MEA-001
+# Core case 1: ONE ROW output uses FIRST, LAST, SUM, and COUNT for A, B, and C.
+query IIIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    a_price,
+    last_b_price,
+    b_sum,
+    b_rows,
+    match_no
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.price) AS a_price,
+        LAST(B.price) AS last_b_price,
+        SUM(B.price) AS b_sum,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 4 100 108 213 2 1
+1 5 7 95 97 97 1 2
+1 8 11 120 130 255 2 3
+2 1 3 80 82 82 1 1
+2 4 7 90 93 188 2 2
+
+# CASE_ID: EXS-MEA-002
+# Core case 2: arithmetic expressions over aggregate/navigation measures.
+query IIIIII
+SELECT
+    part,
+    match_no,
+    anchor_price,
+    b_minus_anchor,
+    c_minus_anchor,
+    run_len
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.price) AS anchor_price,
+        SUM(B.price) - FIRST(A.price) AS b_minus_anchor,
+        FIRST(C.price) - FIRST(A.price) AS c_minus_anchor,
+        MATCH_NUMBER() AS match_no,
+        COUNT(*) AS run_len
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 100 113 11 4
+1 2 95 2 8 3
+1 3 120 135 8 4
+2 1 80 2 5 3
+2 2 90 98 9 4
+
+# CASE_ID: EXS-MEA-003
+# Core case 3: row-level metadata from MEASURES in ALL ROWS mode.
+query IITTIII
+SELECT
+    part,
+    ord,
+    kind,
+    cls,
+    match_no,
+    seq_no,
+    first_a_price
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.price) AS first_a_price
+    ALL ROWS PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 A A 1 1 100
+1 2 B B 1 2 100
+1 3 B B 1 3 100
+1 4 C C 1 4 100
+1 5 A A 2 1 95
+1 6 B B 2 2 95
+1 7 C C 2 3 95
+1 8 A A 3 1 120
+1 9 B B 3 2 120
+1 10 B B 3 3 120
+1 11 C C 3 4 120
+2 1 A A 1 1 80
+2 2 B B 1 2 80
+2 3 C C 1 3 80
+2 4 A A 2 1 90
+2 5 B B 2 2 90
+2 6 B B 2 3 90
+2 7 C C 2 4 90
+
+# CASE_ID: EXS-MEA-004
+# Core case 4: PREV navigation projected directly from MEASURES.
+query IITIIIII
+SELECT
+    part,
+    ord,
+    kind,
+    price,
+    prev_price,
+    price_step,
+    match_no,
+    seq_no
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        PREV(A.price) AS prev_price,
+        A.price - PREV(A.price) AS price_step,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS kind <> 'C'
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 A 100 NULL NULL 1 1
+1 2 B 105 100 5 1 2
+1 3 B 108 105 3 1 3
+1 5 A 95 111 -16 2 1
+1 6 B 97 95 2 2 2
+1 8 A 120 103 17 3 1
+1 9 B 125 120 5 3 2
+1 10 B 130 125 5 3 3
+2 1 A 80 NULL NULL 1 1
+2 2 B 82 80 2 1 2
+2 4 A 90 85 5 2 1
+2 5 B 95 90 5 2 2
+2 6 B 93 95 -2 2 3
+
+# CASE_ID: EXS-MEA-005
+# Core case 5: unqualified and symbol-qualified aggregate expressions in MEASURES.
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    match_price_sum,
+    edge_price_sum,
+    b_qty_sum,
+    match_no
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        SUM(price) AS match_price_sum,
+        SUM(price) - SUM(B.price) AS edge_price_sum,
+        SUM(B.qty) AS b_qty_sum,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 4 424 211 7 1
+1 5 7 295 198 3 2
+1 8 11 503 248 5 3
+2 1 3 247 165 4 1
+2 4 7 377 189 3 2
+
+# CASE_ID: EXS-MEA-006
+# Core case 6: each output row includes metadata, navigation values, and aggregates.
+query IITTIIIIII
+SELECT
+    part,
+    ord,
+    kind,
+    cls,
+    match_no,
+    seq_no,
+    first_a_price,
+    last_b_price,
+    b_rows,
+    c_price
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.price) AS first_a_price,
+        LAST(B.price) AS last_b_price,
+        COUNT(B.*) AS b_rows,
+        FIRST(C.price) AS c_price
+    ALL ROWS PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 1 A A 1 1 100 NULL 0 NULL
+1 2 B B 1 2 100 105 1 NULL
+1 3 B B 1 3 100 108 2 NULL
+1 4 C C 1 4 100 108 2 111
+1 5 A A 2 1 95 NULL 0 NULL
+1 6 B B 2 2 95 97 1 NULL
+1 7 C C 2 3 95 97 1 103
+1 8 A A 3 1 120 NULL 0 NULL
+1 9 B B 3 2 120 125 1 NULL
+1 10 B B 3 3 120 130 2 NULL
+1 11 C C 3 4 120 130 2 128
+2 1 A A 1 1 80 NULL 0 NULL
+2 2 B B 1 2 80 82 1 NULL
+2 3 C C 1 3 80 82 1 85
+2 4 A A 2 1 90 NULL 0 NULL
+2 5 B B 2 2 90 95 1 NULL
+2 6 B B 2 3 90 93 2 NULL
+2 7 C C 2 4 90 93 2 99
+
+# CASE_ID: EXS-MEA-021
+# Aggregate FILTER clauses strip declared symbol qualification the same way arguments do.
+query III
+SELECT
+    part,
+    match_no,
+    filtered_b_sum
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COALESCE(SUM(B.price) FILTER (WHERE B.qty >= 3), 0) AS filtered_b_sum
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 213
+1 2 97
+1 3 130
+2 1 82
+2 2 0
+
+# CASE_ID: EXS-MEA-022
+# Aggregate FILTER clauses cannot refer to a different declared symbol.
+query error All arguments and filters
+SELECT filtered_b_sum
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        SUM(B.price) FILTER (WHERE A.qty >= 3) AS filtered_b_sum
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+);
+
+# CASE_ID: EXS-MEA-017
+# Aggregate ORDER BY clauses in MEASURES are preserved over ordinary input columns.
+query III
+SELECT
+    part,
+    match_no,
+    ordered_b_sum
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        SUM(B.price ORDER BY qty DESC NULLS LAST, ord ASC) AS ordered_b_sum
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 213
+1 2 97
+1 3 255
+2 1 82
+2 2 188
+
+# CASE_ID: EXS-MEA-018
+# Aggregate ORDER BY clauses cannot use pattern-qualified sort expressions in MEASURES.
+query error DataFusion error: Error during planning: MATCH_RECOGNIZE source MEASURES aggregate ORDER BY cannot contain pattern field references
+SELECT ordered_b_sum
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        SUM(B.price ORDER BY B.qty DESC) AS ordered_b_sum
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+);
+
+# CASE_ID: EXS-MEA-019
+# Standard window functions are rejected in MEASURES even though they are valid in DEFINE.
+query error Standard window function ROW_NUMBER not allowed in MEASURES
+SELECT row_num
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        ROW_NUMBER() AS row_num
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+);
+
+# CASE_ID: EXS-MEA-020
+# Aggregate window functions are rejected in MEASURES, though they are supported in DEFINE.
+query error aggregate window 'sum' is not supported in MEASURES
+SELECT running_sum
+FROM synthetic_measures
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        SUM(price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+);
+
+
+# CASE_ID: EXS-MEA-023
+# TIMESTAMP(3) uses milliseconds.
+query PT
+SELECT c, ct
+FROM wp08_casts
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES
+        CAST(LAST(B.ts) AS TIMESTAMP(3)) AS c,
+        arrow_typeof(CAST(LAST(B.ts) AS TIMESTAMP(3))) AS ct
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE B AS price > PREV(price)
+);
+----
+1970-01-01T00:00:02 Timestamp(ms)
+
+# CASE_ID: EXS-MEA-024
+# A TIMESTAMP cast treats an Int64 operand as seconds.
+query P
+SELECT c
+FROM wp08_casts
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES CAST(LAST(B.ts) AS TIMESTAMP) AS c
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE B AS price > PREV(price)
+);
+----
+1970-01-01T00:33:20
+
+# CASE_ID: EXS-MEA-025
+# VARCHAR follows DataFusion string type settings.
+query T
+SELECT vt
+FROM wp08_casts
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES arrow_typeof(CAST(LAST(B.name) AS VARCHAR)) AS vt
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE B AS price > PREV(price)
+);
+----
+Utf8View
+
+# CASE_ID: EXS-MEA-026
+# Decimal precision above 38 uses Decimal256.
+query RT
+SELECT d, dt
+FROM wp08_casts
+MATCH_RECOGNIZE (
+    ORDER BY ts
+    MEASURES
+        CAST(LAST(B.price) AS DECIMAL(50,2)) AS d,
+        arrow_typeof(CAST(LAST(B.price) AS DECIMAL(50,2))) AS dt
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE B AS price > PREV(price)
+);
+----
+20 Decimal256(50, 2)
+
+# CASE_ID: EXS-MEA-027
+# Selected summaries simplify COALESCE and keep symbol scope and decimal type.
+query RT
+SELECT total, arrow_typeof(total) FROM adapter_summary_decimal MATCH_RECOGNIZE (
+    ORDER BY id MEASURES SUM(COALESCE(A.v, 0)) AS total
+    ONE ROW PER MATCH PATTERN (A+ C) DEFINE A AS tag = 'A', C AS tag = 'C'
+);
+----
+3.5 Decimal128(32, 2)
+
+# CASE_ID: EXS-MEA-028
+# Simplification also reaches FILTER and ORDER BY without dropping DISTINCT.
+query I
+SELECT total FROM adapter_summary_modifiers MATCH_RECOGNIZE (
+    ORDER BY id MEASURES
+        SUM(DISTINCT COALESCE(A.v, 0) ORDER BY COALESCE(id, 0))
+            FILTER (WHERE COALESCE(A.v, 0) > 0) AS total
+    ONE ROW PER MATCH PATTERN (A+ C) DEFINE A AS tag = 'A', C AS tag = 'C'
+);
+----
+2
+
+# CASE_ID: EXS-MEA-029
+# An untaken COALESCE or CASE branch cannot raise division by zero.
+query II
+SELECT n, c FROM adapter_summary_errors MATCH_RECOGNIZE (
+    ORDER BY id MEASURES
+        SUM(COALESCE(A.v, 1 / 0)) AS n,
+        SUM(CASE WHEN A.v IS NOT NULL THEN A.v ELSE 1 / 0 END) AS c
+    ONE ROW PER MATCH PATTERN (A+) DEFINE A AS true
+);
+----
+5 5
+
+# CASE_ID: EXS-MEA-030
+# Hidden aggregate arguments share NOW with the outer statement.
+query B
+WITH t(id) AS (VALUES (1), (2))
+SELECT n = NOW() FROM t MATCH_RECOGNIZE (
+    ORDER BY id MEASURES MAX(NOW()) AS n
+    ONE ROW PER MATCH PATTERN (A+) DEFINE A AS true
+);
+----
+true
+
+# CASE_ID: EXS-MEA-031
+# ONE ROW LIKE applies implicit LAST to each symbol's field.
+# Structured source export is unsupported; its error contract has unit coverage.
+skipif substrait
+query B
+WITH t(id, name, mask) AS (VALUES (1, 'apple', 'z%'), (2, 'banana', 'a%'))
+SELECT matched FROM t MATCH_RECOGNIZE (
+    ORDER BY id MEASURES A.name LIKE B.mask AS matched
+    ONE ROW PER MATCH PATTERN (A B) DEFINE A AS true, B AS true
+);
+----
+true
+
+# CASE_ID: EXS-MEA-032
+# Timestamp casts over metadata and implicit LAST use the match-aware schema.
+query PP
+SELECT n, v FROM adapter_timestamp_value MATCH_RECOGNIZE (
+    ORDER BY id MEASURES
+        CAST(MATCH_NUMBER() AS TIMESTAMP) AS n, CAST(A.id AS TIMESTAMP) AS v
+    ONE ROW PER MATCH PATTERN (A) DEFINE A AS true
+);
+----
+1970-01-01T00:00:01 1970-01-01T00:00:02
+
+# CASE_ID: EXS-MEA-033
+# Aggregate ORDER BY uses DataFusion's session default, independently of matcher order.
+query ?
+WITH t(seq, ts, price) AS (VALUES (1, 1, 30), (2, NULL, 20), (3, 3, 10))
+SELECT arr FROM t MATCH_RECOGNIZE (
+    ORDER BY seq MEASURES array_agg(price ORDER BY ts DESC) AS arr
+    ONE ROW PER MATCH PATTERN (A+) DEFINE A AS true
+);
+----
+[20, 10, 30]
+
+# CASE_ID: EXS-MEA-034
+# A qualified scalar name must not fall back to its unqualified builtin.
+query error scalar function 'bogus\.abs' is not available
+WITH t(v) AS (VALUES (-2))
+SELECT result FROM t MATCH_RECOGNIZE (
+    ORDER BY v MEASURES bogus.abs(FIRST(A.v)) AS result
+    ONE ROW PER MATCH PATTERN (A) DEFINE A AS true
+);
+
+# CASE_ID: EXS-MEA-035
+# A quoted uppercase name must not resolve the lowercase abs function.
+query error scalar function 'ABS' is not available
+WITH t(v) AS (VALUES (-2))
+SELECT result FROM t MATCH_RECOGNIZE (
+    ORDER BY v MEASURES "ABS"(FIRST(A.v)) AS result
+    ONE ROW PER MATCH PATTERN (A) DEFINE A AS true
+);
+
+# CASE_ID: EXS-MEA-036
+# Ordinary unquoted function names keep DataFusion's case normalization.
+query I
+WITH t(v) AS (VALUES (-2))
+SELECT result FROM t MATCH_RECOGNIZE (
+    ORDER BY v MEASURES ABS(FIRST(A.v)) AS result
+    ONE ROW PER MATCH PATTERN (A) DEFINE A AS true
+);
+----
+2

@@ -1,0 +1,334 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional matched, empty, excluded, and unmatched rows compare every output mode.
+statement ok
+CREATE TABLE synthetic_rows_per_match_ext (
+    part INT,
+    ord INT,
+    band VARCHAR,
+    metric INT
+);
+
+statement ok
+INSERT INTO synthetic_rows_per_match_ext VALUES
+    (1, 1, 'L', 6),
+    (1, 2, 'L', 8),
+    (1, 3, 'M', 12),
+    (1, 4, 'H', 15),
+    (1, 5, 'L', 7),
+    (1, 6, 'H', 18),
+    (1, 7, 'L', 5),
+    (1, 8, 'H', 14),
+    (1, 9, 'H', 16),
+    (2, 1, 'L', 4),
+    (2, 2, 'M', 11),
+    (2, 3, 'L', 6),
+    (2, 4, 'M', 13),
+    (2, 5, 'H', 17),
+    (2, 6, 'L', 5),
+    (2, 7, 'H', 19);
+
+# CASE_ID: EXS-RPM-016
+# Additional variant 16: SHOW EMPTY with exclusion-aware pattern.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (LOW ({- MID -}*) HIGH)
+    DEFINE
+        LOW AS metric < 10,
+        MID AS metric >= 10 AND metric < 14,
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 2 8 LOW 1 1
+1 4 15 HIGH 1 3
+1 5 7 LOW 2 1
+1 6 18 HIGH 2 2
+1 7 5 LOW 3 1
+1 8 14 HIGH 3 2
+2 3 6 LOW 1 1
+2 5 17 HIGH 1 3
+2 6 5 LOW 2 1
+2 7 19 HIGH 2 2
+
+# CASE_ID: EXS-RPM-017
+# Additional variant 17: OMIT EMPTY over HIGH* threshold 14.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (HIGH*)
+    DEFINE
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 4 15 HIGH 4 1
+1 6 18 HIGH 6 1
+1 8 14 HIGH 8 1
+1 9 16 HIGH 8 2
+2 5 17 HIGH 5 1
+2 7 19 HIGH 7 1
+
+# CASE_ID: EXS-RPM-018
+# Additional variant 18: OMIT EMPTY over HIGH* threshold 15.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (HIGH*)
+    DEFINE
+        HIGH AS metric >= 15
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 4 15 HIGH 4 1
+1 6 18 HIGH 6 1
+1 9 16 HIGH 9 1
+2 5 17 HIGH 5 1
+2 7 19 HIGH 7 1
+
+# CASE_ID: EXS-RPM-019
+# Additional variant 19: OMIT EMPTY by symbol band on part 2.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (HIGH*)
+    DEFINE
+        HIGH AS band = 'H'
+)
+WHERE part = 2
+ORDER BY part, match_no, seq_no, ord;
+----
+2 5 17 HIGH 5 1
+2 7 19 HIGH 7 1
+
+# CASE_ID: EXS-RPM-020
+# Additional variant 20: OMIT EMPTY with exclusion-aware pattern.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (LOW ({- MID -}*) HIGH)
+    DEFINE
+        LOW AS metric < 10,
+        MID AS metric >= 10 AND metric < 14,
+        HIGH AS metric >= 14
+)
+ORDER BY part, match_no, seq_no, ord;
+----
+1 2 8 LOW 1 1
+1 4 15 HIGH 1 3
+1 5 7 LOW 2 1
+1 6 18 HIGH 2 2
+1 7 5 LOW 3 1
+1 8 14 HIGH 3 2
+2 3 6 LOW 1 1
+2 5 17 HIGH 1 3
+2 6 5 LOW 2 1
+2 7 19 HIGH 2 2
+
+# CASE_ID: EXS-RPM-021
+# Additional variant 21: WITH UNMATCHED over HIGH+ threshold 14.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (HIGH+)
+    DEFINE
+        HIGH AS metric >= 14
+)
+ORDER BY part, ord;
+----
+1 1 6 NULL NULL NULL
+1 2 8 NULL NULL NULL
+1 3 12 NULL NULL NULL
+1 4 15 HIGH 1 1
+1 5 7 NULL NULL NULL
+1 6 18 HIGH 2 1
+1 7 5 NULL NULL NULL
+1 8 14 HIGH 3 1
+1 9 16 HIGH 3 2
+2 1 4 NULL NULL NULL
+2 2 11 NULL NULL NULL
+2 3 6 NULL NULL NULL
+2 4 13 NULL NULL NULL
+2 5 17 HIGH 1 1
+2 6 5 NULL NULL NULL
+2 7 19 HIGH 2 1
+
+# CASE_ID: EXS-RPM-022
+# Additional variant 22: WITH UNMATCHED over HIGH+ threshold 15.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (HIGH+)
+    DEFINE
+        HIGH AS metric >= 15
+)
+ORDER BY part, ord;
+----
+1 1 6 NULL NULL NULL
+1 2 8 NULL NULL NULL
+1 3 12 NULL NULL NULL
+1 4 15 HIGH 1 1
+1 5 7 NULL NULL NULL
+1 6 18 HIGH 2 1
+1 7 5 NULL NULL NULL
+1 8 14 NULL NULL NULL
+1 9 16 HIGH 3 1
+2 1 4 NULL NULL NULL
+2 2 11 NULL NULL NULL
+2 3 6 NULL NULL NULL
+2 4 13 NULL NULL NULL
+2 5 17 HIGH 1 1
+2 6 5 NULL NULL NULL
+2 7 19 HIGH 2 1
+
+# CASE_ID: EXS-RPM-024
+# Additional variant 24: WITH UNMATCHED with exclusion is a non-standard extension.
+query IIITII
+SELECT
+    part,
+    ord,
+    metric,
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_rows_per_match_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (LOW ({- MID -}*) HIGH)
+    DEFINE
+        LOW AS metric < 10,
+        MID AS metric >= 10 AND metric < 14,
+        HIGH AS metric >= 14
+)
+ORDER BY part, ord;
+----
+1 1 6 NULL NULL NULL
+1 2 8 LOW 1 1
+1 4 15 HIGH 1 3
+1 5 7 LOW 2 1
+1 6 18 HIGH 2 2
+1 7 5 LOW 3 1
+1 8 14 HIGH 3 2
+1 9 16 NULL NULL NULL
+2 1 4 NULL NULL NULL
+2 2 11 NULL NULL NULL
+2 3 6 LOW 1 1
+2 5 17 HIGH 1 3
+2 6 5 LOW 2 1
+2 7 19 HIGH 2 2

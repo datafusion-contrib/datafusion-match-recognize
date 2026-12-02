@@ -1,0 +1,37 @@
+# C36: SHOW EMPTY MATCHES with outer WHERE cls IS NOT NULL synthetic-filter pushdown
+# CASE_ID: BM-CORE-C36
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: streaming-and-unmatched
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query TIIR
+WITH matched_rows AS (
+    SELECT cls, mn, l_extendedprice
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS mn
+        ALL ROWS PER MATCH SHOW EMPTY MATCHES
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A* B?)
+        DEFINE
+            A AS l_quantity >= 38,
+            B AS l_discount >= 0.08
+    )
+    WHERE cls IS NOT NULL
+)
+SELECT
+    cls,
+    COUNT(*) AS row_cnt,
+    MAX(mn) AS max_mn,
+    ROUND(SUM(l_extendedprice), 2) AS tot_price
+FROM matched_rows
+GROUP BY cls
+ORDER BY cls
+----
+A 15556 596 959582031.52
+B 12294 596 326109410.67

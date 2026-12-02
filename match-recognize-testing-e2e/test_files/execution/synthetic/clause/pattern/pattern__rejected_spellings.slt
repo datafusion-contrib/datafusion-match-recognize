@@ -1,0 +1,166 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# SQL spelling checks and controls for explicit grouping and anchors.
+statement ok
+CREATE TABLE wp09_three (id BIGINT) AS VALUES (1), (2), (3);
+
+statement ok
+CREATE TABLE wp09_five (id BIGINT) AS VALUES (1), (2), (3), (4), (5);
+
+# CASE_ID: EXS-PAT-047
+# Unspaced B$ is rejected instead of becoming an undefined symbol.
+query error MATCH_RECOGNIZE pattern symbol 'B\$' contains '\$'
+SELECT id, mn, cls FROM wp09_three MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B$)
+    DEFINE A AS true
+) ORDER BY id;
+
+# CASE_ID: EXS-PAT-048
+# The dollar-name error precedes DEFINE validation.
+query error MATCH_RECOGNIZE pattern symbol 'B\$' contains '\$'
+SELECT id, mn, cls FROM wp09_three MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (^A | B$)
+    DEFINE B AS id = 3
+) ORDER BY id;
+
+# CASE_ID: EXS-PAT-049
+# PERMUTE rejects an unquoted dollar-containing name.
+query error MATCH_RECOGNIZE pattern symbol 'B\$' contains '\$'
+SELECT id, mn, cls FROM wp09_three MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (PERMUTE(A, B$))
+    DEFINE A AS true
+) ORDER BY id;
+
+# CASE_ID: EXS-PAT-050
+# Exclusion rejects an unquoted dollar-containing name.
+query error MATCH_RECOGNIZE pattern symbol 'B\$' contains '\$'
+SELECT id, mn, cls FROM wp09_three MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A ({- B$ -}))
+    DEFINE A AS true
+) ORDER BY id;
+
+# CASE_ID: EXS-PAT-051
+# A dollar inside a name is rejected with the complete token.
+query error MATCH_RECOGNIZE pattern symbol 'A\$B' contains '\$'
+SELECT id, mn, cls FROM wp09_three MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A$B)
+    DEFINE A AS true
+) ORDER BY id;
+
+# CASE_ID: EXS-PAT-052
+# A spaced end anchor keeps its ordinary meaning.
+query IIT
+SELECT id, mn, cls FROM wp09_three MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A B $)
+    DEFINE A AS true
+) ORDER BY id;
+----
+2 1 A
+3 1 B
+
+# CASE_ID: EXS-PAT-053
+# A quoted dollar-containing name stays an ordinary symbol.
+query IIT
+SELECT id, mn, cls FROM wp09_three MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A "B$")
+    DEFINE A AS true
+) ORDER BY id;
+----
+1 1 A
+2 1 B$
+
+# CASE_ID: EXS-PAT-059
+# A possessive plus suffix is rejected.
+query error MATCH_RECOGNIZE possessive quantifiers are not supported
+SELECT id, mn, cls FROM wp09_five MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A++)
+    DEFINE A AS true
+) ORDER BY id;
+
+# CASE_ID: EXS-PAT-060
+# A possessive star suffix is rejected.
+query error MATCH_RECOGNIZE possessive quantifiers are not supported
+SELECT id, mn, cls FROM wp09_five MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A*+ B)
+    DEFINE A AS true
+) ORDER BY id;
+
+# CASE_ID: EXS-PAT-061
+# Other directly stacked quantifiers are rejected.
+query error MATCH_RECOGNIZE pattern cannot apply two quantifiers to one element
+SELECT id, mn, cls FROM wp09_five MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN (A{2}{2})
+    DEFINE A AS true
+) ORDER BY id;
+
+# CASE_ID: EXS-PAT-062
+# Explicit groups preserve nested bounded repetitions.
+query IIT
+SELECT id, mn, cls FROM wp09_five MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN ((A{2}){2})
+    DEFINE A AS true
+) ORDER BY id;
+----
+1 1 A
+2 1 A
+3 1 A
+4 1 A
+
+# CASE_ID: EXS-PAT-063
+# Explicit groups preserve nested greedy optional repetitions.
+query IIT
+SELECT id, mn, cls FROM wp09_three MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH
+    PATTERN ((A+)? B)
+    DEFINE A AS id < 3, B AS id = 3
+) ORDER BY id;
+----
+1 1 A
+2 1 A
+3 1 B

@@ -1,0 +1,78 @@
+# D17: Nullable naive TIMESTAMP(9)/(6) navigation with fractional values
+# CASE_ID: BM-DIAG-D17
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: temporal-types
+# BENCHMARK_TIER: portable
+# DIAGNOSTIC_TARGET: temporal-timestamp-mapping
+# DIAGNOSTIC_CONTROL: accumulator-backend
+# Materialized timestamp and integer columns have equivalent ordering and nulls.
+
+statement ok
+DROP TABLE IF EXISTS mr_bench_q34;
+
+statement ok
+CREATE TABLE mr_bench_q34 AS
+WITH words AS (
+    SELECT l_suppkey, l_orderkey, l_linenumber,
+           CASE WHEN (l_orderkey + l_linenumber) % 17 = 0 THEN CAST(NULL AS BIGINT)
+                ELSE (l_partkey * 1009 + l_orderkey * 31 + l_linenumber * 9176) % 1000000000
+           END AS fraction_ns,
+           CASE WHEN (l_partkey + l_linenumber) % 19 = 0 THEN CAST(NULL AS BIGINT)
+                ELSE (l_orderkey * 997 + l_partkey * 31 + l_linenumber * 37) % 1000000
+           END AS fraction_us
+    FROM lineitem
+)
+SELECT l_suppkey, l_orderkey, l_linenumber,
+       946730096000000000 + fraction_ns AS event_ns_word,
+       946730096000000 + fraction_us AS event_us_word,
+       CAST('2000-01-01 12:34:56.' || LPAD(CAST(fraction_ns AS VARCHAR), 9, '0')
+            AS TIMESTAMP(9)) AS event_ns,
+       CAST('2000-01-01 12:34:56.' || LPAD(CAST(fraction_us AS VARCHAR), 6, '0')
+            AS TIMESTAMP(6)) AS event_us
+FROM words;
+
+query IIIIII
+SELECT supplier, first_order, first_line, last_order, last_line, matched_rows
+FROM mr_bench_q34 MATCH_RECOGNIZE (
+    PARTITION BY l_suppkey ORDER BY l_orderkey, l_linenumber
+    MEASURES FIRST(l_suppkey) AS supplier,
+        FIRST(A.l_orderkey) AS first_order,
+        FIRST(A.l_linenumber) AS first_line,
+        LAST(B.l_orderkey) AS last_order,
+        LAST(B.l_linenumber) AS last_line,
+        COUNT(*) AS matched_rows
+    ONE ROW PER MATCH PATTERN (A{4} B{1,6})
+    DEFINE A AS TRUE,
+        B AS (event_ns IS NULL OR FIRST(A.event_ns) IS NULL
+                OR event_ns >= FIRST(A.event_ns))
+            AND (event_us IS NULL OR LAST(A.event_us) IS NULL
+                OR event_us <= LAST(A.event_us))
+            AND (event_ns IS NULL OR PREV(A.event_ns, 2) IS NULL
+                OR event_ns <= PREV(A.event_ns, 2))
+)
+ORDER BY supplier, first_order, first_line
+LIMIT 20
+----
+1 2016 1 2309 3 5
+1 4741 4 5031 1 5
+1 6342 2 6887 7 5
+1 8675 1 9219 5 6
+1 17665 3 18051 3 5
+1 18052 1 18244 6 5
+1 18663 6 19429 5 10
+1 21249 1 21761 2 5
+1 24579 4 25223 2 6
+1 25734 3 26021 3 5
+1 27715 4 28514 2 6
+1 28807 2 29062 1 5
+1 29217 2 29413 1 5
+1 30017 2 30596 1 6
+1 30852 1 31200 2 5
+1 31620 1 32071 1 7
+1 37413 1 37665 3 5
+1 40295 6 40832 2 5
+1 46052 1 46372 4 5
+1 48678 2 49216 1 8
+
+statement ok
+DROP TABLE mr_bench_q34;

@@ -1,0 +1,48 @@
+# TPC_DATASET: none
+
+
+# Fixed input for checking PREV(B.price) inside DEFINE B.
+include ../../../../shared/setup/tcx_meta_prev_self_symbol_define.slt.part
+
+# CASE_ID: TCX-META-009
+# In DEFINE B, PREV(B.price) starts at the latest B row, moves one physical
+# row backward in partition order, and reads B.price there.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIIIIII
+SELECT
+    part,
+    start_ord,
+    end_ord,
+    b_rows,
+    first_b_price,
+    last_b_price,
+    match_no
+FROM tcx_meta_prev_self_symbol_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        COUNT(B.*) AS b_rows,
+        FIRST(B.price) AS first_b_price,
+        LAST(B.price) AS last_b_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND (
+            PREV(B.price) IS NULL OR price > PREV(B.price)
+        ),
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 4 2 104 109 1
+1 9 11 1 121 121 2
+2 1 4 2 95 97 1
+2 5 7 1 115 115 2
+
+# The same PREV(B.price) rule applies when C also compares FIRST(A.price).

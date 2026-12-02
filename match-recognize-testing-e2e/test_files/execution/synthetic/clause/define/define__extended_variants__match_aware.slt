@@ -1,0 +1,300 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional A/B/C runs combine DEFINE conditions with navigation and aggregates.
+statement ok
+CREATE TABLE synthetic_define_ext (
+    part INT,
+    ord INT,
+    kind VARCHAR,
+    price INT,
+    qty INT
+);
+
+statement ok
+INSERT INTO synthetic_define_ext VALUES
+    (1, 1, 'A', 100, 5),
+    (1, 2, 'B', 104, 6),
+    (1, 3, 'B', 109, 7),
+    (1, 4, 'C', 111, 4),
+    (1, 5, 'A', 98, 5),
+    (1, 6, 'B', 107, 6),
+    (1, 7, 'B', 102, 5),
+    (1, 8, 'C', 105, 3),
+    (1, 9, 'A', 120, 4),
+    (1, 10, 'B', 121, 4),
+    (1, 11, 'C', 119, 2),
+    (2, 1, 'A', 90, 5),
+    (2, 2, 'B', 95, 6),
+    (2, 3, 'B', 97, 6),
+    (2, 4, 'C', 98, 4),
+    (2, 5, 'A', 110, 5),
+    (2, 6, 'B', 115, 7),
+    (2, 7, 'C', 117, 4),
+    (2, 8, 'A', 105, 3),
+    (2, 9, 'B', 103, 3),
+    (2, 10, 'C', 101, 2);
+
+# CASE_ID: EXS-DEF-007
+# Extended variant 7: DEFINE combines PREV(B.price) condition and FIRST(A.price)-anchored C condition.
+query III
+SELECT part, match_no, b_rows
+FROM synthetic_define_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND (
+            PREV(B.price) IS NULL OR price <= PREV(B.price) + 5
+        ),
+        C AS kind = 'C' AND price >= FIRST(A.price) - 2
+)
+ORDER BY part, match_no;
+----
+1 1 2
+1 2 1
+2 1 2
+2 2 1
+
+# CASE_ID: EXS-DEF-008
+# B's running quantity is capped by the first A quantity plus seven.
+query III
+SELECT
+    part,
+    match_no,
+    b_rows
+FROM synthetic_define_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND SUM(B.qty) <= FIRST(A.qty) + 7,
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 2
+1 2 1
+2 1 2
+2 2 1
+2 3 1
+
+# CASE_ID: EXS-DEF-009
+# A B price drop greater than three rejects that candidate.
+# Part 3 fails only C's lower bound; part 4 meets it exactly.
+query III
+WITH input AS (
+    SELECT part, ord, kind, price FROM synthetic_define_ext
+    UNION ALL
+    SELECT * FROM (VALUES
+        (3, 1, 'A', 100), (3, 2, 'B', 100), (3, 3, 'C', 94),
+        (4, 1, 'A', 100), (4, 2, 'B', 100), (4, 3, 'C', 95)
+    ) AS price_boundaries(part, ord, kind, price)
+)
+SELECT
+    part,
+    match_no,
+    b_rows
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND (
+            PREV(B.price) IS NULL OR price >= PREV(B.price) - 3
+        ),
+        C AS kind = 'C' AND price >= FIRST(A.price) - 5
+)
+ORDER BY part, match_no;
+----
+1 1 2
+1 2 1
+2 1 2
+2 2 1
+2 3 1
+4 1 1
+
+# CASE_ID: EXS-DEF-010
+# C's price may fall at most one below the last B price.
+# Part 3 fails only B's upper bound; part 4 meets both price bounds exactly.
+query IIII
+WITH input AS (
+    SELECT part, ord, kind, price FROM synthetic_define_ext
+    UNION ALL
+    SELECT * FROM (VALUES
+        (3, 1, 'A', 100), (3, 2, 'B', 126), (3, 3, 'C', 125),
+        (4, 1, 'A', 100), (4, 2, 'B', 125), (4, 3, 'C', 124)
+    ) AS price_boundaries(part, ord, kind, price)
+)
+SELECT
+    part,
+    match_no,
+    last_b_price,
+    c_price
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        LAST(B.price) AS last_b_price,
+        FIRST(C.price) AS c_price
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND price <= FIRST(A.price) + 25,
+        C AS kind = 'C' AND price >= LAST(B.price) - 1
+)
+ORDER BY part, match_no;
+----
+1 1 109 111
+1 2 102 105
+2 1 97 98
+2 2 115 117
+4 1 125 124
+
+# CASE_ID: EXS-DEF-011
+# B includes the equality case and rejects a group whose sum exceeds the cap.
+query IIIII
+WITH input AS (
+    SELECT part, ord, kind, qty FROM synthetic_define_ext
+    UNION ALL
+    SELECT * FROM (VALUES (3, 1, 'A', 5), (3, 2, 'B', 14), (3, 3, 'C', 1))
+        AS over_cap(part, ord, kind, qty)
+)
+SELECT part, match_no, anchor_qty, b_rows, b_qty_sum
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.qty) AS anchor_qty,
+        COUNT(B.*) AS b_rows,
+        SUM(B.qty) AS b_qty_sum
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND SUM(B.qty) <= FIRST(A.qty) + 8,
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
+----
+1 1 5 2 13
+1 2 5 2 11
+1 3 4 1 4
+2 1 5 2 12
+2 2 5 1 7
+2 3 3 1 3
+
+# Each partition isolates one boundary. Parts 1 and 2 have identical B prices.
+statement ok
+CREATE TABLE synthetic_define_boundaries (
+    part INT,
+    ord INT,
+    kind VARCHAR,
+    price INT
+);
+
+statement ok
+INSERT INTO synthetic_define_boundaries VALUES
+    (1, 1, 'A', 95), (1, 2, 'B', 90), (1, 3, 'B', 95), (1, 4, 'C', 93),
+    (2, 1, 'A', 94), (2, 2, 'B', 90), (2, 3, 'B', 95), (2, 4, 'C', 93),
+    (3, 1, 'A', 95), (3, 2, 'B', 89), (3, 3, 'C', 93),
+    (4, 1, 'A', 95), (4, 2, 'B', 90), (4, 3, 'C', 92),
+    (5, 1, 'A', 95), (5, 2, 'B', 90), (5, 3, 'B', 90), (5, 4, 'B', 90), (5, 5, 'C', 93),
+    (6, 1, 'A', 95), (6, 2, 'C', 93);
+
+# CASE_ID: EXS-DEF-013
+# Equality passes all three price checks. Parts 2, 3, and 4 each fail one check.
+query II
+SELECT part, b_rows
+FROM synthetic_define_boundaries MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A' AND price >= 95,
+        B AS kind = 'B' AND price >= FIRST(A.price) - 5,
+        C AS kind = 'C' AND price >= FIRST(A.price) - 2
+)
+ORDER BY part;
+----
+1 2
+5 3
+
+# CASE_ID: EXS-DEF-014
+# B permits at most two rows and C requires at least one. B* permits either violation.
+query II
+SELECT part, b_rows
+FROM synthetic_define_boundaries MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    PATTERN (A B* C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND COUNT(B.*) <= 2,
+        C AS kind = 'C' AND COUNT(B.*) >= 1
+)
+ORDER BY part;
+----
+1 2
+2 2
+3 1
+4 1
+
+# CASE_ID: EXS-DEF-015
+# The same B sum of 185 meets part 1's cap and exceeds part 2's cap by one.
+query III
+SELECT part, a_price, sum_b_price
+FROM synthetic_define_boundaries MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.price) AS a_price,
+        SUM(B.price) AS sum_b_price
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B' AND SUM(B.price) <= FIRST(A.price) + 90,
+        C AS kind = 'C'
+)
+ORDER BY part;
+----
+1 95 185
+3 95 89
+4 95 90

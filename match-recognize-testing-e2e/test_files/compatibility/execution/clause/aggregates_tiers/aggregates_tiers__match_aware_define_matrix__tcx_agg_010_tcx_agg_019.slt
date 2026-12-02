@@ -1,0 +1,273 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# DEFINE conditions that use aggregates over TPC-H lineitem rows in both engines.
+
+# B limits the matched run with COUNT(B.*)
+
+# CASE_ID: TCX-AGG-010
+# B limits COUNT(B.*) while matching A B+ C.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1 AND COUNT(B.*) <= 2,
+            C AS l_quantity >= 1
+    )
+) q;
+----
+12890 47296
+
+# CASE_ID: TCX-AGG-011
+# B limits COUNT(B.*) while matching A B{1,2} C.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1 AND COUNT(B.*) <= 4,
+            C AS l_quantity >= 1
+    )
+) q;
+----
+32275 118383
+
+# CASE_ID: TCX-AGG-012
+# B limits COUNT(B.*) while matching A B? C.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B? C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1 AND COUNT(B.*) <= 6,
+            C AS l_quantity >= 1
+    )
+) q;
+----
+19338 53714
+
+# CASE_ID: TCX-AGG-013
+# B limits COUNT(B.*) while matching A B* C.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B* C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1 AND COUNT(B.*) <= 8,
+            C AS l_quantity >= 1
+    )
+) q;
+----
+45175 165782
+
+# B limits the matched run with SUM(B.l_quantity)
+
+# CASE_ID: TCX-AGG-014
+# B limits SUM(B.l_quantity) while matching A B+ C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B+ C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1 AND SUM(B.l_quantity) <= 3,
+            C AS l_quantity >= 1
+    )
+) q;
+----
+1947 5870
+
+# CASE_ID: TCX-AGG-015
+# B limits SUM(B.l_quantity) while matching A B{1,2} C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1 AND SUM(B.l_quantity) <= 5,
+            C AS l_quantity >= 1
+    )
+) q;
+----
+2927 8861
+
+# CASE_ID: TCX-AGG-016
+# B limits SUM(B.l_quantity) while matching A B? C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B? C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1 AND SUM(B.l_quantity) <= 7,
+            C AS l_quantity >= 1
+    )
+) q;
+----
+45175 94841
+
+# CASE_ID: TCX-AGG-017
+# B limits SUM(B.l_quantity) while matching A B* C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B* C)
+        DEFINE
+            A AS l_quantity >= 1,
+            B AS l_quantity >= 1 AND SUM(B.l_quantity) <= 9,
+            C AS l_quantity >= 1
+    )
+) q;
+----
+24597 52692
+
+# C compares its price with the average price of B rows
+
+# CASE_ID: TCX-AGG-018
+# C compares l_extendedprice with AVG(B.l_extendedprice) while matching A B+ C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS l_discount >= 0.00,
+            B AS l_quantity >= 1,
+            C AS l_extendedprice >= AVG(B.l_extendedprice)
+    )
+) q;
+----
+9410 43130
+
+# CASE_ID: TCX-AGG-019
+# C compares l_extendedprice with AVG(B.l_extendedprice) while matching A B{1,2} C.
+query II
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(m_rows), 0) AS BIGINT) AS row_sum
+FROM (
+    SELECT m_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES COUNT(*) AS m_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B{1,2} C)
+        DEFINE
+            A AS l_discount >= 0.00,
+            B AS l_quantity >= 1,
+            C AS l_extendedprice >= AVG(B.l_extendedprice)
+    )
+) q;
+----
+21265 74133

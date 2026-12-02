@@ -1,0 +1,408 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional key combinations show which matches stay separate under PARTITION BY.
+statement ok
+CREATE TABLE synthetic_partition_by_ext (
+    account INT,
+    desk VARCHAR,
+    ts INT,
+    pnl INT
+);
+
+statement ok
+INSERT INTO synthetic_partition_by_ext VALUES
+    (1, 'EQ', 1, 120),
+    (1, 'EQ', 2, 125),
+    (1, 'EQ', 3, 90),
+    (1, 'EQ', 4, 130),
+    (1, 'EQ', 5, 80),
+    (1, 'FX', 1, 110),
+    (1, 'FX', 2, 95),
+    (1, 'FX', 3, 115),
+    (1, 'FX', 4, 85),
+    (2, 'EQ', 1, 140),
+    (2, 'EQ', 2, 92),
+    (2, 'EQ', 3, 135),
+    (2, 'EQ', 4, 88),
+    (2, 'FX', 1, 112),
+    (2, 'FX', 2, 118),
+    (2, 'FX', 3, 94);
+
+# CASE_ID: EXS-PART-014
+# Extended variant 14: multi-key account+phase partitioning isolates early/late streams per account.
+query I
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        CASE
+            WHEN ts <= 2 THEN 'EARLY'
+            ELSE 'LATE'
+        END AS phase_bucket
+    FROM synthetic_partition_by_ext
+),
+mr AS (
+    SELECT
+        account,
+        phase_bucket,
+        match_no,
+        run_len
+    FROM src
+    MATCH_RECOGNIZE (
+        PARTITION BY account, phase_bucket
+        ORDER BY desk, ts
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (HIGH+ LOW)
+        DEFINE
+            HIGH AS pnl >= 110,
+            LOW AS pnl < 100
+    )
+),
+per_partition AS (
+    SELECT
+        account,
+        phase_bucket,
+        MAX(match_no) AS max_match_no,
+        SUM(run_len) AS total_run_len
+    FROM mr
+    GROUP BY account, phase_bucket
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 4
+         AND SUM(max_match_no) = 5
+         AND SUM(total_run_len) = 12
+         AND SUM(CASE WHEN account = 1 AND phase_bucket = 'LATE' AND max_match_no = 2 THEN 1 ELSE 0 END) = 1
+         AND SUM(CASE WHEN max_match_no = 1 THEN 1 ELSE 0 END) = 3
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM per_partition
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PART-015
+# Extended variant 15: multi-key partitioning with descending order leaves one partition unmatched.
+query I
+WITH mr AS (
+    SELECT
+        account,
+        desk,
+        match_no,
+        run_len
+    FROM synthetic_partition_by_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY account, desk
+        ORDER BY ts DESC
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (HIGH+ LOW)
+        DEFINE
+            HIGH AS pnl >= 110,
+            LOW AS pnl < 100
+    )
+),
+per_partition AS (
+    SELECT
+        account,
+        desk,
+        MAX(match_no) AS max_match_no,
+        SUM(run_len) AS total_run_len
+    FROM mr
+    GROUP BY account, desk
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 3
+         AND SUM(max_match_no) = 3
+         AND SUM(total_run_len) = 6
+         AND SUM(CASE WHEN account = 2 AND desk = 'FX' THEN 1 ELSE 0 END) = 0
+         AND SUM(CASE WHEN max_match_no = 1 THEN 1 ELSE 0 END) = 3
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM per_partition
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PART-016
+# Extended variant 16: composite partition key with nullable desk component keeps per-account NULL streams separate.
+query I
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        CASE
+            WHEN desk = 'FX' THEN CAST(NULL AS VARCHAR)
+            ELSE desk
+        END AS desk_or_null
+    FROM synthetic_partition_by_ext
+),
+mr AS (
+    SELECT
+        account,
+        desk_or_null,
+        match_no,
+        run_len
+    FROM src
+    MATCH_RECOGNIZE (
+        PARTITION BY account, desk_or_null
+        ORDER BY ts
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (HIGH+ LOW)
+        DEFINE
+            HIGH AS pnl >= 110,
+            LOW AS pnl < 100
+    )
+),
+per_partition AS (
+    SELECT
+        account,
+        desk_or_null,
+        MAX(match_no) AS max_match_no,
+        SUM(run_len) AS total_run_len
+    FROM mr
+    GROUP BY account, desk_or_null
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 4
+         AND SUM(max_match_no) = 7
+         AND SUM(total_run_len) = 16
+         AND SUM(CASE WHEN desk_or_null IS NULL THEN 1 ELSE 0 END) = 2
+         AND SUM(CASE WHEN desk_or_null IS NULL THEN max_match_no ELSE 0 END) = 3
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM per_partition
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PART-017
+# Extended variant 17: desk partitioning with reversed account tie-break reshapes desk-local match boundaries.
+query I
+WITH mr AS (
+    SELECT
+        desk,
+        match_no,
+        run_len
+    FROM synthetic_partition_by_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY desk
+        ORDER BY ts, account DESC
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (HIGH+ LOW)
+        DEFINE
+            HIGH AS pnl >= 110,
+            LOW AS pnl < 100
+    )
+),
+per_desk AS (
+    SELECT
+        desk,
+        MAX(match_no) AS max_match_no,
+        SUM(run_len) AS total_run_len
+    FROM mr
+    GROUP BY desk
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 2
+         AND SUM(max_match_no) = 5
+         AND SUM(total_run_len) = 14
+         AND SUM(CASE WHEN desk = 'EQ' AND max_match_no = 3 THEN 1 ELSE 0 END) = 1
+         AND SUM(CASE WHEN desk = 'FX' AND max_match_no = 2 THEN 1 ELSE 0 END) = 1
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM per_desk
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PART-018
+# Extended variant 18: parity-expression partition key groups odd/even timestamp streams.
+query I
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        ts % 2 AS ts_parity
+    FROM synthetic_partition_by_ext
+),
+mr AS (
+    SELECT
+        ts_parity,
+        match_no,
+        run_len
+    FROM src
+    MATCH_RECOGNIZE (
+        PARTITION BY ts_parity
+        ORDER BY account, desk, ts
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (HIGH+ LOW)
+        DEFINE
+            HIGH AS pnl >= 110,
+            LOW AS pnl < 100
+    )
+),
+per_parity AS (
+    SELECT
+        ts_parity,
+        MAX(match_no) AS max_match_no,
+        SUM(run_len) AS total_run_len
+    FROM mr
+    GROUP BY ts_parity
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 2
+         AND SUM(max_match_no) = 3
+         AND SUM(total_run_len) = 11
+         AND SUM(CASE WHEN ts_parity = 0 AND max_match_no = 1 THEN 1 ELSE 0 END) = 1
+         AND SUM(CASE WHEN ts_parity = 1 AND max_match_no = 2 THEN 1 ELSE 0 END) = 1
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM per_parity
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PART-019
+# Extended variant 19: nullable expression key concentrates matched rows into the NULL-key partition.
+query I
+WITH src AS (
+    SELECT
+        account,
+        desk,
+        ts,
+        pnl,
+        CASE
+            WHEN pnl >= 130 THEN account
+            ELSE CAST(NULL AS INT)
+        END AS hi_account_or_null
+    FROM synthetic_partition_by_ext
+),
+mr AS (
+    SELECT
+        hi_account_or_null,
+        match_no,
+        run_len
+    FROM src
+    MATCH_RECOGNIZE (
+        PARTITION BY hi_account_or_null
+        ORDER BY account, desk, ts
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (HIGH+ LOW)
+        DEFINE
+            HIGH AS pnl >= 110,
+            LOW AS pnl < 100
+    )
+),
+per_key AS (
+    SELECT
+        hi_account_or_null,
+        MAX(match_no) AS max_match_no,
+        SUM(run_len) AS total_run_len
+    FROM mr
+    GROUP BY hi_account_or_null
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 1
+         AND SUM(max_match_no) = 4
+         AND SUM(total_run_len) = 10
+         AND SUM(CASE WHEN hi_account_or_null IS NULL THEN 1 ELSE 0 END) = 1
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM per_key
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-PART-020
+# Each account/timestamp partition orders its rows by desk.
+query I
+WITH mr AS (
+    SELECT
+        account,
+        ts,
+        match_no,
+        run_len
+    FROM synthetic_partition_by_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY account, ts
+        ORDER BY desk
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (HIGH+ LOW)
+        DEFINE
+            HIGH AS pnl >= 110,
+            LOW AS pnl < 100
+    )
+),
+per_partition AS (
+    SELECT
+        account,
+        ts,
+        MAX(match_no) AS max_match_no,
+        SUM(run_len) AS total_run_len
+    FROM mr
+    GROUP BY account, ts
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 3
+         AND SUM(max_match_no) = 3
+         AND SUM(total_run_len) = 6
+         AND SUM(CASE WHEN max_match_no = 1 THEN 1 ELSE 0 END) = 3
+         AND SUM(CASE WHEN account = 1 AND ts IN (2, 4) THEN 1 ELSE 0 END) = 2
+         AND SUM(CASE WHEN account = 2 AND ts = 3 THEN 1 ELSE 0 END) = 1
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM per_partition
+ORDER BY ok_flag;
+----
+1

@@ -1,0 +1,334 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-ORD-004
+# TPCH clause 02: ascending order preserves first <= last orderkey per match.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_orderkey,
+        last_orderkey,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_orderkey) AS first_orderkey,
+            LAST(A.l_orderkey) AS last_orderkey,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{3,5})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 3 AND 5 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_orderkey <= last_orderkey THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-005
+# TPCH clause 02: descending order preserves first >= last orderkey per match.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('MAIL', 'RAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_orderkey,
+        last_orderkey,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey DESC, l_linenumber DESC
+        MEASURES
+            FIRST(A.l_orderkey) AS first_orderkey,
+            LAST(A.l_orderkey) AS last_orderkey,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.03
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_orderkey >= last_orderkey THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-006
+# TPCH clause 02: shipdate-first ordering preserves first <= last shipdate.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipdate,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'REG AIR', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_shipdate,
+        last_shipdate,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipdate) AS first_shipdate,
+            LAST(A.l_shipdate) AS last_shipdate,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_tax >= 0.04
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 5 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_shipdate <= last_shipdate THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-007
+# TPCH clause 02: deterministic tie-breakers using l_linenumber DESC within orderkey.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+),
+mr AS (
+    SELECT
+        first_orderkey,
+        last_orderkey,
+        first_line,
+        last_line,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber DESC
+        MEASURES
+            FIRST(A.l_orderkey) AS first_orderkey,
+            LAST(A.l_orderkey) AS last_orderkey,
+            FIRST(A.l_linenumber) AS first_line,
+            LAST(A.l_linenumber) AS last_line,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.03
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(
+            CASE
+                WHEN first_orderkey < last_orderkey THEN 0
+                WHEN first_orderkey = last_orderkey AND first_line >= last_line THEN 0
+                ELSE 1
+            END
+         ) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-008
+# TPCH clause 02: descending shipdate ordering preserves first >= last shipdate.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipdate,
+        l_tax
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'REG AIR')
+),
+mr AS (
+    SELECT
+        first_shipdate,
+        last_shipdate,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_shipdate DESC, l_orderkey DESC, l_linenumber DESC
+        MEASURES
+            FIRST(A.l_shipdate) AS first_shipdate,
+            LAST(A.l_shipdate) AS last_shipdate,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_tax >= 0.03
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_shipdate >= last_shipdate THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-009
+# TPCH clause 02: ascending shipdate/orderkey ordering preserves first <= last shipdate.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipdate,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_shipdate,
+        last_shipdate,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipdate) AS first_shipdate,
+            LAST(A.l_shipdate) AS last_shipdate,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_shipdate <= last_shipdate THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXT-ORD-010
+# TPCH clause 02: descending shipdate/orderkey ordering preserves first >= last shipdate.
+query I
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_shipdate,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+),
+mr AS (
+    SELECT
+        first_shipdate,
+        last_shipdate,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_shipdate DESC, l_orderkey DESC, l_linenumber DESC
+        MEASURES
+            FIRST(A.l_shipdate) AS first_shipdate,
+            LAST(A.l_shipdate) AS last_shipdate,
+            COUNT(A.*) AS run_len
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.02
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN run_len BETWEEN 2 AND 4 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN first_shipdate >= last_shipdate THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1

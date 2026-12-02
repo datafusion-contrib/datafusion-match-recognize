@@ -1,0 +1,44 @@
+# Q05: End-anchored ($) trailing declining inventory streak with PREV
+# CASE_ID: BM-TPCDS-Q05
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: tpcds-inventory
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: inventory | inv_warehouse_sk, inv_item_sk; inv_date_sk ASC
+
+query IIIII
+WITH inv AS (
+    SELECT inv_warehouse_sk, inv_item_sk, inv_date_sk, inv_quantity_on_hand AS qty
+    FROM inventory
+),
+matches AS (
+    SELECT inv_warehouse_sk, streak_len, start_qty, end_qty
+    FROM inv
+    MATCH_RECOGNIZE (
+        PARTITION BY inv_warehouse_sk, inv_item_sk
+        ORDER BY inv_date_sk
+        MEASURES
+            COUNT(*) AS streak_len,
+            FIRST(DECLINE.qty) AS start_qty,
+            LAST(DECLINE.qty) AS end_qty
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (DECLINE{3,} $)
+        DEFINE
+            DECLINE AS qty IS NOT NULL AND PREV(qty) IS NOT NULL AND qty < PREV(qty)
+    )
+)
+SELECT
+    inv_warehouse_sk,
+    COUNT(*) AS match_cnt,
+    SUM(streak_len) AS sum_len,
+    MAX(streak_len) AS max_len,
+    SUM(start_qty - end_qty) AS total_drop
+FROM matches
+GROUP BY inv_warehouse_sk
+ORDER BY inv_warehouse_sk
+----
+1 590 1878 7 254484
+2 588 1894 6 257328
+3 591 1898 6 265257
+4 586 1904 7 255149
+5 608 1955 6 268579

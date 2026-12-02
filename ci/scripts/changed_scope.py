@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
+
+"""Select expensive CI checks conservatively; unknown changes run Rust checks."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+
+
+def scope(paths):
+    def documentation(path):
+        return (
+            path.startswith("docs/") and Path(path).suffix not in {".rs", ".sql", ".proto"}
+            or path.endswith(".md") and "/" not in path
+            or path.startswith(".github/ISSUE_TEMPLATE/")
+            or path == ".github/pull_request_template.md"
+        )
+
+    rust = any(not documentation(path) for path in paths)
+    msrv = rust and any(
+        Path(path).suffix in {".rs", ".toml", ".lock", ".proto"}
+        or path.startswith("rust-toolchain")
+        or path in {"ci/scripts/modules/rust_msrv.sh", ".github/workflows/ci.yml"}
+        for path in paths
+    )
+    return rust, msrv
+
+
+def main():
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch")
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    base = (
+        event.get("pull_request", {}).get("base", {}).get("sha")
+        if event_name == "pull_request" else event.get("before")
+    )
+    forced = event_name == "push" and bool(event.get("forced"))
+    rust, msrv = True, True
+    if not forced and event_name in {"push", "pull_request"} and base and set(base) != {"0"}:
+        result = subprocess.run(
+            ["git", "diff", "--no-renames", "--name-only", base, "HEAD"],
+            capture_output=True, text=True,
+        )
+        # Missing or empty diffs (e.g. force-pushes or empty commits) run every check.
+        if result.returncode == 0:
+            paths = result.stdout.splitlines()
+            if paths:
+                rust, msrv = scope(paths)
+    output = f"rust={str(rust).lower()}\nmsrv={str(msrv).lower()}\n"
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as target:
+        target.write(output)
+    print(output, end="")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,39 @@
+name: Feature request
+description: Propose a capability for a concrete use case
+labels: [enhancement]
+body:
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues for the same request.
+          required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or goal
+      description: Describe the work you cannot complete, including the relevant SQL or integration context.
+    validations:
+      required: true
+
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Successful outcome
+      description: Describe the behavior or result that would meet the need.
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints and alternatives
+      description: Describe relevant compatibility constraints and alternatives you considered.
+
+  - type: textarea
+    id: additional
+    attributes:
+      label: Additional context
+      description: Add examples or other context that helps evaluate the request.

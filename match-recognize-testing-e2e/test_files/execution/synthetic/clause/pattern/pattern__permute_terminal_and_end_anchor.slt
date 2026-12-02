@@ -1,0 +1,666 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Phase sequences exercise PERMUTE limits, terminal alternation, and end anchors.
+statement ok
+CREATE TABLE synthetic_pattern (
+    part INT,
+    ord INT,
+    tag VARCHAR,
+    score INT
+);
+
+statement ok
+INSERT INTO synthetic_pattern VALUES
+    (1, 1, 'S', 5),
+    (1, 2, 'A', 10),
+    (1, 3, 'B', 20),
+    (1, 4, 'B', 22),
+    (1, 5, 'C', 32),
+    (1, 6, 'A', 11),
+    (1, 7, 'X', 40),
+    (1, 8, 'B', 21),
+    (1, 9, 'C', 34),
+    (1, 10, 'A', 12),
+    (1, 11, 'B', 23),
+    (1, 12, 'E', 50),
+    (2, 1, 'S', 6),
+    (2, 2, 'A', 13),
+    (2, 3, 'B', 24),
+    (2, 4, 'C', 33),
+    (2, 5, 'A', 14),
+    (2, 6, 'X', 41),
+    (2, 7, 'B', 25),
+    (2, 8, 'C', 35),
+    (2, 9, 'E', 51);
+
+statement ok
+CREATE TABLE synthetic_pattern_permute_limit_v1 (
+    part INT,
+    ord INT,
+    tag VARCHAR
+);
+
+statement ok
+INSERT INTO synthetic_pattern_permute_limit_v1 VALUES
+    (1, 1, 'F'),
+    (1, 2, 'E'),
+    (1, 3, 'D'),
+    (1, 4, 'C'),
+    (1, 5, 'B'),
+    (1, 6, 'A'),
+    (1, 7, 'G');
+
+# CASE_ID: EXS-PAT-027
+# Core case 11: PERMUTE accepts seven symbols, which expand to the default limit of 5,040 branches.
+query IIIIIIIII
+SELECT
+    part,
+    a_ord,
+    b_ord,
+    c_ord,
+    d_ord,
+    e_ord,
+    f_ord,
+    g_ord,
+    match_no
+FROM synthetic_pattern_permute_limit_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS a_ord,
+        FIRST(B.ord) AS b_ord,
+        FIRST(C.ord) AS c_ord,
+        FIRST(D.ord) AS d_ord,
+        FIRST(E.ord) AS e_ord,
+        FIRST(F.ord) AS f_ord,
+        FIRST(G.ord) AS g_ord,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (PERMUTE(A, B, C, D, E, F, G))
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C',
+        D AS tag = 'D',
+        E AS tag = 'E',
+        F AS tag = 'F',
+        G AS tag = 'G'
+)
+ORDER BY part, match_no;
+----
+1 6 5 4 3 2 1 7 1
+
+# CASE_ID: EXS-PAT-028
+# Core case 12: PERMUTE rejects eight symbols because 8! exceeds the 5,040-branch limit.
+query error MATCH_RECOGNIZE pattern compile cost exceeds limit: permute branches 40320 > 5040
+SELECT
+    part,
+    match_no
+FROM synthetic_pattern_permute_limit_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (PERMUTE(A, B, C, D, E, F, G, H))
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C',
+        D AS tag = 'D',
+        E AS tag = 'E',
+        F AS tag = 'F',
+        G AS tag = 'G',
+        H AS tag = 'H'
+);
+
+statement ok
+SET match_recognize.limits.pattern_max_permute_branches = 6;
+
+# CASE_ID: EXS-PAT-029
+# Core case 13: SQL SET lowers the branch limit to six, so a four-symbol PERMUTE is rejected.
+query error MATCH_RECOGNIZE pattern compile cost exceeds limit: permute branches 24 > 6
+SELECT
+    part,
+    match_no
+FROM synthetic_pattern_permute_limit_v1
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (PERMUTE(A, B, C, D))
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C',
+        D AS tag = 'D'
+);
+
+statement ok
+SET match_recognize.limits.pattern_max_permute_branches = 5040;
+
+# CASE_ID: EXS-PAT-030
+# With SKIP TO NEXT ROW, the terminal alternation emits each suffix of a consecutive matching run.
+query IIIIIII
+SELECT
+    part,
+    match_no,
+    first_left_ord,
+    first_right_ord,
+    left_rows,
+    right_rows,
+    run_len
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(LEFTY.ord) AS first_left_ord,
+        FIRST(RIGHTY.ord) AS first_right_ord,
+        COUNT(LEFTY.*) AS left_rows,
+        COUNT(RIGHTY.*) AS right_rows,
+        COUNT(*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN ((LEFTY|RIGHTY)+)
+    DEFINE
+        LEFTY AS tag IN ('A', 'B'),
+        RIGHTY AS tag IN ('C', 'X')
+)
+ORDER BY part, match_no;
+----
+1 1 2 5 7 3 10
+1 2 3 5 6 3 9
+1 3 4 5 5 3 8
+1 4 6 5 4 3 7
+1 5 6 7 4 2 6
+1 6 8 7 3 2 5
+1 7 8 9 3 1 4
+1 8 10 9 2 1 3
+1 9 10 NULL 2 0 2
+1 10 11 NULL 1 0 1
+2 1 2 4 4 3 7
+2 2 3 4 3 3 6
+2 3 5 4 2 3 5
+2 4 5 6 2 2 4
+2 5 7 6 1 2 3
+2 6 7 8 1 1 2
+2 7 NULL 8 0 1 1
+
+# CASE_ID: EXS-PAT-031
+# SKIP TO NEXT ROW emits overlapping matches of up to four rows, with a minimum of two.
+query IIIIIII
+SELECT
+    part,
+    match_no,
+    first_left_ord,
+    first_right_ord,
+    left_rows,
+    right_rows,
+    run_len
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(LEFTY.ord) AS first_left_ord,
+        FIRST(RIGHTY.ord) AS first_right_ord,
+        COUNT(LEFTY.*) AS left_rows,
+        COUNT(RIGHTY.*) AS right_rows,
+        COUNT(*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN ((LEFTY|RIGHTY){2,4})
+    DEFINE
+        LEFTY AS tag IN ('A', 'B'),
+        RIGHTY AS tag IN ('C', 'X')
+)
+ORDER BY part, match_no;
+----
+1 1 2 5 3 1 4
+1 2 3 5 3 1 4
+1 3 4 5 2 2 4
+1 4 6 5 2 2 4
+1 5 6 7 2 2 4
+1 6 8 7 2 2 4
+1 7 8 9 3 1 4
+1 8 10 9 2 1 3
+1 9 10 NULL 2 0 2
+2 1 2 4 3 1 4
+2 2 3 4 2 2 4
+2 3 5 4 2 2 4
+2 4 5 6 2 2 4
+2 5 7 6 1 2 3
+2 6 7 8 1 1 2
+
+# CASE_ID: EXS-PAT-032
+# SKIP PAST LAST ROW emits non-overlapping matches of up to four rows, with a minimum of two.
+query IIIIIII
+SELECT
+    part,
+    match_no,
+    first_left_ord,
+    first_right_ord,
+    left_rows,
+    right_rows,
+    run_len
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(LEFTY.ord) AS first_left_ord,
+        FIRST(RIGHTY.ord) AS first_right_ord,
+        COUNT(LEFTY.*) AS left_rows,
+        COUNT(RIGHTY.*) AS right_rows,
+        COUNT(*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN ((LEFTY|RIGHTY){2,4})
+    DEFINE
+        LEFTY AS tag IN ('A', 'B'),
+        RIGHTY AS tag IN ('C', 'X')
+)
+ORDER BY part, match_no;
+----
+1 1 2 5 3 1 4
+1 2 6 7 2 2 4
+1 3 10 NULL 2 0 2
+2 1 2 4 3 1 4
+2 2 7 6 1 2 3
+
+# CASE_ID: EXS-PAT-033
+# Reversed bounded quantifiers are invalid instead of degrading to the lower bound.
+query error MATCH_RECOGNIZE pattern quantifier lower bound 3 exceeds upper bound 2
+SELECT
+    part,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A{3,2})
+    DEFINE
+        A AS tag = 'A'
+);
+
+# CASE_ID: EXS-PAT-034
+# An empty pattern ending in `$` produces one match after the final input row.
+query I
+SELECT
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    ORDER BY part, ord
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A* $)
+    DEFINE
+        A AS false
+)
+ORDER BY match_no;
+----
+1
+
+# CASE_ID: EXS-PAT-035
+# SHOW EMPTY MATCHES emits one row for an empty match after the final input row.
+query TII
+SELECT
+    cls,
+    match_no,
+    seq_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    ORDER BY part, ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A* $)
+    DEFINE
+        A AS false
+)
+ORDER BY match_no, seq_no;
+----
+NULL 1 1
+
+# CASE_ID: EXS-PAT-036
+# A nullable end-anchored repeat starts after a row that fails its symbol.
+query III rowsort
+WITH t(id) AS (VALUES (1), (2), (3))
+SELECT mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    PATTERN (A* $)
+    DEFINE A AS id >= 2
+);
+----
+1 2 2
+2 0 NULL
+
+# CASE_ID: EXS-PAT-037
+# A broken prefix cannot supply the start of the final qualifying suffix.
+query III rowsort
+WITH t(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    PATTERN (A* $)
+    DEFINE A AS id <> 2
+);
+----
+1 3 3
+2 0 NULL
+
+# CASE_ID: EXS-PAT-038
+# A bounded nullable end-anchored repeat keeps its actual suffix start.
+query III rowsort
+WITH t(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    PATTERN (A{0,3} $)
+    DEFINE A AS id >= 4
+);
+----
+1 2 4
+2 0 NULL
+
+# CASE_ID: EXS-PAT-039
+# Input lookahead does not let a zero-row source consume at a later start.
+query IIIT rowsort
+WITH t(o, x) AS (VALUES (1, 1), (2, 2))
+SELECT mn, cnt, s, cls
+FROM t MATCH_RECOGNIZE (
+    ORDER BY o
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(o) AS s,
+             CLASSIFIER() AS cls
+    ONE ROW PER MATCH
+    PATTERN (A* B? $)
+    DEFINE A AS NEXT(x) IS NULL OR NEXT(x) <= x, B AS TRUE
+);
+----
+1 1 2 A
+2 0 NULL NULL
+
+# CASE_ID: EXS-PAT-040
+# A nullable repeated group starts at the first complete final A B sequence.
+query III rowsort
+WITH t(id) AS (VALUES (1), (2), (3), (4), (5))
+SELECT mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    PATTERN ((A B)* $)
+    DEFINE A AS id IN (2, 4), B AS id IN (3, 5)
+);
+----
+1 4 2
+2 0 NULL
+
+# CASE_ID: EXS-PAT-041
+# Nullable alternation preserves the real full-partition path.
+query III rowsort
+WITH t(id, v) AS (VALUES (1, 'b'), (2, 'a'), (3, 'a'))
+SELECT mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    PATTERN ((A | B)* $)
+    DEFINE A AS v = 'a', B AS v = 'b'
+);
+----
+1 3 1
+2 0 NULL
+
+# CASE_ID: EXS-PAT-042
+# Each logical partition can reject its first start and match a later suffix.
+query TIII
+WITH t(p, id) AS (VALUES ('p1', 1), ('p1', 2), ('p2', 1), ('p2', 3))
+SELECT p, mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    PARTITION BY p
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    PATTERN (A* $)
+    DEFINE A AS id > 1
+)
+ORDER BY p, mn;
+----
+p1 1 1 2
+p1 2 0 NULL
+p2 1 1 3
+p2 2 0 NULL
+
+# CASE_ID: EXS-PAT-043
+# All-row output includes the physical suffix followed by its terminal empty match.
+query ITII
+WITH t(id) AS (VALUES (1), (2), (3))
+SELECT id, cls, mn, seq
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS mn,
+             MATCH_SEQUENCE_NUMBER() AS seq
+    ALL ROWS PER MATCH
+    PATTERN (A* $)
+    DEFINE A AS id >= 2
+)
+ORDER BY mn, seq;
+----
+2 A 1 1
+3 A 1 2
+NULL NULL 2 1
+
+# CASE_ID: EXS-PAT-044
+# TO NEXT ROW keeps overlapping suffix matches before the terminal empty match.
+query III
+WITH t(id) AS (VALUES (1), (2), (3))
+SELECT mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A* $)
+    DEFINE A AS id >= 2
+)
+ORDER BY mn;
+----
+1 2 2
+2 1 3
+3 0 NULL
+
+# CASE_ID: EXS-PAT-045
+# A terminal zero-width branch follows the earlier physical A matches.
+query III
+WITH t(id) AS (VALUES (1), (2), (3))
+SELECT mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    PATTERN (A | $)
+    DEFINE A AS id IN (1, 3)
+)
+ORDER BY mn;
+----
+1 1 1
+2 1 3
+3 0 NULL
+
+# CASE_ID: EXS-PAT-046
+# A physical A match and the later terminal empty match are both retained.
+query III
+WITH t(id) AS (VALUES (1), (2), (3))
+SELECT mn, cnt, s
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(id) AS s
+    ONE ROW PER MATCH
+    PATTERN (A | $)
+    DEFINE A AS id = 1
+)
+ORDER BY mn;
+----
+1 1 1
+2 0 NULL
+
+# CASE_ID: EXS-PAT-064
+# Unanchored empty matches preserve composite/NULL keys and add one terminal marker.
+query TIIIIIIIIIIIIIIITI
+WITH t(p, q, id) AS (VALUES ('p', 1, 1), ('p', 1, 2), (NULL, 2, 1))
+SELECT p, q, id, mn, n, s, last_id, prev_id, next_id, prev_a, next_a, direct_id, filled_id, non_null, a_rows, total, cls, seq
+FROM t MATCH_RECOGNIZE (
+    PARTITION BY p, q ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS n, FIRST(id) AS s,
+             LAST(id) AS last_id, PREV(id) AS prev_id, NEXT(id) AS next_id,
+             PREV(A.id, 1, 99) AS prev_a, NEXT(A.id, 1, 99) AS next_a,
+             id AS direct_id, COALESCE(id, 99) AS filled_id,
+             COUNT(id) AS non_null, COUNT(A.*) AS a_rows, SUM(id) AS total,
+             CLASSIFIER() AS cls, MATCH_SEQUENCE_NUMBER() AS seq
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE A AS FALSE
+)
+ORDER BY p NULLS FIRST, q, mn;
+----
+NULL 2 1 1 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
+NULL 2 NULL 2 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
+p 1 1 1 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
+p 1 2 2 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
+p 1 NULL 3 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
+
+# CASE_ID: EXS-PAT-065
+# OMIT hides physical and terminal empties while preserving the consuming match's number.
+query III
+WITH t(id) AS (VALUES (1), (2))
+SELECT id, mn, n
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS n
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE A AS id = 2
+)
+ORDER BY mn;
+----
+2 2 1
+
+# CASE_ID: EXS-PAT-066
+# An empty input has no partition and therefore no terminal empty match.
+query I
+WITH t(id) AS (SELECT 1 WHERE FALSE)
+SELECT COUNT(*)
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn
+    ONE ROW PER MATCH
+    PATTERN (A*)
+    DEFINE A AS TRUE
+);
+----
+0
+
+# CASE_ID: EXS-PAT-067
+# Computed keys preserve partition identity without inventing terminal input values.
+query IIII
+WITH t(p, id) AS (VALUES (1, 1), (3, 2))
+SELECT p, id, mn, n FROM t MATCH_RECOGNIZE (
+    PARTITION BY p % 2 ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS n
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*) DEFINE A AS FALSE
+)
+ORDER BY mn;
+----
+1 1 1 0
+3 2 2 0
+NULL NULL 3 0
+
+# CASE_ID: EXS-PAT-068
+# Generic ONE ROW aggregation preserves the computed key on empty matches.
+query IIII
+WITH t(p, id) AS (VALUES (1, 1), (3, 2))
+SELECT * FROM t MATCH_RECOGNIZE (
+    PARTITION BY p % 2 ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS n, COUNT(DISTINCT id) AS distinct_ids
+    ONE ROW PER MATCH
+    PATTERN (A*) DEFINE A AS FALSE
+)
+ORDER BY mn;
+----
+1 1 0 0
+1 2 0 0
+1 3 0 0
+
+# CASE_ID: EXS-PAT-069
+# Scalar functions see NULL references; navigation defaults require a nonempty match.
+query IIIIIIIIIIITIB
+WITH t(p, id) AS (VALUES (0, 1), (0, 2), (1, 1), (1, 2))
+SELECT p, mn, direct_id, filled_id, direct_key, filled_key, constant_value, prev_id, next_id, prev_a, next_a, cls, seq, was_excluded
+FROM t MATCH_RECOGNIZE (
+    PARTITION BY p ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, id AS direct_id, COALESCE(id, 99) AS filled_id,
+             p AS direct_key, COALESCE(p, 99) AS filled_key,
+             7 AS constant_value, PREV(id, 1, 99) AS prev_id, NEXT(id, 1, 99) AS next_id,
+             PREV(A.id, 1, 99) AS prev_a, NEXT(A.id, 1, 99) AS next_a,
+             CLASSIFIER() AS cls, MATCH_SEQUENCE_NUMBER() AS seq, EXCLUDED() AS was_excluded
+    ONE ROW PER MATCH
+    PATTERN (A?) DEFINE A AS p = 1
+)
+ORDER BY p, mn;
+----
+0 1 NULL 99 NULL 99 7 NULL NULL NULL NULL NULL 1 false
+0 2 NULL 99 NULL 99 7 NULL NULL NULL NULL NULL 1 false
+0 3 NULL 99 NULL 99 7 NULL NULL NULL NULL NULL 1 false
+1 1 1 1 1 1 7 99 2 99 2 A 1 false
+1 2 2 2 1 1 7 1 99 1 99 A 1 false
+1 3 NULL 99 NULL 99 7 NULL NULL NULL NULL NULL 1 false
+
+# CASE_ID: EXS-PAT-070
+# An optional end-anchored group can be skipped; the final X must not reject early A.
+query II
+WITH events(ord, tag) AS (VALUES (1, 'A'), (2, 'B'), (3, 'X'))
+SELECT start_ord, match_rows
+FROM events MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(ord) AS start_ord, COUNT(*) AS match_rows
+    ONE ROW PER MATCH
+    PATTERN (A (B $)?)
+    DEFINE A AS tag = 'A', B AS tag = 'B'
+)
+ORDER BY start_ord;
+----
+1 1

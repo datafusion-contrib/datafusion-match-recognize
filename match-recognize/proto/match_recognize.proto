@@ -1,0 +1,355 @@
+syntax = "proto3";
+
+package io.github.datafusion_contrib.match_recognize.v0;
+
+import "substrait/algebra.proto";
+import "substrait/type.proto";
+
+message MatchRecognizeRel {
+  optional uint32 schema_version = 1;
+  repeated string required_features = 2;
+  repeated SourceExpression partition_expressions = 3;
+  repeated SourceSortExpr sorts = 4;
+  RowsPerMatch rows_per_match = 5;
+  AfterMatchSkip after_match_skip = 6;
+  RowPattern pattern = 7;
+  repeated string symbols = 8;
+  repeated PatternDefinition definitions = 9;
+  repeated RowPatternMeasure measures = 10;
+  substrait.NamedStruct output_schema = 11;
+  OutputContract output_contract = 12;
+  // True when this relation contains only the logical MatchRecognize node.
+  // Standard Substrait relations around it still produce the final output.
+  bool semantic_node = 13;
+  // True when this semantic node finalizes an eligible ONE ROW aggregate program.
+  // False selects the row-stream semantic-node boundary.
+  bool semantic_node_finalizes_one_row = 14;
+  // Current input ordinals for the leading ordinary-source passthrough outputs
+  // of either semantic-node boundary. Requires positional_field_refs_v2.
+  repeated uint32 retained_passthrough_input_fields = 15;
+  // Source-based identities for retained prepared window outputs. Requires
+  // positional_field_refs_v2 and a semantic-node boundary.
+  repeated PreparedOutputField prepared_output_fields = 16;
+  // Canonical identities for retained selected-match summary outputs. Requires
+  // positional_field_refs_v2 and a one-row semantic-node boundary.
+  repeated SummaryOutputField summary_output_fields = 17;
+}
+
+message PreparedOutputField {
+  // Absolute visible output position, after the ordinary-source prefix.
+  uint32 output_field = 1;
+  substrait.Expression expression = 2;
+}
+
+message SummaryOutputField {
+  // Absolute visible output position, after passthrough, metadata, and
+  // classifier outputs.
+  uint32 output_field = 1;
+  // Registered DataFusion aggregate function name.
+  string function_name = 2;
+  // Arguments encoded against [source input, public metadata, pattern classifiers].
+  repeated substrait.Expression args = 3;
+  bool distinct = 4;
+  substrait.Expression filter = 5;
+  repeated SummarySortExpr order_by = 6;
+  NullTreatment null_treatment = 7;
+}
+
+message SummarySortExpr {
+  substrait.Expression expr = 1;
+  SortDirection direction = 2;
+  NullOrdering null_ordering = 3;
+}
+
+message SourceExpression {
+  reserved 2;
+  reserved "input_column";
+  oneof kind {
+    substrait.Expression input_expression = 1;
+    PatternFieldRef pattern_field = 3;
+    MetadataFunction metadata = 4;
+    NavigationFunction navigation = 5;
+    AggregateCall aggregate = 6;
+    AliasExpr alias = 7;
+    ScalarFunctionCall scalar_function = 8;
+    UnaryExpr unary = 9;
+    BinaryExpr binary = 10;
+    CaseExpr case = 11;
+    PredicateExpr predicate = 12;
+    BetweenExpr between = 13;
+    InListExpr in_list = 14;
+    CastExpr cast = 15;
+    // Zero-based field ordinal in ExtensionSingleRel.input. Requires
+    // positional_field_refs_v2.
+    uint32 input_field = 16;
+  }
+}
+
+message SourceSortExpr {
+  SourceExpression expr = 1;
+  SortDirection direction = 2;
+  NullOrdering null_ordering = 3;
+}
+
+message PatternFieldRef {
+  reserved 2;
+  reserved "column";
+  string symbol = 1;
+  // Required input ordinal; presence distinguishes field zero from omission.
+  optional uint32 input_field = 3;
+}
+
+message NavigationFunction {
+  NavigationKind kind = 1;
+  SourceExpression expr = 2;
+  SourceExpression offset = 3;
+  SourceExpression default = 4;
+}
+
+message AggregateCall {
+  string name = 1;
+  repeated SourceExpression args = 2;
+  bool distinct = 3;
+  SourceExpression filter = 4;
+  repeated SourceSortExpr order_by = 5;
+  NullTreatment null_treatment = 6;
+  // Represents COUNT(symbol.*) only. When set, args must be empty and
+  // distinct must be false.
+  optional string wildcard_symbol = 7;
+}
+
+message AliasExpr {
+  SourceExpression expr = 1;
+  string name = 2;
+}
+
+message ScalarFunctionCall {
+  string name = 1;
+  repeated SourceExpression args = 2;
+}
+
+message UnaryExpr {
+  string op = 1;
+  SourceExpression expr = 2;
+}
+
+message BinaryExpr {
+  SourceExpression left = 1;
+  BinaryOperator op = 2;
+  SourceExpression right = 3;
+}
+
+message CaseExpr {
+  SourceExpression expr = 1;
+  repeated WhenThen when_then = 2;
+  SourceExpression else_expr = 3;
+}
+
+message WhenThen {
+  SourceExpression when = 1;
+  SourceExpression then = 2;
+}
+
+message PredicateExpr {
+  PredicateKind kind = 1;
+  SourceExpression expr = 2;
+}
+
+message BetweenExpr {
+  SourceExpression expr = 1;
+  bool negated = 2;
+  SourceExpression low = 3;
+  SourceExpression high = 4;
+}
+
+message InListExpr {
+  SourceExpression expr = 1;
+  repeated SourceExpression list = 2;
+  bool negated = 3;
+}
+
+message CastExpr {
+  SourceExpression expr = 1;
+  substrait.Type data_type = 2;
+}
+
+message RowPattern {
+  oneof kind {
+    PatternSymbol symbol = 1;
+    NamedSymbol named_symbol = 2;
+    NamedSymbol exclude = 3;
+    SymbolList permute = 4;
+    PatternList list = 5;
+    RowPattern group = 6;
+    PatternRepetition repetition = 7;
+  }
+}
+
+message NamedSymbol {
+  string name = 1;
+}
+
+message SymbolList {
+  repeated string names = 1;
+}
+
+message PatternList {
+  PatternListKind kind = 1;
+  repeated RowPattern patterns = 2;
+}
+
+message PatternRepetition {
+  RowPattern pattern = 1;
+  RepetitionQuantifier quantifier = 2;
+  uint32 lower = 3;
+  uint32 upper = 4;
+}
+
+message AfterMatchSkip {
+  AfterMatchSkipKind kind = 1;
+  string symbol = 2;
+}
+
+message PatternDefinition {
+  string symbol = 1;
+  SourceExpression predicate = 2;
+}
+
+message RowPatternMeasure {
+  optional string name = 1;
+  SourceExpression expression = 2;
+}
+
+message NamedExpression {
+  string name = 1;
+  SourceExpression expression = 2;
+}
+
+message OutputContract {
+  oneof kind {
+    DerivedOutput derived = 1;
+    ExplicitOutput explicit = 2;
+  }
+}
+
+message DerivedOutput {}
+
+message ExplicitOutput {
+  repeated NamedExpression expressions = 1;
+}
+
+enum RowsPerMatch {
+  ROWS_PER_MATCH_UNSPECIFIED = 0;
+  ROWS_PER_MATCH_ONE_ROW = 1;
+  ROWS_PER_MATCH_ALL_ROWS_SHOW_EMPTY = 2;
+  ROWS_PER_MATCH_ALL_ROWS_OMIT_EMPTY = 3;
+  ROWS_PER_MATCH_ALL_ROWS_WITH_UNMATCHED = 4;
+}
+
+enum SortDirection {
+  SORT_DIRECTION_UNSPECIFIED = 0;
+  SORT_DIRECTION_ASC = 1;
+  SORT_DIRECTION_DESC = 2;
+}
+
+enum NullOrdering {
+  NULL_ORDERING_UNSPECIFIED = 0;
+  NULL_ORDERING_FIRST = 1;
+  NULL_ORDERING_LAST = 2;
+}
+
+enum AfterMatchSkipKind {
+  AFTER_MATCH_SKIP_KIND_UNSPECIFIED = 0;
+  AFTER_MATCH_SKIP_KIND_PAST_LAST_ROW = 1;
+  AFTER_MATCH_SKIP_KIND_TO_NEXT_ROW = 2;
+  AFTER_MATCH_SKIP_KIND_TO_FIRST = 3;
+  AFTER_MATCH_SKIP_KIND_TO_LAST = 4;
+}
+
+enum MetadataFunction {
+  METADATA_FUNCTION_UNSPECIFIED = 0;
+  METADATA_FUNCTION_CLASSIFIER = 1;
+  METADATA_FUNCTION_MATCH_NUMBER = 2;
+  METADATA_FUNCTION_MATCH_SEQUENCE_NUMBER = 3;
+  METADATA_FUNCTION_EXCLUDED = 4;
+}
+
+enum NavigationKind {
+  NAVIGATION_KIND_UNSPECIFIED = 0;
+  NAVIGATION_KIND_FIRST = 1;
+  NAVIGATION_KIND_LAST = 2;
+  NAVIGATION_KIND_PREV = 3;
+  NAVIGATION_KIND_NEXT = 4;
+}
+
+enum NullTreatment {
+  NULL_TREATMENT_UNSPECIFIED = 0;
+  NULL_TREATMENT_RESPECT_NULLS = 1;
+  NULL_TREATMENT_IGNORE_NULLS = 2;
+}
+
+enum BinaryOperator {
+  BINARY_OPERATOR_UNSPECIFIED = 0;
+  BINARY_OPERATOR_EQ = 1;
+  BINARY_OPERATOR_NOT_EQ = 2;
+  BINARY_OPERATOR_LT = 3;
+  BINARY_OPERATOR_LT_EQ = 4;
+  BINARY_OPERATOR_GT = 5;
+  BINARY_OPERATOR_GT_EQ = 6;
+  BINARY_OPERATOR_PLUS = 7;
+  BINARY_OPERATOR_MINUS = 8;
+  BINARY_OPERATOR_MULTIPLY = 9;
+  BINARY_OPERATOR_DIVIDE = 10;
+  BINARY_OPERATOR_MODULO = 11;
+  BINARY_OPERATOR_AND = 12;
+  BINARY_OPERATOR_OR = 13;
+}
+
+enum PredicateKind {
+  PREDICATE_KIND_UNSPECIFIED = 0;
+  PREDICATE_KIND_IS_NULL = 1;
+  PREDICATE_KIND_IS_NOT_NULL = 2;
+  PREDICATE_KIND_IS_TRUE = 3;
+  PREDICATE_KIND_IS_FALSE = 4;
+  PREDICATE_KIND_IS_UNKNOWN = 5;
+  PREDICATE_KIND_IS_NOT_TRUE = 6;
+  PREDICATE_KIND_IS_NOT_FALSE = 7;
+  PREDICATE_KIND_IS_NOT_UNKNOWN = 8;
+}
+
+enum PatternSymbol {
+  PATTERN_SYMBOL_UNSPECIFIED = 0;
+  PATTERN_SYMBOL_START = 1;
+  PATTERN_SYMBOL_END = 2;
+}
+
+enum PatternListKind {
+  PATTERN_LIST_KIND_UNSPECIFIED = 0;
+  PATTERN_LIST_KIND_CONCAT = 1;
+  PATTERN_LIST_KIND_ALTERNATION = 2;
+}
+
+enum RepetitionQuantifier {
+  REPETITION_QUANTIFIER_UNSPECIFIED = 0;
+  REPETITION_QUANTIFIER_ZERO_OR_MORE = 1;
+  REPETITION_QUANTIFIER_ONE_OR_MORE = 2;
+  REPETITION_QUANTIFIER_AT_MOST_ONE = 3;
+  REPETITION_QUANTIFIER_EXACTLY = 4;
+  REPETITION_QUANTIFIER_AT_LEAST = 5;
+  REPETITION_QUANTIFIER_AT_MOST = 6;
+  REPETITION_QUANTIFIER_RANGE = 7;
+  REPETITION_QUANTIFIER_ZERO_OR_MORE_POSSESSIVE = 8;
+  REPETITION_QUANTIFIER_ONE_OR_MORE_POSSESSIVE = 9;
+  REPETITION_QUANTIFIER_AT_MOST_ONE_POSSESSIVE = 10;
+  REPETITION_QUANTIFIER_EXACTLY_POSSESSIVE = 11;
+  REPETITION_QUANTIFIER_AT_LEAST_POSSESSIVE = 12;
+  REPETITION_QUANTIFIER_AT_MOST_POSSESSIVE = 13;
+  REPETITION_QUANTIFIER_RANGE_POSSESSIVE = 14;
+  REPETITION_QUANTIFIER_ZERO_OR_MORE_RELUCTANT = 15;
+  REPETITION_QUANTIFIER_ONE_OR_MORE_RELUCTANT = 16;
+  REPETITION_QUANTIFIER_AT_MOST_ONE_RELUCTANT = 17;
+  REPETITION_QUANTIFIER_EXACTLY_RELUCTANT = 18;
+  REPETITION_QUANTIFIER_AT_LEAST_RELUCTANT = 19;
+  REPETITION_QUANTIFIER_AT_MOST_RELUCTANT = 20;
+  REPETITION_QUANTIFIER_RANGE_RELUCTANT = 21;
+}

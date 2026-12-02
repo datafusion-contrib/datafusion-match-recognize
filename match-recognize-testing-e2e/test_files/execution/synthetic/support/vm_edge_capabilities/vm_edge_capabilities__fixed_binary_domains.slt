@@ -1,0 +1,388 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-VME-FBIN-001
+# Width 1: unsigned lexicographic comparisons, extrema, and navigation.
+query III
+WITH raw(part, ord, phase, value) AS (
+    VALUES (1,1,0,X'00'),(1,2,0,X'7f'),(1,3,0,X'80'),(1,4,1,X'81'),
+           (2,1,0,X'80'),(2,2,0,X'7f'),(2,3,0,X'00'),(2,4,1,X'81'),
+           (3,1,0,X'00'),(3,2,0,X'7f'),(3,3,0,X'81'),(3,4,1,X'80'),
+           (4,1,0,X'00'),(4,2,0,X'7f'),(4,3,0,X'80'),(4,4,1,X'ff'),
+           (5,1,0,X'00'),(5,2,0,X'ff'),(5,3,0,X'7f'),(5,4,1,X'ff')
+), src AS (
+    SELECT part, ord, phase, arrow_cast(value, 'FixedSizeBinary(1)') AS value FROM raw
+)
+SELECT part, match_no, b_ord
+FROM src MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A{3} B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND value > MIN(A.value) AND value >= MAX(A.value)
+             AND value > FIRST(A.value) AND value > LAST(A.value)
+             AND value != MIN(A.value) AND MIN(A.value) < value
+             AND FIRST(A.value) <= MAX(A.value)
+             AND PREV(A.value, 2, arrow_cast(X'00', 'FixedSizeBinary(1)')) = FIRST(A.value)
+             AND PREV(A.value, 0, arrow_cast(X'00', 'FixedSizeBinary(1)')) = LAST(A.value)
+             AND ord + COUNT(A.*) > 3
+) ORDER BY part, match_no;
+----
+1 1 4
+2 1 4
+4 1 4
+5 1 4
+
+# CASE_ID: EXS-VME-FBIN-008
+# Width 8: unsigned lexicographic comparisons, extrema, and navigation.
+query III
+WITH raw(part, ord, phase, value) AS (
+    VALUES (1,1,0,X'0000000000000000'),(1,2,0,X'7f00000000000000'),(1,3,0,X'8000000000000000'),(1,4,1,X'8000000000000001'),
+           (2,1,0,X'8000000000000000'),(2,2,0,X'7f00000000000000'),(2,3,0,X'0000000000000000'),(2,4,1,X'8000000000000001'),
+           (3,1,0,X'0000000000000000'),(3,2,0,X'7f00000000000000'),(3,3,0,X'8000000000000001'),(3,4,1,X'8000000000000000'),
+           (4,1,0,X'0000000000000000'),(4,2,0,X'7f00000000000000'),(4,3,0,X'8000000000000000'),(4,4,1,X'ffffffffffffffff'),
+           (5,1,0,X'0000000000000000'),(5,2,0,X'ffffffffffffffff'),(5,3,0,X'7f00000000000000'),(5,4,1,X'ffffffffffffffff')
+), src AS (
+    SELECT part, ord, phase, arrow_cast(value, 'FixedSizeBinary(8)') AS value FROM raw
+)
+SELECT part, match_no, b_ord
+FROM src MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A{3} B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND value > MIN(A.value) AND value >= MAX(A.value)
+             AND value > FIRST(A.value) AND value > LAST(A.value)
+             AND value != MIN(A.value) AND MIN(A.value) < value
+             AND FIRST(A.value) <= MAX(A.value)
+             AND PREV(A.value, 2, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) = FIRST(A.value)
+             AND PREV(A.value, 0, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) = LAST(A.value)
+             AND ord + COUNT(A.*) > 3
+) ORDER BY part, match_no;
+----
+1 1 4
+2 1 4
+4 1 4
+5 1 4
+
+# CASE_ID: EXS-VME-FBIN-011
+# Width 8: present nulls, missing history, defaults, all-null and zero extrema.
+query III
+WITH raw(part, ord, phase, value) AS (
+    VALUES (1,1,0,X'7f00000000000000'),(1,2,0,NULL),(1,3,0,X'8000000000000000'),(1,4,1,X'ffffffffffffffff'),
+           (2,1,0,NULL),(2,2,0,X'7f00000000000000'),(2,3,0,X'8000000000000000'),(2,4,1,X'ffffffffffffffff'),
+           (3,1,0,X'7f00000000000000'),(3,2,1,X'ffffffffffffffff'),(4,1,1,X'ffffffffffffffff'),
+           (5,1,0,NULL),(5,2,0,NULL),(5,3,1,X'ffffffffffffffff'),
+           (6,1,0,X'0000000000000000'),(6,2,1,X'ffffffffffffffff')
+), src AS (
+    SELECT part, ord, phase, arrow_cast(value, 'FixedSizeBinary(8)') AS value FROM raw
+)
+SELECT part, match_no, b_ord
+FROM src MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A* B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND (
+            (part = 1 AND PREV(A.value, 1, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) IS NULL
+                AND FIRST(A.value) = MIN(A.value) AND LAST(A.value) = MAX(A.value))
+            OR (part = 2 AND FIRST(A.value) IS NULL
+                AND PREV(A.value, 2, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) IS NULL AND value > MAX(A.value))
+            OR (part = 3 AND PREV(A.value, 2, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) = arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')
+                AND PREV(A.value, 1, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) = arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)'))
+            OR (part = 4 AND FIRST(A.value) IS NULL AND LAST(A.value) IS NULL
+                AND MIN(A.value) IS NULL AND MAX(A.value) IS NULL
+                AND PREV(A.value, 1, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) = arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)'))
+            OR (part = 5 AND COUNT(A.*) = 2
+                AND MIN(A.value) IS NULL AND MAX(A.value) IS NULL
+                AND PREV(A.value, 1, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) IS NULL
+                AND PREV(A.value, 2, arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')) = arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)'))
+            OR (part = 6 AND MIN(A.value) = arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)') AND MAX(A.value) = arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)')
+                AND FIRST(A.value) = arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)') AND LAST(A.value) = arrow_cast(X'0000000000000000', 'FixedSizeBinary(8)'))
+        )
+) ORDER BY part, match_no;
+----
+1 1 4
+2 1 4
+3 1 2
+4 1 1
+5 1 3
+6 1 2
+
+# CASE_ID: EXS-VME-FBIN-012
+# Width 9: unsigned lexicographic comparisons, extrema, and navigation.
+query III
+WITH raw(part, ord, phase, value) AS (
+    VALUES (1,1,0,X'000000000000000000'),(1,2,0,X'7f0000000000000000'),(1,3,0,X'800000000000000000'),(1,4,1,X'800000000000000001'),
+           (2,1,0,X'800000000000000000'),(2,2,0,X'7f0000000000000000'),(2,3,0,X'000000000000000000'),(2,4,1,X'800000000000000001'),
+           (3,1,0,X'000000000000000000'),(3,2,0,X'7f0000000000000000'),(3,3,0,X'800000000000000001'),(3,4,1,X'800000000000000000'),
+           (4,1,0,X'000000000000000000'),(4,2,0,X'7f0000000000000000'),(4,3,0,X'800000000000000000'),(4,4,1,X'ffffffffffffffffff'),
+           (5,1,0,X'000000000000000000'),(5,2,0,X'ffffffffffffffffff'),(5,3,0,X'7f0000000000000000'),(5,4,1,X'ffffffffffffffffff')
+), src AS (
+    SELECT part, ord, phase, arrow_cast(value, 'FixedSizeBinary(9)') AS value FROM raw
+)
+SELECT part, match_no, b_ord
+FROM src MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A{3} B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND value > MIN(A.value) AND value >= MAX(A.value)
+             AND value > FIRST(A.value) AND value > LAST(A.value)
+             AND value != MIN(A.value) AND MIN(A.value) < value
+             AND FIRST(A.value) <= MAX(A.value)
+             AND PREV(A.value, 2, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) = FIRST(A.value)
+             AND PREV(A.value, 0, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) = LAST(A.value)
+) ORDER BY part, match_no;
+----
+1 1 4
+2 1 4
+4 1 4
+5 1 4
+
+# CASE_ID: EXS-VME-FBIN-019
+# Width 16: unsigned lexicographic comparisons, extrema, and navigation.
+query III
+WITH raw(part, ord, phase, value) AS (
+    VALUES (1,1,0,X'00000000000000000000000000000000'),(1,2,0,X'7f000000000000000000000000000000'),(1,3,0,X'80000000000000000000000000000000'),(1,4,1,X'80000000000000000000000000000001'),
+           (2,1,0,X'80000000000000000000000000000000'),(2,2,0,X'7f000000000000000000000000000000'),(2,3,0,X'00000000000000000000000000000000'),(2,4,1,X'80000000000000000000000000000001'),
+           (3,1,0,X'00000000000000000000000000000000'),(3,2,0,X'7f000000000000000000000000000000'),(3,3,0,X'80000000000000000000000000000001'),(3,4,1,X'80000000000000000000000000000000'),
+           (4,1,0,X'00000000000000000000000000000000'),(4,2,0,X'7f000000000000000000000000000000'),(4,3,0,X'80000000000000000000000000000000'),(4,4,1,X'ffffffffffffffffffffffffffffffff'),
+           (5,1,0,X'00000000000000000000000000000000'),(5,2,0,X'ffffffffffffffffffffffffffffffff'),(5,3,0,X'7f000000000000000000000000000000'),(5,4,1,X'ffffffffffffffffffffffffffffffff')
+), src AS (
+    SELECT part, ord, phase, arrow_cast(value, 'FixedSizeBinary(16)') AS value FROM raw
+)
+SELECT part, match_no, b_ord
+FROM src MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A{3} B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND value > MIN(A.value) AND value >= MAX(A.value)
+             AND value > FIRST(A.value) AND value > LAST(A.value)
+             AND value != MIN(A.value) AND MIN(A.value) < value
+             AND FIRST(A.value) <= MAX(A.value)
+             AND PREV(A.value, 2, arrow_cast(X'00000000000000000000000000000000', 'FixedSizeBinary(16)')) = FIRST(A.value)
+             AND PREV(A.value, 0, arrow_cast(X'00000000000000000000000000000000', 'FixedSizeBinary(16)')) = LAST(A.value)
+) ORDER BY part, match_no;
+----
+1 1 4
+2 1 4
+4 1 4
+5 1 4
+
+# CASE_ID: EXS-VME-FBIN-020
+# Width 9: present nulls, missing history, defaults, all-null and zero extrema.
+query III
+WITH raw(part, ord, phase, value) AS (
+    VALUES (1,1,0,X'7f0000000000000000'),(1,2,0,NULL),(1,3,0,X'800000000000000000'),(1,4,1,X'ffffffffffffffffff'),
+           (2,1,0,NULL),(2,2,0,X'7f0000000000000000'),(2,3,0,X'800000000000000000'),(2,4,1,X'ffffffffffffffffff'),
+           (3,1,0,X'7f0000000000000000'),(3,2,1,X'ffffffffffffffffff'),(4,1,1,X'ffffffffffffffffff'),
+           (5,1,0,NULL),(5,2,0,NULL),(5,3,1,X'ffffffffffffffffff'),
+           (6,1,0,X'000000000000000000'),(6,2,1,X'ffffffffffffffffff')
+), src AS (
+    SELECT part, ord, phase, arrow_cast(value, 'FixedSizeBinary(9)') AS value FROM raw
+)
+SELECT part, match_no, b_ord
+FROM src MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A* B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND (
+            (part = 1 AND PREV(A.value, 1, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) IS NULL
+                AND FIRST(A.value) = MIN(A.value) AND LAST(A.value) = MAX(A.value))
+            OR (part = 2 AND FIRST(A.value) IS NULL
+                AND PREV(A.value, 2, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) IS NULL AND value > MAX(A.value))
+            OR (part = 3 AND PREV(A.value, 2, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) = arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')
+                AND PREV(A.value, 1, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) = arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)'))
+            OR (part = 4 AND FIRST(A.value) IS NULL AND LAST(A.value) IS NULL
+                AND MIN(A.value) IS NULL AND MAX(A.value) IS NULL
+                AND PREV(A.value, 1, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) = arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)'))
+            OR (part = 5 AND COUNT(A.*) = 2
+                AND MIN(A.value) IS NULL AND MAX(A.value) IS NULL
+                AND PREV(A.value, 1, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) IS NULL
+                AND PREV(A.value, 2, arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')) = arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)'))
+            OR (part = 6 AND MIN(A.value) = arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)') AND MAX(A.value) = arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)')
+                AND FIRST(A.value) = arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)') AND LAST(A.value) = arrow_cast(X'000000000000000000', 'FixedSizeBinary(9)'))
+        )
+) ORDER BY part, match_no;
+----
+1 1 4
+2 1 4
+3 1 2
+4 1 1
+5 1 3
+6 1 2
+
+# CASE_ID: EXS-VME-FBIN-023
+# A null width-9 default for a width-8 source follows Arrow casting.
+query I
+WITH src(ord, phase, value) AS (VALUES (1,0,arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')),(2,1,arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')))
+SELECT b_ord
+FROM src MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND PREV(A.value, 1, arrow_cast(CAST(NULL AS BINARY), 'FixedSizeBinary(9)')) IS NULL
+) ORDER BY b_ord;
+----
+2
+
+# CASE_ID: EXS-VME-FBIN-024
+# A nonnull width-9 default for a width-8 source follows Arrow casting.
+statement error FixedSizeBinary
+WITH src(ord, phase, value) AS (VALUES (1,0,arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')),(2,1,arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')))
+SELECT b_ord
+FROM src MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND PREV(A.value, 1, arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')) IS NULL
+) ORDER BY b_ord;
+
+# CASE_ID: EXS-VME-FBIN-025
+# A null width-8 default for a width-9 source follows Arrow casting.
+query I
+WITH src(ord, phase, value) AS (VALUES (1,0,arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')),(2,1,arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')))
+SELECT b_ord
+FROM src MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND PREV(A.value, 1, arrow_cast(CAST(NULL AS BINARY), 'FixedSizeBinary(8)')) IS NULL
+) ORDER BY b_ord;
+----
+2
+
+# CASE_ID: EXS-VME-FBIN-026
+# A nonnull width-8 default for a width-9 source follows Arrow casting.
+statement error FixedSizeBinary
+WITH src(ord, phase, value) AS (VALUES (1,0,arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')),(2,1,arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')))
+SELECT b_ord
+FROM src MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS phase = 0,
+        B AS phase = 1 AND PREV(A.value, 1, arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')) IS NULL
+) ORDER BY b_ord;
+
+# CASE_ID: EXS-VME-FBIN-027
+# PREV with depth zero uses its default before B has matched any row.
+query III
+WITH raw(part, ord, phase, value) AS (
+    VALUES (1,1,0,X'8080808080808080'),(1,2,1,NULL),
+           (2,1,0,NULL),(2,2,1,X'8080808080808080'),
+           (3,1,1,X'8080808080808080'),(3,2,0,X'8080808080808080'),(3,3,1,X'8080808080808080'),
+           (4,1,0,X'8080808080808080'),
+           (5,1,0,X'8080808080808080'),(5,2,1,X'8080808080808080'),(5,3,0,X'8080808080808080'),(5,4,1,X'8080808080808080')
+), src AS (
+    SELECT part, ord, phase, arrow_cast(value, 'FixedSizeBinary(8)') AS value FROM raw
+)
+SELECT part, match_no, b_ord
+FROM src MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS phase = 0
+        AND PREV(B.value, 0, arrow_cast(X'ffffffffffffffff', 'FixedSizeBinary(8)')) = arrow_cast(X'ffffffffffffffff', 'FixedSizeBinary(8)'),
+        B AS phase = 1
+) ORDER BY part, match_no;
+----
+1 1 2
+2 1 2
+3 1 3
+5 1 2
+5 2 4
+
+# CASE_ID: EXS-VME-FBIN-028
+# PREV with depth zero uses its default before B has matched any row.
+query III
+WITH raw(part, ord, phase, value) AS (
+    VALUES (1,1,0,X'80808080808080808080808080808080'),(1,2,1,NULL),
+           (2,1,0,NULL),(2,2,1,X'80808080808080808080808080808080'),
+           (3,1,1,X'80808080808080808080808080808080'),(3,2,0,X'80808080808080808080808080808080'),(3,3,1,X'80808080808080808080808080808080'),
+           (4,1,0,X'80808080808080808080808080808080'),
+           (5,1,0,X'80808080808080808080808080808080'),(5,2,1,X'80808080808080808080808080808080'),(5,3,0,X'80808080808080808080808080808080'),(5,4,1,X'80808080808080808080808080808080')
+), src AS (
+    SELECT part, ord, phase, arrow_cast(value, 'FixedSizeBinary(16)') AS value FROM raw
+)
+SELECT part, match_no, b_ord
+FROM src MATCH_RECOGNIZE (
+    PARTITION BY part ORDER BY ord
+    MEASURES MATCH_NUMBER() AS match_no, FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS phase = 0
+        AND PREV(B.value, 0, arrow_cast(X'ffffffffffffffffffffffffffffffff', 'FixedSizeBinary(16)')) = arrow_cast(X'ffffffffffffffffffffffffffffffff', 'FixedSizeBinary(16)'),
+        B AS phase = 1
+) ORDER BY part, match_no;
+----
+1 1 2
+2 1 2
+3 1 3
+5 1 2
+5 2 4
+
+# CASE_ID: EXS-VME-FBIN-029
+# Physical fallback preserves both declared widths for cached NULL values.
+query II
+WITH input(ord) AS (VALUES (1), (2)), src AS (
+    SELECT ord,
+           arrow_cast(CASE WHEN ord = 1 THEN NULL
+                      ELSE X'000102030405060708090a0b0c0d0e0f10'
+                      END, 'FixedSizeBinary(17)') AS key17,
+           arrow_cast(CASE WHEN ord = 1 THEN NULL
+                      ELSE X'000102030405060708090a0b0c0d0e0f1011'
+                      END, 'FixedSizeBinary(18)') AS key18
+    FROM input
+)
+SELECT first_ord, last_ord
+FROM src MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS TRUE,
+           B AS FIRST(A.key17) IS NULL AND FIRST(A.key18) IS NULL
+)
+ORDER BY first_ord;
+----
+1 2
+
+# CASE_ID: EXS-VME-FBIN-030
+# The wider NULL is requested first by the physical fallback expression.
+query II
+WITH input(ord) AS (VALUES (1), (2)), src AS (
+    SELECT ord,
+           arrow_cast(CASE WHEN ord = 1 THEN NULL
+                      ELSE X'000102030405060708090a0b0c0d0e0f10'
+                      END, 'FixedSizeBinary(17)') AS key17,
+           arrow_cast(CASE WHEN ord = 1 THEN NULL
+                      ELSE X'000102030405060708090a0b0c0d0e0f1011'
+                      END, 'FixedSizeBinary(18)') AS key18
+    FROM input
+)
+SELECT first_ord, last_ord
+FROM src MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(B.ord) AS last_ord
+    ONE ROW PER MATCH PATTERN (A B)
+    DEFINE A AS TRUE,
+           B AS FIRST(A.key18) IS NULL AND FIRST(A.key17) IS NULL
+)
+ORDER BY first_ord;
+----
+1 2

@@ -1,0 +1,328 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Additional A/B/C runs combine arithmetic, navigation, and aggregate measures.
+statement ok
+CREATE TABLE synthetic_measures_ext (
+    part INT,
+    ord INT,
+    kind VARCHAR,
+    price INT,
+    qty INT
+);
+
+statement ok
+INSERT INTO synthetic_measures_ext VALUES
+    (1, 1, 'A', 100, 2),
+    (1, 2, 'B', 105, 3),
+    (1, 3, 'B', 108, 4),
+    (1, 4, 'C', 111, 5),
+    (1, 5, 'A', 95, 2),
+    (1, 6, 'B', 97, 3),
+    (1, 7, 'C', 103, 4),
+    (1, 8, 'A', 120, 1),
+    (1, 9, 'B', 125, 2),
+    (1, 10, 'B', 130, 3),
+    (1, 11, 'C', 128, 4),
+    (2, 1, 'A', 80, 5),
+    (2, 2, 'B', 82, 4),
+    (2, 3, 'C', 85, 3),
+    (2, 4, 'A', 90, 2),
+    (2, 5, 'B', 95, 2),
+    (2, 6, 'B', 93, 1),
+    (2, 7, 'C', 99, 4);
+
+# CASE_ID: EXS-MEA-007
+# Extended variant 7: arithmetic over aggregate/navigation measures in ONE ROW mode.
+query I
+WITH mr AS (
+    SELECT
+        part,
+        b_sum,
+        edge_delta
+    FROM synthetic_measures_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            SUM(B.price) AS b_sum,
+            LAST(B.price) - FIRST(B.price) AS edge_delta
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS kind = 'A',
+            B AS kind = 'B',
+            C AS kind = 'C'
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 5
+         AND SUM(b_sum) = 835
+         AND SUM(edge_delta) = 6
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-MEA-008
+# Extended variant 8: unqualified-vs-qualified aggregate relationship in MEASURES.
+query I
+WITH mr AS (
+    SELECT
+        edge_sum,
+        a_price,
+        c_price
+    FROM synthetic_measures_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            SUM(price) - SUM(B.price) AS edge_sum,
+            FIRST(A.price) AS a_price,
+            FIRST(C.price) AS c_price
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS kind = 'A',
+            B AS kind = 'B',
+            C AS kind = 'C'
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) = 5
+         AND SUM(edge_sum) = 1011
+         AND SUM(CASE WHEN edge_sum = a_price + c_price THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
+----
+1
+
+# CASE_ID: EXS-MEA-009
+# Price and quantity sums over B rows in each match.
+query III
+SELECT part, b_sum, b_qty_sum
+FROM synthetic_measures_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        SUM(B.price) AS b_sum,
+        SUM(B.qty) AS b_qty_sum
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, b_sum, b_qty_sum;
+----
+1 97 3
+1 213 7
+1 255 5
+2 82 4
+2 188 3
+
+# CASE_ID: EXS-MEA-010
+# Whole-match price totals, B sums, and A and C prices.
+query IIIII
+SELECT part, total_sum, b_sum, a_price, c_price
+FROM synthetic_measures_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        SUM(price) AS total_sum,
+        SUM(B.price) AS b_sum,
+        FIRST(A.price) AS a_price,
+        FIRST(C.price) AS c_price
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, a_price;
+----
+1 295 97 95 103
+1 424 213 100 111
+1 503 255 120 128
+2 247 82 80 85
+2 377 188 90 99
+
+# CASE_ID: EXS-MEA-011
+# FIRST and LAST B prices, including a descending B run.
+query IIII
+SELECT part, b_rows, first_b, last_b
+FROM synthetic_measures_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        COUNT(B.*) AS b_rows,
+        FIRST(B.price) AS first_b,
+        LAST(B.price) AS last_b
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, first_b;
+----
+1 1 97 97
+1 2 105 108
+1 2 125 130
+2 1 82 82
+2 2 95 93
+
+# CASE_ID: EXS-MEA-012
+# Minimum, maximum and spread of B prices.
+query IIII
+SELECT part, min_b, max_b, spread
+FROM synthetic_measures_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MIN(B.price) AS min_b,
+        MAX(B.price) AS max_b,
+        MAX(B.price) - MIN(B.price) AS spread
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, min_b;
+----
+1 97 97 0
+1 105 108 3
+1 125 130 5
+2 82 82 0
+2 93 95 2
+
+# CASE_ID: EXS-MEA-013
+# Measure values for matches with exactly two B rows.
+query IIII
+SELECT part, run_len, b_rows, sum_b
+FROM synthetic_measures_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        COUNT(*) AS run_len,
+        COUNT(B.*) AS b_rows,
+        SUM(B.price) AS sum_b
+    ONE ROW PER MATCH
+    PATTERN (A B{2} C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, sum_b;
+----
+1 4 2 213
+1 4 2 255
+2 4 2 188
+
+# CASE_ID: EXS-MEA-014
+# B count, B price and the sum of the edge prices for A B C.
+query IIII
+SELECT part, b_rows, b_price, edge_sum
+FROM synthetic_measures_ext
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        COUNT(B.*) AS b_rows,
+        SUM(B.price) AS b_price,
+        FIRST(A.price) + FIRST(C.price) AS edge_sum
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, b_price;
+----
+1 1 97 198
+2 1 82 165
+
+# CASE_ID: EXS-MEA-016
+# Extended variant 16: all-rows output increments sequence numbers while keeping FIRST values fixed per match.
+query IIIII
+WITH mr AS (
+    SELECT
+        part,
+        match_no,
+        seq_no,
+        anchor_price,
+        last_b_price
+    FROM synthetic_measures_ext
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no,
+            FIRST(A.price) AS anchor_price,
+            LAST(B.price) AS last_b_price
+        ALL ROWS PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS kind = 'A',
+            B AS kind = 'B',
+            C AS kind = 'C'
+    )
+)
+SELECT
+    part,
+    match_no,
+    seq_no,
+    anchor_price,
+    last_b_price
+FROM mr
+ORDER BY part, match_no, seq_no;
+----
+1 1 1 100 NULL
+1 1 2 100 105
+1 1 3 100 108
+1 1 4 100 108
+1 2 1 95 NULL
+1 2 2 95 97
+1 2 3 95 97
+1 3 1 120 NULL
+1 3 2 120 125
+1 3 3 120 130
+1 3 4 120 130
+2 1 1 80 NULL
+2 1 2 80 82
+2 1 3 80 82
+2 2 1 90 NULL
+2 2 2 90 95
+2 2 3 90 93
+2 2 4 90 93

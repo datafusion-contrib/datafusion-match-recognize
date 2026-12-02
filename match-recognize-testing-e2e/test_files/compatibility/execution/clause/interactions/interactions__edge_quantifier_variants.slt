@@ -1,0 +1,231 @@
+# CASE_ID: TCX-INT-003
+# Edge Case Tests for MATCH_RECOGNIZE
+# Tests: empty/no-match inputs, single-row cases, optional matches
+# Uses TPC-H rows so DataFusion and Trino evaluate the same input.
+
+
+# Confirm that the expected TPC-H rows are loaded.
+query I
+SELECT COUNT(*) FROM lineitem;
+----
+60175
+
+# =============================================================================
+# 11.1 Empty and No-Match Cases
+# =============================================================================
+
+# Test 11.1.1: Empty partition (no matches)
+query IIIR
+WITH input AS (
+    SELECT *
+    FROM lineitem
+    WHERE l_orderkey = 9999999
+)
+SELECT m_orderkey, m_first_line, m_count, m_max_qty FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity > 10
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+
+# Test 11.1.2: Pattern never matches (impossible condition)
+# CASE_ID: TCX-INT-EDGE-QUANTIFIER-VARIANTS-003
+
+query IIIR
+SELECT m_orderkey, m_first_line, m_count, m_max_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity > 1000
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+
+# Test 11.1.3: Pattern requiring multiple rows on single-row partition
+# CASE_ID: TCX-INT-EDGE-QUANTIFIER-VARIANTS-004
+
+query IIIR
+WITH input AS (
+    SELECT * FROM lineitem WHERE l_linenumber = 1 LIMIT 10
+)
+SELECT m_orderkey, m_first_line, m_count, m_max_qty
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS l_quantity > 10,
+        B AS l_quantity > 20
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+
+# Test 11.1.4: Small dataset with few matches
+# CASE_ID: TCX-INT-EDGE-QUANTIFIER-VARIANTS-005
+
+query IIIR
+WITH input AS (
+    SELECT * FROM lineitem
+    ORDER BY l_orderkey, l_linenumber
+    LIMIT 20
+)
+SELECT m_orderkey, m_first_line, m_count, m_max_qty
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_first_line,
+        COUNT(*) AS m_count,
+        MAX(l_quantity) AS m_max_qty
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_discount > 0.05
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+1 2 5 36
+3 1 3 49
+3 6 1 26
+5 2 2 50
+6 1 1 37
+7 1 2 12
+
+# =============================================================================
+# 11.2 Single Row Cases
+# =============================================================================
+
+# Test 11.2.1: Single row pattern matches
+# CASE_ID: TCX-INT-EDGE-QUANTIFIER-VARIANTS-006
+
+query IIRI
+SELECT m_orderkey, m_linenumber, m_qty, m_count
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_qty,
+        COUNT(*) AS m_count
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE
+        A AS l_quantity > 45
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+3 2 49 1
+5 3 50 1
+7 3 46 1
+39 3 46 1
+68 2 46 1
+68 3 46 1
+69 1 48 1
+100 3 46 1
+101 1 49 1
+129 1 46 1
+
+# Test 11.2.2: Single row per partition, pattern matches
+# CASE_ID: TCX-INT-EDGE-QUANTIFIER-VARIANTS-007
+
+query IIRI
+WITH input AS (
+    SELECT * FROM lineitem WHERE l_linenumber = 1
+)
+SELECT m_orderkey, m_linenumber, m_qty, m_count
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_quantity AS m_qty,
+        COUNT(*) AS m_count
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE
+        A AS l_quantity > 20
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+2 1 38 1
+3 1 45 1
+4 1 30 1
+6 1 37 1
+32 1 28 1
+33 1 31 1
+35 1 24 1
+36 1 42 1
+37 1 40 1
+38 1 44 1
+
+# Test 11.2.3: Optional B selects one- or two-row matches
+# CASE_ID: TCX-INT-EDGE-QUANTIFIER-VARIANTS-008
+
+query IIIR
+SELECT m_orderkey, m_linenumber, m_count, m_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        FIRST(l_linenumber) AS m_linenumber,
+        COUNT(*) AS m_count,
+        FIRST(l_quantity) AS m_qty
+    ONE ROW PER MATCH
+    PATTERN (A B?)
+    DEFINE
+        A AS l_quantity > 40,
+        B AS l_quantity < 20
+)
+ORDER BY 1, 2, 3, 4
+LIMIT 10;
+----
+3 1 1 45
+3 2 1 49
+5 3 1 50
+7 3 1 46
+32 5 2 44
+33 4 1 41
+36 1 1 42
+37 3 1 43
+38 1 1 44
+39 1 1 44

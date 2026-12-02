@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1419" height="1108" viewBox="0 0 1419 1108" role="img" aria-labelledby="title description">
+  <title id="title">Batches, partitions, and progress differ</title>
+  <desc id="description">The transport example has Arrow batches a1–a2, a3–b1 and b2–b3, while SQL partition alpha contains a1–a6 and beta contains b1–b3. Ending an Arrow batch does not end its SQL partition. S3 can process safe prefixes on bounded input and retain unfinished cold runs across batches. A separate processable-prefix example retains context [6, 8), has a new head [8, 12), and buffers future input [12, 15). Its readable extent is [6, 12), while committing advances the frontier from 8 to 12 and the retained-input floor remains 6.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #e6edf7;
+        --canvas: #151b26;
+        --soft-line: #526781;
+        --blue-fill: #203957;
+        --blue-line: #6daff5;
+        --blue-text: #8ac4ff;
+        --teal-fill: #173c43;
+        --teal-line: #47bdb5;
+        --teal-text: #80dfd7;
+        --panel: #1d293b;
+        --line: #8497b0;
+      }
+    }
+  </style>
+  <defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto" markerUnits="strokeWidth"><path d="M0 0 6 3.5 0 7Z" fill="var(--ink, #09183c)"/></marker></defs>
+  <rect width="1419" height="1108" fill="var(--canvas, #fff)"/>
+  <g font-family="DejaVu Sans, Arial, sans-serif" fill="var(--ink, #071539)">
+    <text x="25" y="80" font-size="60" font-weight="700">Batches, partitions, and progress differ</text>
+    <g fill="none" stroke="var(--soft-line, #5a87d4)" stroke-width="1.6"><rect x="23" y="121" width="1375" height="399" rx="8"/><rect x="24" y="546" width="1373" height="451" rx="8"/></g>
+    <text x="41" y="175" font-size="45" font-weight="700">Transport layout (S3)</text>
+    <g font-size="25" font-weight="700"><text x="41" y="249">Arrow batches</text><text x="41" y="331">Rows</text><text x="41" y="413">SQL partitions</text></g>
+    <g fill="var(--blue-fill, #deeffe)" stroke="var(--blue-line, #134eff)" stroke-width="2">
+      <rect x="258" y="198" width="249" height="72" rx="1"/>
+      <rect x="511" y="198" width="588" height="72" rx="1"/>
+      <rect x="1103" y="198" width="275" height="72" rx="1"/>
+      <rect x="258" y="278" width="1120" height="80" rx="1"/>
+      <path d="M383 278V358M507 278V358M624 278V358M745 278V358M866 278V358M984 278V358M1102 278V358M1241 278V358"/>
+    </g>
+    <g fill="var(--blue-text, #1245f3)" font-size="32" font-weight="700" text-anchor="middle">
+      <text x="383" y="245">Batch 1</text><text x="805" y="245">Batch 2</text><text x="1241" y="245">Batch 3</text>
+      <text x="321" y="330">a1</text><text x="445" y="330">a2</text><text x="566" y="330">a3</text><text x="685" y="330">a4</text><text x="805" y="330">a5</text><text x="925" y="330">a6</text><text x="1043" y="330">b1</text><text x="1172" y="330">b2</text><text x="1310" y="330">b3</text>
+    </g>
+    <g fill="var(--teal-fill, #d5f0ef)" stroke="var(--teal-line, #00647e)" stroke-width="2"><rect x="258" y="366" width="726" height="72" rx="1"/><rect x="984" y="366" width="394" height="72" rx="1"/></g>
+    <g fill="var(--teal-text, #086483)" font-size="34" font-weight="700" text-anchor="middle"><text x="621" y="413">alpha</text><text x="1181" y="413">beta</text></g>
+    <text x="41" y="495" font-size="36" font-weight="700">Batch end does not imply partition end.</text>
+    <text x="40" y="600" font-size="44" font-weight="700">Processable prefix (separate example)</text>
+    <text x="41" y="651" font-size="31">Ranges, not to scale</text>
+    <rect x="44" y="675" width="436" height="115" fill="var(--blue-fill, #deeffe)" stroke="var(--blue-line, #134eff)" stroke-width="2"/>
+    <rect x="480" y="675" width="458" height="115" fill="var(--teal-fill, #d5f0ef)" stroke="var(--teal-line, #00647e)" stroke-width="2"/>
+    <rect x="938" y="675" width="436" height="115" fill="var(--panel, #e5e7eb)" stroke="var(--line, #20375f)" stroke-width="2"/>
+    <g text-anchor="middle" font-size="34">
+      <g font-weight="700"><text x="262" y="725" fill="var(--blue-text, #1444f2)">Retained context</text><text x="709" y="725" fill="var(--teal-text, #086483)">New head</text><text x="1156" y="725">Buffered future</text></g>
+      <text x="262" y="767" fill="var(--blue-text, #1444f2)">[6, 8)</text><text x="709" y="767" fill="var(--teal-text, #086483)">[8, 12)</text><text x="1156" y="767">[12, 15)</text>
+    </g>
+    <text x="62" y="836" font-size="29">Retained-input floor: 6</text>
+    <text x="715" y="836" text-anchor="middle" font-size="29">Commit: frontier 8 to 12</text>
+    <g fill="none" stroke="var(--ink, #09183c)" stroke-width="3.5"><path d="M480 840V873M935 840V873"/><path d="M482 856H932" marker-end="url(#arrow)"/></g>
+    <text x="710" y="950" text-anchor="middle" font-size="36" font-weight="700">Readable extent = context + head = [6, 12)</text>
+    <text x="25" y="1068" font-size="35" font-weight="700">Processing progress and retained input have different boundaries.</text>
+  </g>
+</svg>

@@ -1,0 +1,55 @@
+# C22: Three massive partitions with stateful running-AVG long runs ({10,})
+# CASE_ID: BM-CORE-C22
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: scale-skew-stress
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: l_returnflag; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query TIIIRR
+SELECT
+    l_returnflag,
+    first_ok,
+    last_ok,
+    run_len,
+    ROUND(avg_qty, 4) AS avg_qty,
+    run_rev
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_returnflag
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        FIRST(STEADY.l_orderkey) AS first_ok,
+        LAST(STEADY.l_orderkey) AS last_ok,
+        COUNT(STEADY.l_orderkey) AS run_len,
+        AVG(CAST(STEADY.l_quantity AS DOUBLE)) AS avg_qty,
+        SUM(STEADY.l_extendedprice) AS run_rev
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (STEADY{10,})
+    DEFINE
+        STEADY AS l_quantity >= 8 AND l_quantity <= 42
+            AND ABS(CAST(l_quantity AS DOUBLE) - AVG(CAST(STEADY.l_quantity AS DOUBLE))) <= 12.0
+)
+ORDER BY l_returnflag, first_ok, last_ok, run_len, run_rev
+LIMIT 20
+----
+A 1027 4738 11 28.9091 438563.52
+A 3492 34854 10 25.2 322129.51
+A 4932 33089 10 28.8 406626.88
+A 5920 49252 10 31.7 461523.5
+A 6560 20931 11 22.1818 333062.5
+A 8960 47750 11 15.8182 246290.74
+A 10754 57125 10 31.4 466896.78
+A 11206 30340 11 30.7273 454287.25
+A 13794 32516 10 18.3 223671.29
+A 14118 28643 12 29.75 492485.43
+A 15719 26432 10 29.7 414144.88
+A 23428 21792 13 20.2308 340243.13
+A 25767 52544 12 31.6667 586727.31
+A 29030 8035 10 29.6 451614
+A 32804 38178 13 24.1538 437273.98
+A 33635 18048 10 30.4 430186.78
+A 35046 35588 11 29.3636 392650.12
+A 36992 28614 14 27.3571 493539.27
+A 39619 39075 12 18.9167 315433.85
+A 40672 15651 11 25.4545 415754.23

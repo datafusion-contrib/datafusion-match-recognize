@@ -1,0 +1,216 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Tied and untied rows make ascending, descending, and multi-key ordering visible.
+statement ok
+CREATE TABLE synthetic_order_by (
+    part INT,
+    ord INT,
+    grp INT,
+    tie INT,
+    price INT,
+    qty INT
+);
+
+statement ok
+INSERT INTO synthetic_order_by VALUES
+    (1, 1, 10, 1, 80, 5),
+    (1, 2, 10, 2, 92, 7),
+    (1, 3, 20, 1, 110, 9),
+    (1, 4, 20, 2, 95, 4),
+    (1, 5, 30, 1, 105, 6),
+    (1, 6, 30, 2, 70, 3),
+    (1, 7, 40, 1, 120, 8),
+    (1, 8, 40, 2, 90, 2),
+    (2, 1, 10, 1, 88, 6),
+    (2, 2, 10, 2, 102, 7),
+    (2, 3, 20, 1, 99, 5),
+    (2, 4, 20, 2, 111, 9),
+    (2, 5, 30, 1, 85, 4),
+    (2, 6, 30, 2, 115, 10);
+
+# CASE_ID: EXS-ORD-001
+# Rows are ordered by part, then ord, without partitioning.
+query IIIIIII
+SELECT
+    part_id,
+    start_ord,
+    high_ord,
+    start_price,
+    high_price,
+    low_rows,
+    match_no
+FROM synthetic_order_by
+MATCH_RECOGNIZE (
+    ORDER BY part, ord
+    MEASURES
+        FIRST(part) AS part_id,
+        FIRST(LOW.ord) AS start_ord,
+        FIRST(HIGH.ord) AS high_ord,
+        FIRST(LOW.price) AS start_price,
+        FIRST(HIGH.price) AS high_price,
+        COUNT(LOW.*) AS low_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (LOW+ HIGH)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+ORDER BY part_id, match_no;
+----
+1 1 3 80 110 2 1
+1 4 5 95 105 1 2
+1 6 7 70 120 1 3
+1 8 2 90 102 2 4
+2 3 4 99 111 1 5
+2 5 6 85 115 1 6
+
+# CASE_ID: EXS-ORD-002
+# Rows are ordered by part, then ord descending, without partitioning.
+query IIIIIII
+SELECT
+    part_id,
+    start_ord,
+    high_ord,
+    start_price,
+    high_price,
+    low_rows,
+    match_no
+FROM synthetic_order_by
+MATCH_RECOGNIZE (
+    ORDER BY part, ord DESC
+    MEASURES
+        FIRST(part) AS part_id,
+        FIRST(LOW.ord) AS start_ord,
+        FIRST(HIGH.ord) AS high_ord,
+        FIRST(LOW.price) AS start_price,
+        FIRST(HIGH.price) AS high_price,
+        COUNT(LOW.*) AS low_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (LOW+ HIGH)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+ORDER BY part_id, match_no;
+----
+1 8 7 90 120 1 1
+1 6 5 70 105 1 2
+1 4 3 95 110 1 3
+1 2 6 92 115 2 4
+2 5 4 85 111 1 5
+2 3 2 99 102 1 6
+
+# CASE_ID: EXS-ORD-003
+# Core case 3: explicit tie-break ordering on tied primary keys.
+query IIIITIII
+SELECT
+    ord,
+    grp,
+    tie,
+    price,
+    cls,
+    match_no,
+    seq_no,
+    high_ord
+FROM synthetic_order_by
+MATCH_RECOGNIZE (
+    ORDER BY part, grp, tie DESC, ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(HIGH.ord) AS high_ord
+    ALL ROWS PER MATCH
+    PATTERN (LOW+ HIGH)
+    DEFINE
+        LOW AS price < 100,
+        HIGH AS price >= 100
+)
+WHERE part = 1
+ORDER BY match_no, seq_no;
+----
+2 10 2 92 LOW 1 1 NULL
+1 10 1 80 LOW 1 2 NULL
+4 20 2 95 LOW 1 3 NULL
+3 20 1 110 HIGH 1 4 3
+6 30 2 70 LOW 2 1 NULL
+5 30 1 105 HIGH 2 2 5
+8 40 2 90 LOW 3 1 NULL
+7 40 1 120 HIGH 3 2 7
+
+# CASE_ID: EXS-ORD-004
+# Rows are sorted by grp, tie descending, then ord inside each partition.
+query IIIIIIII
+SELECT
+    part,
+    start_ord,
+    stop_ord,
+    start_grp,
+    stop_grp,
+    start_price,
+    stop_price,
+    match_no
+FROM synthetic_order_by
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY grp, tie DESC, ord
+    MEASURES
+        FIRST(HIGH.ord) AS start_ord,
+        FIRST(LOW.ord) AS stop_ord,
+        FIRST(HIGH.grp) AS start_grp,
+        FIRST(LOW.grp) AS stop_grp,
+        FIRST(HIGH.price) AS start_price,
+        FIRST(LOW.price) AS stop_price,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (HIGH+ LOW)
+    DEFINE
+        HIGH AS price >= 100,
+        LOW AS price < 100
+)
+ORDER BY part, match_no;
+----
+1 3 6 20 30 110 70 1
+1 5 8 30 40 105 90 2
+2 2 1 10 10 102 88 1
+2 4 3 20 20 111 99 2
+2 6 5 30 30 115 85 3
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# CASE_ID: EXS-ORD-UNMATCHED-PARTITION-ORDER
+# The third SQL partition closes the second, so one input batch can finish both.
+query I
+WITH input(part, ord, metric) AS (
+    VALUES (1, 1, 0), (1, 2, 1), (2, 1, 1), (3, 1, 1)
+)
+SELECT part
+FROM input MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES CLASSIFIER() AS cls
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A)
+    DEFINE A AS metric = 1
+)
+ORDER BY part;
+----
+1
+1
+2
+3

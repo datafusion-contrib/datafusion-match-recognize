@@ -1,0 +1,304 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-MEA-001
+# TPCH clause 05: FIRST/LAST/COUNT measures on bounded runs.
+query TIRRII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_discount,
+    last_discount,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        first_discount,
+        last_discount,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            FIRST(A.l_discount) AS first_discount,
+            LAST(A.l_discount) AS last_discount,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{2,4})
+        DEFINE
+            A AS l_discount >= 0.03 AND l_tax <= 0.07
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 59814 0.04 0.04 3 1551
+MAIL 59776 0.03 0.09 4 1550
+MAIL 59744 0.1 0.03 4 1549
+MAIL 59684 0.06 0.03 2 1548
+MAIL 59684 0.03 0.03 2 1547
+MAIL 59681 0.03 0.07 2 1546
+MAIL 59649 0.03 0.06 2 1545
+MAIL 59586 0.08 0.09 4 1544
+MAIL 59554 0.07 0.03 3 1543
+REG AIR 59973 0.07 0.06 2 1543
+MAIL 59493 0.08 0.07 4 1542
+REG AIR 59942 0.09 0.1 4 1542
+FOB 59970 0.1 0.05 3 1541
+MAIL 59431 0.09 0.08 4 1541
+REG AIR 59875 0.04 0.03 4 1541
+TRUCK 59971 0.07 0.03 4 1541
+FOB 59940 0.03 0.07 2 1540
+MAIL 59428 0.1 0.09 4 1540
+REG AIR 59843 0.1 0.06 2 1540
+TRUCK 59968 0.07 0.08 2 1540
+
+# CASE_ID: EXT-MEA-002
+# TPCH clause 05: metadata measures in ALL ROWS PER MATCH output.
+# Trino currently does not register MATCH_SEQUENCE_NUMBER().
+skipif trino
+query TIITIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no,
+    run_len
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        seq_no,
+        orderkey,
+        line_no,
+        cls,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(START.l_shipmode) AS ship_mode,
+            l_orderkey AS orderkey,
+            l_linenumber AS line_no,
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no,
+            COUNT(UP.*) AS run_len
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+----
+TRUCK 59973 1 START 1197 1 0
+TRUCK 59973 2 UP 1197 2 1
+TRUCK 59973 4 DOWN 1197 3 1
+TRUCK 59971 1 START 1196 1 0
+TRUCK 59971 5 UP 1196 2 1
+TRUCK 59971 7 UP 1196 3 2
+TRUCK 59972 2 DOWN 1196 4 2
+TRUCK 59968 1 START 1195 1 0
+TRUCK 59969 7 UP 1195 2 1
+TRUCK 59971 1 DOWN 1195 3 1
+TRUCK 59938 1 START 1194 1 0
+TRUCK 59938 3 UP 1194 2 1
+TRUCK 59939 2 UP 1194 3 2
+TRUCK 59968 1 UP 1194 4 3
+TRUCK 59969 7 UP 1194 5 4
+TRUCK 59971 1 DOWN 1194 6 4
+TRUCK 59846 1 START 1193 1 0
+TRUCK 59873 4 UP 1193 2 1
+TRUCK 59873 5 DOWN 1193 3 1
+TRUCK 59843 1 START 1192 1 0
+TRUCK 59845 3 UP 1192 2 1
+TRUCK 59845 7 UP 1192 3 2
+TRUCK 59846 1 DOWN 1192 4 2
+TRUCK 59842 1 START 1191 1 0
+TRUCK 59843 1 UP 1191 2 1
+TRUCK 59845 3 UP 1191 3 2
+TRUCK 59845 7 UP 1191 4 3
+TRUCK 59846 1 DOWN 1191 5 3
+TRUCK 59713 1 START 1190 1 0
+TRUCK 59713 4 UP 1190 2 1
+
+# CASE_ID: EXT-MEA-003
+# TPCH clause 05: arithmetic expressions in MEASURES.
+query TIRRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_extendedprice
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    adjusted_first_price,
+    adjusted_last_price,
+    discount_spread,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(A.l_shipmode) AS ship_mode,
+        FIRST(A.l_orderkey) AS start_orderkey,
+        FIRST(A.l_extendedprice * (1 - A.l_discount)) AS adjusted_first_price,
+        LAST(A.l_extendedprice * (1 + A.l_tax)) AS adjusted_last_price,
+        LAST(A.l_discount) - FIRST(A.l_discount) AS discount_spread,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A{3})
+    DEFINE
+        A AS l_discount >= 0.01
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 59971 50733.6984 56872.233 0.03 2391
+MAIL 59906 52257.569 35681.8176 -0.06 2390
+MAIL 59873 83748.8817 17633.484 0 2389
+FOB 59969 2192.6462 12227.88 0.03 2388
+MAIL 59843 19191.1731 74380.2156 0.03 2388
+FOB 59942 30457.6272 30895.8408 0.08 2387
+MAIL 59841 41531.808 6538.1472 0.03 2387
+FOB 59940 37606.3338 71465.728 0.05 2386
+MAIL 59813 57203.073 9823.212 -0.04 2386
+FOB 59911 57386.208 22196.94 -0.03 2385
+MAIL 59778 60386.997 37972.6344 -0.02 2385
+FOB 59907 74940.0603 34162.5744 -0.06 2384
+MAIL 59750 53065.7512 12142.39 0.02 2384
+FOB 59904 43161.4488 28344.6 -0.03 2383
+MAIL 59744 3373.218 29632.74 -0.07 2383
+FOB 59873 64713.6924 32417.0496 0.08 2382
+MAIL 59715 50945.7906 26619.6996 0.03 2382
+FOB 59847 69987.852 34303.1514 0.06 2381
+MAIL 59684 26917.5 20526.5016 0.05 2381
+TRUCK 59971 35634.384 54618.8709 -0.07 2381
+
+# CASE_ID: EXT-MEA-004
+# TPCH clause 05: PREV/NEXT navigation measures with defaults.
+# Trino currently rejects 3-argument PREV/NEXT and does not register
+# MATCH_SEQUENCE_NUMBER().
+skipif trino
+query TIITRRII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    prev_discount,
+    next_tax,
+    match_no,
+    seq_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(START.l_shipmode) AS ship_mode,
+        l_orderkey AS orderkey,
+        l_linenumber AS line_no,
+        CLASSIFIER() AS cls,
+        PREV(l_discount, 1, 0) AS prev_discount,
+        NEXT(l_tax, 1, 0) AS next_tax,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (START UP+ DOWN)
+    DEFINE
+        START AS l_linenumber = 1,
+        UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+)
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+----
+TRUCK 59973 1 START 0.03 0.08 1197 1
+TRUCK 59973 2 UP 0.03 0.08 1197 2
+TRUCK 59973 4 DOWN 0.04 0.07 1197 3
+TRUCK 59971 1 START 0.08 0.05 1196 1
+TRUCK 59971 5 UP 0.02 0.02 1196 2
+TRUCK 59971 7 UP 0.07 0.06 1196 3
+TRUCK 59972 2 DOWN 0.1 0.01 1196 4
+TRUCK 59968 1 START 0.06 0.01 1195 1
+TRUCK 59969 7 UP 0.07 0.02 1195 2
+TRUCK 59971 1 DOWN 0.08 0.05 1195 3
+TRUCK 59938 1 START 0.08 0.02 1194 1
+TRUCK 59938 3 UP 0.01 0.08 1194 2
+TRUCK 59939 2 UP 0.01 0.04 1194 3
+TRUCK 59968 1 UP 0.06 0.01 1194 4
+TRUCK 59969 7 UP 0.07 0.02 1194 5
+TRUCK 59971 1 DOWN 0.08 0.05 1194 6
+TRUCK 59846 1 START 0.04 0.02 1193 1
+TRUCK 59873 4 UP 0.02 0.02 1193 2
+TRUCK 59873 5 DOWN 0.07 0.01 1193 3
+TRUCK 59843 1 START 0.02 0.07 1192 1
+TRUCK 59845 3 UP 0.02 0.02 1192 2
+TRUCK 59845 7 UP 0.03 0.07 1192 3
+TRUCK 59846 1 DOWN 0.04 0.02 1192 4
+TRUCK 59842 1 START 0.04 0.04 1191 1
+TRUCK 59843 1 UP 0.02 0.07 1191 2
+TRUCK 59845 3 UP 0.02 0.02 1191 3
+TRUCK 59845 7 UP 0.03 0.07 1191 4
+TRUCK 59846 1 DOWN 0.04 0.02 1191 5
+TRUCK 59713 1 START 0.03 0.01 1190 1
+TRUCK 59713 4 UP 0.01 0.05 1190 2

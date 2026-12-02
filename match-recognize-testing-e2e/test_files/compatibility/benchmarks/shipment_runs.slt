@@ -1,0 +1,20 @@
+# CASE_ID: BM-SHIPMENT-RUNS
+# BENCHMARK_ROLE: diagnostic
+# Shared TPC-H Parquet input; expected count is for SF0.01.
+
+query I
+WITH shipments AS (
+    SELECT l_suppkey, l_orderkey, l_linenumber,
+           CAST(l_shipdate AS TIMESTAMP) AS ts, l_quantity AS qty
+    FROM lineitem
+)
+SELECT COUNT(*) FROM shipments MATCH_RECOGNIZE (
+    PARTITION BY l_suppkey
+    ORDER BY ts, l_orderkey, l_linenumber
+    MEASURES COUNT(*) AS n
+    ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A+ B)
+    DEFINE A AS qty < 40, B AS qty >= 40
+);
+----
+10325

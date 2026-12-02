@@ -1,0 +1,36 @@
+# C48: Classic SQL:2016 interval coalescing over 6M lineitem ship-to-receipt windows
+# CASE_ID: BM-CORE-C48
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: patterns-pruning-motifs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_partkey; l_shipdate ASC, l_receiptdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIDDR
+WITH coalesced AS (
+    SELECT seg_cnt, win_start, win_end, win_rev
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_partkey
+        ORDER BY l_shipdate, l_receiptdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(*) AS seg_cnt,
+            FIRST(l_shipdate) AS win_start,
+            MAX(l_receiptdate) AS win_end,
+            SUM(l_extendedprice) AS win_rev
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (OVERLAP* LAST_SEG)
+        DEFINE
+            OVERLAP AS NEXT(l_shipdate) IS NOT NULL AND NEXT(l_shipdate) <= MAX(l_receiptdate),
+            LAST_SEG AS TRUE
+    )
+)
+SELECT
+    COUNT(*) AS coalesced_cnt,
+    SUM(seg_cnt) AS tot_rows,
+    MIN(win_start) AS min_start,
+    MAX(win_end) AS max_end,
+    ROUND(SUM(win_rev), 2) AS tot_rev
+FROM coalesced
+----
+49360 60175 1992-01-04 1998-12-25 2152189760.47

@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1586" height="992" viewBox="0 0 1586 992" role="img" aria-labelledby="title desc">
+  <title id="title">Pruning keeps the winning label</title>
+  <desc id="desc">Static COLD means temperature below 20; FREEZING below 19. COLD | FREEZING prunes to COLD. FREEZING | COLD keeps both alternatives so temperature 18 retains its FREEZING classifier.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --blue-soft-fill: #1b2c42;
+        --blue-fill: #203957;
+        --teal-soft-fill: #142f36;
+        --teal-fill: #173c43;
+        --violet-soft-fill: #2b243c;
+        --violet-fill: #342947;
+        --ink: #e6edf7;
+        --canvas: #151b26;
+        --subtle-panel: #1a2433;
+        --line: #8497b0;
+        --blue-line: #6daff5;
+        --teal-line: #47bdb5;
+        --panel: #1d293b;
+        --teal-text: #80dfd7;
+        --violet-text: #d2b3ff;
+      }
+    }
+  </style>
+  <defs>
+    <linearGradient id="blue" x2="1" y2="1"><stop stop-color="var(--blue-soft-fill, #e8f4ff)"/><stop offset="1" stop-color="var(--blue-fill, #d9ecfe)"/></linearGradient>
+    <linearGradient id="teal" x2="1" y2="1"><stop stop-color="var(--teal-soft-fill, #e9f8f8)"/><stop offset="1" stop-color="var(--teal-fill, #dff2f1)"/></linearGradient>
+    <linearGradient id="violet" x2="1" y2="1"><stop stop-color="var(--violet-soft-fill, #f1eafa)"/><stop offset="1" stop-color="var(--violet-fill, #eae4f8)"/></linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" fill="var(--ink, #082347)"/></marker>
+  </defs>
+  <rect width="1586" height="992" fill="var(--canvas, #fff)"/>
+  <g fill="var(--ink, #082347)" font-family="DejaVu Sans, sans-serif">
+    <text x="36" y="81" font-size="66" font-weight="700">Pruning keeps the winning label</text>
+    <rect x="33" y="121" width="1519" height="191" rx="8" fill="var(--subtle-panel, #edf5fd)" stroke="var(--line, #315b91)" stroke-width="2.5"/>
+    <text x="59" y="177" font-size="44" font-weight="700">Static DEFINEs</text>
+    <text x="59" y="233" font-size="37" font-family="DejaVu Sans Mono, monospace">COLD: temperature &lt; 20</text>
+    <text x="59" y="282" font-size="37" font-family="DejaVu Sans Mono, monospace">FREEZING: temperature &lt; 19</text>
+    <text x="38" y="363" font-size="35">Every FREEZING row is also COLD.</text>
+    <text x="260" y="448" font-size="42" font-weight="700" text-anchor="middle">Pattern</text>
+    <text x="820" y="448" font-size="42" font-weight="700" text-anchor="middle">After pruning</text>
+    <text x="1355" y="448" font-size="42" font-weight="700" text-anchor="middle">Selected labels</text>
+    <rect x="37" y="477" width="449" height="143" rx="8" fill="url(#blue)" stroke="var(--blue-line, #006de4)" stroke-width="2.5"/>
+    <rect x="594" y="477" width="454" height="143" rx="8" fill="url(#teal)" stroke="var(--teal-line, #00899d)" stroke-width="2.5"/>
+    <rect x="1154" y="477" width="397" height="143" rx="8" fill="var(--panel, #fff)" stroke="var(--line, #315b91)" stroke-width="2.5"/>
+    <path d="M487 551L591 551" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <path d="M1049 551L1151 551" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <rect x="37" y="690" width="449" height="143" rx="8" fill="url(#blue)" stroke="var(--blue-line, #006de4)" stroke-width="2.5"/>
+    <rect x="594" y="690" width="454" height="143" rx="8" fill="url(#teal)" stroke="var(--teal-line, #00899d)" stroke-width="2.5"/>
+    <rect x="1154" y="690" width="397" height="143" rx="8" fill="var(--panel, #fff)" stroke="var(--line, #315b91)" stroke-width="2.5"/>
+    <path d="M487 764L591 764" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <path d="M1049 764L1151 764" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <text x="261" y="566" font-size="39" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">COLD | FREEZING</text>
+    <text x="821" y="566" font-size="39" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">COLD</text>
+    <text x="1220" y="544" font-size="36" font-family="DejaVu Sans Mono, monospace">18:</text>
+    <text x="1305" y="544" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace" fill="var(--teal-text, #087b8e)">COLD</text>
+    <text x="1220" y="593" font-size="36" font-family="DejaVu Sans Mono, monospace">19:</text>
+    <text x="1305" y="593" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace" fill="var(--teal-text, #087b8e)">COLD</text>
+    <text x="598" y="660" font-size="31">Later FREEZING cannot win.</text>
+    <text x="261" y="778" font-size="39" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">FREEZING | COLD</text>
+    <text x="821" y="778" font-size="39" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">FREEZING | COLD</text>
+    <text x="1220" y="754" font-size="36" font-family="DejaVu Sans Mono, monospace">18:</text>
+    <text x="1305" y="754" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace" fill="var(--violet-text, #612799)">FREEZING</text>
+    <text x="1220" y="804" font-size="36" font-family="DejaVu Sans Mono, monospace">19:</text>
+    <text x="1305" y="804" font-size="37" font-weight="700" font-family="DejaVu Sans Mono, monospace" fill="var(--teal-text, #087b8e)">COLD</text>
+    <text x="598" y="875" font-size="31">Earlier FREEZING wins at 18.</text>
+    <text x="37" y="948" font-size="31">Labels shown for temperature 18 and 19.</text>
+  </g>
+</svg>

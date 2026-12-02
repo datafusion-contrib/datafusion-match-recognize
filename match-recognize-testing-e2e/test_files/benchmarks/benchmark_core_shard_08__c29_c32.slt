@@ -1,0 +1,6 @@
+# Core benchmark test shard 08 (pipelines-composition)
+
+include core/c29_chained_shipment_matches.slt.part
+include core/c30_dual_order_match_join.slt.part
+include core/c31_post_filter_unused_measures_groupby.slt.part
+include core/c32_window_to_match.slt.part

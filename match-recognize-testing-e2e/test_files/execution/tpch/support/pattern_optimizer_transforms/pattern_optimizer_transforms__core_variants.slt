@@ -1,0 +1,168 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-POT-001
+# TPCH support 02: alternation precedence for A | A+.
+query TIITII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        seq_no,
+        orderkey,
+        line_no,
+        cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            l_orderkey AS orderkey,
+            l_linenumber AS line_no,
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH
+        PATTERN (A | A+)
+        DEFINE
+            A AS l_discount >= 0.08
+    )
+) q
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+----
+REG AIR 59969 6 A 2425 1
+REG AIR 59969 4 A 2424 1
+REG AIR 59943 3 A 2423 1
+REG AIR 59942 5 A 2422 1
+REG AIR 59874 1 A 2421 1
+REG AIR 59843 2 A 2420 1
+REG AIR 59812 2 A 2419 1
+REG AIR 59809 2 A 2418 1
+REG AIR 59782 4 A 2417 1
+REG AIR 59781 3 A 2416 1
+REG AIR 59780 2 A 2415 1
+REG AIR 59717 1 A 2414 1
+REG AIR 59714 6 A 2413 1
+REG AIR 59687 2 A 2412 1
+REG AIR 59683 1 A 2411 1
+REG AIR 59681 3 A 2410 1
+REG AIR 59680 1 A 2409 1
+REG AIR 59651 1 A 2408 1
+REG AIR 59620 2 A 2407 1
+REG AIR 59586 1 A 2406 1
+REG AIR 59584 7 A 2405 1
+REG AIR 59584 3 A 2404 1
+REG AIR 59556 2 A 2403 1
+REG AIR 59555 7 A 2402 1
+REG AIR 59554 7 A 2401 1
+REG AIR 59525 3 A 2400 1
+REG AIR 59488 3 A 2399 1
+REG AIR 59456 1 A 2398 1
+REG AIR 59430 3 A 2397 1
+REG AIR 59427 4 A 2396 1
+
+# CASE_ID: EXT-POT-002
+# TPCH support 02: overlap-prone alternation ((A B) | A).
+query TIITII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        seq_no,
+        orderkey,
+        line_no,
+        cls
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            l_orderkey AS orderkey,
+            l_linenumber AS line_no,
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH
+        PATTERN ((A B) | A)
+        DEFINE
+            A AS l_discount >= 0.05,
+            B AS l_tax >= 0.03
+    )
+) q
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+----
+MAIL 60000 1 A 3471 1
+MAIL 59906 7 A 3470 1
+MAIL 59845 2 A 3469 1
+MAIL 59873 1 B 3469 2
+MAIL 59843 5 A 3468 1
+MAIL 59843 6 B 3468 2
+MAIL 59814 3 A 3467 1
+MAIL 59815 3 B 3467 2
+MAIL 59813 5 A 3466 1
+MAIL 59778 2 A 3465 1
+MAIL 59779 1 B 3465 2
+MAIL 59777 3 A 3464 1
+MAIL 59745 1 A 3463 1
+MAIL 59719 2 A 3462 1
+MAIL 59744 2 B 3462 2
+MAIL 59715 1 A 3461 1
+MAIL 59716 1 B 3461 2
+MAIL 59684 5 A 3460 1
+MAIL 59684 7 B 3460 2
+MAIL 59681 7 A 3459 1
+MAIL 59683 3 B 3459 2
+MAIL 59649 4 A 3458 1
+MAIL 59622 1 A 3457 1
+MAIL 59622 5 B 3457 2
+FOB 59973 6 A 3456 1
+FOB 60000 2 B 3456 2
+MAIL 59618 7 A 3456 1
+MAIL 59619 1 B 3456 2
+FOB 59970 1 A 3455 1
+MAIL 59616 1 A 3455 1

@@ -1,0 +1,6 @@
+# CASE_ID: TCP-META-002
+# Formatting smoke: Format candidate-history DEFINE evaluation.
+# QUERY_FROM_CASE: TCX-META-002
+# QUERY_FROM_FILE: compatibility/execution/clause/metadata_navigation/metadata_navigation__cross_symbol_basics.slt
+statement ok
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;

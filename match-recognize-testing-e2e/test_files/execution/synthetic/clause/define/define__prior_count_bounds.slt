@@ -1,0 +1,98 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Execution results for pattern-proven COUNT bounds; the sibling EXPLAIN file
+# under explain/synthetic/clause/define/define__prior_count_bounds.slt verifies
+# that proven bounds fold DEFINE predicates to Static while tighter bounds stay
+# match-aware.
+statement ok
+CREATE TABLE prior_count_events (
+    part INTEGER NOT NULL, ord INTEGER NOT NULL, kind VARCHAR NOT NULL
+);
+
+statement ok
+INSERT INTO prior_count_events VALUES
+    (1, 1, 'A'), (1, 2, 'B'), (1, 3, 'C'), (1, 4, 'C'),
+    (1, 5, 'A'), (1, 6, 'B'), (1, 7, 'D');
+
+# CASE_ID: EXS-DEF-PRIOR-COUNT-PERMUTE
+# Each permutation contributes one row to every symbol's minimum count.
+query IIII
+SELECT a_rows, b_rows, c_rows, n FROM prior_count_events
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES COUNT(A.*) AS a_rows, COUNT(B.*) AS b_rows,
+        COUNT(C.*) AS c_rows, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN ((PERMUTE(A, B, C)){2} D)
+    DEFINE A AS kind = 'A', B AS kind = 'B', C AS kind = 'C',
+        D AS COUNT(A.ord) >= 2 AND COUNT(B.ord) >= 2 AND COUNT(C.ord) >= 2
+);
+----
+2 2 2 7
+
+# CASE_ID: EXS-DEF-PRIOR-COUNT-BOUNDED-REPEAT
+# The lower repeat bound is enough; the current row also counts for COUNT(*),
+# COUNT(1), and a symbol-scoped COUNT while that symbol is being defined.
+query III
+SELECT first_ord, last_a, n FROM prior_count_events
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(A.ord) AS last_a, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN (A{2,3} B)
+    DEFINE A AS ord <= 3 AND COUNT(A.*) >= 1,
+        B AS ord = 4 AND COUNT(A.ord) >= 2 AND COUNT(*) >= 3 AND COUNT(1) >= 3
+);
+----
+1 3 4
+
+# CASE_ID: EXS-DEF-PRIOR-COUNT-ALTERNATION
+# A shared DEFINE must use the minimum over both occurrences of B.
+query III
+SELECT first_ord, last_ord, n FROM prior_count_events
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(C.ord) AS last_ord, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN ((A B | A A B) C)
+    DEFINE A AS ord <= 2, B AS ord = 3 AND COUNT(A.ord) >= 1,
+        C AS ord = 4 AND COUNT(B.*) >= 1
+);
+----
+1 4 4
+
+# CASE_ID: EXS-DEF-PRIOR-COUNT-ALTERNATION-UNPROVEN
+# Alternation meets at min(1, 2) = 1, so COUNT(A.ord) >= 2 stays match-aware
+# and rejects the shorter A B branch at ord = 2 before matching A A B C.
+query III
+SELECT first_ord, last_ord, n FROM prior_count_events
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(A.ord) AS first_ord, LAST(C.ord) AS last_ord, COUNT(*) AS n
+    ONE ROW PER MATCH PATTERN ((A B | A A B) C)
+    DEFINE A AS ord <= 2, B AS ord >= 2 AND COUNT(A.ord) >= 2,
+        C AS ord >= 3 AND COUNT(B.*) >= 1
+);
+----
+1 4 4
+
+# CASE_ID: EXS-DEF-PRIOR-COUNT-EXCLUDED
+# Excluded rows still consume the pattern and contribute to COUNT.
+query II
+SELECT b_ord, a_rows FROM prior_count_events
+MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(B.ord) AS b_ord, COUNT(A.*) AS a_rows
+    ONE ROW PER MATCH PATTERN (({- A -}){2} B)
+    DEFINE A AS ord <= 2, B AS ord = 3 AND COUNT(A.ord) >= 2
+);
+----
+3 2

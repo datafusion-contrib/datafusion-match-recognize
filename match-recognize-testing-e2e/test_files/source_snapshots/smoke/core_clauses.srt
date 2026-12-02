@@ -1,0 +1,51 @@
+# CASE_ID: SMK-RW-001
+SELECT
+  *
+FROM
+  stock_price MATCH_RECOGNIZE(
+    PARTITION BY
+      company
+    ORDER BY
+      price_date
+    MEASURES FIRST (A.price_date) AS start_date,
+      FIRST (A.price) AS first_breakout,
+      LAST(B.price) AS consolidation_end,
+      SUM(B.price) AS consolidation_sum,
+      MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B + (C | D))
+    DEFINE A AS PREV(price) IS NULL
+      OR price > PREV(price),
+      B AS COUNT(B.*) <= 3
+      AND price >= AVG(A.price),
+      C AS PREV(price) IS NOT NULL
+      AND price < PREV(price),
+      D AS price >= FIRST (A.price)
+  )
+----
+PARTITION BY
+  company
+ORDER BY
+  price_date ASC NULLS LAST
+ROWS PER MATCH
+  ONE ROW PER MATCH
+AFTER MATCH SKIP
+  PAST LAST ROW
+PATTERN
+  A B+ (C|D)
+SYMBOLS
+  A
+  B
+  C
+  D
+MEASURES
+  start_date := FIRST(A.price_date)
+  first_breakout := FIRST(A.price)
+  consolidation_end := LAST(B.price)
+  consolidation_sum := SUM(B.price)
+  match_no := MATCH_NUMBER()
+DEFINE
+  A := (PREV(price) IS NULL OR (price > PREV(price)))
+  B := ((COUNT(B.*) <= 3) AND (price >= AVG(A.price)))
+  C := (PREV(price) IS NOT NULL AND (price < PREV(price)))
+  D := (price >= FIRST(A.price))

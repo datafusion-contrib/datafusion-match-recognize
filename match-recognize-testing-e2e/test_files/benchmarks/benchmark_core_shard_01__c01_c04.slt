@@ -1,0 +1,6 @@
+# Core benchmark test shard 01 (nav-and-anchors)
+
+include core/c01_double_bottom_w_shape.slt.part
+include core/c02_cross_batch_navigation.slt.part
+include core/c03_logical_offset_first_last.slt.part
+include core/c04_partition_boundary_runs.slt.part

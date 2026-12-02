@@ -1,0 +1,139 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-DEF-001
+# TPCH clause 04: static DEFINE predicate.
+query TIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{2,5})
+        DEFINE
+            A AS l_discount >= 0.03 AND l_tax <= 0.07
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 59814 3 1463
+MAIL 59777 4 1462
+MAIL 59744 5 1461
+MAIL 59684 2 1460
+MAIL 59684 2 1459
+MAIL 59681 2 1458
+MAIL 59649 2 1457
+MAIL 59586 4 1456
+MAIL 59554 3 1455
+MAIL 59493 4 1454
+MAIL 59459 4 1453
+MAIL 59428 5 1452
+MAIL 59399 2 1451
+MAIL 59396 4 1450
+MAIL 59393 4 1449
+MAIL 59365 2 1448
+MAIL 59303 2 1447
+MAIL 59235 5 1446
+MAIL 59207 5 1445
+MAIL 59108 3 1444
+
+# CASE_ID: EXT-DEF-002
+# TPCH clause 04: DEFINE uses PREV to compare consecutive rows.
+query TIRII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    last_discount,
+    run_len,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        last_discount,
+        run_len
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            LAST(A.l_discount) AS last_discount,
+            COUNT(A.*) AS run_len,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A+)
+        DEFINE
+            A AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 60000 0.04 1 2875
+TRUCK 59973 0.05 1 2874
+TRUCK 59973 0.04 2 2873
+TRUCK 59971 0.1 2 2872
+TRUCK 59938 0.08 4 2871
+TRUCK 59909 0.08 2 2870
+TRUCK 59906 0.08 1 2869
+TRUCK 59875 0.04 2 2868
+TRUCK 59873 0.07 1 2867
+TRUCK 59843 0.04 3 2866
+TRUCK 59841 0.04 1 2865
+TRUCK 59814 0.1 2 2864
+TRUCK 59781 0.09 3 2863
+TRUCK 59751 0.07 1 2862
+TRUCK 59744 0.08 1 2861
+TRUCK 59713 0.09 4 2860
+TRUCK 59687 0.03 2 2859
+TRUCK 59685 0.07 1 2858
+TRUCK 59683 0.1 1 2857
+TRUCK 59620 0.09 4 2856

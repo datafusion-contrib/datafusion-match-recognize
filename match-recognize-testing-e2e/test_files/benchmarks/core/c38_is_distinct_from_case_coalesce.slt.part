@@ -1,0 +1,60 @@
+# C38: Nullable IS DISTINCT FROM, multi-branch CASE WHEN, and COALESCE in DEFINE
+# CASE_ID: BM-CORE-C38
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: types-predicates-regs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIIR
+WITH nl AS (
+    SELECT
+        l_suppkey,
+        l_shipdate,
+        l_orderkey,
+        l_linenumber,
+        CASE WHEN l_linenumber = 3 THEN NULL ELSE l_shipmode END AS opt_mode,
+        CASE WHEN l_linenumber = 4 THEN NULL ELSE CAST(l_quantity AS INTEGER) END AS opt_qty,
+        l_returnflag,
+        l_extendedprice
+    FROM lineitem
+),
+matches AS (
+    SELECT m_cnt, score_sum, tot_price
+    FROM nl
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(M.l_orderkey) AS m_cnt,
+            SUM(
+                CASE
+                    WHEN opt_mode IS NULL THEN 1
+                    WHEN opt_mode = 'AIR' THEN 3
+                    WHEN opt_mode = 'RAIL' THEN 2
+                    ELSE 0
+                END
+            ) AS score_sum,
+            SUM(l_extendedprice) AS tot_price
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (S M{1,6} E)
+        DEFINE
+            S AS COALESCE(opt_qty, 0) <= 20,
+            M AS opt_mode IS DISTINCT FROM PREV(opt_mode)
+                AND CASE
+                    WHEN opt_qty IS NULL THEN 1
+                    WHEN opt_qty < 25 THEN 2
+                    WHEN opt_qty < 40 THEN 1
+                    ELSE 0
+                END >= 1,
+            E AS opt_mode IS NOT DISTINCT FROM FIRST(S.opt_mode) OR COALESCE(opt_qty, 50) >= 42
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(m_cnt) AS tot_m,
+    SUM(score_sum) AS tot_score,
+    ROUND(SUM(tot_price), 2) AS tot_price
+FROM matches
+----
+7046 19886 25606 1092772123.93

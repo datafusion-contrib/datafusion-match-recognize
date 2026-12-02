@@ -1,0 +1,128 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Compact publication uses selected symbol runs, including input passthrough.
+# Empty/unmatched rows, navigation and accumulator finalizers use ordinary output.
+statement ok
+CREATE TABLE compact_output_events (p INT, ord INT, phase VARCHAR);
+
+statement ok
+INSERT INTO compact_output_events VALUES
+ (1,1,'A'),(1,2,'A'),(1,3,'B'),(1,4,'A'),(1,5,'B'),(1,6,'X'),
+ (2,1,'A'),(2,2,'B'),(2,3,'A'),(2,4,'A'),(2,5,'B'),(2,6,'X');
+
+# CASE_ID: COMPACT-OUTPUT-CARDINALITY
+query II
+SELECT
+ (SELECT count(*) FROM compact_output_events MATCH_RECOGNIZE (
+   PARTITION BY p ORDER BY ord ONE ROW PER MATCH PATTERN (A+ B)
+   DEFINE A AS phase='A', B AS phase='B')) AS one_match_rows,
+ (SELECT count(*) FROM compact_output_events MATCH_RECOGNIZE (
+   PARTITION BY p ORDER BY ord ALL ROWS PER MATCH PATTERN (A+ B)
+   DEFINE A AS phase='A', B AS phase='B')) AS all_match_rows;
+----
+4 10
+
+# CASE_ID: COMPACT-OUTPUT-DIRECT-COUNTS
+query IIII
+SELECT mn,n,ac,bc FROM compact_output_events MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS n, COUNT(A.*) AS ac, COUNT(B.*) AS bc
+ ONE ROW PER MATCH PATTERN (A+ B)
+ DEFINE A AS phase='A', B AS phase='B') ORDER BY mn,n;
+----
+1 2 1 1
+1 3 2 1
+2 2 1 1
+2 3 2 1
+
+# CASE_ID: COMPACT-OUTPUT-METADATA
+query IIT
+SELECT mn,sn,cls FROM compact_output_events MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES MATCH_NUMBER() AS mn, MATCH_SEQUENCE_NUMBER() AS sn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (A+ B)
+ DEFINE A AS phase='A', B AS phase='B') ORDER BY mn,sn,cls;
+----
+1 1 A
+1 1 A
+1 2 A
+1 2 B
+1 3 B
+2 1 A
+2 1 A
+2 2 A
+2 2 B
+2 3 B
+
+# CASE_ID: COMPACT-OUTPUT-EXCLUDED-COUNTS
+query III
+SELECT n,ac,bc FROM compact_output_events MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES COUNT(*) AS n, COUNT(A.*) AS ac, COUNT(B.*) AS bc
+ ONE ROW PER MATCH PATTERN (A+ ({- B -}))
+ DEFINE A AS phase='A', B AS phase='B') ORDER BY n;
+----
+2 1 1
+2 1 1
+3 2 1
+3 2 1
+
+# CASE_ID: COMPACT-OUTPUT-EXCLUDED-SEQUENCE
+query II
+SELECT mn,sn FROM compact_output_events MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES MATCH_NUMBER() AS mn, MATCH_SEQUENCE_NUMBER() AS sn
+ ALL ROWS PER MATCH PATTERN (A+ ({- B -}))
+ DEFINE A AS phase='A', B AS phase='B') ORDER BY mn,sn;
+----
+1 1
+1 1
+1 2
+2 1
+2 1
+2 2
+
+# CASE_ID: COMPACT-OUTPUT-PASSTHROUGH-EXCLUSIONS
+query ITIIT
+SELECT ord,phase,mn,sn,cls FROM compact_output_events MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord
+ MEASURES MATCH_NUMBER() AS mn, MATCH_SEQUENCE_NUMBER() AS sn, CLASSIFIER() AS cls
+ ALL ROWS PER MATCH PATTERN (A+ ({- B -}))
+ DEFINE A AS phase='A', B AS phase='B') ORDER BY mn,sn,ord;
+----
+1 A 1 1 A
+1 A 1 1 A
+2 A 1 2 A
+3 A 2 1 A
+4 A 2 1 A
+4 A 2 2 A
+
+# CASE_ID: COMPACT-OUTPUT-EMPTY-FALLBACK
+query I
+SELECT count(*) FROM compact_output_events MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord ALL ROWS PER MATCH SHOW EMPTY MATCHES
+ PATTERN (A?) DEFINE A AS phase='A');
+----
+14
+
+# CASE_ID: COMPACT-OUTPUT-UNMATCHED-FALLBACK
+query I
+SELECT count(*) FROM compact_output_events MATCH_RECOGNIZE (
+ PARTITION BY p ORDER BY ord ALL ROWS PER MATCH WITH UNMATCHED ROWS
+ PATTERN (A+ B) DEFINE A AS phase='A', B AS phase='B');
+----
+12
+
+statement ok
+DROP TABLE compact_output_events;

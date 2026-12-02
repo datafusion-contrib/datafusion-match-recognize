@@ -1,0 +1,95 @@
+# =============================================================================
+# 4.3 Comparing ONE ROW vs ALL ROWS
+# =============================================================================
+
+# Test 4.3.1: Same pattern, ONE ROW PER MATCH
+# CASE_ID: TCX-RPM-002
+# ONE ROW PER MATCH regressions when MEASURES is omitted.
+# These tests ensure ONE ROW PER MATCH still emits one row per match when
+# MATCH_RECOGNIZE has no explicit MEASURES clause.
+
+# ONE ROW PER MATCH still emits one row per match when MEASURES is omitted.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query I
+SELECT * FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    ONE ROW PER MATCH
+    PATTERN ((A | B)+ C+)
+    DEFINE
+        A AS COUNT(A.*) >= 1,
+        B AS COUNT(B.*) >= 1,
+        C AS COUNT(C.*) <= 3
+)
+ORDER BY 1
+LIMIT 20;
+----
+1
+3
+5
+7
+32
+33
+34
+35
+37
+39
+65
+66
+67
+68
+69
+70
+71
+96
+97
+98
+
+# The branches must agree on the match count. The measured branch also checks
+# the total number of rows in those matches.
+# CASE_ID: TCX-RPM-COMPARISON-NO-MEASURES-007
+
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query IIII
+WITH no_measures AS (
+    SELECT COUNT(*) AS cnt
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        ONE ROW PER MATCH
+        PATTERN ((A | B)+ C+)
+        DEFINE
+            A AS COUNT(A.*) >= 1,
+            B AS COUNT(B.*) >= 1,
+            C AS COUNT(C.*) <= 3
+    )
+),
+with_measures AS (
+    SELECT COUNT(*) AS cnt, SUM(m_cnt) AS matched_rows
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_orderkey
+        ORDER BY l_linenumber
+        MEASURES
+            COUNT(*) AS m_cnt
+        ONE ROW PER MATCH
+        PATTERN ((A | B)+ C+)
+        DEFINE
+            A AS COUNT(A.*) >= 1,
+            B AS COUNT(B.*) >= 1,
+            C AS COUNT(C.*) <= 3
+    )
+)
+SELECT
+    no_measures.cnt,
+    with_measures.cnt,
+    no_measures.cnt - with_measures.cnt,
+    with_measures.matched_rows
+FROM no_measures
+CROSS JOIN with_measures;
+----
+12900 12900 0 58075

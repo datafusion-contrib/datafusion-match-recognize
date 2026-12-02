@@ -1,0 +1,136 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-META-054
+# Ordinary DEFINE windows retain both values and ROW_NUMBER's input ordering.
+query I
+WITH t(id,v) AS (VALUES (1,9007199254740993),(2,20),(3,30))
+SELECT chosen FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES FIRST(A.id) AS chosen ONE ROW PER MATCH PATTERN(A)
+ DEFINE A AS LAG(CAST(v AS DOUBLE)) OVER (ORDER BY id)=9007199254740992.0
+      AND LAG(v) OVER (ORDER BY id)=9007199254740993
+      AND ROW_NUMBER() OVER (ORDER BY id)=2);
+----
+2
+
+# CASE_ID: EXS-META-055
+# PREV sees the preceding buffer row; running SUM counts only matched rows.
+query III
+WITH t(id,v) AS (VALUES (1,10),(2,20),(3,30),(4,40))
+SELECT id,pv,total FROM t MATCH_RECOGNIZE (
+ ORDER BY id MEASURES PREV(v) AS pv, SUM(v) AS total
+ ALL ROWS PER MATCH PATTERN(A+) DEFINE A AS id IN (2,3))
+ORDER BY id;
+----
+2 10 20
+3 20 50
+
+# CASE_ID: EXS-META-056
+# Unbounded DISTINCT forces the general finalizer with computed/direct keys.
+query IIIII rowsort
+WITH t(p,k,id,v) AS (VALUES (1,1,1,10),(1,1,2,20),(2,2,1,30))
+SELECT * FROM t MATCH_RECOGNIZE (
+ PARTITION BY p+1,k ORDER BY id
+ MEASURES MATCH_NUMBER() AS mn, k AS direct_key, COUNT(DISTINCT v) AS n
+ ONE ROW PER MATCH PATTERN(A+) DEFINE A AS true);
+----
+2 1 1 1 2
+3 2 1 2 1
+
+# CASE_ID: EXS-META-064
+# Constant navigation defaults use the same session options as ordinary scalars.
+statement ok
+SET datafusion.execution.time_zone = '+02:00';
+
+query IIII
+WITH t(id, epoch_seconds) AS (VALUES (1,42),(2,43))
+SELECT id, previous_epoch, next_epoch,
+       to_unixtime('1970-01-01 00:00:00') AS session_default
+FROM t MATCH_RECOGNIZE (
+ ORDER BY id
+ MEASURES PREV(epoch_seconds,1,to_unixtime('1970-01-01 00:00:00')) AS previous_epoch,
+          NEXT(epoch_seconds,1,to_unixtime('1970-01-01 00:00:00')) AS next_epoch
+ ALL ROWS PER MATCH PATTERN(A+) DEFINE A AS true)
+ORDER BY id;
+----
+1 -7200 43 -7200
+2 42 -7200 -7200
+
+# CASE_ID: EXS-META-065
+# QUERY_FROM_CASE: EXS-META-064
+# QUERY_FROM_FILE: execution/synthetic/clause/metadata_navigation/metadata_navigation__prepared_identities.slt
+# Resetting the session restores UTC/default interpretation.
+statement ok
+RESET datafusion.execution.time_zone;
+
+query IIII
+/* DERIVED_QUERY */ SELECT 1;
+----
+1 0 43 0
+2 42 0 0
+
+# CASE_ID: EXS-META-066
+# FIRST and LAST can read match metadata, including an excluded final row.
+query ITIB
+WITH t(id) AS (VALUES (1), (2), (3))
+SELECT match_no, first_classifier, last_sequence, last_excluded
+FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(CLASSIFIER()) AS first_classifier,
+        LAST(MATCH_SEQUENCE_NUMBER()) AS last_sequence,
+        LAST(EXCLUDED()) AS last_excluded
+    ONE ROW PER MATCH
+    PATTERN (A ({- B -})?)
+    DEFINE A AS id IN (1, 3), B AS id = 2
+)
+ORDER BY match_no;
+----
+1 A 2 true
+2 A 1 false
+
+# CASE_ID: EXS-META-071
+# An empty marker has sequence 1. FIRST and LAST see no assigned row.
+query ITITTIII
+WITH t(id) AS (VALUES (1),(2))
+SELECT m, bare_c, bare_s, first_c, last_c, first_s, last_s, n
+FROM t MATCH_RECOGNIZE (
+ ORDER BY id
+ MEASURES MATCH_NUMBER() AS m, CLASSIFIER() AS bare_c, MATCH_SEQUENCE_NUMBER() AS bare_s,
+          FIRST(CLASSIFIER()) AS first_c, LAST(CLASSIFIER()) AS last_c,
+          FIRST(MATCH_SEQUENCE_NUMBER()) AS first_s, LAST(MATCH_SEQUENCE_NUMBER()) AS last_s,
+          COUNT(*) AS n
+ ONE ROW PER MATCH PATTERN (A*) DEFINE A AS FALSE)
+ORDER BY m;
+----
+1 NULL 1 NULL NULL NULL NULL 0
+2 NULL 1 NULL NULL NULL NULL 0
+3 NULL 1 NULL NULL NULL NULL 0
+
+# CASE_ID: EXS-META-072
+# The first match has only excluded rows. The second ends on an unexcluded C.
+query ITTIII
+WITH t(id,code) AS (VALUES (1,0),(2,1),(3,0),(4,2))
+SELECT m, first_c, last_c, bare_s, b_rows, final_id
+FROM t MATCH_RECOGNIZE (
+ ORDER BY id
+ MEASURES MATCH_NUMBER() AS m, FIRST(CLASSIFIER()) AS first_c,
+          CLASSIFIER() AS last_c, MATCH_SEQUENCE_NUMBER() AS bare_s,
+          COUNT(B.*) AS b_rows, LAST(id) AS final_id
+ ONE ROW PER MATCH PATTERN ({- A -} ({- B -} | C))
+ DEFINE A AS TRUE, B AS code=1, C AS TRUE)
+ORDER BY m;
+----
+1 A B 2 1 2
+2 A C 2 0 4

@@ -1,0 +1,62 @@
+# C40: Wide 13-aggregate stateful DEFINE exercising spilled register frames (>16 slots)
+# CASE_ID: BM-CORE-C40
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: types-predicates-regs
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: lineitem | l_suppkey; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query IIRR
+WITH l AS (
+    SELECT
+        l_suppkey,
+        l_shipdate,
+        l_orderkey,
+        l_linenumber,
+        l_extendedprice,
+        l_quantity,
+        l_discount,
+        l_tax,
+        CAST(l_extendedprice AS DOUBLE) AS p_f,
+        CAST(l_quantity AS DOUBLE) AS q_f,
+        CAST(l_discount AS DOUBLE) AS d_f,
+        CAST(l_tax AS DOUBLE) AS t_f
+    FROM lineitem
+),
+matches AS (
+    SELECT a_cnt, sum_dec, sum_flt
+    FROM l
+    MATCH_RECOGNIZE (
+        PARTITION BY l_suppkey
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            COUNT(A.l_orderkey) AS a_cnt,
+            SUM(A.l_extendedprice) AS sum_dec,
+            SUM(A.p_f) AS sum_flt
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (A{3,10} B)
+        DEFINE
+            A AS l_quantity >= 10 AND l_quantity <= 42,
+            B AS SUM(A.l_extendedprice) >= 50000
+                AND MIN(A.l_extendedprice) >= 1000
+                AND MAX(A.l_extendedprice) <= 100000
+                AND SUM(A.l_quantity) >= 40
+                AND MIN(A.l_discount) >= 0.00
+                AND MAX(A.l_tax) <= 0.08
+                AND SUM(A.p_f) >= 50000.0
+                AND AVG(A.p_f) >= 15000.0
+                AND MIN(A.q_f) >= 10.0
+                AND MAX(A.q_f) <= 42.0
+                AND AVG(A.d_f) <= 0.09
+                AND AVG(A.t_f) <= 0.07
+                AND l_extendedprice > AVG(A.l_extendedprice)
+    )
+)
+SELECT
+    COUNT(*) AS match_cnt,
+    SUM(a_cnt) AS tot_a,
+    ROUND(SUM(sum_dec), 2) AS tot_dec,
+    ROUND(SUM(sum_flt) / 1000.0, 2) AS tot_flt_k
+FROM matches
+----
+4324 20754 738896935.5 738896.94

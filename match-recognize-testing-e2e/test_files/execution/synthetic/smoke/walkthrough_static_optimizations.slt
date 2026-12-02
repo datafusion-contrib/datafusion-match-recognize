@@ -1,0 +1,260 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-SMK-WALK-OPT-IDENTITY
+# Exactly one repetition simplifies to the symbol.
+query IIT
+WITH readings(seq, temperature) AS (VALUES (1, 18), (2, 22))
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (COLD{1})
+    DEFINE COLD AS temperature < 20
+)
+ORDER BY mn, seq;
+----
+1 1 COLD
+
+# CASE_ID: EXS-SMK-WALK-OPT-NEVER
+# A start anchor after a consumed row is structurally impossible.
+query IIT
+WITH readings(seq, temperature) AS (VALUES (1, 18), (2, 22))
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (COLD ^ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
+----
+
+# CASE_ID: EXS-SMK-WALK-OPT-EPSILON
+# Zero repetitions accept without consuming a row.
+query IIT
+WITH readings(seq, temperature) AS (VALUES (1, 18), (2, 22))
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (COLD{0})
+    DEFINE COLD AS temperature < 20
+)
+ORDER BY mn, seq;
+----
+1 1 NULL
+2 2 NULL
+NULL 3 NULL
+
+# CASE_ID: EXS-SMK-WALK-OPT-SUPERSET-FIRST
+# A later subset can never win this one-row alternation.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, CAST(NULL AS BIGINT))
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (COLD | FREEZING)
+    DEFINE COLD AS temperature < 20, FREEZING AS temperature < 19
+)
+ORDER BY mn, seq;
+----
+1 1 COLD
+2 2 COLD
+
+# CASE_ID: EXS-SMK-WALK-OPT-SUBSET-FIRST
+# Reversing the alternatives changes the selected label at 18.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, CAST(NULL AS BIGINT))
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (FREEZING | COLD)
+    DEFINE COLD AS temperature < 20, FREEZING AS temperature < 19
+)
+ORDER BY mn, seq;
+----
+1 1 FREEZING
+2 2 COLD
+
+# CASE_ID: EXS-SMK-WALK-OPT-LANE
+# Disjoint symbols permit possessive normalization and Lane execution.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
+----
+1 1 COLD
+2 1 COLD
+3 1 WARM
+4 2 COLD
+5 2 COLD
+6 2 WARM
+
+# CASE_ID: EXS-SMK-WALK-OPT-GENERIC
+# The anchor requires the general scanner.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (^ COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
+----
+1 1 COLD
+2 1 COLD
+3 1 WARM
+
+# CASE_ID: EXS-SMK-WALK-OPT-TERMINAL
+# Complete runs yield suffix matches with distinct match numbers.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (COLD+)
+    DEFINE COLD AS temperature < 20
+)
+ORDER BY mn, seq;
+----
+1 1 COLD
+2 1 COLD
+2 2 COLD
+4 3 COLD
+5 3 COLD
+5 4 COLD
+
+# CASE_ID: EXS-SMK-WALK-OPT-TERMINAL-SKIP
+# PAST LAST is not terminal-repeat admission; Lane can still run.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+)
+    DEFINE COLD AS temperature < 20
+)
+ORDER BY mn, seq;
+----
+1 1 COLD
+2 1 COLD
+4 2 COLD
+5 2 COLD
+
+# CASE_ID: EXS-SMK-WALK-OPT-ABSENT
+# HOT has no SQL TRUE row; neither symbol implies the other.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, CAST(NULL AS BIGINT))
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (COLD | HOT)
+    DEFINE COLD AS temperature < 20, HOT AS temperature > 100
+)
+ORDER BY mn, seq;
+----
+1 1 COLD
+2 2 COLD
+
+# CASE_ID: EXS-SMK-WALK-OPT-START
+# Only seq 2 can start an adjacent cold/warm pair; NULL does not pass a guard.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, CAST(NULL AS BIGINT))
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
+----
+2 1 COLD
+3 1 WARM
+
+statement ok
+SET match_recognize.scheduler.parallel_no_partition_min_rows_per_task = 2;
+
+statement ok
+SET datafusion.execution.target_partitions = 2;
+
+# CASE_ID: EXS-SMK-WALK-OPT-HALO
+# The match at rows 2-3 crosses the two-row core boundary.
+query IIT
+WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
+----
+2 1 COLD
+3 1 WARM
+5 2 COLD
+6 2 WARM
+
+statement ok
+SET match_recognize.scheduler.parallel_no_partition_min_rows_per_task = 65536;

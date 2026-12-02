@@ -1,0 +1,109 @@
+# CASE_ID: TDCX-NULL-001
+# Both engines load the same NULL counts in the store-sales money columns.
+query IIII
+SELECT
+    COUNT(*) AS row_count,
+    SUM(CASE WHEN ss_coupon_amt IS NULL THEN 1 ELSE 0 END) AS null_coupon_count,
+    SUM(CASE WHEN ss_net_profit IS NULL THEN 1 ELSE 0 END) AS null_profit_count,
+    SUM(CASE WHEN ss_ext_sales_price IS NULL THEN 1 ELSE 0 END) AS null_sales_price_count
+FROM store_sales;
+----
+2880404 129838 130267 130327
+
+# CASE_ID: TDCX-NULL-002
+# TPC-DS Trino compatibility: nullable-coupon pattern counts.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query III
+WITH sales AS (
+    SELECT
+        ss_ticket_number,
+        ss_item_sk,
+        ss_coupon_amt
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+),
+matches AS (
+    SELECT
+        ticket_no,
+        rows_in_match,
+        non_null_coupon_count
+    FROM sales
+    MATCH_RECOGNIZE (
+        PARTITION BY ss_ticket_number
+        ORDER BY ss_item_sk
+        MEASURES
+            FIRST(NULL_COUPON.ss_ticket_number) AS ticket_no,
+            COUNT(NULL_COUPON.*) AS rows_in_match,
+            COUNT(NULL_COUPON.ss_coupon_amt) AS non_null_coupon_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (NULL_COUPON+)
+        DEFINE
+            NULL_COUPON AS ss_coupon_amt IS NULL
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(rows_in_match), 0) AS matched_rows,
+    COALESCE(SUM(non_null_coupon_count), 0) AS non_null_coupon_rows
+FROM matches;
+----
+2584 2690 0
+
+# CASE_ID: TDCX-NULL-003
+# Both engines return the same non-NULL counts and loss sums for each sales channel.
+query TIR
+WITH returns AS (
+    SELECT 'store' AS channel, sr_net_loss AS net_loss
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+    UNION ALL
+    SELECT 'catalog' AS channel, cr_net_loss AS net_loss
+    FROM catalog_returns
+    WHERE cr_order_number BETWEEN 1 AND 5000
+    UNION ALL
+    SELECT 'web' AS channel, wr_net_loss AS net_loss
+    FROM web_returns
+    WHERE wr_order_number BETWEEN 1 AND 5000
+)
+SELECT
+    channel,
+    COUNT(net_loss) AS non_null_loss_rows,
+    SUM(net_loss) AS total_net_loss
+FROM returns
+GROUP BY channel
+ORDER BY channel;
+----
+catalog 4338 3295168.69
+store 5653 3225642.87
+web 5581 4155072.60
+
+# CASE_ID: TDCX-NULL-004
+# TPC-DS Trino compatibility: nullable sales money counts across channels.
+query TIII
+WITH sales AS (
+    SELECT 'store' AS channel, ss_coupon_amt AS coupon_amt, ss_net_profit AS net_profit
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+    UNION ALL
+    SELECT 'catalog' AS channel, cs_coupon_amt AS coupon_amt, cs_net_profit AS net_profit
+    FROM catalog_sales
+    WHERE cs_order_number BETWEEN 1 AND 5000
+    UNION ALL
+    SELECT 'web' AS channel, ws_coupon_amt AS coupon_amt, ws_net_profit AS net_profit
+    FROM web_sales
+    WHERE ws_order_number BETWEEN 1 AND 5000
+)
+SELECT
+    channel,
+    COUNT(*) AS row_count,
+    SUM(CASE WHEN coupon_amt IS NULL THEN 1 ELSE 0 END) AS null_coupon_rows,
+    SUM(CASE WHEN net_profit IS NULL THEN 1 ELSE 0 END) AS null_profit_rows
+FROM sales
+GROUP BY channel
+ORDER BY channel;
+----
+catalog 45215 242 0
+store 60304 2584 2692
+web 59690 17 0

@@ -1,0 +1,359 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-REP-002
+# TPCH support 04: excluded rows participate in matching but are not emitted.
+query TIITIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_quantity
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+)
+SELECT
+    ship_mode,
+    orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no,
+    excluded_rows
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        seq_no,
+        orderkey,
+        line_no,
+        cls,
+        excluded_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            l_orderkey AS orderkey,
+            l_linenumber AS line_no,
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no,
+            COUNT(B.*) AS excluded_rows
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        PATTERN (A ({- B -}+) C)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0,
+            C AS l_quantity > 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
+LIMIT 30;
+----
+TRUCK 1 1 A 1 1 0
+TRUCK 60000 6 C 1 8710 8708
+
+# CASE_ID: EXT-REP-003
+# TPCH support 04: SKIP TO LAST UP restarts from the final UP row.
+query TIIIII
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    last_up_line,
+    down_line,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        last_up_line,
+        first_up_line,
+        down_line
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(START.l_shipmode) AS ship_mode,
+            FIRST(START.l_orderkey) AS start_orderkey,
+            FIRST(UP.l_linenumber) AS first_up_line,
+            LAST(UP.l_linenumber) AS last_up_line,
+            FIRST(DOWN.l_linenumber) AS down_line,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO LAST UP
+        PATTERN (START UP{2,6} DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey, last_up_line
+LIMIT 20;
+----
+TRUCK 59971 5 7 2 442
+TRUCK 59938 3 7 1 441
+TRUCK 59842 1 7 1 440
+TRUCK 59713 4 4 1 439
+TRUCK 59687 6 1 1 438
+SHIP 59781 6 5 1 437
+TRUCK 59620 3 4 6 437
+SHIP 59618 6 3 2 436
+TRUCK 59557 2 1 3 436
+MAIL 59716 2 2 1 435
+SHIP 59457 1 2 3 435
+TRUCK 59524 1 6 6 435
+MAIL 59652 1 7 3 434
+SHIP 59234 3 5 2 434
+TRUCK 59521 2 2 1 434
+MAIL 59648 2 4 2 433
+SHIP 59041 6 5 1 433
+TRUCK 59460 3 1 2 433
+MAIL 59398 5 4 2 432
+SHIP 59010 1 3 7 432
+
+# CASE_ID: EXT-REP-004
+# TPCH support 04: fuzz seed 1781435293 replays a one-row match with exclusion and symbol skip.
+# LIMIT 128 keeps the case small enough for regular SQLTests.
+query IIIITII
+WITH input AS (
+    SELECT *
+    FROM lineitem
+    ORDER BY l_orderkey, l_linenumber
+    LIMIT 128
+)
+SELECT
+    m_match,
+    m_start_order,
+    m_start_line,
+    m_rows,
+    CAST(m_excluded AS VARCHAR) AS m_excluded,
+    m_extra_0,
+    m_extra_1
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY l_linestatus, l_returnflag
+    ORDER BY l_orderkey ASC, l_linenumber ASC NULLS FIRST
+    MEASURES
+        MATCH_NUMBER() AS m_match,
+        FIRST(l_orderkey) AS m_start_order,
+        FIRST(l_linenumber) AS m_start_line,
+        COUNT(*) AS m_rows,
+        EXCLUDED() AS m_excluded,
+        PREV(D.l_suppkey, 2, NULL) AS m_extra_0,
+        COUNT(D.*) AS m_extra_1
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO FIRST C
+    PATTERN (({- D -}) C{1,})
+    DEFINE
+        C AS (
+                SUM(CAST(D.l_partkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(D.l_partkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             )
+             OR (
+                SUM(CAST(D.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(D.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             ),
+        D AS (
+                SUM(CAST(C.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(C.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             )
+             AND (
+                LAST(D.l_linenumber) IS NULL
+                OR LAST(D.l_linenumber) >= 1
+             )
+)
+ORDER BY
+    m_match DESC NULLS LAST,
+    m_start_order ASC,
+    m_start_line ASC,
+    m_rows ASC NULLS LAST,
+    m_excluded ASC,
+    m_extra_0 DESC NULLS LAST,
+    m_extra_1 ASC
+LIMIT 10;
+----
+74 103 3 2 false 80 1
+73 103 2 3 false 6 1
+72 103 1 4 false 68 1
+71 102 4 5 false 17 1
+70 102 3 6 false 57 1
+69 102 2 7 false 100 1
+68 102 1 8 false 58 1
+67 101 3 9 false 92 1
+66 101 2 10 false 26 1
+65 101 1 11 false 38 1
+
+# CASE_ID: EXT-REP-005
+# TPCH support 04: fuzz seed 1781435469 replays saved rows for ALL ROWS output.
+# Covers ALL ROWS, empty-capable repetition, classifier output, and
+# cross-symbol aggregate DEFINEs without relying on navigation measures.
+query IIIIIITI
+WITH input AS (
+    SELECT *
+    FROM lineitem
+    ORDER BY l_orderkey, l_linenumber
+    LIMIT 128
+)
+SELECT
+    l_orderkey,
+    l_linenumber,
+    m_match,
+    m_start_order,
+    m_start_line,
+    m_rows,
+    m_class,
+    m_extra_0
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY l_linestatus, l_returnflag
+    ORDER BY l_orderkey DESC NULLS LAST, l_linenumber ASC
+    MEASURES
+        MATCH_NUMBER() AS m_match,
+        FIRST(l_orderkey) AS m_start_order,
+        FIRST(l_linenumber) AS m_start_line,
+        COUNT(*) AS m_rows,
+        CLASSIFIER() AS m_class,
+        MIN(A.l_partkey) AS m_extra_0
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A* B?)
+    DEFINE
+        A AS (
+                SUM(CAST(B.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(B.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             )
+             AND (
+                AVG(CAST(B.l_orderkey AS DOUBLE) * CAST(0 AS DOUBLE)) IS NULL
+                OR AVG(CAST(B.l_orderkey AS DOUBLE) * CAST(0 AS DOUBLE)) >= 0
+             ),
+        B AS (
+                SUM(CAST(A.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(A.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             )
+)
+ORDER BY
+    l_orderkey ASC NULLS LAST,
+    l_linenumber ASC NULLS LAST,
+    m_match ASC,
+    m_start_order ASC NULLS FIRST,
+    m_start_line ASC,
+    m_rows DESC NULLS FIRST,
+    m_class ASC,
+    m_extra_0 DESC NULLS FIRST
+LIMIT 10;
+----
+1 1 1 103 1 70 A 5
+1 1 2 103 2 69 A 5
+1 1 3 103 3 68 A 5
+1 1 4 103 4 67 A 5
+1 1 5 102 1 66 A 5
+1 1 6 102 2 65 A 5
+1 1 7 102 3 64 A 5
+1 1 8 102 4 63 A 5
+1 1 9 101 1 62 A 5
+1 1 10 101 2 61 A 5
+
+# CASE_ID: EXT-REP-006
+# TPCH support 04: fuzz seed 1781435580 replays saved rows through PERMUTE and NEXT.
+# Covers PERMUTE, exclusions, symbol-target skip, NEXT over reconstructed paths,
+# and cross-symbol aggregate DEFINEs.
+query IIIIIITI
+WITH input AS (
+    SELECT *
+    FROM lineitem
+    ORDER BY l_orderkey, l_linenumber
+    LIMIT 128
+)
+SELECT
+    l_orderkey,
+    l_linenumber,
+    m_match,
+    m_start_order,
+    m_start_line,
+    m_rows,
+    m_class,
+    m_extra_0
+FROM input
+MATCH_RECOGNIZE (
+    PARTITION BY l_returnflag, l_linestatus
+    ORDER BY l_orderkey ASC NULLS LAST, l_linenumber ASC
+    MEASURES
+        MATCH_NUMBER() AS m_match,
+        FIRST(l_orderkey) AS m_start_order,
+        FIRST(l_linenumber) AS m_start_line,
+        COUNT(*) AS m_rows,
+        CLASSIFIER() AS m_class,
+        NEXT(C.l_suppkey, 2) AS m_extra_0
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    AFTER MATCH SKIP TO LAST B
+    PATTERN (A PERMUTE(A,B) C{1,} ({- C -}){1,2})
+    DEFINE
+        A AS (
+                SUM(CAST(C.l_linenumber AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(C.l_linenumber AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             )
+             OR (
+                AVG(CAST(C.l_orderkey AS DOUBLE) * CAST(0 AS DOUBLE)) IS NULL
+                OR AVG(CAST(C.l_orderkey AS DOUBLE) * CAST(0 AS DOUBLE)) >= 0
+             ),
+        B AS (
+                AVG(CAST(A.l_partkey AS DOUBLE) * CAST(0 AS DOUBLE)) IS NULL
+                OR AVG(CAST(A.l_partkey AS DOUBLE) * CAST(0 AS DOUBLE)) >= 0
+             ),
+        C AS (
+                SUM(CAST(B.l_suppkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(B.l_suppkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             )
+             OR (
+                SUM(CAST(A.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) IS NULL
+                OR SUM(CAST(A.l_orderkey AS BIGINT) * CAST(0 AS BIGINT)) >= 0
+             )
+)
+ORDER BY
+    l_orderkey DESC NULLS FIRST,
+    l_linenumber ASC NULLS FIRST,
+    m_match ASC NULLS LAST,
+    m_start_order ASC,
+    m_start_line DESC NULLS LAST,
+    m_rows DESC NULLS FIRST,
+    m_class DESC NULLS FIRST,
+    m_extra_0 ASC NULLS LAST
+LIMIT 10;
+----
+129 1 1 3 1 18 C 68
+129 1 2 3 5 16 C 68
+129 1 3 5 2 14 C 68
+129 1 4 64 1 12 C 68
+129 1 5 69 4 10 C 68
+129 1 6 70 1 8 C 68
+129 1 7 70 5 6 C 68
+129 1 8 97 1 4 C 68
+129 2 1 3 3 31 C 99
+129 2 2 3 6 29 C 99

@@ -1,0 +1,238 @@
+# D16: Bounded MemoryPool and tight-cap resilience over wide ALL ROWS PER MATCH
+# CASE_ID: BM-DIAG-D16
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: memory-resilience
+# BENCHMARK_TIER: portable
+# DIAGNOSTIC_TARGET: bounded-memory-pool
+# DIAGNOSTIC_CONTROL: memory-limit:64MiB
+# BENCHMARK_PRESORT: l_shipmode; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query TIIIDDRTTT
+SELECT
+    l_shipmode,
+    match_no,
+    l_orderkey,
+    l_linenumber,
+    l_shipdate,
+    l_receiptdate,
+    l_extendedprice,
+    l_returnflag,
+    l_shipinstruct,
+    l_comment
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A B{1,5} C)
+    DEFINE
+        A AS l_quantity <= 15,
+        B AS l_quantity BETWEEN 16 AND 35,
+        C AS l_quantity >= 36
+)
+ORDER BY l_shipmode, match_no, l_shipdate, l_orderkey, l_linenumber
+LIMIT 200
+----
+AIR 1 6373 5 1992-01-26 1992-02-23 4780.25 A TAKE BACK RETURN ven ideas among the furiously e
+AIR 1 25442 1 1992-01-26 1992-02-20 28351.92 A COLLECT COD ly unusual ideas
+AIR 1 59718 2 1992-01-27 1992-02-05 21851.15 A NONE ously ironic deposits. blith
+AIR 1 11969 2 1992-01-29 1992-02-10 44127.88 A DELIVER IN PERSON yly final hockey players al
+AIR 2 17540 3 1992-02-05 1992-02-10 3245.44 A NONE uickly pending instr
+AIR 2 54307 6 1992-02-06 1992-02-27 27149 R NONE . ironic, unusu
+AIR 2 12644 1 1992-02-07 1992-02-24 18982.71 A DELIVER IN PERSON r furiously final packa
+AIR 2 23268 4 1992-02-08 1992-02-11 53848.96 R DELIVER IN PERSON  to the express foxes.
+AIR 2 2983 1 1992-02-09 1992-03-09 67039.28 R TAKE BACK RETURN ly regular instruct
+AIR 3 24167 3 1992-02-17 1992-03-13 5135.43 R NONE es. slyly final forges do
+AIR 3 28902 1 1992-02-17 1992-02-24 31354.2 R COLLECT COD uests. final, unusual deposits cajo
+AIR 3 29507 5 1992-02-17 1992-03-02 73133.76 A TAKE BACK RETURN  about the pinto beans. even deposits
+AIR 4 2755 4 1992-02-27 1992-03-09 6011.5 A TAKE BACK RETURN e the furi
+AIR 4 31106 5 1992-02-27 1992-03-17 43305.92 R TAKE BACK RETURN  foxes integrate carefully quickly bold de
+AIR 4 20834 1 1992-02-28 1992-03-04 37481.34 A TAKE BACK RETURN  ironic foxes after the slyly 
+AIR 5 39648 1 1992-03-07 1992-03-31 20321.7 R NONE final accounts are boldly. p
+AIR 5 54177 2 1992-03-07 1992-03-27 39213.24 A COLLECT COD uriously according to the instructions. b
+AIR 5 27392 1 1992-03-08 1992-03-17 66736.52 A COLLECT COD sits haggle furiously. requests after 
+AIR 6 16580 1 1992-03-10 1992-04-08 9977 R COLLECT COD the quickly ironic
+AIR 6 4230 6 1992-03-11 1992-03-30 37480.2 A NONE s. final excuses across the
+AIR 6 1248 5 1992-03-12 1992-04-07 22324.2 A TAKE BACK RETURN nal foxes cajole carefully slyl
+AIR 6 10917 3 1992-03-12 1992-04-08 25208.82 A DELIVER IN PERSON  doubt furiously carefully regula
+AIR 6 34662 2 1992-03-12 1992-03-26 43692.73 R COLLECT COD  regular requests. regular, fi
+AIR 7 36418 3 1992-03-20 1992-03-26 25310.6 R TAKE BACK RETURN en accounts
+AIR 7 44647 6 1992-03-20 1992-03-30 28632.66 A NONE ely ironic requests. slyly unusu
+AIR 7 50822 5 1992-03-20 1992-04-01 54673.22 R DELIVER IN PERSON tegrate furiously final pack
+AIR 8 9793 2 1992-05-01 1992-05-03 2636.82 R DELIVER IN PERSON ding theodolites abov
+AIR 8 17702 5 1992-05-01 1992-05-27 28146.14 A COLLECT COD egular packages. slyly 
+AIR 8 24167 5 1992-05-01 1992-05-17 49172.16 R COLLECT COD snooze slyly. slyly expr
+AIR 8 46085 1 1992-05-01 1992-05-18 61554.24 R NONE s the slyly close pac
+AIR 9 38277 2 1992-05-02 1992-05-09 12683.37 R TAKE BACK RETURN ts wake furiously unusual plat
+AIR 9 47843 2 1992-05-02 1992-05-27 38977.85 A DELIVER IN PERSON e silently regular forges snooze quickl
+AIR 9 2786 6 1992-05-03 1992-05-14 31806.81 A COLLECT COD slow instructi
+AIR 9 9794 6 1992-05-03 1992-05-24 74838.8 R TAKE BACK RETURN e the fluffily regular pa
+AIR 10 7106 6 1992-05-14 1992-05-22 6741.42 R COLLECT COD . blithely special escapades th
+AIR 10 8035 6 1992-05-14 1992-05-17 20854.4 R TAKE BACK RETURN  careful pinto beans. close accoun
+AIR 10 9794 4 1992-05-14 1992-05-31 39688 R DELIVER IN PERSON the furiou
+AIR 11 31622 1 1992-05-14 1992-05-26 7075.44 A COLLECT COD cording to the blithely unusu
+AIR 11 39873 1 1992-05-14 1992-05-25 54447.3 R TAKE BACK RETURN c courts. blithely regular instructi
+AIR 11 47619 1 1992-05-14 1992-05-15 35301.99 R NONE regular deposits. instructions wake fu
+AIR 11 59491 3 1992-05-14 1992-06-08 62195.74 R NONE fluffily ironic excuses hagg
+AIR 12 54341 4 1992-05-16 1992-05-24 6526.92 R NONE . furiously ironic packages s
+AIR 12 55618 5 1992-05-16 1992-05-25 24245.45 A COLLECT COD odolites cajole fina
+AIR 12 57280 2 1992-05-16 1992-05-24 68096.16 R NONE of the furio
+AIR 13 35492 4 1992-05-18 1992-06-12 11432.4 A COLLECT COD quests cajole blithely along the final pint
+AIR 13 52007 1 1992-05-18 1992-06-17 26965.68 A COLLECT COD lar, regular platelet
+AIR 13 26982 4 1992-05-19 1992-05-24 63988.62 R DELIVER IN PERSON onic tithes. slyly
+AIR 14 15616 2 1992-05-21 1992-06-01 1759.85 R COLLECT COD onic foxes. final ideas along the 
+AIR 14 29223 3 1992-05-21 1992-06-12 25041.06 A DELIVER IN PERSON y. quiet deposits after the furio
+AIR 14 53120 2 1992-05-21 1992-06-08 27786.24 A TAKE BACK RETURN e of the ironically even asymptotes. sly
+AIR 14 21090 4 1992-05-22 1992-05-26 53517.64 A NONE ly bold accounts cajole about the slyly eve
+AIR 15 56418 2 1992-05-23 1992-06-02 12169.32 A TAKE BACK RETURN e boldly ir
+AIR 15 194 1 1992-05-24 1992-05-30 15742.34 R COLLECT COD  regular deposi
+AIR 15 26660 2 1992-05-24 1992-06-20 43642.2 R COLLECT COD . slyly ironic fox
+AIR 15 47687 2 1992-05-24 1992-06-22 47077.69 R TAKE BACK RETURN iously ironic excuses. even theodolit
+AIR 16 16866 1 1992-05-25 1992-06-17 916.01 R NONE rhorses haggle about the carefully bold ac
+AIR 16 32067 1 1992-05-25 1992-06-02 30948.48 R TAKE BACK RETURN ithely bold pinto beans are 
+AIR 16 32966 1 1992-05-25 1992-06-04 26701.39 A TAKE BACK RETURN counts. carefully express
+AIR 16 49890 1 1992-05-25 1992-06-09 42194.5 A COLLECT COD uickly pending packa
+AIR 16 11776 1 1992-05-26 1992-05-31 85540 A NONE kly regular accounts believe account
+AIR 17 4738 5 1992-05-30 1992-06-26 22943.18 R COLLECT COD  wake. unusual platelets for the
+AIR 17 11173 4 1992-05-30 1992-06-09 16546.08 R COLLECT COD  instructions. regular packages sleep 
+AIR 17 34083 3 1992-05-30 1992-06-27 46925.52 R DELIVER IN PERSON y final instructions are. ideas wake. t
+AIR 18 11683 5 1992-06-01 1992-06-25 7883.54 A NONE  requests. slyly u
+AIR 18 16039 1 1992-06-01 1992-06-27 65308.6 R NONE ackages solve furiously fur
+AIR 18 54053 3 1992-06-01 1992-06-18 27086.87 R COLLECT COD posits wake slyly among the ca
+AIR 18 10439 7 1992-06-02 1992-06-27 37999.8 R NONE e express, ironic accou
+AIR 18 10598 1 1992-06-02 1992-07-02 18980.48 R NONE ructions. fluffily bold requests abo
+AIR 18 42624 3 1992-06-02 1992-06-04 46426.6 A DELIVER IN PERSON ven packages are furiously. silent package
+AIR 19 2023 1 1992-06-04 1992-06-10 10478.34 R NONE ly regular pinto beans poa
+AIR 19 6950 1 1992-06-04 1992-06-07 18035.52 R TAKE BACK RETURN : carefully sly decoys haggle slyly
+AIR 19 16454 4 1992-06-04 1992-06-15 76455.84 A COLLECT COD to beans nag slyly carefully
+AIR 20 55779 2 1992-06-09 1992-07-04 8156.7 R TAKE BACK RETURN ainments cajole blithely around the fur
+AIR 20 7106 4 1992-06-10 1992-07-07 24102.52 A COLLECT COD ts cajole carefully
+AIR 20 8035 5 1992-06-10 1992-06-13 25731.72 A NONE as. instructions cajole blithely final r
+AIR 20 32067 2 1992-06-10 1992-07-09 40651.92 A NONE nic requests according to the regular, 
+AIR 21 57767 4 1992-06-27 1992-07-15 1186.28 A DELIVER IN PERSON refully ironic dugouts detec
+AIR 21 24066 1 1992-06-28 1992-07-09 41063.22 A COLLECT COD  sleep carefully boldly final instruction
+AIR 21 25733 1 1992-06-28 1992-07-21 60147.72 R TAKE BACK RETURN the ironic, special ideas are after the r
+AIR 22 22183 5 1992-06-29 1992-07-24 17310.37 R TAKE BACK RETURN tions integrate bravely
+AIR 22 24420 5 1992-06-29 1992-07-14 32083.56 R TAKE BACK RETURN ly bold excuses. thinly unusual asymptotes
+AIR 22 42177 2 1992-06-29 1992-07-01 49686.24 R DELIVER IN PERSON bout the carefully re
+AIR 23 322 6 1992-07-03 1992-07-28 3702.99 A NONE ending, ironic deposits along the blith
+AIR 23 10823 1 1992-07-03 1992-07-17 50517.44 A TAKE BACK RETURN s grow about the ideas. s
+AIR 23 26853 3 1992-07-03 1992-07-18 19124.64 A DELIVER IN PERSON into beans hagg
+AIR 23 46626 3 1992-07-03 1992-07-27 39943.4 R TAKE BACK RETURN s. pending dep
+AIR 23 50855 1 1992-07-03 1992-07-29 47051.7 A TAKE BACK RETURN ress requests. express deposits acros
+AIR 24 13633 2 1992-07-07 1992-07-15 19820.9 R TAKE BACK RETURN onic accounts are slyly car
+AIR 24 18208 1 1992-07-07 1992-07-08 39299.85 A DELIVER IN PERSON sly about the never regular asymptotes
+AIR 24 33572 2 1992-07-07 1992-07-20 45015.75 A COLLECT COD longside of the even, special ideas sl
+AIR 25 8005 6 1992-07-08 1992-07-29 2492.68 R TAKE BACK RETURN posits cajole. special, express ac
+AIR 25 12804 2 1992-07-08 1992-07-15 37455.6 A NONE  ironic dolphins cajo
+AIR 25 33605 5 1992-07-08 1992-08-02 19335.06 A COLLECT COD ccounts nag blithely. express instructio
+AIR 25 36485 3 1992-07-08 1992-07-25 69539.79 A NONE y special packages again
+AIR 26 32993 3 1992-07-09 1992-07-26 4441.71 R TAKE BACK RETURN ress package
+AIR 26 21605 6 1992-07-10 1992-07-20 22104.38 A TAKE BACK RETURN thely quick asymptotes wake
+AIR 26 29411 4 1992-07-10 1992-08-05 76681.5 A DELIVER IN PERSON  after the
+AIR 27 43815 3 1992-07-21 1992-08-08 22127.28 A TAKE BACK RETURN iously final somas. final, regul
+AIR 27 53510 4 1992-07-21 1992-07-31 24778.24 R TAKE BACK RETURN uickly. slyly 
+AIR 27 59425 2 1992-07-21 1992-08-12 50033.2 R COLLECT COD nto beans. furiously regul
+AIR 27 34688 4 1992-07-22 1992-08-07 74526.76 R COLLECT COD ious dolphins are slyly
+AIR 28 13923 3 1992-07-23 1992-07-26 1637.73 R COLLECT COD wake furiously accordi
+AIR 28 51685 1 1992-07-23 1992-08-05 34532.52 A NONE le at the blithely ironic instructions. ca
+AIR 28 57540 5 1992-07-23 1992-08-14 45443.84 A COLLECT COD s-- even requests sleep. 
+AIR 28 43364 2 1992-07-24 1992-08-04 45828.29 A DELIVER IN PERSON ans boost slyly about th
+AIR 29 49248 1 1992-07-26 1992-07-31 7171.56 R NONE regular tithes wake. bold, regular packag
+AIR 29 14980 6 1992-07-27 1992-08-25 35269.44 R TAKE BACK RETURN es. regular platelets wake carefully care
+AIR 29 29893 1 1992-07-27 1992-08-08 77785.84 R NONE tructions. blithely final acco
+AIR 30 9543 1 1992-08-03 1992-08-21 3462.75 A NONE counts cajole careful
+AIR 30 11745 1 1992-08-03 1992-08-28 38972.16 R NONE s wake. regular platelets haggle ag
+AIR 30 30403 2 1992-08-03 1992-08-19 63489.26 R COLLECT COD e blithely pending requests. slyly
+AIR 31 56384 6 1992-08-08 1992-08-23 10054.89 A NONE lar packages; furiously unusual packag
+AIR 31 2209 5 1992-08-09 1992-08-25 27245.52 R COLLECT COD  along the bol
+AIR 31 13892 1 1992-08-09 1992-09-04 61267.15 A NONE ix fluffily around the quickly 
+AIR 32 20807 1 1992-08-09 1992-08-30 5831.3 R TAKE BACK RETURN ggle. express deposits 
+AIR 32 22272 5 1992-08-09 1992-08-26 30440.34 A TAKE BACK RETURN ven dolphi
+AIR 32 25575 1 1992-08-09 1992-08-20 21569.22 R NONE odolites doze. closely regular depo
+AIR 32 29191 3 1992-08-09 1992-08-21 46129.68 A COLLECT COD onic packages wake carefully ca
+AIR 33 2054 7 1992-08-12 1992-08-15 4016.4 R DELIVER IN PERSON lyly careful requests wake fl
+AIR 33 33572 6 1992-08-12 1992-08-27 23045 R COLLECT COD he final, unusual accounts. requests do
+AIR 33 42436 3 1992-08-12 1992-08-20 64940.4 R TAKE BACK RETURN tes are quickly even foxe
+AIR 34 29376 2 1992-08-15 1992-09-02 3474.75 A NONE . slyly silent ideas wake quickly alongside
+AIR 34 44323 6 1992-08-15 1992-08-27 15861.51 R TAKE BACK RETURN requests against the slyly even instru
+AIR 34 6695 1 1992-08-16 1992-08-17 65470 R NONE ly pending excuses? even, expres
+AIR 35 7873 1 1992-08-24 1992-09-13 1070.17 A DELIVER IN PERSON  cajole slyly across the final packag
+AIR 35 16352 1 1992-08-24 1992-09-17 55898.88 R NONE slyly even pinto beans. t
+AIR 35 22500 1 1992-08-24 1992-08-29 48698.11 R NONE ggle quickl
+AIR 36 2209 2 1992-09-02 1992-09-21 9290.2 R DELIVER IN PERSON players. carefully reg
+AIR 36 2497 1 1992-09-02 1992-09-12 34377.74 R COLLECT COD ronic accounts. p
+AIR 36 29347 1 1992-09-02 1992-09-15 75151.68 R TAKE BACK RETURN ly bold theodolites wake slyly. accounts i
+AIR 37 50181 5 1992-09-05 1992-09-27 12623.91 R DELIVER IN PERSON ly furiously ironic accounts
+AIR 37 38884 5 1992-09-06 1992-09-13 30001.2 R COLLECT COD ost quietly 
+AIR 37 41667 1 1992-09-06 1992-09-28 86985.08 R DELIVER IN PERSON  over the slyly even accounts. platele
+AIR 38 9024 2 1992-09-21 1992-10-08 21562.68 A DELIVER IN PERSON ven deposits
+AIR 38 12674 1 1992-09-21 1992-10-01 39279.05 A DELIVER IN PERSON furiously unusu
+AIR 38 38178 3 1992-09-21 1992-10-12 46872.84 A COLLECT COD s are accordi
+AIR 39 14439 1 1992-09-22 1992-10-09 4303.59 R NONE  the carefully pending f
+AIR 39 16897 2 1992-09-22 1992-10-22 41134.45 R NONE efully ironic dependencies against the s
+AIR 39 33893 5 1992-09-22 1992-10-21 49934.82 R TAKE BACK RETURN usly unusual excuses will sleep. ca
+AIR 40 14016 1 1992-09-29 1992-10-11 25310.6 A TAKE BACK RETURN integrate Tiresias. furiously e
+AIR 40 40801 4 1992-09-29 1992-10-15 37542.8 R TAKE BACK RETURN s use carefully ac
+AIR 40 45670 3 1992-09-29 1992-10-29 28218.78 R NONE uriously e
+AIR 40 49827 1 1992-09-29 1992-10-17 47630.18 A COLLECT COD elets haggle across the regular accou
+AIR 40 55526 6 1992-09-29 1992-10-18 72736.86 A DELIVER IN PERSON ymptotes affix 
+AIR 41 32804 1 1992-10-01 1992-10-18 16440.49 A DELIVER IN PERSON cial requests grow slyly behind th
+AIR 41 33031 3 1992-10-01 1992-10-04 40299.52 A COLLECT COD y regular deposits
+AIR 41 38532 2 1992-10-01 1992-10-30 64410.71 A NONE closely silent foxes sleep ca
+AIR 42 8677 1 1992-10-12 1992-10-22 13566.63 R TAKE BACK RETURN usly special 
+AIR 42 39939 2 1992-10-12 1992-11-11 44207.1 A NONE  beans are slyly-- blithely ironic req
+AIR 42 16706 4 1992-10-13 1992-11-09 71714.44 A DELIVER IN PERSON equests sleep f
+AIR 43 48902 1 1992-10-26 1992-10-31 22045.27 A COLLECT COD press accounts. final theodolites
+AIR 43 17797 2 1992-10-27 1992-11-14 52856 R TAKE BACK RETURN nal accounts doubt
+AIR 43 19778 5 1992-10-27 1992-11-18 16706.24 R TAKE BACK RETURN ns. blithely regular deposits
+AIR 43 22722 5 1992-10-27 1992-11-06 56479.52 A DELIVER IN PERSON  unusual theodolites. even r
+AIR 43 36803 3 1992-10-27 1992-11-03 73229.76 A TAKE BACK RETURN to the fluffily reg
+AIR 44 52676 5 1992-11-04 1992-12-02 2879.06 A COLLECT COD  even packages sleep carefully ironic 
+AIR 44 38723 1 1992-11-05 1992-11-24 28234.36 A TAKE BACK RETURN ts doze carefu
+AIR 44 52000 4 1992-11-05 1992-12-02 54740.14 R DELIVER IN PERSON odolites according to the regular account
+AIR 45 8167 3 1992-11-06 1992-12-05 4560.96 A DELIVER IN PERSON en deposits alongside of the slyly even s
+AIR 45 23616 2 1992-11-06 1992-11-27 42297.95 A NONE e. final ideas haggle.
+AIR 45 29537 1 1992-11-06 1992-11-29 45716.44 A NONE bold, regular requests. furiously ironic f
+AIR 45 50532 3 1992-11-06 1992-12-03 45097.5 A COLLECT COD y daring deposits cajole caref
+AIR 45 16103 1 1992-11-07 1992-12-03 42112.46 R COLLECT COD s against the unusual, ironic theodol
+AIR 45 6182 6 1992-11-08 1992-11-11 60365.86 A COLLECT COD n pinto be
+AIR 46 19777 6 1992-11-08 1992-11-22 2823.12 A COLLECT COD regularly across
+AIR 46 25249 1 1992-11-08 1992-11-18 24165.84 A DELIVER IN PERSON as unwind about the 
+AIR 46 26753 1 1992-11-08 1992-11-16 43475.46 R NONE eep carefull
+AIR 47 33445 3 1992-11-09 1992-12-03 19424.72 A TAKE BACK RETURN thely. ideas haggle carefully aft
+AIR 47 53600 6 1992-11-09 1992-11-15 42035.22 A COLLECT COD  special dependencie
+AIR 47 56291 3 1992-11-09 1992-11-14 23672.33 R COLLECT COD  pending theodolites sleep carefu
+AIR 47 23174 3 1992-11-10 1992-11-11 63271.62 A COLLECT COD ve the packages cajole furiously along t
+AIR 48 33479 2 1992-11-10 1992-11-22 6301.8 A COLLECT COD ly silent pearls. even instructions enga
+AIR 48 46817 1 1992-11-10 1992-12-07 18880.8 A NONE ckages sleep blithely. blithel
+AIR 48 48643 1 1992-11-10 1992-12-05 88413.12 A COLLECT COD ly about the blithely r
+AIR 49 33031 2 1992-11-12 1992-11-21 17370.48 R DELIVER IN PERSON s quickly pending deposits. special
+AIR 49 33479 1 1992-11-12 1992-11-28 41347.68 R NONE y express i
+AIR 49 39364 2 1992-11-12 1992-11-25 82288.48 A TAKE BACK RETURN es; quickly ironic depen
+AIR 50 15937 3 1992-11-15 1992-11-29 5189.56 R TAKE BACK RETURN  permanently about the
+AIR 50 20807 5 1992-11-15 1992-12-12 42570.09 R NONE inal accounts. fluffi
+AIR 50 24067 1 1992-11-15 1992-11-22 41455.51 R TAKE BACK RETURN he special, regular instructions. warthogs 
+AIR 51 25985 5 1992-11-17 1992-12-07 10751.34 A TAKE BACK RETURN ions haggle furi
+AIR 51 37253 5 1992-11-17 1992-12-15 54648.66 R TAKE BACK RETURN lets along the final requests sleep s
+AIR 51 40357 2 1992-11-17 1992-11-22 58930.69 A DELIVER IN PERSON s nag slyly re
+AIR 51 54721 5 1992-11-17 1992-12-07 59751 R COLLECT COD es. blithely express courts affix fur
+AIR 52 52197 4 1992-11-20 1992-12-14 1057.15 A NONE  ironic theodolites along the
+AIR 52 54471 3 1992-11-20 1992-12-14 36958.8 A NONE refully final foxes. reg
+AIR 52 25861 1 1992-11-21 1992-12-19 63824.08 R TAKE BACK RETURN slyly final pl
+AIR 53 27302 1 1992-11-22 1992-12-19 11092.76 R TAKE BACK RETURN furiously. carefully regula
+AIR 53 32610 4 1992-11-22 1992-12-19 41834.93 A DELIVER IN PERSON ake carefully according to 
+AIR 53 34148 4 1992-11-22 1992-11-29 63929.34 R NONE s are! busy, regular foxes alongside of
+AIR 54 59361 3 1992-11-22 1992-12-13 16087 R NONE coys. regular, pending ideas above t
+AIR 54 12455 4 1992-11-23 1992-11-24 54983.71 A DELIVER IN PERSON l escapades. quickly ex
+AIR 54 19905 3 1992-11-23 1992-12-05 81637.92 A TAKE BACK RETURN es. fluffily unusual deposi
+AIR 55 1159 2 1992-11-25 1992-12-20 12991.65 A NONE olve somet
+AIR 55 4133 1 1992-11-25 1992-12-25 39803.05 A NONE g above the quickly bold packages. ev
+AIR 55 5378 1 1992-11-25 1992-12-02 56532.06 R COLLECT COD ts are quickly around the
+AIR 56 9415 5 1992-11-28 1992-12-22 16358.55 R NONE ly about the ironic packages. ironic p
+AIR 56 25861 6 1992-11-28 1992-12-19 21975.52 A DELIVER IN PERSON slyly final platel
+AIR 56 23876 1 1992-11-29 1992-12-18 42152.92 A NONE es cajole thinly. final foxes along the ir
+AIR 57 57152 5 1992-11-30 1992-12-16 1308.4 R NONE olites wake against the final, sil

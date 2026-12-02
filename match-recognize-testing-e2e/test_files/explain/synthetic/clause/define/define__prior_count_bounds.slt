@@ -1,0 +1,121 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Derived EXPLAIN plans pin ordinary managed evaluation of COUNT predicates.
+# Pattern-proven and tighter bounds both remain match-aware after retiring
+# algebraic count-bound simplification.
+statement ok
+CREATE TABLE prior_count_events (
+    part INTEGER NOT NULL, ord INTEGER NOT NULL, kind VARCHAR NOT NULL
+);
+
+statement ok
+INSERT INTO prior_count_events VALUES
+    (1, 1, 'A'), (1, 2, 'B'), (1, 3, 'C'), (1, 4, 'C'),
+    (1, 5, 'A'), (1, 6, 'B'), (1, 7, 'D');
+
+statement ok
+SET datafusion.explain.physical_plan_only = false;
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+# CASE_ID: XPS-DEF-PRIOR-COUNT-PERMUTE
+# QUERY_FROM_CASE: EXS-DEF-PRIOR-COUNT-PERMUTE
+# QUERY_FROM_FILE: execution/synthetic/clause/define/define__prior_count_bounds.slt
+# Verify D retains managed COUNT predicates for each symbol after PERMUTE.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Projection: __mr_count_summary_0 AS a_rows, __mr_count_summary_1 AS b_rows, __mr_count_summary_2 AS c_rows, __mr_count_summary_3 AS n
+02)--MatchRecognize: order_by=[prior_count_events.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[(PERMUTE(A,B,C)){2} D] symbols=[A,B,C,D] rows_per_match=[ONE ROW PER MATCH] defines=[A: prior_count_events.kind = Utf8("A"), B: prior_count_events.kind = Utf8("B"), C: prior_count_events.kind = Utf8("C")] incremental_defines=[D: __mr_managed_agg_0 >= Int64(2) AND __mr_managed_agg_1 >= Int64(2) AND __mr_managed_agg_2 >= Int64(2)] managed_aggregates=[__mr_managed_agg_0: count(prior_count_events.ord), __mr_managed_agg_1: count(prior_count_events.ord), __mr_managed_agg_2: count(prior_count_events.ord)] selected_summaries=[__mr_count_summary_0: count(Int64(1)) FILTER (WHERE __mr_classifier_a), __mr_count_summary_1: count(Int64(1)) FILTER (WHERE __mr_classifier_b), __mr_count_summary_2: count(Int64(1)) FILTER (WHERE __mr_classifier_c), __mr_count_summary_3: count(Int64(1)) FILTER (WHERE __mr_classifier IS NOT NULL)] output={native_one_row=[summaries=[__mr_count_summary_0:Int64,__mr_count_summary_1:Int64,__mr_count_summary_2:Int64,__mr_count_summary_3:Int64]]}
+03)----Projection: prior_count_events.ord, Int64(NULL) AS __mr_managed_agg_0, Int64(NULL) AS __mr_managed_agg_1, Int64(NULL) AS __mr_managed_agg_2, prior_count_events.kind = Utf8View("A") AS __mr_symbol_a, prior_count_events.kind = Utf8View("B") AS __mr_symbol_b, prior_count_events.kind = Utf8View("C") AS __mr_symbol_c
+04)------TableScan: prior_count_events projection=[ord, kind]
+physical_plan
+01)ProjectionExec: expr=[__mr_count_summary_0@0 as a_rows, __mr_count_summary_1@1 as b_rows, __mr_count_summary_2@2 as c_rows, __mr_count_summary_3@3 as n]
+02)--MatchRecognizePatternExec: pattern=[PERMUTE(A,B,C){2} D], defines=[A: Static, B: Static, C: Static, D: Incremental{vm:direct-expr} [__mr_managed_agg_0@6 >= 2 AND __mr_managed_agg_1@7 >= 2 AND __mr_managed_agg_2@8 >= 2] +DirectPredicateExpr], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=count(prior_count_events.ord)@A:Registers[Compact], __mr_managed_agg_1=count(prior_count_events.ord)@B:Registers[Compact], __mr_managed_agg_2=count(prior_count_events.ord)@C:Registers[Compact]], selected_summaries=[__mr_count_summary_0=COUNT(A.*):DirectCount, __mr_count_summary_1=COUNT(B.*):DirectCount, __mr_count_summary_2=COUNT(C.*):DirectCount, __mr_count_summary_3=COUNT(*):DirectCount], register_writers=[A[Inc r0], B[Inc r1], C[Inc r2]] output={native_one_row=[summaries=[__mr_count_summary_0:Int64,__mr_count_summary_1:Int64,__mr_count_summary_2:Int64,__mr_count_summary_3:Int64]]}
+03)----SortExec: expr=[ord@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-PRIOR-COUNT-BOUNDED-REPEAT
+# QUERY_FROM_CASE: EXS-DEF-PRIOR-COUNT-BOUNDED-REPEAT
+# QUERY_FROM_FILE: execution/synthetic/clause/define/define__prior_count_bounds.slt
+# Verify current-row and prefix COUNT bounds keep A and B match-aware.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Projection: __mr_count_summary_0 AS first_ord, __mr_count_summary_1 AS last_a, __mr_count_summary_2 AS n
+02)--MatchRecognize: order_by=[prior_count_events.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A{2,3} B] symbols=[A,B] rows_per_match=[ONE ROW PER MATCH] static_extractions=[__mr_static_predicate_and_0 (and_bool): prior_count_events.ord <= Int64(3), __mr_static_predicate_and_1 (and_bool): prior_count_events.ord = Int64(4)] incremental_defines=[A: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(1), B: __mr_static_predicate_and_1 AND __mr_managed_agg_1 >= Int64(2) AND __mr_managed_agg_2 >= Int64(3)] managed_aggregates=[__mr_managed_agg_0: count(Int64(1)), __mr_managed_agg_1: count(prior_count_events.ord), __mr_managed_agg_2: count(Int64(1))] selected_summaries=[__mr_count_summary_0: first_value(prior_count_events.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: last_value(prior_count_events.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: count(Int64(1)) FILTER (WHERE __mr_classifier IS NOT NULL)] output={native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
+03)----Projection: prior_count_events.ord, Int64(NULL) AS __mr_managed_agg_0, Int64(NULL) AS __mr_managed_agg_1, Int64(NULL) AS __mr_managed_agg_2, prior_count_events.ord <= Int32(3) AS __mr_static_predicate_and_0, prior_count_events.ord = Int32(4) AS __mr_static_predicate_and_1
+04)------TableScan: prior_count_events projection=[ord]
+physical_plan
+01)ProjectionExec: expr=[__mr_count_summary_0@0 as first_ord, __mr_count_summary_1@1 as last_a, __mr_count_summary_2@2 as n]
+02)--MatchRecognizePatternExec: pattern=[A{2,3} B], defines=[A: Incremental{vm:direct-expr} [__mr_static_predicate_and_0@1 AND __mr_managed_agg_0@4 >= 1] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_0=prior_count_events.ord <= Int64(3)), B: Incremental{vm:direct-expr} [__mr_static_predicate_and_1@2 AND __mr_managed_agg_1@5 >= 2 AND __mr_managed_agg_2@6 >= 3] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_1=prior_count_events.ord = Int64(4))], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=count(Int64(1))@A:Registers[Compact], __mr_managed_agg_1=count(prior_count_events.ord)@A:Registers[Compact], __mr_managed_agg_2=count(Int64(1)):Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(A.ord):DirectEdge, __mr_count_summary_1=LAST(A.ord):DirectEdge, __mr_count_summary_2=COUNT(*):DirectCount], register_writers=[A[Inc r0; Inc r1; Inc r2], B[Inc r2]] output={native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
+03)----SortExec: expr=[ord@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-PRIOR-COUNT-ALTERNATION
+# QUERY_FROM_CASE: EXS-DEF-PRIOR-COUNT-ALTERNATION
+# QUERY_FROM_FILE: execution/synthetic/clause/define/define__prior_count_bounds.slt
+# Verify B and C retain managed COUNT predicates across alternation.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Projection: __mr_count_summary_0 AS first_ord, __mr_count_summary_1 AS last_ord, __mr_count_summary_2 AS n
+02)--MatchRecognize: order_by=[prior_count_events.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[(A B|A A B) C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: prior_count_events.ord <= Int64(2)] static_extractions=[__mr_static_predicate_and_0 (and_bool): prior_count_events.ord = Int64(3), __mr_static_predicate_and_1 (and_bool): prior_count_events.ord = Int64(4)] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(1), C: __mr_static_predicate_and_1 AND __mr_managed_agg_1 >= Int64(1)] managed_aggregates=[__mr_managed_agg_0: count(prior_count_events.ord), __mr_managed_agg_1: count(Int64(1))] selected_summaries=[__mr_count_summary_0: first_value(prior_count_events.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: last_value(prior_count_events.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_c) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: count(Int64(1)) FILTER (WHERE __mr_classifier IS NOT NULL)] output={native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
+03)----Projection: prior_count_events.ord, Int64(NULL) AS __mr_managed_agg_0, Int64(NULL) AS __mr_managed_agg_1, prior_count_events.ord = Int32(3) AS __mr_static_predicate_and_0, prior_count_events.ord = Int32(4) AS __mr_static_predicate_and_1, prior_count_events.ord <= Int32(2) AS __mr_symbol_a
+04)------TableScan: prior_count_events projection=[ord]
+physical_plan
+01)ProjectionExec: expr=[__mr_count_summary_0@0 as first_ord, __mr_count_summary_1@1 as last_ord, __mr_count_summary_2@2 as n]
+02)--MatchRecognizePatternExec: pattern=[(A B|A{2} B) C], defines=[A: Static, B: Incremental{vm:direct-expr} [__mr_static_predicate_and_0@1 AND __mr_managed_agg_0@5 >= 1] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_0=prior_count_events.ord = Int64(3)), C: Incremental{vm:direct-expr} [__mr_static_predicate_and_1@2 AND __mr_managed_agg_1@6 >= 1] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_1=prior_count_events.ord = Int64(4))], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=count(prior_count_events.ord)@A:Registers[Compact], __mr_managed_agg_1=count(Int64(1))@B:Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(A.ord):DirectEdge, __mr_count_summary_1=LAST(C.ord):DirectEdge, __mr_count_summary_2=COUNT(*):DirectCount], register_writers=[A[Inc r0], B[Inc r1]] output={native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
+03)----SortExec: expr=[ord@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-PRIOR-COUNT-ALTERNATION-UNPROVEN
+# QUERY_FROM_CASE: EXS-DEF-PRIOR-COUNT-ALTERNATION-UNPROVEN
+# QUERY_FROM_FILE: execution/synthetic/clause/define/define__prior_count_bounds.slt
+# Verify the tighter B count and the proven C count both retain managed evaluation.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Projection: __mr_count_summary_0 AS first_ord, __mr_count_summary_1 AS last_ord, __mr_count_summary_2 AS n
+02)--MatchRecognize: order_by=[prior_count_events.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[(A B|A A B) C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: prior_count_events.ord <= Int64(2)] static_extractions=[__mr_static_predicate_and_0 (and_bool): prior_count_events.ord >= Int64(2), __mr_static_predicate_and_1 (and_bool): prior_count_events.ord >= Int64(3)] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(2), C: __mr_static_predicate_and_1 AND __mr_managed_agg_1 >= Int64(1)] managed_aggregates=[__mr_managed_agg_0: count(prior_count_events.ord), __mr_managed_agg_1: count(Int64(1))] selected_summaries=[__mr_count_summary_0: first_value(prior_count_events.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: last_value(prior_count_events.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_c) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: count(Int64(1)) FILTER (WHERE __mr_classifier IS NOT NULL)] output={native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
+03)----Projection: prior_count_events.ord, Int64(NULL) AS __mr_managed_agg_0, Int64(NULL) AS __mr_managed_agg_1, prior_count_events.ord >= Int32(2) AS __mr_static_predicate_and_0, prior_count_events.ord >= Int32(3) AS __mr_static_predicate_and_1, prior_count_events.ord <= Int32(2) AS __mr_symbol_a
+04)------TableScan: prior_count_events projection=[ord]
+physical_plan
+01)ProjectionExec: expr=[__mr_count_summary_0@0 as first_ord, __mr_count_summary_1@1 as last_ord, __mr_count_summary_2@2 as n]
+02)--MatchRecognizePatternExec: pattern=[(A B|A{2} B) C], defines=[A: Static, B: Incremental{vm:direct-expr} [__mr_static_predicate_and_0@1 AND __mr_managed_agg_0@5 >= 2] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_0=prior_count_events.ord >= Int64(2)), C: Incremental{vm:direct-expr} [__mr_static_predicate_and_1@2 AND __mr_managed_agg_1@6 >= 1] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_1=prior_count_events.ord >= Int64(3))], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=count(prior_count_events.ord)@A:Registers[Compact], __mr_managed_agg_1=count(Int64(1))@B:Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(A.ord):DirectEdge, __mr_count_summary_1=LAST(C.ord):DirectEdge, __mr_count_summary_2=COUNT(*):DirectCount], register_writers=[A[Inc r0], B[Inc r1]] output={native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
+03)----SortExec: expr=[ord@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-DEF-PRIOR-COUNT-EXCLUDED
+# QUERY_FROM_CASE: EXS-DEF-PRIOR-COUNT-EXCLUDED
+# QUERY_FROM_FILE: execution/synthetic/clause/define/define__prior_count_bounds.slt
+# Verify excluded A rows still contribute to the managed COUNT evaluated by B.
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Projection: __mr_count_summary_0 AS b_ord, __mr_count_summary_1 AS a_rows
+02)--MatchRecognize: order_by=[prior_count_events.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[({- A -}){2} B] symbols=[A,B] rows_per_match=[ONE ROW PER MATCH] defines=[A: prior_count_events.ord <= Int64(2)] static_extractions=[__mr_static_predicate_and_0 (and_bool): prior_count_events.ord = Int64(3)] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(2)] managed_aggregates=[__mr_managed_agg_0: count(prior_count_events.ord)] selected_summaries=[__mr_count_summary_0: first_value(prior_count_events.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_b) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: count(Int64(1)) FILTER (WHERE __mr_classifier_a)] output={native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int64]]}
+03)----Projection: prior_count_events.ord, Int64(NULL) AS __mr_managed_agg_0, prior_count_events.ord = Int32(3) AS __mr_static_predicate_and_0, prior_count_events.ord <= Int32(2) AS __mr_symbol_a
+04)------TableScan: prior_count_events projection=[ord]
+physical_plan
+01)ProjectionExec: expr=[__mr_count_summary_0@0 as b_ord, __mr_count_summary_1@1 as a_rows]
+02)--MatchRecognizePatternExec: pattern=[({- A -}{2}) B], defines=[A: Static, B: Incremental{vm:direct-expr} [__mr_static_predicate_and_0@1 AND __mr_managed_agg_0@4 >= 2] +DirectPredicateExpr +static_predicate:and(__mr_static_predicate_and_0=prior_count_events.ord = Int64(3))], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=count(prior_count_events.ord)@A:Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(B.ord):DirectEdge, __mr_count_summary_1=COUNT(A.*):DirectCount], register_writers=[A[Inc r0]] output={native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int64]]}
+03)----SortExec: expr=[ord@0 ASC NULLS LAST], preserve_partitioning=[false]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]

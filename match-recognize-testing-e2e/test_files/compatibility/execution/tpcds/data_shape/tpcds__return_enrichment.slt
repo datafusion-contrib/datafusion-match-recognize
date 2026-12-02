@@ -1,0 +1,532 @@
+# CASE_ID: TDCX-RET-005
+# TPC-DS Trino compatibility: store returns grouped by reason description.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query TIIIR
+WITH returns AS (
+    SELECT
+        r.r_reason_desc,
+        sr.sr_ticket_number,
+        sr.sr_item_sk,
+        sr.sr_returned_date_sk,
+        sr.sr_return_time_sk,
+        sr.sr_return_amt
+    FROM store_returns sr
+    LEFT JOIN reason r ON sr.sr_reason_sk = r.r_reason_sk
+    WHERE sr.sr_ticket_number BETWEEN 1 AND 5000
+      AND sr.sr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        reason_desc,
+        return_rows,
+        return_amt
+    FROM returns
+    MATCH_RECOGNIZE (
+        PARTITION BY r_reason_desc
+        ORDER BY sr_ticket_number, sr_item_sk, sr_returned_date_sk, sr_return_time_sk
+        MEASURES
+            FIRST(RETURNED.r_reason_desc) AS reason_desc,
+            COUNT(RETURNED.*) AS return_rows,
+            SUM(RETURNED.sr_return_amt) AS return_amt
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (RETURNED+)
+        DEFINE
+            RETURNED AS sr_return_amt IS NOT NULL
+    )
+)
+SELECT
+    reason_desc,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(return_rows), 0) AS return_rows,
+    MAX(return_rows) AS max_run_len,
+    COALESCE(SUM(return_amt), CAST(0 AS DECIMAL(18, 2))) AS total_return_amt
+FROM matches
+GROUP BY reason_desc
+ORDER BY reason_desc;
+----
+Did not fit                                                                                          58 1711 58 1499172.14
+Did not get it on time                                                                               68 2346 68 1982623.10
+Did not like the color                                                                               58 1711 58 1336144.97
+Did not like the make                                                                                77 3003 77 3094748.51
+Did not like the model                                                                               82 3403 82 2845940.34
+Did not like the warranty                                                                            84 2167 61 1992956.40
+Does not work with a product that I have                                                             69 1192 41 1252866.09
+Found a better extended warranty in a store                                                          100 3994 88 3384053.88
+Found a better price in a store                                                                      83 1548 41 1216304.10
+Gift exchange                                                                                        80 3240 80 3246130.22
+Lost my job                                                                                          77 3003 77 2455597.45
+No service location in my area                                                                       81 2233 64 2561249.55
+Not the product that was ordred                                                                      79 3160 79 4119529.14
+Not working any more                                                                                 69 1975 62 2694739.44
+Package was damaged                                                                                  82 3403 82 4172833.14
+Parts missing                                                                                        67 2278 67 1808273.20
+Stopped working                                                                                      70 1029 32 910574.38
+Wrong size                                                                                           81 2143 62 2680396.29
+duplicate purchase                                                                                   82 3403 82 3214876.44
+it is a girl                                                                                         70 2485 70 1548430.95
+its is a boy                                                                                         68 2346 68 2194266.68
+reason 23                                                                                            61 1891 61 2048691.91
+reason 24                                                                                            59 1770 59 1722459.05
+reason 25                                                                                            68 1290 44 972648.56
+reason 26                                                                                            85 3655 85 4499431.36
+reason 27                                                                                            66 2211 66 1423706.09
+reason 28                                                                                            67 1806 59 2401490.89
+reason 29                                                                                            78 1510 43 990393.55
+reason 30                                                                                            58 886 33 458946.95
+reason 31                                                                                            63 2016 63 1278398.70
+reason 32                                                                                            72 1501 49 1268605.10
+reason 33                                                                                            65 2145 65 1969660.59
+reason 34                                                                                            56 1008 42 532830.88
+reason 35                                                                                            63 1530 54 2187739.49
+reason 36                                                                                            66 1243 44 1763979.47
+reason 37                                                                                            84 3570 84 2424773.41
+reason 38                                                                                            82 3403 82 3745483.19
+reason 39                                                                                            81 3321 81 2986892.61
+reason 40                                                                                            75 2850 75 3504319.65
+reason 41                                                                                            70 2160 65 1417497.65
+reason 42                                                                                            77 891 30 650456.58
+reason 43                                                                                            68 1974 62 2260505.16
+reason 44                                                                                            88 1981 45 1763370.39
+reason 45                                                                                            70 2485 70 2651996.90
+reason 46                                                                                            75 2850 75 2525190.64
+reason 47                                                                                            68 2346 68 1743480.81
+reason 48                                                                                            69 865 30 713646.63
+reason 49                                                                                            74 2775 74 2936694.47
+reason 50                                                                                            75 1864 58 1453833.51
+reason 51                                                                                            60 678 24 458251.21
+reason 52                                                                                            67 2278 67 1694614.25
+reason 53                                                                                            92 4187 91 4647049.84
+reason 54                                                                                            72 1873 60 2636060.80
+reason 55                                                                                            82 3091 78 1723500.57
+reason 56                                                                                            85 3655 85 2583734.43
+reason 57                                                                                            71 1040 40 1252952.24
+reason 58                                                                                            83 3486 83 4370806.41
+reason 59                                                                                            73 2701 73 2409636.85
+reason 60                                                                                            78 3081 78 2375964.04
+reason 61                                                                                            68 2346 68 2595910.83
+reason 62                                                                                            73 929 26 752598.76
+reason 63                                                                                            67 2278 67 1795847.09
+reason 64                                                                                            86 3188 79 3209405.66
+reason 65                                                                                            78 3081 78 2970501.92
+reason 66                                                                                            55 486 20 509925.79
+reason 67                                                                                            82 2746 73 2501434.31
+reason 68                                                                                            74 2232 66 2360678.29
+reason 69                                                                                            86 3741 86 4319713.64
+reason 70                                                                                            63 1080 39 1130565.59
+reason 71                                                                                            67 1212 41 1242196.86
+reason 72                                                                                            78 2716 73 3090759.87
+reason 73                                                                                            90 4095 90 3590799.07
+reason 74                                                                                            71 1085 33 969886.52
+reason 75                                                                                            68 2346 68 2089552.66
+unauthoized purchase                                                                                 60 1099 43 1119720.50
+NULL 52 103 7 91589.36
+
+# CASE_ID: TDCX-RET-006
+# TPC-DS Trino compatibility: catalog and web returns by ship mode.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query TTIIR
+WITH returns AS (
+    SELECT
+        'catalog' AS channel,
+        sm.sm_carrier,
+        cr.cr_order_number AS order_no,
+        cr.cr_item_sk AS item_sk,
+        cr.cr_returned_date_sk AS date_sk,
+        cr.cr_returned_time_sk AS time_sk,
+        cr.cr_return_amount AS return_amt
+    FROM catalog_returns cr
+    LEFT JOIN ship_mode sm ON cr.cr_ship_mode_sk = sm.sm_ship_mode_sk
+    WHERE cr.cr_order_number BETWEEN 1 AND 5000
+      AND cr.cr_returned_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        'web' AS channel,
+        sm.sm_carrier,
+        wr.wr_order_number AS order_no,
+        wr.wr_item_sk AS item_sk,
+        wr.wr_returned_date_sk AS date_sk,
+        wr.wr_returned_time_sk AS time_sk,
+        wr.wr_return_amt AS return_amt
+    FROM web_returns wr
+    LEFT JOIN web_sales ws
+        ON wr.wr_order_number = ws.ws_order_number
+       AND wr.wr_item_sk = ws.ws_item_sk
+    LEFT JOIN ship_mode sm ON ws.ws_ship_mode_sk = sm.sm_ship_mode_sk
+    WHERE wr.wr_order_number BETWEEN 1 AND 5000
+      AND wr.wr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        match_channel,
+        carrier,
+        return_rows,
+        return_amt
+    FROM returns
+    MATCH_RECOGNIZE (
+        PARTITION BY channel, sm_carrier
+        ORDER BY order_no, item_sk, date_sk, time_sk
+        MEASURES
+            FIRST(RETURNED.channel) AS match_channel,
+            FIRST(RETURNED.sm_carrier) AS carrier,
+            COUNT(RETURNED.*) AS return_rows,
+            SUM(RETURNED.return_amt) AS return_amt
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (RETURNED+)
+        DEFINE
+            RETURNED AS return_amt IS NOT NULL
+    )
+)
+SELECT
+    match_channel,
+    carrier,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(return_rows), 0) AS return_rows,
+    COALESCE(SUM(return_amt), CAST(0 AS DECIMAL(18, 2))) AS total_return_amt
+FROM matches
+GROUP BY match_channel, carrier
+ORDER BY match_channel, carrier;
+----
+catalog AIRBORNE             211 5988 9263003.81
+catalog ALLIANCE             206 13212 15861052.49
+catalog BARIAN               205 6965 8919520.82
+catalog BOXBUNDLES           219 12480 20503041.00
+catalog DHL                  227 9559 13904833.40
+catalog DIAMOND              230 10237 11624857.74
+catalog FEDEX                209 9607 15699481.29
+catalog GERMA                235 13726 17780187.84
+catalog GREAT EASTERN        205 5712 5950256.41
+catalog HARMSTORF            219 8662 10034460.53
+catalog LATVIAN              222 9095 11347569.08
+catalog MSC                  232 9666 12498839.82
+catalog ORIENTAL             208 11101 12602575.93
+catalog PRIVATECARRIER       215 17984 23977451.79
+catalog RUPEKSA              191 10698 10520288.07
+catalog TBS                  201 9678 14311086.01
+catalog UPS                  227 15106 22491049.09
+catalog USPS                 198 8590 9964510.04
+catalog ZHOU                 187 9046 12511334.85
+catalog ZOUROS               234 16722 21923565.61
+catalog NULL 41 65 70564.66
+web AIRBORNE             273 7059 9524379.73
+web ALLIANCE             266 5436 6858193.30
+web BARIAN               316 16753 21960145.06
+web BOXBUNDLES           246 5237 8739860.93
+web DHL                  274 5649 6798143.90
+web DIAMOND              261 23629 28631992.74
+web FEDEX                270 12361 15232067.48
+web GERMA                262 4909 6183049.20
+web GREAT EASTERN        266 7926 12349685.80
+web HARMSTORF            287 7075 10030990.73
+web LATVIAN              276 4895 6824341.36
+web MSC                  283 14435 19196866.25
+web ORIENTAL             276 12981 16710804.87
+web PRIVATECARRIER       241 8681 11559317.62
+web RUPEKSA              255 16073 21049795.02
+web TBS                  265 8759 13866523.65
+web UPS                  275 7909 10147196.93
+web USPS                 276 4147 4233774.39
+web ZHOU                 277 5785 6282241.94
+web ZOUROS               278 10883 13205990.35
+web NULL 2 3 7003.44
+
+# CASE_ID: TDCX-RET-007
+# TPC-DS Trino compatibility: catalog sale-return stream enriched by catalog page.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query TIIIR
+WITH events AS (
+    SELECT
+        cp.cp_department,
+        cs.cs_order_number AS order_no,
+        cs.cs_item_sk AS item_sk,
+        cs.cs_sold_date_sk AS date_sk,
+        cs.cs_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        cs.cs_net_paid AS amount
+    FROM catalog_sales cs
+    LEFT JOIN catalog_page cp ON cs.cs_catalog_page_sk = cp.cp_catalog_page_sk
+    WHERE cs.cs_order_number BETWEEN 1 AND 5000
+      AND cs.cs_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        cp.cp_department,
+        cr.cr_order_number AS order_no,
+        cr.cr_item_sk AS item_sk,
+        cr.cr_returned_date_sk AS date_sk,
+        cr.cr_returned_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        cr.cr_net_loss AS amount
+    FROM catalog_returns cr
+    LEFT JOIN catalog_page cp ON cr.cr_catalog_page_sk = cp.cp_catalog_page_sk
+    WHERE cr.cr_order_number BETWEEN 1 AND 5000
+      AND cr.cr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        department,
+        sale_rows,
+        return_rows,
+        return_loss
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY cp_department, order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            FIRST(SALE.cp_department) AS department,
+            COUNT(SALE.*) AS sale_rows,
+            COUNT(RETURNED.*) AS return_rows,
+            SUM(RETURNED.amount) AS return_loss
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    department,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(sale_rows), 0) AS sale_rows,
+    COALESCE(SUM(return_rows), 0) AS return_rows,
+    COALESCE(SUM(return_loss), CAST(0 AS DECIMAL(18, 2))) AS total_return_loss
+FROM matches
+GROUP BY department
+ORDER BY department;
+----
+DEPARTMENT 4241 4241 4241 3201760.77
+NULL 52 52 52 38044.78
+
+# CASE_ID: TDCX-RET-008
+# TPC-DS Trino compatibility: web sale-return stream enriched by web page and site.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query TTIIIR
+WITH events AS (
+    SELECT
+        wp.wp_type,
+        wsit.web_class,
+        ws.ws_order_number AS order_no,
+        ws.ws_item_sk AS item_sk,
+        ws.ws_sold_date_sk AS date_sk,
+        ws.ws_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        ws.ws_net_paid AS amount
+    FROM web_sales ws
+    LEFT JOIN web_page wp ON ws.ws_web_page_sk = wp.wp_web_page_sk
+    LEFT JOIN web_site wsit ON ws.ws_web_site_sk = wsit.web_site_sk
+    WHERE ws.ws_order_number BETWEEN 1 AND 5000
+      AND ws.ws_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        wp.wp_type,
+        wsit.web_class,
+        wr.wr_order_number AS order_no,
+        wr.wr_item_sk AS item_sk,
+        wr.wr_returned_date_sk AS date_sk,
+        wr.wr_returned_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        wr.wr_net_loss AS amount
+    FROM web_returns wr
+    LEFT JOIN web_sales ws
+        ON wr.wr_order_number = ws.ws_order_number
+       AND wr.wr_item_sk = ws.ws_item_sk
+    LEFT JOIN web_page wp ON ws.ws_web_page_sk = wp.wp_web_page_sk
+    LEFT JOIN web_site wsit ON ws.ws_web_site_sk = wsit.web_site_sk
+    WHERE wr.wr_order_number BETWEEN 1 AND 5000
+      AND wr.wr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        page_type,
+        site_class,
+        sale_rows,
+        return_rows,
+        return_loss
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY wp_type, web_class, order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            FIRST(SALE.wp_type) AS page_type,
+            FIRST(SALE.web_class) AS site_class,
+            COUNT(SALE.*) AS sale_rows,
+            COUNT(RETURNED.*) AS return_rows,
+            SUM(RETURNED.amount) AS return_loss
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    page_type,
+    site_class,
+    COUNT(*) AS match_count,
+    COALESCE(SUM(sale_rows), 0) AS sale_rows,
+    COALESCE(SUM(return_rows), 0) AS return_rows,
+    COALESCE(SUM(return_loss), CAST(0 AS DECIMAL(18, 2))) AS total_return_loss
+FROM matches
+GROUP BY page_type, site_class
+ORDER BY page_type, site_class;
+----
+ad                                                 Unknown 973 973 973 646382.67
+dynamic                                            Unknown 372 372 372 290361.52
+feedback                                           Unknown 565 565 565 462450.32
+general                                            Unknown 1085 1085 1085 718361.30
+order                                              Unknown 508 508 508 360622.07
+protected                                          Unknown 992 992 992 730186.96
+welcome                                            Unknown 989 989 989 775158.46
+NULL Unknown 78 78 78 73268.59
+
+# CASE_ID: TDCX-RET-009
+# TPC-DS Trino compatibility: sale-to-return date gap with weekend/holiday flags.
+query IIII
+WITH events AS (
+    SELECT
+        ss.ss_ticket_number AS order_no,
+        ss.ss_item_sk AS item_sk,
+        ss.ss_sold_date_sk AS date_sk,
+        ss.ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type,
+        sd.d_weekend AS weekend_flag,
+        sd.d_holiday AS holiday_flag
+    FROM store_sales ss
+    JOIN date_dim sd ON ss.ss_sold_date_sk = sd.d_date_sk
+    WHERE ss.ss_ticket_number BETWEEN 1 AND 5000
+      AND ss.ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr.sr_ticket_number AS order_no,
+        sr.sr_item_sk AS item_sk,
+        sr.sr_returned_date_sk AS date_sk,
+        sr.sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type,
+        rd.d_weekend AS weekend_flag,
+        rd.d_holiday AS holiday_flag
+    FROM store_returns sr
+    JOIN date_dim rd ON sr.sr_returned_date_sk = rd.d_date_sk
+    WHERE sr.sr_ticket_number BETWEEN 1 AND 5000
+      AND sr.sr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        sale_weekend_flag,
+        return_holiday_flag,
+        date_gap
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            FIRST(SALE.weekend_flag) AS sale_weekend_flag,
+            LAST(RETURNED.holiday_flag) AS return_holiday_flag,
+            LAST(RETURNED.date_sk) - FIRST(SALE.date_sk) AS date_gap
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    SUM(CASE WHEN sale_weekend_flag = 'Y' THEN 1 ELSE 0 END) AS sale_weekend_matches,
+    SUM(CASE WHEN return_holiday_flag = 'Y' THEN 1 ELSE 0 END) AS return_holiday_matches,
+    COALESCE(SUM(date_gap), 0) AS total_date_gap
+FROM matches;
+----
+5396 1516 46 490807
+
+# CASE_ID: TDCX-RET-010
+# TPC-DS Trino compatibility: cross-channel return-loss by reason with rounded sums.
+# DuckDB does not support symbol-qualified COUNT(<SYM>.*).
+skipif duckdb
+query TIIR
+WITH returns AS (
+    SELECT
+        'store' AS channel,
+        r.r_reason_desc,
+        sr.sr_ticket_number AS order_no,
+        sr.sr_item_sk AS item_sk,
+        sr.sr_returned_date_sk AS date_sk,
+        sr.sr_return_time_sk AS time_sk,
+        sr.sr_net_loss AS net_loss
+    FROM store_returns sr
+    LEFT JOIN reason r ON sr.sr_reason_sk = r.r_reason_sk
+    WHERE sr.sr_ticket_number BETWEEN 1 AND 5000
+      AND sr.sr_returned_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        'catalog' AS channel,
+        r.r_reason_desc,
+        cr.cr_order_number AS order_no,
+        cr.cr_item_sk AS item_sk,
+        cr.cr_returned_date_sk AS date_sk,
+        cr.cr_returned_time_sk AS time_sk,
+        cr.cr_net_loss AS net_loss
+    FROM catalog_returns cr
+    LEFT JOIN reason r ON cr.cr_reason_sk = r.r_reason_sk
+    WHERE cr.cr_order_number BETWEEN 1 AND 5000
+      AND cr.cr_returned_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        'web' AS channel,
+        r.r_reason_desc,
+        wr.wr_order_number AS order_no,
+        wr.wr_item_sk AS item_sk,
+        wr.wr_returned_date_sk AS date_sk,
+        wr.wr_returned_time_sk AS time_sk,
+        wr.wr_net_loss AS net_loss
+    FROM web_returns wr
+    LEFT JOIN reason r ON wr.wr_reason_sk = r.r_reason_sk
+    WHERE wr.wr_order_number BETWEEN 1 AND 5000
+      AND wr.wr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        match_channel,
+        reason_desc,
+        return_rows,
+        loss_sum
+    FROM returns
+    MATCH_RECOGNIZE (
+        PARTITION BY channel, r_reason_desc
+        ORDER BY order_no, item_sk, date_sk, time_sk
+        MEASURES
+            FIRST(RETURNED.channel) AS match_channel,
+            FIRST(RETURNED.r_reason_desc) AS reason_desc,
+            COUNT(RETURNED.*) AS return_rows,
+            SUM(RETURNED.net_loss) AS loss_sum
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (RETURNED+)
+        DEFINE
+            RETURNED AS net_loss IS NOT NULL
+    )
+)
+SELECT
+    match_channel,
+    COUNT(DISTINCT reason_desc) AS reason_count,
+    COALESCE(SUM(return_rows), 0) AS return_rows,
+    ROUND(COALESCE(SUM(loss_sum), CAST(0 AS DECIMAL(18, 2))), 2) AS rounded_loss
+FROM matches
+GROUP BY match_channel
+ORDER BY match_channel;
+----
+catalog 75 103594 81278773.60
+store 75 170049 96701143.52
+web 75 150974 114701125.29

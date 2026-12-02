@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1672" height="941" viewBox="0 0 1672 941" role="img" aria-labelledby="title desc">
+  <title id="title">Navigation keeps three distinct states</title>
+  <desc id="desc">With PREV default -1, a missing position returns -1. A stored SQL NULL returns NULL. A stored value 42 returns 42.</desc>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --blue-soft-fill: #1b2c42;
+        --blue-fill: #203957;
+        --teal-soft-fill: #142f36;
+        --teal-fill: #173c43;
+        --violet-soft-fill: #2b243c;
+        --violet-fill: #342947;
+        --ink: #e6edf7;
+        --canvas: #151b26;
+        --blue-line: #6daff5;
+        --line: #8497b0;
+        --violet-line: #b18ae5;
+        --violet-text: #d2b3ff;
+        --teal-line: #47bdb5;
+        --teal-text: #80dfd7;
+      }
+    }
+  </style>
+  <defs>
+    <linearGradient id="blue" x2="1" y2="1"><stop stop-color="var(--blue-soft-fill, #e8f4ff)"/><stop offset="1" stop-color="var(--blue-fill, #d9ecfe)"/></linearGradient>
+    <linearGradient id="teal" x2="1" y2="1"><stop stop-color="var(--teal-soft-fill, #e9f8f8)"/><stop offset="1" stop-color="var(--teal-fill, #dff2f1)"/></linearGradient>
+    <linearGradient id="violet" x2="1" y2="1"><stop stop-color="var(--violet-soft-fill, #f1eafa)"/><stop offset="1" stop-color="var(--violet-fill, #eae4f8)"/></linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 Z" fill="var(--ink, #082347)"/></marker>
+  </defs>
+  <rect width="1672" height="941" fill="var(--canvas, #fff)"/>
+  <g fill="var(--ink, #082347)" font-family="DejaVu Sans, sans-serif">
+    <text x="36" y="105" font-size="66" font-weight="700">Navigation keeps three distinct states</text>
+    <text x="37" y="165" font-size="39">Example: PREV with default -1</text>
+    <rect x="38" y="200" width="486" height="187" rx="8" fill="url(#blue)" stroke="var(--blue-line, #0071db)" stroke-width="2.5"/>
+    <text x="281" y="257" font-size="42" font-weight="700" text-anchor="middle">Position absent</text>
+    <rect x="80" y="283" width="402" height="77" rx="6" fill="none" stroke="var(--line, #173153)" stroke-width="2" stroke-dasharray="9 7"/>
+    <text x="281" y="335" font-size="36" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">No entry</text>
+    <path d="M281 388L281 431" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <rect x="38" y="435" width="486" height="162" rx="8" fill="url(#violet)" stroke="var(--violet-line, #7031b4)" stroke-width="2.5"/>
+    <text x="281" y="498" font-size="43" font-weight="700" text-anchor="middle" fill="var(--violet-text, #673098)">Missing</text>
+    <text x="281" y="558" font-size="35" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">Use the default</text>
+    <path d="M281 598L281 640" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <rect x="38" y="645" width="486" height="161" rx="8" fill="url(#teal)" stroke="var(--teal-line, #0092a1)" stroke-width="2.5"/>
+    <text x="281" y="708" font-size="42" font-weight="700" text-anchor="middle" fill="var(--teal-text, #075876)">Result</text>
+    <text x="281" y="769" font-size="39" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">-1</text>
+    <rect x="604" y="200" width="465" height="187" rx="8" fill="url(#blue)" stroke="var(--blue-line, #0071db)" stroke-width="2.5"/>
+    <text x="836.5" y="257" font-size="42" font-weight="700" text-anchor="middle">Position exists</text>
+    <rect x="646" y="283" width="381" height="77" rx="6" fill="none" stroke="var(--line, #173153)" stroke-width="2"/>
+    <text x="836.5" y="335" font-size="36" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">NULL</text>
+    <path d="M836.5 388L836.5 431" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <rect x="604" y="435" width="465" height="162" rx="8" fill="url(#violet)" stroke="var(--violet-line, #7031b4)" stroke-width="2.5"/>
+    <text x="836.5" y="498" font-size="43" font-weight="700" text-anchor="middle" fill="var(--violet-text, #673098)">Null</text>
+    <text x="836.5" y="558" font-size="35" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">Keep SQL NULL</text>
+    <path d="M836.5 598L836.5 640" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <rect x="604" y="645" width="465" height="161" rx="8" fill="url(#teal)" stroke="var(--teal-line, #0092a1)" stroke-width="2.5"/>
+    <text x="836.5" y="708" font-size="42" font-weight="700" text-anchor="middle" fill="var(--teal-text, #075876)">Result</text>
+    <text x="836.5" y="769" font-size="39" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">NULL</text>
+    <rect x="1150" y="200" width="486" height="187" rx="8" fill="url(#blue)" stroke="var(--blue-line, #0071db)" stroke-width="2.5"/>
+    <text x="1393" y="257" font-size="42" font-weight="700" text-anchor="middle">Position exists</text>
+    <rect x="1192" y="283" width="402" height="77" rx="6" fill="none" stroke="var(--line, #173153)" stroke-width="2"/>
+    <text x="1393" y="335" font-size="36" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">42</text>
+    <path d="M1393 388L1393 431" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <rect x="1150" y="435" width="486" height="162" rx="8" fill="url(#violet)" stroke="var(--violet-line, #7031b4)" stroke-width="2.5"/>
+    <text x="1393" y="498" font-size="43" font-weight="700" text-anchor="middle" fill="var(--violet-text, #673098)">Value</text>
+    <text x="1393" y="558" font-size="35" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">Keep the value</text>
+    <path d="M1393 598L1393 640" fill="none" stroke="var(--ink, #082347)" stroke-width="4" marker-end="url(#arrow)"/>
+    <rect x="1150" y="645" width="486" height="161" rx="8" fill="url(#teal)" stroke="var(--teal-line, #0092a1)" stroke-width="2.5"/>
+    <text x="1393" y="708" font-size="42" font-weight="700" text-anchor="middle" fill="var(--teal-text, #075876)">Result</text>
+    <text x="1393" y="769" font-size="39" font-family="DejaVu Sans Mono, monospace" text-anchor="middle">42</text>
+    <text x="37" y="890" font-size="46" font-weight="700">A stored NULL stays NULL.</text>
+  </g>
+</svg>

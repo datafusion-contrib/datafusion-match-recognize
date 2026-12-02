@@ -1,0 +1,56 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE ticks (
+    ticker VARCHAR,
+    ts INT,
+    price INT
+);
+
+statement ok
+INSERT INTO ticks VALUES
+    ('ACME', 1, 120),
+    ('ACME', 2, 95),
+    ('ACME', 3, 90),
+    ('ACME', 4, 98),
+    ('ACME', 5, 105),
+    ('ACME', 6, 101),
+    ('ACME', 7, 108),
+    ('ACME', 8, 99),
+    ('ACME', 9, 111);
+
+# CASE_ID: EXS-SMK-DOC-TUTORIAL-WALKTHROUGHS-008
+
+query TIIII
+SELECT ticker, start_ts, end_ts, run_len, total_price
+FROM ticks
+MATCH_RECOGNIZE (
+    PARTITION BY ticker
+    ORDER BY ts
+    MEASURES
+        FIRST(A.ts) AS start_ts,
+        LAST(A.ts) AS end_ts,
+        COUNT(A.*) AS run_len,
+        SUM(A.price) AS total_price
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS COUNT(A.*) <= 3 AND SUM(A.price) <= 300
+)
+ORDER BY ticker, start_ts;
+----
+ACME 1 2 2 215
+ACME 3 5 3 293
+ACME 6 7 2 209
+ACME 8 9 2 210

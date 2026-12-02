@@ -1,0 +1,216 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License. You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied. See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Selected-output plans are derived from the executable chapter examples.
+
+# CASE_ID: XPS-WALK-OUTPUT-001
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-001
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST, match_no ASC NULLS LAST
+02)--Projection: readings.sensor, __mr_match_number AS match_no, __mr_count_summary_0 AS n
+03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ONE ROW PER MATCH] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] selected_summaries=[__mr_count_summary_0: count(Int64(1)) FILTER (WHERE __mr_classifier IS NOT NULL)] output={passthrough_columns=[readings.sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64]]}
+04)------Projection: readings.sensor, readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS sensor, column2 AS seq, column3 AS temperature
+07)------------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22)), (Utf8("alpha"), Int64(4), Int64(17)), (Utf8("alpha"), Int64(5), Int64(18))...
+physical_plan
+01)ProjectionExec: expr=[sensor@0 as sensor, __mr_match_number@1 as match_no, __mr_count_summary_0@2 as n]
+02)--MatchRecognizePatternExec: pattern=[COLD++ WARM], input_mode=HashGrouped, defines=[COLD: Static, WARM: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=COUNT(*):DirectCount] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64]]}
+03)----HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+04)------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 as column3]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-OUTPUT-002
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-002
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST, start_seq ASC NULLS LAST
+02)--Projection: readings.sensor, __mr_count_summary_0 AS start_seq, __mr_count_summary_1 AS end_seq, __mr_count_summary_2 AS n, __mr_count_summary_3 AS total
+03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ONE ROW PER MATCH] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] selected_summaries=[__mr_count_summary_0: min(readings.seq) FILTER (WHERE __mr_classifier IS NOT NULL), __mr_count_summary_1: max(readings.seq) FILTER (WHERE __mr_classifier IS NOT NULL), __mr_count_summary_2: count(Int64(1)) FILTER (WHERE __mr_classifier IS NOT NULL), __mr_count_summary_3: sum(readings.temperature) FILTER (WHERE __mr_classifier IS NOT NULL)] output={passthrough_columns=[readings.sensor], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64,__mr_count_summary_3:Int64?]]}
+04)------Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS sensor, column2 AS seq, column3 AS temperature
+07)------------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22)), (Utf8("alpha"), Int64(4), Int64(17)), (Utf8("alpha"), Int64(5), Int64(18))...
+physical_plan
+01)ProjectionExec: expr=[sensor@0 as sensor, __mr_count_summary_0@1 as start_seq, __mr_count_summary_1@2 as end_seq, __mr_count_summary_2@3 as n, __mr_count_summary_3@4 as total]
+02)--SortExec: expr=[sensor@0 ASC NULLS LAST, __mr_count_summary_0@1 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MatchRecognizePatternExec: pattern=[COLD++ WARM], input_mode=HashGrouped, defines=[COLD: Static, WARM: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=MIN(seq):DirectSliceAgg, __mr_count_summary_1=MAX(seq):DirectSliceAgg, __mr_count_summary_2=COUNT(*):DirectCount, __mr_count_summary_3=SUM(temperature):DirectSliceAgg] output={passthrough_columns=[sensor], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64,__mr_count_summary_3:Int64?]]}
+04)------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=unordered, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+05)--------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 as temperature]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-OUTPUT-003
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-003
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST, start_seq ASC NULLS LAST
+02)--Projection: readings.sensor, __mr_count_summary_0 AS start_seq, __mr_count_summary_1 AS end_seq, __mr_count_summary_2 AS n
+03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ONE ROW PER MATCH] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] selected_summaries=[__mr_count_summary_0: first_value(readings.seq) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_cold) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: last_value(readings.seq) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_warm) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: count(Int64(1)) FILTER (WHERE __mr_classifier IS NOT NULL)] output={passthrough_columns=[readings.sensor], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64]]}
+04)------Projection: readings.sensor, readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS sensor, column2 AS seq, column3 AS temperature
+07)------------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22)), (Utf8("alpha"), Int64(4), Int64(17)), (Utf8("alpha"), Int64(5), Int64(18))...
+physical_plan
+01)ProjectionExec: expr=[sensor@0 as sensor, __mr_count_summary_0@1 as start_seq, __mr_count_summary_1@2 as end_seq, __mr_count_summary_2@3 as n]
+02)--SortExec: expr=[sensor@0 ASC NULLS LAST, __mr_count_summary_0@1 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MatchRecognizePatternExec: pattern=[COLD++ WARM], input_mode=HashGrouped, defines=[COLD: Static, WARM: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(COLD.seq):DirectEdge, __mr_count_summary_1=LAST(WARM.seq):DirectEdge, __mr_count_summary_2=COUNT(*):DirectCount] output={passthrough_columns=[sensor], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64]]}
+04)------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=unordered, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+05)--------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 as column3]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-OUTPUT-004
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-004
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST
+02)--MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ONE ROW PER MATCH] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.sensor], native_one_row=[summaries=[]]}
+03)----Projection: readings.sensor, readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+04)------SubqueryAlias: readings
+05)--------Projection: column1 AS sensor, column2 AS seq, column3 AS temperature
+06)----------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22)), (Utf8("alpha"), Int64(4), Int64(17)), (Utf8("alpha"), Int64(5), Int64(18))...
+physical_plan
+01)MatchRecognizePatternExec: pattern=[COLD++ WARM], input_mode=HashGrouped, defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[sensor], native_one_row=[summaries=[]]}
+02)--HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+03)----ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 as column3]
+04)------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-OUTPUT-005
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-005
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST, readings.seq ASC NULLS LAST
+02)--Projection: readings.sensor, readings.seq, __mr_classifier AS role, __mr_match_number AS match_no
+03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD* $] symbols=[COLD] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: Boolean(false)] output={passthrough_columns=[readings.sensor,readings.seq], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.sensor, readings.seq, Boolean(false) AS __mr_symbol_cold
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS sensor, column2 AS seq
+07)------------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22))
+physical_plan
+01)ProjectionExec: expr=[sensor@0 as sensor, seq@1 as seq, __mr_classifier@2 as role, __mr_match_number@3 as match_no]
+02)--SortExec: expr=[sensor@0 ASC NULLS LAST, seq@1 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MatchRecognizePatternExec: pattern=[$], lane_scan=[generic:graph], input_mode=HashGrouped, defines=[COLD: Static] output={passthrough_columns=[sensor,seq], metadata=[__mr_classifier,__mr_match_number]}
+04)------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=unordered, input=unsorted, payload_columns=2/3
+05)--------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq]
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-OUTPUT-006
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-006
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: match_no ASC NULLS LAST, readings.seq ASC NULLS LAST
+02)--Projection: readings.seq, __mr_classifier AS role, __mr_match_number AS match_no, __mr_match_sequence_number AS seq_no
+03)----Filter: NOT __mr_excluded
+04)------MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD ({- MIDDLE -}) WARM] symbols=[COLD,MIDDLE,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), MIDDLE: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number,__mr_match_sequence_number,__mr_excluded]}
+05)--------Projection: readings.seq, __common_expr_1 AS __mr_symbol_cold, __common_expr_1 AS __mr_symbol_middle, readings.temperature >= Int64(20) AS __mr_symbol_warm
+06)----------Projection: readings.temperature < Int64(20) AS __common_expr_1, readings.seq, readings.temperature
+07)------------SubqueryAlias: readings
+08)--------------Projection: column1 AS seq, column2 AS temperature
+09)----------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
+physical_plan
+01)SortPreservingMergeExec: [match_no@2 ASC NULLS LAST, seq@0 ASC NULLS LAST]
+02)--ProjectionExec: expr=[seq@0 as seq, __mr_classifier@1 as role, __mr_match_number@2 as match_no, __mr_match_sequence_number@3 as seq_no]
+03)----FilterExec: NOT __mr_excluded@4, projection=[seq@0, __mr_classifier@1, __mr_match_number@2, __mr_match_sequence_number@3]
+04)------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+05)--------MatchRecognizePatternExec: pattern=[COLD ({- MIDDLE -}) WARM], defines=[COLD: Static, MIDDLE: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq], metadata=[__mr_classifier,__mr_match_number,__mr_match_sequence_number,__mr_excluded]}
+06)----------ProjectionExec: expr=[column1@0 as seq, column2@1 as column2]
+07)------------SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
+08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-OUTPUT-007
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-007
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.seq ASC NULLS LAST
+02)--Projection: readings.seq, __mr_classifier AS role, __mr_match_number AS match_no
+03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH WITH UNMATCHED ROWS] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS seq, column2 AS temperature
+07)------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(19)), (Int64(3), Int64(22)), (Int64(4), Int64(17)), (Int64(5), Int64(18))...
+physical_plan
+01)ProjectionExec: expr=[seq@0 as seq, __mr_classifier@1 as role, __mr_match_number@2 as match_no]
+02)--MatchRecognizePatternExec: pattern=[COLD WARM], defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[seq], metadata=[__mr_classifier,__mr_match_number]}
+03)----ProjectionExec: expr=[column1@0 as seq, column2@1 as column2]
+04)------SortExec: expr=[column1@0 ASC NULLS LAST], preserve_partitioning=[false]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-OUTPUT-008
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-008
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST, readings.seq ASC NULLS LAST
+02)--Projection: readings.sensor, readings.seq, __mr_classifier AS role, __mr_match_number AS match_no
+03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD* $] symbols=[COLD] rows_per_match=[ALL ROWS PER MATCH OMIT EMPTY MATCHES] defines=[COLD: Boolean(false)] output={passthrough_columns=[readings.sensor,readings.seq], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.sensor, readings.seq, Boolean(false) AS __mr_symbol_cold
+05)--------SubqueryAlias: readings
+06)----------Projection: column1 AS sensor, column2 AS seq
+07)------------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22))
+physical_plan
+01)ProjectionExec: expr=[sensor@0 as sensor, seq@1 as seq, __mr_classifier@2 as role, __mr_match_number@3 as match_no]
+02)--MatchRecognizePatternExec: pattern=[$], lane_scan=[generic:graph], input_mode=HashGrouped, defines=[COLD: Static] output={passthrough_columns=[sensor,seq], metadata=[__mr_classifier,__mr_match_number]}
+03)----HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, payload_columns=2/3
+04)------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-WALK-OUTPUT-009
+# QUERY_FROM_CASE: EXS-WALK-OUTPUT-009
+# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: readings.sensor ASC NULLS LAST
+02)--Projection: readings.sensor, sum(readings.temperature) AS total
+03)----Aggregate: groupBy=[[readings.sensor]], aggr=[[sum(readings.temperature)]]
+04)------MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.sensor,readings.temperature]}
+05)--------Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+06)----------SubqueryAlias: readings
+07)------------Projection: column1 AS sensor, column2 AS seq, column3 AS temperature
+08)--------------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22)), (Utf8("alpha"), Int64(4), Int64(17)), (Utf8("alpha"), Int64(5), Int64(18))...
+physical_plan
+01)SortPreservingMergeExec: [sensor@0 ASC NULLS LAST]
+02)--ProjectionExec: expr=[sensor@0 as sensor, sum(readings.temperature)@1 as total]
+03)----SortExec: expr=[sensor@0 ASC NULLS LAST], preserve_partitioning=[true]
+04)------AggregateExec: mode=FinalPartitioned, gby=[sensor@0 as sensor], aggr=[sum(readings.temperature)]
+05)--------RepartitionExec: partitioning=Hash([sensor@0], 4), input_partitions=4
+06)----------AggregateExec: mode=Partial, gby=[sensor@0 as sensor], aggr=[sum(readings.temperature)], group_clustering_mode=Full
+07)------------RepartitionExec: partitioning=RoundRobinBatch(4), input_partitions=1, maintains_sort_order=true
+08)--------------MatchRecognizePatternExec: pattern=[COLD++ WARM], input_mode=HashGrouped, defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[sensor,temperature]}
+09)----------------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+10)------------------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 as temperature]
+11)--------------------DataSourceExec: partitions=1, partition_sizes=[1]

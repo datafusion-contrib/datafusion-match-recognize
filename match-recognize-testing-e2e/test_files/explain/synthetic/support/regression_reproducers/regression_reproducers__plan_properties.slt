@@ -1,0 +1,107 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+SET datafusion.execution.target_partitions = 1;
+
+statement ok
+CREATE TABLE t (p INT, o INT) AS VALUES (1, 1), (1, 2), (1, 3), (2, 1), (2, 2);
+
+# CASE_ID: XPS-PLAN-PROP-001
+# QUERY_FROM_CASE: EXS-PLAN-PROP-001
+# QUERY_FROM_FILE: execution/synthetic/support/regression_reproducers/regression_reproducers__plan_properties.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Sort: mn ASC NULLS LAST, first_o ASC NULLS LAST, fetch=2
+02)--Projection: __mr_match_number AS mn, __mr_count_summary_0 AS first_o
+03)----MatchRecognize: partition_by=[t.p] order_by=[t.o ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A] symbols=[A] rows_per_match=[ONE ROW PER MATCH] defines=[A: Boolean(true)] selected_summaries=[__mr_count_summary_0: first_value(t.o) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST]] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?]]}
+04)------Projection: t.p, t.o, Boolean(true) AS __mr_symbol_a
+05)--------TableScan: t projection=[p, o]
+physical_plan
+01)ProjectionExec: expr=[__mr_match_number@0 as mn, __mr_count_summary_0@1 as first_o]
+02)--SortExec: TopK(fetch=2), expr=[__mr_match_number@0 ASC NULLS LAST, __mr_count_summary_0@1 ASC NULLS LAST], preserve_partitioning=[false]
+03)----MatchRecognizePatternExec: pattern=[A], input_mode=HashGrouped, defines=[A: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.o):DirectEdge] output={metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?]]}
+04)------HashGroupedOrderExec: partition=[p@0], order=[o@1 ASC NULLS LAST], emit=unordered, input=unsorted
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
+
+# CASE_ID: XPS-PLAN-PROP-003
+# QUERY_FROM_CASE: EXS-PLAN-PROP-003
+# QUERY_FROM_FILE: execution/synthetic/support/regression_reproducers/regression_reproducers__plan_properties.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Projection: mn, count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[mn]], aggr=[[count(Int64(1))]]
+03)----Projection: __mr_match_number AS mn
+04)------MatchRecognize: partition_by=[t.p] order_by=[t.o ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A] symbols=[A] rows_per_match=[ONE ROW PER MATCH] defines=[A: Boolean(true)] output={metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+05)--------Projection: t.p, t.o, Boolean(true) AS __mr_symbol_a
+06)----------TableScan: t projection=[p, o]
+physical_plan
+01)ProjectionExec: expr=[mn@0 as mn, count(Int64(1))@1 as count(*)]
+02)--AggregateExec: mode=Single, gby=[mn@0 as mn], aggr=[count(Int64(1))]
+03)----ProjectionExec: expr=[__mr_match_number@0 as mn]
+04)------MatchRecognizePatternExec: pattern=[A], input_mode=HashGrouped, defines=[A: Static], static_input=PackedComparisons output={metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+05)--------HashGroupedOrderExec: partition=[p@0], order=[o@1 ASC NULLS LAST], emit=unordered, input=unsorted
+06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+
+statement ok
+SET datafusion.execution.target_partitions = 8;
+
+statement ok
+SET datafusion.optimizer.hash_join_single_partition_threshold = 0;
+
+statement ok
+SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+
+statement ok
+CREATE TABLE u AS SELECT value % 7 AS a, value % 3 AS b, value AS ts FROM generate_series(1, 2000);
+
+statement ok
+CREATE TABLE probe AS
+SELECT x.value AS a, y.value AS b, z.value AS mn
+FROM generate_series(0, 6) x CROSS JOIN generate_series(0, 2) y CROSS JOIN generate_series(1, 200) z;
+
+# CASE_ID: XPS-PLAN-PROP-005
+# QUERY_FROM_CASE: EXS-PLAN-PROP-005
+# QUERY_FROM_FILE: execution/synthetic/support/regression_reproducers/regression_reproducers__plan_properties.slt
+query TT
+EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+----
+logical_plan
+01)Projection: count(Int64(1)) AS count(*)
+02)--Aggregate: groupBy=[[]], aggr=[[count(Int64(1))]]
+03)----Projection:
+04)------Inner Join: m.a = probe.a, m.b = probe.b, m.mn = probe.mn
+05)--------SubqueryAlias: m
+06)----------Projection: u.a, u.b, __mr_match_number AS mn
+07)------------MatchRecognize: partition_by=[u.a, u.b] order_by=[u.ts ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[X] symbols=[X] rows_per_match=[ONE ROW PER MATCH] defines=[X: Boolean(true)] output={passthrough_columns=[u.a,u.b], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+08)--------------Projection: u.a, u.b, u.ts, Boolean(true) AS __mr_symbol_x
+09)----------------TableScan: u projection=[a, b, ts]
+10)--------TableScan: probe projection=[a, b, mn]
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------HashJoinExec: mode=Partitioned, join_type=Inner, on=[(a@0, a@0), (b@1, b@1), (mn@2, mn@2)], projection=[]
+06)----------RepartitionExec: partitioning=Hash([a@0, b@1, mn@2], 8), input_partitions=8
+07)------------ProjectionExec: expr=[a@0 as a, b@1 as b, __mr_match_number@2 as mn]
+08)--------------MatchRecognizePatternExec: pattern=[X], input_mode=HashGrouped, defines=[X: Static], static_input=PackedComparisons output={passthrough_columns=[a,b], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
+09)----------------HashGroupedOrderExec: partition=[a@0, b@1], order=[ts@2 ASC NULLS LAST], emit=unordered, input=unsorted
+10)------------------RepartitionExec: partitioning=Hash([a@0, b@1], 8), input_partitions=8
+11)--------------------DataSourceExec: partitions=8, partition_sizes=[1, 0, 0, 0, 0, 0, 0, 0]
+12)----------RepartitionExec: partitioning=Hash([a@0, b@1, mn@2], 8), input_partitions=8
+13)------------DataSourceExec: partitions=8, partition_sizes=[21, 0, 0, 0, 0, 0, 0, 0]

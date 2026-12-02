@@ -1,0 +1,144 @@
+{
+  "input": {
+    "table": "t",
+    "schema": [
+      {
+        "name": "company",
+        "type": "utf8"
+      },
+      {
+        "name": "ts",
+        "type": "i64"
+      },
+      {
+        "name": "price",
+        "type": "i64"
+      },
+      {
+        "name": "flag",
+        "type": "bool"
+      }
+    ]
+  },
+  "extension": {
+    "detail": {
+      "payload": {
+        "schema_version": 0,
+        "required_features": [
+          "match_recognize.extension_v0",
+          "match_recognize.positional_field_refs_v2"
+        ],
+        "partition_expressions": [
+          {
+            "kind": "input_field",
+            "index": 0
+          }
+        ],
+        "sorts": [
+          {
+            "expr": {
+              "kind": "input_field",
+              "index": 1
+            },
+            "direction": "asc",
+            "null_ordering": "last"
+          }
+        ],
+        "rows_per_match": "one_row",
+        "after_match_skip": {
+          "kind": "past_last_row"
+        },
+        "pattern": {
+          "kind": "concat",
+          "patterns": [
+            {
+              "kind": "symbol",
+              "name": "A"
+            },
+            {
+              "kind": "repeat",
+              "pattern": {
+                "kind": "symbol",
+                "name": "B"
+              },
+              "quantifier": "one_or_more"
+            }
+          ]
+        },
+        "symbols": [
+          "A",
+          "B"
+        ],
+        "definitions": [
+          {
+            "symbol": "A",
+            "predicate": {
+              "kind": "binary",
+              "left": {
+                "kind": "input_field",
+                "index": 2
+              },
+              "op": "gt",
+              "right": {
+                "kind": "literal",
+                "value": {
+                  "i64": 0
+                }
+              }
+            }
+          },
+          {
+            "symbol": "B",
+            "predicate": {
+              "kind": "binary",
+              "left": {
+                "kind": "input_field",
+                "index": 2
+              },
+              "op": "gt",
+              "right": {
+                "kind": "literal",
+                "value": {
+                  "i64": 10
+                }
+              }
+            }
+          }
+        ],
+        "measures": [
+          {
+            "name": "last_a_price",
+            "expr": {
+              "kind": "pattern_field",
+              "symbol": "A",
+              "input_field": 2
+            }
+          },
+          {
+            "name": "company_field",
+            "expr": {
+              "kind": "pattern_field",
+              "symbol": "B",
+              "input_field": 0
+            }
+          }
+        ],
+        "output_schema": [
+          {
+            "name": "company",
+            "type": "utf8"
+          },
+          {
+            "name": "last_a_price",
+            "type": "i64"
+          },
+          {
+            "name": "company_field",
+            "type": "utf8"
+          }
+        ],
+        "output_contract": "derived"
+      }
+    }
+  }
+}

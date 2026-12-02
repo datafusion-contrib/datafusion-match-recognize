@@ -1,0 +1,212 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXT-AGG-005
+# TPCH clause 09: variance/stddev aggregates.
+query TIRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    var_discount * 10000 AS var_discount,
+    std_discount,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        var_discount,
+        std_discount
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            VAR_SAMP(A.l_discount) AS var_discount,
+            STDDEV_SAMP(A.l_discount) AS std_discount,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0.01
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+MAIL 59906 14.333333333333 0.037859388972 1719
+MAIL 59844 15 0.038729833462 1718
+MAIL 59841 8.25 0.028722813233 1717
+MAIL 59813 8 0.028284271247 1716
+MAIL 59777 6.333333333333 0.025166114784 1715
+MAIL 59745 4 0.02 1714
+MAIL 59715 14.25 0.037749172176 1713
+MAIL 59684 6 0.024494897428 1712
+MAIL 59622 16.333333333333 0.040414518843 1711
+MAIL 59618 16.333333333333 0.040414518843 1710
+MAIL 59585 9 0.03 1709
+MAIL 59554 6.333333333333 0.025166114784 1708
+REG AIR 59971 4.916666666667 0.022173557826 1708
+MAIL 59520 2.25 0.015 1707
+REG AIR 59942 0.25 0.005 1707
+MAIL 59489 5.666666666667 0.023804761428 1706
+REG AIR 59875 2.916666666667 0.017078251277 1706
+MAIL 59431 0.25 0.005 1705
+REG AIR 59873 7.583333333333 0.027537852736 1705
+MAIL 59428 3.583333333333 0.018929694486 1704
+
+# CASE_ID: EXT-AGG-006
+# TPCH clause 09: covariance/correlation aggregates.
+query TIRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    covar_val * 10000 AS covar_val,
+    corr_val,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        covar_val,
+        corr_val
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            COVAR_SAMP(A.l_discount, A.l_tax) AS covar_val,
+            CORR(A.l_discount, A.l_tax) AS corr_val,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 -0.666666666667 -0.091669849703 2177
+TRUCK 59971 -1.833333333333 -0.240555709262 2176
+TRUCK 59938 1.166666666667 0.121213257003 2175
+TRUCK 59906 8 0.845626276131 2174
+TRUCK 59875 1.666666666667 0.382359556451 2173
+TRUCK 59845 -2.5 -0.377964473009 2172
+TRUCK 59841 2.083333333333 0.702901946394 2171
+TRUCK 59814 -13.333333333333 -0.982205255076 2170
+TRUCK 59781 -7 -0.684762383262 2169
+TRUCK 59750 -1.666666666667 -0.182089260182 2168
+MAIL 59909 -0.583333333333 -0.231666187313 2167
+TRUCK 59719 2.5 0.401609664451 2167
+MAIL 59873 -3.166666666667 -0.252928970213 2166
+TRUCK 59713 2.666666666667 0.308606699924 2166
+MAIL 59843 2.166666666667 0.393939393939 2165
+TRUCK 59687 -0.833333333333 -0.555555555556 2165
+MAIL 59815 4.166666666667 0.803115707754 2164
+TRUCK 59683 3.25 0.388275999208 2164
+MAIL 59781 6 0.530791042158 2163
+TRUCK 59622 8.75 0.943194097364 2163
+
+# CASE_ID: EXT-AGG-007
+# TPCH clause 09: regression-family aggregates.
+query TIIRRRI
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    regr_count_val,
+    regr_slope_val,
+    regr_intercept_val,
+    regr_r2_val,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        regr_count_val,
+        regr_slope_val,
+        regr_intercept_val,
+        regr_r2_val
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            REGR_COUNT(A.l_tax, A.l_discount) AS regr_count_val,
+            REGR_SLOPE(A.l_tax, A.l_discount) AS regr_slope_val,
+            REGR_INTERCEPT(A.l_tax, A.l_discount) AS regr_intercept_val,
+            REGR_R2(A.l_tax, A.l_discount) AS regr_r2_val,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (A{4})
+        DEFINE
+            A AS l_discount >= 0
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
+----
+TRUCK 59973 4 -0.142857142857 0.064285714286 0.008403361345 2177
+TRUCK 59971 4 -0.134146341463 0.04487804878 0.057867049259 2176
+TRUCK 59938 4 0.120689655172 0.030862068966 0.014692653673 2175
+TRUCK 59906 4 0.536312849162 0.009888268156 0.715083798883 2174
+TRUCK 59875 4 0.263157894737 0.023157894737 0.146198830409 2173
+TRUCK 59845 4 -0.357142857143 0.045 0.142857142857 2172
+TRUCK 59841 4 2.272727272727 -0.02 0.494071146245 2171
+TRUCK 59814 4 -0.645161290323 0.063306451613 0.964727163099 2170
+TRUCK 59781 4 -0.552631578947 0.044605263158 0.468899521531 2169
+TRUCK 59750 4 -0.172413793103 0.056034482759 0.033156498674 2168
+MAIL 59909 4 -0.636363636364 0.053636363636 0.053669222344 2167
+TRUCK 59719 4 0.193548387097 0.024838709677 0.161290322581 2167
+MAIL 59873 4 -0.222222222222 0.053333333333 0.063973063973 2166
+TRUCK 59713 4 0.166666666667 0.008333333333 0.095238095238 2166
+MAIL 59843 4 0.262626262626 0.047272727273 0.155188246097 2165
+TRUCK 59687 4 -0.833333333333 0.038333333333 0.308641975309 2165
+MAIL 59815 4 0.980392156863 0.022941176471 0.644994840041 2164
+TRUCK 59683 4 0.228070175439 0.008245614035 0.150758251561 2164
+MAIL 59781 4 0.626086956522 0.004 0.281739130435 2163
+TRUCK 59622 4 0.432098765432 0.004814814815 0.889615105301 2163
