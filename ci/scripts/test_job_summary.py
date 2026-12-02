@@ -85,6 +85,19 @@ class JobSummaryTest(unittest.TestCase):
             - Reported SQL test file totals: 10 checks across 3 files.
         """))
 
+    def test_totals_accumulate_nextest_and_doctest_results(self):
+        (self.root / "nextest-workspace.log").write_text(
+            "     \x1b[1;32mSummary\x1b[0m [  12.345s] 1850 tests run: "
+            "\x1b[1;32m1845 passed\x1b[0m, \x1b[1;33m5 skipped\x1b[0m\n"
+        )
+        (self.root / "nextest-e2e.log").write_text(
+            "     Summary [   8.901s] 600 tests run: 598 passed (1 flaky), 1 failed, 2 skipped\n"
+        )
+        (self.root / "doctests.log").write_text(
+            "test result: ok. 14 passed; 0 failed; 1 ignored; 0 measured\n"
+        )
+        self.assertEqual(test_totals(self.root), ([2457, 1, 8], [0, 0]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,8 +35,6 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
 
 jobs:
   release-candidate:
@@ -69,37 +67,16 @@ jobs:
     - name: Test release tooling
       run: python3 ci/scripts/test_release.py
 
-    - name: Free disk space
+    - name: Check build disk space
       run: ./ci/scripts/free_disk_space.sh
 
-    - name: Configure swap
-      run: |
-        sudo fallocate -l 4G /mnt/swapfile
-        sudo chmod 600 /mnt/swapfile
-        sudo mkswap /mnt/swapfile
-        sudo swapon /mnt/swapfile
-        sudo swapon --show
-
-    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+    - uses: ./.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
-
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      with:
-        cache-all-crates: true
-        cache-on-failure: true
-        env-vars: "CARGO_PROFILE CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL CC CFLAGS CXX CMAKE RUST"
-
-    - name: Install protobuf dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install --no-install-recommends \
-          -y protobuf-compiler libprotobuf-dev
-
-    - name: Install release tools
-      run: |
-        cargo install --locked cargo-audit@${{ env.CARGO_AUDIT_VERSION }}
-        cargo install --locked cargo-semver-checks@${{ env.CARGO_SEMVER_CHECKS_VERSION }}
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+        extra-tools: cargo-audit@${{ env.AUDIT_VERSION }},cargo-semver-checks@${{ env.SEMVER_CHECKS_VERSION }}
 
     - name: Validate release version
       id: version
@@ -162,6 +139,10 @@ jobs:
       id: examples
       run: ./ci/scripts/modules/workspace_packages.py packaged-example
 
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
+
     - name: Summarize release validation
       if: always()
       run: python3 ci/scripts/job_summary.py
@@ -194,21 +175,12 @@ jobs:
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
 
-    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+    - uses: ./.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
-
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      with:
-        cache-all-crates: true
-        cache-on-failure: true
-        env-vars: "CARGO_PROFILE CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL CC CFLAGS CXX CMAKE RUST"
-
-    - name: Install protobuf dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install --no-install-recommends \
-          -y protobuf-compiler libprotobuf-dev
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
 
     - name: Authenticate with crates.io
       id: auth
@@ -237,6 +209,10 @@ jobs:
           fi
         fi
         cargo publish --registry crates-io --locked "${selection[@]}"
+
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
 
     - name: Summarize publication
       if: always()

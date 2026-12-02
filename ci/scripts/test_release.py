@@ -362,6 +362,29 @@ class ReleaseTest(unittest.TestCase):
                     errors = github_workflow_pins.validate_workflow(Path(filename))
                 self.assertEqual(not errors, valid)
 
+    def test_composite_action_pins_require_full_commit_shas(self):
+        cases = [
+            (
+                "runs:\n  using: composite\n  steps:\n    - uses: owner/repo@0123456789abcdef0123456789abcdef01234567\n    - uses: ./.github/actions/helper\n",
+                True,
+            ),
+            (
+                "runs:\n  using: composite\n  steps:\n    - uses: owner/repo@v1\n",
+                False,
+            ),
+            (
+                "runs:\n  using: composite\n  steps:\n    - uses: owner/repo\n",
+                False,
+            ),
+        ]
+        for content, valid in cases:
+            with self.subTest(content=content):
+                with mock.patch.object(Path, "read_text", return_value=content):
+                    errors = github_workflow_pins.validate_action(
+                        Path(".github/actions/sample/action.yml")
+                    )
+                self.assertEqual(not errors, valid)
+
 
 class LicensePolicyTest(unittest.TestCase):
     @staticmethod

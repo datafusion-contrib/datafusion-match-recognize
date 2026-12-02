@@ -29,6 +29,10 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[2]
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 RUST_RESULT = re.compile(r"test result: .*? (\d+) passed; (\d+) failed; (\d+) ignored;")
+NEXTEST_SUMMARY = re.compile(r"Summary \[[^\]]+\] \d+ tests? run: (.+)")
+NEXTEST_PASSED = re.compile(r"(\d+) passed\b")
+NEXTEST_FAILED = re.compile(r"(\d+) failed\b")
+NEXTEST_SKIPPED = re.compile(r"(\d+) skipped\b")
 SQL_RESULT = re.compile(r"Completed (\d+) tests? across (\d+) files?")
 
 
@@ -41,6 +45,13 @@ def test_totals(log_dir: Path) -> tuple[list[int], list[int]]:
                 line = ANSI.sub("", line)
                 if match := RUST_RESULT.search(line):
                     rust = [a + int(b) for a, b in zip(rust, match.groups())]
+                elif match := NEXTEST_SUMMARY.search(line):
+                    detail = match.group(1)
+                    counts = [
+                        int(m.group(1)) if (m := pattern.search(detail)) else 0
+                        for pattern in (NEXTEST_PASSED, NEXTEST_FAILED, NEXTEST_SKIPPED)
+                    ]
+                    rust = [a + b for a, b in zip(rust, counts)]
                 elif match := SQL_RESULT.search(line):
                     sql = [a + int(b) for a, b in zip(sql, match.groups())]
     return rust, sql

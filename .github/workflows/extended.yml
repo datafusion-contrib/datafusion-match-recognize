@@ -18,8 +18,6 @@ defaults:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
 
 jobs:
   msrv:
@@ -28,27 +26,27 @@ jobs:
     timeout-minutes: 30
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
     - name: Read minimum supported Rust version
       id: msrv
       run: |
         msrv=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["rust-version"])')
         printf 'version=%s\n' "$msrv" >> "$GITHUB_OUTPUT"
-    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+    - uses: ./.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.msrv.outputs.version }}
-    - name: Select minimum Rust toolchain for cache and commands
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+    - name: Select minimum Rust toolchain for commands
       run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${{ steps.msrv.outputs.version }}" >> "$GITHUB_ENV"
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      with:
-        cache-on-failure: true
-        key: public-api-msrv
-        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS CC CFLAGS CXX CMAKE RUST'
-    - name: Install protobuf compiler
-      run: |
-        sudo apt-get update -qq
-        sudo apt-get install --no-install-recommends -y -qq protobuf-compiler libprotobuf-dev
     - name: Check minimal and complete facade features
       run: ci/scripts/modules/rust_msrv.sh
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
     - name: Summarize minimum Rust checks
       if: always()
       env:
@@ -77,7 +75,7 @@ jobs:
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
-    - name: Free disk space
+    - name: Check build disk space
       run: ci/scripts/free_disk_space.sh
     - name: Configure swap
       run: |
@@ -85,19 +83,12 @@ jobs:
         sudo chmod 600 /mnt/swapfile
         sudo mkswap /mnt/swapfile
         sudo swapon /mnt/swapfile
-    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+    - uses: ./.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      with:
-        cache-all-crates: true
-        cache-on-failure: true
-        key: extended-integration
-        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS CC CFLAGS CXX CMAKE RUST'
-    - name: Install protobuf compiler
-      run: |
-        sudo apt-get update -qq
-        sudo apt-get install --no-install-recommends -y -qq protobuf-compiler libprotobuf-dev
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
     - name: Execute synthetic Substrait round trips
       id: substrait
       run: |
@@ -126,6 +117,9 @@ jobs:
       run: |
         timeout 45m bash ci/scripts/fuzz_differential.sh nightly match-aware \
           2>&1 | tee target/extended-ci/fuzz-match-aware.log
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
     - name: Preserve failure diagnostics
       if: failure()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -175,29 +169,22 @@ jobs:
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
-    - name: Free disk space
+    - name: Check build disk space
       run: ci/scripts/free_disk_space.sh
-    - name: Configure swap
-      run: |
-        sudo fallocate -l 4G /mnt/swapfile
-        sudo chmod 600 /mnt/swapfile
-        sudo mkswap /mnt/swapfile
-        sudo swapon /mnt/swapfile
-    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+    - uses: ./.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         components: llvm-tools-preview
+        use-sccache: 'false'
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+        extra-tools: cargo-llvm-cov@${{ env.LLVM_COV_VERSION }}
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
       with:
-        cache-all-crates: true
+        cache-all-crates: false
         cache-on-failure: true
         key: extended-coverage
-        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS CARGO_LLVM_COV_VERSION CC CFLAGS CXX CMAKE RUST LLVM_COV'
-    - name: Install coverage tools and protobuf compiler
-      run: |
-        cargo install --locked cargo-llvm-cov@${{ env.CARGO_LLVM_COV_VERSION }}
-        sudo apt-get update -qq
-        sudo apt-get install --no-install-recommends -y -qq protobuf-compiler libprotobuf-dev
+        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS LLVM_COV_VERSION CC CFLAGS CXX CMAKE RUST LLVM_COV'
     - name: Generate publishable-package Rust-test coverage
       run: ci/scripts/modules/rust_coverage.sh
     - name: Upload coverage reports

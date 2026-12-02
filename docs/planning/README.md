@@ -178,7 +178,7 @@ when an additional requested key is not already ordered.
 The current matcher uses the default `try_pushdown_sort` implementation and
 relies on the validated generic fallback. An explicit hook requires evidence
 of additional benefit and correct local TopK behavior across physical
-partitions. The [ordering regressions](../../match-recognize-testing-e2e/tests/optimizer_source_confidence.rs)
+partitions. The [ordering regressions](../../match-recognize-testing-e2e/tests/e2e/optimizer_source_confidence.rs)
 check literal results, required sorts, uncapped input and exact hash and range
 partitioning, including selective patterns and fallible output sort keys.
 
@@ -210,7 +210,7 @@ reference agrees. MEASURES and selected-output accumulators remain common.
 - [Candidate state and register layout](../runtime/match_state.md)
 - [Plan display and observations](../explain.md#read-evaluator-and-state-choices)
 
-Use `cargo test -p match-recognize-testing-e2e --test route_confidence --test temporal_route_confidence --test fixed_binary_route_confidence --test aggregate_tier_confidence`
+Use `cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::`
 for route/backend selection and
 `cargo test -p datafusion-match-recognize --all-features`
 for changes spanning VM construction and execution.
@@ -265,10 +265,10 @@ normalization or pruning of structural impossibilities.
 ## Check a planning change
 
 Run commands from the repository root. Use `cargo sqltest .srt` for adaptation,
-`cargo test -p match-recognize-testing-e2e --test output_semantics_confidence --test selected_summary_filters`
+`cargo test -p match-recognize-testing-e2e --test e2e output_semantics_confidence:: selected_summary_filters::`
 for output dependencies, and `cargo sqltest explain` for physical plans. Pattern
 compilation has `cargo test -p datafusion-match-recognize --lib nfa::`; facade rewrites
-have `cargo test -p match-recognize-testing-e2e --test optimizer_source_confidence`.
+have `cargo test -p match-recognize-testing-e2e --test e2e optimizer_source_confidence::`.
 
 The [statistics proof](../../match-recognize/src/execution/physical/statistical_absence.rs),
 [unified executable construction](../../match-recognize/src/execution/matching/program/mod.rs),

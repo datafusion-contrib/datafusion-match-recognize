@@ -13,7 +13,7 @@ implement the checks those workflows run.
 | [`external-adopter-smoke/`](external-adopter-smoke/) | Standalone Cargo consumer that tests the programmatic, SQL and Substrait adapters and runs the `quickstart` and `running_count` examples |
 | [`duckdb-requirements.txt`](duckdb-requirements.txt) | Pinned DuckDB preview and PyArrow versions installed by `scripts/setup_duckdb.sh` |
 | [`license/header.txt`](license/header.txt) | Apache source-header template consumed by `scripts/hawkeye_fmt.sh` |
-| [`tool-versions.env`](tool-versions.env) | Cargo-installed tool versions shared by CI scripts and workflows (the optional local Trino Java version lives in [`trino.rs`](../match-recognize-test-utils/src/trino_support/trino.rs); see [Trino test-support](../match-recognize-test-utils/src/trino_support/README.md#local-lifecycle)) |
+| [`tool-versions.env`](tool-versions.env) | CI tool versions shared by scripts and workflows (the optional local Trino Java version lives in [`trino.rs`](../match-recognize-test-utils/src/trino_support/trino.rs); see [Trino test-support](../match-recognize-test-utils/src/trino_support/README.md#local-lifecycle)) |
 | `trino-artifacts-<version>.sha256` | Checksums for the Trino release named by `match-recognize-test-utils/trino-version` |
 
 Trino checksum manifests are version-named. Changing the pinned Trino release
@@ -27,15 +27,22 @@ and `release/**`, and manual dispatches. Its branch/PR concurrency key cancels
 superseded runs and avoids duplicate feature-branch push runs.
 
 The fast job checks Python tooling, documentation policy, source headers, and
-formatting. Recognized documentation-only paths skip Rust
-build jobs; crate READMEs and unrecognized paths conservatively select them.
-Rust and dependency changes also
-select a minimal/all-feature `datafusion-match-recognize` MSRV compile check. Manual dispatch
-selects every ordinary check.
+formatting. Recognized documentation-only paths and non-Rust CI/release tooling
+validated by `Code Quality` skip Rust build jobs; crate READMEs, shared Rust
+build actions, and unrecognized paths conservatively select them. Rust,
+dependency, and build-environment changes also select a minimal/all-feature
+`datafusion-match-recognize` MSRV compile check. Manual dispatch selects every
+ordinary check.
 
-The Build and Test job runs workspace tests, doctests, Clippy and Rustdoc.
-A standalone consumer exercises static and stateful predicates with all four
-SQL and Substrait adapter configurations. The job also checks the docs.rs build.
+When Rust checks are in scope, four parallel worker jobs run workspace Rust
+tests (`cargo-nextest` + doctests), SQL logic and source snapshot tests
+(`sqltests`), Clippy/Rustdoc/docs.rs builds, and standalone adopter smoke
+checks (four SQL/Substrait adapter configurations plus examples). A fan-in
+`Build and Test` aggregator job verifies all four workers so branch protection
+and the release prerequisite gate remain unchanged. Shared Rust setup lives in
+[`.github/actions/rust-build-env/action.yml`](../.github/actions/rust-build-env/action.yml),
+which uses `sccache` (GitHub Actions Cache v2), `mold`, prebuilt `protoc`, and
+a lean Cargo registry archive cache.
 
 [`extended.yml`](../.github/workflows/extended.yml) runs weekly on Monday at
 03:17 UTC and on manual dispatch. It selects synthetic Substrait round trips,
@@ -49,8 +56,10 @@ Generated SQL is retained for failed cases.
 
 Ordinary jobs publish concise summaries of scope, phase outcomes and reported
 test totals. Failed test jobs retain logs and SQL reproductions for seven days.
-Compiler caches can be saved after a later test failure. Runner disk cleanup
-remains necessary; it is not a local cleanup command.
+`sccache` caches per-crate compilation outputs across jobs and workflows, while
+`free_disk_space.sh` exits immediately when the runner already meets its free-space
+threshold; it is still destructive when invoked below threshold and is not a
+local cleanup command.
 Formatting tools have a separate versioned binary cache, independent of the
 project's Cargo dependency graph.
 

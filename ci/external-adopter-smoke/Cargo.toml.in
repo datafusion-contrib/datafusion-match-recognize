@@ -29,3 +29,7 @@ substrait = ["datafusion-match-recognize/substrait"]
 datafusion = { version = "56.0.0", default-features = false, features = ["unicode_expressions"] }
 datafusion-match-recognize = { path = "../../../match-recognize", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# Match the workspace root dev profile so external dependencies share sccache entries.
+[profile.dev.package."*"]
+opt-level = 1

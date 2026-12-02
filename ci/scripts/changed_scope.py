@@ -22,6 +22,30 @@ from pathlib import Path
 import subprocess
 
 
+NON_RUST_CI_PATHS = frozenset({
+    ".github/workflows/release.yml",
+    ".github/workflows/extended.yml",
+    ".github/dependabot.yml",
+    "ci/README.md",
+    "ci/scripts/README.md",
+    "ci/scripts/docs_lint.py",
+    "ci/scripts/test_docs_lint.py",
+    "ci/scripts/test_release.py",
+    "ci/scripts/test_changed_scope.py",
+    "ci/scripts/test_job_summary.py",
+    "ci/scripts/test_duckdb_worker.py",
+    "ci/scripts/modules/workspace_packages.py",
+    "ci/scripts/modules/release_ci_status.py",
+    "ci/scripts/modules/rust_license_policy.py",
+    "ci/scripts/modules/rust_package_contents.py",
+    "ci/scripts/modules/github_workflow_pins.py",
+    "ci/scripts/modules/tracked_file_policy.py",
+    "ci/scripts/setup_duckdb.sh",
+    "ci/scripts/download_trino.sh",
+    "ci/duckdb-requirements.txt",
+})
+
+
 def scope(paths):
     def documentation(path):
         return (
@@ -31,11 +55,25 @@ def scope(paths):
             or path == ".github/pull_request_template.md"
         )
 
-    rust = any(not documentation(path) for path in paths)
+    def ci_python_or_other_workflow(path):
+        return (
+            path in NON_RUST_CI_PATHS
+            or path.startswith("ci/trino-artifacts-") and path.endswith(".sha256")
+        )
+
+    rust = any(
+        not documentation(path) and not ci_python_or_other_workflow(path)
+        for path in paths
+    )
     msrv = rust and any(
         Path(path).suffix in {".rs", ".toml", ".lock", ".proto"}
         or path.startswith("rust-toolchain")
-        or path in {"ci/scripts/modules/rust_msrv.sh", ".github/workflows/ci.yml"}
+        or path.startswith(".github/actions/")
+        or path in {
+            "ci/scripts/modules/rust_msrv.sh",
+            "ci/tool-versions.env",
+            ".github/workflows/ci.yml",
+        }
         for path in paths
     )
     return rust, msrv

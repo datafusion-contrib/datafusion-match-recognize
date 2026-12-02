@@ -14,34 +14,29 @@
 #
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-# Script to free up disk space on CI systems.
+# Script to free up disk space on CI systems when available space is below a threshold.
 # Adapted from: https://github.com/apache/flink/blob/02d30ace69dc18555a5085eccf70ee884e73a16e/tools/azure-pipelines/free_disk_space.sh
 
 set -euo pipefail
 
-echo "CI disk space before cleanup"
+MIN_FREE_GB="${CI_MIN_FREE_GB:-40}"
+avail_gb="$(df -BG --output=avail . | tail -n 1 | tr -dc '0-9')"
+
+echo "CI disk space before cleanup (${avail_gb}G available, threshold ${MIN_FREE_GB}G)"
 df -h .
 
-echo "Removing unused runner packages"
-sudo apt-get remove -y -qq '^dotnet-.*' || true
-sudo apt-get remove -y -qq '^llvm-.*' || true
-sudo apt-get remove -y -qq 'php.*' || true
-installed_packages=()
-for pkg in azure-cli google-cloud-sdk google-cloud-cli google-chrome-stable firefox powershell mono-devel; do
-  if [[ "$(dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null || true)" == "install ok installed" ]]; then
-    installed_packages+=("$pkg")
-  fi
-done
-if [ "${#installed_packages[@]}" -gt 0 ]; then
-  sudo apt-get remove -y -qq "${installed_packages[@]}" || true
+if [ -n "$avail_gb" ] && [ "$avail_gb" -ge "$MIN_FREE_GB" ]; then
+  echo "Available disk space (${avail_gb}G) meets threshold (${MIN_FREE_GB}G); skipping cleanup"
+  exit 0
 fi
-sudo apt-get autoremove -y -qq
-sudo apt-get clean
 
-echo "Removing large directories"
-sudo rm -rf /usr/share/dotnet/
-sudo rm -rf /usr/local/lib/android/
-sudo rm -rf /opt/ghc/
+echo "Removing large preinstalled SDK directories"
+sudo rm -rf \
+  /usr/share/dotnet \
+  /usr/local/lib/android \
+  /opt/ghc \
+  /usr/local/.ghcup \
+  /opt/hostedtoolcache/CodeQL
+
 echo "CI disk space after cleanup"
 df -h .
-

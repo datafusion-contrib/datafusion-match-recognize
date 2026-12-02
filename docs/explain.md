@@ -232,6 +232,6 @@ using the limits described in [resources](runtime/resources.md).
 [Physical display](../match-recognize/src/execution/physical/exec/display.rs)
 owns plan text. [Metric definitions](../match-recognize/src/execution/metrics.rs)
 list common counters. Run `cargo sqltest explain` for display behavior and
-`cargo test -p match-recognize-testing-e2e --test execution_strategy_confidence`
+`cargo test -p match-recognize-testing-e2e --test e2e execution_strategy_confidence::`
 for strategy choices. [Troubleshooting](troubleshooting.md) connects unexpected
 values to focused investigations.
