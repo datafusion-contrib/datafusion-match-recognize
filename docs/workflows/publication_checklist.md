@@ -81,7 +81,8 @@ locally and upstream dependencies resolve from crates.io. This updates only the
 unpacked package lockfile, not the repository lockfile.
 
 SemVer comparison is skipped for a crate only when crates.io confirms that it
-has never been published. Registry lookup failures fail the gate.
+has no published non-yanked baseline version at or below the current version.
+Registry lookup failures fail the gate.
 
 The ordinary CI run must have completed Code Quality and Build and Test
 successfully. A documentation-only run with skipped builds does not qualify;

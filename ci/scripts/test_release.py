@@ -40,8 +40,8 @@ from modules import (
 )
 
 
-def package(name: str = "example") -> dict:
-    return {"name": name, "publish": None, "dependencies": []}
+def package(name: str = "example", version: str = "0.55.0") -> dict:
+    return {"name": name, "version": version, "publish": None, "dependencies": []}
 
 
 def ci_run(number: int = 1, **overrides) -> dict:
@@ -154,10 +154,15 @@ class ReleaseTest(unittest.TestCase):
     @mock.patch("urllib.request.urlopen")
     def test_valid_registry_crate_runs_semver_check(self, urlopen, run):
         urlopen.return_value = io.BytesIO(
-            json.dumps({"crate": {"id": "example"}, "versions": [{}]}).encode()
+            json.dumps(
+                {
+                    "crate": {"id": "example"},
+                    "versions": [{"num": "0.55.0", "yanked": False}],
+                }
+            ).encode()
         )
 
-        workspace_packages.semver_check([package()], ["--verbose"])
+        workspace_packages.semver_check([package(version="0.55.1")], ["--verbose"])
 
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("User-agent"), workspace_packages.USER_AGENT)
@@ -178,6 +183,25 @@ class ReleaseTest(unittest.TestCase):
 
     @mock.patch.object(workspace_packages.subprocess, "run")
     @mock.patch("urllib.request.urlopen")
+    def test_registry_without_lower_or_equal_baseline_skips_semver_check(
+        self, urlopen, run
+    ):
+        for versions in [
+            [{"num": "0.56.0", "yanked": False}],
+            [{"num": "0.55.0", "yanked": True}],
+            [{"num": "0.55.0-rc.1", "yanked": False}],
+        ]:
+            with self.subTest(versions=versions):
+                urlopen.return_value = io.BytesIO(
+                    json.dumps(
+                        {"crate": {"id": "example"}, "versions": versions}
+                    ).encode()
+                )
+                workspace_packages.semver_check([package(version="0.55.0")], [])
+                run.assert_not_called()
+
+    @mock.patch.object(workspace_packages.subprocess, "run")
+    @mock.patch("urllib.request.urlopen")
     def test_registry_404_skips_unpublished_crate(self, urlopen, run):
         urlopen.side_effect = urllib.error.HTTPError(
             "https://crates.io/api/v1/crates/example", 404, "missing", {}, None
@@ -194,7 +218,7 @@ class ReleaseTest(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
-            workspace_packages.crate_is_published("example")
+            workspace_packages.has_semver_baseline("example", "0.55.0")
 
     @mock.patch("urllib.request.urlopen")
     def test_malformed_registry_response_fails(self, urlopen):
@@ -203,7 +227,7 @@ class ReleaseTest(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(RuntimeError, "malformed metadata"):
-            workspace_packages.crate_is_published("example")
+            workspace_packages.has_semver_baseline("example", "0.55.0")
 
     def test_publication_selection_keeps_only_publishable_workspace_members(self):
         entries = [("z", None), ("a", ["registry"]), ("private", []), ("dep", None)]
