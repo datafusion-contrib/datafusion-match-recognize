@@ -352,6 +352,7 @@ results, and choose benchmark workloads.
   register the extension in your own DataFusion application.
 - [Documentation](docs/README.md): find the SQL reference, implementation guides,
   and production evaluation advice.
+- [Changelog](CHANGELOG.md): release notes and DataFusion version history.
 - [Contributing](CONTRIBUTING.md): set up development and validate changes.
 
 ## License
