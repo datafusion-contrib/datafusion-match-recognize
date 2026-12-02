@@ -122,9 +122,9 @@ and Rustdoc consistent when upgrading DataFusion.
 ## Open a pull request
 
 Run `git diff --check` and review the diff before opening a PR. Describe the
-problem, the change, and the checks you ran. Mention relevant effects on APIs,
-SQL results, compatibility, or performance, and anything important left
-unverified. Link an issue if one exists.
+problem, the change, and any checks run beyond standard PR CI. Mention relevant
+effects on APIs, SQL results, compatibility, or performance, and anything
+important left unverified. Link an issue if one exists.
 
 ## License
 

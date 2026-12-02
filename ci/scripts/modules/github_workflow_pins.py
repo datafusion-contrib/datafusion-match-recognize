@@ -14,7 +14,7 @@
 #
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-"""Check literal workflow pins and read-only permission blocks."""
+"""Check literal workflow pins and least-privilege permission blocks."""
 
 from __future__ import annotations
 
@@ -27,6 +27,10 @@ WORKFLOW_DIR = Path(".github/workflows")
 PINNED_ACTION_REF_RE = re.compile(r"^[0-9a-f]{40}$")
 PINNED_UBUNTU_RE = re.compile(r"^ubuntu-\d{2}\.\d{2}$")
 KEY_VALUE_RE = re.compile(r"^\s*([A-Za-z0-9_-]+):\s*(.*?)\s*(?:#.*)?$")
+# Only allow write permissions where an explicit job-level OIDC flow requires them.
+ALLOWED_JOB_WRITE_PERMISSIONS: dict[tuple[str, str], frozenset[str]] = {
+    ("release.yml", "publish"): frozenset({"id-token"}),
+}
 
 
 def strip_inline_comment(value: str) -> str:
@@ -65,9 +69,26 @@ def validate_workflow(path: Path) -> list[str]:
     lines = path.read_text().splitlines()
     errors: list[str] = []
     has_top_level_permissions = False
+    in_jobs = False
+    job_indent: int | None = None
+    current_job: str | None = None
 
     for index, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
         indent = indent_width(line)
+        if indent == 0:
+            top_key = KEY_VALUE_RE.match(line)
+            in_jobs = bool(top_key and top_key.group(1) == "jobs")
+            job_indent = None
+            current_job = None
+        elif in_jobs:
+            if job_indent is None:
+                job_indent = indent
+            if indent == job_indent:
+                job_key = KEY_VALUE_RE.match(line)
+                current_job = job_key.group(1) if job_key else None
 
         if re.match(r"^\s*uses:\s*", line) or re.match(r"^\s*-\s+uses:\s*", line):
             action = strip_inline_comment(line.split("uses:", 1)[1])
@@ -99,7 +120,7 @@ def validate_workflow(path: Path) -> list[str]:
             inline = strip_inline_comment(line.split("permissions:", 1)[1])
             if inline not in {"", "{}"}:
                 errors.append(
-                    f"{rel_path}:{index}: permissions must use an explicit read-only block"
+                    f"{rel_path}:{index}: permissions must use an explicit block"
                 )
             block = permissions_block(lines, index - 1, indent)
             if indent == 0:
@@ -109,11 +130,19 @@ def validate_workflow(path: Path) -> list[str]:
                         f"{rel_path}:{index}: top-level permissions must include "
                         "contents: read"
                     )
+            allowed_writes = (
+                ALLOWED_JOB_WRITE_PERMISSIONS.get((path.name, current_job), frozenset())
+                if in_jobs and job_indent is not None and indent > job_indent and current_job
+                else frozenset()
+            )
             for permission, value in block.items():
-                if value not in {"read", "none"}:
-                    errors.append(
-                        f"{rel_path}:{index}: {permission}: {value} is not read-only"
-                    )
+                if value in {"read", "none"}:
+                    continue
+                if value == "write" and permission in allowed_writes:
+                    continue
+                errors.append(
+                    f"{rel_path}:{index}: {permission}: {value} is not allowed"
+                )
 
     if not has_top_level_permissions:
         errors.append(f"{rel_path}: top-level permissions block is required")

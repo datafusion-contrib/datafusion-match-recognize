@@ -6,12 +6,21 @@ through the protected [Release workflow](../../.github/workflows/release.yml).
 ## Preconditions
 
 GitHub Actions must be able to start jobs. Review branch protection and required
-checks when enabling hosted CI for the public repository. Configure
-`crates-io-release` with release-ref restrictions, approval rules supported by the repository's GitHub
-plan, and its `CRATES_IO_TOKEN` secret before publishing. Referencing an
-environment in YAML does not configure its protections. The publish step reads
-that environment secret as Cargo's `CARGO_REGISTRY_TOKEN`. It is not a
-repository-level release setting.
+checks when enabling hosted CI for the public repository. Configure the
+`crates-io-release` environment with release-ref restrictions and approval rules
+supported by the repository's GitHub plan before publishing. Referencing an
+environment in YAML does not configure its protections.
+
+Publication authenticates via crates.io Trusted Publishing (OIDC): the `publish`
+job requests job-scoped `id-token: write`, exchanges the GitHub OIDC token
+through `rust-lang/crates-io-auth-action`, and passes the short-lived registry
+token to Cargo as `CARGO_REGISTRY_TOKEN`. Configure Trusted Publishing on every
+publishable crate in crates.io for repository
+`datafusion-contrib/datafusion-match-recognize`, workflow `release.yml`, and
+environment `crates-io-release`. Crates.io only accepts Trusted Publishing
+entries for crates that already exist, so introducing a brand-new publishable
+workspace crate requires a one-time initial publish with a scoped API token
+before registering that crate for Trusted Publishing.
 
 The release commit must already contain:
 

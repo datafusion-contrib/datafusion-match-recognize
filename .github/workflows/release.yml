@@ -177,6 +177,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    permissions:
+      contents: read
+      id-token: write
     concurrency:
       group: crates-io-publication
       cancel-in-progress: false
@@ -207,10 +210,14 @@ jobs:
         sudo apt-get install --no-install-recommends \
           -y protobuf-compiler libprotobuf-dev
 
+    - name: Authenticate with crates.io
+      id: auth
+      uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
     - name: Publish workspace packages
       id: publish
       env:
-        CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         PUBLISH_PACKAGES: ${{ inputs.publish_packages }}
       run: |
         set -f
@@ -237,6 +244,6 @@ jobs:
       env:
         CI_TITLE: Crate publication
         CI_JOB_STATUS: ${{ job.status }}
-        CI_SCOPE: 'Native Cargo publication after the release candidate and configured release environment.'
-        CI_STEPS_JSON: ${{ toJSON(steps) }}
+        CI_SCOPE: 'Native Cargo publication via crates.io Trusted Publishing after the release candidate and configured release environment.'
+        CI_STEPS_JSON: '{"tool-versions":{"outcome":"${{ steps.tool-versions.outcome }}"},"auth":{"outcome":"${{ steps.auth.outcome }}"},"publish":{"outcome":"${{ steps.publish.outcome }}"}}'
         CI_LOG_DIR: target/publication-ci
