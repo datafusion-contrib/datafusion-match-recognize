@@ -57,7 +57,16 @@ def publishable_names(packages: list[dict]) -> list[str]:
     return selected
 
 
-def crate_is_published(name: str) -> bool:
+def parse_semver(version: str) -> tuple[int, int, int, str]:
+    core = version.split("+", 1)[0]
+    base, _, pre = core.partition("-")
+    parts = base.split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        raise RuntimeError(f"unsupported SemVer version: {version!r}")
+    return (int(parts[0]), int(parts[1]), int(parts[2]), pre)
+
+
+def published_versions(name: str) -> list[dict] | None:
     import urllib.error
     import urllib.parse
     import urllib.request
@@ -71,7 +80,7 @@ def crate_is_published(name: str) -> bool:
             data = json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 404:
-            return False
+            return None
         raise RuntimeError(
             f"crates.io lookup failed for {name}: HTTP {error.code}"
         ) from error
@@ -85,15 +94,47 @@ def crate_is_published(name: str) -> bool:
         or crate.get("id") != name
         or not isinstance(versions, list)
         or not versions
+        or not all(
+            isinstance(version, dict) and isinstance(version.get("num"), str)
+            for version in versions
+        )
     ):
         raise RuntimeError(f"crates.io returned malformed metadata for {name}")
-    return True
+    return versions
+
+
+def has_semver_baseline(name: str, current_version: str) -> bool:
+    versions = published_versions(name)
+    if versions is None:
+        return False
+    cur_major, cur_minor, cur_patch, cur_pre = parse_semver(current_version)
+    cur_core = (cur_major, cur_minor, cur_patch)
+    for entry in versions:
+        if entry.get("yanked", False):
+            continue
+        ver_major, ver_minor, ver_patch, ver_pre = parse_semver(entry["num"])
+        ver_core = (ver_major, ver_minor, ver_patch)
+        # Match cargo-semver-checks: ignore prereleases for stable releases.
+        if ver_pre and not cur_pre:
+            continue
+        if ver_core < cur_core or (ver_core == cur_core and (not ver_pre or cur_pre)):
+            return True
+    return False
 
 
 def semver_check(packages: list[dict], cargo_args: list[str]) -> None:
-    for name in publishable_names(packages):
-        if not crate_is_published(name):
-            print(f"Skipping unpublished crate: {name}", file=sys.stderr)
+    selected = sorted(publishable(packages), key=lambda package: package["name"])
+    if not selected:
+        raise SystemExit("publishable workspace package inventory is empty")
+    for package in selected:
+        name = package["name"]
+        version = package["version"]
+        if not has_semver_baseline(name, version):
+            print(
+                f"Skipping SemVer check for {name}@{version}: "
+                "no published non-yanked baseline <= current version",
+                file=sys.stderr,
+            )
             continue
         subprocess.run(
             [
