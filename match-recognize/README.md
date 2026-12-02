@@ -1,5 +1,10 @@
 # `datafusion-match-recognize`
 
+[![CI][ci-badge]][ci-workflow]
+[![Crates.io][crates-io-badge]][crates-io]
+[![docs.rs][docs-rs-badge]][docs-rs]
+[![License: Apache-2.0][license-badge]][license]
+
 This crate implements and installs SQL `MATCH_RECOGNIZE` in Apache DataFusion.
 Most applications need only its session installer and `MatchRecognizeConfig`.
 `datafusion-hash-grouped-order` is published separately as a reusable physical
@@ -138,6 +143,13 @@ defines feature identifiers, payload versions, validation, and lower-level APIs.
 Licensed under the Apache License, Version 2.0. See [LICENSE][license] and
 [NOTICE][notice].
 
+[ci-badge]: https://github.com/datafusion-contrib/datafusion-match-recognize/actions/workflows/ci.yml/badge.svg
+[ci-workflow]: https://github.com/datafusion-contrib/datafusion-match-recognize/actions/workflows/ci.yml
+[crates-io-badge]: https://img.shields.io/crates/v/datafusion-match-recognize.svg
+[crates-io]: https://crates.io/crates/datafusion-match-recognize
+[docs-rs-badge]: https://img.shields.io/docsrs/datafusion-match-recognize
+[docs-rs]: https://docs.rs/datafusion-match-recognize
+[license-badge]: https://img.shields.io/crates/l/datafusion-match-recognize.svg
 [crate-source]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/src/lib.rs
 [planning-source]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/src/planning/mod.rs
 [substrait-source]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/src/substrait/mod.rs
