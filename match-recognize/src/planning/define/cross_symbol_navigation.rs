@@ -30,8 +30,8 @@ use datafusion::logical_expr::{
     Expr, ExprSchemable, LogicalPlan, SortExpr, WindowFrame, WindowFrameBound,
     WindowFrameUnits, lit,
 };
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion_hash_grouped_order::gather::contains_dictionary;
-use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
 use crate::planning::NamedExpr;
 use crate::planning::define::StaticAnalysis;
@@ -197,12 +197,12 @@ fn eligible_cross_symbol_navigation(
     };
     let (function, frame) = if prev {
         (
-            datafusion_functions_window::lead_lag::lag_udwf(),
+            datafusion::functions_window::lead_lag::lag_udwf(),
             causal_window_frame(),
         )
     } else {
         (
-            datafusion_functions_window::lead_lag::lead_udwf(),
+            datafusion::functions_window::lead_lag::lead_udwf(),
             WindowFrame::new_bounds(
                 WindowFrameUnits::Rows,
                 WindowFrameBound::CurrentRow,
@@ -826,7 +826,7 @@ mod tests {
         };
         for (value, candidate) in [
             (
-                datafusion_functions::core::coalesce().call(vec![col("i"), col("f")]),
+                datafusion::functions::core::coalesce().call(vec![col("i"), col("f")]),
                 false,
             ),
             (case(col("i").gt(lit(0_i64)), col("f")), false),
@@ -888,7 +888,7 @@ mod tests {
             }
         }
         for value in [
-            datafusion_functions::core::coalesce().call(vec![col("i"), col("items")]),
+            datafusion::functions::core::coalesce().call(vec![col("i"), col("items")]),
             case(col("i").gt(lit(0_i64)), col("items")),
         ] {
             assert!(
@@ -973,7 +973,7 @@ mod tests {
                     assert_eq!(
                         window.fun,
                         WindowFunctionDefinition::WindowUDF(
-                            datafusion_functions_window::lead_lag::lag_udwf()
+                            datafusion::functions_window::lead_lag::lag_udwf()
                         )
                     );
                     assert_eq!(window.params.args[1], lit(1_u64));
@@ -1382,7 +1382,7 @@ mod tests {
             assert_eq!(
                 window.fun,
                 WindowFunctionDefinition::WindowUDF(
-                    datafusion_functions_window::lead_lag::lead_udwf()
+                    datafusion::functions_window::lead_lag::lead_udwf()
                 )
             );
             assert_eq!(

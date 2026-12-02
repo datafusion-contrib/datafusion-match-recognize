@@ -19,7 +19,7 @@ use super::{LaneScanProgram, SymbolFacts, path::LanePathRun};
 use crate::core::{AbsoluteRow, PhysicalRowCount, SymbolId};
 use crate::execution::matching::ResolvedAfterMatchSkip;
 use crate::execution::matching::graph::ordered_transitions::OrderedTransitionEdge;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 mod captures;
 pub(crate) use captures::{ClassifierDemand, SymbolCaptures};
@@ -71,7 +71,7 @@ impl<'a> CompactSelection<'a> {
                 .and_then(|run| run.first_row().checked_add(run.steps()))
                 != end.checked_add(PhysicalRowCount::new(1))
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE compact selected runs disagree with the selected extent"
             );
         }
@@ -149,7 +149,7 @@ impl<'a> CompactSelection<'a> {
     }
 
     pub(crate) fn history(&self) -> Result<&LaneSelectedRuns<'a>> {
-        self.runs.as_ref().ok_or_else(|| datafusion_common::internal_datafusion_err!(
+        self.runs.as_ref().ok_or_else(|| datafusion::common::internal_datafusion_err!(
             "MATCH_RECOGNIZE selected output requires an unretained classifier history"
         ))
     }

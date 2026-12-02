@@ -41,8 +41,8 @@ use crate::execution::matching::{
 };
 use crate::nfa::CompiledAutomaton;
 use crate::planning::{ManagedAggregateBackendSet, SymbolRelationships};
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 #[cfg(test)]
 pub(crate) use crate::execution::matching::graph::start_guard::StartCondition;
@@ -831,7 +831,7 @@ impl ExecutablePatternVariant {
         reservation: MemoryReservation,
     ) -> Result<Arc<Self>> {
         let variant = Arc::get_mut(&mut self).ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "runtime variant was shared before retained memory admission"
             )
         })?;

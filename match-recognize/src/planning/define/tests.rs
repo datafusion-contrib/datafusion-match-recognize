@@ -132,9 +132,9 @@ fn admission_uses_normalized_dependencies_and_not_syntax() -> Result<()> {
 
 #[test]
 fn input_windows_in_define_require_scalar_role() -> Result<()> {
+    use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion::logical_expr::WindowFunctionDefinition;
     use datafusion::logical_expr::expr::WindowFunction;
-    use datafusion_functions_aggregate::sum::sum_udaf;
 
     let window =
         BoundMatchExpr::InputExpr(Expr::WindowFunction(Box::new(WindowFunction::new(
@@ -551,9 +551,11 @@ fn low_level_static_tag_rejects_raw_navigation_windows() -> Result<()> {
     use crate::functions::udwf::{
         mr_first_udwf, mr_last_udwf, mr_next_udwf, mr_prev_udwf,
     };
+    use datafusion::functions_aggregate::first_last::{
+        first_value_udaf, last_value_udaf,
+    };
     use datafusion::functions_window::lead_lag::lag_udwf;
     use datafusion::logical_expr::{WindowFunctionDefinition, expr::WindowFunction};
-    use datafusion_functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
 
     let patterns = BTreeSet::from(["A".into()]);
     let generated = BTreeSet::new();
@@ -633,11 +635,11 @@ fn raw_metadata_placeholders_require_structured_source_but_same_named_udfs_are_s
     use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
     use std::sync::Arc;
     struct ScalarContext {
-        options: datafusion_common::config::ConfigOptions,
+        options: datafusion::common::config::ConfigOptions,
         function: Arc<datafusion::logical_expr::ScalarUDF>,
     }
     impl MatchRecognizePlanningContext for ScalarContext {
-        fn options(&self) -> &datafusion_common::config::ConfigOptions {
+        fn options(&self) -> &datafusion::common::config::ConfigOptions {
             &self.options
         }
         fn scalar_udf(

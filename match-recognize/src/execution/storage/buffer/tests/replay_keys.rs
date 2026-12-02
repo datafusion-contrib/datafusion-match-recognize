@@ -21,8 +21,8 @@ use datafusion::arrow::array::{
     DictionaryArray, Int16Array, RunArray, StringViewArray, UInt8Array,
 };
 use datafusion::arrow::datatypes::{Int16Type, UInt8Type};
-use datafusion_common::ScalarValue;
-use datafusion_physical_expr::expressions::Literal;
+use datafusion::common::ScalarValue;
+use datafusion::physical_expr::expressions::Literal;
 
 #[tokio::test]
 async fn replay_keys_retain_admitted_payload_and_release_on_pool_denial() -> Result<()> {

@@ -23,16 +23,16 @@ use std::time::{Duration, Instant};
 use crate::execution::matching::PartitionKey;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::Result;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_execution::RecordBatchStream;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::execution::RecordBatchStream;
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::physical_plan::coop::cooperative;
+use datafusion::physical_plan::metrics::Time;
 use datafusion_hash_grouped_order::{
     GroupedBatch, PartitionRange, SendableGroupedBatchStream,
 };
-use datafusion_physical_plan::SendableRecordBatchStream;
-use datafusion_physical_plan::coop::cooperative;
-use datafusion_physical_plan::metrics::Time;
 use futures::stream::try_unfold;
 use futures::stream::{FusedStream, Stream};
 
@@ -132,7 +132,7 @@ impl UpstreamInput {
                 let mut cursor = offset;
                 while cursor < end {
                     let range = grouped.partition_ranges.get(range_index).ok_or_else(||
-                        datafusion_common::internal_datafusion_err!("MATCH_RECOGNIZE grouped ranges do not cover their input batch"))?;
+                        datafusion::common::internal_datafusion_err!("MATCH_RECOGNIZE grouped ranges do not cover their input batch"))?;
                     let expected_start = if range_index == 0 {
                         0
                     } else {
@@ -142,7 +142,7 @@ impl UpstreamInput {
                         || range.end <= cursor
                         || range.end > batch.num_rows()
                     {
-                        return datafusion_common::internal_err!(
+                        return datafusion::common::internal_err!(
                             "MATCH_RECOGNIZE invalid grouped partition coverage"
                         );
                     }
@@ -166,7 +166,7 @@ impl UpstreamInput {
                 if end == batch.num_rows()
                     && range_index != grouped.partition_ranges.len()
                 {
-                    return datafusion_common::internal_err!(
+                    return datafusion::common::internal_err!(
                         "MATCH_RECOGNIZE invalid grouped partition coverage"
                     );
                 }
@@ -238,7 +238,7 @@ impl UpstreamInput {
             return Poll::Ready(self.next_chunk().map(Some));
         }
         let stream = self.stream.as_mut().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE requested input after end of stream"
             )
         })?;
@@ -469,7 +469,7 @@ pub(crate) fn drain_empty_stream(
                 let rows = batch.num_rows();
                 let mut charged_rows = 0usize;
                 if rows == 0 && ranges.as_ref().is_some_and(|r| !r.is_empty()) {
-                    return datafusion_common::internal_err!(
+                    return datafusion::common::internal_err!(
                         "MATCH_RECOGNIZE empty grouped batch contains partition ranges"
                     );
                 }
@@ -485,12 +485,12 @@ pub(crate) fn drain_empty_stream(
                                 || range.end <= range.start
                                 || range.end > rows
                             {
-                                return datafusion_common::internal_err!(
+                                return datafusion::common::internal_err!(
                                     "MATCH_RECOGNIZE grouped batch partition ranges do not cover 0..{rows}"
                                 );
                             }
                             if !range.is_complete && idx + 1 != ranges.len() {
-                                return datafusion_common::internal_err!(
+                                return datafusion::common::internal_err!(
                                     "MATCH_RECOGNIZE incomplete grouped partition is not the final range"
                                 );
                             }
@@ -514,7 +514,7 @@ pub(crate) fn drain_empty_stream(
                             }
                         }
                         if cursor != rows {
-                            return datafusion_common::internal_err!(
+                            return datafusion::common::internal_err!(
                                 "MATCH_RECOGNIZE grouped batch partition ranges do not cover 0..{rows}"
                             );
                         }
@@ -535,7 +535,7 @@ pub(crate) fn drain_empty_stream(
                 }
             }
             if open_group {
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE grouped input ended inside an incomplete partition"
                 );
             }
@@ -618,8 +618,8 @@ mod drain_tests {
     use super::*;
     use crate::execution::common::work::WorkGovernor;
     use datafusion::arrow::array::Int64Array;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion_hash_grouped_order::GroupedBatchStream;
-    use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
     use std::num::NonZeroUsize;
 
     struct GroupedInput {

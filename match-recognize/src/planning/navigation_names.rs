@@ -38,8 +38,10 @@ impl NavigationFunctionFamily {
 
     pub(crate) fn internal_udaf(self) -> Arc<AggregateUDF> {
         match self {
-            Self::First => datafusion_functions_aggregate::first_last::first_value_udaf(),
-            Self::Last => datafusion_functions_aggregate::first_last::last_value_udaf(),
+            Self::First => {
+                datafusion::functions_aggregate::first_last::first_value_udaf()
+            }
+            Self::Last => datafusion::functions_aggregate::first_last::last_value_udaf(),
             Self::Prev => crate::functions::udaf::mr_prev_udaf(),
             Self::Next => crate::functions::udaf::mr_next_udaf(),
         }
@@ -60,11 +62,11 @@ impl NavigationFunctionFamily {
         use crate::functions::udaf;
 
         let same = |known: Arc<AggregateUDF>| source == known.as_ref();
-        if same(datafusion_functions_aggregate::first_last::first_value_udaf())
+        if same(datafusion::functions_aggregate::first_last::first_value_udaf())
             || same(udaf::mr_first_offset_udaf())
         {
             Some(Self::First)
-        } else if same(datafusion_functions_aggregate::first_last::last_value_udaf())
+        } else if same(datafusion::functions_aggregate::first_last::last_value_udaf())
             || same(udaf::mr_last_offset_udaf())
         {
             Some(Self::Last)

@@ -574,6 +574,7 @@ mod tests {
     use crate::core::MatchMetadataColumn;
     use crate::planning::expressions::test_support::with_same_name_custom_aggregate;
     use datafusion::arrow::datatypes::DataType;
+    use datafusion::common::ScalarValue;
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::logical_expr::expr::{
         NullTreatment, WindowFunction, WindowFunctionDefinition, WindowFunctionParams,
@@ -581,7 +582,6 @@ mod tests {
     use datafusion::logical_expr::{
         AggregateUDF, SortExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, col,
     };
-    use datafusion_common::ScalarValue;
 
     fn make_count_window_expr(
         distinct: bool,
@@ -795,7 +795,7 @@ mod tests {
             WindowFunctionDefinition::WindowUDF(crate::functions::udwf::mr_first_udwf());
 
         let native = WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::first_last::first_value_udaf(),
+            datafusion::functions_aggregate::first_last::first_value_udaf(),
         );
         for (function, args, symbol, expected) in [
             (&package, args.clone(), Some("A"), Some(vec![col("x")])),
@@ -830,7 +830,7 @@ mod tests {
             unreachable!();
         };
         window.fun = WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::first_last::first_value_udaf(),
+            datafusion::functions_aggregate::first_last::first_value_udaf(),
         );
         window.params.args = vec![col("x"), int_lit(1)];
         window.params.filter = None;
@@ -1188,7 +1188,7 @@ mod tests {
 
     #[test]
     fn multi_key_sequence_ordering_stays_deferred_for_values_and_classifier_navigation() {
-        let first_value = datafusion_functions_aggregate::first_last::first_value_udaf();
+        let first_value = datafusion::functions_aggregate::first_last::first_value_udaf();
         let seq_asc = SortExpr::new(
             col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
             true,
@@ -1237,10 +1237,10 @@ mod tests {
     #[test]
     fn non_scalar_order_by_keeps_window_calls_unextracted() {
         use crate::functions::udwf::mr_first_udwf;
+        use datafusion::functions_aggregate::first_last::first_value_udaf;
         use datafusion::functions_aggregate::sum::sum_udaf;
+        use datafusion::functions_window::lead_lag::lag_udwf;
         use datafusion::logical_expr::lit;
-        use datafusion_functions_aggregate::first_last::first_value_udaf;
-        use datafusion_functions_window::lead_lag::lag_udwf;
 
         let static_lag = lag_udwf().call(vec![col("y"), lit(1_u64), lit(0_i64)]);
         let Expr::WindowFunction(mut first_window) =

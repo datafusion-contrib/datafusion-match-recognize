@@ -46,19 +46,19 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, TimeUnit};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{Result, ScalarValue, exec_err};
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{Partitioning, PhysicalExpr, RangePartitioning};
+use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::{ExecutionPlan, SplitPoint};
 use datafusion::prelude::SessionConfig;
-use datafusion_common::{Result, ScalarValue, exec_err};
-use datafusion_execution::TaskContext;
 use datafusion_hash_grouped_order::{
     BooleanColumnsMaskFilter, GroupEmitOrder, HashGroupedOrderConfig,
     HashGroupedOrderExec, InputOrderHint, PartitionMaskExtractor,
 };
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::{Partitioning, PhysicalExpr, RangePartitioning};
-use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion_physical_plan::repartition::RepartitionExec;
-use datafusion_physical_plan::sorts::sort::SortExec;
-use datafusion_physical_plan::{ExecutionPlan, SplitPoint};
 use futures::StreamExt;
 
 #[derive(Debug, Clone)]

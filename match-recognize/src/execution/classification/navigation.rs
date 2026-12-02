@@ -33,9 +33,9 @@ use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use compare::{apply, apply_navigation_group};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{Result, ScalarValue};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::logical_expr::Operator;
-use datafusion_common::{Result, ScalarValue};
-use datafusion_execution::memory_pool::MemoryReservation;
 use formula::{
     FormulaBank, FormulaPlan, NeighborThresholds, PendingNeighborLiterals, add_group,
     compare_flags, push_pending_neighbor_literal,

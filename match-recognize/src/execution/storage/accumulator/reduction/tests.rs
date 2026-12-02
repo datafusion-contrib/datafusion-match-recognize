@@ -21,7 +21,7 @@ use crate::execution::matching::{
 };
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::Int64Type;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
 fn mixed_plan(
     f: &NamedAccumulatorHarness,

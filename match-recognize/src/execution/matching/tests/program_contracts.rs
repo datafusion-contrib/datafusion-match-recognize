@@ -42,7 +42,7 @@ fn build_output_contract_program(
     compiled: Arc<CompiledAutomaton>,
     output: RowOutputHarness,
     after_match_skip: ResolvedAfterMatchSkip,
-) -> datafusion_common::Result<ExecutableMatchProgram> {
+) -> datafusion::common::Result<ExecutableMatchProgram> {
     let symbol_columns =
         test_symbol_columns(compiled.as_ref(), &[], input_schema.as_ref(), &[])?;
     let mut input = test_executable_input(
@@ -77,7 +77,7 @@ fn program_construction_preserves_dense_symbols_and_rejects_missing_register_own
                     a,
                     SymbolEvalMode::Incremental,
                     Some(Arc::new(
-                        datafusion_physical_expr::expressions::Literal::new(
+                        datafusion::physical_expr::expressions::Literal::new(
                             datafusion::scalar::ScalarValue::Boolean(Some(true)),
                         ),
                     )),
@@ -171,7 +171,7 @@ fn single_symbol_node(
     input: LogicalPlan,
     symbol: LogicalSymbolInput,
     static_extractions: Vec<StaticExtractionInput>,
-) -> datafusion_common::Result<MatchRecognize> {
+) -> datafusion::common::Result<MatchRecognize> {
     MatchRecognize::try_new(
         input,
         LogicalMatchProgramInput {
@@ -194,8 +194,8 @@ fn single_symbol_node(
 }
 
 #[test]
-fn physical_binding_rejects_invalid_slots_and_types() -> datafusion_common::Result<()> {
-    use datafusion_common::DataFusionError;
+fn physical_binding_rejects_invalid_slots_and_types() -> datafusion::common::Result<()> {
+    use datafusion::common::DataFusionError;
 
     let input = LogicalPlanBuilder::empty(false)
         .project(vec![
@@ -300,7 +300,7 @@ fn physical_binding_rejects_invalid_slots_and_types() -> datafusion_common::Resu
     Ok(())
 }
 
-fn deferred_physical_plan(expr: Expr) -> datafusion_common::Result<LogicalPlan> {
+fn deferred_physical_plan(expr: Expr) -> datafusion::common::Result<LogicalPlan> {
     let input = LogicalPlanBuilder::empty(false)
         .project(vec![lit(1_i64).alias("a")])?
         .build()?;
@@ -312,12 +312,12 @@ fn deferred_physical_plan(expr: Expr) -> datafusion_common::Result<LogicalPlan> 
 }
 
 fn deferred_window(next_offset: Option<i64>) -> Expr {
+    use datafusion::common::ScalarValue::UInt64;
     use datafusion::logical_expr::WindowFrameBound::{CurrentRow, Preceding};
     use datafusion::logical_expr::expr::WindowFunction;
     use datafusion::logical_expr::{
         WindowFrame, WindowFrameUnits, WindowFunctionDefinition,
     };
-    use datafusion_common::ScalarValue::UInt64;
     let window = if let Some(offset) = next_offset {
         WindowFunction::new(
             WindowFunctionDefinition::AggregateUDF(crate::functions::udaf::mr_next_udaf()),
@@ -352,7 +352,7 @@ async fn physical_deferred_contract_preserves_errors_history_and_lookahead() {
         .unwrap_err();
     assert!(matches!(
         error.find_root(),
-        datafusion_common::DataFusionError::Plan(_)
+        datafusion::common::DataFusionError::Plan(_)
     ));
     let message = error.to_string();
     assert!(message.contains("LogicalSymbolId(0)"), "{message}");
@@ -460,7 +460,7 @@ fn executable_output_contract_preserves_classifier_order_and_resolves_emission()
             .try_build(input_schema.as_ref(), compiled.as_ref())
             .expect_err(detail);
         assert!(
-            matches!(&error, datafusion_common::DataFusionError::Internal(_)),
+            matches!(&error, datafusion::common::DataFusionError::Internal(_)),
             "{error}"
         );
         assert!(error.to_string().contains(detail), "{error}");

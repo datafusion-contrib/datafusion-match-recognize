@@ -274,7 +274,7 @@ impl CheckedChunkCase {
         path: &CheckedSelectedPath,
         cancel_after: usize,
     ) {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             MemoryConsumer, MemoryPool, UnboundedMemoryPool,
         };
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());

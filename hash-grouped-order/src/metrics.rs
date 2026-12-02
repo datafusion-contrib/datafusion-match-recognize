@@ -15,7 +15,7 @@
 
 //! Execution metrics for [`crate::HashGroupedOrderExec`].
 
-use datafusion_physical_plan::metrics::{
+use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, SpillMetrics, Time,
 };
 

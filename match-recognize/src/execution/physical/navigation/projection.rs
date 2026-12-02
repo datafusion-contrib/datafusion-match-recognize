@@ -15,17 +15,17 @@
 
 //! Safe composition of stacked `ProjectionExec` layers above a matcher input.
 
+use datafusion::common::plan_err;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::Operator;
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
-use datafusion_common::plan_err;
-use datafusion_physical_expr::expressions::{
+use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LambdaExpr,
     LambdaVariable, Literal, NotExpr,
 };
-use datafusion_physical_expr::projection::ProjectionExpr;
-use datafusion_physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_expr::projection::ProjectionExpr;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use std::sync::Arc;
 
 fn is_infallible_physical_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {

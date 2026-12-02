@@ -25,14 +25,14 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::cast::as_boolean_array;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::common::utils::proxy::VecAllocExt;
+use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::logical_expr::Accumulator;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_common::utils::proxy::VecAllocExt;
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_expr::Accumulator;
-use datafusion_physical_expr::utils::collect_columns;
-use datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays;
+use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr_common::utils::evaluate_expressions_to_arrays;
 
 use crate::core::SymbolId;
 use crate::execution::common::coordinates::absolute_row_to_usize;
@@ -525,7 +525,7 @@ impl CandidateHistory {
             .get(check.symbol.index())
             .and_then(Option::as_ref)
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "candidate predicate slot {} is outside its program",
                     check.symbol
                 )
@@ -543,14 +543,14 @@ impl CandidateHistory {
                     )?;
                 }
                 let node = arena.get(check.node as usize).ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "candidate node outside its arena"
                     )
                 })?;
                 let after = absolute_row_to_usize(node.step.row, "candidate lookahead")?
                     .checked_add(1)
                     .ok_or_else(|| {
-                        datafusion_common::internal_datafusion_err!(
+                        datafusion::common::internal_datafusion_err!(
                             "candidate row overflow"
                         )
                     })?;
@@ -604,7 +604,7 @@ impl CandidateHistory {
                         }
                     }
                     let node = arena.get(index as usize).ok_or_else(|| {
-                        datafusion_common::internal_datafusion_err!(
+                        datafusion::common::internal_datafusion_err!(
                             "candidate ancestor outside its arena"
                         )
                     })?;

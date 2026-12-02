@@ -31,7 +31,7 @@ use datafusion::arrow::datatypes::{
     ArrowPrimitiveType, Field, Int8Type, Int16Type, Schema, TimeUnit,
 };
 use datafusion::arrow::error::ArrowError;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
 fn view_dictionary(start: usize, count: usize, keys: Vec<Option<i8>>) -> ArrayRef {
     use datafusion::arrow::array::{DictionaryArray, Int8Array};
@@ -537,7 +537,7 @@ fn single_buffer_owner_with_bufferless_null_array_shares_buffers_zero_copy() -> 
 #[test]
 fn multi_owner_repeated_rows_hit_copy_limit_and_share_buffers_without_amplification()
 -> Result<()> {
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -607,7 +607,7 @@ fn multi_owner_repeated_rows_hit_copy_limit_and_share_buffers_without_amplificat
 
 #[test]
 fn byte_view_gather_respects_spillable_fair_pool_headroom() -> Result<()> {
-    use datafusion_execution::memory_pool::FairSpillPool;
+    use datafusion::execution::memory_pool::FairSpillPool;
 
     let input = StringViewArray::from(vec!["b", "a"]);
     let arrays = [&input as &dyn Array];

@@ -49,7 +49,7 @@ impl BoundPredicate {
         cells: &[BoundStateCell],
         rows: &ResolvedRowBindings,
         plan: &DirectPredicatePlan,
-    ) -> datafusion_common::Result<Self> {
+    ) -> datafusion::common::Result<Self> {
         let packed = layout
             .navigation_layout()
             .map(super::super::types::PackedNavigationLayout::try_new)
@@ -61,11 +61,11 @@ impl BoundPredicate {
                 resolve_unique_column(schema, name, "predicate source")
                     .map(|(col, _)| col)
             })
-            .collect::<datafusion_common::Result<Vec<_>>>()?;
-        let bind = |source: &VmSourceRef| -> datafusion_common::Result<Source> {
+            .collect::<datafusion::common::Result<Vec<_>>>()?;
+        let bind = |source: &VmSourceRef| -> datafusion::common::Result<Source> {
             let column = |column: ResolvedInputColumn,
                           ty: VmType|
-             -> datafusion_common::Result<Source> {
+             -> datafusion::common::Result<Source> {
                 validate_typed_column(schema, column, ty, "predicate source")?;
                 Ok(Source::Column(column.index(), ty.scalar))
             };
@@ -272,7 +272,7 @@ fn resolve_unique_column<'a>(
     schema: &'a Schema,
     name: &str,
     context: &str,
-) -> datafusion_common::Result<(ResolvedInputColumn, &'a DataType)> {
+) -> datafusion::common::Result<(ResolvedInputColumn, &'a DataType)> {
     let exact_matches = schema
         .fields()
         .iter()
@@ -316,7 +316,7 @@ pub(crate) fn validate_typed_column(
     column: ResolvedInputColumn,
     expected: VmType,
     context: &str,
-) -> datafusion_common::Result<()> {
+) -> datafusion::common::Result<()> {
     let field = schema.field(column.index());
     let actual = crate::planning::predicate::vm_type_from_data_type(
         field.data_type(),
@@ -340,7 +340,7 @@ fn validate_vm_type_compatibility(
     actual: VmType,
     declared: VmType,
     source: &str,
-) -> datafusion_common::Result<()> {
+) -> datafusion::common::Result<()> {
     if actual.scalar != declared.scalar {
         return Err(invalid_binding(format!(
             "{source} has VM type {:?}, but the predicate declares {:?}",
@@ -353,8 +353,8 @@ fn validate_vm_type_compatibility(
     Ok(())
 }
 
-pub(crate) fn invalid_binding(reason: String) -> datafusion_common::DataFusionError {
-    datafusion_common::DataFusionError::Internal(format!(
+pub(crate) fn invalid_binding(reason: String) -> datafusion::common::DataFusionError {
+    datafusion::common::DataFusionError::Internal(format!(
         "MATCH_RECOGNIZE invalid typed predicate binding: {reason}"
     ))
 }

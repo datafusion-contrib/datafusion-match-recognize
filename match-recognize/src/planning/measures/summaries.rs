@@ -19,7 +19,7 @@ use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::logical_expr::utils::{find_aggregate_exprs, find_window_exprs};
 use datafusion::logical_expr::{Expr, ExprSchemable, col};
-use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use std::collections::{HashMap, HashSet};
 
 use crate::core::MatchSummaryField;

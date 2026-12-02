@@ -16,7 +16,7 @@
 use crate::execution::matching::graph::fallible_vec::{filled, reserved};
 use crate::execution::matching::graph::ordered_transitions::OrderedTransitionTable;
 use crate::nfa::CompiledAutomaton;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 use super::LaneRejection;
 

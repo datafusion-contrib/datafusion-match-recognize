@@ -24,7 +24,7 @@ fn direct_winners_share_a_batch_with_a_resumable_boundary_winner() -> Result<()>
 fn check_direct_winners_across_flush(passthrough: bool) -> Result<()> {
     use crate::config::YieldPolicy;
     use crate::execution::common::work::WorkGovernor;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -583,7 +583,7 @@ fn compact_overlapping_winners_preserve_rows_on_both_sides_of_flush() {
 
 #[test]
 fn compact_publication_cancellation_and_pool_denial_keep_output_private() {
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     let (test_case, scan) = compact_cycle_harness(20, 0);
@@ -939,7 +939,7 @@ fn u32_max_is_a_valid_input_row() {
 
 #[test]
 fn invalid_gather_does_not_consume_pending_output() {
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
 

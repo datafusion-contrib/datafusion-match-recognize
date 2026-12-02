@@ -28,7 +28,7 @@ use std::fmt::Debug;
 
 use datafusion::arrow::array::{Array, BooleanArray, UInt64Array};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{Result, internal_err, plan_err};
+use datafusion::common::{Result, internal_err, plan_err};
 
 /// Accumulates a 64-bit presence bitmask per logical partition during Pass 1
 /// hash-grouping. A partition survives if and only if

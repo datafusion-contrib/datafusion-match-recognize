@@ -17,7 +17,7 @@ use super::*;
 use crate::core::MatchSummaryField;
 use datafusion::arrow::array::{Decimal128Array, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::Field;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
 fn binding(op: Op, input: DataType, output: DataType) -> ExecutableDirectCountSummary {
     ExecutableDirectCountSummary::new_reduction(
@@ -104,7 +104,7 @@ fn selected_reduction_wraps_and_preserves_typed_empty_values() -> Result<()> {
 
 #[test]
 fn selected_float_reduction_matches_grouped_raw_bits_across_spans() -> Result<()> {
-    use datafusion_functions_aggregate::{
+    use datafusion::functions_aggregate::{
         average::avg_udaf,
         min_max::{max_udaf, min_udaf},
         sum::sum_udaf,
@@ -222,7 +222,7 @@ fn selected_float_single_nan_or_infinity_needs_no_group_scratch() -> Result<()> 
             std::iter::once(first).chain(std::iter::repeat_n(1.0, 1024)),
         ));
         let field = Arc::new(Field::new("v", DataType::Float64, true));
-        let udf = datafusion_functions_aggregate::sum::sum_udaf();
+        let udf = datafusion::functions_aggregate::sum::sum_udaf();
         let mut reference = udf.create_groups_accumulator(AccumulatorArgs {
             return_field: field.clone(),
             schema: &Schema::empty(),

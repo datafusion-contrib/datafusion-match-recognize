@@ -35,11 +35,11 @@ use crate::planning::{
     AccumulatorInputMode, ManagedAggregateBackend, RoutedPredicate, SymbolRelationships,
 };
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::logical_expr::expr::AggregateFunction;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion_physical_expr_common::physical_expr::is_volatile;
 
 use crate::execution::deferred::DeferredEvaluatorFactory;
 use crate::execution::deferred::DeferredHistoryProjection;
@@ -662,7 +662,7 @@ impl AggregateProgram {
         let has_volatile_inputs = input_expressions.iter().any(is_volatile);
         let classifier_col = crate::core::MatchMetadataColumn::Classifier.as_ref();
         let expr_reads_classifier = |expr: &Arc<dyn PhysicalExpr>| {
-            datafusion_physical_expr::utils::collect_columns(expr)
+            datafusion::physical_expr::utils::collect_columns(expr)
                 .iter()
                 .any(|column| column.name() == classifier_col)
         };
@@ -758,7 +758,7 @@ mod aggregate_program_contract_tests {
     use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::expressions::Column;
-    use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+    use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
     #[test]
     fn physical_expression_roots_include_aggregate_arguments_and_ordering() {
@@ -878,8 +878,8 @@ impl ExecutableMatchProgramInput {
 
 #[cfg(test)]
 mod guard_tests {
+    use datafusion::common::Result;
     use datafusion::physical_expr::PhysicalExpr;
-    use datafusion_common::Result;
     use std::sync::Arc;
     type Truth = Option<bool>;
     const T: Truth = Some(true);
@@ -892,8 +892,8 @@ mod guard_tests {
         guard.evaluate_local(local)
     }
     use crate::execution::matching::program::contracts::PhysicalHybridGuardExpr as Guard;
+    use datafusion::common::ScalarValue;
     use datafusion::physical_plan::expressions::Literal;
-    use datafusion_common::ScalarValue;
 
     fn guard(value: Truth) -> Guard {
         match value {

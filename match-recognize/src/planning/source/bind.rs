@@ -17,10 +17,10 @@ use std::collections::BTreeMap;
 
 use crate::core::{AfterMatchSkip, MatchRecognizeOutputContract, Pattern, Symbol};
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::logical_expr::Expr;
-use datafusion_common::{
+use datafusion::common::{
     Column, DFSchema, Result, ScalarValue, TableReference, plan_err,
 };
+use datafusion::logical_expr::Expr;
 
 use super::capabilities::MatchRecognizePlanningCapabilities;
 use super::expr::{BoundMatchExpr, MatchPatternFieldRef};
@@ -57,7 +57,7 @@ impl CanonicalSymbolMap {
         reject_reserved_identifier(context, &symbol)?;
         let key = symbol_key(&symbol);
         self.by_key.get(&key).cloned().ok_or_else(|| {
-            datafusion_common::DataFusionError::Plan(format!(
+            datafusion::common::DataFusionError::Plan(format!(
                 "MATCH_RECOGNIZE source {context} '{symbol}' references an unknown pattern symbol"
             ))
         })
@@ -76,7 +76,7 @@ pub(crate) fn canonicalize_bound_match_spec(
     let mut canonical = CanonicalBoundMatchSpec::new(spec);
     let spec = canonical.as_spec_mut();
     spec.validate()
-        .map_err(|err| datafusion_common::DataFusionError::Plan(err.to_string()))?;
+        .map_err(|err| datafusion::common::DataFusionError::Plan(err.to_string()))?;
     capabilities.validate_for_spec(spec)?;
     crate::planning::type_validation::validate_schema(input_schema)?;
     validate_input_schema_identifiers(input_schema)?;

@@ -116,8 +116,8 @@ fn deferred_aggregate_is_infallible(
     {
         return *result_type == DataType::Boolean;
     }
-    if udaf == datafusion_functions_aggregate::first_last::first_value_udaf().as_ref()
-        || udaf == datafusion_functions_aggregate::first_last::last_value_udaf().as_ref()
+    if udaf == datafusion::functions_aggregate::first_last::first_value_udaf().as_ref()
+        || udaf == datafusion::functions_aggregate::first_last::last_value_udaf().as_ref()
     {
         return arg_fields[0].data_type() == result_type
             && scalar_value_type_is_safe(result_type)
@@ -478,13 +478,15 @@ mod match_vm_plan_tests {
     use datafusion::functions_aggregate::array_agg::array_agg_udaf;
     use datafusion::functions_aggregate::average::avg_udaf;
     use datafusion::functions_aggregate::count::{count, count_udaf};
+    use datafusion::functions_aggregate::first_last::{
+        first_value_udaf, last_value_udaf,
+    };
     use datafusion::functions_aggregate::min_max::{max_udaf, min_udaf};
     use datafusion::functions_aggregate::sum::{sum, sum_udaf};
     use datafusion::logical_expr::expr::{Cast, WindowFunction};
     use datafusion::logical_expr::{
         EmptyRelation, Expr, LogicalPlan, WindowFunctionDefinition, col, lit,
     };
-    use datafusion_functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
 
     use super::{
         AggregateAssembly, AssembledMatchVm, LogicalHybridGuardExpr,
@@ -1209,9 +1211,9 @@ mod predicate_compilation_tests {
     use datafusion::common::ScalarValue;
     use datafusion::functions::math;
     use datafusion::functions_aggregate::sum::sum;
+    use datafusion::logical_expr::expr::ScalarFunction;
     use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
     use datafusion::logical_expr::{Expr, WindowFunctionDefinition, col, lit};
-    use datafusion_expr::expr::ScalarFunction;
 
     fn support_context(
         managed_columns: Vec<VmManagedPredicateColumn>,
@@ -1240,7 +1242,7 @@ mod predicate_compilation_tests {
         LogicalManagedAggregate::for_test(0, func, Some(LogicalSymbolId::for_test(0)))
     }
 
-    fn call1(udf: Arc<datafusion_expr::ScalarUDF>, arg: Expr) -> Expr {
+    fn call1(udf: Arc<datafusion::logical_expr::ScalarUDF>, arg: Expr) -> Expr {
         Expr::ScalarFunction(ScalarFunction::new_udf(udf, vec![arg]))
     }
 

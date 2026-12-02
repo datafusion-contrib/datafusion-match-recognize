@@ -19,8 +19,8 @@
 use super::keys::{CoopWork, overflow, vector_bytes};
 use crate::execution::common::memory::reserved_vec;
 use crate::execution::matching::PartitionKeyRows;
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_hash_grouped_order::PartitionRange;
 use std::ops::Range;
 

@@ -16,7 +16,7 @@
 use super::{AnchorEnvironment, CompactPathShape, CompiledAutomaton};
 use crate::core::{NormalizedPattern, Pattern, RepetitionQuantifier, Symbol};
 use crate::nfa::types::AnchorPredicate;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 fn compile(pattern: Pattern, symbols: &[&str]) -> Result<CompiledAutomaton> {
     let symbols = symbols

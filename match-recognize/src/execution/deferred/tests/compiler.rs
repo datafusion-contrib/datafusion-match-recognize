@@ -26,6 +26,8 @@ use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, String
 use datafusion::arrow::datatypes::{DataType, FieldRef, Metadata};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Column, ScalarValue, TableReference};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
 use datafusion::logical_expr::execution_props::ExecutionProps;
 use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionDefinition};
 use datafusion::logical_expr::function::AccumulatorArgs;
@@ -33,11 +35,9 @@ use datafusion::logical_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, EmptyRelation, LogicalPlan, Signature,
     Volatility, col, lit,
 };
+use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_planner::DefaultPhysicalPlanner;
 use datafusion::prelude::SessionContext;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion_functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
-use datafusion_physical_expr::create_physical_expr;
 use std::sync::LazyLock;
 
 use crate::execution::matching::path::{PathNode, PathStep, Sym};
@@ -364,12 +364,13 @@ fn scalar_wrapped_aggregate_inputs_use_physical_nullability() -> Result<()> {
     for (ty, argument, values) in [
         (
             DataType::Int64,
-            datafusion_functions::core::coalesce().call(vec![col("value"), col("value")]),
+            datafusion::functions::core::coalesce()
+                .call(vec![col("value"), col("value")]),
             Arc::new(Int64Array::from(vec![None])) as ArrayRef,
         ),
         (
             DataType::Utf8,
-            datafusion_functions::string::lower().call(vec![col("value")]),
+            datafusion::functions::string::lower().call(vec![col("value")]),
             Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
         ),
     ] {
@@ -412,9 +413,9 @@ fn array_agg_lower_ignore_nulls_uses_widened_physical_field() -> Result<()> {
     use datafusion::logical_expr::expr::NullTreatment;
     let mut window = WindowFunction::new(
         WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::array_agg::array_agg_udaf(),
+            datafusion::functions_aggregate::array_agg::array_agg_udaf(),
         ),
-        vec![datafusion_functions::string::lower().call(vec![col("s")])],
+        vec![datafusion::functions::string::lower().call(vec![col("s")])],
     );
     window.params.null_treatment = Some(NullTreatment::IgnoreNulls);
     // IGNORE NULLS must not be optimized away using the logical non-nullability.
@@ -476,7 +477,7 @@ fn coalesce_preserves_physical_field_metadata_through_aggregate_lowering() -> Re
         Metadata::new().with("schema_source", "physical"),
     ));
     let argument =
-        datafusion_functions::core::coalesce().call(vec![col("value"), col("value")]);
+        datafusion::functions::core::coalesce().call(vec![col("value"), col("value")]);
     let predicate = Expr::WindowFunction(Box::new(WindowFunction::new(
         WindowFunctionDefinition::AggregateUDF(first_value_udaf()),
         vec![argument],
@@ -537,7 +538,7 @@ fn checking_a_does_not_evaluate_unreached_b_operations() -> Result<()> {
     let array_agg = |argument| {
         let mut window = WindowFunction::new(
             WindowFunctionDefinition::AggregateUDF(
-                datafusion_functions_aggregate::array_agg::array_agg_udaf(),
+                datafusion::functions_aggregate::array_agg::array_agg_udaf(),
             ),
             vec![argument],
         );
@@ -650,13 +651,13 @@ async fn sql_unreached_deferred_symbol_cannot_raise_divide_by_zero() -> Result<(
 fn shared_operations_keep_symbol_local_accumulators_and_replay() -> Result<()> {
     let sum = Expr::WindowFunction(Box::new(WindowFunction::new(
         WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::sum::sum_udaf(),
+            datafusion::functions_aggregate::sum::sum_udaf(),
         ),
         vec![col("x")],
     )));
     let count = Expr::WindowFunction(Box::new(WindowFunction::new(
         WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::count::count_udaf(),
+            datafusion::functions_aggregate::count::count_udaf(),
         ),
         vec![col("x")],
     )));
@@ -762,7 +763,7 @@ fn shared_operations_keep_symbol_local_accumulators_and_replay() -> Result<()> {
 fn symbol_lookahead_and_predicate_extras_are_narrow() -> Result<()> {
     let sum = Expr::WindowFunction(Box::new(WindowFunction::new(
         WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::sum::sum_udaf(),
+            datafusion::functions_aggregate::sum::sum_udaf(),
         ),
         vec![col("x")],
     )));

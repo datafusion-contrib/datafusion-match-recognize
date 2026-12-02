@@ -25,7 +25,7 @@ use datafusion::arrow::array::{
     Array, BooleanArray, Int32Array, Int64Array, StringArray,
 };
 use datafusion::arrow::datatypes::{DataType, Field};
-use datafusion_execution::memory_pool::{
+use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, UnboundedMemoryPool,
 };
 

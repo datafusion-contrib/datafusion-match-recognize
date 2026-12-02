@@ -22,22 +22,22 @@ use crate::execution::classification::StaticClassification;
 use crate::execution::matching::ExecutableMatchProgram;
 use crate::planning::logical::MatchRecognize;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::{
+    DFSchema, Result, ScalarValue, internal_datafusion_err, tree_node::TreeNode,
+};
 use datafusion::logical_expr::{
     LogicalPlan, UserDefinedLogicalNodeCore, logical_plan::EmptyRelation,
 };
-use datafusion::physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, projection::ProjectionExec,
-};
-use datafusion_common::{
-    DFSchema, Result, ScalarValue, internal_datafusion_err, tree_node::TreeNode,
-};
-use datafusion_physical_expr::{
+use datafusion::physical_expr::{
     PhysicalExpr,
     equivalence::AcrossPartitions,
     expressions::{Column, Literal},
     utils::collect_columns,
 };
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, projection::ProjectionExec,
+};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Debug)]

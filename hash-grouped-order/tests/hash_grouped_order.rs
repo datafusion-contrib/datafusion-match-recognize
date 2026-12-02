@@ -32,41 +32,41 @@ use datafusion::arrow::datatypes::{
     DataType, Field, Int8Type, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit,
 };
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::disk_manager::DiskManagerBuilder;
 use datafusion::execution::memory_pool::{FairSpillPool, GreedyMemoryPool, MemoryPool};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_expr::{
+    EquivalenceProperties, Partitioning, PhysicalExpr, RangePartitioning,
+};
+use datafusion::physical_expr_common::sort_expr::{
+    LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
+    PhysicalSortRequirement,
+};
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
+use datafusion::physical_plan::common::collect;
+use datafusion::physical_plan::execution_plan::{
+    Boundedness, EmissionType, replace_children_if_necessary,
+};
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
+    InputDistributionRequirements, PlanProperties, SplitPoint, displayable,
+};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{DataFusionError, Result, ScalarValue};
-use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-use datafusion_expr::Operator;
 use datafusion_hash_grouped_order::{
     BooleanColumnsMaskFilter, CooperativeBudget, GroupEmitOrder, GroupedBatch,
     GroupedOrderConsumer, GroupedOrderTarget, HashGroupedOrderConfig,
     HashGroupedOrderExec, HashGroupedOrderRule, InputOrderHint, PackedMaskColumnFilter,
     PartitionMaskExtractor, PartitionRange, SpillConfig,
-};
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
-use datafusion_physical_expr::{
-    EquivalenceProperties, Partitioning, PhysicalExpr, RangePartitioning,
-};
-use datafusion_physical_expr_common::sort_expr::{
-    LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
-    PhysicalSortRequirement,
-};
-use datafusion_physical_plan::common::collect;
-use datafusion_physical_plan::execution_plan::{
-    Boundedness, EmissionType, replace_children_if_necessary,
-};
-use datafusion_physical_plan::sorts::sort::SortExec;
-use datafusion_physical_plan::{
-    DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
-    InputDistributionRequirements, PlanProperties, SplitPoint, displayable,
 };
 use futures::StreamExt;
 
@@ -918,7 +918,7 @@ async fn packed_mask_filter_and_fallible_order_by_error_preservation() -> Result
 #[tokio::test]
 async fn remaining_spill_input_order_error_precedes_first_output_and_limit() -> Result<()>
 {
-    use datafusion_common::hash_utils::{RandomState, create_hashes};
+    use datafusion::common::hash_utils::{RandomState, create_hashes};
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("p", DataType::Int64, false),

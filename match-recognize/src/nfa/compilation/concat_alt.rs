@@ -17,7 +17,7 @@
 //! into fragments of the NFA under construction.
 
 use crate::core::Pattern;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 use super::super::compiler::NfaBuilder;
 

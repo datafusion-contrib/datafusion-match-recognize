@@ -32,7 +32,7 @@
 //! };
 //! use crate::nfa::CompiledAutomaton;
 //!
-//! # fn build() -> datafusion_common::Result<()> {
+//! # fn build() -> datafusion::common::Result<()> {
 //! let pattern = NormalizedPattern::Ast(Pattern::Repetition(
 //!     Box::new(Pattern::Symbol(Symbol::Named("A".to_string()))),
 //!     RepetitionQuantifier::OneOrMore,

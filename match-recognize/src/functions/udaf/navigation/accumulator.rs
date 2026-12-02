@@ -25,9 +25,9 @@ use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{concat, take};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::row::Rows;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::Accumulator;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_common::{DataFusionError, Result, ScalarValue};
 
 use crate::functions::navigation_common::{
     LogicalAnchor, NavigationKind, resolve_navigation_default,

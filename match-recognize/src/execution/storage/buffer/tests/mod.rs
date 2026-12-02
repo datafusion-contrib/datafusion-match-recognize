@@ -20,11 +20,11 @@ use crate::execution::common::work::WorkGovernor;
 use crate::execution::matching::static_test_support::CountingBoolExpr;
 use datafusion::arrow::array::Int32Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion_common::DataFusionError;
-use datafusion_execution::memory_pool::{
+use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool,
 };
-use datafusion_physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::Column;
 use std::fmt::{Display, Formatter};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

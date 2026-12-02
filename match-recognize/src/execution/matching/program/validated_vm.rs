@@ -31,9 +31,9 @@ use crate::core::vm::{
 };
 use crate::planning::{ManagedAggregateBackend, ManagedAggregateBackendSet};
 use datafusion::arrow::datatypes::Schema;
+use datafusion::common::{DataFusionError, Result};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::physical_plan::expressions::Column;
-use datafusion_common::{DataFusionError, Result};
 
 use crate::execution::matching::row_loop::row_data::{
     ResolvedRowBindings, RowInputBinding, RowInputType, resolve_optional_column,
@@ -797,7 +797,7 @@ mod tests {
     use crate::execution::matching::{DefineCachePolicy, program::build::ProgramBuilder};
     use crate::planning::{ManagedAggregateBackend, ManagedAggregateBackendSet};
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
-    use datafusion_common::Result;
+    use datafusion::common::Result;
 
     fn additive_layout(track_nonnull: bool) -> RegisterLayout {
         RegisterLayout::builder(
@@ -1507,7 +1507,7 @@ mod tests {
                 &[ManagedAggregateBackend::Registers; 2],
             );
             if let Some(expected) = expected_error {
-                let Err(datafusion_common::DataFusionError::Internal(message)) = result
+                let Err(datafusion::common::DataFusionError::Internal(message)) = result
                 else {
                     panic!("expected Internal domain rejection");
                 };

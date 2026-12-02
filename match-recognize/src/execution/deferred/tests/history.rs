@@ -74,7 +74,7 @@ fn history_schema_rejects_missing_mistyped_and_duplicate_metadata() {
 
 #[test]
 fn mixed_history_columns_move_in_order_through_cancel_and_resume()
--> datafusion_common::Result<()> {
+-> datafusion::common::Result<()> {
     use super::{HistoryPreparation, MetadataEncoder};
     use crate::core::AbsoluteRow;
     use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
@@ -82,8 +82,8 @@ fn mixed_history_columns_move_in_order_through_cancel_and_resume()
     use crate::execution::storage::collection::BatchCollection;
     use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -180,14 +180,14 @@ fn mixed_history_columns_move_in_order_through_cancel_and_resume()
 
 #[test]
 fn candidate_history_rejects_path_nodes_outside_retained_partition()
--> datafusion_common::Result<()> {
+-> datafusion::common::Result<()> {
     use super::{HistoryPreparation, MetadataEncoder};
     use crate::core::AbsoluteRow;
     use crate::execution::matching::path::{PathNode, PathStep, Sym};
     use crate::execution::storage::collection::BatchCollection;
     use datafusion::arrow::array::Int32Array;
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -244,7 +244,7 @@ fn candidate_history_rejects_path_nodes_outside_retained_partition()
 
 #[test]
 fn same_batch_dictionary_history_fits_one_dictionary_copy()
--> datafusion_common::Result<()> {
+-> datafusion::common::Result<()> {
     use super::HistoryPreparation;
     use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
     use crate::execution::storage::collection::BatchCollection;
@@ -254,7 +254,7 @@ fn same_batch_dictionary_history_fits_one_dictionary_copy()
     use datafusion::arrow::compute::take;
     use datafusion::arrow::datatypes::Int32Type;
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -340,12 +340,12 @@ fn same_batch_dictionary_history_fits_one_dictionary_copy()
 }
 
 #[test]
-fn history_does_not_admit_unselected_string_payload() -> datafusion_common::Result<()> {
+fn history_does_not_admit_unselected_string_payload() -> datafusion::common::Result<()> {
     use super::HistoryPreparation;
     use crate::execution::storage::collection::BatchCollection;
     use datafusion::arrow::array::{AsArray, StringArray};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -387,7 +387,7 @@ fn history_does_not_admit_unselected_string_payload() -> datafusion_common::Resu
 
 #[test]
 fn history_gather_preserves_custom_and_nested_run_end_encoded_fields()
--> datafusion_common::Result<()> {
+-> datafusion::common::Result<()> {
     use super::HistoryPreparation;
     use crate::execution::storage::collection::BatchCollection;
     use datafusion::arrow::array::{
@@ -395,7 +395,7 @@ fn history_gather_preserves_custom_and_nested_run_end_encoded_fields()
     };
     use datafusion::arrow::datatypes::Fields;
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::collections::HashMap;
@@ -414,7 +414,7 @@ fn history_gather_preserves_custom_and_nested_run_end_encoded_fields()
     );
     let make_custom_ree = |ends: Vec<i32>,
                            vals: Vec<i32>|
-     -> datafusion_common::Result<ArrayRef> {
+     -> datafusion::common::Result<ArrayRef> {
         let run = RunArray::try_new(&Int32Array::from(ends), &Int32Array::from(vals))?;
         let data = run
             .to_data()
@@ -494,7 +494,7 @@ fn history_gather_preserves_custom_and_nested_run_end_encoded_fields()
 }
 
 #[test]
-fn history_gathers_selected_narrow_view_dictionaries() -> datafusion_common::Result<()> {
+fn history_gathers_selected_narrow_view_dictionaries() -> datafusion::common::Result<()> {
     use super::HistoryPreparation;
     use crate::execution::storage::collection::BatchCollection;
     use datafusion::arrow::array::{
@@ -502,7 +502,7 @@ fn history_gathers_selected_narrow_view_dictionaries() -> datafusion_common::Res
     };
     use datafusion::arrow::datatypes::Int8Type;
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

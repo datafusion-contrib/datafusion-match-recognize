@@ -22,7 +22,7 @@ use crate::execution::matching::row_loop::lane_scan::ir::LaneCapacity;
 use crate::execution::matching::row_loop::lane_scan::path::LanePathRun;
 use crate::execution::matching::row_loop::ordered_transitions::OrderedTransitionTable;
 use crate::nfa::CompiledAutomaton;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
 fn test_program(
     compiled: &CompiledAutomaton,

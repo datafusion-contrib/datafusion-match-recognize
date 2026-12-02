@@ -42,10 +42,10 @@ use datafusion::arrow::array::AsArray;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
 use datafusion::logical_expr::{Operator, col, lit};
-use datafusion_common::ScalarValue;
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::{
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{
     BinaryExpr as PhysicalBinaryExpr, Column as PhysicalColumn,
     Literal as PhysicalLiteral,
 };
@@ -631,8 +631,8 @@ fn i64_values(batch: &RecordBatch, col: usize) -> &[i64] {
 #[test]
 fn closed_direct_driver_hands_off_short_and_trailing_tails_when_skip_disallowed()
 -> Result<()> {
-    use datafusion_common::config::ConfigOptions;
-    use datafusion_physical_expr::ScalarFunctionExpr;
+    use datafusion::common::config::ConfigOptions;
+    use datafusion::physical_expr::ScalarFunctionExpr;
 
     let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
         Pattern::Symbol(Symbol::Named("A".into())),
@@ -647,7 +647,7 @@ fn closed_direct_driver_hands_off_short_and_trailing_tails_when_skip_disallowed(
     let sym_b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
     let direct_plan = predicate_test_helper::compile(
         col("__mr_managed_agg_0").gt_eq(lit(1_i64)).and(
-            datafusion_functions::math::abs()
+            datafusion::functions::math::abs()
                 .call(vec![col("v")])
                 .gt_eq(lit(0_i64)),
         ),
@@ -731,7 +731,7 @@ fn closed_direct_driver_hands_off_short_and_trailing_tails_when_skip_disallowed(
             Arc::new(PhysicalColumn::new("v", schema.index_of("v")?));
         let abs_v: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
             "abs",
-            datafusion_functions::math::abs(),
+            datafusion::functions::math::abs(),
             vec![v_col],
             Arc::new(Field::new("abs", DataType::Int64, false)),
             Arc::new(ConfigOptions::new()),

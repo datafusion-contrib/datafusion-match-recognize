@@ -18,8 +18,8 @@
 use super::SymbolFacts;
 use crate::core::{AbsoluteRow, SymbolId};
 use crate::execution::common::memory::try_reserve_accounted;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClassifierDemand {
@@ -214,8 +214,8 @@ impl SymbolCaptures {
 mod tests {
     use super::*;
     use crate::execution::matching::row_loop::lane_scan::CompactSelection;
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::sync::Arc;

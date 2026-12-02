@@ -25,7 +25,7 @@ use crate::execution::matching::row_loop::lane_scan::{
     ClassifierDemand, CompactSelection,
 };
 use crate::nfa::AutomatonStateId;
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 // Larger packed navigation frames remain in the pool-accounted Lane executor.
 const MAX_INLINE_NAVIGATION: usize = MAX_INLINE_REGISTERS;
@@ -202,7 +202,7 @@ impl DirectLinearCursor {
     pub(crate) fn configure_history(
         &mut self,
         demand: ClassifierDemand,
-        memory: &datafusion_execution::memory_pool::MemoryReservation,
+        memory: &datafusion::execution::memory_pool::MemoryReservation,
     ) -> Result<()> {
         self.history.configure(demand, memory)
     }

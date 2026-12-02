@@ -23,19 +23,19 @@ use std::time::{Duration, Instant};
 use datafusion::arrow::array::{Array, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::Result;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::datasource::MemTable;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::prelude::{SessionConfig, col};
-use datafusion_common::Result;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-use datafusion_execution::runtime_env::RuntimeEnvBuilder;
-use datafusion_match_recognize::{MatchRecognizeConfig, new_match_recognize_context};
-use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion_physical_plan::{
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties,
     SendableRecordBatchStream,
 };
+use datafusion::prelude::{SessionConfig, col};
+use datafusion_match_recognize::{MatchRecognizeConfig, new_match_recognize_context};
 use futures::future::poll_fn;
 
 // DataSourceExec splits even a MemTable batch before returning it. Preserve
@@ -72,7 +72,7 @@ impl ExecutionPlan for MonolithicInput {
     fn apply_expressions(
         &self,
         _: &mut dyn FnMut(
-            &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+            &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
         ) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
@@ -89,7 +89,7 @@ impl ExecutionPlan for MonolithicInput {
     fn execute(
         &self,
         partition: usize,
-        _: Arc<datafusion_execution::TaskContext>,
+        _: Arc<datafusion::execution::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         assert_eq!(partition, 0);
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -195,14 +195,14 @@ async fn stream_with_limit(
             .data;
         assert_eq!(replaced, 1, "exactly one monolithic source");
     }
-    let display = datafusion_physical_plan::displayable(plan.as_ref())
+    let display = datafusion::physical_plan::displayable(plan.as_ref())
         .indent(true)
         .to_string();
     assert!(!display.contains("SortExec"), "{display}");
     assert_eq!(display.contains("MonolithicInput"), monolithic, "{display}");
     let pool = Arc::clone(&ctx.runtime_env().memory_pool);
     Ok((
-        datafusion_physical_plan::execute_stream(plan, ctx.task_ctx())?,
+        datafusion::physical_plan::execute_stream(plan, ctx.task_ctx())?,
         pool,
     ))
 }
@@ -257,7 +257,7 @@ async fn verify(shape: &Shape, batch_size: usize) -> Result<()> {
                 );
             }
         }
-        Ok::<_, datafusion_common::DataFusionError>(())
+        Ok::<_, datafusion::common::DataFusionError>(())
     })
     .await
     .expect("adversarial query must finish")?;

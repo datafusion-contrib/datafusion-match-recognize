@@ -27,7 +27,7 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use crate::nfa::PatternCompileLimits;
-use datafusion_common::{DataFusionError, config::ConfigExtension, extensions_options};
+use datafusion::common::{DataFusionError, config::ConfigExtension, extensions_options};
 
 /// Default maximum number of dynamic scalar/array pairs retained per scan.
 pub const DEFAULT_SINGLE_ROW_ARRAY_CACHE_MAX_ENTRIES: usize = 256;
@@ -83,7 +83,7 @@ impl CancellationPolicy {
     pub(crate) fn try_from_configured(
         poll_interval: usize,
         deadline_millis: usize,
-    ) -> datafusion_common::Result<Self> {
+    ) -> datafusion::common::Result<Self> {
         let poll_interval = NonZeroUsize::new(poll_interval).ok_or_else(|| {
             DataFusionError::Configuration("match_recognize.limits.cancellation_poll_interval must be greater than 0".into())
         })?;
@@ -155,7 +155,7 @@ extensions_options! {
 impl MatchRecognizeLimits {
     pub(crate) fn active_slice_duration(
         &self,
-    ) -> datafusion_common::Result<Option<Duration>> {
+    ) -> datafusion::common::Result<Option<Duration>> {
         let Some(micros) = NonZeroUsize::new(self.yield_slice_micros) else {
             return Ok(None);
         };
@@ -260,7 +260,7 @@ impl ConfigExtension for MatchRecognizeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion_common::config::ConfigOptions;
+    use datafusion::common::config::ConfigOptions;
 
     #[test]
     fn public_defaults_bound_scheduling_and_compilation() {

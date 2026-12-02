@@ -23,15 +23,15 @@ use crate::planning::logical::{
     is_matched_expr, sequence_sort_expr, valid_match_row_expr,
 };
 use datafusion::common::tree_node::{Transformed, TransformedResult};
-use datafusion_functions::core::expr_fn::coalesce;
-use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion::functions::core::expr_fn::coalesce;
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
 fn guard_navigation_default(navigation: Expr, has_non_null_default: bool) -> Expr {
     if !has_non_null_default {
         return navigation;
     }
     let matched_rows = Expr::AggregateFunction(AggregateFunction::new_udf(
-        datafusion_functions_aggregate::count::count_udaf(),
+        datafusion::functions_aggregate::count::count_udaf(),
         vec![lit(1_i64)],
         false,
         Some(Box::new(is_matched_expr())),
@@ -149,7 +149,7 @@ impl BoundExprLowerer<'_> {
                     lowered_args.push(out.take_child(lowered));
                 }
                 let udf = if name == crate::planning::BUILTIN_SUBSTRING_NAME {
-                    Some(datafusion_functions::unicode::substr())
+                    Some(datafusion::functions::unicode::substr())
                 } else {
                     self.context.scalar_udf(&name)
                 };
@@ -935,8 +935,8 @@ impl BoundExprLowerer<'_> {
                 aggregate.name
             );
         }
-        let is_builtin_count =
-            udaf.as_ref() == datafusion_functions_aggregate::count::count_udaf().as_ref();
+        let is_builtin_count = udaf.as_ref()
+            == datafusion::functions_aggregate::count::count_udaf().as_ref();
         if is_builtin_count
             && !aggregate.distinct
             && aggregate.wildcard_symbol.is_none()
@@ -1232,7 +1232,7 @@ impl BoundExprLowerer<'_> {
     fn scalar_last_value(lowered: LoweredExpr, filter: Expr) -> LoweredExpr {
         LoweredExpr {
             expr: Expr::AggregateFunction(AggregateFunction::new_udf(
-                datafusion_functions_aggregate::first_last::last_value_udaf(),
+                datafusion::functions_aggregate::first_last::last_value_udaf(),
                 vec![lowered.expr],
                 false,
                 Some(Box::new(filter)),
@@ -1369,7 +1369,7 @@ mod tests {
                 &Arc::new(input_schema.clone()),
                 &pattern_symbols,
             )?;
-            let mut context = datafusion_common::config::ConfigOptions::default();
+            let mut context = datafusion::common::config::ConfigOptions::default();
             let mut lowerer = BoundExprLowerer {
                 context: &mut context,
                 input_schema: &input_schema,

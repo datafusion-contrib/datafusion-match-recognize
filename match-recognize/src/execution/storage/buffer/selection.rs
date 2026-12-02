@@ -21,8 +21,8 @@ use std::sync::Arc;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::compute::partition;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use crate::execution::common::memory::{reserved_vec, try_reserve_accounted};
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;

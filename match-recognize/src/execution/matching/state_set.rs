@@ -33,8 +33,8 @@ use crate::execution::matching::path::{PathNode, PathNodeIndex, PathStepEquivale
 use crate::execution::matching::row_loop::state::WorkGovernor;
 use crate::execution::matching::row_loop::types::ActiveThread;
 use crate::nfa::{AutomatonStateId, CompiledAutomaton};
-use datafusion_common::{DataFusionError, Result, hash_utils::RandomState};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result, hash_utils::RandomState};
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::hash::BuildHasher;
 
 pub(crate) use super::dedup::{DedupArena, OverflowIndex, OverflowKeys};
@@ -227,14 +227,14 @@ pub(crate) fn preflight_next_state_insert(
 
     if *generation == arena.cur_row_gen {
         let Some(existing) = arena.next_active.get(*primary_slot) else {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE current dedup generation primary slot {} exceeds next_active length {}",
                 *primary_slot,
                 arena.next_active.len()
             );
         };
         if existing.state_id() != next_state_id {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE current dedup generation primary slot {} holds {} instead of {}",
                 *primary_slot,
                 existing.state_id(),
@@ -547,12 +547,12 @@ impl PatternMatcher {
         governor: &mut WorkGovernor,
     ) -> Result<bool> {
         if arena.cur_row_gen != check.generation {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE pending dedup generation changed"
             );
         }
         let existing = arena.next_active.get(check.existing_slot).ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE pending dedup target disappeared"
             )
         })?;
@@ -560,7 +560,7 @@ impl PatternMatcher {
             || existing.state_id() != check.next_state_id
             || candidate.as_ref().map(ActiveThread::path) != Some(check.candidate_path)
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE pending dedup owner changed"
             );
         }
@@ -614,8 +614,8 @@ mod tests {
     use crate::execution::matching::row_loop::types::{
         LabeledPositionTrackingSet, PositionTrackingSet, PrimitiveValueSet,
     };
-    use datafusion_common::{DataFusionError, Result};
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::{DataFusionError, Result};
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
     };
     use std::sync::Arc;

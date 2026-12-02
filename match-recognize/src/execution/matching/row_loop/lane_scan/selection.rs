@@ -19,7 +19,7 @@ use super::state::{LaneScanState, LaneSuccessorAction, LaneView};
 use crate::core::{AbsoluteRow, PhysicalRowCount};
 use crate::execution::matching::{PatternMatcher, state_set::check_state_equivalence};
 use crate::nfa::CompiledAutomaton;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 /// Publish the staged scratch lane and report whether acceptance closes this row.
 ///

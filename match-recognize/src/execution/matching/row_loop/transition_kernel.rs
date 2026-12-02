@@ -140,7 +140,7 @@ pub(super) fn absolute_transition_row(
         .and_then(|row| row.checked_add(global_row_offset))
         .map(AbsoluteRow::new)
         .ok_or_else(|| {
-            datafusion_common::DataFusionError::ResourcesExhausted(
+            datafusion::common::DataFusionError::ResourcesExhausted(
                 "MATCH_RECOGNIZE absolute row addition overflow".to_string(),
             )
         })
@@ -159,7 +159,7 @@ impl<'a> TransitionKernel<'a> {
         anchor_policy: &mut P,
     ) -> std::result::Result<
         PendingTransition,
-        Box<(datafusion_common::DataFusionError, ActiveThread)>,
+        Box<(datafusion::common::DataFusionError, ActiveThread)>,
     > {
         let mut next_augmented_state = next_augmented_state;
         log::trace!(
@@ -207,7 +207,7 @@ impl<'a> TransitionKernel<'a> {
             let acceptance_row = absolute_row
                 .checked_add(PhysicalRowCount::new(1))
                 .ok_or_else(|| {
-                    datafusion_common::DataFusionError::ResourcesExhausted(
+                    datafusion::common::DataFusionError::ResourcesExhausted(
                         "MATCH_RECOGNIZE acceptance position exceeds u64".into(),
                     )
                 })?;
@@ -333,7 +333,7 @@ impl<'a> TransitionKernel<'a> {
         anchor_policy: &mut P,
         arena: &mut DedupArena<'_>,
         governor: &mut WorkGovernor,
-    ) -> std::result::Result<(), Box<(datafusion_common::DataFusionError, ActiveThread)>>
+    ) -> std::result::Result<(), Box<(datafusion::common::DataFusionError, ActiveThread)>>
     {
         let mut pending = self.begin_transition(matcher, next, request, anchor_policy)?;
         loop {

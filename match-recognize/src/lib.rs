@@ -158,7 +158,7 @@ use sql::MatchRecognizePlanner;
 /// relation planner. No context is returned when registration fails.
 pub fn new_match_recognize_context(
     builder: SessionStateBuilder,
-) -> datafusion_common::Result<SessionContext> {
+) -> datafusion::common::Result<SessionContext> {
     let mut state = advanced::configure_builder(builder).build();
     advanced::register_state(&mut state)?;
     let ctx = SessionContext::new_with_state(state);
@@ -288,7 +288,7 @@ pub mod advanced {
     /// Returns an error propagated from registration of a scalar, window, or
     /// aggregate function or, with the `sql` feature, from registration of the
     /// SQL relation planner.
-    pub fn register_state(state: &mut SessionState) -> datafusion_common::Result<()> {
+    pub fn register_state(state: &mut SessionState) -> datafusion::common::Result<()> {
         functions::register_all(state)?;
 
         #[cfg(feature = "sql")]

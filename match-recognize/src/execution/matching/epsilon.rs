@@ -21,8 +21,8 @@
 use crate::core::SymbolId;
 use crate::execution::common::memory::try_reserve_accounted;
 use crate::nfa::{AutomatonStateId, CompiledAutomaton};
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 /// Visited-mark counter for the closure bitmap, so rows need not clear it.
 ///
@@ -439,8 +439,8 @@ pub(crate) mod closure_order_tests {
     use super::*;
     use crate::core::{NormalizedPattern, Pattern, RepetitionQuantifier, Symbol};
     use crate::execution::common::memory::new_unbounded_state_memory;
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::sync::Arc;

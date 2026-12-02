@@ -18,7 +18,7 @@
 //! immutable graph.
 
 use crate::core::{Pattern, Symbol};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 use smallvec::SmallVec;
 
 use super::compilation::cost::{

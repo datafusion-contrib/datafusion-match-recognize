@@ -25,8 +25,10 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion_common::{DataFusionError, Result, internal_datafusion_err, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{
+    DataFusionError, Result, internal_datafusion_err, internal_err,
+};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_hash_grouped_order::gather::interleave_compact_with_memory;
 
 use crate::core::MatchMetadataColumn;
@@ -79,8 +81,8 @@ impl DeferredHistoryProjection {
         if projected == (None, false) {
             return previous;
         }
-        const HASHER: datafusion_common::hash_utils::RandomState =
-            datafusion_common::hash_utils::RandomState::with_seed(0);
+        const HASHER: datafusion::common::hash_utils::RandomState =
+            datafusion::common::hash_utils::RandomState::with_seed(0);
         HASHER.hash_one((previous, step.row, projected))
     }
 
@@ -220,7 +222,7 @@ impl MetadataEncoder {
                 && symbol.index() >= symbol_names.len()
             {
                 let name = column_plan.schema.field(index).name();
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE classifier-bit column '{name}' references symbol slot {} outside compiled table of length {}",
                     symbol.index(),
                     symbol_names.len()
@@ -372,7 +374,7 @@ impl HistoryPreparation {
             || (!following.is_empty()
                 && (following.start < head || following.end > partition_end))
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "candidate history outside logical partition"
             );
         }
@@ -388,7 +390,7 @@ impl HistoryPreparation {
         let mut predicate_row = None;
         for &index in reversed.iter().rev() {
             let node = arena.get(index as usize).ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "candidate history node outside arena"
                 )
             })?;

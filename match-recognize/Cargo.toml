@@ -82,19 +82,6 @@ datafusion-hash-grouped-order = { workspace = true }
 
 # DataFusion core. Keep default-features = false SQL-free: do not enable `datafusion/sql` here.
 datafusion = { workspace = true, features = ["unicode_expressions"] }
-datafusion-common = { workspace = true }
-datafusion-execution = { workspace = true }
-datafusion-expr = { workspace = true }
-datafusion-functions = { workspace = true }
-datafusion-functions-aggregate = { workspace = true }
-datafusion-functions-aggregate-common = { workspace = true }
-datafusion-functions-window = { workspace = true }
-datafusion-functions-window-common = { workspace = true }
-datafusion-optimizer = { workspace = true }
-datafusion-physical-expr = { workspace = true }
-datafusion-physical-expr-common = { workspace = true }
-datafusion-physical-plan = { workspace = true }
-datafusion-pruning = { workspace = true }
 
 # Optional Substrait interchange
 datafusion-substrait = { workspace = true, optional = true }

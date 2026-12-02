@@ -33,8 +33,8 @@ use crate::execution::matching::{
 };
 use datafusion::arrow::array::{Array, BooleanArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion_common::DataFusionError;
-use datafusion_execution::memory_pool::{
+use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, UnboundedMemoryPool,
 };
 use std::cell::Cell;
@@ -598,9 +598,9 @@ fn pruning_scans_only_static_symbols_and_preserves_evaluator_facts() {
         Field::new("__mr_symbol_a", DataType::Boolean, false),
     ]));
     let runtime_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let predicate = Arc::new(datafusion_physical_expr::expressions::Literal::new(
+    let predicate = Arc::new(datafusion::physical_expr::expressions::Literal::new(
         datafusion::scalar::ScalarValue::Boolean(Some(true)),
-    )) as Arc<dyn datafusion_physical_plan::PhysicalExpr>;
+    )) as Arc<dyn datafusion::physical_plan::PhysicalExpr>;
     let programs = test_symbol_programs_for_automaton(
         &compiled,
         &[(runtime_a, Arc::clone(&predicate))],
@@ -906,7 +906,7 @@ fn long_presence_scan_is_bounded_resumable_and_validity_aware() {
         .advance(&provider, &columns, &mut |units| {
             work += units;
             if work == 17 {
-                return datafusion_common::exec_err!("cancelled absence scan");
+                return datafusion::common::exec_err!("cancelled absence scan");
             }
             Ok(())
         })

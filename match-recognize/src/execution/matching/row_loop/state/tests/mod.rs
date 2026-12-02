@@ -34,9 +34,9 @@ use crate::execution::matching::{owned_partition_key, shared_empty_partition_key
 use crate::execution::test_support::test_automaton_state_id;
 use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::scalar::ScalarValue;
-use datafusion_common::DataFusionError;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use std::sync::Arc;
 
 fn test_path_node(prev: Option<u32>) -> PathNode {
@@ -169,7 +169,7 @@ fn begin_test_candidate(
     context: &mut ScanContext,
     candidate_start: AbsoluteRow,
     provider_end: AbsoluteRow,
-) -> datafusion_common::Result<()> {
+) -> datafusion::common::Result<()> {
     context.begin_continuation(candidate_start, AbsoluteRow::ZERO, provider_end, 0, false)
 }
 
@@ -181,7 +181,7 @@ fn bind_test_partition(context: &mut ScanContext, partition_id: MatchPartitionId
     });
 }
 
-fn begin_zero_continuation(context: &mut ScanContext) -> datafusion_common::Result<()> {
+fn begin_zero_continuation(context: &mut ScanContext) -> datafusion::common::Result<()> {
     begin_test_candidate(context, AbsoluteRow::ZERO, AbsoluteRow::ZERO)
 }
 

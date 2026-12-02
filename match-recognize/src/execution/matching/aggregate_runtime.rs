@@ -28,10 +28,10 @@ use crate::planning::AccumulatorInputMode;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::array::BooleanArray;
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::Result;
+use datafusion::common::ScalarValue;
+use datafusion::common::internal_err;
 use datafusion::logical_expr::Accumulator;
-use datafusion_common::Result;
-use datafusion_common::ScalarValue;
-use datafusion_common::internal_err;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -73,7 +73,7 @@ impl ManagedAccumulatorEvaluator {
         &self,
         provider: &mut ValueProvider<'_>,
         accumulators: &mut [Option<Box<dyn Accumulator>>],
-        factories: &[Arc<datafusion_physical_expr::aggregate::AggregateFunctionExpr>],
+        factories: &[Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>],
         symbol_matched: SymbolId,
         out_results: &mut Vec<ScalarValue>,
         out_primitive_results: &mut Vec<AggregateValue>,
@@ -169,9 +169,9 @@ mod tests {
     use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::{DataFusionError, Result};
     use datafusion::logical_expr::Accumulator;
     use datafusion::scalar::ScalarValue;
-    use datafusion_common::{DataFusionError, Result};
     use std::mem::size_of_val;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

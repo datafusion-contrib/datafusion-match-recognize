@@ -19,13 +19,13 @@ use crate::execution::matching::row_loop::provider::ValueProvider;
 use crate::planning::AccumulatorInputMode;
 use datafusion::arrow::array::{ArrayRef, Int64Array};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::{
     Accumulator, AccumulatorFactoryFunction, Volatility, create_udaf,
 };
+use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use datafusion::physical_plan::expressions::Literal;
 use datafusion::scalar::ScalarValue;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
 use std::mem::size_of_val;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -85,14 +85,40 @@ impl VarianceState {
 }
 
 #[cfg(test)]
+pub(crate) fn datafusion_statistical_accumulator(
+    udaf: &datafusion::logical_expr::AggregateUDF,
+) -> Box<dyn datafusion::physical_plan::Accumulator> {
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::function::AccumulatorArgs;
+    use datafusion::physical_expr::expressions::col;
+    use std::sync::Arc;
+
+    let field = Arc::new(Field::new("value", DataType::Float64, true));
+    let schema = Schema::new(vec![Arc::clone(&field)]);
+    let expr = col("value", &schema).unwrap();
+    let exprs = [expr];
+    let expr_fields = [Arc::clone(&field)];
+    udaf.accumulator(AccumulatorArgs {
+        return_field: field,
+        schema: &schema,
+        ignore_nulls: false,
+        order_bys: &[],
+        is_reversed: false,
+        name: udaf.name(),
+        is_distinct: false,
+        exprs: &exprs,
+        expr_fields: &expr_fields,
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use datafusion::arrow::array::{ArrayRef, Float64Array};
-    use datafusion::functions_aggregate::stddev::StddevAccumulator;
-    use datafusion::functions_aggregate::variance::VarianceAccumulator;
-    use datafusion::physical_plan::Accumulator;
-    use datafusion_common::ScalarValue;
-    use datafusion_functions_aggregate_common::stats::StatsType;
+    use datafusion::common::ScalarValue;
+    use datafusion::functions_aggregate::stddev::{stddev_pop_udaf, stddev_udaf};
+    use datafusion::functions_aggregate::variance::{var_pop_udaf, var_samp_udaf};
     use std::sync::Arc;
 
     fn unary_array(value: Option<f64>) -> ArrayRef {
@@ -141,13 +167,11 @@ mod tests {
             vec![Some(f64::NEG_INFINITY), Some(f64::INFINITY)],
         ] {
             let mut state = VarianceState::default();
-            let mut var_sample = VarianceAccumulator::try_new(StatsType::Sample).unwrap();
-            let mut var_population =
-                VarianceAccumulator::try_new(StatsType::Population).unwrap();
-            let mut stddev_sample =
-                StddevAccumulator::try_new(StatsType::Sample).unwrap();
+            let mut var_sample = datafusion_statistical_accumulator(&var_samp_udaf());
+            let mut var_population = datafusion_statistical_accumulator(&var_pop_udaf());
+            let mut stddev_sample = datafusion_statistical_accumulator(&stddev_udaf());
             let mut stddev_population =
-                StddevAccumulator::try_new(StatsType::Population).unwrap();
+                datafusion_statistical_accumulator(&stddev_pop_udaf());
 
             for input in std::iter::once(None).chain(inputs.into_iter().map(Some)) {
                 if let Some(input) = input {

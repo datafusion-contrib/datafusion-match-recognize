@@ -28,7 +28,7 @@ use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs,
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr, Volatility, lit,
 };
-use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
 static VOLATILE_KEY: LazyLock<ScalarUDF> =
     LazyLock::new(|| ScalarUDF::new_from_impl(VolatileKey));
@@ -290,7 +290,9 @@ mod tests {
     fn coalesce_partition_key_probes_coerced_type_and_retains_normalization() -> Result<()>
     {
         use datafusion::common::config::ConfigOptions;
-        use datafusion_optimizer::analyzer::{AnalyzerRule, type_coercion::TypeCoercion};
+        use datafusion::optimizer::analyzer::{
+            AnalyzerRule, type_coercion::TypeCoercion,
+        };
 
         let input = LogicalPlanBuilder::values(vec![vec![lit(1_i32), lit(-0.0_f64)]])?
             .project(vec![col("column1").alias("i"), col("column2").alias("f")])?

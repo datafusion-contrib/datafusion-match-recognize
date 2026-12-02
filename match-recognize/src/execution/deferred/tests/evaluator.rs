@@ -16,18 +16,18 @@
 use datafusion::arrow::array::{Array, ArrayRef, Float64Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-use datafusion_common::{DataFusionError, Result, ScalarValue, config::ConfigOptions};
-use datafusion_execution::memory_pool::{
+use datafusion::common::{DataFusionError, Result, ScalarValue, config::ConfigOptions};
+use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
-use datafusion_expr::{
+use datafusion::logical_expr::{
     Accumulator, AggregateUDF, ColumnarValue, Operator, Volatility, create_udaf,
     create_udf,
 };
-use datafusion_physical_expr::ScalarFunctionExpr;
-use datafusion_physical_expr::aggregate::{AggregateExprBuilder, LoweredAggregate};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::aggregate::{AggregateExprBuilder, LoweredAggregate};
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use std::sync::{Arc, Mutex};
 
 use super::{

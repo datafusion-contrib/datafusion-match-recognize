@@ -43,6 +43,9 @@ use std::sync::Arc;
 
 use super::rewrite_is_valid;
 use crate::execution::physical::is_match_recognize_exec;
+use datafusion::common::Result;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::physical_expr::Distribution;
 use datafusion::physical_expr_common::sort_expr::OrderingRequirements;
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
@@ -61,9 +64,6 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
-use datafusion_common::Result;
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::TreeNode;
 
 struct RepairContext<'a> {
     parent: &'a dyn PhysicalOptimizerContext,

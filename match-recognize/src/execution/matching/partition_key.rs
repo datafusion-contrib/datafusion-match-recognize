@@ -19,8 +19,8 @@ use std::sync::{Arc, OnceLock};
 use datafusion::arrow::array::make_comparator;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 /// Shared partition-key schema metadata and its admitted allocation.
 #[derive(Debug)]
@@ -254,10 +254,10 @@ impl OwnedPartitionKey {
     }
 
     #[cfg(test)]
-    pub(crate) fn scalar_values(&self) -> Result<Vec<datafusion_common::ScalarValue>> {
+    pub(crate) fn scalar_values(&self) -> Result<Vec<datafusion::common::ScalarValue>> {
         (0..self.len())
             .map(|index| {
-                datafusion_common::ScalarValue::try_from_array(
+                datafusion::common::ScalarValue::try_from_array(
                     self.column(index).as_ref(),
                     0,
                 )
@@ -279,9 +279,9 @@ impl Eq for OwnedPartitionKey {}
 
 #[cfg(test)]
 pub(crate) fn owned_partition_key(
-    values: Vec<datafusion_common::ScalarValue>,
+    values: Vec<datafusion::common::ScalarValue>,
 ) -> PartitionKey {
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         MemoryConsumer, MemoryPool, UnboundedMemoryPool,
     };
     if values.is_empty() {

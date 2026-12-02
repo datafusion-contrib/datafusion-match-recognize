@@ -19,6 +19,7 @@
 //! NFA execution in `matching`, and partition scheduling in `processor`.
 
 pub(crate) mod coordinates;
+pub(crate) mod decimal;
 pub(crate) mod expression;
 pub(crate) mod memory;
 pub(crate) mod nulls;

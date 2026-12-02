@@ -20,10 +20,10 @@
 //! references before physical execution.
 
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{Result, plan_err};
 use datafusion::logical_expr::{
     ColumnarValue, ScalarFunctionArgs, ScalarUDFImpl, Signature, Volatility,
 };
-use datafusion_common::{Result, plan_err};
 
 /// Generate an immutable nullary metadata placeholder with a fixed, nullable
 /// Arrow return field. Planning replaces valid calls with metadata columns;

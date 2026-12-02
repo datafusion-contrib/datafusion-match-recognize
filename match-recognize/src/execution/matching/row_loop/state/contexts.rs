@@ -18,8 +18,8 @@
 use super::*;
 use crate::execution::common::memory::{reserved_vec, try_reserve_accounted};
 use crate::execution::identity::PartitionKeyBinding;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 /// Buffers used for symbol boolean evaluation and ID collection.
 #[derive(Debug)]
@@ -183,7 +183,7 @@ impl PartitionContext {
 
     pub(crate) fn logical(&self) -> Result<&LogicalPartitionBinding> {
         self.logical.as_ref().ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
+            datafusion::common::DataFusionError::Internal(
                 "MATCH_RECOGNIZE context has no logical partition identity".to_string(),
             )
         })
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn symbol_capacity_requires_admission_and_stays_charged_across_resets() {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
         use std::sync::Arc;

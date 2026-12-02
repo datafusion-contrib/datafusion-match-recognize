@@ -37,7 +37,7 @@ use crate::execution::identity::{CollectionHeadGeneration, MatchPartitionId};
 use crate::execution::storage::PendingOutput;
 use crate::execution::storage::accumulator::{MatchAccumulator, MatchEmissionContext};
 use crate::execution::storage::collection::BatchCollection;
-use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion::common::{DataFusionError, Result, internal_err};
 use std::sync::Arc;
 
 struct CollectionSetup<'a> {

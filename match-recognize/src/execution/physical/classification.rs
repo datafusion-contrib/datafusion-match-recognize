@@ -30,19 +30,19 @@ use crate::execution::physical::navigation::{
 };
 use crate::planning::logical::MatchRecognize;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::{
+    expressions::{BinaryExpr, Column, IsNullExpr, Literal},
+    projection::ProjectionExpr,
+    utils::collect_columns,
+};
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_plan::{
     ExecutionPlan, PhysicalExpr,
     projection::ProjectionExec,
     windows::{BoundedWindowAggExec, WindowAggExec},
 };
-use datafusion_common::{Result, ScalarValue};
-use datafusion_physical_expr::{
-    expressions::{BinaryExpr, Column, IsNullExpr, Literal},
-    projection::ProjectionExpr,
-    utils::collect_columns,
-};
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -499,13 +499,13 @@ fn bind_projection(
         let Some(source_expr) = user.evaluator().source_expr() else {
             continue;
         };
-        use datafusion_common::tree_node::{Transformed, TreeNode};
+        use datafusion::common::tree_node::{Transformed, TreeNode};
         let rebound = source_expr
             .clone()
             .transform_up(|node| {
                 if let Some(column) = node.downcast_ref::<Column>() {
                     let Some(projected) = projection.exprs.get(column.index()) else {
-                        return datafusion_common::internal_err!(
+                        return datafusion::common::internal_err!(
                             "demanded input missing"
                         );
                     };
@@ -828,7 +828,7 @@ mod tests {
             LogicalMatchOutput, LogicalMatchProgramInput, LogicalSymbolInput,
         };
         use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
-        use datafusion_physical_expr::expressions::{CastExpr, LikeExpr};
+        use datafusion::physical_expr::expressions::{CastExpr, LikeExpr};
 
         let source: Arc<dyn ExecutionPlan> =
             Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
@@ -1163,7 +1163,7 @@ mod tests {
         use crate::execution::matching::{
             ResolvedBoolColumn, test_symbol_programs_for_automaton,
         };
-        use datafusion_physical_expr::expressions::InListExpr;
+        use datafusion::physical_expr::expressions::InListExpr;
 
         let source_schema = Arc::new(Schema::new(vec![
             Field::new("x", DataType::Int64, false),

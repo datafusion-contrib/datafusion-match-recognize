@@ -14,7 +14,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 //! Standalone hash-grouped per-partition ordering engine and DataFusion
-//! [`ExecutionPlan`](datafusion_physical_plan::ExecutionPlan).
+//! [`ExecutionPlan`](datafusion::physical_plan::ExecutionPlan).
 //!
 //! Designed with zero dependency on `datafusion-match-recognize` so it can be
 //! consumed cleanly by `MATCH_RECOGNIZE` and proposed directly

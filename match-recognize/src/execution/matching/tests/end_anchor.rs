@@ -313,10 +313,10 @@ fn fallible_define_on_short_and_trailing_min_match_rows_tails_raises_error() {
         VmPredicateInputColumn, VmPredicateInputRole, VmType,
     };
     use datafusion::arrow::array::UInt64Array;
+    use datafusion::common::{ScalarValue, config::ConfigOptions};
     use datafusion::logical_expr::{Operator, col, lit};
-    use datafusion_common::{ScalarValue, config::ConfigOptions};
-    use datafusion_physical_expr::ScalarFunctionExpr;
-    use datafusion_physical_expr::expressions::{
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use datafusion::physical_expr::expressions::{
         BinaryExpr as PhysicalBinaryExpr, Column as PhysicalColumn,
         Literal as PhysicalLiteral,
     };
@@ -328,7 +328,7 @@ fn fallible_define_on_short_and_trailing_min_match_rows_tails_raises_error() {
     let sym_b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
     let direct_plan = predicate_test_helper::compile(
         col("__mr_managed_agg_0").gt_eq(lit(1_i64)).and(
-            datafusion_functions::math::abs()
+            datafusion::functions::math::abs()
                 .call(vec![col("v")])
                 .gt_eq(lit(0_i64)),
         ),
@@ -403,7 +403,7 @@ fn fallible_define_on_short_and_trailing_min_match_rows_tails_raises_error() {
         ));
         let abs_v: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
             "abs",
-            datafusion_functions::math::abs(),
+            datafusion::functions::math::abs(),
             vec![v_col],
             Arc::new(Field::new("abs", DataType::Int64, false)),
             Arc::new(ConfigOptions::new()),

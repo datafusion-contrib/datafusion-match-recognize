@@ -687,7 +687,7 @@ struct SubstraitPlanningContext<'a> {
 }
 
 impl MatchRecognizePlanningContext for SubstraitPlanningContext<'_> {
-    fn options(&self) -> &datafusion_common::config::ConfigOptions {
+    fn options(&self) -> &datafusion::common::config::ConfigOptions {
         self.state.config_options()
     }
 

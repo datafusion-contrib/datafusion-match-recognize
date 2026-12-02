@@ -219,8 +219,11 @@ fn lane_matches_general_with_overlapping_physical_and_eager_publishers() {
         for (id, _) in compiled.symbols_iter() {
             let local: Arc<dyn PhysicalExpr> =
                 Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
-            let direct =
-                predicate_test_helper::compile(datafusion_expr::lit(true), &[], vec![]);
+            let direct = predicate_test_helper::compile(
+                datafusion::logical_expr::lit(true),
+                &[],
+                vec![],
+            );
             programs.push(test_user_symbol_program(
                 id,
                 SymbolEvalMode::Incremental,
@@ -461,10 +464,11 @@ fn lane_admission_uses_real_evaluator_and_state_capabilities() {
     let compiled = compile_test_pattern(pattern.clone(), &["A"]);
     let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
     let (batch, count, _) = add_count_register(batch, a);
-    let typed =
-        || predicate_test_helper::compile(datafusion_expr::lit(true), &[], vec![]);
+    let typed = || {
+        predicate_test_helper::compile(datafusion::logical_expr::lit(true), &[], vec![])
+    };
     let match_number = predicate_test_helper::compile(
-        datafusion_expr::col("__mr_match_number").is_not_null(),
+        datafusion::logical_expr::col("__mr_match_number").is_not_null(),
         &[],
         vec![],
     );
@@ -514,7 +518,7 @@ fn lane_admission_uses_real_evaluator_and_state_capabilities() {
         ),
     ] {
         let local = (mode == SymbolEvalMode::Incremental).then(|| {
-            Arc::new(datafusion_physical_expr::expressions::Literal::new(
+            Arc::new(datafusion::physical_expr::expressions::Literal::new(
                 datafusion::scalar::ScalarValue::Boolean(Some(true)),
             )) as Arc<dyn PhysicalExpr>
         });
@@ -697,7 +701,7 @@ fn lane_capacity_and_retained_resources_are_checked_at_admission() {
         Arc::new(MemoryConsumer::new("lane-boundary").register(&below_pool));
     assert!(matches!(
         LaneScanState::try_new(Arc::clone(&program), &below_memory),
-        Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+        Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
     ));
     assert_eq!(below_pool.reserved(), 0);
 
@@ -772,7 +776,7 @@ fn counted_serial_cycle_driver(rows: usize, overlap: bool) -> CollectionTestDriv
     let (batch, last_amount, name_last) =
         add_nav_register_at(batch, "amount", last_value_udaf(), Some(id(1)), 3, 4);
     let column = |name: &str| {
-        Arc::new(datafusion_physical_expr::expressions::Column::new(
+        Arc::new(datafusion::physical_expr::expressions::Column::new(
             name,
             batch.schema().index_of(name).unwrap(),
         )) as Arc<dyn PhysicalExpr>
@@ -1035,7 +1039,7 @@ fn serial_cycles_restart_restores_nullable_navigation_and_the_same_start() {
 
 #[test]
 fn oversized_direct_payload_saturates_and_rejects_direct_loop() {
-    use datafusion_expr::{col, lit};
+    use datafusion::logical_expr::{col, lit};
     let batch = make_batch(&[1], &[("A", vec![true])]);
     let pattern = rep(sym("A"), OneOrMore);
     let compiled = compile_test_pattern(pattern.clone(), &["A"]);
@@ -1055,8 +1059,8 @@ fn oversized_direct_payload_saturates_and_rejects_direct_loop() {
             a,
             SymbolEvalMode::Incremental,
             Some(Arc::new(
-                datafusion_physical_expr::expressions::Literal::new(
-                    datafusion_common::ScalarValue::Boolean(Some(true)),
+                datafusion::physical_expr::expressions::Literal::new(
+                    datafusion::common::ScalarValue::Boolean(Some(true)),
                 ),
             )),
             None,
@@ -1233,7 +1237,7 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
     use datafusion::arrow::array::UInt64Array;
     use datafusion::functions_aggregate::first_last::last_value_udaf;
     use datafusion::logical_expr::{Operator, col};
-    use datafusion_physical_expr::expressions::{BinaryExpr, Column, IsNullExpr};
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNullExpr};
     let pattern = concat(vec![
         rep(sym("BUY"), OneOrMore),
         sym("RET"),

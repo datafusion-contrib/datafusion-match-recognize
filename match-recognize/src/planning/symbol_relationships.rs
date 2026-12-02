@@ -26,7 +26,7 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::common::{DFSchemaRef, ScalarValue};
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{Expr, ExprSchemable, Operator, Volatility};
-use datafusion_optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use std::sync::Arc;
 
 /// Relationships the planner found between all pairs of pattern variables.

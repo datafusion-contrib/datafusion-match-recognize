@@ -18,7 +18,7 @@
 use std::fmt::Formatter;
 
 use datafusion::logical_expr::Expr;
-use datafusion_physical_plan::ExecutionPlan;
+use datafusion::physical_plan::ExecutionPlan;
 
 use crate::core::vm::VmTier;
 use crate::core::{

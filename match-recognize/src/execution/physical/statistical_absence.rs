@@ -23,17 +23,17 @@ use crate::planning::logical::{
     InternalSlotOwner, LogicalMatchProgram, LogicalSymbolPredicate,
 };
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::common::pruning::PrunableStatistics;
+use datafusion::common::stats::Precision;
+use datafusion::common::{DFSchema, ScalarValue, Statistics};
 use datafusion::logical_expr::Operator;
-use datafusion_common::pruning::PrunableStatistics;
-use datafusion_common::stats::Precision;
-use datafusion_common::{DFSchema, ScalarValue, Statistics};
-use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
-use datafusion_physical_expr_common::physical_expr::is_volatile;
-use datafusion_physical_plan::operator_statistics::StatisticsRegistry;
-use datafusion_physical_plan::projection::ProjectionExec;
-use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
-use datafusion_physical_plan::{ExecutionPlan, PhysicalExpr};
-use datafusion_pruning::PruningPredicateBuilder;
+use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
+use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 
 /// Prove which fully static symbols cannot match anywhere in the physical input.
 ///
@@ -207,16 +207,16 @@ mod tests {
         LogicalMatchOutput, LogicalMatchProgramInput, LogicalSymbolInput, MatchRecognize,
     };
     use datafusion::arrow::datatypes::Field;
+    use datafusion::common::stats::ColumnStatistics;
     use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
-    use datafusion_common::stats::ColumnStatistics;
-    use datafusion_physical_expr::expressions::Column;
-    use datafusion_physical_plan::operator_statistics::{
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::operator_statistics::{
         ClosureStatisticsProvider, StatisticsResult,
     };
-    use datafusion_physical_plan::test::exec::StatisticsExec;
+    use datafusion::physical_plan::test::exec::StatisticsExec;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn two_symbol_node() -> datafusion_common::Result<MatchRecognize> {
+    fn two_symbol_node() -> datafusion::common::Result<MatchRecognize> {
         MatchRecognize::try_new(
             LogicalPlanBuilder::empty(false)
                 .project(vec![lit(1_i64).alias("x")])?
@@ -256,7 +256,7 @@ mod tests {
         node: &MatchRecognize,
         schema: SchemaRef,
         statistics: Statistics,
-    ) -> datafusion_common::Result<Arc<dyn ExecutionPlan>> {
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         let source = Arc::new(StatisticsExec::new(statistics, schema.as_ref().clone()));
         let expressions = node
             .program()
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn registry_proofs_share_one_walk_and_provider_errors_remain_unknown()
-    -> datafusion_common::Result<()> {
+    -> datafusion::common::Result<()> {
         let node = two_symbol_node()?;
         let schema = int64_schema();
         let input = projected_statistics_source(
@@ -302,7 +302,7 @@ mod tests {
                 ClosureStatisticsProvider::new(move |_, _| {
                     provider_calls.fetch_add(1, Ordering::Relaxed);
                     if fail {
-                        return datafusion_common::exec_err!("statistics unavailable");
+                        return datafusion::common::exec_err!("statistics unavailable");
                     }
                     let exact = |value| Precision::Exact(ScalarValue::Int64(Some(value)));
                     Ok(StatisticsResult::Computed(
@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn duplicate_source_names_keep_conflicting_ordinal_statistics_unknown()
-    -> datafusion_common::Result<()> {
+    -> datafusion::common::Result<()> {
         let node = two_symbol_node()?;
         let exact = |value| Precision::Exact(ScalarValue::Int64(Some(value)));
         for duplicate in [false, true] {
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn match_aware_absence_pruning_gates_on_can_skip_candidate_evaluation()
-    -> datafusion_common::Result<()> {
+    -> datafusion::common::Result<()> {
         use crate::core::MatchMetadataColumn;
         use datafusion::arrow::array::BooleanArray;
         use datafusion::logical_expr::{

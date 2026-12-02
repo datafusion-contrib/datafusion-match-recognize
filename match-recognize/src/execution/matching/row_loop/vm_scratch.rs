@@ -39,8 +39,8 @@ use crate::execution::storage::collection::BatchCollection;
 use crate::planning::predicate::validate_decimal_scalar_value;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{DataFusionError, Result};
 use datafusion::scalar::ScalarValue;
-use datafusion_common::{DataFusionError, Result};
 
 #[inline]
 pub(crate) fn register_average(sum: u64, count: u64) -> Option<f64> {
@@ -57,7 +57,7 @@ pub(crate) fn register_decimal_average(
         return Ok(None);
     }
     let Some(scaled) = sum.checked_mul(i128::from(scale_factor)) else {
-        return datafusion_common::exec_err!(
+        return datafusion::common::exec_err!(
             "Decimal128 overflow while materializing VM AVG"
         );
     };
@@ -310,7 +310,7 @@ pub(crate) fn hydrate_fallback_aggregates(
 ) -> Result<()> {
     let candidate = || {
         candidate_input.ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE retained candidate projection has no input binding"
             )
         })
@@ -329,7 +329,7 @@ pub(crate) fn hydrate_fallback_aggregates(
                         candidate()?.scalar_at(column, row)?
                     }
                     BoundStateRead::AccumulatorOwned => {
-                        return datafusion_common::internal_err!(
+                        return datafusion::common::internal_err!(
                             "MATCH_RECOGNIZE physical scratch hydration requires VM-owned cells"
                         );
                     }
@@ -624,7 +624,7 @@ fn invalid_source(aggregate_idx: usize, reason: String) -> DataFusionError {
 
 pub(super) fn word_to_scalar(value: u64, dt: &DataType) -> Result<ScalarValue> {
     scalar_from_state_word(value, dt).ok_or_else(|| {
-        datafusion_common::internal_datafusion_err!(
+        datafusion::common::internal_datafusion_err!(
             "unsupported VM state scalar data type {dt}"
         )
     })
@@ -654,7 +654,7 @@ fn decimal_scalar(value: Option<i128>, dt: &DataType) -> Result<ScalarValue> {
         DataType::Decimal128(precision, scale) => {
             Ok(ScalarValue::Decimal128(value, *precision, *scale))
         }
-        _ => datafusion_common::internal_err!(
+        _ => datafusion::common::internal_err!(
             "unsupported VM Decimal128 state data type {dt}"
         ),
     }
@@ -666,7 +666,7 @@ pub(super) fn navigation_default_scalar(
 ) -> Result<ScalarValue> {
     match default_value {
         Some(value) if value.data_type() == *dt => Ok(value.clone()),
-        Some(value) => datafusion_common::internal_err!(
+        Some(value) => datafusion::common::internal_err!(
             "bound VM navigation default has type {}, expected {dt}",
             value.data_type()
         ),
@@ -681,7 +681,7 @@ impl BoundNavigation {
         symbol_names: &[Option<String>],
     ) -> Result<&str> {
         let index = usize::try_from(symbol_id).map_err(|_| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE classifier navigation symbol ID {symbol_id} overflows usize"
             )
         })?;
@@ -689,7 +689,7 @@ impl BoundNavigation {
             .get(index)
             .and_then(Option::as_deref)
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE classifier navigation symbol ID {index} is out of bounds"
                 )
             })

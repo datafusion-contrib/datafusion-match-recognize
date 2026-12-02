@@ -19,7 +19,7 @@ use super::path::PathStep;
 use crate::core::{AbsoluteRow, AfterMatchSkip, PhysicalRowCount, SymbolId};
 use crate::execution::common::coordinates::absolute_row_to_usize;
 use crate::nfa::CompiledAutomaton;
-use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion::common::{DataFusionError, Result, internal_err};
 
 /// Input-schema column checked while the executable program is constructed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -298,7 +298,7 @@ impl ResolvedAfterMatchSkip {
                     ))
                 })?;
                 if target_row <= match_start_row {
-                    return datafusion_common::exec_err!(
+                    return datafusion::common::exec_err!(
                         "AFTER MATCH SKIP TO {} {}: skip target at row {} does not advance past the first row {} of the match",
                         target_label,
                         name,

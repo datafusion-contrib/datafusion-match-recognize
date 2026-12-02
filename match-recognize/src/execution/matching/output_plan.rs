@@ -27,10 +27,10 @@ use crate::planning::logical::MAX_DIRECT_EDGE_OFFSET;
 use crate::planning::logical::MetadataEndpoint;
 pub(crate) use crate::planning::logical::SelectedReductionOp;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::projection::{ProjectionExpr, ProjectionExprs};
 
 /// Passthrough output slots that retain their partition values on virtual rows.
 #[derive(Debug, Clone, Default)]
@@ -313,7 +313,7 @@ pub(crate) struct ExecutableEdge {
     pub(crate) last: bool,
     pub(crate) logical_offset: usize,
     pub(crate) physical_shift: i64,
-    pub(crate) default_value: Option<datafusion_common::ScalarValue>,
+    pub(crate) default_value: Option<datafusion::common::ScalarValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

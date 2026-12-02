@@ -15,7 +15,7 @@
 
 //! Resumable matching progress and coarse runtime work reporting.
 
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 /// Outcome of one resumable compute step.
 #[derive(Debug, PartialEq, Eq)]
@@ -130,7 +130,7 @@ impl<'a> CoarseWorkBatch<'a> {
 #[cfg(test)]
 mod tests {
     use super::CoarseWorkCounter;
-    use datafusion_common::DataFusionError;
+    use datafusion::common::DataFusionError;
 
     #[test]
     fn phase_flush_keeps_operation_error_primary_and_counter_reusable() {

@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 use super::InputBatch;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_hash_grouped_order::GroupedBatch;
 
 use crate::execution::common::work::WorkGovernor;
@@ -98,7 +98,7 @@ impl PhysicalInput {
     ) -> Result<()> {
         let Some(batch) = batch else {
             if self.open_group_start.is_some() {
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE grouped input ended inside an incomplete partition"
                 );
             }
@@ -120,7 +120,7 @@ impl PhysicalInput {
         if batch.num_rows() == 0
             && ranges.as_ref().is_some_and(|ranges| !ranges.is_empty())
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE empty grouped batch contains partition ranges"
             );
         }
@@ -245,7 +245,7 @@ impl PhysicalInput {
                 let origin = self.selected_end;
                 self.selected_end =
                     origin.checked_add(raw.num_rows()).ok_or_else(|| {
-                        datafusion_common::DataFusionError::ResourcesExhausted(
+                        datafusion::common::DataFusionError::ResourcesExhausted(
                             "MATCH_RECOGNIZE physical head end exceeds usize".into(),
                         )
                     })?;
@@ -324,13 +324,13 @@ mod admission_drop_tests {
     };
     use datafusion::arrow::array::{Array, ArrayRef, Int32Array};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::logical_expr::Operator;
-    use datafusion_common::{DataFusionError, ScalarValue};
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::{DataFusionError, ScalarValue};
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool,
     };
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion_hash_grouped_order::PartitionRange;
-    use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
     use std::fmt::{Display, Formatter};
     use std::num::NonZeroUsize;
     use std::sync::Weak;

@@ -15,10 +15,10 @@
 
 //! Transactional memory-pool accounting for retained state containers.
 
-use datafusion_common::utils::proxy::VecAllocExt;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_execution::memory_pool::{
+use datafusion::common::utils::proxy::VecAllocExt;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, UnboundedMemoryPool,
 };
 use std::mem::size_of;
@@ -137,7 +137,7 @@ pub(crate) fn try_reserve_accounted<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion_execution::memory_pool::GreedyMemoryPool;
+    use datafusion::execution::memory_pool::GreedyMemoryPool;
 
     fn reservation(pool: &Arc<dyn MemoryPool>) -> MemoryReservation {
         MemoryConsumer::new("state-growth-test").register(pool)

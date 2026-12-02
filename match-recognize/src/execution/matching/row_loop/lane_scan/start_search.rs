@@ -29,8 +29,8 @@ use crate::execution::matching::symbols::BoolColumnProvider;
 use crate::execution::storage::collection::BatchCollection;
 use crate::nfa::AutomatonStateId;
 use datafusion::arrow::{array::AsArray, datatypes::UInt64Type};
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
 const UNSEEN: usize = usize::MAX;

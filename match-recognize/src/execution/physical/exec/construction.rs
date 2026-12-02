@@ -30,12 +30,12 @@ use crate::execution::matching::{
 use crate::nfa::{CompiledAutomaton, PatternCompileLimits, SymbolStatus};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::catalog::Session;
+use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_planner::PhysicalPlanner;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion_physical_plan::ExecutionPlan;
 
 use crate::execution::physical::properties::{
     PhysicalPropertiesInput, PropertiesBuilder, ordered_partition_by_indices,
@@ -61,7 +61,7 @@ pub(crate) struct MatchPlanLayout {
     pub(super) bypass_never_ordering: bool,
     pub(super) partition_by: Vec<Arc<dyn PhysicalExpr>>,
     pub(super) order_by: Option<LexOrdering>,
-    pub(super) cache: Arc<datafusion_physical_plan::execution_plan::PlanProperties>,
+    pub(super) cache: Arc<datafusion::physical_plan::execution_plan::PlanProperties>,
     pub(super) maintains_input_order: bool,
     pub(super) ordered_partition_by_indices: Vec<usize>,
     pub(super) output_bindings: OutputPartitionBindings,
@@ -354,7 +354,7 @@ pub(super) fn program_bypasses_ordering_for_never(
     order_by: Option<&LexOrdering>,
 ) -> bool {
     use crate::core::{EmptyMatchesMode, RowsPerMatch};
-    use datafusion_physical_expr::expressions::Column;
+    use datafusion::physical_expr::expressions::Column;
 
     !matches!(
         program.rows_per_match(),

@@ -25,6 +25,7 @@ use crate::core::{
 };
 use crate::planning::NamedExpr;
 use datafusion::arrow::datatypes::{DataType, Field};
+use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
@@ -34,7 +35,6 @@ use datafusion::logical_expr::{
     Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, SortExpr, WindowFrame,
     WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
 };
-use datafusion_common::ScalarValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -1095,7 +1095,7 @@ mod expr_rebasing_tests {
             for with_offset in [false, true] {
                 for (value, needs_guard) in [
                     (fallible.clone(), true),
-                    (datafusion_functions::math::random().call(vec![]), true),
+                    (datafusion::functions::math::random().call(vec![]), true),
                     (col("denom"), false),
                     (lit(42_i64), false),
                 ] {
@@ -1273,7 +1273,7 @@ mod expr_rebasing_tests {
             Expr::Column(computed_col.clone())
         );
         let get_field_call =
-            datafusion_functions::core::get_field().call(vec![col("s"), lit("a")]);
+            datafusion::functions::core::get_field().call(vec![col("s"), lit("a")]);
         assert_eq!(
             bindings.rebase_non_literal(&get_field_call)?,
             get_field_call

@@ -28,7 +28,7 @@ use datafusion::arrow::array::{
     LargeStringArray, StringArray, StringViewArray,
 };
 use datafusion::arrow::datatypes::DataType;
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 #[inline(always)]
 fn read_register(reg_slice: &[u64], slot: RegisterId, offset: usize) -> u64 {
@@ -150,7 +150,7 @@ fn retained_row_bytes(array: &dyn Array, row: usize) -> Result<&[u8]> {
             .as_any()
             .downcast_ref::<StringArray>()
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("expected StringArray")
+                datafusion::common::internal_datafusion_err!("expected StringArray")
             })?
             .value(row)
             .as_bytes()),
@@ -158,7 +158,7 @@ fn retained_row_bytes(array: &dyn Array, row: usize) -> Result<&[u8]> {
             .as_any()
             .downcast_ref::<LargeStringArray>()
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("expected LargeStringArray")
+                datafusion::common::internal_datafusion_err!("expected LargeStringArray")
             })?
             .value(row)
             .as_bytes()),
@@ -166,7 +166,7 @@ fn retained_row_bytes(array: &dyn Array, row: usize) -> Result<&[u8]> {
             .as_any()
             .downcast_ref::<StringViewArray>()
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("expected StringViewArray")
+                datafusion::common::internal_datafusion_err!("expected StringViewArray")
             })?
             .value(row)
             .as_bytes()),
@@ -174,33 +174,33 @@ fn retained_row_bytes(array: &dyn Array, row: usize) -> Result<&[u8]> {
             .as_any()
             .downcast_ref::<BinaryArray>()
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("expected BinaryArray")
+                datafusion::common::internal_datafusion_err!("expected BinaryArray")
             })?
             .value(row)),
         DataType::LargeBinary => Ok(array
             .as_any()
             .downcast_ref::<LargeBinaryArray>()
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("expected LargeBinaryArray")
+                datafusion::common::internal_datafusion_err!("expected LargeBinaryArray")
             })?
             .value(row)),
         DataType::BinaryView => Ok(array
             .as_any()
             .downcast_ref::<BinaryViewArray>()
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("expected BinaryViewArray")
+                datafusion::common::internal_datafusion_err!("expected BinaryViewArray")
             })?
             .value(row)),
         DataType::FixedSizeBinary(_) => Ok(array
             .as_any()
             .downcast_ref::<FixedSizeBinaryArray>()
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "expected FixedSizeBinaryArray"
                 )
             })?
             .value(row)),
-        other => datafusion_common::internal_err!(
+        other => datafusion::common::internal_err!(
             "MATCH_RECOGNIZE retained-row MIN/MAX does not support Arrow type {other}"
         ),
     }
@@ -215,7 +215,7 @@ fn apply_retained_row_extrema(
     agg_engine: &AggregateEngine<'_, '_>,
 ) -> Result<()> {
     let count_slot = nonnull_count.ok_or_else(|| {
-        datafusion_common::internal_datafusion_err!(
+        datafusion::common::internal_datafusion_err!(
             "MATCH_RECOGNIZE retained-row MIN/MAX writer missing non-null count tracker"
         )
     })?;
@@ -224,7 +224,7 @@ fn apply_retained_row_extrema(
         .checked_add(agg_engine.current_row)
         .filter(|&row| row < agg_engine.input_buffer.num_rows())
         .ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE retained-row MIN/MAX current row is outside retained input"
             )
         })?;
@@ -234,7 +234,7 @@ fn apply_retained_row_extrema(
         .and_then(|row| u64::try_from(row).ok())
         .map(AbsoluteRow::new)
         .ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE retained-row MIN/MAX current row overflows u64"
             )
         })?;
@@ -251,7 +251,7 @@ fn apply_retained_row_extrema(
         .and_then(|row| row.checked_sub(agg_engine.global_row_offset))
         .filter(|&row| row < agg_engine.input_buffer.num_rows())
         .ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE retained-row MIN/MAX row is outside retained input"
             )
         })?;
@@ -483,7 +483,7 @@ mod tests {
 
     #[test]
     fn bound_writers_skip_both_value_and_tracker_on_null_inputs()
-    -> datafusion_common::Result<()> {
+    -> datafusion::common::Result<()> {
         use super::{
             BoundRegisterWriter, DecimalUpdate, RegisterUpdate, apply_direct_updates,
         };
@@ -585,11 +585,10 @@ mod tests {
         use crate::execution::matching::program::validated_vm::{
             BoundRegisterWriter, RegisterUpdate, bind_test_update_program,
         };
+        use crate::execution::matching::row_loop::statistical_state::datafusion_statistical_accumulator;
         use datafusion::arrow::array::Float64Array;
-        use datafusion::functions_aggregate::variance::VarianceAccumulator;
-        use datafusion::logical_expr::Accumulator;
+        use datafusion::functions_aggregate::variance::var_pop_udaf;
         use datafusion::scalar::ScalarValue;
-        use datafusion_functions_aggregate_common::stats::StatsType;
         use std::sync::Arc;
         let layout = RegisterLayout::builder(
             5,
@@ -638,7 +637,7 @@ mod tests {
         const GUARD: u64 = 0xdead_beef;
         let mut registers = [GUARD; 16];
         registers[2..5].fill(0);
-        let mut expected = VarianceAccumulator::try_new(StatsType::Population).unwrap();
+        let mut expected = datafusion_statistical_accumulator(&var_pop_udaf());
         for value in [10_000_000_000_000_000.0, 10_000_000_000_000_004.0] {
             expected
                 .update_batch(&[Arc::new(Float64Array::from(vec![value]))])

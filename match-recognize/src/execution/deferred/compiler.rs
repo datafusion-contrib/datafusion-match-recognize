@@ -27,9 +27,9 @@ use datafusion::logical_expr::{
     Expr, Volatility, physical_planning_context::PhysicalPlanningContext,
 };
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::aggregate::{LoweredAggregate, LoweredAggregateBuilder};
 use datafusion::physical_planner::PhysicalPlanner;
-use datafusion_physical_expr::ScalarFunctionExpr;
-use datafusion_physical_expr::aggregate::{LoweredAggregate, LoweredAggregateBuilder};
 
 use crate::core::{MatchMetadataColumn, NavigationOffset, SymbolId};
 use crate::execution::common::expression::{
@@ -262,7 +262,7 @@ impl DeferredEvaluatorFactory {
 
     pub(crate) fn candidate_history(
         &self,
-        memory: &datafusion_execution::memory_pool::MemoryReservation,
+        memory: &datafusion::execution::memory_pool::MemoryReservation,
     ) -> Result<CandidateHistory> {
         // The caller retains the global halo; each bound predicate owns its
         // narrower lookahead budget for evaluation.
@@ -409,7 +409,7 @@ fn rebase_physical_expr(
             .get(column.index())
             .copied()
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(format!(
+                datafusion::common::DataFusionError::Internal(format!(
                     "deferred expression column {} references index {} outside source mapping of length {}",
                     column.name(),
                     column.index(),
@@ -417,14 +417,14 @@ fn rebase_physical_expr(
                 ))
             })?
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::Internal(format!(
+                datafusion::common::DataFusionError::Internal(format!(
                     "deferred expression requires source column {} at index {}, but the evaluator input does not provide it",
                     column.name(),
                     column.index()
                 ))
             })?;
         let target_field = target_schema.fields().get(target_index).ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(format!(
+            datafusion::common::DataFusionError::Internal(format!(
                 "deferred expression maps source column {} to index {target_index} outside evaluator schema of length {}",
                 column.name(),
                 target_schema.fields().len()
@@ -455,7 +455,7 @@ fn plan_history(
         let field = match owner {
             DeferredHistorySlotOwner::Input { ordinal } => {
                 let actual = physical_input_schema.fields().get(ordinal).ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(format!(
+                    datafusion::common::DataFusionError::Internal(format!(
                         "deferred history input ordinal {ordinal} is outside physical input schema of length {}",
                         physical_input_schema.fields().len()
                     ))
@@ -511,14 +511,14 @@ fn plan_operation(
 ) -> Result<(DeferredAggregateOperation, Field)> {
     let expression = operation.expr().clone().unalias();
     let Expr::WindowFunction(window) = expression else {
-        return datafusion_common::internal_err!(
+        return datafusion::common::internal_err!(
             "sealed deferred operation was not a window function"
         );
     };
     let udaf = match window.fun {
         datafusion::logical_expr::WindowFunctionDefinition::AggregateUDF(udaf) => udaf,
         other => {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "sealed deferred operation uses non-aggregate window function {}",
                 other.name()
             );

@@ -25,9 +25,9 @@ use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::heap_size::{DFHeapSize, DFHeapSizeCtx};
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::mem::size_of;
 use std::ops::Range;
 
@@ -398,7 +398,7 @@ impl BatchCollection {
         completed: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<(usize, usize)> {
         if global_row >= self.num_rows() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection row {global_row} is outside {} rows",
                 self.num_rows()
             );
@@ -492,7 +492,7 @@ mod tests {
     use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
     use datafusion::arrow::array::{Array, Int32Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::sync::Arc;

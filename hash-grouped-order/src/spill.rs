@@ -14,7 +14,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 //! Radix hash-partitioned spilling and heavy-hitter external
-//! [`SortExec`](datafusion_physical_plan::sorts::sort::SortExec) fallback.
+//! [`SortExec`](datafusion::physical_plan::sorts::sort::SortExec) fallback.
 
 mod external_sort;
 #[cfg(test)]
@@ -27,16 +27,16 @@ use datafusion::arrow::array::{ArrayRef, UInt32Array};
 use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::compute::take;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::hash_utils::{RandomState, create_hashes};
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::SendableRecordBatchStream;
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_execution::spill_file::SpillFile;
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_plan::spill::SpillManager;
-use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::common::hash_utils::{RandomState, create_hashes};
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::spill_file::SpillFile;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::spill::SpillManager;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryFutureExt};
 
 use crate::config::{CooperativeBudget, SpillConfig};
@@ -46,7 +46,7 @@ use crate::stream::maybe_yield;
 #[cfg(test)]
 use datafusion::arrow::compute::SortOptions;
 #[cfg(test)]
-use datafusion_execution::TaskContext;
+use datafusion::execution::TaskContext;
 pub(crate) use external_sort::{ExternalSortAdapter, open_external_sort_stream};
 
 /// Completed IPC files in arrival order, with their dictionary-rotation metadata
@@ -116,7 +116,7 @@ impl<'a> RadixSpillPartitioner<'a> {
             .checked_mul(2)
             .and_then(|n| n.checked_add(1))
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::ResourcesExhausted(
+                datafusion::common::DataFusionError::ResourcesExhausted(
                     "radix bucket storage size overflow".to_owned(),
                 )
             })?;
@@ -124,7 +124,7 @@ impl<'a> RadixSpillPartitioner<'a> {
             .checked_mul(size_of::<SequentialSpillWriter>())
             .and_then(|b| b.checked_add(csr_meta_elems.checked_mul(size_of::<u32>())?))
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::ResourcesExhausted(
+                datafusion::common::DataFusionError::ResourcesExhausted(
                     "radix bucket storage size overflow".to_owned(),
                 )
             })?;
@@ -165,7 +165,7 @@ impl<'a> RadixSpillPartitioner<'a> {
 
     fn scratch_bytes_for(&self, chunk_rows: usize) -> Result<usize> {
         let overflow = || {
-            datafusion_common::DataFusionError::ResourcesExhausted(
+            datafusion::common::DataFusionError::ResourcesExhausted(
                 "radix scratch size overflow".to_owned(),
             )
         };
@@ -259,7 +259,7 @@ impl<'a> RadixSpillPartitioner<'a> {
         self.hashes.clear();
         if self.hashes.capacity() < chunk_rows {
             self.hashes.try_reserve_exact(chunk_rows).map_err(|e| {
-                datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+                datafusion::common::DataFusionError::ResourcesExhausted(e.to_string())
             })?;
         }
         self.hashes.resize(chunk_rows, 0);
@@ -272,7 +272,7 @@ impl<'a> RadixSpillPartitioner<'a> {
             self.row_indices
                 .try_reserve_exact(chunk_rows)
                 .map_err(|e| {
-                    datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+                    datafusion::common::DataFusionError::ResourcesExhausted(e.to_string())
                 })?;
         }
         self.row_indices.resize(chunk_rows, 0);
@@ -499,7 +499,7 @@ fn open_spill_sink(spill_manager: &SpillManager, msg: &str) -> Result<SpillSink>
 }
 
 /// Spill an arbitrary stream + pre-buffered batches straight to disk files so
-/// DataFusion's external [`SortExec`](datafusion_physical_plan::sorts::sort::SortExec)
+/// DataFusion's external [`SortExec`](datafusion::physical_plan::sorts::sort::SortExec)
 /// can sort them under strict memory bounds.
 ///
 /// Non-dictionary batches share one incremental file. Dictionary schemas rotate
@@ -576,7 +576,7 @@ impl SequentialSpillWriter {
         self.staged
             .try_reserve_exact(capacity - self.staged.len())
             .map_err(|e| {
-                datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+                datafusion::common::DataFusionError::ResourcesExhausted(e.to_string())
             })?;
         self.staged_rows += batch.num_rows();
         self.staged.push(batch);
@@ -654,14 +654,14 @@ impl SequentialSpillWriter {
             let slot_bytes = size_of::<Arc<dyn SpillFile>>();
             let additional = self.files.capacity().max(1);
             let bytes = additional.checked_mul(slot_bytes).ok_or_else(|| {
-                datafusion_common::DataFusionError::ResourcesExhausted(
+                datafusion::common::DataFusionError::ResourcesExhausted(
                     "spill file handle size overflow".to_owned(),
                 )
             })?;
             memory.try_grow(bytes)?;
             self.file_bytes += bytes;
             self.files.try_reserve_exact(additional).map_err(|error| {
-                datafusion_common::DataFusionError::ResourcesExhausted(error.to_string())
+                datafusion::common::DataFusionError::ResourcesExhausted(error.to_string())
             })?;
         }
         self.files.push(file);

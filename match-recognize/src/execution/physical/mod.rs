@@ -34,7 +34,7 @@ pub use exec::{match_recognize_grouped_order_rule, try_absorb_synthetic_row_filt
 pub(crate) use planner::plan_match_recognize_extension;
 pub use planner::{MatchRecognizeQueryPlanner, match_recognize_extension_planner};
 
-use datafusion_physical_plan::ExecutionPlan;
+use datafusion::physical_plan::ExecutionPlan;
 
 /// Whether `plan` itself is this crate's `MATCH_RECOGNIZE` physical operator.
 ///

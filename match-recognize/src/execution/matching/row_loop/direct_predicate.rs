@@ -49,13 +49,13 @@ pub(crate) enum VmError {
     InvalidSource,
     DivisionByZero,
     Overflow,
-    External(std::sync::Arc<datafusion_common::DataFusionError>),
+    External(std::sync::Arc<datafusion::common::DataFusionError>),
 }
 
 impl VmError {
-    pub(crate) fn into_datafusion(self) -> datafusion_common::DataFusionError {
+    pub(crate) fn into_datafusion(self) -> datafusion::common::DataFusionError {
         use datafusion::arrow::error::ArrowError;
-        use datafusion_common::DataFusionError;
+        use datafusion::common::DataFusionError;
         match self {
             Self::DivisionByZero => ArrowError::DivideByZero.into(),
             Self::External(error) => DataFusionError::Shared(error),
@@ -87,9 +87,9 @@ impl std::error::Error for VmError {
     }
 }
 
-impl From<datafusion_common::DataFusionError> for VmError {
+impl From<datafusion::common::DataFusionError> for VmError {
     #[cold]
-    fn from(error: datafusion_common::DataFusionError) -> Self {
+    fn from(error: datafusion::common::DataFusionError) -> Self {
         Self::External(std::sync::Arc::new(error))
     }
 }
@@ -99,7 +99,7 @@ impl From<datafusion::arrow::error::ArrowError> for VmError {
     fn from(error: datafusion::arrow::error::ArrowError) -> Self {
         match error {
             datafusion::arrow::error::ArrowError::DivideByZero => Self::DivisionByZero,
-            error => Self::from(datafusion_common::DataFusionError::from(error)),
+            error => Self::from(datafusion::common::DataFusionError::from(error)),
         }
     }
 }

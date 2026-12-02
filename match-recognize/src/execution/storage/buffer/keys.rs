@@ -16,8 +16,8 @@
 //! Cooperative work and retained-memory accounting for partition keys.
 
 use datafusion::arrow::array::Array;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::common::{DataFusionError, Result};
 
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::common::scheduling::SliceControl;

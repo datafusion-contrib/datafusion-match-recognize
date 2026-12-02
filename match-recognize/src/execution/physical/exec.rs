@@ -23,27 +23,27 @@
 //! Matching can discard or repeat input rows, so its cardinality effect is
 //! unknown. Cardinality-sensitive reductions must remain above the matcher.
 
-use datafusion_common::stats::Precision;
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{Result, exec_err, internal_err};
+use datafusion::common::stats::Precision;
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{Result, exec_err, internal_err};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::ColumnStatistics;
+use datafusion::physical_plan::PhysicalExpr;
+use datafusion::physical_plan::execution_plan::{
+    ChildrenPropertiesMode, ReplaceChildrenOptions, Statistics,
+};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements,
+    SendableRecordBatchStream, apply_expression_roots,
+};
 use datafusion_hash_grouped_order::{
     BoundedPartitionFilter, GroupEmitOrder, GroupedOrderConsumer, GroupedOrderTarget,
     HashGroupedOrderExec, HashGroupedOrderRule, PartitionMaskExtractor,
-};
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_plan::ColumnStatistics;
-use datafusion_physical_plan::PhysicalExpr;
-use datafusion_physical_plan::execution_plan::{
-    ChildrenPropertiesMode, ReplaceChildrenOptions, Statistics,
-};
-use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
-use datafusion_physical_plan::repartition::RepartitionExec;
-use datafusion_physical_plan::sorts::sort::SortExec;
-use datafusion_physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion_physical_plan::statistics::{ChildStats, StatisticsArgs};
-use datafusion_physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements,
-    SendableRecordBatchStream, apply_expression_roots,
 };
 
 use std::num::NonZeroUsize;
@@ -64,7 +64,7 @@ use crate::execution::matching::{
 };
 use crate::nfa::PatternCompileLimits;
 use crate::nfa_executor::{ExecutePatternInput, execute_pattern};
-use datafusion_physical_expr_common::sort_expr::{
+use datafusion::physical_expr_common::sort_expr::{
     LexOrdering, OrderingRequirements, PhysicalSortExpr,
 };
 
@@ -470,7 +470,7 @@ impl MatchRecognizePatternExec {
         private_input_exprs.push(Arc::clone(&chunk_input_expr));
         let repartition = RepartitionExec::try_new(
             halo,
-            datafusion_physical_plan::Partitioning::Hash(
+            datafusion::physical_plan::Partitioning::Hash(
                 private_input_exprs.clone(),
                 output_partitions,
             ),
@@ -630,7 +630,7 @@ impl ExecutionPlan for MatchRecognizePatternExec {
 
     fn properties(
         &self,
-    ) -> &Arc<datafusion_physical_plan::execution_plan::PlanProperties> {
+    ) -> &Arc<datafusion::physical_plan::execution_plan::PlanProperties> {
         &self.bound.layout.cache
     }
 
@@ -678,7 +678,7 @@ impl ExecutionPlan for MatchRecognizePatternExec {
     fn execute(
         &self,
         partition: usize,
-        context: Arc<datafusion_execution::TaskContext>,
+        context: Arc<datafusion::execution::TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         log::debug!("Executing MatchRecognizePatternExec for partition {partition}");
         let flush_threshold = context.session_config().batch_size();
@@ -800,15 +800,15 @@ impl ExecutionPlan for MatchRecognizePatternExec {
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
         if self.can_bypass_ordering_for_never() {
             return InputDistributionRequirements::new(vec![
-                datafusion_physical_plan::Distribution::UnspecifiedDistribution,
+                datafusion::physical_plan::Distribution::UnspecifiedDistribution,
             ]);
         }
         let keys = self.partition_keys();
 
         let distribution = if keys.is_empty() {
-            datafusion_physical_plan::Distribution::SinglePartition
+            datafusion::physical_plan::Distribution::SinglePartition
         } else {
-            datafusion_physical_plan::Distribution::KeyPartitioned(keys)
+            datafusion::physical_plan::Distribution::KeyPartitioned(keys)
         };
 
         InputDistributionRequirements::new(vec![distribution])

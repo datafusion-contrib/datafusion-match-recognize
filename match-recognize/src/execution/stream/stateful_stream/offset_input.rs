@@ -29,9 +29,9 @@ use datafusion::arrow::buffer::BooleanBuffer;
 use datafusion::arrow::compute::kernels::zip::zip;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::utils::proxy::VecAllocExt;
-use datafusion_common::{Result, ScalarValue};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::utils::proxy::VecAllocExt;
+use datafusion::common::{Result, ScalarValue};
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::ops::Range;
 
 /// Clip lookbehind to the anchor's partition within retained history.
@@ -483,7 +483,7 @@ mod tests {
     use crate::execution::stream::ordered_input::OrderedInput;
     use datafusion::arrow::array::{AsArray, Int32Array};
     use datafusion::arrow::datatypes::{Field, Int32Type, Schema};
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::{num::NonZeroUsize, sync::Arc};
@@ -623,7 +623,7 @@ mod tests {
         blocker.try_grow(limit)?;
         assert!(matches!(
             prepare_offsets(&mut input, &offsets, &memory).await,
-            Err(datafusion_common::DataFusionError::ResourcesExhausted(message)) if message.contains("offset views")
+            Err(datafusion::common::DataFusionError::ResourcesExhausted(message)) if message.contains("offset views")
         ));
         drop(blocker);
         assert_eq!(pool.reserved(), 0);
@@ -696,7 +696,7 @@ mod tests {
         let denied = prepare_offsets(&mut input, &shifted, &memory).await;
         assert!(matches!(
             denied,
-            Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+            Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
         ));
         assert_eq!(pool.reserved(), 0);
         let (adapted, _lease) = prepare_offsets(&mut input, &shifted, &state).await?;
@@ -715,7 +715,7 @@ mod tests {
     }
     #[test]
     fn offset_default_payload_is_admitted_before_materializing() -> Result<()> {
-        use datafusion_common::{DataFusionError, ScalarValue};
+        use datafusion::common::{DataFusionError, ScalarValue};
         let long = "δ".repeat(16_384);
         let rows = COARSE_WORK_BATCH_SIZE;
         let defaults = [
@@ -811,7 +811,7 @@ mod tests {
     -> Result<()> {
         use datafusion::arrow::array::{DictionaryArray, Int8Array, StringArray};
         use datafusion::arrow::datatypes::Int8Type;
-        use datafusion_common::ScalarValue;
+        use datafusion::common::ScalarValue;
 
         // The selected head starts and ends inside retained history. Mixed
         // group lengths exercise both sides of every offset, including groups
@@ -1031,7 +1031,7 @@ mod tests {
     async fn primitive_defaulted_offsets_share_single_view_across_partitions()
     -> Result<()> {
         use datafusion::arrow::array::Float64Array;
-        use datafusion_common::{DataFusionError, ScalarValue};
+        use datafusion::common::{DataFusionError, ScalarValue};
 
         let lengths = [1usize, 3, 2, 5, 1, 4, 2, 6];
         let mut pos = 0;

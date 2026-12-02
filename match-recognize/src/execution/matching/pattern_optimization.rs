@@ -25,13 +25,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::core::{NormalizedPattern, SymbolId};
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 use super::PatternMatcher;
 use super::symbols::BoolColumnProvider;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
 use crate::nfa::{CompiledAutomaton, PatternOptimizer, SymbolStatus};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use crate::execution::matching::SymbolColumn;
 
@@ -65,7 +65,7 @@ impl AbsentSymbolScan {
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<bool> {
         if provider.num_rows() != self.rows || columns.len() != self.columns {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE absence scan input changed across suspension"
             );
         }
@@ -112,7 +112,7 @@ impl AbsentSymbolScan {
     }
     pub(crate) fn finish(self) -> Result<Vec<SymbolId>> {
         if self.column != self.columns {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE published an incomplete absence scan"
             );
         }
@@ -133,7 +133,7 @@ fn normalize_absent_symbols(
             .get(symbol.index())
             .and_then(Option::as_ref)
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE absence fact has no stable user-symbol identity"
                 )
             })?;

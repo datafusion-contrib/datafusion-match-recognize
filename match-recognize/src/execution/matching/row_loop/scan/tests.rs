@@ -55,10 +55,10 @@ use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::DataFusionError;
 use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
-use datafusion_common::DataFusionError;
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::aggregate::AggregateExprBuilder;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -456,7 +456,7 @@ fn named_test_helper(
 fn failed_first_row_reuses_accounted_seed_capacity_for_the_next_candidate() {
     use crate::execution::matching::row_loop::thread_store::ThreadStore;
     use crate::execution::matching::row_loop::types::ActiveThread;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -535,7 +535,7 @@ fn failed_first_row_reuses_accounted_seed_capacity_for_the_next_candidate() {
 #[test]
 fn final_edge_move_commits_active_cursor_before_normal_governor_yield() {
     let (_, matcher, input, provider) = named_test_helper(true);
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics =
         crate::execution::metrics::PatternMetrics::new_stateful(&metrics_set, 0);
     let mut matcher = matcher.with_metrics(&metrics);
@@ -653,7 +653,7 @@ fn pending_consumed_history_verification_resumes_or_discards_without_repeating_t
         DataType::Boolean,
         false,
     )]));
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics =
         crate::execution::metrics::PatternMetrics::new_stateful(&metrics_set, 0);
     let mut matcher = build_test_matcher(
@@ -877,8 +877,10 @@ fn direct_predicate_work_scan_cancellation_is_atomic_and_retryable() {
         Arc::new(CompiledAutomaton::compile(&normalized_pattern, &["A".into()]).unwrap());
     // A full tree with 256 leaves and one NOT reaches both the 512 source-node
     // ceiling and the 768-operation budget. Every AND has a true left operand.
-    let mut leaves = vec![datafusion_expr::lit(true); 256];
-    leaves[0] = datafusion_expr::Expr::Not(Box::new(datafusion_expr::lit(false)));
+    let mut leaves = vec![datafusion::logical_expr::lit(true); 256];
+    leaves[0] = datafusion::logical_expr::Expr::Not(Box::new(
+        datafusion::logical_expr::lit(false),
+    ));
     while leaves.len() > 1 {
         leaves = leaves
             .as_chunks::<2>()
@@ -895,7 +897,7 @@ fn direct_predicate_work_scan_cancellation_is_atomic_and_retryable() {
         true,
     ));
     let abort = Arc::new(AtomicBool::new(false));
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics =
         crate::execution::metrics::PatternMetrics::new_stateful(&metrics_set, 0);
     let runtime_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
@@ -1062,7 +1064,7 @@ impl RowFinalizationHarness {
         test_session(&self.matcher, &self.provider, &self.input, ctx)
     }
 
-    fn resume(&self, ctx: &mut ScanContext) -> datafusion_common::Result<ComputeStep> {
+    fn resume(&self, ctx: &mut ScanContext) -> datafusion::common::Result<ComputeStep> {
         self.matcher.resume_candidate_scan(self.session(ctx))
     }
 
@@ -1249,8 +1251,8 @@ fn resume_uses_the_thread_tier_owned_by_the_continuation() {
 
 fn evaluate_wide_arguments(
     engine: &mut AggregateEngine<'_, '_>,
-    report: &mut dyn FnMut(usize) -> datafusion_common::Result<()>,
-) -> datafusion_common::Result<()> {
+    report: &mut dyn FnMut(usize) -> datafusion::common::Result<()>,
+) -> datafusion::common::Result<()> {
     use crate::execution::common::progress::CoarseWorkCounter;
     use crate::execution::matching::row_loop::provider::ValueProvider;
 

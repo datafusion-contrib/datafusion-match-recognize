@@ -30,8 +30,8 @@ use datafusion::arrow::datatypes::{
     BinaryViewType, ByteViewType, DataType, Schema, StringViewType,
 };
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use super::{GatherIndex, ScratchReservation};
 

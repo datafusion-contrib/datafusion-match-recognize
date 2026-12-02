@@ -18,14 +18,14 @@ use crate::execution::matching::ResolvedBoolColumn;
 use crate::execution::matching::graph::start_guard::{StartCondition, StaticStartWindow};
 use crate::execution::matching::symbols::{BoolColumnProvider, RowLocation, is_true};
 use datafusion::arrow::array::{Array, BooleanArray};
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 // Flat Boolean membership and precheck inputs for candidate evaluation.
 
 #[cfg(test)]
 use datafusion::arrow::array::AsArray;
-use datafusion_common::DataFusionError;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::{ops::Range, sync::Arc};
 
 #[derive(Debug)]
@@ -405,7 +405,7 @@ impl BoolColumnProvider for MultiBatchBoolColumns {
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<bool> {
         if range.start > range.end || range.end > self.num_rows() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE presence range {range:?} is outside its Boolean provider"
             );
         }

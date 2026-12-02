@@ -23,17 +23,17 @@ use std::time::Instant;
 use datafusion::arrow::array::{ArrayRef, make_comparator};
 use datafusion::arrow::compute::{SortOptions, partition};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
-use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion_physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion_physical_plan::sorts::sort::SortExec;
-use datafusion_physical_plan::spill::SpillManager;
-use datafusion_physical_plan::{
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::spill::SpillManager;
+use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
 use futures::StreamExt;
@@ -145,7 +145,7 @@ pub(crate) fn open_external_sort_stream(
         .map(|(expr, &options)| PhysicalSortExpr::new(Arc::clone(expr), options));
     let ordering = LexOrdering::new(partition_keys.chain(order_by.iter().cloned()))
         .ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
+            datafusion::common::DataFusionError::Internal(
                 "external sort fallback requires a non-empty ordering".to_string(),
             )
         })?;
@@ -255,7 +255,7 @@ impl ExternalSortAdapter {
                     size_of::<std::ops::Range<usize>>() + size_of::<PartitionRange>(),
                 )
                 .ok_or_else(|| {
-                    datafusion_common::DataFusionError::ResourcesExhausted(
+                    datafusion::common::DataFusionError::ResourcesExhausted(
                         "HashGroupedOrder spill partition ranges exceed addressable memory"
                             .into(),
                     )
@@ -350,13 +350,13 @@ impl ExternalSortAdapter {
         loop {
             if let Some((reader, remaining)) = &mut self.replay {
                 let batch = reader.next().await.transpose()?.ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "HashGroupedOrder truncated filtered group replay"
                     )
                 })?;
                 *remaining =
                     remaining.checked_sub(batch.num_rows()).ok_or_else(|| {
-                        datafusion_common::internal_datafusion_err!(
+                        datafusion::common::internal_datafusion_err!(
                             "HashGroupedOrder oversized filtered group replay"
                         )
                     })?;
@@ -380,7 +380,7 @@ impl ExternalSortAdapter {
                 let rows = batch.num_rows();
                 work += rows;
                 total = total.checked_add(rows).ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "HashGroupedOrder filtered group size exceeds usize"
                     )
                 })?;
@@ -428,7 +428,7 @@ impl ExternalSortAdapter {
                         .expect("non-oversized multi-piece group has staged spill file")
                         .finish(&file_memory)?
                         .ok_or_else(|| {
-                            datafusion_common::internal_datafusion_err!(
+                            datafusion::common::internal_datafusion_err!(
                                 "HashGroupedOrder empty filtered spill"
                             )
                         })?;
@@ -441,7 +441,7 @@ impl ExternalSortAdapter {
                     work = 0;
                 }
                 (batch, complete) = self.next_piece().await?.ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "HashGroupedOrder unterminated filtered group"
                     )
                 })?;

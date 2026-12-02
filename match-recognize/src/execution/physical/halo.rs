@@ -25,24 +25,24 @@ use datafusion::arrow::array::{Array, ArrayRef, Int64Array, UInt64Array};
 use datafusion::arrow::compute::{SortColumn, SortOptions};
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::utils::evaluate_partition_ranges;
-use datafusion_common::utils::memory::RecordBatchMemoryTracker;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
-use datafusion_execution::{RecordBatchStream, TaskContext};
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
-use datafusion_physical_expr_common::sort_expr::{
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::utils::evaluate_partition_ranges;
+use datafusion::common::utils::memory::RecordBatchMemoryTracker;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::{RecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_expr_common::sort_expr::{
     LexOrdering, OrderingRequirements, PhysicalSortExpr,
 };
-use datafusion_physical_plan::execution_plan::{
+use datafusion::physical_plan::execution_plan::{
     ChildrenPropertiesMode, PlanProperties, ReplaceChildrenOptions,
 };
-use datafusion_physical_plan::metrics::{
+use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
-use datafusion_physical_plan::{
+use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
     InputDistributionRequirements, Partitioning, SendableRecordBatchStream,
 };
@@ -60,8 +60,8 @@ pub(super) fn project_group_chunk(
     input: Arc<dyn ExecutionPlan>,
     chunk: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    use datafusion_physical_expr::expressions::Literal;
-    use datafusion_physical_plan::projection::ProjectionExec;
+    use datafusion::physical_expr::expressions::Literal;
+    use datafusion::physical_plan::projection::ProjectionExec;
     let schema = input.schema();
     let mut columns = schema
         .fields()
@@ -77,7 +77,7 @@ pub(super) fn project_group_chunk(
         .collect::<Vec<_>>();
     let chunk_expr: Arc<dyn PhysicalExpr> = match chunk {
         Some(index) => Arc::new(Column::new(HALO_CHUNK_ID, index)),
-        None => Arc::new(Literal::new(datafusion_common::ScalarValue::UInt64(None))),
+        None => Arc::new(Literal::new(datafusion::common::ScalarValue::UInt64(None))),
     };
     columns.push((chunk_expr, HALO_CHUNK_ID.to_owned()));
     Ok(Arc::new(ProjectionExec::try_new(columns, input)?))
@@ -234,7 +234,7 @@ impl ExecutionPlan for HaloChunkExec {
             .required_input_ordering
             .iter()
             .flat_map(|ordering| ordering.iter().map(|sort_expr| &sort_expr.expr));
-        datafusion_physical_plan::apply_expression_roots(partition_by.chain(ordering), f)
+        datafusion::physical_plan::apply_expression_roots(partition_by.chain(ordering), f)
     }
 
     fn replace_children(
@@ -270,7 +270,7 @@ impl ExecutionPlan for HaloChunkExec {
 
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
         InputDistributionRequirements::new(vec![
-            datafusion_physical_plan::Distribution::SinglePartition,
+            datafusion::physical_plan::Distribution::SinglePartition,
         ])
     }
 
@@ -447,7 +447,7 @@ impl HaloChunkStream {
                 )
             })?;
         let partition_keys =
-            datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays(
+            datafusion::physical_expr_common::utils::evaluate_expressions_to_arrays(
                 &self.partition_by,
                 &batch,
             )?;
@@ -848,7 +848,7 @@ impl ExecutionPlan for HaloFinalizeExec {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        datafusion_physical_plan::apply_expression_roots(
+        datafusion::physical_plan::apply_expression_roots(
             self.input_ordering.iter().map(|sort_expr| &sort_expr.expr),
             f,
         )
@@ -886,7 +886,7 @@ impl ExecutionPlan for HaloFinalizeExec {
 
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
         InputDistributionRequirements::new(vec![
-            datafusion_physical_plan::Distribution::SinglePartition,
+            datafusion::physical_plan::Distribution::SinglePartition,
         ])
     }
 
@@ -1107,18 +1107,18 @@ impl RecordBatchStream for HaloFinalizeStream {
 mod tests {
     use super::*;
     use datafusion::arrow::array::Int64Array;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
     };
-    use datafusion_physical_plan::memory::MemoryStream;
+    use datafusion::physical_plan::memory::MemoryStream;
     use futures::TryStreamExt;
     use std::collections::BTreeMap;
 
     #[test]
     fn halo_preserves_child_pipeline_behavior() -> Result<()> {
-        use datafusion_physical_plan::empty::EmptyExec;
-        use datafusion_physical_plan::execution_plan::EmissionType;
-        use datafusion_physical_plan::sorts::sort::SortExec;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::execution_plan::EmissionType;
+        use datafusion::physical_plan::sorts::sort::SortExec;
 
         let schema =
             Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));

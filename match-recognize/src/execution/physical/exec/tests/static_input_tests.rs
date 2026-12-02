@@ -33,15 +33,15 @@ use datafusion::arrow::array::{Array, AsArray, BooleanArray, Int32Array};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Int64Type, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
-use datafusion_common::{Result, ScalarValue};
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
-use datafusion_physical_plan::SendableRecordBatchStream;
-use datafusion_physical_plan::empty::EmptyExec;
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::{StreamExt, TryStreamExt};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -213,7 +213,7 @@ fn observed_stream(
     navigation: NavigationOffsets,
     threshold: usize,
     mode: Mode,
-    execution: Option<(SliceControl, Arc<datafusion_execution::TaskContext>)>,
+    execution: Option<(SliceControl, Arc<datafusion::execution::TaskContext>)>,
 ) -> Result<(
     MatchRecognizeStream<impl futures::Stream<Item = Result<RecordBatch>> + Send>,
     ExecutionPlanMetricsSet,
@@ -347,7 +347,7 @@ async fn empty_input_batches_count_toward_scheduling_yields() -> Result<()> {
 #[tokio::test]
 async fn first_unmatched_batch_is_available_before_a_long_gap_is_materialized()
 -> Result<()> {
-    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
     // The input fits in the pool; queuing an Arrow batch for each gap row does not.
     let mut rows = vec![(Some(1), Some(false)); 2048];
@@ -359,7 +359,7 @@ async fn first_unmatched_batch_is_available_before_a_long_gap_is_materialized()
         .with_memory_limit(512 * 1024, 1.0)
         .build_arc()?;
     let context =
-        Arc::new(datafusion_execution::TaskContext::default().with_runtime(runtime));
+        Arc::new(datafusion::execution::TaskContext::default().with_runtime(runtime));
     let pool = Arc::clone(context.memory_pool());
     let (mut stream, metrics) = observed_stream(
         Box::pin(input),
@@ -387,10 +387,10 @@ async fn first_unmatched_batch_is_available_before_a_long_gap_is_materialized()
 
 #[tokio::test]
 async fn closed_unmatched_partitions_drain_under_backpressure() -> Result<()> {
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
-    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
     const BATCH: usize = 256;
     const LONG_KEY_BATCHES: usize = 16;
@@ -410,7 +410,7 @@ async fn closed_unmatched_partitions_drain_under_backpressure() -> Result<()> {
         .with_memory_pool(Arc::clone(&pool))
         .build_arc()?;
     let context =
-        Arc::new(datafusion_execution::TaskContext::default().with_runtime(runtime));
+        Arc::new(datafusion::execution::TaskContext::default().with_runtime(runtime));
     let (mut stream, _) = observed_stream(
         Box::pin(input),
         pattern(RepetitionQuantifier::Exactly(2)),
@@ -477,7 +477,7 @@ fn budget_one_static_publication_resumes_and_drops_all_reservations() -> Result<
         (EmptyMatchesMode::WithUnmatched, false),
         (EmptyMatchesMode::WithUnmatched, true),
     ] {
-        let task = Arc::new(datafusion_execution::TaskContext::default());
+        let task = Arc::new(datafusion::execution::TaskContext::default());
         let pool = Arc::clone(task.memory_pool());
         let input = RecordBatchStreamAdapter::new(
             batch.schema(),
@@ -736,7 +736,7 @@ async fn static_head_views_preserve_nullable_matches_and_partition_end_rows() ->
 #[tokio::test]
 async fn cancelled_empty_winners_release_unflushed_output() -> Result<()> {
     let batch = input_batch(&[(Some(1), Some(false)); 16])?;
-    let task = Arc::new(datafusion_execution::TaskContext::default());
+    let task = Arc::new(datafusion::execution::TaskContext::default());
     let pool = Arc::clone(task.memory_pool());
     let input =
         RecordBatchStreamAdapter::new(batch.schema(), futures::stream::iter([Ok(batch)]));

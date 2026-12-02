@@ -29,7 +29,7 @@ use crate::execution::matching::program::validated_vm::RegisterId;
 use crate::execution::matching::{ExecutableUserSymbolProgram, PatternMatcher};
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::datatypes::Decimal128Type;
-use datafusion_common::Result;
+use datafusion::common::Result;
 use std::cmp::Ordering;
 
 mod accumulation;
@@ -48,7 +48,7 @@ pub(super) use navigation::execute_vm_navigation_stores_into;
 pub(super) fn execute_transition_vm_ops<Report>(
     agg_engine: &mut AggregateEngine<'_, '_>,
     matcher: &PatternMatcher,
-    memory: &datafusion_execution::memory_pool::MemoryReservation,
+    memory: &datafusion::execution::memory_pool::MemoryReservation,
     next_state: &mut ActiveThread,
     symbol_program: &ExecutableUserSymbolProgram,
     report_completed_work: &mut Report,
@@ -197,7 +197,7 @@ mod tests {
     }
 
     fn long_vm_harness(
-        predicate: Option<Arc<dyn datafusion_physical_expr::PhysicalExpr>>,
+        predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
         optional: bool,
     ) -> LongVmHarness {
         let schema = Arc::new(Schema::new(vec![
@@ -235,7 +235,7 @@ mod tests {
         let (batch, aggregate, _) = add_count_register(batch, runtime_a);
         let schema = batch.schema();
         let predicate = predicate.unwrap_or_else(|| {
-            Arc::new(datafusion_physical_expr::expressions::Literal::new(
+            Arc::new(datafusion::physical_expr::expressions::Literal::new(
                 ScalarValue::Boolean(Some(true)),
             ))
         });
@@ -309,11 +309,11 @@ mod tests {
         ]));
         let name = managed_aggregate_col_name(0);
         let expression = Arc::new(
-            datafusion_physical_expr::aggregate::AggregateExprBuilder::new(
+            datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
                 Arc::clone(&function),
                 vec![
-                    Arc::new(datafusion_physical_expr::expressions::Column::new("id", 0))
-                        as Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+                    Arc::new(datafusion::physical_expr::expressions::Column::new("id", 0))
+                        as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
                 ],
             )
             .schema(Arc::clone(&base_schema))
@@ -364,7 +364,7 @@ mod tests {
             &schema,
         )
         .unwrap();
-        let source_expr = Arc::new(datafusion_physical_expr::expressions::Literal::new(
+        let source_expr = Arc::new(datafusion::physical_expr::expressions::Literal::new(
             ScalarValue::Boolean(Some(true)),
         ));
         let program = test_user_symbol_program(
@@ -463,7 +463,7 @@ mod tests {
             2,
         );
         let schema = batch.schema();
-        let source_expr = Arc::new(datafusion_physical_expr::expressions::Literal::new(
+        let source_expr = Arc::new(datafusion::physical_expr::expressions::Literal::new(
             ScalarValue::Boolean(Some(true)),
         ));
         let program = test_user_symbol_program(
@@ -655,9 +655,9 @@ mod tests {
                 VmPredicateInputRole::RowValue,
             )],
         );
-        let predicate = Arc::new(datafusion_physical_expr::expressions::Literal::new(
+        let predicate = Arc::new(datafusion::physical_expr::expressions::Literal::new(
             ScalarValue::Boolean(Some(true)),
-        )) as Arc<dyn datafusion_physical_expr::PhysicalExpr>;
+        )) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
         let programs = SymbolProgramTable::try_new(
             vec![test_user_symbol_program(
                 symbol,
@@ -779,7 +779,7 @@ mod tests {
 
     fn source_state(
         matcher: &PatternMatcher,
-        memory: &datafusion_execution::memory_pool::MemoryReservation,
+        memory: &datafusion::execution::memory_pool::MemoryReservation,
     ) -> ActiveThread {
         let mut state = ActiveThread::new(
             ActiveNFAState {
@@ -911,11 +911,11 @@ mod tests {
         let mut engine = single_row_engine(&matcher, &input, &mut engine_state);
         engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
 
-        let pool: Arc<dyn datafusion_execution::memory_pool::MemoryPool> = Arc::new(
-            datafusion_execution::memory_pool::GreedyMemoryPool::new(4096),
+        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> = Arc::new(
+            datafusion::execution::memory_pool::GreedyMemoryPool::new(4096),
         );
         let memory =
-            datafusion_execution::memory_pool::MemoryConsumer::new("VM cancellation")
+            datafusion::execution::memory_pool::MemoryConsumer::new("VM cancellation")
                 .register(&pool);
         let mut active = source_state(&matcher, &memory);
         let source_bytes = pool.reserved();
@@ -1008,7 +1008,7 @@ mod tests {
     fn nullable_sum_checks_work_between_its_value_and_nonnull_count() {
         use super::{CoarseWorkCounter, execute_vm_accumulation};
         use crate::execution::matching::program::validated_vm::bind_test_update_program;
-        use datafusion_common::DataFusionError;
+        use datafusion::common::DataFusionError;
 
         let test_case = long_vm_harness(None, false);
         let input =
@@ -1216,7 +1216,7 @@ mod tests {
                 &mut |units| {
                     reports.push(units);
                     if reports.len() == stop_after {
-                        Err(datafusion_common::DataFusionError::Execution(
+                        Err(datafusion::common::DataFusionError::Execution(
                             "VM family boundary failure".into(),
                         ))
                     } else {
@@ -1240,10 +1240,10 @@ mod tests {
 
         let mut invalid_navigation = source_state(&matcher, &memory);
         let _shared = invalid_navigation.clone_fork();
-        let denied_pool: Arc<dyn datafusion_execution::memory_pool::MemoryPool> =
-            Arc::new(datafusion_execution::memory_pool::GreedyMemoryPool::new(0));
+        let denied_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(0));
         let denied_memory =
-            datafusion_execution::memory_pool::MemoryConsumer::new("denied navigation")
+            datafusion::execution::memory_pool::MemoryConsumer::new("denied navigation")
                 .register(&denied_pool);
         invalid_navigation.navigation = None;
         let mut arbitration_reports = 0usize;
@@ -1256,7 +1256,7 @@ mod tests {
             &mut |_| {
                 arbitration_reports += 1;
                 if arbitration_reports == 2 {
-                    Err(datafusion_common::DataFusionError::Execution(
+                    Err(datafusion::common::DataFusionError::Execution(
                         "same-boundary accounting failure".into(),
                     ))
                 } else {
@@ -1273,7 +1273,7 @@ mod tests {
         );
         assert!(matches!(
             error,
-            datafusion_common::DataFusionError::ResourcesExhausted(_)
+            datafusion::common::DataFusionError::ResourcesExhausted(_)
         ));
     }
 
@@ -1588,7 +1588,7 @@ mod tests {
     #[test]
     fn navigation_pass_cancellation_discards_successor_and_suppresses_predicate() {
         let predicate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let predicate: Arc<dyn datafusion_physical_expr::PhysicalExpr> = Arc::new(
+        let predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
             CountingBoolExpr::returning(Arc::clone(&predicate_calls), true),
         );
         let mut test_case = long_vm_harness(Some(predicate), true);
@@ -1757,9 +1757,9 @@ mod tests {
             )
             .try_build()
             .unwrap();
-        let predicate = Arc::new(datafusion_physical_expr::expressions::Literal::new(
+        let predicate = Arc::new(datafusion::physical_expr::expressions::Literal::new(
             ScalarValue::Boolean(Some(true)),
-        )) as Arc<dyn datafusion_physical_expr::PhysicalExpr>;
+        )) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
         let programs = SymbolProgramTable::try_new(
             vec![test_user_symbol_program(
                 symbol,
@@ -1896,8 +1896,8 @@ mod tests {
         use crate::execution::matching::row_loop::types::{
             AccountedCowSlice, SharedRegisterFrame,
         };
-        use datafusion_common::DataFusionError;
-        use datafusion_execution::memory_pool::{
+        use datafusion::common::DataFusionError;
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 

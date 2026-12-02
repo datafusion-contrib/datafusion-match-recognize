@@ -24,7 +24,7 @@ use crate::execution::common::progress::CoarseWorkCounter;
 pub(super) fn execute_vm_navigation_stores<Report>(
     agg_engine: &mut AggregateEngine<'_, '_>,
     matcher: &PatternMatcher,
-    memory: &datafusion_execution::memory_pool::MemoryReservation,
+    memory: &datafusion::execution::memory_pool::MemoryReservation,
     next_state: &mut ActiveThread,
     sym_id: SymbolId,
     ops: &[NavigationUpdate],

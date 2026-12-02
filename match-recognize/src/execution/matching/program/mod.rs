@@ -27,8 +27,8 @@ use crate::core::{
 use crate::nfa::CompiledAutomaton;
 use crate::planning::SymbolRelationships;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::Result;
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::Result;
 
 pub(super) mod build;
 use super::row_loop::lane_scan::LaneRejection;

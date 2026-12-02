@@ -16,7 +16,7 @@
 //! Checked conversions for input coordinates and SQL match numbers.
 
 use crate::core::AbsoluteRow;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 /// Narrow a match number without allowing SQL BIGINT to wrap negative.
 pub(crate) fn checked_match_number(match_number: u64) -> Result<i64> {

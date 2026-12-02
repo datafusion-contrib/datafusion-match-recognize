@@ -26,8 +26,8 @@ use datafusion::arrow::array::{
 #[cfg(test)]
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use crate::execution::common::coordinates::{
     absolute_row_from_usize, absolute_row_to_usize,
@@ -982,7 +982,7 @@ mod tests {
     #[test]
     fn outputs_without_input_columns_keep_cardinality_and_unmatched_metadata() {
         use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 
@@ -1186,7 +1186,7 @@ mod tests {
     #[test]
     fn direct_count_values_are_admitted_before_append_and_reused_by_arrow() -> Result<()>
     {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 
@@ -1293,7 +1293,7 @@ mod tests {
 
     #[test]
     fn visible_row_reference_reservation_tracks_growth_until_discard() {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 
@@ -1344,7 +1344,7 @@ mod tests {
 
     #[test]
     fn contiguous_flush_copies_when_final_assembly_exceeds_the_pool() {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 
@@ -1409,7 +1409,7 @@ mod tests {
 
     #[test]
     fn failed_assembly_releases_temporary_columns() {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 
@@ -1527,7 +1527,7 @@ mod tests {
     #[test]
     fn classifier_reservation_amortizes_credit_falls_back_in_tight_pool_and_releases_on_flush()
     -> Result<()> {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 

@@ -33,15 +33,15 @@ use crate::execution::classification::{OffsetExpression, StaticRule};
 use binding::bind_neighbor;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::DFSchema;
+use datafusion::common::plan_err;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::{Expr, Operator, binary_expr, col, lit};
-use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::plan_err;
-use datafusion_physical_expr::expressions::{
+use datafusion::physical_expr::expressions::{
     BinaryExpr, CastExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
 };
-use datafusion_physical_expr::projection::ProjectionExpr;
-use datafusion_physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_expr::projection::ProjectionExpr;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_plan::PhysicalExpr;
 use std::sync::Arc;
 
 pub(super) fn expression_rule(
@@ -123,18 +123,18 @@ pub(super) fn expression_rule(
             };
             let source = shifts.get(&column.index()).map_or(column, |(src, ..)| src);
             let field = original.fields().get(column.index()).ok_or_else(|| {
-                datafusion_common::plan_datafusion_err!("offset column unavailable")
+                datafusion::common::plan_datafusion_err!("offset column unavailable")
             })?;
             let source_field =
                 original.fields().get(source.index()).ok_or_else(|| {
-                    datafusion_common::plan_datafusion_err!("offset source unavailable")
+                    datafusion::common::plan_datafusion_err!("offset source unavailable")
                 })?;
             if source_field.data_type() != field.data_type() {
                 return plan_err!("offset source type mismatch");
             }
             let leaf =
                 bind_neighbor(column, shifts, width, &mut expr_raw).ok_or_else(|| {
-                    datafusion_common::plan_datafusion_err!("offset source unavailable")
+                    datafusion::common::plan_datafusion_err!("offset source unavailable")
                 })?;
             let i = leaves.iter().position(|n| *n == leaf).unwrap_or_else(|| {
                 let i = leaves.len();

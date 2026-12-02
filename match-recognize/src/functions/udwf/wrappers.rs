@@ -24,13 +24,13 @@ use std::hash::{Hash, Hasher};
 use std::sync::LazyLock;
 
 use datafusion::arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::plan_err;
+use datafusion::logical_expr::function::PartitionEvaluatorArgs;
+use datafusion::logical_expr::function::WindowUDFFieldArgs;
 use datafusion::logical_expr::{
     Documentation, PartitionEvaluator, Signature, TypeSignature, Volatility,
     WindowUDFImpl,
 };
-use datafusion_common::plan_err;
-use datafusion_functions_window_common::field::WindowUDFFieldArgs;
-use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
 
 use crate::functions::navigation_common::{
     LogicalAnchor, NavigationKind, coerce_shift_navigation_types,
@@ -172,7 +172,7 @@ impl WindowUDFImpl for NavigationWindowUdf {
     fn partition_evaluator(
         &self,
         partition_evaluator_args: PartitionEvaluatorArgs,
-    ) -> datafusion_common::Result<Box<dyn PartitionEvaluator>> {
+    ) -> datafusion::common::Result<Box<dyn PartitionEvaluator>> {
         let exprs = partition_evaluator_args.input_exprs();
         if self.kind.is_edge() {
             let (mask_provided, offset) = match exprs.len() {
@@ -227,7 +227,7 @@ impl WindowUDFImpl for NavigationWindowUdf {
     fn coerce_types(
         &self,
         arg_types: &[DataType],
-    ) -> datafusion_common::Result<Vec<DataType>> {
+    ) -> datafusion::common::Result<Vec<DataType>> {
         if self.kind.is_edge() {
             if !matches!(arg_types.len(), 1..=3) {
                 return plan_err!(
@@ -251,7 +251,7 @@ impl WindowUDFImpl for NavigationWindowUdf {
     fn field(
         &self,
         field_args: WindowUDFFieldArgs,
-    ) -> datafusion_common::Result<FieldRef> {
+    ) -> datafusion::common::Result<FieldRef> {
         Ok(navigation_return_field(
             self.kind,
             field_args.input_fields(),
@@ -271,10 +271,10 @@ mod tests {
 
     use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::function::PartitionEvaluatorArgs;
+    use datafusion::logical_expr::function::WindowUDFFieldArgs;
     use datafusion::physical_expr::{PhysicalExpr, expressions::Literal};
-    use datafusion_common::ScalarValue;
-    use datafusion_functions_window_common::field::WindowUDFFieldArgs;
-    use datafusion_functions_window_common::partition::PartitionEvaluatorArgs;
 
     #[test]
     fn dictionary_input_fields_disable_bounded_evaluators() {
@@ -428,8 +428,8 @@ mod tests {
 
     #[test]
     fn shift_udwf_coerces_null_value_to_default_type_and_preserves_non_null_types() {
+        use datafusion::common::DataFusionError;
         use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-        use datafusion_common::DataFusionError;
 
         let make_shift_fields = |val: Field,
                                  def: DataType,

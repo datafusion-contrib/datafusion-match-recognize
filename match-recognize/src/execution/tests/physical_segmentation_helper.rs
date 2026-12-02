@@ -22,7 +22,7 @@
 
 use crate::execution::common::scheduling::SliceControl;
 use crate::execution::stream::matcher_stream;
-use datafusion_physical_plan::{
+use datafusion::physical_plan::{
     SendableRecordBatchStream, stream::RecordBatchStreamAdapter,
 };
 use futures::StreamExt;
@@ -43,13 +43,13 @@ use datafusion::arrow::datatypes::{
     ArrowPrimitiveType, DataType, Field, Schema, SchemaRef,
 };
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::scalar::ScalarValue;
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::TaskContext;
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::{Column, Literal};
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 
 use super::engine_lifecycle::Observer;
 use crate::config::MatchRecognizeConfig;
@@ -633,7 +633,7 @@ impl PhysicalSegmentationHarness {
     pub(super) fn run_until_error(
         &self,
     ) -> Result<(
-        datafusion_common::DataFusionError,
+        datafusion::common::DataFusionError,
         SendableRecordBatchStream,
     )> {
         let mut prepared = self.prepare(&PhysicalHeadSchedule::unsplit_oracle())?;
@@ -697,7 +697,7 @@ impl PreparedPhysicalSchedule {
             )?);
         }
         let batch = self.heads.get(self.next_head).cloned().ok_or_else(|| {
-            datafusion_common::DataFusionError::Internal(
+            datafusion::common::DataFusionError::Internal(
                 "physical schedule has no remaining head".to_string(),
             )
         })?;
@@ -796,7 +796,7 @@ pub(super) fn gated_test_stream(
         program.output_plan(),
         keys.iter().map(|key| key.expr.clone()),
     )?;
-    let memory = datafusion_execution::memory_pool::MemoryConsumer::new("test matcher")
+    let memory = datafusion::execution::memory_pool::MemoryConsumer::new("test matcher")
         .register(&task_context.runtime_env().memory_pool);
     let mut engine = AwareEngine::try_new(
         buffer,

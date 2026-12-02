@@ -18,7 +18,7 @@
 use crate::core::vm::{
     NavigationKind, NavigationLayout, NavigationUpdate, NavigationValueDomain,
 };
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 use std::mem::size_of_val;
 

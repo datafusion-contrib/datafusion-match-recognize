@@ -17,11 +17,11 @@ use super::*;
 use crate::gather::ScratchReservation;
 use datafusion::arrow::array::{DictionaryArray, PrimitiveArray};
 use datafusion::arrow::datatypes::{DataType, Field, Int8Type, Int32Type};
-use datafusion_common::DataFusionError;
-use datafusion_execution::memory_pool::{
+use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool,
 };
-use datafusion_physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::Column;
 use std::sync::Arc;
 
 #[test]
@@ -716,7 +716,7 @@ fn eight_distinct_nullable_i64_columns_use_full_nullable_sort() -> Result<()> {
 async fn fixed_multi_column_five_to_eight_cols_match_row_format() -> Result<()> {
     use datafusion::arrow::array::{Int32Array, Int64Array};
     use datafusion::arrow::datatypes::Field;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

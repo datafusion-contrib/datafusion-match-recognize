@@ -17,17 +17,17 @@
 
 use crate::planning::logical::MatchRecognize;
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::ScalarValue;
 use datafusion::functions_window::lead_lag::{WindowShift, WindowShiftKind};
 use datafusion::logical_expr::{Expr, LogicalPlan, WindowFunctionDefinition};
+use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::projection::ProjectionExpr;
+use datafusion::physical_expr::window::{StandardWindowExpr, WindowExpr};
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_plan::windows::{
     BoundedWindowAggExec, WindowAggExec, WindowUDFExpr,
 };
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
-use datafusion_common::ScalarValue;
-use datafusion_physical_expr::expressions::{Column, Literal};
-use datafusion_physical_expr::projection::ProjectionExpr;
-use datafusion_physical_expr::window::{StandardWindowExpr, WindowExpr};
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 use std::{collections::HashMap, sync::Arc};
 
 /// The physical UDF keeps null treatment private. Match each discarded window

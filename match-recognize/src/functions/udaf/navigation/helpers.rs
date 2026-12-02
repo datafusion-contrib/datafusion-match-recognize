@@ -26,11 +26,11 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::{SortOptions, cast, take};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
-use datafusion_common::cast::{as_boolean_array, as_list_array};
-use datafusion_common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion::common::cast::{as_boolean_array, as_list_array};
+use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
+use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion_hash_grouped_order::gather::interleave_compact;
-use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use crate::execution::storage::retype_gather_data;
 use crate::functions::navigation_common::{
@@ -650,7 +650,7 @@ pub(crate) fn evaluate_navigation_target(
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::array::{Int32Array, Int64Array};
-    use datafusion_physical_expr::expressions::Literal;
+    use datafusion::physical_expr::expressions::Literal;
 
     use super::*;
 

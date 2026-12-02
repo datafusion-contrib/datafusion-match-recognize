@@ -36,7 +36,7 @@ use crate::execution::matching::row_loop::state::WorkGovernor;
 use crate::execution::storage::accumulator::MatchAccumulator;
 use crate::execution::storage::collection::BatchCollection;
 use crate::nfa::AutomatonStateId;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::ops::Range;
 
@@ -669,7 +669,7 @@ impl MatchAwareCandidates<'_, '_> {
                 debug_assert!(self.scan_ctx.direct_suffix.is_some());
                 self.flush_buffered_for_direct_suffix()?.ok_or_else(|| {
                     self.scan_ctx.direct_suffix = None;
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "MATCH_RECOGNIZE direct suffix flush requested on empty accumulator"
                     )
                 })

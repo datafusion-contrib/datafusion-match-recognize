@@ -29,10 +29,10 @@ use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion_common::Result;
-use datafusion_common::heap_size::{DFHeapSize, DFHeapSizeCtx};
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::common::heap_size::{DFHeapSize, DFHeapSizeCtx};
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
 fn prepare_key_schema(
@@ -120,7 +120,7 @@ impl PartitionedBuffer {
         }
         for key in self.partition_by_sort_keys.iter() {
             let values =
-                datafusion_physical_expr_common::utils::evaluate_expressions_to_arrays(
+                datafusion::physical_expr_common::utils::evaluate_expressions_to_arrays(
                     std::slice::from_ref(&key.expr),
                     representative.as_ref().unwrap_or(batch),
                 )?
@@ -333,11 +333,11 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{Array, DictionaryArray, Int32Array, StringArray};
     use datafusion::arrow::datatypes::Int32Type;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool,
     };
-    use datafusion_physical_expr::PhysicalSortExpr;
-    use datafusion_physical_expr::expressions::Column;
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_expr::expressions::Column;
     use std::fmt::{Display, Formatter};
     use std::num::NonZeroUsize;
     use std::sync::Weak;

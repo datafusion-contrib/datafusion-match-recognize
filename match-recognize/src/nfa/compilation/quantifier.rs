@@ -21,7 +21,7 @@
 
 use super::super::compiler::NfaBuilder;
 use crate::core::{Pattern, RepetitionPreference, RepetitionQuantifier};
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 /// Compile a quantified sub-pattern.
 ///
@@ -39,7 +39,7 @@ pub(crate) fn compile_quantifier(
     if let Some(max) = max
         && min > max
     {
-        return datafusion_common::plan_err!(
+        return datafusion::common::plan_err!(
             "MATCH_RECOGNIZE pattern quantifier lower bound {} exceeds upper bound {}",
             min,
             max

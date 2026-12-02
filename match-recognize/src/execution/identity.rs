@@ -16,7 +16,7 @@
 //! Stable identities shared by pattern traversal and partition scheduling.
 
 use crate::execution::matching::PartitionKey;
-use datafusion_common::Result;
+use datafusion::common::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -66,7 +66,7 @@ impl MatchProgramId {
             })
             .map(Self::new)
             .map_err(|_| {
-                datafusion_common::DataFusionError::Execution(
+                datafusion::common::DataFusionError::Execution(
                     "MATCH_RECOGNIZE executable program ID space exhausted".to_string(),
                 )
             })

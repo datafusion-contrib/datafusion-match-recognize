@@ -37,17 +37,17 @@ use datafusion::arrow::{
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
+use datafusion::common::stats::Precision::{Absent, Exact, Inexact};
+use datafusion::common::{Result, tree_node::TreeNodeRecursion};
 use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
-use datafusion::prelude::SessionConfig;
-use datafusion::scalar::ScalarValue;
-use datafusion_common::stats::Precision::{Absent, Exact, Inexact};
-use datafusion_common::{Result, tree_node::TreeNodeRecursion};
-use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
-use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion_physical_plan::{
+use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
+use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::{
     ColumnStatistics, ExecutionPlan, empty::EmptyExec, execution_plan::Statistics,
     statistics::StatisticsArgs,
 };
+use datafusion::prelude::SessionConfig;
+use datafusion::scalar::ScalarValue;
 use futures::TryStreamExt;
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc};
 
@@ -416,7 +416,7 @@ fn base_stream_policy_is_derived_from_layout_and_program() -> Result<()> {
 #[test]
 fn halo_qualification_rejects_static_program_with_on_demand_predicates() -> Result<()> {
     use datafusion::logical_expr::Operator;
-    use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
+    use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
 
     let schema = test_input_schema();
     let input = Arc::new(EmptyExec::new(Arc::clone(&schema))) as Arc<dyn ExecutionPlan>;
@@ -559,7 +559,7 @@ async fn physical_construction_prunes_impossible_patterns_and_emits_no_matches()
         &NormalizedPattern::Never
     );
     let output: Vec<RecordBatch> = exec
-        .execute(0, Arc::new(datafusion_execution::TaskContext::default()))?
+        .execute(0, Arc::new(datafusion::execution::TaskContext::default()))?
         .try_collect()
         .await?;
     assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
@@ -569,7 +569,7 @@ async fn physical_construction_prunes_impossible_patterns_and_emits_no_matches()
 #[test]
 fn replacing_children_preserves_program_and_recomputes_or_keeps_actual_properties()
 -> Result<()> {
-    use datafusion_physical_plan::sorts::sort::SortExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
     let schema = test_input_schema();
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -714,14 +714,14 @@ async fn static_runtime_registers_only_shared_metric_catalogue() -> Result<()> {
     let exec =
         build_test_exec(TestPlanSpec::new(DataSourceExec::from_data_source(source)))?;
     let batches: Vec<RecordBatch> = exec
-        .execute(0, Arc::new(datafusion_execution::TaskContext::default()))?
+        .execute(0, Arc::new(datafusion::execution::TaskContext::default()))?
         .try_collect()
         .await?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
 
-    let expected = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let expected = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let _shared = crate::execution::metrics::PatternMetrics::new(&expected, 0);
-    let names = |metrics: datafusion_physical_plan::metrics::MetricsSet| {
+    let names = |metrics: datafusion::physical_plan::metrics::MetricsSet| {
         let mut names = metrics
             .iter()
             .map(|metric| metric.value().name().to_owned())
@@ -778,8 +778,8 @@ async fn static_compute_timing_excludes_upstream_polls_and_suspension() -> Resul
     use crate::execution::matching::OutputPartitionBindings;
     use crate::execution::stream::stateful_stream::match_aware_stream;
     use crate::nfa_executor::ExecutePatternInput;
-    use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::{FutureExt, StreamExt};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -834,7 +834,7 @@ async fn static_compute_timing_excludes_upstream_polls_and_suspension() -> Resul
             flush_threshold: 1024,
             config: Default::default(),
             metrics_set: metrics.clone(),
-            task_context: Arc::new(datafusion_execution::TaskContext::default()),
+            task_context: Arc::new(datafusion::execution::TaskContext::default()),
             partition: 0,
         },
         SliceControl::default(),
@@ -896,7 +896,7 @@ async fn static_compute_timing_excludes_upstream_polls_and_suspension() -> Resul
 async fn halo_without_match_numbers_keeps_parallel_output_and_zero_column_rows()
 -> Result<()> {
     use datafusion::arrow::array::{Int64Array, StringArray};
-    use datafusion_physical_plan::{ExecutionPlanProperties, collect};
+    use datafusion::physical_plan::{ExecutionPlanProperties, collect};
 
     let schema = Arc::new(Schema::new_with_metadata(
         vec![
@@ -950,8 +950,11 @@ async fn halo_without_match_numbers_keeps_parallel_output_and_zero_column_rows()
         );
         assert_eq!(plan.output_partitioning().partition_count(), 2);
         assert_eq!(plan.schema(), expected_schema);
-        let output =
-            collect(plan, Arc::new(datafusion_execution::TaskContext::default())).await?;
+        let output = collect(
+            plan,
+            Arc::new(datafusion::execution::TaskContext::default()),
+        )
+        .await?;
         assert_eq!(output.iter().map(RecordBatch::num_rows).sum::<usize>(), 11);
         let mut values = Vec::new();
         for batch in output {
@@ -1018,7 +1021,7 @@ async fn halo_output_batches_keep_core_target_and_flush_input_tails() -> Result<
     for (batch_size, expected_sizes) in
         [(2, vec![4, 4, 3]), (7, vec![4, 4, 3]), (16, vec![8, 3])]
     {
-        let context = datafusion_execution::TaskContext::default()
+        let context = datafusion::execution::TaskContext::default()
             .with_session_config(SessionConfig::new().with_batch_size(batch_size));
         let output: Vec<RecordBatch> =
             exec.execute(0, Arc::new(context))?.try_collect().await?;
@@ -1045,12 +1048,12 @@ async fn halo_output_batches_keep_core_target_and_flush_input_tails() -> Result<
 #[tokio::test]
 async fn infallible_never_relaxes_ordering_drains_errors_and_preserves_unmatched()
 -> Result<()> {
+    use datafusion::common::DataFusionError;
     use datafusion::logical_expr::Operator;
-    use datafusion_common::DataFusionError;
-    use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
-    use datafusion_physical_plan::Distribution;
-    use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
+    use datafusion::physical_plan::Distribution;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::stream;
 
     let schema = test_input_schema();
@@ -1104,7 +1107,7 @@ async fn infallible_never_relaxes_ordering_drains_errors_and_preserves_unmatched
     assert_eq!(exec.benefits_from_input_partitioning(), vec![false]);
     assert!(exec.properties().output_ordering().is_none());
     let out: Vec<RecordBatch> = exec
-        .execute(0, Arc::new(datafusion_execution::TaskContext::default()))?
+        .execute(0, Arc::new(datafusion::execution::TaskContext::default()))?
         .try_collect()
         .await?;
     assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
@@ -1118,7 +1121,7 @@ async fn infallible_never_relaxes_ordering_drains_errors_and_preserves_unmatched
     mr_cfg.limits.cancellation_poll_interval = 0;
     bad_cfg.options_mut().extensions.insert(mr_cfg);
     let bad_ctx = Arc::new(
-        datafusion_execution::TaskContext::default().with_session_config(bad_cfg),
+        datafusion::execution::TaskContext::default().with_session_config(bad_cfg),
     );
     let cfg_err = match exec.execute(0, bad_ctx) {
         Ok(_) => panic!("cancellation_poll_interval=0 must fail"),
@@ -1155,7 +1158,7 @@ async fn infallible_never_relaxes_ordering_drains_errors_and_preserves_unmatched
     let unmatched_exec = build_test_exec(unmatched_spec)?;
     assert!(unmatched_exec.required_input_ordering()[0].is_some());
     let ctx = Arc::new(
-        datafusion_execution::TaskContext::default()
+        datafusion::execution::TaskContext::default()
             .with_session_config(SessionConfig::new().with_batch_size(2)),
     );
     let unmatched_out: Vec<RecordBatch> =
@@ -1342,7 +1345,7 @@ async fn never_with_compact_input(
 
 #[tokio::test]
 async fn never_ordering_bypass_is_cleared_after_binding_prev_input() -> Result<()> {
-    use datafusion_physical_expr::Distribution;
+    use datafusion::physical_expr::Distribution;
 
     let exec = never_with_compact_input(true, false).await?;
     assert!(!exec.program().is_infallible_never());

@@ -159,7 +159,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             self.scan_ctx
                 .lane_scan_state()
                 .ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "MATCH_RECOGNIZE live lane continuation has no lane state"
                     )
                 })?
@@ -185,7 +185,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             unmatched_retention_floor,
         )?;
         let frontiers = self.scan_ctx.scan_frontiers(self.matcher.program.config().max_prev_offset)?.ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!("MATCH_RECOGNIZE invalid scan boundary facts (reject.missing_frontiers)")
+            datafusion::common::internal_datafusion_err!("MATCH_RECOGNIZE invalid scan boundary facts (reject.missing_frontiers)")
         })?;
         log::trace!(target: "datafusion_match_recognize::execution::matching::collection",
             event = "scan_boundary", row_idx = self.row_idx, boundary:?,
@@ -679,7 +679,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                     .provider
                     .locate(at - 1 - self.setup.provider_origin)
                     .ok_or_else(|| {
-                        datafusion_common::internal_datafusion_err!(
+                        datafusion::common::internal_datafusion_err!(
                             "suffix provider omitted row"
                         )
                     })?;
@@ -904,7 +904,7 @@ mod tests {
     use super::*;
     use crate::config::YieldPolicy;
     use crate::execution::classification::PackedAnchors;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

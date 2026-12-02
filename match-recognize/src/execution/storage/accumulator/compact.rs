@@ -799,7 +799,7 @@ fn fill_summary_facts(
 ) -> Result<()> {
     for (value, summary) in scratch.iter_mut().zip(summaries) {
         *value = captured_summary(selected, summary)?.ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE selected winner omitted a requested summary symbol"
             )
         })?;
@@ -1365,7 +1365,7 @@ mod tests {
         };
         use crate::execution::matching::ExecutableEdge;
         use datafusion::arrow::array::Int64Array;
-        use datafusion_common::ScalarValue;
+        use datafusion::common::ScalarValue;
 
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
         // Partition rows 0..8: [10, 20, 30, NULL, 50, 60, 70, 80]
@@ -1562,7 +1562,7 @@ mod tests {
         };
         use crate::execution::matching::ExecutableEdge;
         use datafusion::arrow::array::Int64Array;
-        use datafusion_common::ScalarValue;
+        use datafusion::common::ScalarValue;
 
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
         let full_batch = RecordBatch::try_new(

@@ -28,7 +28,7 @@
 use super::super::compiler::NfaBuilder;
 use super::cost::validate_permutation_branch_count;
 use crate::core::{Pattern, Symbol};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 use std::collections::HashMap;
 
 #[derive(Clone)]

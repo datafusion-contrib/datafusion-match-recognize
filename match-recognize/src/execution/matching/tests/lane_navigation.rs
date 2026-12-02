@@ -102,7 +102,7 @@ fn decimal_first_last_lane_preserves_general_restart_history() {
             ],
             vec![],
         );
-        let true_expr = Arc::new(datafusion_physical_expr::expressions::Literal::new(
+        let true_expr = Arc::new(datafusion::physical_expr::expressions::Literal::new(
             datafusion::scalar::ScalarValue::Boolean(Some(true)),
         )) as Arc<dyn PhysicalExpr>;
         let mut programs = vec![test_user_symbol_program(
@@ -381,7 +381,7 @@ fn converging_lanes_keep_distinct_last_values_without_register_slots() {
                 id(3),
                 SymbolEvalMode::Incremental,
                 Some(Arc::new(
-                    datafusion_physical_expr::expressions::Literal::new(
+                    datafusion::physical_expr::expressions::Literal::new(
                         datafusion::scalar::ScalarValue::Boolean(Some(true)),
                     ),
                 )),

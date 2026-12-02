@@ -29,9 +29,9 @@ pub(crate) use transition_eval::checked_position_offset;
 use crate::core::{AbsoluteRow, AggregateValue, SymbolId};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::scalar::ScalarValue;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
 
 use super::compiled_program::ExecutablePatternVariant;
 use super::predicate_decision::PredicateCacheProbe;
@@ -309,7 +309,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
     {
         let generation = self.define_cache_gen;
         if !prepare && self.state.define_cache_state.define_cache_gen != generation {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE DEFINE cache generation changed across resume"
             );
         }
@@ -327,7 +327,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         self.cached_batch_location
             .map(|(batch, row)| (self.input_buffer.batch(batch), row))
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "missing physical VM input row"
                 )
             })
@@ -372,7 +372,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         partition_row_idx
             .checked_add(self.partition_start_row)
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::ResourcesExhausted(
+                datafusion::common::DataFusionError::ResourcesExhausted(
                     "MATCH_RECOGNIZE collection row coordinate exceeds the platform usize boundary"
                         .to_string(),
                 )
@@ -439,7 +439,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             && current_row < partition_len
         {
             if self.cached_batch_location.is_none() {
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE row-scoped aggregate provider reached virtual or unbound row {current_rel}"
                 );
             }
@@ -450,7 +450,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             let buffers = &mut self.state.scratch.pre_evaluated_aggs;
             let additional = program_count.saturating_sub(buffers.len());
             buffers.try_reserve(additional).map_err(|error| {
-                datafusion_common::DataFusionError::ResourcesExhausted(format!(
+                datafusion::common::DataFusionError::ResourcesExhausted(format!(
                     "MATCH_RECOGNIZE could not reserve aggregate argument slots: {error}"
                 ))
             })?;
@@ -484,7 +484,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         let partition_row_idx = self.current_row.min(partition_len.saturating_sub(1));
         let collection_row_idx = self.collection_row_idx(partition_row_idx)?;
         if collection_row_idx >= self.input_buffer.num_rows() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE row coordinate {collection_row_idx} is outside the buffered input"
             );
         }
@@ -495,7 +495,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         self.current_collection_row_idx(partition_len)?
             .checked_add(self.global_row_offset)
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::ResourcesExhausted(
+                datafusion::common::DataFusionError::ResourcesExhausted(
                     "MATCH_RECOGNIZE global row coordinate exceeds the platform usize boundary"
                         .to_string(),
                 )
@@ -509,7 +509,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
     ) -> Result<Option<(usize, usize)>> {
         let current_abs = self.collection_row_idx(self.current_row)?;
         if collection_row_idx != current_abs {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE row-scoped aggregate provider requested row {collection_row_idx} while bound to {current_abs}"
             );
         }
@@ -517,7 +517,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             return Ok(None);
         }
         let Some(location) = self.cached_batch_location else {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE row-scoped aggregate provider reached virtual or unbound row {collection_row_idx}"
             );
         };
@@ -590,19 +590,19 @@ mod tests {
     use datafusion::arrow::array::{BooleanArray, Int64Array};
     use datafusion::arrow::compute::SortOptions;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::DFSchema;
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool,
+    };
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::functions_aggregate::first_last::first_value_udaf;
     use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
     use datafusion::logical_expr::{ColumnarValue, Volatility, col, create_udf};
-    use datafusion_common::DFSchema;
-    use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
-    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-    use datafusion_physical_expr::execution_props::ExecutionProps;
-    use datafusion_physical_expr::expressions::{Column, Literal};
-    use datafusion_physical_expr::{
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_expr::execution_props::ExecutionProps;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::{
         PhysicalExpr, PhysicalSortExpr, create_physical_expr,
     };
     use std::sync::Arc;

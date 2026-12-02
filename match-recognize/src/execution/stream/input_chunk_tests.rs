@@ -16,8 +16,8 @@
 use super::*;
 use crate::execution::storage::buffer::PartitionedBuffer;
 use datafusion::arrow::array::Int64Array;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
 fn memory(limit: usize) -> (Arc<dyn MemoryPool>, MemoryReservation) {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
@@ -25,7 +25,7 @@ fn memory(limit: usize) -> (Arc<dyn MemoryPool>, MemoryReservation) {
     (pool, memory)
 }
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
 fn batch(rows: usize) -> RecordBatch {
     RecordBatch::try_new(
@@ -278,7 +278,7 @@ fn pending_group_metadata_pool_denial_rolls_back_backing() {
     assert!(
         matches!(
             error,
-            datafusion_common::DataFusionError::ResourcesExhausted(_)
+            datafusion::common::DataFusionError::ResourcesExhausted(_)
         ),
         "{error}"
     );
@@ -309,9 +309,9 @@ async fn unsliced_input_does_not_create_a_reservation() -> Result<()> {
 async fn shared_keys_charge_new_arrays_and_retain_backing_after_history() -> Result<()> {
     use crate::execution::common::work::WorkGovernor;
     use crate::execution::stream::ordered_input::OrderedInput;
-    use datafusion_common::ScalarValue;
-    use datafusion_physical_expr::expressions::{Column, Literal};
-    use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
     for deny_keys in [false, true] {
         let batch = batch(131_072);
@@ -354,7 +354,7 @@ async fn shared_keys_charge_new_arrays_and_retain_backing_after_history() -> Res
             assert!(
                 matches!(
                     error,
-                    datafusion_common::DataFusionError::ResourcesExhausted(_)
+                    datafusion::common::DataFusionError::ResourcesExhausted(_)
                 ),
                 "{error}"
             );
@@ -385,7 +385,7 @@ async fn shared_keys_charge_new_arrays_and_retain_backing_after_history() -> Res
 async fn history_retirement_releases_the_last_shared_backing_owner() -> Result<()> {
     use crate::execution::common::work::WorkGovernor;
     use crate::execution::stream::ordered_input::OrderedInput;
-    use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
     let batch = batch(131_072);
     let (pool, memory) = memory(8 * 1024 * 1024);
@@ -476,7 +476,7 @@ fn chunk_group_metadata_reservation_transfers_or_rolls_back() -> Result<()> {
         if deny_chunk {
             assert!(matches!(
                 chunk,
-                Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+                Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
             ));
             assert!(input.pending.is_none());
             assert_eq!(pool.reserved(), 0);
@@ -514,11 +514,11 @@ async fn only_aliased_replay_keys_keep_shared_backing_after_history_retirement()
 -> Result<()> {
     use crate::execution::common::work::WorkGovernor;
     use crate::execution::stream::ordered_input::OrderedInput;
-    use datafusion_common::ScalarValue;
-    use datafusion_expr::Operator;
-    use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
-    use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
     for computed in [false, true] {
         let batch = RecordBatch::try_from_iter([(

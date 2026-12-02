@@ -16,8 +16,8 @@
 use crate::core::MatchRecognizeOutputContract;
 use crate::functions::udf::metadata::{ExcludedUdf, MatchSequenceNumberUdf};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Result, plan_err};
 use datafusion::logical_expr::Expr;
-use datafusion_common::{Result, plan_err};
 
 use super::{BoundMatchExpr, BoundMatchSpec, MatchMetadataFunction};
 

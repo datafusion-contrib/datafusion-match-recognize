@@ -15,7 +15,7 @@
 
 //! Shared register and navigation types and state-update instructions.
 
-use datafusion_common::ScalarValue;
+use datafusion::common::ScalarValue;
 use std::fmt;
 
 mod register_layout;

@@ -302,7 +302,7 @@ impl PatternMatcher {
     pub(crate) fn begin_physical_bool_columns(
         &self,
         rows: usize,
-        memory: datafusion_execution::memory_pool::MemoryReservation,
+        memory: datafusion::execution::memory_pool::MemoryReservation,
     ) -> Result<crate::execution::matching::PreparingPhysicalBoolColumns> {
         let base = self.program.base_variant();
         let prechecks = base.symbol_execution_plan();

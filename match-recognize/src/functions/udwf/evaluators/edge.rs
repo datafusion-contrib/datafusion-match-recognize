@@ -18,8 +18,8 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::PartitionEvaluator;
-use datafusion_common::{Result, ScalarValue};
 
 use crate::functions::navigation_common::NavigationKind;
 
@@ -62,7 +62,7 @@ impl MatchRecognizeEdgeEvaluator {
 impl PartitionEvaluator for MatchRecognizeEdgeEvaluator {
     fn evaluate_all(&mut self, values: &[ArrayRef], num_rows: usize) -> Result<ArrayRef> {
         let data_arr = values.first().ok_or_else(|| {
-            datafusion_common::exec_datafusion_err!(
+            datafusion::common::exec_datafusion_err!(
                 "navigation window requires a value array"
             )
         })?;
@@ -108,12 +108,12 @@ impl PartitionEvaluator for MatchRecognizeEdgeEvaluator {
         range: &Range<usize>,
     ) -> Result<ScalarValue> {
         if self.mask_provided {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "masked navigation requires whole-partition evaluate_all"
             );
         }
         let data_arr = values.first().ok_or_else(|| {
-            datafusion_common::exec_datafusion_err!(
+            datafusion::common::exec_datafusion_err!(
                 "navigation window requires a value array"
             )
         })?;

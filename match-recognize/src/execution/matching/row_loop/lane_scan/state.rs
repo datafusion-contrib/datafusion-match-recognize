@@ -27,9 +27,9 @@ use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVar
 use crate::execution::matching::selection::AcceptingCandidate;
 use crate::execution::matching::selection::BestMatch;
 use crate::nfa::AutomatonStateId;
-use datafusion_common::DataFusionError;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::DataFusionError;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -321,7 +321,7 @@ impl LaneScanState {
     /// acceptance boundary may differ from the final consumed input row.
     pub(crate) fn selected_runs(&self) -> Result<super::CompactSelection<'_>> {
         let winner = self.incumbent.ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "selected Lane lost its incumbent"
             )
         })?;

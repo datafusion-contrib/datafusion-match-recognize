@@ -232,7 +232,7 @@ mod tests {
     use super::super::tests::test_case;
     use super::*;
     use crate::execution::matching::path::Sym;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

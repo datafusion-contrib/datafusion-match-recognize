@@ -18,7 +18,7 @@
 use super::ResolvedBoolColumn;
 use crate::core::SymbolId;
 use datafusion::arrow::array::{Array, BooleanArray};
-use datafusion_common::Result;
+use datafusion::common::Result;
 use std::ops::Range;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,13 +65,13 @@ pub(crate) trait BoolColumnProvider {
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<bool> {
         if range.start > range.end || range.end > self.num_rows() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE presence range {range:?} is outside its Boolean provider"
             );
         }
         for row in range {
             let location = self.locate_with_work(row, completed)?.ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE absence scan row is missing from its Boolean provider"
                 )
             })?;

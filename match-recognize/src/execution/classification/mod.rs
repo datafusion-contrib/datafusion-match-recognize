@@ -34,7 +34,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -204,7 +204,7 @@ impl MatchAwareClassification {
         &self,
         batch: &RecordBatch,
         input: &mut PhysicalInput,
-        admission: &datafusion_execution::memory_pool::MemoryReservation,
+        admission: &datafusion::execution::memory_pool::MemoryReservation,
         navigation: Option<(usize, NavigationInput<'_>)>,
     ) -> Result<Vec<(usize, ArrayRef)>> {
         let rows = batch.num_rows();
@@ -435,8 +435,8 @@ mod tests {
     fn partition_anchors_translate_shared_and_reordered_predicate_bits() -> Result<()> {
         use datafusion::arrow::array::Int32Array;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::ScalarValue;
         use datafusion::logical_expr::Operator;
-        use datafusion_common::ScalarValue;
         let class = MatchAwareClassification {
             demanded: Vec::new(),
             offsets_only_demanded: false,
@@ -497,8 +497,8 @@ mod tests {
         use crate::execution::stream::ordered_input::OrderedInput;
         use datafusion::arrow::array::Int32Array;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::ScalarValue;
         use datafusion::logical_expr::Operator;
-        use datafusion_common::ScalarValue;
         use std::num::NonZeroUsize;
 
         // 200 rows > 64 exercises multi-word packing inside a single 512-row chunk,

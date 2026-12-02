@@ -22,7 +22,7 @@ use datafusion::common::{DFSchema, Result};
 use datafusion::logical_expr::{
     Expr, ExprSchemable, LogicalPlan, WindowFunctionDefinition, expr::Case, lit,
 };
-use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
 use crate::core::is_reserved_internal_column_name;
 use crate::planning::NamedExpr;
@@ -56,9 +56,9 @@ pub(crate) fn simplify_one_row_measures(
             && scan.source.get_logical_plan().is_none());
     let classified = is_matched_expr();
     let edge_filter = selected_row_filter_expr();
-    let first = datafusion_functions_aggregate::first_last::first_value_udaf();
-    let last = datafusion_functions_aggregate::first_last::last_value_udaf();
-    let count = datafusion_functions_aggregate::count::count_udaf();
+    let first = datafusion::functions_aggregate::first_last::first_value_udaf();
+    let last = datafusion::functions_aggregate::first_last::last_value_udaf();
+    let count = datafusion::functions_aggregate::count::count_udaf();
     // A DEFINE count may already own a register for this input and classifier.
     // Keep the argument so physical planning can verify and reuse that register.
     let define_counts = define_windows
@@ -86,16 +86,16 @@ pub(crate) fn simplify_one_row_measures(
         })
         .collect::<Vec<_>>();
     let min_max = [
-        datafusion_functions_aggregate::min_max::min_udaf(),
-        datafusion_functions_aggregate::min_max::max_udaf(),
+        datafusion::functions_aggregate::min_max::min_udaf(),
+        datafusion::functions_aggregate::min_max::max_udaf(),
     ];
     let boolean = [
-        datafusion_functions_aggregate::bool_and_or::bool_and_udaf(),
-        datafusion_functions_aggregate::bool_and_or::bool_or_udaf(),
+        datafusion::functions_aggregate::bool_and_or::bool_and_udaf(),
+        datafusion::functions_aggregate::bool_and_or::bool_or_udaf(),
     ];
     let bitwise = [
-        datafusion_functions_aggregate::bit_and_or_xor::bit_and_udaf(),
-        datafusion_functions_aggregate::bit_and_or_xor::bit_or_udaf(),
+        datafusion::functions_aggregate::bit_and_or_xor::bit_and_udaf(),
+        datafusion::functions_aggregate::bit_and_or_xor::bit_or_udaf(),
     ];
     for measure in measures {
         measure.expr = measure

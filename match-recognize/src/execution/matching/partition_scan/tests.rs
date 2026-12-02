@@ -33,8 +33,8 @@ use crate::execution::storage::buffer::{HeadPartitions, PartitionedBuffer};
 use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, UInt32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion_common::ScalarValue;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::common::ScalarValue;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
@@ -147,7 +147,7 @@ fn test_case_key_rows(
     )?;
     let key_memory = memory.new_empty();
     key_memory.try_grow(
-        datafusion_common::utils::memory::RecordBatchMemoryCounter::new()
+        datafusion::common::utils::memory::RecordBatchMemoryCounter::new()
             .count_batch_with_array_overhead(&batch),
     )?;
     Ok(vec![PartitionKeyRows::full(
@@ -353,7 +353,7 @@ fn yielded_runtime_compilation_resumes_through_scheduler_before_binding() -> Res
         &matcher,
     )?;
     let metrics = PatternMetrics::new_stateful(
-        &datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
         0,
     );
     let mut pending_output = PendingOutput::default();
@@ -872,7 +872,7 @@ fn final_flush_uses_owner_governor_atomically() -> Result<()> {
         &collection,
         &matcher,
     )?;
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
     let mut pending_output = PendingOutput::default();
     let mut bound = BoundHead {
@@ -997,7 +997,7 @@ fn summary_batches_yield_without_repeating_matches() -> Result<()> {
         assert_eq!(partitions.generation, other.generation);
         assert!(!Arc::ptr_eq(&partitions.bool_columns, &other.bool_columns));
         let metrics_set =
-            datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+            datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
         let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
         let mut pending = PendingOutput::default();
         let backing = Arc::downgrade(&partitions.bool_columns);
@@ -1459,7 +1459,7 @@ fn post_partition_yield_publishes_committed_match_telemetry_once() -> Result<()>
     ctx.yield_policy = crate::config::YieldPolicy::from_test_budget(1);
     ctx.accumulator.set_matches_total_for_test(3);
 
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
 
     assert!(PartitionScan::take_post_partition_yield_if_due(
@@ -1488,7 +1488,7 @@ fn short_partition_clock_probe_keeps_bounded_and_eager_checks() -> Result<()> {
     let compiled = create_test_pattern();
     ctx.scratch = Some(Box::new(scan_context(compiled.as_ref(), 1)));
     let policy = crate::config::YieldPolicy::Deadline(std::time::Instant::now());
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
 
     for (work, sample_clock, should_yield) in [
@@ -1668,7 +1668,7 @@ fn run_direct_driver_case(case: DirectDriverCase) -> Result<DirectDriverRun> {
         context.accumulator.can_append_direct_winner(),
         "test output spec must admit ClosedDirectDriver"
     );
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
     let programs = test_symbol_programs_with_vm_for_automaton(
         &compiled,
@@ -1919,7 +1919,7 @@ fn closed_suffix_reuse_does_not_cross_partitions_on_start_skip_yield() -> Result
         PartitionScan::try_new_for_test(schema, output, 1024, 256, compiled, 1)?;
     context.has_partition_by = true;
     let metrics = PatternMetrics::new_stateful(
-        &datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
         0,
     );
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
@@ -2102,7 +2102,7 @@ fn unmatched_finalization_bounds_batch_size_and_pool_memory_on_large_sole_partit
         &collection,
         &matcher,
     )?;
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
     let mut pending_output = PendingOutput::new(state_memory.new_empty());
     let mut bound = BoundHead {
@@ -2235,7 +2235,7 @@ fn unmatched_finalization_preserves_virtual_eof_match_order_with_bounded_batches
         &collection,
         &matcher,
     )?;
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
     let mut pending_output = PendingOutput::default();
     let mut bound = BoundHead {
@@ -2381,7 +2381,7 @@ fn single_batch_complete_partition_precheck_skips_match_free_and_preserves_multi
         )?;
         context.has_partition_by = true;
         let metrics_set =
-            datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+            datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
         let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
         let mut config = MatchRecognizeConfig::default();
         config.diagnostics.disable_compact_paths = !can_skip;
@@ -2538,7 +2538,7 @@ fn single_batch_complete_partition_precheck_skips_match_free_and_preserves_multi
         1,
     )?;
     context.has_partition_by = true;
-    let metrics_set = datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
     let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
     let matcher_output = Arc::clone(&output);
     let mut matcher = crate::execution::matching::build_test_matcher(

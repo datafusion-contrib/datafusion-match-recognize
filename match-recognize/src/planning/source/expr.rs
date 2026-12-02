@@ -16,8 +16,8 @@
 use std::fmt;
 
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{Column, Result, ScalarValue};
 use datafusion::logical_expr::{Expr, Operator, expr};
-use datafusion_common::{Column, Result, ScalarValue};
 
 type MatchCaseBranch<Input, InputColumn, PatternField, CastType> = (
     MatchExpr<Input, InputColumn, PatternField, CastType>,

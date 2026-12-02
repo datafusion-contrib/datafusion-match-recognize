@@ -28,7 +28,7 @@ use crate::execution::matching::row_loop::ordered_transitions::OrderedTransition
 use crate::execution::matching::row_loop::types::PackedNavigationLayout;
 use crate::nfa::CompiledAutomaton;
 use crate::planning::{ManagedAggregateBackendSet, SymbolRelationships};
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 use super::graph::{GraphLayout, analyze_graph};
 use super::ir::{
@@ -205,7 +205,7 @@ pub(crate) fn try_compile(
     facts: LaneSessionFacts,
 ) -> Result<LaneCompileOutcome> {
     if !executable_programs_are_dense(programs, compiled.num_symbols()) {
-        return datafusion_common::internal_err!(
+        return datafusion::common::internal_err!(
             "MATCH_RECOGNIZE lane evaluator table diverges from dense symbol identity"
         );
     }

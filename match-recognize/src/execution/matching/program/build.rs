@@ -28,9 +28,9 @@ use crate::execution::matching::row_loop::vm_scratch::{
 use crate::planning::predicate::VmSourceRef;
 use crate::planning::{ManagedAggregateBackend, ManagedAggregateBackendSet};
 use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::common::{DataFusionError, Result};
 use datafusion::logical_expr::Volatility;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 
 use crate::execution::deferred::DeferredHistoryProjection;
 use crate::execution::matching::program::contracts::{
@@ -254,7 +254,7 @@ impl ProgramBuilder {
         if symbol_programs.first().map(SymbolProgram::register_writers)
             != Some([].as_slice())
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE register writers require reserved Empty slot zero"
             );
         }
@@ -301,7 +301,7 @@ impl ProgramBuilder {
             ManagedAggregateBackendSet::from_backends(aggregate_backends.iter().copied());
 
         if symbol_programs.len() == 1 && !bound_state_cells.is_empty() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE aggregate state requires at least one user symbol"
             );
         }
@@ -351,7 +351,7 @@ impl ProgramBuilder {
                     })
                 }
                 _ => {
-                    return datafusion_common::internal_err!(
+                    return datafusion::common::internal_err!(
                         "MATCH_RECOGNIZE symbol is out of order at dense index {index}"
                     );
                 }
@@ -485,10 +485,10 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_expr::expressions::Literal;
     use datafusion::physical_plan::{PhysicalExpr, expressions::Column};
     use datafusion::scalar::ScalarValue;
-    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-    use datafusion_physical_expr::expressions::Literal;
 
     fn true_expr() -> Arc<dyn PhysicalExpr> {
         Arc::new(Literal::new(ScalarValue::Boolean(Some(true))))
@@ -930,7 +930,7 @@ mod tests {
     #[test]
     fn physical_fallback_and_hybrid_guard_detect_match_number_predicates() {
         use datafusion::logical_expr::Operator;
-        use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr};
+        use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr};
 
         let make_schema = |match_number_name: &str| {
             Arc::new(Schema::new(vec![
@@ -1068,11 +1068,11 @@ mod tests {
 
     #[test]
     fn volatile_aggregate_inputs_mark_managed_accumulators_volatile() {
+        use datafusion::common::DFSchema;
         use datafusion::logical_expr::{
             col, create_udf, physical_planning_context::PhysicalPlanningContext,
         };
-        use datafusion_common::DFSchema;
-        use datafusion_physical_expr::{
+        use datafusion::physical_expr::{
             create_physical_expr, execution_props::ExecutionProps,
         };
 

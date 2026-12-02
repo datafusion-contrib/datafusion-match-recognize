@@ -34,8 +34,8 @@ pub(super) use encoder::{
 use crate::core::{AbsoluteRow, PhysicalRowCount};
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::collections::VecDeque;
 
 struct PendingBatch {
@@ -322,7 +322,7 @@ mod tests {
     fn pending_output_transfers_charges_and_rejects_unadmitted_batches() {
         use datafusion::arrow::array::Int32Array;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
         use std::sync::Arc;
@@ -417,7 +417,7 @@ mod tests {
     fn pending_output_accounts_for_wide_batch_column_handles() {
         use datafusion::arrow::array::NullArray;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
         use std::sync::Arc;

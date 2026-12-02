@@ -24,12 +24,12 @@ use crate::core::{
 use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
 use datafusion::arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_plan::expressions::{Column, Literal};
-use datafusion_common::{Result, ScalarValue};
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
 use crate::config::{MatchRecognizeConfig, YieldPolicy};
 use crate::execution::common::progress::ComputeStep;

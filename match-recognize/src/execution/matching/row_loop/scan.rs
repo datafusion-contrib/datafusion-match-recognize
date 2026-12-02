@@ -30,7 +30,7 @@ use crate::execution::matching::row_loop::types::ActiveNFAState;
 use crate::execution::matching::symbol_columns::MultiBatchBoolColumns;
 use crate::execution::storage::collection::BatchCollection;
 use crate::nfa::AutomatonStateId;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 /// Data sources for the scan.
 pub(crate) struct ScanSource<'a> {
@@ -143,7 +143,7 @@ impl PatternMatcher {
         session: RowLoopSession<'a, 'ctx>,
     ) -> ScanOutcome {
         if !session.ctx.has_live_continuation() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot resume an idle candidate scan"
             );
         }
@@ -287,7 +287,7 @@ impl PatternMatcher {
         variant: &ExecutablePatternVariant,
         start_state: AutomatonStateId,
         match_start: AbsoluteRow,
-        state_memory: &datafusion_execution::memory_pool::MemoryReservation,
+        state_memory: &datafusion::execution::memory_pool::MemoryReservation,
     ) -> Result<super::types::ActiveThread> {
         let layout = self.runtime_vm_layout();
         let register_spill = if layout.needs_register_spill() {
@@ -349,7 +349,7 @@ impl PatternMatcher {
         )?;
         state.put_accumulators(initial_accumulators);
         let buffers = session.ctx.thread_store.buffers.as_mut().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE thread buffers were not selected before initialization"
             )
         })?;
@@ -395,7 +395,7 @@ impl PatternMatcher {
                 ScanLoopDriver::new(self, &mut session, buffers, &mut anchor_policy)
                     .step()
             }
-            None => datafusion_common::internal_err!(
+            None => datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE scan has no active thread tier"
             ),
         };

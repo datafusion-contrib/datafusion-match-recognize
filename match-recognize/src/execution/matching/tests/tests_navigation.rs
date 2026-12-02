@@ -68,17 +68,17 @@ mod navigation_tests {
     use crate::planning::AccumulatorInputMode;
     use crate::planning::ManagedAggregateBackend;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::ScalarValue;
     use datafusion::functions_aggregate::first_last::{
         first_value_udaf, last_value_udaf,
     };
     use datafusion::logical_expr::expr::{AggregateFunction, AggregateFunctionParams};
     use datafusion::logical_expr::{AggregateUDF, Operator};
-    use datafusion::physical_plan::expressions::{BinaryExpr, Column, Literal};
-    use datafusion_common::ScalarValue;
-    use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::aggregate::{
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::aggregate::{
         AggregateExprBuilder, AggregateFunctionExpr,
     };
+    use datafusion::physical_plan::expressions::{BinaryExpr, Column, Literal};
 
     fn run_matcher_simple(driver: &mut CollectionTestDriver) -> RecordBatch {
         driver
@@ -289,7 +289,7 @@ mod navigation_tests {
         id_col: Arc<Column>,
         managed_col: Arc<Column>,
     ) -> Arc<dyn PhysicalExpr> {
-        let is_null = Arc::new(datafusion_physical_expr::expressions::IsNullExpr::new(
+        let is_null = Arc::new(datafusion::physical_expr::expressions::IsNullExpr::new(
             managed_col.clone(),
         ));
         let gt_prev =

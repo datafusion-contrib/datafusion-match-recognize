@@ -19,7 +19,7 @@ use crate::core::vm::{
     RegisterLayout, is_retained_row_extrema_type, is_temporal_word_type,
 };
 use datafusion::arrow::datatypes::{DataType, Schema};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 use crate::execution::matching::program::contracts::{
     ResolvedVmStaticInputs, ScalarColumnBinding,

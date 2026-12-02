@@ -23,15 +23,15 @@ use datafusion::arrow::{
     datatypes::{DataType, SchemaRef},
     record_batch::RecordBatch,
 };
-use datafusion_common::{Result, ScalarValue};
-use datafusion_physical_expr::equivalence::AcrossPartitions;
-use datafusion_physical_expr::expressions::{Column, Literal};
-use datafusion_physical_expr::{
+use datafusion::common::{Result, ScalarValue};
+use datafusion::physical_expr::equivalence::AcrossPartitions;
+use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::{
     PhysicalExpr,
     projection::{ProjectionExprs, Projector, update_expr},
 };
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
-use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties};
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use futures::Stream;
 
 use super::HashGroupedOrderExec;
@@ -286,12 +286,12 @@ mod tests {
     use datafusion::arrow::datatypes::{Field, Schema, UnionFields, UnionMode};
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
-    use datafusion_execution::TaskContext;
-    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion_physical_expr::projection::ProjectionExpr;
-    use datafusion_physical_plan::empty::EmptyExec;
-    use datafusion_physical_plan::projection::ProjectionExec;
+    use datafusion::execution::TaskContext;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_expr::projection::ProjectionExpr;
+    use datafusion::physical_plan::empty::EmptyExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
     use futures::TryStreamExt;
 
     use crate::{BooleanColumnsMaskFilter, HashGroupedOrderConfig};

@@ -26,7 +26,7 @@ use crate::nfa::compiler::{
     DraftAutomaton, DraftLoopBackEdge, DraftPossessiveDecisionEdge, DraftState,
     DraftSymbolTransition, NfaBuilder,
 };
-use datafusion_common::{DataFusionError, HashMap, Result};
+use datafusion::common::{DataFusionError, HashMap, Result};
 use std::{mem::size_of, sync::Arc};
 
 use crate::nfa::types::{

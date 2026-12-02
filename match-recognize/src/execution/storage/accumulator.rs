@@ -23,8 +23,8 @@ use datafusion::arrow::datatypes::Schema;
 #[cfg(test)]
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 #[cfg(test)]
 use crate::core::MatchRecognizeOutputSpec;
