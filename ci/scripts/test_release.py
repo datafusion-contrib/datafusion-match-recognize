@@ -304,6 +304,40 @@ class ReleaseTest(unittest.TestCase):
                     errors = github_workflow_pins.validate_workflow(Path("workflow.yml"))
                 self.assertEqual(not errors, valid)
 
+    def test_workflow_oidc_write_permission_is_scoped_to_release_publish_job(self):
+        cases = [
+            (
+                "release.yml",
+                "permissions:\n  contents: read\njobs:\n  publish:\n    permissions:\n      contents: read\n      id-token: write\n",
+                True,
+            ),
+            (
+                "release.yml",
+                "permissions:\n  contents: read\n  id-token: write\njobs:\n  publish:\n    runs-on: ubuntu-24.04\n",
+                False,
+            ),
+            (
+                "release.yml",
+                "permissions:\n  contents: read\njobs:\n  release-candidate:\n    permissions:\n      contents: read\n      id-token: write\n",
+                False,
+            ),
+            (
+                "release.yml",
+                "permissions:\n  contents: read\njobs:\n  publish:\n    permissions:\n      contents: write\n      id-token: write\n",
+                False,
+            ),
+            (
+                "ci.yml",
+                "permissions:\n  contents: read\njobs:\n  publish:\n    permissions:\n      contents: read\n      id-token: write\n",
+                False,
+            ),
+        ]
+        for filename, content, valid in cases:
+            with self.subTest(filename=filename, content=content):
+                with mock.patch.object(Path, "read_text", return_value=content):
+                    errors = github_workflow_pins.validate_workflow(Path(filename))
+                self.assertEqual(not errors, valid)
+
 
 class LicensePolicyTest(unittest.TestCase):
     @staticmethod

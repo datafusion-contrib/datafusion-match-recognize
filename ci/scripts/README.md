@@ -28,7 +28,7 @@ workspace root.
 
 | Path | Contract |
 | --- | --- |
-| [`modules/github_workflow_pins.py`](modules/github_workflow_pins.py) | Checks immutable Action refs, pinned Ubuntu labels, and explicit read-only permission blocks; GitHub owns environment protection |
+| [`modules/github_workflow_pins.py`](modules/github_workflow_pins.py) | Checks immutable Action refs, pinned Ubuntu labels, and explicit least-privilege permission blocks (read-only except job-scoped `id-token: write` on `release.yml`'s `publish` job for crates.io Trusted Publishing); GitHub owns environment protection |
 | [`modules/tracked_file_policy.py`](modules/tracked_file_policy.py) | Checks staged blob and tracked worktree sizes against a 1 MiB limit; rejects archives, Parquet and PDF files unless their exact path is allowlisted; reads metadata only |
 | [`modules/rust_fmt.sh`](modules/rust_fmt.sh) | Checks workspace Rust formatting |
 | [`modules/rust_toml_fmt.sh`](modules/rust_toml_fmt.sh) | Runs `taplo format --check` for repository TOML |

@@ -18,12 +18,13 @@ required sorts over generated match values and above parallel merges.
 [Fetched merge ordering #27331](https://github.com/apache/datafusion/pull/27331) ·
 [Matcher contract](planning/README.md#matcher-sort-pushdown)
 
-Add the extension by local path while developing from a checkout:
+Add the published extension from crates.io alongside the matching DataFusion
+release:
 
 ```toml
 [dependencies]
 datafusion = { version = "56.0.0", default-features = false }
-datafusion-match-recognize = { path = "../datafusion-match-recognize/match-recognize" }
+datafusion-match-recognize = "0.56.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -41,10 +42,15 @@ Arrow `Union` data is unsupported, including nested and encoded forms, pending
 The [SQL reference](sql/reference.md#arrow-union-data) defines this restriction
 for all planning entry points. Ordinary SQL `UNION` remains available.
 
-To use the extension by Git, replace its entry in `[dependencies]` with a tested
-commit, and read the documentation from that same revision:
+To develop against a local checkout or test an unreleased Git revision, replace
+the `datafusion-match-recognize` entry and read the documentation from that same
+revision:
 
 ```toml
+# Local checkout
+datafusion-match-recognize = { path = "../datafusion-match-recognize/match-recognize" }
+
+# Or a specific Git commit
 datafusion-match-recognize = { git = "https://github.com/datafusion-contrib/datafusion-match-recognize", rev = "<commit-sha>" }
 ```
 

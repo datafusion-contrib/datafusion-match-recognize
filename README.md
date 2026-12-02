@@ -298,17 +298,25 @@ hold test harnesses, fuzzing, benchmarks, the developer CLI, and hundreds of
 
 This repository is a community-maintained extension under
 [`datafusion-contrib`](https://github.com/datafusion-contrib) (not an official
-Apache Software Foundation release) and has not yet been published to crates.io
-or docs.rs. Try it from a checkout, or add `datafusion-match-recognize` by Git
-revision or local path in your Rust application:
+Apache Software Foundation release). Both publishable crates are available on
+crates.io and docs.rs:
+
+- [`datafusion-match-recognize`](https://crates.io/crates/datafusion-match-recognize)
+  ([docs.rs](https://docs.rs/datafusion-match-recognize))
+- [`datafusion-hash-grouped-order`](https://crates.io/crates/datafusion-hash-grouped-order)
+  ([docs.rs](https://docs.rs/datafusion-hash-grouped-order))
+
+Add `datafusion-match-recognize` alongside the matching official DataFusion `56`
+crates.io release in your `Cargo.toml`:
 
 ```toml
-datafusion-match-recognize = { git = "https://github.com/datafusion-contrib/datafusion-match-recognize", rev = "<commit-sha>" }
+[dependencies]
+datafusion = { version = "56.0.0", default-features = false }
+datafusion-match-recognize = "0.56.0"
 ```
 
-Applications must use the matching official DataFusion `56` crates.io release;
-see [Application integration](docs/integration.md) for the exact dependency
-configuration.
+See [Application integration](docs/integration.md) for feature flags, session
+setup, and developing against a Git revision or local checkout.
 
 | Requirement | Current baseline |
 | --- | --- |
