@@ -46,7 +46,7 @@ serde_json = "1.0"
 sha2 = "0.11"
 tar = "0.4"
 uuid = { version = "1.10", features = ["v4"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # Core library
 datafusion-match-recognize = { workspace = true, default-features = false, features = ["sql", "test-support"] }
 
