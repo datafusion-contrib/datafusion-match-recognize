@@ -19,7 +19,6 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, make_array};
-use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UnionFields};
 use datafusion::arrow::downcast_dictionary_array;
 use datafusion::common::{Result, internal_err};
@@ -42,13 +41,9 @@ pub(super) fn normalize_group_key_type(dt: &DataType) -> Result<DataType> {
     Ok(match dt {
         DataType::Dictionary(_, values) => normalize_group_key_type(values)?,
         DataType::RunEndEncoded(ends, values) => DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", ends.data_type().clone(), false)),
             Arc::new(Field::new(
-                Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
-                ends.data_type().clone(),
-                false,
-            )),
-            Arc::new(Field::new(
-                Field::REE_VALUES_FIELD_DEFAULT_NAME,
+                "values",
                 normalize_group_key_type(values.data_type())?,
                 true,
             )),
@@ -122,7 +117,7 @@ fn normalize_group_key_array_as(
     downcast_dictionary_array!(
         dict => {
             let values = normalize_group_key_array_as(dict.values(), normalized)?;
-            return Ok(take(values.as_ref(), dict.keys(), None)?);
+            return Ok(crate::gather::take_compat(values.as_ref(), dict.keys())?);
         }
         _ => {}
     );

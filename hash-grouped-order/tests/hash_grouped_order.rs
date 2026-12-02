@@ -33,6 +33,8 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::config::ConfigOptions;
+use datafusion::common::config::OptimizerOptions;
+use datafusion::common::tree_node::TreeNode;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::execution::SessionStateBuilder;
@@ -51,7 +53,7 @@ use datafusion::physical_expr_common::sort_expr::{
 };
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
-use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
+use datafusion::physical_optimizer::sanity_checker::check_plan_sanity;
 use datafusion::physical_plan::common::collect;
 use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, replace_children_if_necessary,
@@ -61,6 +63,22 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties,
     InputDistributionRequirements, PlanProperties, SplitPoint, displayable,
 };
+
+fn check_plan_tree_sanity(
+    plan: &Arc<dyn ExecutionPlan>,
+    optimizer_options: &OptimizerOptions,
+) -> Result<()> {
+    fn check_recursive(
+        plan: &Arc<dyn ExecutionPlan>,
+        optimizer_options: &OptimizerOptions,
+    ) -> Result<TreeNodeRecursion> {
+        plan.apply_children(|child| check_recursive(child, optimizer_options))?;
+        check_plan_sanity(plan, optimizer_options)?;
+        Ok(TreeNodeRecursion::Continue)
+    }
+    check_recursive(plan, optimizer_options)?;
+    Ok(())
+}
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_hash_grouped_order::{
     BooleanColumnsMaskFilter, CooperativeBudget, GroupEmitOrder, GroupedBatch,
@@ -2139,6 +2157,9 @@ async fn empty_input_zero_row_batches_and_large_partition_chunking() -> Result<(
     Ok(())
 }
 
+// Disabled on branch-55 (DataFusion 55.3): RangePartitioning::try_new_with_samples
+// and dynamic range partition scale-up from retained samples were added in DataFusion 56.0.
+/*
 #[tokio::test]
 async fn range_partitioned_scale_up_preserves_range_partitioning() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
@@ -2202,6 +2223,7 @@ async fn range_partitioned_scale_up_preserves_range_partitioning() -> Result<()>
     );
     Ok(())
 }
+*/
 
 /// Mock consumer mirroring `MatchRecognizeExec`'s optimizer contract:
 /// - Initially requires `Distribution::KeyPartitioned(partition_by)` and

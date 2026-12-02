@@ -348,7 +348,7 @@ impl MultiBatchBoolColumns {
             if chunks.chunk_len() == 0 {
                 chunks.remainder_bits()
             } else {
-                chunks.chunk(0)
+                chunks.iter().next().unwrap()
             }
         };
         let values = read(column.values());

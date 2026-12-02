@@ -188,6 +188,8 @@ fn structured_sql_forms_keep_matcher_leaves() {
     );
 }
 
+// Disabled on branch-55 (DataFusion 55.3): Expression-valued LIKE ... ESCAPE syntax was added in sqlparser 0.63 / DataFusion 56 (not parsed by sqlparser 0.62).
+/*
 #[test]
 fn unsupported_wrappers_report_matcher_context() {
     for (sql, form) in [
@@ -228,6 +230,7 @@ fn unsupported_wrappers_report_matcher_context() {
         );
     }
 }
+*/
 
 #[test]
 fn wrapped_define_windows_require_explicit_scope() {
@@ -492,6 +495,8 @@ fn aggregate_rejects_inner_and_outer_null_treatment() {
     }
 }
 
+// Disabled on branch-55 (DataFusion 55.3): ORDER BY ... USING syntax was added in sqlparser 0.63 / DataFusion 56 (not parsed by sqlparser 0.62).
+/*
 #[test]
 fn matcher_and_aggregate_order_reject_using() {
     use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
@@ -531,6 +536,7 @@ fn matcher_and_aggregate_order_reject_using() {
         );
     }
 }
+*/
 
 #[test]
 fn injected_windows_keep_whole_partition_frames() {
@@ -645,8 +651,8 @@ async fn custom_cast_target_fields_are_rejected() -> Result<()> {
             Ok(matches!(sql_type, SQLDataType::Uuid).then(|| Arc::clone(&self.0)))
         }
     }
-    let source_metadata =
-        datafusion::arrow::datatypes::Metadata::new().with("origin", "value");
+    use crate::compat::{Metadata, MetadataExt};
+    let source_metadata = Metadata::new().with("origin", "value");
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("value", ArrowDataType::Int64, true)
@@ -657,8 +663,7 @@ async fn custom_cast_target_fields_are_rejected() -> Result<()> {
     for (target, type_only) in [
         (
             Field::new("", ArrowDataType::Int64, true).with_metadata(
-                datafusion::arrow::datatypes::Metadata::new()
-                    .with("ARROW:extension:name", "test.int64"),
+                Metadata::new().with("ARROW:extension:name", "test.int64"),
             ),
             false,
         ),

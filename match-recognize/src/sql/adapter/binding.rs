@@ -239,6 +239,7 @@ fn cast_target(
             kind: CastKind::Cast,
             expr: Box::new(SQLExpr::Value(Value::Null.into())),
             data_type,
+            array: false,
             format: None,
         },
         schema,

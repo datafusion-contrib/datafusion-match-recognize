@@ -45,10 +45,9 @@ use datafusion::sql::sqlparser::ast::{
     CeilFloorKind, DataType as SQLDataType, DateTimeField, DuplicateTreatment,
     Expr as SQLExpr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause,
     FunctionArguments, Ident, MatchRecognizePattern as SQLMatchRecognizePattern,
-    Measure as SQLMeasure, ObjectName, OrderByExpr, OrderBySort,
-    RowsPerMatch as SQLRowsPerMatch, SymbolDefinition as SQLSymbolDefinition,
-    UnaryOperator, Value, ValueWithSpan, WindowFrame, WindowFrameBound, WindowFrameUnits,
-    WindowSpec, WindowType,
+    Measure as SQLMeasure, ObjectName, OrderByExpr, RowsPerMatch as SQLRowsPerMatch,
+    SymbolDefinition as SQLSymbolDefinition, UnaryOperator, Value, ValueWithSpan,
+    WindowFrame, WindowFrameBound, WindowFrameUnits, WindowSpec, WindowType,
 };
 
 use crate::sql::conversions::{convert_after_match_skip, convert_rows_per_match};
@@ -190,7 +189,7 @@ pub(crate) fn build_parsed_match_clause_parts(
     // them once; explicit ORDER BY lists inside OVER keep their SQL defaults.
     for sort in &mut parts.order_by {
         syntax::sort_ascending(sort)?;
-        sort.options.sort.get_or_insert(OrderBySort::Asc);
+        sort.options.asc.get_or_insert(true);
         sort.options.nulls_first = Some(sort.options.nulls_first.unwrap_or(false));
     }
 
@@ -231,7 +230,7 @@ pub(crate) fn build_parsed_match_clause_parts(
     let parsed_order_by = std::mem::take(&mut parts.order_by)
         .into_iter()
         .map(|sort| {
-            let asc = matches!(sort.options.sort, None | Some(OrderBySort::Asc));
+            let asc = sort.options.asc.unwrap_or(true);
             let nulls_first = sort.options.nulls_first.unwrap_or(false);
             let expr = adapter.adapt_clause_expr(SqlClause::OrderBy, sort.expr)?;
             Ok(MatchRecognizeSortExpr {

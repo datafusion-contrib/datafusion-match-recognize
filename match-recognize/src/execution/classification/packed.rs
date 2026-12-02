@@ -20,6 +20,7 @@ mod partition_filter;
 use super::navigation::{
     StaticAtom, StaticFormula, StaticNavigation, StaticRule, is_strict_comparison,
 };
+use crate::compat::float_semantics::{normalize_float, normalize_scalar};
 #[cfg(test)]
 use crate::execution::matching::SymbolColumn;
 use datafusion::arrow::array::{
@@ -27,7 +28,6 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::float_semantics::normalize_float;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
 #[cfg(test)]
@@ -420,7 +420,7 @@ impl ColumnPredicate {
 
     fn collect_literals(&self, out: &mut Vec<ScalarValue>) {
         match self {
-            Self::Compare(_, lit) => out.push(lit.clone().normalize()),
+            Self::Compare(_, lit) => out.push(normalize_scalar(lit.clone())),
             Self::And(l, r) | Self::Or(l, r) => {
                 l.collect_literals(out);
                 r.collect_literals(out);

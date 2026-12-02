@@ -46,6 +46,7 @@ pub mod exec;
 pub mod filter;
 #[doc(hidden)]
 pub mod gather;
+mod memory;
 pub mod metrics;
 pub mod optimizer;
 pub mod sort_partition;

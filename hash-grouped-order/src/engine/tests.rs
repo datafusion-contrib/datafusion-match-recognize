@@ -803,7 +803,7 @@ async fn byte_view_plans_account_memory_and_handle_sparse_tail() -> Result<()> {
             .unwrap();
         txt.to_data().validate_full()?;
         if gb.batch.num_rows() >= 10 {
-            dense_buffers.push(Arc::clone(txt.data_buffers()));
+            dense_buffers.push(txt.clone().into_parts().1);
         } else {
             assert!(had_plans);
             assert_eq!(retained_batches, 10);

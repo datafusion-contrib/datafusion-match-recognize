@@ -19,7 +19,6 @@
 //! used by PREV/NEXT/FIRST/LAST evaluators.
 
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, UInt64Array, make_array};
-use datafusion::arrow::compute::take as arrow_take;
 use datafusion::common::{
     Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err,
 };
@@ -31,6 +30,7 @@ use crate::execution::storage::{
 
 use crate::functions::navigation_common::nullable_navigation_data_type;
 pub(super) use datafusion_hash_grouped_order::gather::contains_dictionary;
+use datafusion_hash_grouped_order::gather::take_compat;
 
 /// Materialize the declared navigation type regardless of this partition's NULLs.
 pub(super) fn nullable_navigation_array(array: &ArrayRef) -> Result<ArrayRef> {
@@ -83,7 +83,7 @@ pub(super) fn gather_array_by_indices(
             .map(|index| index.map(|value| value as u64)),
     );
     let data_arr = nullable_navigation_array(data_arr)?;
-    arrow_take(data_arr.as_ref(), &idx_array, None).map_err(|e| arrow_datafusion_err!(e))
+    take_compat(data_arr.as_ref(), &idx_array).map_err(|e| arrow_datafusion_err!(e))
 }
 
 pub(super) fn gather_with_default(

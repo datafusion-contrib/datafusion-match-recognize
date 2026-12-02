@@ -139,10 +139,8 @@ impl<'a> Value<'a> {
                 ),
             )),
             (Self::F64(v), T::Decimal128 { precision, scale }) => {
-                let raw = datafusion::arrow::compute::float_to_decimal::<
-                    datafusion::arrow::datatypes::Decimal128Type,
-                >(v, precision, scale)
-                .map_err(VmError::from)?;
+                let raw = crate::compat::float_to_decimal128(v, precision, scale)
+                    .map_err(VmError::from)?;
                 Self::Decimal(raw, precision, scale)
             }
             (Self::Decimal(v, _, s), T::Decimal128 { precision, scale }) => {

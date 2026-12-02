@@ -24,10 +24,30 @@ use datafusion::arrow::datatypes::{
     ArrowPrimitiveType, DataType, FieldRef, Float16Type, Float32Type, Float64Type, Schema,
 };
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::float_semantics::{FloatSemantics, has_float_leaf};
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
+
+/// Whether `data_type` is a float or contains a float at any depth of its
+/// nested children (matches DataFusion 56's `float_semantics::has_float_leaf`).
+pub(crate) fn has_float_leaf(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _)
+        | DataType::RunEndEncoded(_, f) => has_float_leaf(f.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|f| has_float_leaf(f.data_type())),
+        DataType::Union(fields, _) => {
+            fields.iter().any(|(_, f)| has_float_leaf(f.data_type()))
+        }
+        DataType::Dictionary(_, values) => has_float_leaf(values),
+        _ => false,
+    }
+}
 
 #[derive(Debug, Eq)]
 struct CanonicalFloatKey(Arc<dyn PhysicalExpr>);
@@ -102,13 +122,31 @@ fn canonicalize(array: &ArrayRef) -> ArrayRef {
     type Half = <Float16Type as ArrowPrimitiveType>::Native;
     match array.data_type() {
         DataType::Float16 => primitive::<Float16Type>(array, |v| {
-            if v.is_nan() { Half::NAN } else { v.normalize() }
+            if v.is_nan() {
+                Half::NAN
+            } else if v.to_bits() == 1 << 15 {
+                Half::ZERO
+            } else {
+                v
+            }
         }),
         DataType::Float32 => primitive::<Float32Type>(array, |v| {
-            if v.is_nan() { f32::NAN } else { v.normalize() }
+            if v.is_nan() {
+                f32::NAN
+            } else if v.to_bits() == 1 << 31 {
+                0.0
+            } else {
+                v
+            }
         }),
         DataType::Float64 => primitive::<Float64Type>(array, |v| {
-            if v.is_nan() { f64::NAN } else { v.normalize() }
+            if v.is_nan() {
+                f64::NAN
+            } else if v.to_bits() == 1 << 63 {
+                0.0
+            } else {
+                v
+            }
         }),
         dt if has_float_leaf(dt) => {
             let data = array.to_data();

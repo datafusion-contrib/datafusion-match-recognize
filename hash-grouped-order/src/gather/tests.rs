@@ -520,7 +520,7 @@ fn single_buffer_owner_with_bufferless_null_array_shares_buffers_zero_copy() -> 
     let out = gathered.as_any().downcast_ref::<StringViewArray>().unwrap();
     out.to_data().validate_full()?;
     assert!(
-        Arc::ptr_eq(out.data_buffers(), owner.data_buffers()),
+        Arc::ptr_eq(&out.clone().into_parts().1, &owner.clone().into_parts().1),
         "single buffer owner + bufferless null array must share Arc<[Buffer]> zero-copy"
     );
     for (out_idx, &(batch_idx, row_idx)) in indices.iter().enumerate() {
@@ -1231,11 +1231,17 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
 
     assert!(inline_a.data_buffers().is_empty());
     assert!(
-        Arc::ptr_eq(shared_a.data_buffers(), shared_b.data_buffers()),
+        Arc::ptr_eq(
+            &shared_a.clone().into_parts().1,
+            &shared_b.clone().into_parts().1,
+        ),
         "Shared ByteViewColumnPlan must reuse a single Arc<[Buffer]> across batches"
     );
     assert!(
-        Arc::ptr_eq(frag_shared_a.data_buffers(), frag_shared_b.data_buffers()),
+        Arc::ptr_eq(
+            &frag_shared_a.clone().into_parts().1,
+            &frag_shared_b.clone().into_parts().1,
+        ),
         "share_views=true must keep fragmented columns zero-copy Shared"
     );
     assert_eq!(

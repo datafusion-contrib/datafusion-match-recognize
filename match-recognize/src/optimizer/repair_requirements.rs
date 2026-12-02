@@ -42,6 +42,8 @@
 use std::sync::Arc;
 
 use super::rewrite_is_valid;
+use crate::compat::ensure_requirements::Branch55EnsureRequirements;
+use crate::compat::sanity_checker::input_requirements_hold;
 use crate::execution::physical::is_match_recognize_exec;
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
@@ -49,11 +51,9 @@ use datafusion::common::tree_node::TreeNode;
 use datafusion::physical_expr::Distribution;
 use datafusion::physical_expr_common::sort_expr::OrderingRequirements;
 use datafusion::physical_optimizer::ensure_coop::EnsureCooperative;
-use datafusion::physical_optimizer::ensure_requirements::EnsureRequirements;
 use datafusion::physical_optimizer::output_requirements::{
     OutputRequirementExec, OutputRequirements,
 };
-use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
 use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
@@ -62,7 +62,6 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::scalar_subquery::ScalarSubqueryExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion::physical_plan::statistics::StatisticsContext;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 
 struct RepairContext<'a> {
@@ -77,10 +76,6 @@ impl PhysicalOptimizerContext for RepairContext<'_> {
 
     fn statistics_registry(&self) -> Option<&StatisticsRegistry> {
         self.parent.statistics_registry()
-    }
-
-    fn statistics_context(&self) -> Option<&StatisticsContext> {
-        self.parent.statistics_context()
     }
 }
 
@@ -211,8 +206,8 @@ pub(super) fn optimize(
     };
 
     let repaired = repair_root_requirements(plan, &|wrapped| {
-        let repaired =
-            EnsureRequirements::new().optimize_with_context(wrapped, &repair_context)?;
+        let repaired = Branch55EnsureRequirements::new()
+            .optimize_with_context(wrapped, &repair_context)?;
         OutputRequirements::new_remove_mode()
             .optimize(repaired, repair_context.config_options())
     })?;

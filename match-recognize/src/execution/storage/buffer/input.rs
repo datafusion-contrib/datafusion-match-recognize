@@ -17,6 +17,7 @@
 
 use super::keys::{CoopWork, count_array_bytes, overflow, vector_bytes};
 use super::{GroupedRanges, PartitionedBuffer};
+use crate::compat::memory::RecordBatchMemoryCounter;
 use crate::execution::common::memory::{reserved_vec, try_reserve_accounted};
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::common::scheduling::SliceControl;
@@ -31,7 +32,6 @@ use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::Result;
 use datafusion::common::heap_size::{DFHeapSize, DFHeapSizeCtx};
-use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 

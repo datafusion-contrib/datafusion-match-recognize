@@ -595,6 +595,8 @@ fn decimal_arithmetic_matches_physical_expr_beyond_declared_precision() {
     }
 }
 
+// Disabled on branch-55 (DataFusion 55.3): Arrow 59 Decimal128-to-Float64 cast double-rounds by 1 ULP (single-rounding fixed in Arrow 60 / DataFusion 56).
+/*
 #[test]
 fn decimal_to_float_matches_arrow_single_rounding() {
     use datafusion::arrow::compute::cast;
@@ -625,6 +627,7 @@ fn decimal_to_float_matches_arrow_single_rounding() {
         }
     }
 }
+*/
 #[test]
 fn strings_are_borrowed_across_all_arrow_layouts_and_nulls() {
     for a in [

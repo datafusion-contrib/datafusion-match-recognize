@@ -19,6 +19,7 @@ mod bucket;
 mod byte_view;
 mod complex;
 mod placeholder;
+mod take_compat;
 #[cfg(test)]
 mod tests;
 
@@ -37,6 +38,7 @@ pub use complex::{
     canonical_interleave_type, contains_dictionary, contains_run_end_encoded,
     interleave_compact, interleave_compact_with_memory, retype_gather_data,
 };
+pub use take_compat::take_compat;
 
 pub(crate) use bucket::BatchBucketPlan;
 pub(crate) use byte_view::{

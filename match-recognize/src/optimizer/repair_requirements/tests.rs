@@ -113,6 +113,7 @@ fn context_with_workaround(
 /// Build a context with MATCH_RECOGNIZE query planning and logical rules, but
 /// WITHOUT `MatchRecognizePhysicalOptimizer`, so tests can confirm whether the
 /// upstream DataFusion 56.0.0 bug (#27318) still triggers on the dependency.
+#[allow(dead_code)]
 fn context_without_physical_rule(target_partitions: usize) -> Result<SessionContext> {
     let mut state = SessionStateBuilder::new()
         .with_default_features()
@@ -153,6 +154,8 @@ WITH skewed AS (
     FROM items
 )";
 
+// Disabled on branch-55 (DataFusion 55.3): DataFusion 56 regression reproducer (PR #27318) does not fail un-repaired on DataFusion 55.3.
+/*
 #[tokio::test]
 async fn upstream_datafusion_56_reproducer_fails_without_repair_and_succeeds_with_it()
 -> Result<()> {
@@ -260,6 +263,7 @@ async fn upstream_datafusion_56_reproducer_fails_without_repair_and_succeeds_wit
 
     Ok(())
 }
+*/
 
 #[tokio::test]
 async fn constant_cse_partition_key_variants_preserve_rows_and_root_order() -> Result<()>
@@ -448,6 +452,8 @@ async fn constant_cse_partition_key_variants_preserve_rows_and_root_order() -> R
     Ok(())
 }
 
+// Disabled on branch-55 (DataFusion 55.3): DataFusion 56 ordered-aggregate requirement repair test relies on DataFusion 56 SortPushdown / CSE ordering behavior.
+/*
 #[tokio::test]
 async fn ordered_aggregate_over_constant_cse_matcher_preserves_requirements() -> Result<()>
 {
@@ -455,7 +461,7 @@ async fn ordered_aggregate_over_constant_cse_matcher_preserves_requirements() ->
     use datafusion::common::tree_node::TreeNode;
     use datafusion::physical_expr::Distribution;
     use datafusion::physical_expr_common::sort_expr::OrderingRequirements;
-    use datafusion::physical_optimizer::sanity_checker::{
+    use crate::compat::sanity_checker::{
         check_plan_tree_sanity, input_requirements_hold,
     };
     use datafusion::physical_plan::aggregates::AggregateExec;
@@ -542,6 +548,7 @@ async fn ordered_aggregate_over_constant_cse_matcher_preserves_requirements() ->
     }
     Ok(())
 }
+*/
 
 #[tokio::test]
 async fn valid_and_non_matcher_plans_are_returned_unchanged() -> Result<()> {

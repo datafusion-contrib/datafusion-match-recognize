@@ -16,7 +16,7 @@ a drop-in physical optimizer rule that rewrites partitioned window sorts
 automatically.
 
 > **Early preview — not ready for production.** APIs and internal execution
-> behavior may change on the DataFusion `56` line. Production readiness is not
+> behavior may change on the DataFusion `55` line. Production readiness is not
 > expected before DataFusion `57`.
 
 ## Quick Start
@@ -25,8 +25,8 @@ Add `datafusion-hash-grouped-order` alongside the matching `datafusion` major ve
 
 ```toml
 [dependencies]
-datafusion = "56"
-datafusion-hash-grouped-order = "0.56"
+datafusion = "55"
+datafusion-hash-grouped-order = "0.55"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -119,6 +119,7 @@ Pre-1.0 releases track DataFusion's major version (`0.<datafusion-major>.<patch>
 
 | `datafusion-hash-grouped-order` | Apache DataFusion |
 | --- | --- |
+| `0.55.x` | `55.x` |
 | `0.56.x` | `56.x` |
 
 ## License

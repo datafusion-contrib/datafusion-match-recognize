@@ -173,7 +173,9 @@ impl MatchPlanLayout {
             .partition_by()
             .iter()
             .map(|expr| {
-                planner.create_physical_expr(expr, mr.input().schema(), session, ctx)
+                let expr =
+                    crate::compat::coalesce::rewrite_unsimplified_coalesce(expr.clone())?;
+                planner.create_physical_expr(&expr, mr.input().schema(), session, ctx)
             })
             .collect()
     }
@@ -188,9 +190,12 @@ impl MatchPlanLayout {
             .order_by()
             .iter()
             .map(|sort| {
+                let expr = crate::compat::coalesce::rewrite_unsimplified_coalesce(
+                    sort.expr.clone(),
+                )?;
                 Ok(PhysicalSortExpr {
                     expr: planner.create_physical_expr(
-                        &sort.expr,
+                        &expr,
                         mr.input().schema(),
                         session,
                         ctx,

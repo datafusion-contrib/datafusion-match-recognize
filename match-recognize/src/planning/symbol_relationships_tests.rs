@@ -15,9 +15,8 @@
 
 //! Unit tests for symbol predicate relationship analysis.
 
-use datafusion::arrow::datatypes::{
-    ArrowPrimitiveType, DataType, Field, Float16Type, Metadata,
-};
+use crate::compat::Metadata;
+use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Field, Float16Type};
 use datafusion::common::DFSchema;
 use datafusion::logical_expr::{Expr, col, lit};
 

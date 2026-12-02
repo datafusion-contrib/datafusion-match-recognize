@@ -24,7 +24,6 @@ use datafusion::arrow::array::{ArrayRef, make_comparator};
 use datafusion::arrow::compute::{SortOptions, partition};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -42,6 +41,7 @@ use crate::config::CooperativeBudget;
 use crate::engine::{GroupedBatch, PartitionRange, evaluate_exprs};
 use crate::filter::PartitionMaskExtractor;
 use crate::gather::ScratchReservation;
+use crate::memory::RecordBatchMemoryCounter;
 use crate::stream::{bounded_batches, maybe_yield};
 
 use super::{SequentialSpillWriter, SpillRun, open_spill_file_stream};

@@ -408,7 +408,7 @@ fn share_byte_views<T: ByteViewType>(
     let out = unsafe {
         GenericByteViewArray::<T>::new_unchecked(
             views.into(),
-            shared_buffers.into(),
+            shared_buffers,
             nulls.and_then(|mut b| b.finish()),
         )
     };
@@ -446,7 +446,11 @@ fn gather_inline_views<T: ByteViewType>(
     // SAFETY: Every view is copied verbatim from valid inline-only source arrays
     // (or zeroed for nulls), preserving UTF-8/inline invariants.
     let out = unsafe {
-        GenericByteViewArray::<T>::new_unchecked(views.into(), vec![].into(), nulls)
+        GenericByteViewArray::<T>::new_unchecked(
+            views.into(),
+            Vec::<Buffer>::new(),
+            nulls,
+        )
     };
     debug_assert!(out.to_data().validate_full().is_ok());
     Arc::new(out)
@@ -562,7 +566,7 @@ fn compact_byte_views<T: ByteViewType>(
     let out = unsafe {
         GenericByteViewArray::<T>::new_unchecked(
             views.into(),
-            data_buffers.into(),
+            data_buffers,
             nulls.and_then(|mut b| b.finish()),
         )
     };
@@ -797,7 +801,7 @@ pub(super) fn gather_byte_views_tracked<T: ByteViewType>(
             let out = unsafe {
                 GenericByteViewArray::<T>::new_unchecked(
                     views.into(),
-                    vec![].into(),
+                    Vec::<Buffer>::new(),
                     nulls,
                 )
             };
@@ -810,7 +814,7 @@ pub(super) fn gather_byte_views_tracked<T: ByteViewType>(
         let out = unsafe {
             GenericByteViewArray::<T>::new_unchecked(
                 views.into(),
-                Arc::clone(owner.data_buffers()),
+                owner.clone().into_parts().1,
                 nulls,
             )
         };

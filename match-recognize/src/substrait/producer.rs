@@ -40,7 +40,6 @@ pub struct MatchRecognizeSubstraitProducer<'a> {
     serializer_registry: &'a dyn SerializerRegistry,
     emitted_match_recognize: bool,
     preserve_substring_binding: bool,
-    outer_schemas: Vec<DFSchemaRef>,
     lambda_producer: DefaultSubstraitLambdaProducer,
 }
 
@@ -56,7 +55,6 @@ impl<'a> MatchRecognizeSubstraitProducer<'a> {
             serializer_registry: state.serializer_registry().as_ref(),
             emitted_match_recognize: false,
             preserve_substring_binding: true,
-            outer_schemas: Vec::new(),
             lambda_producer: DefaultSubstraitLambdaProducer::new(),
         }
     }
@@ -96,21 +94,6 @@ impl SubstraitProducer for MatchRecognizeSubstraitProducer<'_> {
 
     fn handle_plan(&mut self, plan: &LogicalPlan) -> Result<Box<Rel>> {
         to_substrait_rel(self, plan)
-    }
-
-    fn push_outer_schema(&mut self, schema: DFSchemaRef) {
-        self.outer_schemas.push(schema);
-    }
-
-    fn pop_outer_schema(&mut self) {
-        self.outer_schemas.pop();
-    }
-
-    fn get_outer_schema(&self, steps_out: usize) -> Option<DFSchemaRef> {
-        self.outer_schemas
-            .len()
-            .checked_sub(steps_out)
-            .and_then(|index| self.outer_schemas.get(index).cloned())
     }
 
     fn push_lambda_parameters(&mut self, parameters: Vec<FieldRef>) -> Result<()> {

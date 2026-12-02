@@ -45,12 +45,13 @@ use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
 use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 use datafusion::physical_plan::{
     ChildSatisfactionOptions, ChildrenPropertiesMode, ExecutionPlan,
-    ExecutionPlanProperties, LimitBehavior, ReplaceChildrenOptions,
+    ExecutionPlanProperties, ReplaceChildrenOptions,
 };
 
 use crate::config::{GroupEmitOrder, HashGroupedOrderConfig, InputOrderHint};
@@ -193,10 +194,10 @@ impl HashGroupedOrderRule {
         let required = plan.required_input_ordering();
         let preserved = plan.maintains_input_order();
         let observes_limit = plan.fetch().is_some()
-            || matches!(
-                plan.limit_behavior(),
-                LimitBehavior::Limit { skip, fetch } if skip > 0 || fetch.is_some()
-            );
+            || plan
+                .downcast_ref::<GlobalLimitExec>()
+                .is_some_and(|l| l.skip() > 0 || l.fetch().is_some())
+            || plan.is::<LocalLimitExec>();
         let union_ordered = plan.is::<UnionExec>() && plan.output_ordering().is_some();
         let replacements = children
             .into_iter()
@@ -263,7 +264,7 @@ impl HashGroupedOrderRule {
         }
         if !consumer.partition_zeros_normalized() {
             for key in &partition_by {
-                if datafusion::common::float_semantics::has_float_leaf(
+                if crate::exec::float_key::has_float_leaf(
                     &key.data_type(&sort_input.schema())?,
                 ) {
                     return Ok(Transformed::no(node));

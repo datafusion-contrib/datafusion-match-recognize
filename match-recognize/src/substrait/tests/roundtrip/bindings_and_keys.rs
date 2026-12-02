@@ -126,6 +126,8 @@ async fn substring_syntax_preserves_builtin_binding_across_roundtrip() -> Result
     .await
 }
 
+// Disabled on branch-55 (DataFusion 55.3): datafusion-substrait 55.3 lacks SubstraitProducer outer-schema stack (OuterReferenceColumn support added in DataFusion 56).
+/*
 #[tokio::test]
 async fn correlated_subqueries_roundtrip_over_match_output() -> Result<()> {
     use datafusion::common::ScalarValue::Int64;
@@ -178,6 +180,7 @@ async fn correlated_subqueries_roundtrip_over_match_output() -> Result<()> {
     }
     Ok(())
 }
+*/
 
 #[tokio::test]
 async fn nested_lambdas_roundtrip_in_matcher_input_views() -> Result<()> {

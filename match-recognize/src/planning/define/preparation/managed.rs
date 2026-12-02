@@ -39,7 +39,7 @@ use datafusion::common::{Column, DFSchema, Result};
 use datafusion::logical_expr::expr::{AggregateFunction, BinaryExpr, NullTreatment};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
-    DistinctHandling, Expr, ExprSchemable, Operator, Volatility, WindowFunctionDefinition,
+    Expr, ExprSchemable, Operator, Volatility, WindowFunctionDefinition,
 };
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
@@ -404,10 +404,7 @@ pub(super) fn aggregate_requires_define_demand(
     // and clones (on NFA forks) every accumulator without SingleDistinctToGroupBy.
     // Keep opaque, volatile, unsupported-DISTINCT, or non-constructible/clonable
     // accumulators on Deferred.
-    if !known_implementation
-        || func.func.signature().volatility != Volatility::Immutable
-        || (params.distinct
-            && func.func.distinct_handling() == DistinctHandling::Unsupported)
+    if !known_implementation || func.func.signature().volatility != Volatility::Immutable
     {
         return true;
     }

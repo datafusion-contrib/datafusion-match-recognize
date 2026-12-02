@@ -658,10 +658,11 @@ pub(crate) fn compile_deferred_program(
 mod tests {
     use std::collections::HashMap;
 
+    use crate::compat::{Metadata, MetadataExt};
     use crate::core::{
         AfterMatchSkip, MatchRecognizeOutputSpec, Pattern, RowsPerMatch, Symbol,
     };
-    use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::{Column, TableReference};
     use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion::logical_expr::expr::WindowFunction;

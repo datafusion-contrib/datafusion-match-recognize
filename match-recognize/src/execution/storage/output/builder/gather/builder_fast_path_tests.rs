@@ -14,6 +14,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use super::*;
+use crate::compat::{Metadata, MetadataExt};
 use crate::core::{
     EmptyMatchesMode, MatchRecognizeOutputSpec, NormalizedPattern, Pattern, RowsPerMatch,
     Symbol,
@@ -22,7 +23,7 @@ use crate::execution::common::memory::new_unbounded_state_memory;
 use crate::execution::matching::ExecutableOutputPlan;
 use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::array::{Array, BooleanArray, Int32Array};
-use datafusion::arrow::datatypes::{DataType, Field, Metadata};
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
 fn test_case(projection: Vec<usize>) -> (OutputBatchBuilder, BatchCollection) {

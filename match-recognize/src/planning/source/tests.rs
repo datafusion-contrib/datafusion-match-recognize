@@ -15,12 +15,13 @@
 
 use std::sync::Arc;
 
+use crate::compat::Metadata;
 use crate::core::{
     AfterMatchSkip, MatchRecognizeDefinition, MatchRecognizeMeasure,
     MatchRecognizeNamedExpression, MatchRecognizeOutputContract, Pattern, RowsPerMatch,
     Symbol,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::{Column, DFSchema, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, Operator};
 

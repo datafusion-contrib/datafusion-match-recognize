@@ -30,10 +30,12 @@ use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, TableReference};
+#[cfg(test)]
+use datafusion::logical_expr::LogicalPlanBuilder;
 use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, SortExpr, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
+    Expr, ExprSchemable, LogicalPlan, SortExpr, WindowFrame, WindowFrameBound,
+    WindowFrameUnits, WindowFunctionDefinition,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -846,7 +848,7 @@ fn materialize_bound_windows(
             }),
             &reserved,
         )?;
-    let plan = LogicalPlanBuilder::window_plan(plan, windows)?;
+    let plan = crate::compat::window_plan(plan, windows)?;
     // Native window planning checks nesting and field types under aliases, but
     // its FILTER check still needs bare expressions. Aliased ROW_NUMBER also
     // omits uniqueness metadata; no matcher decision depends on that FD.
@@ -944,7 +946,7 @@ mod schema_utils_tests {
                 )
             })
             .collect(),
-            datafusion::arrow::datatypes::Metadata::new(),
+            crate::compat::Metadata::new(),
         )?);
         let inner = Arc::new(
             LogicalPlanBuilder::empty(true)
@@ -1113,12 +1115,12 @@ mod expr_rebasing_tests {
 
     #[test]
     fn masked_match_navigation_guards_values_and_preserves_metadata() -> Result<()> {
+        use crate::compat::{Metadata, MetadataExt};
         use crate::core::MAX_VALID_MATCH_SEQUENCE_NUMBER;
         use crate::functions::udwf::{
             mr_first_udwf, mr_last_udwf, mr_next_udwf, mr_prev_udwf,
         };
         use crate::planning::logical::is_matched_expr;
-        use datafusion::arrow::datatypes::Metadata;
         use datafusion::logical_expr::{EmptyRelation, expr::Cast};
 
         let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
@@ -1240,7 +1242,7 @@ mod expr_rebasing_tests {
                             ))
                         );
                     } else {
-                        let expected = LogicalPlanBuilder::window_plan(
+                        let expected = crate::compat::window_plan(
                             input.clone(),
                             bindings.aliased_expressions_from(0),
                         )?;
@@ -1285,7 +1287,7 @@ mod expr_rebasing_tests {
                 let original = Expr::WindowFunction(window);
                 let (plan, bindings) =
                     materialize_windows(input.clone(), &[original], [])?;
-                let expected = LogicalPlanBuilder::window_plan(
+                let expected = crate::compat::window_plan(
                     input.clone(),
                     bindings.aliased_expressions_from(0),
                 )?;

@@ -921,25 +921,25 @@ async fn statistical_absence_pruning_preserves_fallible_and_volatile_match_aware
 
     // Exact source statistics prove static symbol B (`x > 100`) cannot match
     // on any row while keeping the input non-empty (`x in [0, 10]`).
-    let provider = ClosureStatisticsProvider::with_matches(
-        |plan| {
-            plan.schema()
-                .fields()
-                .iter()
-                .map(|field| field.name().as_str())
-                .eq(["seq", "x", "denom"])
-        },
-        |plan, _| {
-            let exact = |value| Precision::Exact(ScalarValue::Int64(Some(value)));
-            let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
-            statistics.num_rows = Precision::Exact(2);
-            statistics.column_statistics[1] = ColumnStatistics::new_unknown()
-                .with_min_value(exact(0))
-                .with_max_value(exact(10))
-                .with_null_count(Precision::Exact(0));
-            Ok(StatisticsResult::Computed(statistics.into()))
-        },
-    );
+    let provider = ClosureStatisticsProvider::new(|plan, _| {
+        if !plan
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .eq(["seq", "x", "denom"])
+        {
+            return Ok(StatisticsResult::Delegate);
+        }
+        let exact = |value| Precision::Exact(ScalarValue::Int64(Some(value)));
+        let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
+        statistics.num_rows = Precision::Exact(2);
+        statistics.column_statistics[1] = ColumnStatistics::new_unknown()
+            .with_min_value(exact(0))
+            .with_max_value(exact(10))
+            .with_null_count(Precision::Exact(0));
+        Ok(StatisticsResult::Computed(statistics.into()))
+    });
     let mut registry = StatisticsRegistry::new();
     registry.register(Arc::new(provider));
     let state = SessionStateBuilder::new()
@@ -1612,19 +1612,19 @@ async fn private_groups_rejects_selected_summaries_and_shadowed_partition_keys()
     )?;
 
     let make_ctx = |target_partitions: usize| -> Result<SessionContext> {
-        let provider = ClosureStatisticsProvider::with_matches(
-            |plan| plan.children().is_empty() && plan.schema().index_of("k").is_ok(),
-            |plan, _| {
-                let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
-                statistics.num_rows = Precision::Exact(32);
-                if let Ok(index) = plan.schema().index_of("k") {
-                    statistics.column_statistics[index] = ColumnStatistics::new_unknown()
-                        .with_null_count(Precision::Exact(0))
-                        .with_distinct_count(Precision::Exact(2));
-                }
-                Ok(StatisticsResult::Computed(statistics.into()))
-            },
-        );
+        let provider = ClosureStatisticsProvider::new(|plan, _| {
+            if !(plan.children().is_empty() && plan.schema().index_of("k").is_ok()) {
+                return Ok(StatisticsResult::Delegate);
+            }
+            let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
+            statistics.num_rows = Precision::Exact(32);
+            if let Ok(index) = plan.schema().index_of("k") {
+                statistics.column_statistics[index] = ColumnStatistics::new_unknown()
+                    .with_null_count(Precision::Exact(0))
+                    .with_distinct_count(Precision::Exact(2));
+            }
+            Ok(StatisticsResult::Computed(statistics.into()))
+        });
         let mut registry = StatisticsRegistry::new();
         registry.register(Arc::new(provider));
         let mut config = SessionConfig::new().with_target_partitions(target_partitions);
@@ -1888,6 +1888,9 @@ fn running_window_wrap_cow_borrows_when_no_match_window_present() -> Result<()> 
     Ok(())
 }
 
+// Disabled on branch-55 (DataFusion 55.3): LogicalPlan::MaterializedCte /
+// MaterializedCteExec / MaterializedCteScanExec were introduced in DataFusion 56.0.
+/*
 #[tokio::test]
 async fn grouped_selected_summaries_over_nested_materialized_ctes() -> Result<()> {
     use datafusion::functions_aggregate::sum::sum_udaf;
@@ -2020,3 +2023,4 @@ async fn grouped_selected_summaries_over_nested_materialized_ctes() -> Result<()
     }
     Ok(())
 }
+*/

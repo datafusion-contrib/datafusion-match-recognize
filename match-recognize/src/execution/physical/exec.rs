@@ -828,7 +828,7 @@ impl ExecutionPlan for MatchRecognizePatternExec {
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
-        Some(self.metrics.clone_inner().with_output_rows_skew())
+        Some(self.metrics.clone_inner())
     }
 }
 

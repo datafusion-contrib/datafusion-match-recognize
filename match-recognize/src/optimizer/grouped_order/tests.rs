@@ -15,13 +15,13 @@
 
 use std::sync::Arc;
 
+use crate::compat::sanity_checker::check_plan_tree_sanity;
 use crate::config::MatchRecognizeConfig;
 use crate::execution::physical::is_match_recognize_exec;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::common::Result;
 use datafusion::common::config::ConfigOptions;
 use datafusion::physical_expr::LexOrdering;
-use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::execution_plan::{
     replace_children_if_necessary, reset_plan_states,
 };
@@ -659,6 +659,9 @@ async fn roundtrip_collapse_keeps_valid_single_partition_order() -> Result<()> {
     Ok(())
 }
 
+// Disabled on branch-55 (DataFusion 55.3): DataFusion 55.3 InterleaveExec::with_new_children rejects transiently non-interleavable children during optimizer rewrites (try_new_unchecked added in DataFusion 56).
+// Covered for branch-55 rollback behavior by `roundtrip_collapse_rolls_back_on_copartitioned_siblings` below.
+/*
 #[tokio::test]
 async fn roundtrip_collapse_preserves_copartitioned_siblings() -> Result<()> {
     use super::collapse_roundrobin_window_roundtrip;
@@ -708,6 +711,56 @@ async fn roundtrip_collapse_preserves_copartitioned_siblings() -> Result<()> {
         );
 
         // Place the invariant-bearing node below the root to require traversal.
+        let root: Plan = Arc::new(ProjectionExec::try_new(
+            vec![(
+                Arc::new(Column::new("p", window.schema().index_of("p")?))
+                    as Arc<dyn PhysicalExpr>,
+                "p".to_string(),
+            )],
+            parent,
+        )?);
+        check_plan_tree_sanity(&root, &ConfigOptions::default().optimizer)?;
+        let result = collapse_roundrobin_window_roundtrip(root.clone())?;
+        assert!(Arc::ptr_eq(&root, &result));
+        check_plan_tree_sanity(&result, &ConfigOptions::default().optimizer)?;
+    }
+    Ok(())
+}
+*/
+
+#[tokio::test]
+async fn roundtrip_collapse_rolls_back_on_copartitioned_siblings() -> Result<()> {
+    use super::collapse_roundrobin_window_roundtrip;
+    use datafusion::common::{JoinType, NullEquality};
+    use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
+    use datafusion::physical_plan::Partitioning;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::union::InterleaveExec;
+
+    let (_, window) = roundtrip_window().await?;
+    let left = add_window_roundtrip(&window, 2, false)?;
+    let key: Arc<dyn PhysicalExpr> =
+        Arc::new(Column::new("p", window.schema().index_of("p")?));
+    let right: Plan = Arc::new(RepartitionExec::try_new(
+        Arc::clone(&window),
+        Partitioning::Hash(vec![key.clone()], 2),
+    )?);
+    let interleave: Plan =
+        Arc::new(InterleaveExec::try_new(vec![left.clone(), right.clone()])?);
+    let join: Plan = Arc::new(HashJoinExec::try_new(
+        left.clone(),
+        right.clone(),
+        vec![(key.clone(), key)],
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::Partitioned,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?);
+    for parent in [interleave, join] {
         let root: Plan = Arc::new(ProjectionExec::try_new(
             vec![(
                 Arc::new(Column::new("p", window.schema().index_of("p")?))
@@ -894,9 +947,8 @@ async fn single_partition_one_row_aggregate_collapses_roundrobin_roundtrip_under
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::physical_plan::aggregates::{
-        AggregateExec, AggregateMode, GroupClusteringMode,
-    };
+    use datafusion::physical_plan::InputOrderMode;
+    use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
     use datafusion::physical_plan::displayable;
     use datafusion::prelude::SessionConfig;
 
@@ -960,7 +1012,7 @@ async fn single_partition_one_row_aggregate_collapses_roundrobin_roundtrip_under
     while let Some(node) = stack.pop() {
         if let Some(agg) = node.downcast_ref::<AggregateExec>()
             && agg.mode() == &AggregateMode::Single
-            && agg.group_clustering_mode() == &GroupClusteringMode::Full
+            && agg.input_order_mode() == &InputOrderMode::Sorted
         {
             found_single_full = true;
         }
@@ -970,7 +1022,7 @@ async fn single_partition_one_row_aggregate_collapses_roundrobin_roundtrip_under
     }
     assert!(
         found_single_full,
-        "expected AggregateExec(mode=Single, group_clustering_mode=Full):\n{rendered}"
+        "expected AggregateExec(mode=Single, input_order_mode=Sorted):\n{rendered}"
     );
 
     let batches = collect(plan, ctx.task_ctx()).await?;

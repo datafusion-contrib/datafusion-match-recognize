@@ -524,14 +524,16 @@ fn plan_operation(
             );
         }
     };
-    let aggregate = Expr::AggregateFunction(AggregateFunction::new_udf(
-        udaf,
-        window.params.args,
-        window.params.distinct,
-        window.params.filter,
-        window.params.order_by,
-        window.params.null_treatment,
-    ));
+    let aggregate = crate::compat::coalesce::rewrite_unsimplified_coalesce(
+        Expr::AggregateFunction(AggregateFunction::new_udf(
+            udaf,
+            window.params.args,
+            window.params.distinct,
+            window.params.filter,
+            window.params.order_by,
+            window.params.null_treatment,
+        )),
+    )?;
     let mut lowered = LoweredAggregateBuilder::new(
         &aggregate,
         logical_schema.as_ref(),

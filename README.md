@@ -36,7 +36,7 @@ individual rows in each match.
 > This is an early public preview of `datafusion-match-recognize`. APIs,
 > configuration options, Substrait payloads, and internal execution behavior may
 > still change, and the extension has not yet been battle-tested in production
-> deployments. Treat the DataFusion `56` release line as experimental; do not
+> deployments. Treat the DataFusion `55` release line as experimental; do not
 > use it in production before DataFusion `57` at the earliest.
 
 ## Capabilities
@@ -314,13 +314,13 @@ crates.io and docs.rs:
 - [`datafusion-hash-grouped-order`](https://crates.io/crates/datafusion-hash-grouped-order)
   ([docs.rs](https://docs.rs/datafusion-hash-grouped-order))
 
-Add `datafusion-match-recognize` alongside the matching official DataFusion `56`
+Add `datafusion-match-recognize` alongside the matching official DataFusion `55`
 crates.io release in your `Cargo.toml`:
 
 ```toml
 [dependencies]
-datafusion = { version = "56.0.0", default-features = false }
-datafusion-match-recognize = "0.56.1"
+datafusion = { version = "55", default-features = false }
+datafusion-match-recognize = "0.55.0"
 ```
 
 See [Application integration](docs/integration.md) for feature flags, session
@@ -328,13 +328,30 @@ setup, and developing against a Git revision or local checkout.
 
 | Requirement | Current baseline |
 | --- | --- |
-| DataFusion | `56.0.0` (official crates.io release) |
+| DataFusion | `55` (official crates.io release line, tested on `55.3.0`) |
 | Rust | Minimum `1.95.0`; this checkout uses `1.99.1`, matching DataFusion's development toolchain |
 
 The extension implements a subset of SQL row-pattern matching; the
 [SQL reference](docs/sql/reference.md) lists supported features and limitations.
 [Production evaluation](docs/production_evaluation.md) describes checks for
 query results, performance, and failure handling on application workloads.
+
+### Known DataFusion `55.3` limitations
+
+When running `0.55.0` against Apache DataFusion `55.3.0`, two upstream
+behaviors directly affect `MATCH_RECOGNIZE` (both fixed in DataFusion `56`):
+
+- **Guarded `DEFINE` and filtered `MEASURES` evaluation:** `MATCH_RECOGNIZE`
+  lowers symbol-gated predicates and `FILTER` clauses through `CASE` to avoid
+  evaluating volatile or fallible expressions on non-matching rows, but
+  DataFusion `55.3`'s `SimplifyExpressions` pass can rewrite `CASE` into
+  `AND`/`OR` and evaluate guarded branches eagerly.
+- **Substrait interchange (`--features substrait`):** Core `MATCH_RECOGNIZE`
+  plan round-trips work, but `datafusion-substrait 55.3` lacks DataFusion
+  `56`'s window modifier codecs (`FILTER`, `DISTINCT`, `IGNORE NULLS` — used
+  when exporting `ALL ROWS PER MATCH` running measures), `OuterReferenceColumn`
+  support for correlated subqueries over match output, and simple-`CASE`
+  summary normalization.
 
 ## Development and validation
 

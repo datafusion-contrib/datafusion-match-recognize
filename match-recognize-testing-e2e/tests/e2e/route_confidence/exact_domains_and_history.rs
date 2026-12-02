@@ -74,6 +74,8 @@ MATCH_RECOGNIZE (
     Ok(())
 }
 
+// Disabled on branch-55 (DataFusion 55.3): DataFusion 55.3 SimplifyExpressions rewrites CASE into AND/OR eagerly evaluating volatile branches (fixed in DataFusion 56).
+/*
 #[tokio::test]
 async fn volatile_deferred_accumulators_preserve_candidate_state() -> TestResult<()> {
     use datafusion::common::{Result, cast::as_int64_array};
@@ -215,6 +217,7 @@ SELECT COUNT(*) FROM events MATCH_RECOGNIZE (
     }
     Ok(())
 }
+*/
 
 #[tokio::test(flavor = "multi_thread")]
 async fn equal_averages_preserve_distinct_future_accumulator_states() -> TestResult<()> {

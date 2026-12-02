@@ -7,24 +7,17 @@ produce incompatible Rust types.
 
 ## Pin compatible dependencies
 
-The current checkout depends on the official Apache DataFusion `56.0.0` release
-from crates.io (using registry Arrow `60.2.0`, accessed through
-`datafusion::arrow`).
-
-DataFusion `56.0.0` validates sort pushdown against the matcher's input and output
-ordering requirements, so compatible sorts can be shared. It also preserves
-required sorts over generated match values and above parallel merges.
-[Sort pushdown #26118](https://github.com/apache/datafusion/pull/26118) ·
-[Fetched merge ordering #27331](https://github.com/apache/datafusion/pull/27331) ·
-[Matcher contract](planning/README.md#matcher-sort-pushdown)
+The current checkout depends on the official Apache DataFusion `55` release line
+from crates.io (tested on `55.3.0` with registry Arrow `59.3.3`, accessed
+through `datafusion::arrow`).
 
 Add the published extension from crates.io alongside the matching DataFusion
 release:
 
 ```toml
 [dependencies]
-datafusion = { version = "56.0.0", default-features = false }
-datafusion-match-recognize = "0.56.1"
+datafusion = { version = "55", default-features = false }
+datafusion-match-recognize = "0.55.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -131,7 +124,7 @@ Use the symptom to choose the first check:
 
 | Symptom | Check |
 | --- | --- |
-| Cargo reports incompatible DataFusion types | Run `cargo tree -i datafusion` and confirm a single DataFusion `56` crates.io release is in use. |
+| Cargo reports incompatible DataFusion types | Run `cargo tree -i datafusion` and confirm a single DataFusion `55` crates.io release is in use. |
 | Cargo reports incompatible Arrow arrays or schemas | Run `cargo tree -i arrow-array` and `cargo tree -d`; use compatible registry versions without duplicate Arrow core types. |
 | Planning rejects an Arrow Union type | Use input and expression types without Arrow `Union`, including nested or encoded Union values. See the [type restriction](sql/reference.md#arrow-union-data) and [upstream issue #11598](https://github.com/apache/arrow-rs/issues/11598). |
 | Parsing stops at `MATCH_RECOGNIZE` | Place the clause after a named table, view, or CTE, before `WHERE`. A parenthesized derived-table input does not parse. Use the `generic`, `oracle`, or `snowflake` dialect. |

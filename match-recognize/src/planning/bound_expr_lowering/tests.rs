@@ -17,10 +17,11 @@
 
 use std::sync::Arc;
 
+use crate::compat::{Metadata, MetadataExt};
 use crate::core::{
     AfterMatchSkip, MatchRecognizeNullOrdering, MatchRecognizeSortExpr, Pattern, Symbol,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::logical_expr::utils::find_window_exprs;
 use datafusion::logical_expr::{
     AggregateUDF, EmptyRelation, Expr, LogicalPlan, Operator,
@@ -2682,7 +2683,7 @@ fn deferred_prev_keeps_timestamp_coercions_for_the_session_analyzer() -> Result<
         Field::new("denom", DataType::Int64, true),
     ]))?;
     let mut context = datafusion::common::config::ConfigOptions::default();
-    context.execution.time_zone = Some("+02:00".parse()?);
+    context.execution.time_zone = Some("+02:00".to_string());
     let mut normalizer = define_normalizer(&mut context, &schema);
     normalizer.partition_by.clear();
     normalizer.order_by = vec![SortExpr::new(col("denom"), true, false)];
@@ -2808,7 +2809,6 @@ fn measure_filters_guard_user_work_with_searched_case() -> Result<()> {
 #[test]
 fn all_rows_measure_windows_guard_args_when_materialized() -> Result<()> {
     use crate::planning::logical::utils::materialize_windows;
-    use datafusion::logical_expr::LogicalPlanBuilder;
     let schema = test_input_schema();
     let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
@@ -2858,10 +2858,8 @@ fn all_rows_measure_windows_guard_args_when_materialized() -> Result<()> {
             panic!("window plan")
         };
         if safe {
-            let expected = LogicalPlanBuilder::window_plan(
-                input,
-                bindings.aliased_expressions_from(0),
-            )?;
+            let expected =
+                crate::compat::window_plan(input, bindings.aliased_expressions_from(0))?;
             assert_eq!(plan, expected, "safe arguments must keep the original plan");
         } else {
             let Expr::Alias(alias) = &window.window_expr[0] else {

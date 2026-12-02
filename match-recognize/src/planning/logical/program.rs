@@ -17,6 +17,7 @@
 
 use super::ExtractionKind;
 pub use super::output::{LogicalMatchOutput, LogicalSelectedMatchSummary};
+use crate::compat::float_semantics::has_float_leaf;
 #[cfg(test)]
 use crate::core::SymbolEvalMode;
 use crate::core::{
@@ -31,7 +32,6 @@ use crate::planning::semantic_metadata::{
 };
 use crate::planning::{NamedExpr, SymbolRelationships};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::float_semantics::has_float_leaf;
 use datafusion::common::{DFSchema, Result, ScalarValue, plan_err};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{Expr, ExprSchemable, SortExpr, lit};

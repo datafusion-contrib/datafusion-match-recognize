@@ -503,7 +503,7 @@ mod tests {
             Some(text),
         ]);
         let source = source.slice(1, 4);
-        let table = Arc::clone(source.data_buffers());
+        let (_, table, _) = source.clone().into_parts();
         let views = source.views().clone();
         let binary = source.clone().to_binary_view();
         // The last NULL mask has a true value bit: it must still pass through.
@@ -519,14 +519,16 @@ mod tests {
             let (actual_views, actual_buffers) = match output.data_type() {
                 DataType::Utf8View => {
                     let view = output.as_string_view();
-                    (view.views(), view.data_buffers())
+                    let (_, buffers, _) = view.clone().into_parts();
+                    (view.views(), buffers)
                 }
                 _ => {
                     let view = output.as_binary_view();
-                    (view.views(), view.data_buffers())
+                    let (_, buffers, _) = view.clone().into_parts();
+                    (view.views(), buffers)
                 }
             };
-            assert!(Arc::ptr_eq(&table, actual_buffers));
+            assert!(Arc::ptr_eq(&table, &actual_buffers));
             assert_eq!(views.as_ptr(), actual_views.as_ptr());
             assert_eq!(
                 (0..4).map(|i| output.is_null(i)).collect::<Vec<_>>(),

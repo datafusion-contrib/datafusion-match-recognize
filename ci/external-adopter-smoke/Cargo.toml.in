@@ -26,7 +26,7 @@ sql = ["datafusion-match-recognize/sql", "datafusion/sql"]
 substrait = ["datafusion-match-recognize/substrait"]
 
 [dependencies]
-datafusion = { version = "56.0.0", default-features = false, features = ["unicode_expressions"] }
+datafusion = { version = "55", default-features = false, features = ["unicode_expressions"] }
 datafusion-match-recognize = { path = "../../../match-recognize", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 

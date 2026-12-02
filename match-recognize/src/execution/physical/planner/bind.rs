@@ -259,8 +259,10 @@ fn build_aggregate_programs(
             .args
             .iter()
             .map(|expr| {
+                let expr =
+                    crate::compat::coalesce::rewrite_unsimplified_coalesce(expr.clone())?;
                 planner.create_physical_expr(
-                    expr,
+                    &expr,
                     logical_schema,
                     session_state,
                     planning_ctx,
@@ -273,8 +275,11 @@ fn build_aggregate_programs(
             .order_by
             .iter()
             .map(|sort_expr| {
+                let expr = crate::compat::coalesce::rewrite_unsimplified_coalesce(
+                    sort_expr.expr.clone(),
+                )?;
                 let physical_expr = planner.create_physical_expr(
-                    &sort_expr.expr,
+                    &expr,
                     logical_schema,
                     session_state,
                     planning_ctx,

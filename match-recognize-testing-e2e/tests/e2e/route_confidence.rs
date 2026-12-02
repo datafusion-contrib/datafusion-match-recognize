@@ -38,6 +38,7 @@ mod guards_and_aggregates;
 mod navigation_and_fallible_guards;
 mod predicate_and_register_routes;
 
+#[allow(unused_imports)]
 use confidence::{
     AGGREGATE_ALL_ROWS, AGGREGATE_NONEMPTY_ROWS, AGGREGATE_ONE_TWO_B_ROWS,
     AGGREGATE_OPTIONAL_ROWS, AGGREGATE_PAIR_ROWS, AGGREGATE_SINGLE_B_ROWS,

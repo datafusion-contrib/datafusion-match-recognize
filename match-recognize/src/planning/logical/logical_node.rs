@@ -21,6 +21,7 @@ use super::{
     ExecutableMatchProgramInput, LogicalManagedAggregate, LogicalSymbolId,
     LogicalSymbolInput, ManagedAggregateInput, utils,
 };
+use crate::compat::float_semantics::has_float_leaf;
 #[cfg(any(test, feature = "internal-bench"))]
 use crate::core::classifier_bits_col_name;
 use crate::core::{
@@ -45,7 +46,6 @@ use crate::planning::{MatchRecognizePlanningContext, NamedExpr};
 use datafusion::arrow::array::BinaryViewBuilder;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::row::{RowConverter, SortField};
-use datafusion::common::float_semantics::has_float_leaf;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, plan_err};
 use datafusion::logical_expr::Extension;
@@ -1194,6 +1194,7 @@ mod stateful_define_tests;
 #[cfg(test)]
 mod logical_node_udf_core_tests {
     use super::MatchRecognize;
+    use crate::compat::Metadata;
     use crate::core::{
         AfterMatchSkip, EmptyMatchesMode, MatchRecognizeOutputSpec, Pattern,
         RowsPerMatch, Symbol, symbol_col_name,
@@ -1201,7 +1202,7 @@ mod logical_node_udf_core_tests {
     use crate::planning::logical::{
         LogicalMatchOutput, LogicalMatchProgramInput, LogicalSymbolInput,
     };
-    use datafusion::arrow::datatypes::{DataType, Field, Metadata};
+    use datafusion::arrow::datatypes::{DataType, Field};
     use datafusion::common::{DFSchema, Result, TableReference};
     use datafusion::logical_expr::{
         Expr, Extension, Filter, LogicalPlan, LogicalPlanBuilder,

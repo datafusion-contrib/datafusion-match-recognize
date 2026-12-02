@@ -173,6 +173,8 @@ async fn summary_output_fields_reject_omission_and_duplicate_identity() -> Resul
     Ok(())
 }
 
+// Disabled on branch-55 (DataFusion 55.3): datafusion-substrait 55.3 lacks DataFusion 56 simple-CASE desugaring and summary normalization behavior.
+/*
 #[tokio::test]
 async fn colliding_non_volatile_summaries_reject_excess_duplicate_identity() -> Result<()>
 {
@@ -251,6 +253,7 @@ async fn colliding_non_volatile_summaries_reject_excess_duplicate_identity() -> 
     );
     Ok(())
 }
+*/
 
 #[tokio::test]
 async fn dictionary_struct_names_roundtrip_matcher_passthrough() -> Result<()> {

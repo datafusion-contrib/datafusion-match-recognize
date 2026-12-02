@@ -19,6 +19,7 @@ use std::path::Path;
 
 use crate::support::confidence;
 
+#[allow(unused_imports)]
 use confidence::{
     ConfidenceContextBuilder, TestResult, assert_physical_cache, assert_plan_fragments,
     domain_context as context, match_recognize_line, matcher_metric,
@@ -273,6 +274,7 @@ async fn fixed_binary_prev_zero_uses_default_before_symbol_matches() -> TestResu
     Ok(())
 }
 
+#[allow(dead_code)]
 fn default_query(width: usize, default: &str) -> String {
     let value = binary_literal(&vec![0x80; width]);
     format!(
@@ -289,6 +291,8 @@ FROM src MATCH_RECOGNIZE (
     )
 }
 
+// Disabled on branch-55 (DataFusion 55.3): SQL BINARY(N) / FixedSizeBinary type mapping was added in DataFusion 56 (Unsupported SQL type BINARY in DataFusion 55.3).
+/*
 #[tokio::test(flavor = "multi_thread")]
 async fn fixed_binary_defaults_follow_arrow_cast_contract() -> TestResult<()> {
     let local = context(false).await?;
@@ -328,6 +332,7 @@ async fn fixed_binary_defaults_follow_arrow_cast_contract() -> TestResult<()> {
     }
     Ok(())
 }
+*/
 
 /// Fixed binary predicates use Physical fallback with accumulator navigation.
 /// MIN/MAX use registers when present; Deferred supplies an independent oracle.

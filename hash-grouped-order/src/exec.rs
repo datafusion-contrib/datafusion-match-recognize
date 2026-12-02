@@ -46,7 +46,7 @@ use crate::filter::PartitionMaskExtractor;
 use crate::metrics::HashGroupedOrderMetrics;
 use crate::stream::{HashGroupedOrderStream, SendableGroupedBatchStream};
 
-mod float_key;
+pub(crate) mod float_key;
 mod payload;
 use payload::PayloadProjection;
 
@@ -612,11 +612,7 @@ impl ExecutionPlan for HashGroupedOrderExec {
             stats = payload
                 .projector
                 .projection()
-                .project_statistics_with_input_schema(
-                    stats,
-                    self.input().schema().as_ref(),
-                    &self.schema(),
-                )?;
+                .project_statistics(stats, &self.schema())?;
         }
         Ok(Arc::new(stats))
     }

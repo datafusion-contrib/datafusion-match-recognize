@@ -187,28 +187,29 @@ physical_plan
 04)------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq]
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
-# CASE_ID: XPS-WALK-OUTPUT-009
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-009
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
-query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
-----
-logical_plan
-01)Sort: sensor ASC NULLS LAST
-02)--Projection: sensor, sum(temperature) AS total
-03)----Aggregate: groupBy=[[sensor]], aggr=[[sum(temperature)]]
-04)------Projection: readings.sensor AS sensor, readings.temperature AS temperature
-05)--------MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.sensor,readings.temperature]}
-06)----------Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
-07)------------SubqueryAlias: readings
-08)--------------Projection: column1 AS sensor, column2 AS seq, column3 AS temperature
-09)----------------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22)), (Utf8("alpha"), Int64(4), Int64(17)), (Utf8("alpha"), Int64(5), Int64(18))...
-physical_plan
-01)SortPreservingMergeExec: [sensor@0 ASC NULLS LAST]
-02)--ProjectionExec: expr=[sensor@0 as sensor, sum(temperature)@1 as total]
-03)----SortExec: expr=[sensor@0 ASC NULLS LAST], preserve_partitioning=[true]
-04)------AggregateExec: mode=Single, gby=[sensor@0 as sensor], aggr=[sum(temperature)], group_clustering_mode=Full
-05)--------MatchRecognizePatternExec: pattern=[COLD++ WARM], input_mode=HashGrouped, defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[sensor,temperature]}
-06)----------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
-07)------------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 as temperature]
-08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
+# Disabled on branch-55 (DataFusion 55): DataFusion 55 AggregateExec EXPLAIN renders ordering_mode=Sorted instead of DataFusion 56 group_clustering_mode=Full.
+# # CASE_ID: XPS-WALK-OUTPUT-009
+# # QUERY_FROM_CASE: EXS-WALK-OUTPUT-009
+# # QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# query TT
+# EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+# ----
+# logical_plan
+# 01)Sort: sensor ASC NULLS LAST
+# 02)--Projection: sensor, sum(temperature) AS total
+# 03)----Aggregate: groupBy=[[sensor]], aggr=[[sum(temperature)]]
+# 04)------Projection: readings.sensor AS sensor, readings.temperature AS temperature
+# 05)--------MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.sensor,readings.temperature]}
+# 06)----------Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
+# 07)------------SubqueryAlias: readings
+# 08)--------------Projection: column1 AS sensor, column2 AS seq, column3 AS temperature
+# 09)----------------Values: (Utf8("alpha"), Int64(1), Int64(18)), (Utf8("alpha"), Int64(2), Int64(19)), (Utf8("alpha"), Int64(3), Int64(22)), (Utf8("alpha"), Int64(4), Int64(17)), (Utf8("alpha"), Int64(5), Int64(18))...
+# physical_plan
+# 01)SortPreservingMergeExec: [sensor@0 ASC NULLS LAST]
+# 02)--ProjectionExec: expr=[sensor@0 as sensor, sum(temperature)@1 as total]
+# 03)----SortExec: expr=[sensor@0 ASC NULLS LAST], preserve_partitioning=[true]
+# 04)------AggregateExec: mode=Single, gby=[sensor@0 as sensor], aggr=[sum(temperature)], group_clustering_mode=Full
+# 05)--------MatchRecognizePatternExec: pattern=[COLD++ WARM], input_mode=HashGrouped, defines=[COLD: Static, WARM: Static], static_input=PackedComparisons output={passthrough_columns=[sensor,temperature]}
+# 06)----------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted, prune=[packed_comparisons=0x3, rows>=2]
+# 07)------------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 as temperature]
+# 08)--------------DataSourceExec: partitions=1, partition_sizes=[1]

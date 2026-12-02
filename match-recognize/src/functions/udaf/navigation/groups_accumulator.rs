@@ -18,14 +18,14 @@
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
+use crate::compat::memory::RecordBatchMemoryTracker;
+use crate::compat::offset_span;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, ListArray, new_empty_array,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::row::{Row, Rows};
-use datafusion::common::utils::memory::RecordBatchMemoryTracker;
-use datafusion::common::utils::offset_span;
 use datafusion::common::{DataFusionError, HashMap, Result, ScalarValue};
 use datafusion::logical_expr::groups_accumulator::{EmitTo, GroupsAccumulator};
 use datafusion_hash_grouped_order::gather::{

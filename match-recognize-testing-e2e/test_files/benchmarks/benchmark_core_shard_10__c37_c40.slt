@@ -1,6 +1,7 @@
 # Core benchmark test shard 10 (types-predicates-regs)
 
 include core/c37_bool_and_bool_or_define_measures.slt.part
-include core/c38_is_distinct_from_case_coalesce.slt.part
+# Disabled on branch-55 (DataFusion 55.3): sqlparser 0.62 IS DISTINCT FROM precedence bug with AND/OR (fixed in sqlparser 0.63).
+# include core/c38_is_distinct_from_case_coalesce.slt.part
 include core/c39_narrow_int_float32_widening.slt.part
 include core/c40_wide_register_spill.slt.part

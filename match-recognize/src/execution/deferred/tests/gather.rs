@@ -113,7 +113,7 @@ fn deferred_gather_selects_columns_rows_and_zero_column_shape() {
             Field::new("unused_right", DataType::Int32, false),
             Field::new("needed", DataType::Int32, false),
         ],
-        [("source".to_string(), "history".to_string())],
+        std::collections::HashMap::from([("source".to_string(), "history".to_string())]),
     ));
     let batches = [0, 100]
         .into_iter()

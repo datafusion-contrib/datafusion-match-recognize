@@ -48,19 +48,13 @@ impl Neighbor {
         Ok(match array.data_type() {
             DataType::Utf8View => {
                 let view = array.as_string_view();
-                Arc::new(StringViewArray::new(
-                    view.views().clone(),
-                    Arc::clone(view.data_buffers()),
-                    nulls,
-                ))
+                let (views, buffers, _) = view.clone().into_parts();
+                Arc::new(StringViewArray::new(views, buffers, nulls))
             }
             DataType::BinaryView => {
                 let view = array.as_binary_view();
-                Arc::new(BinaryViewArray::new(
-                    view.views().clone(),
-                    Arc::clone(view.data_buffers()),
-                    nulls,
-                ))
+                let (views, buffers, _) = view.clone().into_parts();
+                Arc::new(BinaryViewArray::new(views, buffers, nulls))
             }
             _ => unreachable!("view type checked above"),
         })
@@ -212,7 +206,7 @@ mod tests {
             Some(text),
         ]);
         let source = source.slice(1, 6);
-        let table = Arc::clone(source.data_buffers());
+        let (_, table, _) = source.clone().into_parts();
         let batch = RecordBatch::try_from_iter([("v", Arc::new(source) as ArrayRef)])?;
         let output = try_shifted_input(
             &Neighbor {
@@ -233,7 +227,8 @@ mod tests {
         )?
         .unwrap();
         let view = output.as_string_view();
-        assert!(Arc::ptr_eq(&table, view.data_buffers()));
+        let (_, actual_buffers, _) = view.clone().into_parts();
+        assert!(Arc::ptr_eq(&table, &actual_buffers));
         assert_eq!(
             view.views().as_ptr(),
             batch.column(0).as_string_view().views()[2..].as_ptr()

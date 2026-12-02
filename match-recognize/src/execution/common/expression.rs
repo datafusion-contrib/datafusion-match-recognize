@@ -68,8 +68,8 @@ pub(crate) fn plan_predicate_expr(
         .with_schema(Arc::new(schema.clone()))
         .with_config_options(Arc::new(state.config_options().clone()))
         .build();
-    ExprSimplifier::new(context)
-        .coerce(expr, schema)
+    crate::compat::coalesce::rewrite_unsimplified_coalesce(expr)
+        .and_then(|expr| ExprSimplifier::new(context).coerce(expr, schema))
         .and_then(|expr| planner.create_physical_expr(&expr, schema, state, planning_ctx))
         .map_err(|error| predicate_plan_error(error, symbol_id))
 }

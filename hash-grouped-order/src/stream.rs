@@ -24,7 +24,6 @@ use std::time::Instant;
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::utils::memory::RecordBatchMemoryTracker;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryReservation,
@@ -44,6 +43,7 @@ use crate::engine::{
     is_resources_exhausted,
 };
 use crate::filter::PartitionMaskExtractor;
+use crate::memory::RecordBatchMemoryTracker;
 use crate::metrics::HashGroupedOrderMetrics;
 use crate::spill::{
     ExternalSortAdapter, RadixSpillPartitioner, SequentialSpillWriter, SpillBucket,

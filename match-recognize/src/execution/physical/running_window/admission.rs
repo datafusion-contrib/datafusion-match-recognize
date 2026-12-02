@@ -385,7 +385,13 @@ pub(crate) fn plan(
                 .params
                 .filter
                 .as_ref()
-                .map(|f| planner.create_physical_expr(f, schema, session, context))
+                .map(|f| {
+                    let rewritten =
+                        crate::compat::coalesce::rewrite_unsimplified_coalesce(
+                            f.as_ref().clone(),
+                        )?;
+                    planner.create_physical_expr(&rewritten, schema, session, context)
+                })
                 .transpose()?;
             let Some(measure) = Measure::bind(expr, input.schema().as_ref(), filter)?
             else {

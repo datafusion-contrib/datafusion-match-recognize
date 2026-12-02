@@ -22,9 +22,9 @@
 //!
 //! # Install the extension
 //!
-//! Applications must depend on the matching official Apache DataFusion `56.0.0`
-//! release from crates.io. See [Add the extension to an application] for the
-//! dependency declaration.
+//! Applications must depend on the matching official Apache DataFusion `55`
+//! release line from crates.io. See [Add the extension to an application] for
+//! the dependency declaration.
 //!
 //! ```rust,no_run
 //! use datafusion::execution::SessionStateBuilder;
@@ -87,6 +87,7 @@ pub mod planning;
 #[cfg(feature = "substrait")]
 pub mod substrait;
 
+pub(crate) mod compat;
 pub(crate) mod core;
 pub(crate) mod execution;
 pub(crate) mod functions;
@@ -258,12 +259,16 @@ pub mod advanced {
 
     /// Install the builder-time physical planning components.
     ///
-    /// This replaces any query planner already configured on `builder` and
-    /// appends [`physical_optimizer_rule`]. Other builder fields are preserved.
+    /// This replaces any query planner already configured on `builder`,
+    /// installs the DataFusion 55 compatibility wrappers for `EnsureRequirements`
+    /// sort/limit pushdown and leaf-expression projection merging, and appends
+    /// [`physical_optimizer_rule`]. Other builder fields are preserved.
     /// Calling this hook repeatedly replaces the query planner and appends
     /// another physical rule each time.
     pub fn configure_builder(builder: SessionStateBuilder) -> SessionStateBuilder {
-        builder
+        let builder =
+            compat::leaf_projections::install_leaf_projection_workaround(builder);
+        compat::ensure_requirements::install_ensure_requirements_workaround(builder)
             .with_query_planner(Arc::new(MatchRecognizeQueryPlanner::new()))
             .with_physical_optimizer_rule(physical_optimizer_rule())
     }

@@ -13,110 +13,112 @@
 
 # CASE_ID: EXT-META-011
 # Each four-row match starts at sequence number 1 and advances in source order.
-query II
-WITH li AS (
-    SELECT
-        l_orderkey,
-        l_linenumber,
-        l_shipmode,
-        l_discount
-    FROM lineitem
-    WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
-),
-mr AS (
-    SELECT l_shipmode, l_orderkey, l_linenumber, match_no, seq_no, cls
-    FROM li
-    MATCH_RECOGNIZE (
-        PARTITION BY l_shipmode
-        ORDER BY l_orderkey, l_linenumber
-        MEASURES
-            MATCH_NUMBER() AS match_no,
-            MATCH_SEQUENCE_NUMBER() AS seq_no,
-            CLASSIFIER() AS cls
-        ALL ROWS PER MATCH OMIT EMPTY MATCHES
-        PATTERN (A{4})
-        DEFINE
-            A AS l_discount >= 0
-    )
-),
-numbered AS (
-    SELECT
-        seq_no,
-        cls,
-        ROW_NUMBER() OVER (
-            PARTITION BY l_shipmode, match_no ORDER BY l_orderkey, l_linenumber
-        ) AS expected_seq,
-        COUNT(*) OVER (PARTITION BY l_shipmode, match_no) AS match_len
-    FROM mr
-)
-SELECT
-    COUNT(*) AS matched_rows,
-    COUNT(*) FILTER (
-        WHERE seq_no IS DISTINCT FROM expected_seq
-           OR cls IS DISTINCT FROM 'A'
-           OR match_len <> 4
-    ) AS mismatched_rows
-FROM numbered;
-----
-25864 0
+# Disabled on branch-55 (DataFusion 55.3): sqlparser 0.62 IS DISTINCT FROM precedence bug with AND/OR (fixed in sqlparser 0.63).
+# query II
+# WITH li AS (
+#     SELECT
+#         l_orderkey,
+#         l_linenumber,
+#         l_shipmode,
+#         l_discount
+#     FROM lineitem
+#     WHERE l_shipmode IN ('AIR', 'MAIL', 'TRUCK')
+# ),
+# mr AS (
+#     SELECT l_shipmode, l_orderkey, l_linenumber, match_no, seq_no, cls
+#     FROM li
+#     MATCH_RECOGNIZE (
+#         PARTITION BY l_shipmode
+#         ORDER BY l_orderkey, l_linenumber
+#         MEASURES
+#             MATCH_NUMBER() AS match_no,
+#             MATCH_SEQUENCE_NUMBER() AS seq_no,
+#             CLASSIFIER() AS cls
+#         ALL ROWS PER MATCH OMIT EMPTY MATCHES
+#         PATTERN (A{4})
+#         DEFINE
+#             A AS l_discount >= 0
+#     )
+# ),
+# numbered AS (
+#     SELECT
+#         seq_no,
+#         cls,
+#         ROW_NUMBER() OVER (
+#             PARTITION BY l_shipmode, match_no ORDER BY l_orderkey, l_linenumber
+#         ) AS expected_seq,
+#         COUNT(*) OVER (PARTITION BY l_shipmode, match_no) AS match_len
+#     FROM mr
+# )
+# SELECT
+#     COUNT(*) AS matched_rows,
+#     COUNT(*) FILTER (
+#         WHERE seq_no IS DISTINCT FROM expected_seq
+#            OR cls IS DISTINCT FROM 'A'
+#            OR match_len <> 4
+#     ) AS mismatched_rows
+# FROM numbered;
+# ----
+# 25864 0
 
 # CASE_ID: EXT-META-012
 # Compare PREV and NEXT with physical input neighbors, including outside a match.
 # The EDGE alternatives select both partition endpoints so each -1 default appears once.
-query IIII
-WITH li AS (
-    SELECT
-        l_orderkey,
-        l_linenumber,
-        l_shipmode,
-        l_discount,
-        l_tax
-    FROM lineitem
-    WHERE l_shipmode = 'TRUCK'
-),
-neighbors AS (
-    SELECT
-        l_orderkey,
-        l_linenumber,
-        LAG(l_discount, 1, CAST(-1 AS DECIMAL(15, 2))) OVER input_order AS prev_discount,
-        LEAD(l_tax, 1, CAST(-1 AS DECIMAL(15, 2))) OVER input_order AS next_tax
-    FROM li
-    WINDOW input_order AS (PARTITION BY l_shipmode ORDER BY l_orderkey, l_linenumber)
-),
-mr AS (
-    SELECT l_orderkey, l_linenumber, prev_discount, next_tax
-    FROM li
-    MATCH_RECOGNIZE (
-        PARTITION BY l_shipmode
-        ORDER BY l_orderkey, l_linenumber
-        MEASURES
-            PREV(l_discount, 1, -1) AS prev_discount,
-            NEXT(l_tax, 1, -1) AS next_tax
-        ALL ROWS PER MATCH OMIT EMPTY MATCHES
-        AFTER MATCH SKIP TO NEXT ROW
-        PATTERN (^ EDGE | START UP+ DOWN | EDGE $)
-        DEFINE
-            EDGE AS TRUE,
-            START AS l_linenumber = 1,
-            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
-            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
-    )
-)
-SELECT
-    COUNT(*) AS matched_rows,
-    COUNT(*) FILTER (WHERE mr.prev_discount = -1) AS prev_defaults,
-    COUNT(*) FILTER (WHERE mr.next_tax = -1) AS next_defaults,
-    COUNT(*) FILTER (
-        WHERE neighbors.l_orderkey IS NULL
-           OR mr.prev_discount IS DISTINCT FROM neighbors.prev_discount
-           OR mr.next_tax IS DISTINCT FROM neighbors.next_tax
-    ) AS mismatched_rows
-FROM mr
-LEFT JOIN neighbors
-  ON mr.l_orderkey = neighbors.l_orderkey
- AND mr.l_linenumber = neighbors.l_linenumber;
-----
-4296 1 1 0
+# Disabled on branch-55 (DataFusion 55.3): sqlparser 0.62 IS DISTINCT FROM precedence bug with AND/OR (fixed in sqlparser 0.63).
+# query IIII
+# WITH li AS (
+#     SELECT
+#         l_orderkey,
+#         l_linenumber,
+#         l_shipmode,
+#         l_discount,
+#         l_tax
+#     FROM lineitem
+#     WHERE l_shipmode = 'TRUCK'
+# ),
+# neighbors AS (
+#     SELECT
+#         l_orderkey,
+#         l_linenumber,
+#         LAG(l_discount, 1, CAST(-1 AS DECIMAL(15, 2))) OVER input_order AS prev_discount,
+#         LEAD(l_tax, 1, CAST(-1 AS DECIMAL(15, 2))) OVER input_order AS next_tax
+#     FROM li
+#     WINDOW input_order AS (PARTITION BY l_shipmode ORDER BY l_orderkey, l_linenumber)
+# ),
+# mr AS (
+#     SELECT l_orderkey, l_linenumber, prev_discount, next_tax
+#     FROM li
+#     MATCH_RECOGNIZE (
+#         PARTITION BY l_shipmode
+#         ORDER BY l_orderkey, l_linenumber
+#         MEASURES
+#             PREV(l_discount, 1, -1) AS prev_discount,
+#             NEXT(l_tax, 1, -1) AS next_tax
+#         ALL ROWS PER MATCH OMIT EMPTY MATCHES
+#         AFTER MATCH SKIP TO NEXT ROW
+#         PATTERN (^ EDGE | START UP+ DOWN | EDGE $)
+#         DEFINE
+#             EDGE AS TRUE,
+#             START AS l_linenumber = 1,
+#             UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+#             DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+#     )
+# )
+# SELECT
+#     COUNT(*) AS matched_rows,
+#     COUNT(*) FILTER (WHERE mr.prev_discount = -1) AS prev_defaults,
+#     COUNT(*) FILTER (WHERE mr.next_tax = -1) AS next_defaults,
+#     COUNT(*) FILTER (
+#         WHERE neighbors.l_orderkey IS NULL
+#            OR mr.prev_discount IS DISTINCT FROM neighbors.prev_discount
+#            OR mr.next_tax IS DISTINCT FROM neighbors.next_tax
+#     ) AS mismatched_rows
+# FROM mr
+# LEFT JOIN neighbors
+#   ON mr.l_orderkey = neighbors.l_orderkey
+#  AND mr.l_linenumber = neighbors.l_linenumber;
+# ----
+# 4296 1 1 0
 
 # CASE_ID: EXT-META-014
 # Check FIRST and LAST at the earliest match of each length in each ship mode.

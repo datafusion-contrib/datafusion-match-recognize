@@ -20,9 +20,9 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::compat::memory::RecordBatchMemoryCounter;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 

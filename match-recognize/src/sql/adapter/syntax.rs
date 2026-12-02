@@ -33,15 +33,7 @@ pub(super) fn sort_ascending(sort: &OrderByExpr) -> Result<bool> {
             "ORDER BY WITH FILL is not supported: {with_fill}"
         );
     }
-    match &sort.options.sort {
-        None | Some(OrderBySort::Asc) => Ok(true),
-        Some(OrderBySort::Desc) => Ok(false),
-        Some(OrderBySort::Using(operator)) => {
-            datafusion::common::not_impl_err!(
-                "ORDER BY USING is not supported: {operator}"
-            )
-        }
-    }
+    Ok(sort.options.asc.unwrap_or(true))
 }
 
 #[cfg(any(test, feature = "test-support"))]

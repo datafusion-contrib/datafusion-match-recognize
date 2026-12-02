@@ -15,6 +15,8 @@
 
 //! Shared conversion from the independent precedence model to SQL result rows.
 
+#![allow(dead_code)]
+
 use datafusion_match_recognize::test_support::{EndPolicy, all_matches_with_policy};
 use match_recognize_test_utils::fuzzer::PrecedenceCase;
 

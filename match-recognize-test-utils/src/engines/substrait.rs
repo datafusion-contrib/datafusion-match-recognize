@@ -256,7 +256,6 @@ async fn prepare_plan_with_input(
         LogicalPlan::Ddl(_)
         | LogicalPlan::Dml(_)
         | LogicalPlan::Copy(_)
-        | LogicalPlan::Show(_)
         | LogicalPlan::Statement(_) => {
             if has_match_recognize {
                 return Err(DataFusionError::Execution(

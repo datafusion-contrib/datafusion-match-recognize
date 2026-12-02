@@ -19,13 +19,13 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::compat::memory::RecordBatchMemoryCounter;
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, make_array};
 use datafusion::arrow::compute::FilterBuilder;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::cast::as_boolean_array;
-use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::utils::proxy::VecAllocExt;
 use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;

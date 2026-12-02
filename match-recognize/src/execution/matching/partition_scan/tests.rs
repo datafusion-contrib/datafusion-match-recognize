@@ -147,7 +147,7 @@ fn test_case_key_rows(
     )?;
     let key_memory = memory.new_empty();
     key_memory.try_grow(
-        datafusion::common::utils::memory::RecordBatchMemoryCounter::new()
+        crate::compat::memory::RecordBatchMemoryCounter::new()
             .count_batch_with_array_overhead(&batch),
     )?;
     Ok(vec![PartitionKeyRows::full(

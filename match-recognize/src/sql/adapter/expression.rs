@@ -326,6 +326,7 @@ impl SqlAdapter<'_> {
                 kind: CastKind::Cast | CastKind::DoubleColon,
                 expr,
                 data_type,
+                array: false,
                 format: None,
             } => {
                 let expr = self.adapt_expr(clause, *expr)?;
@@ -377,7 +378,7 @@ impl SqlAdapter<'_> {
         original: SQLExpr,
         expr: SQLExpr,
         pattern: SQLExpr,
-        escape_char: Option<Box<SQLExpr>>,
+        escape_char: Option<ValueWithSpan>,
     ) -> Result<AdaptedSqlExpr> {
         let (negated, case_insensitive, similar, any) = match &original {
             SQLExpr::Like { negated, any, .. } => (*negated, false, false, *any),
@@ -390,17 +391,14 @@ impl SqlAdapter<'_> {
         }
         let pattern = self.adapt_expr(clause, pattern)?;
         let expr = self.adapt_expr(clause, expr)?;
-        let structured_escape = escape_char
-            .as_ref()
-            .is_some_and(|escape| self.contains_match_expr(clause, escape));
-        if !expr.structured && !pattern.structured && !structured_escape {
+        if !expr.structured && !pattern.structured {
             return Ok(AdaptedSqlExpr::input(original));
         }
-        let escape_char = match escape_char.map(|expr| *expr) {
-            Some(SQLExpr::Value(ValueWithSpan {
+        let escape_char = match escape_char {
+            Some(ValueWithSpan {
                 value: Value::SingleQuotedString(value),
                 ..
-            })) if value.chars().count() == 1 => value.chars().next(),
+            }) if value.chars().count() == 1 => value.chars().next(),
             Some(value) => {
                 let operator = if similar { "SIMILAR TO" } else { "LIKE" };
                 return plan_err!(

@@ -482,27 +482,26 @@ pub(crate) async fn setup_unpartitioned_halo_context(
         .with_target_partitions(workers)
         .with_repartition_file_scans(false);
     config.options_mut().extensions.insert(match_recognize);
-    let provider = ClosureStatisticsProvider::with_matches(
-        |plan| {
-            plan.downcast_ref::<DataSourceExec>().is_some_and(|source| {
-                source
-                    .data_source()
-                    .downcast_ref::<MemorySourceConfig>()
-                    .is_some()
-                    && plan
-                        .schema()
-                        .metadata()
-                        .contains_key(UNPARTITIONED_HALO_SOURCE_TAG)
-            })
-        },
-        move |plan, _| {
-            let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
-            statistics.num_rows = row_count;
-            Ok(StatisticsResult::Computed(ExtendedStatistics::new(
-                statistics,
-            )))
-        },
-    );
+    let provider = ClosureStatisticsProvider::new(move |plan, _| {
+        let matches = plan.downcast_ref::<DataSourceExec>().is_some_and(|source| {
+            source
+                .data_source()
+                .downcast_ref::<MemorySourceConfig>()
+                .is_some()
+                && plan
+                    .schema()
+                    .metadata()
+                    .contains_key(UNPARTITIONED_HALO_SOURCE_TAG)
+        });
+        if !matches {
+            return Ok(StatisticsResult::Delegate);
+        }
+        let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
+        statistics.num_rows = row_count;
+        Ok(StatisticsResult::Computed(ExtendedStatistics::new(
+            statistics,
+        )))
+    });
     let mut registry = StatisticsRegistry::new();
     registry.register(Arc::new(provider));
     let context = new_match_recognize_context(
@@ -681,38 +680,37 @@ pub(crate) fn keyed_halo_batch(order_only_layout: bool) -> TestResult<RecordBatc
 pub(crate) fn keyed_halo_statistics_registry(
     hint: KeyedHaloStatisticsHint,
 ) -> StatisticsRegistry {
-    let provider = ClosureStatisticsProvider::with_matches(
-        |plan| {
-            plan.downcast_ref::<DataSourceExec>().is_some_and(|source| {
-                source
-                    .data_source()
-                    .downcast_ref::<MemorySourceConfig>()
-                    .is_some()
-                    && plan
-                        .schema()
-                        .metadata()
-                        .get(KEYED_HALO_SOURCE_TAG)
-                        .is_some_and(|value| value == "true")
-            })
-        },
-        move |plan, _| {
-            let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
-            statistics.num_rows = Precision::Inexact(hint.rows);
-            if let Ok(index) = plan.schema().index_of("device") {
-                statistics.column_statistics[index] = ColumnStatistics {
-                    null_count: Precision::Inexact(35),
-                    distinct_count: Precision::Inexact(hint.distinct_keys),
-                    ..ColumnStatistics::new_unknown()
-                };
-            }
-            if let Ok(index) = plan.schema().index_of("shard") {
-                statistics.column_statistics[index].distinct_count = hint.distinct_shards;
-            }
-            Ok(StatisticsResult::Computed(ExtendedStatistics::new(
-                statistics,
-            )))
-        },
-    );
+    let provider = ClosureStatisticsProvider::new(move |plan, _| {
+        let matches = plan.downcast_ref::<DataSourceExec>().is_some_and(|source| {
+            source
+                .data_source()
+                .downcast_ref::<MemorySourceConfig>()
+                .is_some()
+                && plan
+                    .schema()
+                    .metadata()
+                    .get(KEYED_HALO_SOURCE_TAG)
+                    .is_some_and(|value| value == "true")
+        });
+        if !matches {
+            return Ok(StatisticsResult::Delegate);
+        }
+        let mut statistics = Statistics::new_unknown(plan.schema().as_ref());
+        statistics.num_rows = Precision::Inexact(hint.rows);
+        if let Ok(index) = plan.schema().index_of("device") {
+            statistics.column_statistics[index] = ColumnStatistics {
+                null_count: Precision::Inexact(35),
+                distinct_count: Precision::Inexact(hint.distinct_keys),
+                ..ColumnStatistics::new_unknown()
+            };
+        }
+        if let Ok(index) = plan.schema().index_of("shard") {
+            statistics.column_statistics[index].distinct_count = hint.distinct_shards;
+        }
+        Ok(StatisticsResult::Computed(ExtendedStatistics::new(
+            statistics,
+        )))
+    });
     let mut registry = StatisticsRegistry::new();
     registry.register(Arc::new(provider));
     registry

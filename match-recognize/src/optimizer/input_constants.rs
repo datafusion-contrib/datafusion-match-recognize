@@ -53,7 +53,10 @@ pub(super) fn optimize(
     config: &ConfigOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let original = Arc::clone(&plan);
-    let transformed = plan.transform_up(|plan| {
+    // On DataFusion 55.3, ancestors such as InterleaveExec validate child
+    // invariants eagerly inside with_new_children instead of deferring to
+    // check_invariants. Roll back to the original plan on reconstruction errors.
+    let Ok(transformed) = plan.transform_up(|plan| {
         if !is_match_recognize_exec(plan.as_ref()) || plan.children().len() != 1 {
             return Ok(Transformed::no(plan));
         }
@@ -65,7 +68,9 @@ pub(super) fn optimize(
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )?;
         Ok(Transformed::yes(rewritten))
-    })?;
+    }) else {
+        return Ok(original);
+    };
     // ProjectionPushdown visits the whole matcher input. Validate descendants
     // and rebuilt ancestors, including cross-child executable invariants, before
     // accepting a rewrite after the requirement-repair pass has already run.
@@ -312,14 +317,14 @@ pub(super) mod tests;
 #[cfg(test)]
 mod validation_tests {
     use super::*;
+    use crate::compat::sanity_checker::{
+        check_input_requirements, input_requirements_hold,
+    };
     use datafusion::arrow::array::{ArrayRef, Int32Array};
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::memory::MemorySourceConfig;
     use datafusion::datasource::source::DataSourceExec;
     use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
-    use datafusion::physical_optimizer::sanity_checker::{
-        check_input_requirements, input_requirements_hold,
-    };
 
     #[tokio::test]
     async fn embedded_filter_projection_skips_sort_and_grouped_narrowing() -> Result<()> {
@@ -428,9 +433,9 @@ mod validation_tests {
     #[cfg(feature = "sql")]
     #[tokio::test]
     async fn right_join_filter_and_constant_preserve_exact_matcher_rows() -> Result<()> {
+        use crate::compat::sanity_checker::check_plan_tree_sanity;
         use datafusion::arrow::array::BooleanArray;
         use datafusion::arrow::compute::concat_batches;
-        use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
         use datafusion::physical_plan::collect;
         use datafusion::physical_plan::execution_plan::reset_plan_states;
 

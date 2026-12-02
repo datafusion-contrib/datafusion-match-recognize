@@ -21,12 +21,15 @@ use super::csr::{CsrStorage, dispatch_csr, sort_large_prekeyed};
 use super::group_key::normalize_group_key_type;
 use super::{InMemoryGroupedEngine, is_resources_exhausted};
 use crate::config::{CooperativeBudget, GroupEmitOrder, InputOrderHint};
+use crate::gather::ScratchReservation;
 use crate::sort_partition::{RowRef, SortOutcome, bounded};
 use crate::stream::maybe_yield;
+use datafusion::arrow::array::UInt32Array;
 use datafusion::arrow::buffer::Buffer;
+use datafusion::arrow::compute::take;
 use datafusion::arrow::row::SortField;
 use datafusion::common::{Result, internal_err};
-use datafusion::logical_expr::GroupSelection;
+use datafusion::logical_expr::EmitTo;
 
 struct PruneStats {
     groups: usize,
@@ -541,14 +544,25 @@ impl InMemoryGroupedEngine {
                 ))
             })
             .collect::<Result<_>>()?;
-        let len = gv.len();
+        let all_keys = gv.emit(EmitTo::All)?;
+        drop(gv);
+        // Release `GroupValues` hash-table memory and charge the emitted keys
+        // while `bounded::sort` orders surviving group IDs.
+        self.reservation
+            .try_resize(self.current_accounted_bytes())?;
+        let mut key_scratch = ScratchReservation::new(&self.reservation);
+        let all_keys_bytes: usize =
+            all_keys.iter().map(|a| a.get_array_memory_size()).sum();
+        key_scratch.try_grow(all_keys_bytes)?;
         bounded::sort(
             &mut surviving,
             fields,
             |chunk, scratch| {
-                let ids = chunk.iter().map(|&g| g as usize).collect::<Vec<_>>();
-                let arrays =
-                    gv.values_preserving(GroupSelection::try_from_indices(&ids, len)?)?;
+                let ids = UInt32Array::from(chunk.to_vec());
+                let arrays: Vec<_> = all_keys
+                    .iter()
+                    .map(|col| Ok(take(col.as_ref(), &ids, None)?))
+                    .collect::<Result<_>>()?;
                 scratch
                     .try_grow(arrays.iter().map(|a| a.get_array_memory_size()).sum())?;
                 Ok(arrays)
@@ -558,6 +572,8 @@ impl InMemoryGroupedEngine {
             &self.reservation,
         )
         .await?;
+        drop(all_keys);
+        drop(key_scratch);
         self.emit_groups = surviving;
         Ok(())
     }

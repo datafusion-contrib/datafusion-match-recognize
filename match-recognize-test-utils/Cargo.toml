@@ -57,7 +57,7 @@ datafusion-sqllogictest = { workspace = true }
 # TPC-derived data generation
 tpcdsgen = { git = "https://github.com/datafusion-contrib/tpcgen-rs.git", rev = "cbe3699dbcc9f528ece7ce8c65a319f3bd79c1dd", package = "tpcdsgen" }
 tpchgen = "4.0"
-tpchgen-arrow = "4.0"
+tpchgen-arrow = { version = "4.0", default-features = false, features = ["arrow_59"] }
 
 # Test data generation
 bigdecimal = "0.4.8"

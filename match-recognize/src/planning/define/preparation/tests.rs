@@ -1380,7 +1380,8 @@ mod input_tests {
 
     #[test]
     fn placeholder_inference_preserves_aggregate_argument_metadata() -> Result<()> {
-        use datafusion::arrow::datatypes::{FieldRef, Metadata};
+        use crate::compat::{Metadata, MetadataExt};
+        use datafusion::arrow::datatypes::FieldRef;
         use datafusion::functions_aggregate::count::count_udaf;
         use datafusion::logical_expr::function::AccumulatorArgs;
         use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature};

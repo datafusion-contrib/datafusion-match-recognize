@@ -760,10 +760,7 @@ async fn static_runtime_registers_only_shared_metric_catalogue() -> Result<()> {
             "static execution registered {prefix}: {observed_names:?}"
         );
     }
-    assert_eq!(
-        observed_names,
-        names(expected.clone_inner().with_output_rows_skew())
-    );
+    assert_eq!(observed_names, names(expected.clone_inner()));
     Ok(())
 }
 

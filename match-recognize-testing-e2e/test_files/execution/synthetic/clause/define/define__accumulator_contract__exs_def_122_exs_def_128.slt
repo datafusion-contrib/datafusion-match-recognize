@@ -185,23 +185,24 @@ FROM input MATCH_RECOGNIZE (
 
 # CASE_ID: EXS-DEF-166
 # The first branch's percentile argument must not leak into its sibling.
-query I
-WITH input(id, v) AS (VALUES (1, NULL::DOUBLE), (2, NULL::DOUBLE), (3, NULL::DOUBLE))
-SELECT z
-FROM input MATCH_RECOGNIZE (
-    ORDER BY id
-    MEASURES LAST(Z.id) AS z
-    ONE ROW PER MATCH
-    PATTERN (^ X (X | D) Z)
-    DEFINE
-        X AS id <= 2 AND PERCENTILE_CONT(v, CASE WHEN id = 2 THEN
-            CASE WHEN CLASSIFIER() = 'X' THEN 0.25 ELSE 0.75 END END) IS NULL,
-        D AS id = 2 AND PERCENTILE_CONT(v, CASE WHEN id = 2 THEN
-            CASE WHEN CLASSIFIER() = 'X' THEN 0.25 ELSE 0.75 END END) IS NULL,
-        Z AS id = 3 AND COUNT(X.*) = 1
-);
-----
-3
+# Disabled on branch-55 (DataFusion 55.3): DataFusion 55.3 requires a literal percentile argument for PERCENTILE_CONT (dynamic expressions supported in DataFusion 56).
+# query I
+# WITH input(id, v) AS (VALUES (1, NULL::DOUBLE), (2, NULL::DOUBLE), (3, NULL::DOUBLE))
+# SELECT z
+# FROM input MATCH_RECOGNIZE (
+#     ORDER BY id
+#     MEASURES LAST(Z.id) AS z
+#     ONE ROW PER MATCH
+#     PATTERN (^ X (X | D) Z)
+#     DEFINE
+#         X AS id <= 2 AND PERCENTILE_CONT(v, CASE WHEN id = 2 THEN
+#             CASE WHEN CLASSIFIER() = 'X' THEN 0.25 ELSE 0.75 END END) IS NULL,
+#         D AS id = 2 AND PERCENTILE_CONT(v, CASE WHEN id = 2 THEN
+#             CASE WHEN CLASSIFIER() = 'X' THEN 0.25 ELSE 0.75 END END) IS NULL,
+#         Z AS id = 3 AND COUNT(X.*) = 1
+# );
+# ----
+# 3
 
 statement ok
 SET match_recognize.diagnostics.disable_managed_aggregates = false;

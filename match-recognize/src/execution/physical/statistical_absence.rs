@@ -32,7 +32,6 @@ use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 
 /// Prove which fully static symbols cannot match anywhere in the physical input.
@@ -61,12 +60,8 @@ pub(in crate::execution) fn exact_static_symbol_absence(
     if !has_unique_field_names(statistics_schema.as_ref()) {
         return HashMap::new();
     }
-    let context = registry
-        .cloned()
-        .map(StatisticsContext::new_with_registry)
-        .unwrap_or_default();
     let Ok(statistics) =
-        context.compute(statistics_input.as_ref(), &StatisticsArgs::new())
+        crate::compat::compute_plan_statistics(statistics_input.as_ref(), registry)
     else {
         return HashMap::new();
     };

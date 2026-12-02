@@ -639,8 +639,8 @@ fn summary_dependencies_survive_child_projection_and_private_spec_remaps() -> Re
 #[test]
 fn summary_necessary_children_exprs_preserves_qualified_duplicate_input_column()
 -> Result<()> {
+    use crate::compat::Metadata;
     use crate::core::symbol_col_name;
-    use datafusion::arrow::datatypes::Metadata;
     use datafusion::common::{DFSchema, TableReference};
     use datafusion::logical_expr::Values;
 

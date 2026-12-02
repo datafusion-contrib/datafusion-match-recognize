@@ -18,6 +18,7 @@
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
+use crate::compat::memory::RecordBatchMemoryCounter;
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, ListArray, UInt32Array, new_empty_array,
 };
@@ -25,7 +26,6 @@ use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{concat, take};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::row::Rows;
-use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{DataFusionError, Result, ScalarValue};
 use datafusion::logical_expr::Accumulator;
 

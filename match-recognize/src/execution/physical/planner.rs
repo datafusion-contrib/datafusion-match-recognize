@@ -36,7 +36,6 @@ use datafusion::physical_plan::aggregates::{
 };
 use datafusion::physical_plan::execution_plan::Boundedness;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{
     DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner,
@@ -253,8 +252,10 @@ fn plan_grouped_projection(
             } else {
                 physical_name(e)?
             };
+            let rewritten =
+                crate::compat::coalesce::rewrite_unsimplified_coalesce(e.clone())?;
             let expr = planner.create_physical_expr(
-                e,
+                &rewritten,
                 input_logical_schema,
                 session_state,
                 planning_ctx,
@@ -284,9 +285,11 @@ fn plan_grouped_aggregate(
             .group_expr
             .iter()
             .map(|e| {
+                let rewritten =
+                    crate::compat::coalesce::rewrite_unsimplified_coalesce(e.clone())?;
                 Ok((
                     planner.create_physical_expr(
-                        e,
+                        &rewritten,
                         logical_input_schema,
                         session_state,
                         planning_ctx,
@@ -301,8 +304,10 @@ fn plan_grouped_aggregate(
     let mut aggregates = Vec::with_capacity(aggregate.aggr_expr.len());
     let mut filters = Vec::with_capacity(aggregate.aggr_expr.len());
     for e in &aggregate.aggr_expr {
+        let rewritten =
+            crate::compat::coalesce::rewrite_unsimplified_coalesce(e.clone())?;
         let lowered = LoweredAggregateBuilder::new(
-            e,
+            &rewritten,
             logical_input_schema,
             physical_input_schema.as_ref(),
             execution_props,
@@ -826,12 +831,10 @@ fn unpartitioned_halo_is_profitable(
     if input.boundedness() != Boundedness::Bounded {
         return true;
     }
-    let context = session
-        .statistics_registry()
-        .cloned()
-        .map(StatisticsContext::new_with_registry)
-        .unwrap_or_default();
-    let Ok(statistics) = context.compute(input.as_ref(), &StatisticsArgs::new()) else {
+    let Ok(statistics) = crate::compat::compute_plan_statistics(
+        input.as_ref(),
+        session.statistics_registry(),
+    ) else {
         return true;
     };
     let datafusion::common::stats::Precision::Exact(rows) = statistics.num_rows else {
@@ -877,12 +880,10 @@ fn keyed_halo_is_profitable(
     {
         return false;
     }
-    let context = session
-        .statistics_registry()
-        .cloned()
-        .map(StatisticsContext::new_with_registry)
-        .unwrap_or_default();
-    let Ok(statistics) = context.compute(input.as_ref(), &StatisticsArgs::new()) else {
+    let Ok(statistics) = crate::compat::compute_plan_statistics(
+        input.as_ref(),
+        session.statistics_registry(),
+    ) else {
         return false;
     };
     let Some(rows) = statistics.num_rows.get_value().copied() else {

@@ -363,7 +363,23 @@ impl<'a> PropertiesBuilder<'a> {
                     .collect::<Vec<_>>();
                 self.projection
                     .project_partition_exprs(&exprs)
-                    .and_then(|exprs| range.adapt(&exprs, self.projection.schema))
+                    .and_then(|projected_exprs| {
+                        let sort_exprs = range
+                            .ordering()
+                            .iter()
+                            .zip(projected_exprs)
+                            .map(|(sort, expr)| PhysicalSortExpr::new(expr, sort.options))
+                            .collect::<Vec<_>>();
+                        let ordering = LexOrdering::new(sort_exprs)?;
+                        if ordering.len() != range.ordering().len() {
+                            return None;
+                        }
+                        datafusion::physical_expr::RangePartitioning::try_new(
+                            ordering,
+                            range.split_points().to_vec(),
+                        )
+                        .ok()
+                    })
                     .map_or(
                         Partitioning::UnknownPartitioning(range.partition_count()),
                         Partitioning::Range,
@@ -912,7 +928,7 @@ mod tests {
         let source: Arc<dyn ExecutionPlan> =
             Arc::new(PlaceholderRowExec::new(input_schema()));
         let options = [SortOptions::new(false, true), SortOptions::new(true, false)];
-        let range = RangePartitioning::try_new_with_samples(
+        let range = RangePartitioning::try_new(
             LexOrdering::new(
                 input_columns(&source, &[1, 0])
                     .into_iter()
@@ -920,7 +936,7 @@ mod tests {
                     .map(|(expr, options)| PhysicalSortExpr::new(expr, options)),
             )
             .unwrap(),
-            (1..=5)
+            (1..=2)
                 .map(|value| {
                     SplitPoint::new(vec![
                         ScalarValue::Int32(Some(value * 10)),
@@ -928,7 +944,6 @@ mod tests {
                     ])
                 })
                 .collect(),
-            3,
         )?;
         let input: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
             source,
@@ -958,12 +973,8 @@ mod tests {
                 ])
                 .unwrap();
                 assert_eq!(actual.ordering(), &expected);
-                assert_eq!(actual.samples(), range.samples());
                 assert_eq!(actual.split_points(), range.split_points());
-                assert_eq!(
-                    (actual.partition_count(), actual.max_partition_count()),
-                    (3, 6)
-                );
+                assert_eq!(actual.partition_count(), 3);
             } else {
                 assert!(matches!(
                     properties.partitioning,

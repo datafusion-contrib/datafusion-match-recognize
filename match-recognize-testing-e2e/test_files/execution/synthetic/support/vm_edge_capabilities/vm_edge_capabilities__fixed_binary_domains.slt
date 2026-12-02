@@ -227,18 +227,19 @@ FROM src MATCH_RECOGNIZE (
 
 # CASE_ID: EXS-VME-FBIN-023
 # A null width-9 default for a width-8 source follows Arrow casting.
-query I
-WITH src(ord, phase, value) AS (VALUES (1,0,arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')),(2,1,arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')))
-SELECT b_ord
-FROM src MATCH_RECOGNIZE (
-    ORDER BY ord
-    MEASURES FIRST(B.ord) AS b_ord
-    ONE ROW PER MATCH PATTERN (A B)
-    DEFINE A AS phase = 0,
-        B AS phase = 1 AND PREV(A.value, 1, arrow_cast(CAST(NULL AS BINARY), 'FixedSizeBinary(9)')) IS NULL
-) ORDER BY b_ord;
-----
-2
+# Disabled on branch-55 (DataFusion 55.3): SQL BINARY(N) / FixedSizeBinary type mapping was added in DataFusion 56 (Unsupported SQL type BINARY in DataFusion 55.3).
+# query I
+# WITH src(ord, phase, value) AS (VALUES (1,0,arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')),(2,1,arrow_cast(X'8080808080808080', 'FixedSizeBinary(8)')))
+# SELECT b_ord
+# FROM src MATCH_RECOGNIZE (
+#     ORDER BY ord
+#     MEASURES FIRST(B.ord) AS b_ord
+#     ONE ROW PER MATCH PATTERN (A B)
+#     DEFINE A AS phase = 0,
+#         B AS phase = 1 AND PREV(A.value, 1, arrow_cast(CAST(NULL AS BINARY), 'FixedSizeBinary(9)')) IS NULL
+# ) ORDER BY b_ord;
+# ----
+# 2
 
 # CASE_ID: EXS-VME-FBIN-024
 # A nonnull width-9 default for a width-8 source follows Arrow casting.
@@ -255,18 +256,19 @@ FROM src MATCH_RECOGNIZE (
 
 # CASE_ID: EXS-VME-FBIN-025
 # A null width-8 default for a width-9 source follows Arrow casting.
-query I
-WITH src(ord, phase, value) AS (VALUES (1,0,arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')),(2,1,arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')))
-SELECT b_ord
-FROM src MATCH_RECOGNIZE (
-    ORDER BY ord
-    MEASURES FIRST(B.ord) AS b_ord
-    ONE ROW PER MATCH PATTERN (A B)
-    DEFINE A AS phase = 0,
-        B AS phase = 1 AND PREV(A.value, 1, arrow_cast(CAST(NULL AS BINARY), 'FixedSizeBinary(8)')) IS NULL
-) ORDER BY b_ord;
-----
-2
+# Disabled on branch-55 (DataFusion 55.3): SQL BINARY(N) / FixedSizeBinary type mapping was added in DataFusion 56 (Unsupported SQL type BINARY in DataFusion 55.3).
+# query I
+# WITH src(ord, phase, value) AS (VALUES (1,0,arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')),(2,1,arrow_cast(X'808080808080808080', 'FixedSizeBinary(9)')))
+# SELECT b_ord
+# FROM src MATCH_RECOGNIZE (
+#     ORDER BY ord
+#     MEASURES FIRST(B.ord) AS b_ord
+#     ONE ROW PER MATCH PATTERN (A B)
+#     DEFINE A AS phase = 0,
+#         B AS phase = 1 AND PREV(A.value, 1, arrow_cast(CAST(NULL AS BINARY), 'FixedSizeBinary(8)')) IS NULL
+# ) ORDER BY b_ord;
+# ----
+# 2
 
 # CASE_ID: EXS-VME-FBIN-026
 # A nonnull width-8 default for a width-9 source follows Arrow casting.

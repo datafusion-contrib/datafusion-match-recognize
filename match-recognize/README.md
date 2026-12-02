@@ -12,7 +12,7 @@ prices, user sessions, or alert escalations) using regex-style patterns,
 `DEFINE` predicates, and `MEASURES`.
 
 > **Early preview — not ready for production.** APIs, configuration options,
-> and Substrait payloads may change on the DataFusion `56` line. Production
+> and Substrait payloads may change on the DataFusion `55` line. Production
 > readiness is not expected before DataFusion `57`.
 
 ## Quick Start
@@ -21,8 +21,8 @@ Add `datafusion-match-recognize` alongside the matching `datafusion` major versi
 
 ```toml
 [dependencies]
-datafusion = "56"
-datafusion-match-recognize = "0.56"
+datafusion = "55"
+datafusion-match-recognize = "0.55"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -96,6 +96,23 @@ async fn main() -> Result<()> {
   [`MatchRecognizeConfig`][config-docs]. Hosts with a custom `QueryPlanner` can
   compose hooks via [`advanced`][advanced-docs].
 
+### Known DataFusion `55.3` limitations
+
+When running `0.55.0` against Apache DataFusion `55.3.0`, two upstream
+behaviors directly affect `MATCH_RECOGNIZE` (both fixed in DataFusion `56`):
+
+- **Guarded `DEFINE` and filtered `MEASURES` evaluation:** `MATCH_RECOGNIZE`
+  lowers symbol-gated predicates and `FILTER` clauses through `CASE` to avoid
+  evaluating volatile or fallible expressions on non-matching rows, but
+  DataFusion `55.3`'s `SimplifyExpressions` pass can rewrite `CASE` into
+  `AND`/`OR` and evaluate guarded branches eagerly.
+- **Substrait interchange (`--features substrait`):** Core `MATCH_RECOGNIZE`
+  plan round-trips work, but `datafusion-substrait 55.3` lacks DataFusion
+  `56`'s window modifier codecs (`FILTER`, `DISTINCT`, `IGNORE NULLS` — used
+  when exporting `ALL ROWS PER MATCH` running measures), `OuterReferenceColumn`
+  support for correlated subqueries over match output, and simple-`CASE`
+  summary normalization.
+
 ## Cargo Features
 
 | Feature | Default | Effect |
@@ -115,6 +132,7 @@ Pre-1.0 releases track DataFusion's major version (`0.<datafusion-major>.<patch>
 
 | `datafusion-match-recognize` | Apache DataFusion |
 | --- | --- |
+| `0.55.x` | `55.x` |
 | `0.56.x` | `56.x` |
 
 ## Documentation

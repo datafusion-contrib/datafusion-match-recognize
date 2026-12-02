@@ -13,6 +13,7 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
+use crate::compat::{Metadata, MetadataExt};
 use crate::core::{
     AbsoluteRow, AfterMatchSkip, MatchRecognizeOutputSpec, NavigationOffset, Pattern,
     RowsPerMatch, Symbol,
@@ -23,7 +24,7 @@ use crate::planning::logical::{
 };
 use crate::planning::{MatchCompilerOptions, SymbolRelationships, compile_match_program};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, StringArray};
-use datafusion::arrow::datatypes::{DataType, FieldRef, Metadata};
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Column, ScalarValue, TableReference};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
@@ -361,6 +362,7 @@ fn scalar_wrapped_aggregate_inputs_use_physical_nullability() -> Result<()> {
     let state = SessionContext::new().state();
     let planning_ctx = PhysicalPlanningContext::default();
     let propagate = Arc::new(AggregateUDF::new_from_impl(PropagateNullabilityAgg));
+    #[allow(clippy::single_element_loop)]
     for (ty, argument, values) in [
         (
             DataType::Int64,
@@ -368,11 +370,16 @@ fn scalar_wrapped_aggregate_inputs_use_physical_nullability() -> Result<()> {
                 .call(vec![col("value"), col("value")]),
             Arc::new(Int64Array::from(vec![None])) as ArrayRef,
         ),
+        // Disabled on branch-55 (DataFusion 55.3): LowerFunc does not implement
+        // return_field_from_args until DataFusion 56, so its logical return
+        // field is always nullable.
+        /*
         (
             DataType::Utf8,
             datafusion::functions::string::lower().call(vec![col("value")]),
             Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
         ),
+        */
     ] {
         let predicate = Expr::WindowFunction(Box::new(WindowFunction::new(
             WindowFunctionDefinition::AggregateUDF(Arc::clone(&propagate)),

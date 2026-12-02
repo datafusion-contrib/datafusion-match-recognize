@@ -25,8 +25,7 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DFSchema, Result, ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::expr::{Between, BinaryExpr, Case, Like, ScalarFunction};
 use datafusion::logical_expr::type_coercion::binary::{
-    BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion,
-    string_coercion,
+    BinaryTypeCoercer, comparison_coercion, like_coercion, string_coercion,
 };
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::type_coercion::other::get_coerce_type_for_case_expression;
@@ -263,7 +262,7 @@ pub(crate) fn can_precompute(expr: &Expr, schema: &DFSchema) -> bool {
             // DataFusion casts the whole list to one type. Pairwise checks
             // miss casts introduced by later members when the probe is NULL.
             let target = types.iter().try_fold(value.clone(), |left, right| {
-                comparison_coercion_with_session_timezone(&left, right, None)
+                comparison_coercion(&left, right)
             });
             // This proof has no session settings. Timestamp conversions are
             // rejected below, so timezone-dependent casts remain candidate-local.
@@ -438,7 +437,7 @@ fn case_type(
         let target = when_types
             .iter()
             .try_fold(base_type.clone(), |left, right| {
-                comparison_coercion_with_session_timezone(&left, right, None)
+                comparison_coercion(&left, right)
             })?;
         // `CaseBody::case_when_with_expr` expands the base expression via
         // `into_array(batch.num_rows())`, which fails for `RunEndEncoded`
@@ -606,8 +605,7 @@ fn scalar_function_type(
         };
         let left_type = scalar_type(left, schema, proven_types).ok()?;
         let right_type = scalar_type(right, schema, proven_types).ok()?;
-        let target =
-            comparison_coercion_with_session_timezone(&left_type, &right_type, None)?;
+        let target = comparison_coercion(&left_type, &right_type)?;
         // DataFusion's Comparable signature coerces all-NULL inputs to Utf8View.
         let target = if target.is_null() {
             DataType::Utf8View

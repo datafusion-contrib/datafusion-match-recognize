@@ -15,8 +15,8 @@
 
 //! Algebraic folding for `ONE ROW PER MATCH` measure aggregates.
 
+use crate::compat::float_semantics::has_float_leaf;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::common::float_semantics::has_float_leaf;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{DFSchema, Result};
 use datafusion::logical_expr::{

@@ -14,6 +14,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use super::*;
+use crate::compat::Metadata;
 use crate::core::{
     AfterMatchSkip, EmptyMatchesMode, MatchRecognizeDefinition, MatchRecognizeMeasure,
     MatchRecognizeNamedExpression, MatchRecognizeNullOrdering,
@@ -27,7 +28,7 @@ use crate::planning::{
     BoundMatchExpr, BoundMatchSpec, DefaultMatchRecognizePlanningContext,
     SymbolRelationships, plan_match_recognize_from_source,
 };
-use datafusion::arrow::datatypes::{Field, Metadata, UnionFields, UnionMode};
+use datafusion::arrow::datatypes::{Field, UnionFields, UnionMode};
 use datafusion::logical_expr::{
     EmptyRelation, LogicalPlan, UserDefinedLogicalNodeCore, Volatility, create_udf, lit,
 };

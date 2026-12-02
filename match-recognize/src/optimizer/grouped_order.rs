@@ -18,6 +18,8 @@
 use std::sync::Arc;
 
 use super::rewrite_is_valid;
+#[cfg(all(test, feature = "sql"))]
+use crate::compat::sanity_checker::input_requirements_hold;
 use crate::config::MatchRecognizeConfig;
 use crate::execution::physical::{
     is_match_recognize_exec, match_recognize_grouped_order_rule,
@@ -29,23 +31,19 @@ use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, physical_exprs_equal};
-#[cfg(all(test, feature = "sql"))]
-use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
-use datafusion::physical_plan::aggregates::{
-    AggregateExec, AggregateMode, GroupClusteringMode,
-};
+use datafusion::physical_plan::InputOrderMode;
+use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{
     ChildrenPropertiesMode, ReplaceChildrenOptions, replace_children_if_necessary,
 };
 use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
-use datafusion::physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, LimitBehavior, Partitioning,
-};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use datafusion_hash_grouped_order::{GroupEmitOrder, HashGroupedOrderRule};
 
 /// Collapse a redundant `1 -> RoundRobinBatch(N) -> [Filter/Projection]+ ->
@@ -62,7 +60,11 @@ pub(super) fn collapse_roundrobin_window_roundtrip(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let original = Arc::clone(&plan);
-    let transformed = plan.transform_up(|node| {
+    // On DataFusion 55, ancestors such as InterleaveExec validate child
+    // co-partitioning eagerly inside with_new_children instead of deferring to
+    // check_invariants. Treat any speculative rewrite reconstruction error as
+    // an invalid rewrite and roll back to the original plan.
+    let Ok(transformed) = plan.transform_up(|node| {
         if node.is::<StreamingMatchWindowExec>() {
             let Some(rebuilt_input) = try_peel_roundtrip(node.children()[0])? else {
                 return Ok(Transformed::no(node));
@@ -79,7 +81,9 @@ pub(super) fn collapse_roundrobin_window_roundtrip(
             return Ok(Transformed::yes(rebuilt));
         }
         Ok(Transformed::no(node))
-    })?;
+    }) else {
+        return Ok(original);
+    };
     if transformed.transformed && rewrite_is_valid(&original, &transformed.data) {
         Ok(transformed.data)
     } else {
@@ -197,7 +201,7 @@ fn try_collapse_aggregate_roundtrip(
         rebuilt_input,
         input_schema,
     )?;
-    if single.group_clustering_mode() != &GroupClusteringMode::Full
+    if single.input_order_mode() != &InputOrderMode::Sorted
         || single.schema() != final_agg.schema()
     {
         return Ok(None);
@@ -324,10 +328,10 @@ fn rewrite(
     let required = plan.required_input_ordering();
     let preserved = plan.maintains_input_order();
     let observes_limit = plan.fetch().is_some()
-        || matches!(
-            plan.limit_behavior(),
-            LimitBehavior::Limit { skip, fetch } if skip > 0 || fetch.is_some()
-        );
+        || plan
+            .downcast_ref::<GlobalLimitExec>()
+            .is_some_and(|limit| limit.skip() > 0 || limit.fetch().is_some())
+        || plan.is::<LocalLimitExec>();
     let union_ordered = plan.is::<UnionExec>() && plan.output_ordering().is_some();
     let replacements = children
         .into_iter()

@@ -28,6 +28,7 @@ use std::time::Instant;
 use crate::config::{CooperativeBudget, GroupEmitOrder, InputOrderHint};
 use crate::filter::PartitionMaskExtractor;
 use crate::gather::ScratchReservation;
+use crate::memory::RecordBatchMemoryCounter;
 use crate::metrics::HashGroupedOrderMetrics;
 use crate::sort_partition::{PartitionSorter, RowRef};
 use crate::stream::maybe_yield;
@@ -37,7 +38,6 @@ use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_expr::PhysicalExpr;
@@ -47,7 +47,7 @@ use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_plan::aggregates::group_values::{
     GroupValues, new_group_values,
 };
-use datafusion::physical_plan::aggregates::order::GroupClustering;
+use datafusion::physical_plan::aggregates::order::GroupOrdering;
 use group_key::{normalize_group_key_array, normalize_group_key_type};
 
 /// Half-open row range `[start, end)` belonging to one logical partition within
@@ -217,7 +217,7 @@ impl InMemoryGroupedEngine {
             })
             .collect::<Result<Vec<_>>>()?;
         let key_schema = Arc::new(Schema::new(fields));
-        let group_values = new_group_values(key_schema, &GroupClustering::None)?;
+        let group_values = new_group_values(key_schema, &GroupOrdering::None)?;
         let sorter = PartitionSorter::try_new(&order_by, &input_schema)?;
         let order_expr_is_column = order_by
             .iter()

@@ -219,6 +219,14 @@ layer is added.
 
 ## Window Modifiers in DataFusion 56
 
+> [!NOTE]
+> On the `0.55.0` / DataFusion `55.3.0` release line (`branch-55`),
+> `datafusion-substrait 55.3` lacks DataFusion `56`'s window modifier codecs
+> (`FILTER`, `DISTINCT`, `IGNORE NULLS`), `OuterReferenceColumn` support for
+> correlated subqueries, and simple-`CASE` summary normalization. Core
+> Substrait plan interchange works; full window-modifier support requires
+> DataFusion `56`.
+
 The general Substrait window-expression codec in DataFusion 56.0.0 preserves
 `DISTINCT` and frame bounds, but rejects `FILTER` and null treatment. Those
 remaining modifiers can affect query results, so an export must never silently

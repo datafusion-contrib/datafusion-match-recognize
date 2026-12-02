@@ -28,7 +28,6 @@ use datafusion::arrow::buffer::ScalarBuffer;
 use datafusion::arrow::compute::take;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::hash_utils::{RandomState, create_hashes};
-use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::common::{Result, internal_err};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -41,6 +40,7 @@ use futures::{StreamExt, TryFutureExt};
 
 use crate::config::{CooperativeBudget, SpillConfig};
 use crate::gather::{ScratchReservation, contains_dictionary};
+use crate::memory::RecordBatchMemoryCounter;
 use crate::stream::maybe_yield;
 
 #[cfg(test)]
