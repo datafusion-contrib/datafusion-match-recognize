@@ -178,7 +178,6 @@ pub struct MatchRecognizeOutputSpec {
     metadata_columns: Vec<MatchMetadataColumn>,
     classifier_bitset_symbols: Vec<String>,
     navigation_offsets: NavigationOffsets,
-    retain_partition_expr_inputs: bool,
 }
 
 impl MatchRecognizeOutputSpec {
@@ -221,7 +220,6 @@ impl MatchRecognizeOutputSpec {
             metadata_columns,
             classifier_bitset_symbols,
             navigation_offsets,
-            retain_partition_expr_inputs: false,
         }
     }
 
@@ -243,17 +241,6 @@ impl MatchRecognizeOutputSpec {
     /// Return the checked navigation padding retained around each match.
     pub const fn navigation_offsets(&self) -> NavigationOffsets {
         self.navigation_offsets
-    }
-
-    /// Whether empty rows preserve computed-key inputs for downstream ONE ROW grouping.
-    pub const fn retains_partition_expr_inputs(&self) -> bool {
-        self.retain_partition_expr_inputs
-    }
-
-    /// Retain computed-key inputs when downstream ONE ROW grouping needs them.
-    pub fn with_partition_expr_inputs(mut self, retain: bool) -> Self {
-        self.retain_partition_expr_inputs = retain;
-        self
     }
 
     /// Replace navigation padding with checked offsets.

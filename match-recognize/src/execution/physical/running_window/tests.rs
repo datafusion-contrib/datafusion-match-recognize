@@ -1232,10 +1232,8 @@ async fn show_empty_matches_preserves_hash_partitioning_for_streaming_window()
             vec![
                 (Some(1), Some(1), Some(1), Some(1)),
                 (Some(1), Some(2), Some(1), Some(2)),
-                (Some(1), None, Some(2), Some(0)),
                 (Some(2), Some(1), Some(1), Some(0)),
                 (Some(2), Some(2), Some(2), Some(1)),
-                (Some(2), None, Some(3), Some(0)),
             ],
         ),
     ] {

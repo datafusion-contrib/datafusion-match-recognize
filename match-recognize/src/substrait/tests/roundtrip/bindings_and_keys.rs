@@ -458,7 +458,7 @@ async fn computed_partition_keys_roundtrip_without_exposing_preparation() -> Res
             ],
         ),
         (
-            "terminal empty match",
+            "nullable pattern without terminal empty match",
             "SELECT * FROM t MATCH_RECOGNIZE (
                 PARTITION BY upper(company) ORDER BY ts
                 MEASURES COUNT(*) AS n ONE ROW PER MATCH
@@ -467,10 +467,7 @@ async fn computed_partition_keys_roundtrip_without_exposing_preparation() -> Res
                 ("upper(t.company)", DataType::Utf8, true),
                 ("n", DataType::Int64, false),
             ],
-            vec![
-                vec!["ACME".into(), 0_i64.into()],
-                vec!["ACME".into(), 3_i64.into()],
-            ],
+            vec![vec!["ACME".into(), 3_i64.into()]],
         ),
         (
             "volatile keys with a partition input window",
@@ -486,9 +483,7 @@ async fn computed_partition_keys_roundtrip_without_exposing_preparation() -> Res
                 ("n", DataType::Int64, false),
             ],
             vec![
-                vec![0_i64.into(), 0_i64.into()],
                 vec![0_i64.into(), 1_i64.into()],
-                vec![1_i64.into(), 0_i64.into()],
                 vec![1_i64.into(), 2_i64.into()],
             ],
         ),

@@ -12,7 +12,7 @@
 # under the License.
 
 # CASE_ID: EXS-EMPTY-PROP-001
-# Sorting input rows cannot place a later virtual NULL before physical rows.
+# Nullable patterns emit only physical rows and preserve input sort order.
 query I
 WITH t(x) AS (VALUES (2), (1))
 SELECT x FROM t MATCH_RECOGNIZE (
@@ -21,12 +21,11 @@ SELECT x FROM t MATCH_RECOGNIZE (
 )
 ORDER BY x ASC NULLS FIRST;
 ----
-NULL
 1
 2
 
 # CASE_ID: EXS-EMPTY-PROP-002
-# The declared chronological order also excludes the terminal virtual row.
+# Declared chronological order is preserved across physical rows on nullable patterns.
 query I
 WITH t(x) AS (VALUES (2), (1))
 SELECT x FROM t MATCH_RECOGNIZE (
@@ -36,12 +35,11 @@ SELECT x FROM t MATCH_RECOGNIZE (
 )
 ORDER BY x ASC NULLS FIRST;
 ----
-NULL
 1
 2
 
 # CASE_ID: EXS-EMPTY-PROP-003
-# Equivalent input columns and a non-NULL constant become NULL outside the key.
+# Nullable SHOW EMPTY MATCHES emits only physical rows and introduces no NULL padding.
 query IIII
 WITH t(k) AS (VALUES (1), (2)),
 input AS (SELECT k, k AS copy, 7 AS payload FROM t WHERE k = 1)
@@ -54,7 +52,6 @@ SELECT k, copy, payload, mn FROM input MATCH_RECOGNIZE (
 WHERE copy IS NULL OR payload IS NULL
 ORDER BY k, mn;
 ----
-1 NULL NULL 2
 
 # CASE_ID: EXS-EMPTY-PROP-004
 # OMIT retains the ordinary constant/equality facts and produces no NULL padding.
@@ -72,7 +69,7 @@ ORDER BY k, mn;
 ----
 
 # CASE_ID: EXS-EMPTY-PROP-005
-# ONE ROW keeps partition identity while its terminal FIRST value is NULL.
+# ONE ROW emits only the physical match without a trailing empty match.
 query III
 WITH t(k, x) AS (VALUES (1, 1), (1, 2))
 SELECT k, first_x, mn FROM t MATCH_RECOGNIZE (
@@ -83,7 +80,6 @@ SELECT k, first_x, mn FROM t MATCH_RECOGNIZE (
 )
 ORDER BY k, first_x ASC NULLS FIRST, mn;
 ----
-1 NULL 2
 1 1 1
 
 # CASE_ID: EXS-EMPTY-PROP-006

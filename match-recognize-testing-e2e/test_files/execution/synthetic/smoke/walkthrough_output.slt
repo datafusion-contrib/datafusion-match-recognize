@@ -106,7 +106,7 @@ alpha
 beta
 
 # CASE_ID: EXS-WALK-OUTPUT-005
-# The terminal empty match retains its partition identity without consuming a row.
+# An end-anchored empty pattern emits no row past the final physical row.
 query TITI
 WITH readings(sensor, seq, temperature) AS (
     VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22)
@@ -121,7 +121,6 @@ FROM readings MATCH_RECOGNIZE (
 )
 ORDER BY sensor, seq;
 ----
-alpha NULL NULL 1
 
 # CASE_ID: EXS-WALK-OUTPUT-006
 # An excluded COLD is consumed and numbered but not emitted.
@@ -170,7 +169,7 @@ ORDER BY seq;
 6 WARM 2
 
 # CASE_ID: EXS-WALK-OUTPUT-008
-# Omitting empty matches suppresses the terminal result without consuming a row.
+# Omitting empty matches produces no row for an end-anchored empty pattern.
 query TITI
 WITH readings(sensor, seq, temperature) AS (
     VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22)

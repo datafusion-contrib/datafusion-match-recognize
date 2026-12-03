@@ -59,6 +59,16 @@ pub fn validate_sql_pattern(p: &SqlPattern) -> Result<()> {
                 max
             );
         }
+        SqlPattern::Repetition(
+            _,
+            SqlQuantifier::Exactly(0)
+            | SqlQuantifier::AtMost(0)
+            | SqlQuantifier::Range(_, 0),
+        ) => {
+            return datafusion::common::plan_err!(
+                "MATCH_RECOGNIZE pattern quantifier upper bound must be greater than zero"
+            );
+        }
         SqlPattern::Repetition(inner, outer)
             if matches!(inner.as_ref(), SqlPattern::Repetition(..)) =>
         {
@@ -314,7 +324,7 @@ mod tests {
                 ("A*?", Q::ZeroOrMoreReluctant),
                 ("A+?", Q::OneOrMoreReluctant),
                 ("A??", Q::AtMostOneReluctant),
-                ("A{0}?", Q::ExactlyReluctant(0)),
+                ("A{1}?", Q::ExactlyReluctant(1)),
                 ("A{2}?", Q::ExactlyReluctant(2)),
                 ("A{2,}?", Q::AtLeastReluctant(2)),
                 ("A{,3}?", Q::AtMostReluctant(3)),
@@ -330,6 +340,17 @@ mod tests {
                         quantifier,
                     ),
                     "{sql}"
+                );
+            }
+
+            for bad in ["A{0}", "A{0,0}", "A{,0}", "A{0}?", "A{0,0}?", "A{,0}?"] {
+                let parsed = parse_pattern(dialect, bad);
+                let err = validate_sql_pattern(&parsed)
+                    .expect_err(&format!("zero upper bound must fail: {bad}"));
+                assert!(
+                    err.to_string()
+                        .contains("quantifier upper bound must be greater than zero"),
+                    "{bad}: {err}"
                 );
             }
 

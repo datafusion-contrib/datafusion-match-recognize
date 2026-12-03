@@ -19,16 +19,13 @@ mod builder;
 mod encoder;
 
 pub(super) use builder::{OutputBatchBuilder, VIRTUAL_DEFAULT_COORD};
-pub(crate) use builder::{
-    canonical_interleave_type, contains_run_end_encoded, retype_gather_data,
-};
 pub(crate) use encoder::{
     CheckedSelectedPath, SelectedPathFillOrder, SelectedPathValidation,
     SelectedPathValidator,
 };
 pub(super) use encoder::{
     EncodedOutputRow, MatchRowPhase, MatchRowProgress, MatchRowsEncoder,
-    ValidatedEmissionExtent, validate_emission_extent,
+    validate_emission_extent,
 };
 
 use crate::core::{AbsoluteRow, PhysicalRowCount};
@@ -190,17 +187,6 @@ impl Default for PendingOutput {
     }
 }
 
-/// Source of one pending output row.
-///
-/// Virtual rows are deliberately out of band. Every numeric value in
-/// [`Input`](Self::Input), including `u32::MAX`, identifies a physical row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutputRowRef {
-    Input(AbsoluteRow),
-    Virtual,
-    VirtualFrom(AbsoluteRow),
-}
-
 /// Incrementally validated source-relative coordinates for one Arrow output flush.
 ///
 /// Validation retains only a contiguous range and cardinality. The output
@@ -211,7 +197,6 @@ pub(super) enum OutputRowRef {
 pub(super) struct GatherPlan {
     rows: usize,
     contiguous_start: Option<usize>,
-    has_virtual_rows: bool,
     source_origin: AbsoluteRow,
     source_end: AbsoluteRow,
 }
@@ -237,7 +222,6 @@ impl GatherPlan {
         Ok(Self {
             rows: 0,
             contiguous_start: None,
-            has_virtual_rows: false,
             source_origin,
             source_end,
         })
@@ -264,26 +248,18 @@ impl GatherPlan {
         })
     }
 
-    pub(super) fn try_push(&mut self, row: OutputRowRef) -> Result<()> {
+    pub(super) fn try_push(&mut self, row: AbsoluteRow) -> Result<()> {
         let rows = self
             .rows
             .checked_add(1)
             .ok_or_else(|| resource_error("output row count exceeds usize".into()))?;
-        let contiguous_start = match row {
-            OutputRowRef::Input(row) => {
-                let relative = self.relative_input_row(row)?;
-                if self.rows == 0 {
-                    Some(relative)
-                } else {
-                    self.contiguous_start
-                        .filter(|&start| start.checked_add(self.rows) == Some(relative))
-                }
-            }
-            OutputRowRef::Virtual | OutputRowRef::VirtualFrom(_) => None,
+        let relative = self.relative_input_row(row)?;
+        let contiguous_start = if self.rows == 0 {
+            Some(relative)
+        } else {
+            self.contiguous_start
+                .filter(|&start| start.checked_add(self.rows) == Some(relative))
         };
-        if !matches!(row, OutputRowRef::Input(_)) {
-            self.has_virtual_rows = true;
-        }
         self.contiguous_start = contiguous_start;
         self.rows = rows;
         Ok(())
@@ -291,10 +267,6 @@ impl GatherPlan {
 
     pub(super) fn len(&self) -> usize {
         self.rows
-    }
-
-    pub(super) fn has_virtual_rows(&self) -> bool {
-        self.has_virtual_rows
     }
 
     /// The first coordinate of an uninterrupted physical input range.
@@ -466,36 +438,16 @@ mod tests {
     }
 
     #[test]
-    fn gather_coordinates_keep_physical_virtual_and_absolute_domains_distinct() {
+    fn gather_coordinates_preserve_large_absolute_domains() {
         let physical_max = AbsoluteRow::new(u64::from(u32::MAX));
         let late_origin = AbsoluteRow::new(u64::from(u32::MAX) + 10_000);
-        for (origin, source_rows, rows, expected, has_virtual_rows) in [
-            (
-                physical_max,
-                1,
-                &[OutputRowRef::Input(physical_max), OutputRowRef::Virtual][..],
-                &[0][..],
-                true,
-            ),
-            (
-                AbsoluteRow::new(40),
-                2,
-                &[
-                    OutputRowRef::Virtual,
-                    OutputRowRef::VirtualFrom(AbsoluteRow::new(999)),
-                ][..],
-                &[][..],
-                true,
-            ),
+        for (origin, source_rows, rows, expected) in [
+            (physical_max, 1, &[physical_max][..], &[0][..]),
             (
                 late_origin,
                 3,
-                &[
-                    OutputRowRef::Input(late_origin),
-                    OutputRowRef::Input(AbsoluteRow::new(late_origin.as_u64() + 2)),
-                ][..],
+                &[late_origin, AbsoluteRow::new(late_origin.as_u64() + 2)][..],
                 &[0, 2][..],
-                false,
             ),
         ] {
             let mut plan = GatherPlan::try_empty(origin, source_rows).unwrap();
@@ -505,33 +457,23 @@ mod tests {
             assert_eq!(plan.len(), rows.len());
             let physical_coordinates = rows
                 .iter()
-                .filter_map(|row| match row {
-                    OutputRowRef::Input(row) => {
-                        Some(plan.relative_input_row(*row).unwrap())
-                    }
-                    OutputRowRef::Virtual | OutputRowRef::VirtualFrom(_) => None,
-                })
+                .map(|row| plan.relative_input_row(*row).unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(physical_coordinates, expected);
-            assert_eq!(plan.has_virtual_rows(), has_virtual_rows);
         }
     }
 
     #[test]
     fn gather_range_admission_requires_uninterrupted_physical_rows() {
         for (rows, expected) in [
-            (vec![Some(1), Some(2), Some(3)], Some(1)),
-            (vec![Some(1), Some(3), Some(4)], None),
-            (vec![Some(1), Some(1), Some(2)], None),
-            (vec![Some(2), Some(1), Some(2)], None),
-            (vec![Some(1), None, Some(2)], None),
+            (vec![1, 2, 3], Some(1)),
+            (vec![1, 3, 4], None),
+            (vec![1, 1, 2], None),
+            (vec![2, 1, 2], None),
         ] {
             let mut plan = GatherPlan::try_empty(AbsoluteRow::new(100), 5).unwrap();
             for row in rows {
-                plan.try_push(row.map_or(OutputRowRef::Virtual, |row| {
-                    OutputRowRef::Input(AbsoluteRow::new(100 + row))
-                }))
-                .unwrap();
+                plan.try_push(AbsoluteRow::new(100 + row)).unwrap();
             }
             assert_eq!(plan.len(), 3);
             assert_eq!(plan.contiguous_input_start(), expected);
@@ -541,16 +483,14 @@ mod tests {
     #[test]
     fn gather_rejects_outside_rows_without_losing_valid_boundary_rows() {
         let mut plan = GatherPlan::try_empty(AbsoluteRow::new(100), 2).unwrap();
-        plan.try_push(OutputRowRef::Input(AbsoluteRow::new(100)))
-            .unwrap();
+        plan.try_push(AbsoluteRow::new(100)).unwrap();
         for row in [AbsoluteRow::new(99), AbsoluteRow::new(102)] {
-            let error = plan.try_push(OutputRowRef::Input(row)).unwrap_err();
+            let error = plan.try_push(row).unwrap_err();
             assert!(matches!(error, DataFusionError::Internal(_)));
             assert_eq!(plan.len(), 1);
             assert_eq!(plan.contiguous_input_start(), Some(0));
         }
-        plan.try_push(OutputRowRef::Input(AbsoluteRow::new(101)))
-            .unwrap();
+        plan.try_push(AbsoluteRow::new(101)).unwrap();
         assert_eq!(plan.len(), 2);
         assert_eq!(plan.contiguous_input_start(), Some(0));
     }
@@ -560,10 +500,8 @@ mod tests {
     fn gather_relative_coordinates_can_exceed_u32() {
         let mut plan =
             GatherPlan::try_empty(AbsoluteRow::ZERO, u32::MAX as usize + 2).unwrap();
-        plan.try_push(OutputRowRef::Input(AbsoluteRow::new(
-            u64::from(u32::MAX) + 1,
-        )))
-        .unwrap();
+        plan.try_push(AbsoluteRow::new(u64::from(u32::MAX) + 1))
+            .unwrap();
         assert_eq!(plan.len(), 1);
         assert_eq!(plan.contiguous_input_start(), Some(u32::MAX as usize + 1));
     }

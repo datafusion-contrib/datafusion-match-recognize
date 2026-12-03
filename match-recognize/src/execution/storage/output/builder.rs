@@ -34,22 +34,17 @@ use crate::execution::common::coordinates::{
 };
 use crate::execution::common::memory::try_reserve_accounted;
 use crate::execution::common::progress::{COARSE_WORK_BATCH_SIZE, CoarseWorkBatch};
-use crate::execution::matching::{
-    ExecutableDirectCountSummary, ExecutableRowStreamPlan, PartitionPassthrough,
-};
+use crate::execution::matching::{ExecutableDirectCountSummary, ExecutableRowStreamPlan};
 use crate::execution::storage::collection::BatchCollection;
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use crate::execution::storage::row_presence::RowPresence;
 
+use super::GatherPlan;
 use super::encoder::{EncodedClassifier, EncodedOutputRow};
-use super::{GatherPlan, OutputRowRef};
 
 mod gather;
 mod metadata;
 pub(in crate::execution::storage) use gather::VIRTUAL_DEFAULT_COORD;
-pub(crate) use gather::{
-    canonical_interleave_type, contains_run_end_encoded, retype_gather_data,
-};
 
 mod assembly;
 mod reduction;
@@ -86,13 +81,12 @@ pub(in crate::execution::storage) struct OutputBatchBuilder {
     classifier_bits_builders: Vec<BooleanBuilder>,
     summary_output: SummaryOutputStorage,
     stream: Arc<ExecutableRowStreamPlan>,
-    row_refs: Vec<OutputRowRef>,
+    row_refs: Vec<AbsoluteRow>,
     // Without input columns, gathering needs only cardinality. Metadata and
     // summaries keep their own column storage, with no source descriptors.
     rows_without_input: Option<usize>,
     min_buffered_row: Option<usize>,
     flush_threshold: usize,
-    partition_passthrough: PartitionPassthrough,
     memory: MemoryReservation,
 }
 
@@ -148,9 +142,7 @@ impl OutputBatchBuilder {
         } else {
             let start = source_floor as u64;
             let end = start + rows as u64;
-            self.row_refs.extend(
-                (start..end).map(|row| OutputRowRef::Input(AbsoluteRow::new(row))),
-            );
+            self.row_refs.extend((start..end).map(AbsoluteRow::new));
         }
         self.retain_source_floor(source_floor);
         if let Some(builder) = &mut self.class_builder {
@@ -205,7 +197,13 @@ impl OutputBatchBuilder {
             let _ = absolute_row_from_usize(source_floor, "compact source start")?;
             let _ = absolute_row_from_usize(end, "compact source end")?;
         }
+        let class_before = self.class_bytes;
         self.reserve_classified_rows(rows, classifier, "compact matched rows")?;
+        let estimated_work = self.compact_segment_work(rows);
+        if let Err(error) = completed(estimated_work + 1) {
+            self.rollback_class_bytes(class_before);
+            return Err(error);
+        }
         let work = self.append_reserved_compact_segment(
             rows,
             source_floor,
@@ -214,13 +212,13 @@ impl OutputBatchBuilder {
             first_sequence,
             excluded,
         );
-        completed(work + 1)
+        debug_assert_eq!(work, estimated_work);
+        Ok(())
     }
 
     pub(in crate::execution::storage) fn try_new(
         stream: Arc<ExecutableRowStreamPlan>,
         flush_threshold: usize,
-        partition_passthrough: PartitionPassthrough,
         pending_row_capacity: usize,
         memory: MemoryReservation,
     ) -> Result<Self> {
@@ -228,7 +226,6 @@ impl OutputBatchBuilder {
             stream,
             SummaryOutputStorage::Ordinary,
             flush_threshold,
-            partition_passthrough,
             pending_row_capacity,
             memory,
         )
@@ -239,7 +236,6 @@ impl OutputBatchBuilder {
         summaries: Arc<[ExecutableDirectCountSummary]>,
         automaton: Arc<crate::nfa::CompiledAutomaton>,
         flush_threshold: usize,
-        partition_passthrough: PartitionPassthrough,
         pending_row_capacity: usize,
         mut memory: MemoryReservation,
     ) -> Result<Self> {
@@ -275,7 +271,6 @@ impl OutputBatchBuilder {
                 row_capacity: 0,
             },
             flush_threshold,
-            partition_passthrough,
             pending_row_capacity,
             memory,
         )
@@ -285,7 +280,6 @@ impl OutputBatchBuilder {
         stream: Arc<ExecutableRowStreamPlan>,
         summary_output: SummaryOutputStorage,
         flush_threshold: usize,
-        partition_passthrough: PartitionPassthrough,
         pending_row_capacity: usize,
         memory: MemoryReservation,
     ) -> Result<Self> {
@@ -336,7 +330,6 @@ impl OutputBatchBuilder {
             rows_without_input,
             min_buffered_row: None,
             flush_threshold,
-            partition_passthrough,
             memory,
         })
     }
@@ -513,41 +506,10 @@ impl OutputBatchBuilder {
         &mut self,
         count: usize,
     ) -> Result<()> {
-        if matches!(
-            &self.summary_output,
-            SummaryOutputStorage::DirectCounts {
-                reductions: None,
-                ..
-            }
-        ) {
-            self.reserve_direct_columns(count)?;
-        } else {
-            for index in 0..count {
-                self.reserve_summary_value(index)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(in crate::execution::storage) fn append_summary(
-        &mut self,
-        values: &mut [u64],
-        completed: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<()> {
-        let mut work = CoarseWorkBatch::new(completed);
-        for (index, value) in values.iter_mut().enumerate() {
-            self.append_reserved_summary_value(index, std::mem::take(value));
-            work.complete_one()?;
-        }
-        work.finish()
-    }
-
-    fn reserve_direct_columns(
-        &mut self,
-        count: usize,
-    ) -> Result<&mut [DirectCountColumn]> {
         let SummaryOutputStorage::DirectCounts {
             columns,
+            summaries,
+            reductions,
             row_capacity,
             ..
         } = &mut self.summary_output
@@ -563,12 +525,29 @@ impl OutputBatchBuilder {
                 columns.len()
             );
         }
-        // Admit capacity in every column before committing any of this row's
-        // values. Most rows fit the capacity admitted at the last growth.
-        if columns
+        if let Some(reductions) = reductions {
+            for ((column, slot), summary) in columns
+                .iter_mut()
+                .zip(reductions.slots.iter_mut())
+                .zip(summaries.iter())
+            {
+                if let Some(slot) = slot {
+                    slot.reserve(summary.reduction().expect("bound reduction"))?;
+                } else if column.values.len() == column.values.capacity() {
+                    try_reserve_accounted(
+                        &mut column.values,
+                        &column.memory,
+                        1,
+                        "count-summary values",
+                    )?;
+                }
+            }
+        } else if columns
             .first()
             .is_some_and(|column| column.values.len() >= *row_capacity)
         {
+            // Admit capacity in every column before committing any of this row's
+            // values. Most rows fit the capacity admitted at the last growth.
             let mut capacity = usize::MAX;
             for column in columns.iter_mut() {
                 try_reserve_accounted(
@@ -581,7 +560,48 @@ impl OutputBatchBuilder {
             }
             *row_capacity = capacity;
         }
-        Ok(columns)
+        Ok(())
+    }
+
+    pub(in crate::execution::storage) fn append_summary(
+        &mut self,
+        values: &mut [u64],
+        completed: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        let SummaryOutputStorage::DirectCounts {
+            columns,
+            summaries,
+            reductions,
+            ..
+        } = &mut self.summary_output
+        else {
+            return internal_err!(
+                "MATCH_RECOGNIZE direct count-summary row requires direct-count output storage"
+            );
+        };
+        if values.len() != columns.len() {
+            return internal_err!(
+                "MATCH_RECOGNIZE count-summary row has {} values, expected {}",
+                values.len(),
+                columns.len()
+            );
+        }
+        let mut work = CoarseWorkBatch::new(completed);
+        for (index, value) in values.iter_mut().enumerate() {
+            let fact = std::mem::take(value);
+            if let Some(slot) = reductions.as_mut().and_then(|r| r.slots[index].as_mut())
+            {
+                slot.append_reserved(
+                    summaries[index].reduction().expect("bound reduction").op,
+                );
+            } else {
+                let column = &mut columns[index];
+                debug_assert!(column.values.len() < column.values.capacity());
+                column.values.push(fact);
+            }
+            work.complete_one()?;
+        }
+        work.finish()
     }
 
     pub(in crate::execution::storage) fn retain_source_floor(
@@ -680,7 +700,7 @@ impl OutputBatchBuilder {
                             None,
                             "unmatched output row references",
                         )?;
-                        self.row_refs.push(OutputRowRef::Input(row));
+                        self.row_refs.push(row);
                     }
                     unmatched_count += 1;
                 }
@@ -764,13 +784,12 @@ impl OutputBatchBuilder {
         &self,
         expected: usize,
     ) -> Result<()> {
-        self.validate_pending_output(expected, true, &mut |_| Ok(()))
+        self.validate_pending_output(expected, &mut |_| Ok(()))
     }
 
     fn validate_pending_output(
         &self,
         expected: usize,
-        validate_mixed: bool,
         completed: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         let validate = |name: &str, index: Option<usize>, actual: usize| {
@@ -803,12 +822,6 @@ impl OutputBatchBuilder {
             validate("classifier bit", Some(index), builder.len())?;
         }
         let summary_fields = match &self.summary_output {
-            // The flush cursor validates mixed summary fields incrementally
-            // before materializing each column.
-            SummaryOutputStorage::DirectCounts {
-                reductions: Some(_),
-                ..
-            } if !validate_mixed => 0,
             SummaryOutputStorage::Ordinary => 0,
             SummaryOutputStorage::DirectCounts {
                 columns,
@@ -857,7 +870,7 @@ impl OutputBatchBuilder {
         if let Some(rows) = &mut self.rows_without_input {
             *rows += 1;
         } else {
-            self.row_refs.push(OutputRowRef::Input(row));
+            self.row_refs.push(row);
         }
         self.min_buffered_row = Some(source_floor);
         if let Some(builder) = &mut self.match_num_builder {
@@ -950,7 +963,6 @@ mod tests {
         let builder = OutputBatchBuilder::try_new(
             Arc::clone(resolved.stream()),
             16,
-            PartitionPassthrough::default(),
             17,
             new_unbounded_state_memory().new_empty(),
         )
@@ -960,7 +972,7 @@ mod tests {
 
     fn representative(row: usize) -> EncodedOutputRow<'static> {
         EncodedOutputRow {
-            row_ref: OutputRowRef::Input(AbsoluteRow::new(row as u64)),
+            row_ref: AbsoluteRow::new(row as u64),
             source_floor: row,
             classifier: None,
             match_number: 1,
@@ -1094,7 +1106,7 @@ mod tests {
             };
             let rows = [
                 EncodedOutputRow {
-                    row_ref: OutputRowRef::Input(AbsoluteRow::new(0)),
+                    row_ref: AbsoluteRow::new(0),
                     source_floor: 0,
                     classifier: Some(classifier),
                     match_number: 7,
@@ -1103,7 +1115,7 @@ mod tests {
                     matched_physical_row: Some(AbsoluteRow::new(0)),
                 },
                 EncodedOutputRow {
-                    row_ref: OutputRowRef::Input(AbsoluteRow::new(1)),
+                    row_ref: AbsoluteRow::new(1),
                     source_floor: 1,
                     classifier: None,
                     match_number: 7,
@@ -1112,20 +1124,11 @@ mod tests {
                     matched_physical_row: Some(AbsoluteRow::new(1)),
                 },
                 EncodedOutputRow {
-                    row_ref: OutputRowRef::Input(AbsoluteRow::new(2)),
+                    row_ref: AbsoluteRow::new(2),
                     source_floor: 2,
                     classifier: None,
                     match_number: 7,
                     sequence_number: -1,
-                    excluded: false,
-                    matched_physical_row: None,
-                },
-                EncodedOutputRow {
-                    row_ref: OutputRowRef::Virtual,
-                    source_floor: 0,
-                    classifier: None,
-                    match_number: 8,
-                    sequence_number: 1,
                     excluded: false,
                     matched_physical_row: None,
                 },
@@ -1143,27 +1146,27 @@ mod tests {
                 .flush_collection(&batches, 0, None, &mut |_| Ok(()))
                 .unwrap()
                 .unwrap();
-            assert_eq!(output.num_rows(), 4);
+            assert_eq!(output.num_rows(), 3);
             assert_eq!(
                 output.column(0).as_ref(),
-                &Int32Array::from(vec![Some(10), Some(20), Some(30), None])
+                &Int32Array::from(vec![Some(10), Some(20), Some(30)])
             );
             let expected: Vec<(MatchMetadataColumn, ArrayRef)> = vec![
                 (
                     MatchMetadataColumn::Classifier,
-                    Arc::new(StringArray::from(vec![Some("A"), None, None, None])),
+                    Arc::new(StringArray::from(vec![Some("A"), None, None])),
                 ),
                 (
                     MatchMetadataColumn::MatchNumber,
-                    Arc::new(Int64Array::from(vec![7, 7, 7, 8])),
+                    Arc::new(Int64Array::from(vec![7, 7, 7])),
                 ),
                 (
                     MatchMetadataColumn::MatchSequenceNumber,
-                    Arc::new(Int64Array::from(vec![1, 2, -1, 1])),
+                    Arc::new(Int64Array::from(vec![1, 2, -1])),
                 ),
                 (
                     MatchMetadataColumn::Excluded,
-                    Arc::new(BooleanArray::from(vec![true, true, false, false])),
+                    Arc::new(BooleanArray::from(vec![true, true, false])),
                 ),
             ];
             for (column, values) in expected {
@@ -1177,7 +1180,7 @@ mod tests {
             if classifier_bits {
                 assert_eq!(
                     output.column(output.num_columns() - 1).as_ref(),
-                    &BooleanArray::from(vec![true, false, false, false])
+                    &BooleanArray::from(vec![true, false, false])
                 );
             }
         }
@@ -1230,7 +1233,6 @@ mod tests {
                 Arc::clone(summaries),
                 Arc::clone(&compiled),
                 1024,
-                PartitionPassthrough::default(),
                 1025,
                 memory.new_empty(),
             )?;
@@ -1306,14 +1308,8 @@ mod tests {
             MemoryConsumer::new("visible-output-row-refs-test").register(&pool);
         let blocker = reservation.new_empty();
         blocker.try_grow(LIMIT).unwrap();
-        let mut builder = OutputBatchBuilder::try_new(
-            stream,
-            16,
-            PartitionPassthrough::default(),
-            0,
-            reservation,
-        )
-        .unwrap();
+        let mut builder =
+            OutputBatchBuilder::try_new(stream, 16, 0, reservation).unwrap();
 
         let row = representative(0);
         let error = builder.reserve_row(row).unwrap_err();
@@ -1325,7 +1321,7 @@ mod tests {
         assert_eq!(pool.reserved(), 0);
 
         builder.reserve_row(row).unwrap();
-        let retained = builder.row_refs.capacity() * size_of::<OutputRowRef>();
+        let retained = builder.row_refs.capacity() * size_of::<AbsoluteRow>();
         assert!(retained > 0);
         assert_eq!(pool.reserved(), retained);
         let mut completed = |_| Ok(());
@@ -1539,7 +1535,6 @@ mod tests {
         let mut builder = OutputBatchBuilder::try_new(
             Arc::clone(&stream),
             16,
-            PartitionPassthrough::default(),
             0,
             MemoryConsumer::new("classifier-credit-reuse").register(&generous_pool),
         )?;
@@ -1565,7 +1560,6 @@ mod tests {
         let mut tight_builder = OutputBatchBuilder::try_new(
             Arc::clone(&stream),
             16,
-            PartitionPassthrough::default(),
             0,
             MemoryConsumer::new("classifier-tight-pool").register(&tight_pool),
         )?;
@@ -1590,7 +1584,6 @@ mod tests {
         let mut flush_builder = OutputBatchBuilder::try_new(
             stream,
             16,
-            PartitionPassthrough::default(),
             16,
             MemoryConsumer::new("classifier-flush-release").register(&flush_pool),
         )?;

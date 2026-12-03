@@ -26,7 +26,6 @@ use crate::execution::common::progress::ComputeStep;
 use crate::execution::common::scheduling::SliceControl;
 use crate::execution::common::work::WorkGovernor;
 use crate::execution::identity::ExecutionPartitionId;
-use crate::execution::matching::OutputPartitionBindings;
 use crate::execution::matching::partition_scan::PreparedPartitions;
 use crate::execution::matching::partition_scan::{ComputeRuntime, PartitionScan};
 use crate::execution::matching::{ExecutableMatchProgram, PatternMatcher};
@@ -60,7 +59,6 @@ pub(crate) fn match_aware_stream(
     let ExecutePatternInput {
         input,
         program,
-        output_bindings,
         partition_by_sort_keys: sort_keys,
         retention: partition_retention,
         candidate_start_core_rows,
@@ -110,7 +108,6 @@ pub(crate) fn match_aware_stream(
         Arc::clone(&task_context),
         partition,
         metrics,
-        output_bindings,
         flush_threshold,
         slice.clone(),
         base_match_number,
@@ -170,7 +167,6 @@ impl AwareEngine {
         task_context: Arc<TaskContext>,
         partition: usize,
         metrics: PatternMetrics,
-        output_bindings: OutputPartitionBindings,
         flush_threshold: usize,
         slice: SliceControl,
         base_match_number: u64,
@@ -193,7 +189,6 @@ impl AwareEngine {
             slice.current_policy(),
             automaton,
             base_match_number,
-            output_bindings,
             buffer.has_partition_by(),
             candidate_start_core_rows,
             ExecutionPartitionId::new(partition),

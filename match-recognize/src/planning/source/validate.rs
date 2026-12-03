@@ -13,8 +13,6 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-use std::collections::BTreeSet;
-
 use crate::core::{Pattern, is_reserved_internal_column_name};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -183,17 +181,19 @@ fn input_expr_contains_window(expr: &Expr) -> Result<bool> {
 }
 
 pub(super) fn validate_input_expr(
+    input_schema: &DFSchema,
     pattern_symbols: &CanonicalSymbolMap,
     expr: &Expr,
 ) -> Result<()> {
     expr.apply(|node| {
-        classify_input_expr_node(pattern_symbols, node)?;
+        classify_input_expr_node(input_schema, pattern_symbols, node)?;
         Ok(TreeNodeRecursion::Continue)
     })?;
     Ok(())
 }
 
 fn classify_input_expr_node(
+    input_schema: &DFSchema,
     pattern_symbols: &CanonicalSymbolMap,
     expr: &Expr,
 ) -> Result<()> {
@@ -209,6 +209,7 @@ fn classify_input_expr_node(
             validate_column_identifiers("InputExpr column", column)?;
             if let Some(relation) = &column.relation
                 && pattern_symbols.contains_relation(relation)
+                && input_schema.qualified_field_from_column(column).is_err()
             {
                 return plan_err!(
                     "MATCH_RECOGNIZE source InputExpr cannot use pattern-qualified column '{}.{}'; use BoundMatchExpr::PatternField",
@@ -303,20 +304,20 @@ fn classify_input_expr_node(
         }
     }
 }
-pub(super) fn validate_pattern_symbols_and_input_qualifiers(
-    input_schema: &DFSchema,
+pub(super) fn validate_pattern_symbols_and_quantifiers(
     spec: &BoundMatchSpec,
 ) -> Result<()> {
     for symbol in &spec.symbols {
         reject_reserved_identifier("pattern symbol", symbol)?;
     }
-    validate_source_pattern_quantifiers(&spec.pattern)?;
-    validate_pattern_qualifiers(input_schema, spec.symbols.iter().map(String::as_str))
+    validate_source_pattern_quantifiers(&spec.pattern)
 }
 
 /// Possessive forms encode proven optimizer decisions, not source semantics.
 /// Reject them before lowering so composite, nullable, or anchored caller
 /// patterns cannot rely on the runtime's narrower row-local suppression rule.
+/// Also reject zero upper-bound or inverted quantifiers (`{0}`, `{0,0}`, `{,0}`,
+/// `{m,n}` with `m > n`).
 pub(crate) fn validate_source_pattern_quantifiers(pattern: &Pattern) -> Result<()> {
     match pattern {
         Pattern::Repetition(inner, quantifier) => {
@@ -324,6 +325,21 @@ pub(crate) fn validate_source_pattern_quantifiers(pattern: &Pattern) -> Result<(
                 return plan_err!(
                     "MATCH_RECOGNIZE possessive quantifiers are internal optimizer markers and cannot be supplied in a source pattern"
                 );
+            }
+            let bounds = quantifier.bounds();
+            if let Some(max) = bounds.max {
+                if bounds.min > max {
+                    return plan_err!(
+                        "MATCH_RECOGNIZE pattern quantifier lower bound {} exceeds upper bound {}",
+                        bounds.min,
+                        max
+                    );
+                }
+                if max == 0 {
+                    return plan_err!(
+                        "MATCH_RECOGNIZE pattern quantifier upper bound must be greater than zero"
+                    );
+                }
             }
             validate_source_pattern_quantifiers(inner)
         }
@@ -336,31 +352,6 @@ pub(crate) fn validate_source_pattern_quantifiers(pattern: &Pattern) -> Result<(
         }
         Pattern::Symbol(_) | Pattern::Exclude(_) | Pattern::Permute(_) => Ok(()),
     }
-}
-
-/// Reject pattern symbols that coincide with an input table qualifier, ignoring
-/// ASCII case. The first collision in `symbols` determines the diagnostic.
-///
-/// Importers may check referenced symbols before binding ordinary expressions;
-/// bound-source validation also checks every declared symbol.
-pub fn validate_pattern_qualifiers<'a>(
-    input_schema: &DFSchema,
-    symbols: impl IntoIterator<Item = &'a str>,
-) -> Result<()> {
-    let input_qualifiers = input_schema
-        .iter()
-        .filter_map(|(qualifier, _)| qualifier)
-        .map(|qualifier| qualifier.table().to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    for symbol in symbols {
-        if input_qualifiers.contains(&symbol.to_ascii_lowercase()) {
-            return plan_err!(
-                "MATCH_RECOGNIZE pattern symbol '{}' is ambiguous with an input qualifier; rename the pattern symbol or table alias",
-                symbol
-            );
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn validate_input_schema_identifiers(input_schema: &DFSchema) -> Result<()> {
@@ -458,9 +449,5 @@ pub(super) fn is_mr_reserved_function_name(name: &str) -> bool {
             | "last"
             | "prev"
             | "next"
-            | "mr_first"
-            | "mr_last"
-            | "mr_prev"
-            | "mr_next"
     )
 }

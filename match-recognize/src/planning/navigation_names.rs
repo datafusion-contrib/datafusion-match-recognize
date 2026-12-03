@@ -26,16 +26,6 @@ pub(crate) enum NavigationFunctionFamily {
 }
 
 impl NavigationFunctionFamily {
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
-        match name.to_ascii_lowercase().as_str() {
-            "first" | "first_value" | "mr_first" | "__mr_first_agg" => Some(Self::First),
-            "last" | "last_value" | "mr_last" | "__mr_last_agg" => Some(Self::Last),
-            "prev" | "mr_prev" | "__mr_prev_agg" => Some(Self::Prev),
-            "next" | "mr_next" | "__mr_next_agg" => Some(Self::Next),
-            _ => None,
-        }
-    }
-
     pub(crate) fn internal_udaf(self) -> Arc<AggregateUDF> {
         match self {
             Self::First => {

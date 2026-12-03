@@ -92,7 +92,6 @@ impl CheckedChunkCase {
             Arc::clone(&self.input.compiled),
             Self::THRESHOLD,
             Arc::clone(&self.output_plan),
-            OutputPartitionBindings::default(),
             memory.new_empty(),
             memory.new_empty(),
         )
@@ -592,7 +591,6 @@ fn halo_phases_flush_incrementally_at_flush_threshold() {
     )
     .unwrap();
     let mut accumulator = MatchAccumulator::try_new_unbounded(
-        Arc::clone(&test_case.schema),
         Arc::clone(&test_case.compiled),
         FLUSH_THRESHOLD,
         plan,

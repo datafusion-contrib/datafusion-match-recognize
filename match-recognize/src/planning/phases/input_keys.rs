@@ -21,9 +21,11 @@ use crate::planning::NamedExpr;
 use crate::planning::logical::LoweredMatchSpec;
 use crate::planning::logical::utils::ExprBindings;
 use datafusion::arrow::datatypes::{DataType, FieldRef};
+#[cfg(any(test, feature = "substrait"))]
+use datafusion::common::ScalarValue;
 use datafusion::common::float_semantics::{has_float_leaf, normalize_floats};
 use datafusion::common::tree_node::{TransformedResult, TreeNode};
-use datafusion::common::{DFSchema, Result, ScalarValue, internal_datafusion_err};
+use datafusion::common::{DFSchema, Result, internal_datafusion_err};
 use datafusion::logical_expr::{
     ColumnarValue, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, ReturnFieldArgs,
     ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, SortExpr, Volatility, lit,
@@ -134,6 +136,7 @@ pub(crate) fn normalize_partition_keys(
 }
 
 /// Recover an original source expression from the retained preparation.
+#[cfg(any(test, feature = "substrait"))]
 pub(crate) fn prepared_key_source(expr: &Expr) -> Option<&Expr> {
     let Expr::ScalarFunction(call) = expr else {
         return None;

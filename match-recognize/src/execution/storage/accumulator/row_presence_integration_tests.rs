@@ -85,13 +85,8 @@ fn accumulator(
         compiled.as_ref(),
     )
     .unwrap();
-    MatchAccumulator::try_new_unbounded(
-        Arc::clone(schema),
-        compiled,
-        flush_threshold,
-        resolved_output,
-    )
-    .unwrap()
+    MatchAccumulator::try_new_unbounded(compiled, flush_threshold, resolved_output)
+        .unwrap()
 }
 
 fn named_step(row: usize) -> PathStep {
@@ -258,7 +253,7 @@ fn presence_survives_repeated_flushes_and_physical_heads() {
 }
 
 #[test]
-fn virtual_empty_output_owns_no_physical_presence() {
+fn out_of_bounds_empty_position_is_rejected_and_physical_empty_marks_its_row() {
     let schema = input_schema();
     for ids in [&[][..], &[10, 11][..]] {
         let batches = collection(&schema, input_batch(&schema, ids));
@@ -278,7 +273,7 @@ fn virtual_empty_output_owns_no_physical_presence() {
             sym: Sym::Empty,
             excluded: false,
         }];
-        accumulator
+        let err = accumulator
             .record_test_match(
                 1,
                 &path,
@@ -290,33 +285,49 @@ fn virtual_empty_output_owns_no_physical_presence() {
                     history: None,
                 },
             )
-            .unwrap();
-        assert_eq!(accumulator.take_matches_total(), 1);
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("empty control step at invalid absolute row"),
+            "{err}"
+        );
+        assert_eq!(accumulator.take_matches_total(), 0);
         assert!(pending.is_empty());
         assert_eq!(accumulator.row_presence.reserved_bytes(), 0);
-        let output = accumulator
-            .flush_collection(&batches, 0, None, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            observations(&output),
-            vec![ObservedRow {
-                id: None,
-                classifier: None,
-                match_number: Some(1),
-                sequence_number: Some(1),
-            }]
-        );
-        accumulator.max_processed_row = end;
-        let unmatched = accumulator
-            .flush_collection(&batches, 0, None, true)
-            .unwrap();
-        if ids.is_empty() {
-            assert!(unmatched.is_none());
-        } else {
+        if !ids.is_empty() {
+            let physical_empty = [PathStep {
+                row: AbsoluteRow::new(0),
+                sym: Sym::Empty,
+                excluded: false,
+            }];
+            accumulator
+                .record_test_match(
+                    1,
+                    &physical_empty,
+                    MatchEmissionContext {
+                        partition: 0..end,
+                        global_offset: 0,
+                        batches: &batches,
+                        pending_output: &mut pending,
+                        history: None,
+                    },
+                )
+                .unwrap();
+            let output = accumulator
+                .flush_collection(&batches, 0, None, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observations(&output),
+                physical_rows(&[(10, None, Some(1), Some(1))])
+            );
+            accumulator.max_processed_row = end;
+            let unmatched = accumulator
+                .flush_collection(&batches, 0, None, true)
+                .unwrap();
             assert_eq!(
                 observations(&unmatched.unwrap()),
-                physical_rows(&[(10, None, None, None), (11, None, None, None)])
+                physical_rows(&[(11, None, None, None)])
             );
         }
     }

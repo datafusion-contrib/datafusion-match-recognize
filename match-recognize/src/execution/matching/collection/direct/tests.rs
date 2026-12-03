@@ -146,7 +146,6 @@ fn packed_windows_preserve_skip_past_a_match_crossing_candidate_end() -> Result<
                 matcher,
             )?;
             driver.accumulator = MatchAccumulator::try_new_unbounded(
-                batch.schema(),
                 Arc::clone(&compiled),
                 rows,
                 Arc::clone(&output),
@@ -572,7 +571,6 @@ impl<'a> DirectDriverRunner<'a> {
         yield_policy: YieldPolicy,
     ) -> Result<Self> {
         let accumulator = MatchAccumulator::try_new_unbounded(
-            collection.batch(0).schema(),
             Arc::clone(compiled),
             flush_threshold,
             Arc::clone(output),
@@ -822,8 +820,8 @@ fn closed_direct_driver_rows_output_with_physical_bools_flushes_at_multi_row_bou
     // and `RowsPerMatch::AllRows` (`OutputFinalizerRuntime::Rows`).
     // With `flush_threshold = 4`, the first 2-row match fits (len = 2,
     // `rows_until_flush = 2 > 1`, so `can_append_direct_winner()` stays true),
-    // and the second 2-row match exceeds `room = 1`, exercising
-    // `direct_winner_needs_flush` -> resumable output handoff at row 3.
+    // and the second 2-row match fills the batch, exercising
+    // `try_publish_bound_winner` -> resumable output handoff at row 3.
     let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
         Pattern::Symbol(Symbol::Named("A".into())),
         Pattern::Symbol(Symbol::Named("B".into())),
@@ -1196,7 +1194,6 @@ fn closed_direct_driver_resolves_ambiguous_candidate_inline() -> Result<()> {
                     &mut matcher,
                 )?;
             driver.accumulator = MatchAccumulator::try_new_unbounded(
-                collection.batch(0).schema(),
                 Arc::clone(&compiled),
                 16,
                 Arc::clone(&output),

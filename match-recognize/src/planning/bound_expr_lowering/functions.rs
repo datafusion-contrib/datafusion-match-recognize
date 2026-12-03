@@ -16,6 +16,7 @@
 //! Built-in function resolution, window construction, and expression validation.
 
 use super::*;
+use crate::functions::navigation_common::nullable_navigation_data_type;
 use crate::planning::logical::utils::causal_window_frame;
 use crate::planning::logical::{
     selected_row_filter_expr, sequence_sort_expr, valid_match_row_expr,
@@ -162,7 +163,11 @@ pub(super) fn measures_navigation_frame(
         "next" => WindowFrame::new_bounds(
             WindowFrameUnits::Rows,
             WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
-            WindowFrameBound::Following(ScalarValue::UInt64(Some(offset.as_u64()))),
+            if offset.is_zero() {
+                WindowFrameBound::CurrentRow
+            } else {
+                WindowFrameBound::Following(ScalarValue::UInt64(Some(offset.as_u64())))
+            },
         ),
         _ => causal_window_frame(),
     }
@@ -176,7 +181,11 @@ pub(super) fn partition_navigation_frame(
         "next" => WindowFrame::new_bounds(
             WindowFrameUnits::Rows,
             WindowFrameBound::CurrentRow,
-            WindowFrameBound::Following(ScalarValue::UInt64(Some(offset.as_u64()))),
+            if offset.is_zero() {
+                WindowFrameBound::CurrentRow
+            } else {
+                WindowFrameBound::Following(ScalarValue::UInt64(Some(offset.as_u64())))
+            },
         ),
         _ => causal_window_frame(),
     }
@@ -233,9 +242,33 @@ pub(super) fn fold_define_aggregate_filter(
     if args.is_empty() || !can_replace_filter_with_null(udaf) {
         return false;
     }
+    // `CASE WHEN filter THEN expr END` evaluates through Arrow `nullif`, which
+    // rejects introducing NULLs into a non-nullable RunEndEncoded values field,
+    // and DataFusion's `Expr::Case` strips Arrow field metadata.
+    let needs_nullable_ree = |expr: &Expr| {
+        expr.get_type(schema)
+            .is_ok_and(|dt| nullable_navigation_data_type(&dt) != dt)
+    };
+    let arg_cannot_wrap_in_case = |expr: &Expr| {
+        expr.to_field(schema).is_ok_and(|(_, field)| {
+            nullable_navigation_data_type(field.data_type()) != *field.data_type()
+                || !field.metadata().is_empty()
+        })
+    };
+    if args.iter().any(arg_cannot_wrap_in_case) {
+        return false;
+    }
     let has_observable_order_by = order_by.iter().any(|sort| {
         !crate::planning::expr_safety::can_discard_scalar(&sort.expr, Some(schema))
     });
+    if has_observable_order_by
+        && order_by.iter().any(|sort| {
+            !crate::planning::expr_safety::can_discard_scalar(&sort.expr, Some(schema))
+                && needs_nullable_ree(&sort.expr)
+        })
+    {
+        return false;
+    }
     // A source FILTER selects one row for the whole argument tuple and any
     // observable ORDER BY keys. A volatile condition may remain in one argument
     // only when no other expression needs a copy, because duplicating it would
@@ -289,6 +322,23 @@ pub(super) fn single_rpv(
         );
     }
     Ok(symbol)
+}
+
+pub(super) fn require_navigation_rpv(
+    lowered: &LoweredExpr,
+    clause: &str,
+    construct: &str,
+) -> Result<()> {
+    if lowered.symbols.is_empty()
+        && !lowered.has_universal_rpv
+        && !lowered.has_row_metadata
+    {
+        return plan_err!(
+            "MATCH_RECOGNIZE source {clause} {} argument must reference at least one input column or CLASSIFIER()",
+            construct.to_ascii_uppercase()
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn logical_navigation_offset(
@@ -372,27 +422,13 @@ pub(super) fn navigation_offset(
         return Ok(NavigationOffset::ONE);
     };
     match expr {
-        Expr::Literal(
-            ScalarValue::Null
-            | ScalarValue::Int8(None)
-            | ScalarValue::Int16(None)
-            | ScalarValue::Int32(None)
-            | ScalarValue::Int64(None)
-            | ScalarValue::UInt8(None)
-            | ScalarValue::UInt16(None)
-            | ScalarValue::UInt32(None)
-            | ScalarValue::UInt64(None)
-            | ScalarValue::Decimal32(None, _, 0)
-            | ScalarValue::Decimal64(None, _, 0)
-            | ScalarValue::Decimal128(None, _, 0)
-            | ScalarValue::Decimal256(None, _, 0),
-            _,
-        ) => Ok(NavigationOffset::ONE),
-        Expr::Literal(value, _) => {
-            exact_navigation_offset_literal(value, name, "a non-negative integer literal")
-        }
+        Expr::Literal(value, _) => exact_navigation_offset_literal(
+            value,
+            name,
+            "a non-null, non-negative integer literal",
+        ),
         _ => plan_err!(
-            "{} offset must be a non-negative integer literal",
+            "{} offset must be a non-null, non-negative integer literal",
             name.to_ascii_uppercase()
         ),
     }
@@ -502,37 +538,34 @@ mod tests {
     }
 
     #[test]
-    fn navigation_null_default_requires_an_exact_integer_type() {
+    fn navigation_offsets_reject_null_literals() {
         let options = ConfigOptions::new();
         let cases = [
-            (ScalarValue::Null, true),
-            (ScalarValue::Int8(None), true),
-            (ScalarValue::Int16(None), true),
-            (ScalarValue::Int32(None), true),
-            (ScalarValue::Int64(None), true),
-            (ScalarValue::UInt8(None), true),
-            (ScalarValue::UInt16(None), true),
-            (ScalarValue::UInt32(None), true),
-            (ScalarValue::UInt64(None), true),
-            (ScalarValue::Decimal32(None, 9, 0), true),
-            (ScalarValue::Decimal64(None, 18, 0), true),
-            (ScalarValue::Decimal128(None, 38, 0), true),
-            (ScalarValue::Decimal256(None, 76, 0), true),
-            (ScalarValue::Decimal32(None, 9, 1), false),
-            (ScalarValue::Decimal64(None, 18, 1), false),
-            (ScalarValue::Decimal128(None, 38, 1), false),
-            (ScalarValue::Decimal256(None, 76, 1), false),
-            (ScalarValue::Utf8(None), false),
-            (ScalarValue::Boolean(None), false),
-            (ScalarValue::Float64(None), false),
+            ScalarValue::Null,
+            ScalarValue::Int8(None),
+            ScalarValue::Int16(None),
+            ScalarValue::Int32(None),
+            ScalarValue::Int64(None),
+            ScalarValue::UInt8(None),
+            ScalarValue::UInt16(None),
+            ScalarValue::UInt32(None),
+            ScalarValue::UInt64(None),
+            ScalarValue::Decimal32(None, 9, 0),
+            ScalarValue::Decimal64(None, 18, 0),
+            ScalarValue::Decimal128(None, 38, 0),
+            ScalarValue::Decimal256(None, 76, 0),
+            ScalarValue::Decimal32(None, 9, 1),
+            ScalarValue::Decimal64(None, 18, 1),
+            ScalarValue::Decimal128(None, 38, 1),
+            ScalarValue::Decimal256(None, 76, 1),
+            ScalarValue::Utf8(None),
+            ScalarValue::Boolean(None),
+            ScalarValue::Float64(None),
         ];
-        for (value, defaults) in cases {
+        for value in cases {
             let expr = lit(value);
-            let offset = navigation_offset(Some(&expr), "prev");
-            assert_eq!(offset.is_ok(), defaults, "{expr:?}: {offset:?}");
-            if defaults {
-                assert_eq!(offset.unwrap(), NavigationOffset::ONE);
-            }
+            assert!(navigation_offset(Some(&expr), "prev").is_err(), "{expr:?}");
+            assert!(navigation_offset(Some(&expr), "next").is_err(), "{expr:?}");
             assert!(
                 logical_navigation_offset(Some(&expr), "first", &options).is_err(),
                 "{expr:?}"

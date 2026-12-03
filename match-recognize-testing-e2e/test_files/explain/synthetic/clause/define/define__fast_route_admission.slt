@@ -31,7 +31,7 @@ EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+01)Projection: wp14_t.id AS id, __mr_match_number AS mn, __mr_classifier AS cls
 02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+] symbols=[A,B] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: Boolean(true), B: wp14_t.v > __mr_expr_0] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
 03)----Projection: wp14_t.id, Boolean(true) AS __mr_symbol_a, wp14_t.v > __mr_expr_0 IS TRUE AS __mr_symbol_b
 04)------WindowAggr: windowExpr=[[lag(wp14_t.v, UInt64(1), NULL) ORDER BY [wp14_t.id ASC NULLS LAST] ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW AS __mr_expr_0]]
@@ -54,7 +54,7 @@ EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+01)Projection: wp14_t.id AS id, __mr_match_number AS mn, __mr_classifier AS cls
 02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+] symbols=[A,B] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: Boolean(true), B: wp14_t.v > Int64(11)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
 03)----Projection: wp14_t.id, Boolean(true) AS __mr_symbol_a, wp14_t.v > Int64(11) IS TRUE AS __mr_symbol_b
 04)------TableScan: wp14_t projection=[id, v]
@@ -76,7 +76,7 @@ EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+01)Projection: wp14_t.id AS id, __mr_match_number AS mn, __mr_classifier AS cls
 02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+] symbols=[A,B] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: Boolean(true), B: wp14_t.v > Int64(11)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
 03)----Projection: wp14_t.id, Boolean(true) AS __mr_symbol_a, wp14_t.v > Int64(11) IS TRUE AS __mr_symbol_b
 04)------TableScan: wp14_t projection=[id, v]
@@ -98,7 +98,7 @@ EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+01)Projection: wp14_t.id AS id, __mr_match_number AS mn, __mr_classifier AS cls
 02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+] symbols=[A,B] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: Boolean(true), B: wp14_t.v > Int64(11)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
 03)----Projection: wp14_t.id, Boolean(true) AS __mr_symbol_a, wp14_t.v > Int64(11) IS TRUE AS __mr_symbol_b
 04)------TableScan: wp14_t projection=[id, v]
@@ -120,7 +120,7 @@ EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+01)Projection: wp14_t.id AS id, __mr_match_number AS mn, __mr_classifier AS cls
 02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+] symbols=[A] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[A: wp14_t.k = Utf8("a")] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
 03)----Projection: wp14_t.id, wp14_t.k = Utf8View("a") IS TRUE AS __mr_symbol_a
 04)------TableScan: wp14_t projection=[id, k]

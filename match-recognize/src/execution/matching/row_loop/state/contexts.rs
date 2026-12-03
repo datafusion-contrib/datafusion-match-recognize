@@ -158,9 +158,6 @@ pub(crate) struct PartitionContext {
     pub(crate) absolute_partition_start: usize,
     /// Next match number to assign for this logical partition.
     pub(crate) next_match_number: u64,
-    /// Persists across physical heads and selected-output yields so the final
-    /// zero-width attempt runs at most once for the logical partition.
-    pub(crate) terminal_empty_attempted: bool,
     /// A soft Lane-capacity miss keeps subsequent starts on General until this
     /// logical partition ends; physical input heads do not reset the decision.
     pub(crate) lane_disabled: bool,
@@ -176,7 +173,6 @@ impl PartitionContext {
             partition_end_row: 0,
             absolute_partition_start: 0,
             next_match_number: initial_match_number,
-            terminal_empty_attempted: false,
             lane_disabled: false,
         }
     }
@@ -202,7 +198,6 @@ impl PartitionContext {
         self.partition_end_row = 0;
         self.absolute_partition_start = absolute_start;
         self.next_match_number = initial_match_number;
-        self.terminal_empty_attempted = false;
         self.lane_disabled = false;
     }
 }

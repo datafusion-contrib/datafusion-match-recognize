@@ -86,7 +86,7 @@ logical_plan
 03)----Projection:
 04)------Inner Join: m.a = probe.a, m.b = probe.b, m.mn = probe.mn
 05)--------SubqueryAlias: m
-06)----------Projection: u.a, u.b, __mr_match_number AS mn
+06)----------Projection: u.a AS a, u.b AS b, __mr_match_number AS mn
 07)------------MatchRecognize: partition_by=[u.a, u.b] order_by=[u.ts ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[X] symbols=[X] rows_per_match=[ONE ROW PER MATCH] defines=[X: Boolean(true)] output={passthrough_columns=[u.a,u.b], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
 08)--------------Projection: u.a, u.b, u.ts, Boolean(true) AS __mr_symbol_x
 09)----------------TableScan: u projection=[a, b, ts]

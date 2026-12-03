@@ -45,7 +45,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) use managed::direct_widening_column;
+pub(crate) use process::expr_can_produce_undeclared_nulls;
 pub use process::process_defines;
+#[cfg(feature = "substrait")]
+pub(crate) use process::static_define_predicate_expr;
 
 use managed::{SymbolPlanner, expr_uses_match_metadata};
 #[cfg(test)]
@@ -134,15 +137,19 @@ fn append_missing_managed_aggregate_placeholders(
     input: &LogicalPlan,
     managed_aggregates: &[ManagedAggregate],
 ) -> Result<()> {
+    use datafusion::common::metadata::FieldMetadata;
+
     for agg in managed_aggregates {
         let col_name = agg.column_name();
         if input.schema().has_column_with_unqualified_name(&col_name) {
             continue;
         }
-        let data_type =
-            Expr::AggregateFunction(agg.func.clone()).get_type(input.schema())?;
-        let val = ScalarValue::try_from(&data_type)?;
-        projection_exprs.push(lit(val).alias(col_name));
+        let (_, field) =
+            Expr::AggregateFunction(agg.func.clone()).to_field(input.schema())?;
+        let val = ScalarValue::try_from(field.data_type())?;
+        let metadata =
+            (!field.metadata().is_empty()).then(|| FieldMetadata::from(field.as_ref()));
+        projection_exprs.push(Expr::Literal(val, metadata).alias(col_name));
     }
     Ok(())
 }
@@ -302,7 +309,7 @@ pub(super) fn prepare_input_from_planned_symbols(
         .map(|symbol| (classifier_bits_col_name(symbol), symbol.clone()))
         .collect::<BTreeMap<_, _>>();
     let classifier_columns = classifier_symbols.keys().cloned().collect::<BTreeSet<_>>();
-    let static_analysis = StaticAnalysis::new(&pattern_vars, &classifier_columns);
+    let static_analysis = StaticAnalysis::new(&classifier_columns);
 
     // Bind volatile input windows before deriving local and Deferred copies
     // of one source condition. Both copies must read the same input occurrence.

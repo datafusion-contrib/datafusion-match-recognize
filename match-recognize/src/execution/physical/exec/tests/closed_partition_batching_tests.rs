@@ -21,7 +21,7 @@ use crate::core::{
     Pattern, RepetitionQuantifier, RowsPerMatch, Symbol, SymbolId,
 };
 use crate::execution::common::scheduling::{SliceControl, with_active_slice};
-use crate::execution::matching::{ExecutableDirectCountSummary, OutputPartitionBindings};
+use crate::execution::matching::ExecutableDirectCountSummary;
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::stateful_stream::match_aware_stream;
 use crate::nfa_executor::ExecutePatternInput;
@@ -211,17 +211,11 @@ fn build_stream(
     spec.partition_by = vec![Arc::clone(&key)];
     install_output(&mut spec, output)?;
     let exec = build_test_exec(spec)?;
-    let output_bindings = OutputPartitionBindings::try_new(
-        schema.as_ref(),
-        exec.program().output_plan(),
-        [Arc::clone(&key)],
-    )?;
     let slice = SliceControl::default();
     let stream = match_aware_stream(
         ExecutePatternInput {
             input: crate::execution::stream::MatchInput::Ordered(input),
             program: Arc::clone(exec.program()),
-            output_bindings,
             partition_by_sort_keys: vec![PhysicalSortExpr::new_default(key)],
             retention: PartitionRetention::ThresholdSafe,
             candidate_start_core_rows: None,

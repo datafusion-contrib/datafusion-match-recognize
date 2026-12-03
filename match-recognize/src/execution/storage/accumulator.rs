@@ -40,7 +40,6 @@ use crate::execution::matching::path::PathStep;
 use crate::execution::matching::row_loop::lane_scan::ClassifierDemand;
 use crate::execution::matching::{
     ExecutableDirectCountSummary, ExecutableOutputFinalizer, ExecutableOutputPlan,
-    OutputPartitionBindings,
 };
 use crate::execution::storage::collection::BatchCollection;
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
@@ -50,8 +49,7 @@ pub(crate) use crate::execution::storage::output::{
 };
 use crate::execution::storage::output::{
     EncodedOutputRow, MatchRowPhase, MatchRowProgress, MatchRowsEncoder,
-    OutputBatchBuilder, VIRTUAL_DEFAULT_COORD, ValidatedEmissionExtent,
-    validate_emission_extent,
+    OutputBatchBuilder, VIRTUAL_DEFAULT_COORD, validate_emission_extent,
 };
 use crate::execution::storage::row_presence::RowPresence;
 use crate::nfa::CompiledAutomaton;
@@ -90,10 +88,6 @@ pub(crate) struct MatchEmissionProgress {
 }
 
 enum MatchEmissionState {
-    Virtual {
-        extent: ValidatedEmissionExtent,
-        match_number: i64,
-    },
     Physical {
         rows: MatchRowProgress,
         representative: bool,
@@ -150,9 +144,7 @@ enum OutputFinalizerRuntime {
     DirectCounts {
         summaries: Arc<[ExecutableDirectCountSummary]>,
         symbol_demand: ClassifierDemand,
-        needs_classifier_endpoint: bool,
         has_reductions: bool,
-        has_offset_edges: bool,
         needs_edge_finalization: bool,
         scratch: Vec<u64>,
         edge_states: Vec<EdgeScratchState>,
@@ -182,33 +174,25 @@ impl MatchAccumulator {
     /// Output initialization completes before this constructor returns.
     #[cfg(test)]
     pub(crate) fn try_new_unbounded(
-        input_schema: SchemaRef,
         automaton: Arc<CompiledAutomaton>,
         flush_threshold: usize,
         output_plan: Arc<ExecutableOutputPlan>,
     ) -> Result<Self> {
-        let output_bindings = OutputPartitionBindings::try_new(
-            input_schema.as_ref(),
-            output_plan.as_ref(),
-            std::iter::empty(),
-        )?;
         Self::try_new(
             automaton,
             flush_threshold,
             output_plan,
-            output_bindings,
             crate::execution::common::memory::new_unbounded_state_memory().new_empty(),
             crate::execution::common::memory::new_unbounded_state_memory().new_empty(),
         )
     }
 
-    /// Create an accumulator with bound partition passthrough and accounted exact
-    /// row-presence storage. Output initialization completes before returning.
+    /// Create an accumulator with accounted exact row-presence storage.
+    /// Output initialization completes before returning.
     pub(crate) fn try_new(
         automaton: Arc<CompiledAutomaton>,
         flush_threshold: usize,
         output_plan: Arc<ExecutableOutputPlan>,
-        output_bindings: OutputPartitionBindings,
         presence_memory: MemoryReservation,
         summary_memory: MemoryReservation,
     ) -> Result<Self> {
@@ -219,13 +203,7 @@ impl MatchAccumulator {
         // can finish before filling a session-sized output batch.
         let (output, finalizer) = match output_plan.finalizer() {
             ExecutableOutputFinalizer::Rows => (
-                OutputBatchBuilder::try_new(
-                    stream,
-                    flush_threshold,
-                    output_bindings.visible(),
-                    0,
-                    summary_memory,
-                )?,
+                OutputBatchBuilder::try_new(stream, flush_threshold, 0, summary_memory)?,
                 OutputFinalizerRuntime::Rows,
             ),
             ExecutableOutputFinalizer::DirectCounts { summaries } => {
@@ -241,7 +219,6 @@ impl MatchAccumulator {
                 let mut has_offset_edges = false;
                 let mut needs_edge_finalization = false;
                 let mut has_reductions = false;
-                let mut needs_classifier_endpoint = false;
                 let mut packed_mask = 0u64;
                 let mut needs_runs = false;
                 let mut edge_states = Vec::new();
@@ -260,7 +237,7 @@ impl MatchAccumulator {
                         }
                         needs_runs |= reduction || offset_edge.is_some();
                     } else {
-                        needs_classifier_endpoint |= matches!(
+                        needs_runs |= matches!(
                             summary.metadata(),
                             Some(MetadataEndpoint::Classifier { .. })
                         );
@@ -318,16 +295,13 @@ impl MatchAccumulator {
                         Arc::clone(summaries),
                         Arc::clone(&automaton),
                         flush_threshold,
-                        output_bindings.visible(),
                         0,
                         scratch_memory.new_empty(),
                     )?,
                     OutputFinalizerRuntime::DirectCounts {
                         summaries: Arc::clone(summaries),
                         has_reductions,
-                        has_offset_edges,
                         needs_edge_finalization,
-                        needs_classifier_endpoint,
                         symbol_demand: if needs_runs {
                             if packed_mask != 0 {
                                 ClassifierDemand::AllWithCaptures(packed_mask)
@@ -382,10 +356,6 @@ impl MatchAccumulator {
         self.encoder.tracks_unmatched_rows()
     }
 
-    pub(crate) fn suppresses_terminal_empty(&self) -> bool {
-        self.encoder.suppresses_terminal_empty()
-    }
-
     /// Create a selected-NFA-path validator for the output extent the path will
     /// later use.
     #[cfg(test)]
@@ -437,15 +407,6 @@ impl MatchAccumulator {
         )?;
         let facts = path.validated_facts(extent)?;
         let match_number = checked_match_number(match_id)?;
-        if facts.physical_bounds.is_none() {
-            return Ok(MatchEmissionProgress {
-                emits_match: false,
-                state: MatchEmissionState::Virtual {
-                    extent,
-                    match_number,
-                },
-            });
-        }
         let emits_match = facts.will_emit_physical_row;
         if emits_match {
             checked_match_count_successor(self.matches_emitted)?;
@@ -544,28 +505,7 @@ impl MatchAccumulator {
             pending_row,
         } = &mut progress.state
         else {
-            let MatchEmissionState::Virtual {
-                extent,
-                match_number,
-            } = &progress.state
-            else {
-                return internal_err!(
-                    "MATCH_RECOGNIZE completed match preparation resumed"
-                );
-            };
-            let empty_partition = extent.partition_start..extent.partition_end;
-            let prepared = self.prepare_empty_match(
-                *match_number,
-                extent.partition_end,
-                empty_partition.clone(),
-                completed,
-            )?;
-            if prepared.emitted {
-                self.finish_direct_summaries(&empty_partition, completed)?;
-            }
-            let prepared = self.finalize_match(prepared.emitted, emission, completed)?;
-            progress.state = MatchEmissionState::Done;
-            return Ok(Some(prepared));
+            return internal_err!("MATCH_RECOGNIZE completed match preparation resumed");
         };
         if let Some(row) = pending_row {
             let OutputFinalizerRuntime::DirectCounts {
@@ -676,6 +616,13 @@ impl MatchAccumulator {
                     }
                 }
                 OutputFinalizerRuntime::Rows => {
+                    self.output.maybe_flush_with_work(
+                        batches,
+                        global_offset,
+                        history,
+                        pending_output,
+                        completed,
+                    )?;
                     let output = &mut self.output;
                     let row_presence = &mut self.row_presence;
                     let track_presence = self.encoder.tracks_unmatched_rows();
@@ -796,7 +743,7 @@ impl MatchAccumulator {
             return Ok(None);
         }
         debug_assert!(self.encoder.supports_compact_output());
-        debug_assert!((partition.start..=partition.end).contains(&position));
+        debug_assert!((partition.start..partition.end).contains(&position));
         #[cfg(test)]
         self.fail_match_preparation_before_mutation()?;
         completed(1)?;
@@ -840,22 +787,15 @@ impl MatchAccumulator {
             return Ok(PreparedMatchEmission { emitted: false });
         };
         checked_match_count_successor(self.matches_emitted)?;
+        debug_assert!(matches!(self.finalizer, OutputFinalizerRuntime::Rows));
         let mut work = CoarseWorkBatch::new(completed);
-        match self.finalizer {
-            OutputFinalizerRuntime::DirectCounts { .. } => {
-                self.output.reserve_row(row)?;
-                self.output.begin_reserved_row(row);
-            }
-            OutputFinalizerRuntime::Rows => {
-                begin_encoded_row(
-                    &mut self.output,
-                    &mut self.row_presence,
-                    self.encoder.tracks_unmatched_rows(),
-                    row,
-                    &mut work,
-                )?;
-            }
-        }
+        begin_encoded_row(
+            &mut self.output,
+            &mut self.row_presence,
+            self.encoder.tracks_unmatched_rows(),
+            row,
+            &mut work,
+        )?;
         self.output.append_classifier_fields(None, &mut work)?;
         work.finish()?;
         Ok(PreparedMatchEmission { emitted: true })

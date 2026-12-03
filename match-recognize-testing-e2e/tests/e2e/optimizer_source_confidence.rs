@@ -798,11 +798,11 @@ async fn hive_ranges_survive_matching_without_a_grouping_exchange() -> TestResul
     .collect()
     .await?;
 
-    // Include an idle physical partition and visible terminal empty matches.
+    // Include an idle physical partition and nullable patterns without terminal empty matches.
     for (pattern, predicate, expected, expected_skew) in [
         ("A+", "id > 0", vec!["1 2", "2 2"], "0%"),
         ("A+", "part = 1", vec!["1 2"], "100%"),
-        ("A*", "id > 0", vec!["1 3", "2 3"], "0%"),
+        ("A*", "id > 0", vec!["1 2", "2 2"], "0%"),
         ("A+", "SUM(A.id) > 0", vec!["1 2", "2 2"], "0%"),
     ] {
         let query = format!(
@@ -819,11 +819,7 @@ async fn hive_ranges_survive_matching_without_a_grouping_exchange() -> TestResul
             if range.partition_count() == 2)
         );
         let text = displayable(plan.as_ref()).indent(false).to_string();
-        // For A*, input sorting establishes the empty-row key proof after
-        // distribution enforcement may already have added an exchange.
-        if pattern == "A+" {
-            assert!(!text.contains("RepartitionExec:"), "{text}");
-        }
+        assert!(!text.contains("RepartitionExec:"), "{text}");
         let metrics = matcher.metrics().unwrap();
         let skew = metrics
             .iter()
@@ -931,8 +927,8 @@ async fn distinct_input_keys_follow_matcher_row_expansion() -> TestResult<()> {
             "visible empty",
             "SHOW EMPTY MATCHES AFTER MATCH SKIP PAST LAST ROW PATTERN(A*)",
             "id",
-            false,
-            vec!["1 1 1", "2 1 2", "3 1 3", "NULL 2 NULL"],
+            true,
+            vec!["1 1 1", "2 1 2", "3 1 3"],
         ),
         (
             "omitted empty",
@@ -1054,15 +1050,13 @@ async fn composite_keys_follow_output_projection_and_virtual_rows() -> TestResul
                 vec!["1 1", "1 1", "2 1", "2 1"],
             ),
             (
-                "virtual rows retain only the partition key",
+                "nullable pattern preserves the complete key",
                 "b,a,mn",
                 "ALL ROWS PER MATCH SHOW EMPTY MATCHES",
                 "A*",
                 "true",
-                false,
-                vec![
-                    "10 1 1", "10 2 1", "20 1 1", "20 2 1", "NULL 1 2", "NULL 2 2",
-                ],
+                true,
+                vec!["10 1 1", "10 2 1", "20 1 1", "20 2 1"],
             ),
             (
                 "unmatched rows preserve the complete key",

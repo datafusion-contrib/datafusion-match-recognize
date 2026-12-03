@@ -32,16 +32,12 @@ pub(crate) fn expected_rows(case: &PrecedenceCase) -> Vec<String> {
             })
             .collect::<Vec<_>>();
         let truth = truth.iter().map(String::as_str).collect::<Vec<_>>();
-        for row in all_matches_with_policy(&case.pattern, &truth, EndPolicy::PartitionEnd)
+        for row in all_matches_with_policy(&case.pattern, &truth, EndPolicy::PhysicalRows)
         {
-            let seq = if row.row == rows.len() {
-                "NULL".to_string()
-            } else {
-                (row.row + 1).to_string()
-            };
             expected.push(format!(
-                "{} {seq} {} {}",
+                "{} {} {} {}",
                 partition + 1,
+                row.row + 1,
                 row.match_number,
                 row.classifier.as_deref().unwrap_or("NULL")
             ));

@@ -39,16 +39,6 @@ use super::{GatherIndex, ScratchReservation};
 /// across multiple batches. Keeps every `u32` view offset safely within `i32::MAX`.
 const MAX_VIEW_BLOCK_BYTES: usize = 128 * 1024 * 1024;
 
-/// Minimum excess buffer footprint before compact-copying out-of-line views
-/// instead of sharing existing backing buffers.
-pub(super) const VIEW_SHARE_THRESHOLD_BYTES: usize = 64 * 1024;
-
-/// Maximum deduplicated backing-buffer count eligible for a precomputed
-/// [`ByteViewColumnPlan::Shared`] plan under bounded-memory (`share_views = false`)
-/// gathering. Above this threshold, bounded gathering compacts into a single
-/// contiguous buffer instead of retaining wide buffer tables.
-pub(super) const MAX_SHARED_VIEW_BUFFERS: usize = 128;
-
 /// Cap on the flattened `(batch_idx, src_buf_idx) -> shared_buf_idx` remap
 /// table per column (~4 MiB) so pathological batch/buffer products stay bounded.
 const MAX_SHARED_REMAP_ENTRIES: usize = 1_048_576;
@@ -102,12 +92,12 @@ pub(crate) fn byte_view_plans_allocated_bytes(
     bytes
 }
 
+/// Compact when backing-buffer capacity exceeds 2x live out-of-line bytes.
+/// Matching Arrow's `BatchCoalescer` 2x threshold keeps sparse small batches
+/// from triggering `InProgressByteViewArray` buffer doubling downstream.
 #[inline]
 fn should_compact_byte_view(total_buf: usize, live: usize) -> bool {
-    total_buf
-        > live
-            .saturating_mul(2)
-            .saturating_add(VIEW_SHARE_THRESHOLD_BYTES)
+    total_buf > live.saturating_mul(2)
 }
 
 struct SharedPlanBuilder {
@@ -158,7 +148,48 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
     }
     let overflow =
         || DataFusionError::ResourcesExhausted("byte-view plan size overflow".into());
-    let per_buffer = 4 * (size_of::<((usize, usize), u32)>() + size_of::<usize>() + 2)
+    if !share_views {
+        // Under bounded memory, compact whenever live out-of-line bytes are at
+        // most half the deduplicated source buffer capacity, matching Arrow's
+        // BatchCoalescer 2x threshold (`should_compact_byte_view`).
+        let per_buffer = 2 * (size_of::<usize>() + 2);
+        let bytes = buffer_count
+            .max(4)
+            .checked_mul(per_buffer)
+            .ok_or_else(overflow)?;
+        memory.try_grow(bytes)?;
+        let mut seen_ptrs: HashSet<usize> = HashSet::with_capacity(buffer_count);
+        let mut total_unique_bytes = 0usize;
+        let mut scanned = 0usize;
+        for batch in batches {
+            scanned += 1;
+            if scanned >= quantum {
+                crate::stream::maybe_yield(budget, clock).await;
+                scanned = 0;
+            }
+            let view = batch
+                .column(col_idx)
+                .as_any()
+                .downcast_ref::<GenericByteViewArray<T>>()
+                .expect("validated byte-view array");
+            for b in view.data_buffers().iter() {
+                scanned += 1;
+                if scanned >= quantum {
+                    crate::stream::maybe_yield(budget, clock).await;
+                    scanned = 0;
+                }
+                if seen_ptrs.insert(b.as_ptr() as usize) {
+                    total_unique_bytes = total_unique_bytes.saturating_add(b.capacity());
+                }
+            }
+        }
+        return Ok(Some(ByteViewColumnPlan::Compact {
+            any_nulls,
+            copy_limit: total_unique_bytes / 2,
+        }));
+    }
+
+    let per_buffer = 4 * (size_of::<((usize, usize), u32)>() + 2)
         + 2 * size_of::<Buffer>()
         + size_of::<u32>();
     let bytes = buffer_count
@@ -173,16 +204,13 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
         .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
         .ok_or_else(overflow)?;
     memory.try_grow(bytes)?;
-    let mut seen_ptrs: HashSet<usize> =
-        HashSet::with_capacity(if share_views { 0 } else { buffer_count });
-    let mut total_unique_bytes = 0usize;
 
-    let mut shared = Some(SharedPlanBuilder {
+    let mut state = SharedPlanBuilder {
         array_buf_offsets: Vec::with_capacity(batches.len()),
         flat_remap: Vec::with_capacity(buffer_count),
         unique_buffers: Vec::with_capacity(buffer_count),
         buf_map: HashMap::with_capacity(buffer_count),
-    });
+    };
 
     let mut scanned = 0usize;
     for batch in batches {
@@ -196,64 +224,39 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
             .as_any()
             .downcast_ref::<GenericByteViewArray<T>>()
             .expect("validated byte-view array");
-        let data_buffers = view.data_buffers();
-        if let Some(state) = &mut shared {
-            state.array_buf_offsets.push(state.flat_remap.len());
-        }
-        for b in data_buffers.iter() {
+        state.array_buf_offsets.push(state.flat_remap.len());
+        for b in view.data_buffers().iter() {
             scanned += 1;
             if scanned >= quantum {
                 crate::stream::maybe_yield(budget, clock).await;
                 scanned = 0;
             }
-            if !share_views && seen_ptrs.insert(b.as_ptr() as usize) {
-                total_unique_bytes = total_unique_bytes.saturating_add(b.capacity());
-            }
-            if let Some(state) = &mut shared {
-                let key = (b.as_ptr() as usize, b.len());
-                let idx = match state.buf_map.entry(key) {
-                    Entry::Occupied(e) => *e.get(),
-                    Entry::Vacant(e) => {
-                        let exceeds_limit = if share_views {
-                            u32::try_from(state.unique_buffers.len())
-                                .ok()
-                                .filter(|&i| i != u32::MAX)
-                                .is_none()
-                        } else {
-                            state.unique_buffers.len() >= MAX_SHARED_VIEW_BUFFERS
-                        };
-                        if exceeds_limit {
-                            shared = None;
-                            continue;
-                        }
-                        let idx = state.unique_buffers.len() as u32;
-                        state.unique_buffers.push(b.clone());
-                        *e.insert(idx)
+            let key = (b.as_ptr() as usize, b.len());
+            let idx = match state.buf_map.entry(key) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    if u32::try_from(state.unique_buffers.len())
+                        .ok()
+                        .filter(|&i| i != u32::MAX)
+                        .is_none()
+                    {
+                        return Ok(None);
                     }
-                };
-                state.flat_remap.push(idx);
-                if !share_views && total_unique_bytes > VIEW_SHARE_THRESHOLD_BYTES {
-                    shared = None;
+                    let idx = state.unique_buffers.len() as u32;
+                    state.unique_buffers.push(b.clone());
+                    *e.insert(idx)
                 }
-            }
+            };
+            state.flat_remap.push(idx);
         }
     }
 
-    if let Some(state) = shared {
-        return Ok(Some(ByteViewColumnPlan::Shared {
-            any_nulls,
-            array_buf_offsets: state.array_buf_offsets,
-            flat_remap: state.flat_remap,
-            buffers: Arc::from(state.unique_buffers),
-        }));
-    }
-    if !share_views && total_unique_bytes > VIEW_SHARE_THRESHOLD_BYTES {
-        return Ok(Some(ByteViewColumnPlan::Compact {
-            any_nulls,
-            copy_limit: (total_unique_bytes - VIEW_SHARE_THRESHOLD_BYTES) / 2,
-        }));
-    }
-    Ok(None)
+    Ok(Some(ByteViewColumnPlan::Shared {
+        any_nulls,
+        array_buf_offsets: state.array_buf_offsets,
+        flat_remap: state.flat_remap,
+        buffers: Arc::from(state.unique_buffers),
+    }))
 }
 
 /// Inspect retained batches once before Pass 3 emission and build per-column
@@ -844,29 +847,13 @@ pub(super) fn gather_byte_views_tracked<T: ByteViewType>(
             }
         }
     }
-    if total_src_buf <= VIEW_SHARE_THRESHOLD_BYTES {
-        return Ok((
-            share_byte_views::<T>(&typed, indices, any_nulls, views)?,
-            true,
-        ));
-    }
-    let copy_limit = (total_src_buf - VIEW_SHARE_THRESHOLD_BYTES) / 2;
+    let copy_limit = total_src_buf / 2;
     compact_byte_views::<T>(&typed, indices, any_nulls, copy_limit, views)
 }
 
 /// Compact backing buffers of `Utf8View`/`BinaryView` arrays when `interleave` or
-/// `take` retains far more buffer bytes than the selected rows actually reference.
+/// `take` retains more than 2x the live out-of-line bytes referenced by the array.
 pub fn compact_byte_view_array(array: ArrayRef) -> ArrayRef {
-    fn view_live_bytes(views: &[u128]) -> usize {
-        let mut live = 0usize;
-        for &v in views {
-            let len = (v as u32) as usize;
-            if len > 12 {
-                live = live.saturating_add(len);
-            }
-        }
-        live
-    }
     fn compact<T: ByteViewType>(array: ArrayRef) -> ArrayRef {
         if let Some(view) = array.as_any().downcast_ref::<GenericByteViewArray<T>>()
             && !view.data_buffers().is_empty()
@@ -875,7 +862,7 @@ pub fn compact_byte_view_array(array: ArrayRef) -> ArrayRef {
                 .data_buffers()
                 .iter()
                 .fold(0usize, |acc, b| acc.saturating_add(b.capacity()));
-            let live = view_live_bytes(view.views());
+            let live = view.total_buffer_bytes_used();
             if should_compact_byte_view(total_buf, live) {
                 return Arc::new(view.gc());
             }

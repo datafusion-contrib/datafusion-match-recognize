@@ -58,7 +58,7 @@ fn source_spec() -> BoundMatchSpec {
     BoundMatchSpec {
         partition_by: vec![],
         order_by: vec![],
-        source_rows_per_match: RowsPerMatch::OneRow,
+        source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
         after_match_skip: AfterMatchSkip::PastLastRow,
         pattern: named_symbol("A"),
         symbols: vec!["A".to_string()],
@@ -1258,6 +1258,51 @@ fn programmatic_static_null_predicate_coerces_to_boolean_while_rejecting_non_boo
             .expect_err("non-Boolean non-Null static predicate must be rejected");
         assert!(error.to_string().contains(expected), "{error}");
     }
+    Ok(())
+}
+
+#[test]
+fn simplify_expressions_rewrites_demanded_static_defines() -> Result<()> {
+    use datafusion::logical_expr::Extension;
+    use datafusion::optimizer::simplify_expressions::SimplifyExpressions;
+    use datafusion::optimizer::{Optimizer, OptimizerContext};
+
+    let input = LogicalPlanBuilder::empty(false)
+        .project([lit("abc").alias("s")])?
+        .build()?;
+    let arrow_cast_expr =
+        datafusion::functions::core::arrow_cast().call(vec![lit("a"), lit("Utf8View")]);
+    let mut program = program_input();
+    program.symbols = vec![LogicalSymbolInput::demanded(
+        "A",
+        col("s").gt_eq(arrow_cast_expr),
+    )];
+    let node = prepared_node(input, program)?;
+    let optimizer = Optimizer::with_rules(vec![Arc::new(SimplifyExpressions::new())]);
+    let plan = LogicalPlan::Extension(Extension {
+        node: Arc::new(node),
+    });
+    let LogicalPlan::Extension(extension) =
+        optimizer.optimize(plan, &OptimizerContext::new(), |_, _| {})?
+    else {
+        panic!("expected MatchRecognize extension node");
+    };
+    let optimized = extension
+        .node
+        .as_any()
+        .downcast_ref::<MatchRecognize>()
+        .expect("expected MatchRecognize node");
+    let demanded = optimized.program().symbols()[0]
+        .demanded_expr()
+        .expect("demanded symbol remains demanded");
+    assert!(
+        !demanded
+            .clone()
+            .unalias()
+            .to_string()
+            .contains("arrow_cast"),
+        "SimplifyExpressions must simplify arrow_cast in demanded static defines: {demanded}"
+    );
     Ok(())
 }
 

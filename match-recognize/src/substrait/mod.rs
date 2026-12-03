@@ -139,6 +139,9 @@ pub const MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE: &str =
 /// Required-feature marker for compound navigation (`PREV`/`NEXT` wrapping `FIRST`/`LAST`).
 pub const MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE: &str =
     "match_recognize.compound_navigation_v1";
+/// Required-feature marker for `IS [NOT] DISTINCT FROM` in source expressions.
+pub const MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE: &str =
+    "match_recognize.distinct_from_v1";
 /// Required-feature marker for `MATCH_SEQUENCE_NUMBER` source expressions.
 pub const DATAFUSION_MATCH_SEQUENCE_NUMBER_FEATURE: &str =
     "match_recognize.datafusion_match_sequence_number";
@@ -167,9 +170,15 @@ fn has_reluctant_quantifier(pattern: &Pattern) -> bool {
     }
 }
 
-fn spec_navigation_features(spec: &BoundMatchSpec) -> Result<(bool, bool)> {
-    let mut has_logical_offset = false;
-    let mut has_compound_navigation = false;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpecExprFeatures {
+    has_logical_offset: bool,
+    has_compound_navigation: bool,
+    has_distinct_from: bool,
+}
+
+fn spec_expr_features(spec: &BoundMatchSpec) -> Result<SpecExprFeatures> {
+    let mut features = SpecExprFeatures::default();
     let mut stack: Vec<&BoundMatchExpr> = Vec::new();
     stack.extend(spec.partition_by.iter());
     stack.extend(spec.order_by.iter().map(|sort| &sort.expr));
@@ -180,12 +189,12 @@ fn spec_navigation_features(spec: &BoundMatchSpec) -> Result<(bool, bool)> {
         stack.extend(outputs.iter().map(|output| &output.expression));
     }
     while let Some(expr) = stack.pop() {
-        if let BoundMatchExpr::Navigation(nav) = expr {
-            match nav {
+        match expr {
+            BoundMatchExpr::Navigation(nav) => match nav {
                 MatchNavigation::First { offset, .. }
                 | MatchNavigation::Last { offset, .. } => {
                     if offset.is_some() {
-                        has_logical_offset = true;
+                        features.has_logical_offset = true;
                     }
                 }
                 MatchNavigation::Prev { expr: inner, .. }
@@ -196,12 +205,22 @@ fn spec_navigation_features(spec: &BoundMatchSpec) -> Result<(bool, bool)> {
                             MatchNavigation::First { .. } | MatchNavigation::Last { .. }
                         )
                     ) {
-                        has_compound_navigation = true;
+                        features.has_compound_navigation = true;
                     }
                 }
+            },
+            BoundMatchExpr::Binary {
+                op: Operator::IsDistinctFrom | Operator::IsNotDistinctFrom,
+                ..
+            } => {
+                features.has_distinct_from = true;
             }
+            _ => {}
         }
-        if has_logical_offset && has_compound_navigation {
+        if features.has_logical_offset
+            && features.has_compound_navigation
+            && features.has_distinct_from
+        {
             break;
         }
         expr.try_for_each_child(|child| {
@@ -209,7 +228,7 @@ fn spec_navigation_features(spec: &BoundMatchSpec) -> Result<(bool, bool)> {
             Ok(())
         })?;
     }
-    Ok((has_logical_offset, has_compound_navigation))
+    Ok(features)
 }
 
 pub use consumer::{

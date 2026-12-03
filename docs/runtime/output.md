@@ -100,8 +100,8 @@ next closed partition is already available in the retained input head. Ordinary
 rows and selected summaries can accumulate across those partitions up to their
 existing flush thresholds. With unmatched output, the matcher stages
 each partition's remaining unmatched rows before advancing to the next key.
-For a pattern that must consume input, `SKIP PAST LAST ROW` and zero output
-navigation offsets also let it emit each gap before the next winner. An ordered
+With `SKIP PAST LAST ROW` and zero output navigation offsets, the matcher emits
+each unmatched gap before the next winner in physical row order. An ordered
 child then retains its projected input ordering, including null placement. A
 final sort on the same partition and order keys can disappear.
 
@@ -137,27 +137,13 @@ evaluation (explicit `FINAL` modifiers are rejected during SQL parsing; see
 
 ## Output at the end of a partition
 
-The matcher exposes one virtual position after the final physical row of a
-nonempty logical partition. Named symbols cannot consume that position, but an
-end anchor (`$`) and a pattern that accepts without consuming a row can use it.
-
-Physical candidates consume from their own immutable start. A nonempty candidate
-can still evaluate `$` at this boundary after consuming the final physical row.
-In addition, the collection loop makes one separate zero-width attempt at the
-known logical partition end, even after a preceding successful match. The
-terminal attempt belongs to the logical partition—not to each physical head or
-candidate row—so partition and output state preserve its representative input
-and once-only attempt across head boundaries and yields. A nullable pattern can
-accept there with or without an end anchor. This differs from
-[Trino behavior](../sql/porting.md#compare-complete-results).
-
-An accepted path there has no physical starting row. Visible `ALL ROWS PER MATCH`
-output preserves only input columns named directly in `PARTITION BY`; other
-input values are null. The private selected-row stream and `ONE ROW PER MATCH`
-retain the fields needed to evaluate partition expressions, taking them from
-a representative row in the logical partition. Those internal dependencies
-preserve computed partition keys without exposing a physical row in the
-terminal marker or adding that row to the match.
+Match attempts begin only at physical input rows within each nonempty logical
+partition. The end anchor (`$`) succeeds at the boundary immediately after the
+final physical row for a consuming candidate that reaches that boundary. No
+separate rowless empty match is attempted after the final physical row, matching
+[Trino behavior](../sql/porting.md#compare-complete-results). Every emitted
+row—matched, empty, or unmatched—therefore carries values from its physical
+input row.
 
 ### Output filters and plan properties
 
@@ -169,40 +155,29 @@ filter when it rejects an entire kind of row:
   rows can have gaps).
 - `WHERE mn IS NOT NULL` on a `MATCH_NUMBER()` measure removes unmatched rows
   and keeps empty matches.
-- A null-rejecting filter on a non-key input column suppresses just the terminal
-  marker while preserving empty matches at physical positions.
 
 `EXPLAIN` shows these choices in `synthetic_filter`. A comparison such as
 `qty > 10` still keeps a filter on surviving rows, while an `IS NOT NULL` check
-can disappear once every surviving row satisfies it. Dictionary and run-end
-encoded columns can contain logical nulls even with a required input field; if a
-fused projection returns a dictionary column, it keeps its indexed projection to
-preserve Arrow IPC dictionary attributes. Fallible or volatile predicates retain
-ordinary evaluation.
+can disappear once every surviving row satisfies it. Fallible or volatile
+predicates retain ordinary evaluation.
 
 Physical plan properties follow the same output bindings:
 
-- **Equivalences and ordering:** When a virtual empty row can appear, input
-  ordering, constants, and column equivalences survive only for fields that the
-  row retains (other fields can become null). When the physical stream emits
-  navigation buffer rows for output `PREV`/`NEXT`, the matcher drops inherited
-  input orderings and the input `ORDER BY` suffix while keeping
-  match-number/sequence ordering for navigation; native direct summaries
-  suppress those buffer rows and therefore retain inherited input ordering
-  under `PAST LAST ROW` (for all projected fields when no virtual empty rows
-  can appear, and for retained partition-key fields otherwise, subject to
-  partition-order preservation). With `ALL ROWS PER MATCH`, no navigation
-  buffer rows, and matched rows only, physical rows within each match follow
-  `ORDER BY`, so ordered partition keys can be advertised followed by match
-  number and projected order columns.
-- **Uniqueness:** Input uniqueness constraints survive projection only when the
-  skip mode is `PAST LAST ROW`, no virtual empty rows can be emitted, and the
-  physical stream emits no navigation buffer rows. Native direct summaries
-  suppress navigation buffer rows even with nonzero output `PREV`/`NEXT`
-  offsets, so they retain input uniqueness under `PAST LAST ROW` when no
-  virtual empty rows can be emitted. `OMIT EMPTY MATCHES` adds no virtual row
-  so passthrough value equivalences remain valid, while uniqueness and ordering
-  still require the conditions above.
+- **Equivalences and ordering:** Because every output row comes from a physical
+  input row, input constants, column equivalences, and partitioning survive
+  projection for all passthrough columns, including on nullable patterns. When
+  the physical stream emits navigation buffer rows for output `PREV`/`NEXT`,
+  the matcher drops inherited input orderings and the input `ORDER BY` suffix
+  while keeping match-number/sequence ordering for navigation; native direct
+  summaries suppress those buffer rows and therefore retain inherited input
+  ordering under `PAST LAST ROW` (subject to partition-order preservation).
+  With `ALL ROWS PER MATCH`, no navigation buffer rows, and matched rows only,
+  physical rows within each match follow `ORDER BY`, so ordered partition keys
+  can be advertised followed by match number and projected order columns.
+- **Uniqueness:** Input uniqueness constraints survive projection whenever the
+  skip mode is `PAST LAST ROW` and the physical stream emits no navigation
+  buffer rows (including when native direct summaries suppress those buffer
+  rows).
 
 <a id="one-row-summary-admission"></a>
 <a id="summary-finalizers"></a>

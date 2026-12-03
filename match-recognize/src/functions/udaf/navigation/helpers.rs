@@ -32,10 +32,10 @@ use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion_hash_grouped_order::gather::interleave_compact;
 
-use crate::execution::storage::retype_gather_data;
+use crate::execution::storage::{canonical_interleave_type, retype_gather_data};
 use crate::functions::navigation_common::{
     LogicalAnchor, NavigationKind, extract_bool_from_exprs,
-    extract_logical_offset_from_exprs,
+    extract_logical_offset_from_exprs, nullable_navigation_data_type,
 };
 pub(crate) use crate::functions::navigation_common::{
     extract_default_from_exprs, extract_offset_from_exprs,
@@ -99,8 +99,11 @@ pub(crate) fn normalize_state_history_array(
     if array.data_type() == target {
         return Ok(Arc::clone(array));
     }
-    let error = match cast(array, target) {
-        // Arrow rebuilds run-end fields with canonical names and metadata.
+    // Arrow's cast rebuilds REE children with canonical field names and
+    // metadata, so container casts (such as Struct<REE>) must cast to the
+    // canonical REE target before restoring declared child fields.
+    let canonical_target = canonical_interleave_type(target)?;
+    let error = match cast(array, &canonical_target) {
         Ok(array) => {
             return Ok(make_array(retype_gather_data(
                 array.to_data(),
@@ -110,7 +113,11 @@ pub(crate) fn normalize_state_history_array(
         }
         Err(error) => error,
     };
-    if state_history_data_type(array.data_type()) != state_history_data_type(target) {
+    let source_history = state_history_data_type(array.data_type());
+    let target_history = state_history_data_type(target);
+    if source_history != target_history
+        && nullable_navigation_data_type(&source_history) != target_history
+    {
         return Err(error.into());
     }
     if array.is_empty() {
@@ -870,5 +877,64 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn normalize_state_history_widens_non_nullable_ree_in_nested_dict_and_union() {
+        use datafusion::arrow::array::{
+            DictionaryArray, Int8Array, Int16Array, Int32Array, RunArray, UnionArray,
+        };
+        use datafusion::arrow::datatypes::{
+            Field, Int8Type, Int16Type, Int32Type, UnionFields,
+        };
+
+        // 1. Dictionary(Int8, Dictionary(Int16, REE(Int32, Int32 non-null))) -> widened nullable REE.
+        let run_ends = Int32Array::from(vec![1, 2]);
+        let run_vals = Int32Array::from(vec![10, 20]);
+        let ree: ArrayRef = Arc::new(
+            RunArray::<Int32Type>::try_new(&run_ends, &run_vals).expect("valid REE"),
+        );
+        let inner_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int16Type>::try_new(
+                Int16Array::from(vec![0, 1]),
+                Arc::clone(&ree),
+            )
+            .expect("valid inner dict"),
+        );
+        let outer_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![0, 1]),
+                Arc::clone(&inner_dict),
+            )
+            .expect("valid outer dict"),
+        );
+        let target_dict = nullable_navigation_data_type(outer_dict.data_type());
+        let normalized = normalize_state_history_array(&outer_dict, &target_dict)
+            .expect("nested dict with non-nullable REE should widen");
+        assert_eq!(normalized.data_type(), &target_dict);
+        assert_eq!(normalized.len(), 2);
+
+        // 2. Union<0: REE(Int32, Int32 non-null)> -> state_history(nullable_navigation_data_type).
+        let union_fields = UnionFields::try_new(
+            vec![0_i8],
+            vec![Field::new("r", ree.data_type().clone(), true)],
+        )
+        .expect("valid union fields");
+        let union_arr: ArrayRef = Arc::new(
+            UnionArray::try_new(
+                union_fields,
+                vec![0_i8, 0_i8].into(),
+                None,
+                vec![Arc::clone(&ree)],
+            )
+            .expect("valid union"),
+        );
+        let target_union = state_history_data_type(&nullable_navigation_data_type(
+            union_arr.data_type(),
+        ));
+        let normalized = normalize_state_history_array(&union_arr, &target_union)
+            .expect("union with non-nullable REE should widen");
+        assert_eq!(normalized.data_type(), &target_union);
+        assert_eq!(normalized.len(), 2);
     }
 }

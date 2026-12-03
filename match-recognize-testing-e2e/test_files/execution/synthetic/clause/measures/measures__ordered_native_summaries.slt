@@ -93,4 +93,3 @@ SELECT m, first_i, last_i, n FROM src MATCH_RECOGNIZE (
 ORDER BY m;
 ----
 1 1 2 2
-2 NULL NULL 0

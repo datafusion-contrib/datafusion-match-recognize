@@ -79,7 +79,6 @@ ORDER BY match_no, seq_no, ord;
 1 7 B NULL 3 1
 1 8 B NULL 4 1
 1 9 A NULL 5 1
-1 NULL NULL NULL 6 1
 
 # CASE_ID: EXS-SKIP-018
 # Additional variant 18: ONE ROW PER MATCH + TO NEXT ROW over A B+.
@@ -153,7 +152,6 @@ ORDER BY match_no, seq_no, ord;
 1 8 B B 7 2
 1 8 B NULL 8 1
 1 9 A NULL 9 1
-1 NULL NULL NULL 10 1
 
 # CASE_ID: EXS-SKIP-020
 # Additional variant 20: ALL ROWS OMIT EMPTY + TO NEXT ROW over (A B+)?.
@@ -288,7 +286,6 @@ ORDER BY match_no, seq_no, ord;
 1 7 B NULL 7 1
 1 8 B NULL 8 1
 1 9 A NULL 9 1
-1 NULL NULL NULL 10 1
 
 # CASE_ID: EXS-SKIP-023
 # Additional variant 23: ONE ROW PER MATCH + TO FIRST B over A{1,2} B+.
@@ -362,7 +359,6 @@ ORDER BY match_no, seq_no, ord;
 1 8 B B 5 2
 1 8 B NULL 6 1
 1 9 A NULL 7 1
-1 NULL NULL NULL 8 1
 
 # CASE_ID: EXS-SKIP-025
 # Additional variant 25: ALL ROWS OMIT EMPTY + TO FIRST B over (A{1,2} B+)?.

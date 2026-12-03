@@ -57,8 +57,6 @@ pub use coordinates::{
     AbsoluteRow, PhysicalEndExclusive, PhysicalExtent, PhysicalRowCount,
 };
 pub use ids::{AggregateId, PositionOffset, SymbolId};
-#[cfg(feature = "substrait")]
-pub use metadata::classifier_bits_arrow_fields;
 pub use metadata::{
     MAX_VALID_MATCH_SEQUENCE_NUMBER, MIN_VALID_MATCH_SEQUENCE_NUMBER,
     MatchMetadataColumn, StaticPredicateKind, classifier_bits_col_name,

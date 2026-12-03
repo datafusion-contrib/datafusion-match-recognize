@@ -254,7 +254,6 @@ impl<M: Borrow<PatternMatcher> + BorrowMut<PatternMatcher>> CollectionTestDriver
         let schema = batch.schema();
         let compiled = matcher.borrow().automaton_arc();
         let accumulator = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&schema),
             Arc::clone(&compiled),
             flush_threshold,
             output.try_build(schema.as_ref(), compiled.as_ref())?,

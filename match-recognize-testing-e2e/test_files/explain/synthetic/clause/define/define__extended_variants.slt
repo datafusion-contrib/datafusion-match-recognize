@@ -74,8 +74,8 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 ----
 logical_plan
-01)Sort: synthetic_define_ext.part ASC NULLS LAST, match_no ASC NULLS LAST
-02)--Projection: synthetic_define_ext.part, __mr_match_number AS match_no
+01)Sort: part ASC NULLS LAST, match_no ASC NULLS LAST
+02)--Projection: synthetic_define_ext.part AS part, __mr_match_number AS match_no
 03)----MatchRecognize: partition_by=[synthetic_define_ext.part] order_by=[synthetic_define_ext.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_define_ext.kind = Utf8("A"), C: synthetic_define_ext.kind = Utf8("C")] incremental_defines=[B: synthetic_define_ext.kind != Utf8View("B") OR __mr_managed_agg_0 > CAST(__mr_managed_agg_1 AS Int64) + Int64(500)] managed_aggregates=[__mr_managed_agg_0: sum(CAST(synthetic_define_ext.price AS Int64)), __mr_managed_agg_1: first_value(synthetic_define_ext.price)] output={passthrough_columns=[synthetic_define_ext.part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
 04)------Projection: synthetic_define_ext.part, synthetic_define_ext.ord, synthetic_define_ext.kind, synthetic_define_ext.price, Int64(NULL) AS __mr_managed_agg_0, Int32(NULL) AS __mr_managed_agg_1, synthetic_define_ext.kind = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_define_ext.kind = Utf8View("C") IS TRUE AS __mr_symbol_c
 05)--------TableScan: synthetic_define_ext projection=[part, ord, kind, price]
@@ -108,8 +108,8 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 ----
 logical_plan
-01)Sort: synthetic_define_ext.part ASC NULLS LAST, match_no ASC NULLS LAST
-02)--Projection: synthetic_define_ext.part, __mr_match_number AS match_no
+01)Sort: part ASC NULLS LAST, match_no ASC NULLS LAST
+02)--Projection: synthetic_define_ext.part AS part, __mr_match_number AS match_no
 03)----MatchRecognize: partition_by=[synthetic_define_ext.part] order_by=[synthetic_define_ext.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_define_ext.kind = Utf8("A"), C: synthetic_define_ext.kind = Utf8("C")] incremental_defines=[B: synthetic_define_ext.kind != Utf8View("B") AND __mr_managed_agg_0 > CAST(__mr_managed_agg_1 AS Int64) + Int64(500)] managed_aggregates=[__mr_managed_agg_0: sum(CAST(synthetic_define_ext.price AS Int64)), __mr_managed_agg_1: first_value(synthetic_define_ext.price)] output={passthrough_columns=[synthetic_define_ext.part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
 04)------Projection: synthetic_define_ext.part, synthetic_define_ext.ord, synthetic_define_ext.kind, synthetic_define_ext.price, Int64(NULL) AS __mr_managed_agg_0, Int32(NULL) AS __mr_managed_agg_1, synthetic_define_ext.kind = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_define_ext.kind = Utf8View("C") IS TRUE AS __mr_symbol_c
 05)--------TableScan: synthetic_define_ext projection=[part, ord, kind, price]

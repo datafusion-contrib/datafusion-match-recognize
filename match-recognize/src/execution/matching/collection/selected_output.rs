@@ -20,7 +20,7 @@ use super::*;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::matching::ResolvedAfterMatchSkip;
 use crate::execution::matching::path::{
-    PathStep, SelectedStepSources, SelectedSteps, Sym, is_compact_path_node,
+    PathStep, SelectedStepSources, SelectedSteps, is_compact_path_node,
 };
 use crate::execution::matching::row_loop::lane_scan::LaneSelectedRuns;
 use crate::execution::storage::accumulator::{
@@ -122,11 +122,6 @@ impl SelectedOutputTransaction {
             SelectedOutputPhase::Encode(encoding) => encoding.input.start(),
         };
         let start = absolute_row_to_usize(start, "selected output retention floor")?;
-        let lookbehind = if start == self.scope.partition.end {
-            lookbehind.max(1)
-        } else {
-            lookbehind
-        };
         Ok(start
             .saturating_sub(lookbehind)
             .max(self.scope.partition.start))
@@ -134,20 +129,6 @@ impl SelectedOutputTransaction {
 }
 
 impl MatchAwareCandidates<'_, '_> {
-    pub(super) fn emit_virtual_end_output(&mut self) -> Result<Option<NextMatchCursor>> {
-        let row = absolute_row_from_usize(self.read_end_row, "virtual-end match")?;
-        self.prepare_selected_output(SelectedPathFill::new(
-            SelectedSteps::empty(PathStep {
-                row,
-                sym: Sym::Empty,
-                excluded: false,
-            }),
-            row,
-            row,
-            row,
-        ))
-    }
-
     fn take_yield_if_due(&mut self) -> bool {
         self.scan_ctx
             .scan_state

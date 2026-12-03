@@ -45,6 +45,7 @@ WITH events(ord, x, flag) AS (
 SELECT COUNT(*) FROM events
 MATCH_RECOGNIZE (
     ORDER BY ord
+    MEASURES 1 AS unused
     PATTERN (A (B C D | X C E))
     DEFINE A AS ord = 1,
         B AS ord = 2 AND flag <> 8,
@@ -198,6 +199,7 @@ WITH events(ord, x, flag) AS (
 )
 SELECT COUNT(*) FROM events MATCH_RECOGNIZE (
     ORDER BY ord
+    MEASURES 1 AS unused
     PATTERN ({pattern})
     DEFINE A AS ord = 1, B AS ord = 2 AND flag <> 8, X AS ord = 2 AND flag <> 9,
         {definitions}
@@ -876,7 +878,7 @@ async fn demanded_static_defines_preserve_short_tails_and_wide_domains() -> Test
                 format!(
                     "WITH t(ord, v) AS (VALUES {values})
                  SELECT COUNT(*) FROM t MATCH_RECOGNIZE (
-                    ORDER BY ord ONE ROW PER MATCH PATTERN (Z Y{alternatives})
+                    ORDER BY ord MEASURES 1 AS unused ONE ROW PER MATCH PATTERN (Z Y{alternatives})
                     DEFINE Z AS {predicate}, Y AS v > 100{definitions})"
                 )
             };

@@ -62,9 +62,8 @@ use crate::execution::matching::program::contracts::{
     AggregateProgram, SymbolProgramTable,
 };
 use crate::execution::matching::{
-    ExecutableMatchProgram, OutputPartitionBindings, PatternMatcher,
-    ResolvedAfterMatchSkip, RowOutputHarness, build_test_task_context,
-    seal_test_executable, test_executable_input,
+    ExecutableMatchProgram, PatternMatcher, ResolvedAfterMatchSkip, RowOutputHarness,
+    build_test_task_context, seal_test_executable, test_executable_input,
     test_symbol_programs_with_vm_for_automaton,
 };
 use crate::execution::metrics::PatternMetrics;
@@ -780,7 +779,7 @@ type GatedStream = (
 )]
 pub(super) fn gated_test_stream(
     buffer: PartitionedBuffer,
-    keys: &[PhysicalSortExpr],
+    _keys: &[PhysicalSortExpr],
     matcher: PatternMatcher,
     program: &ExecutableMatchProgram,
     task_context: Arc<TaskContext>,
@@ -791,11 +790,6 @@ pub(super) fn gated_test_stream(
 ) -> Result<GatedStream> {
     let schema = buffer.schema();
     let input_batch_size = task_context.session_config().batch_size();
-    let bindings = OutputPartitionBindings::try_new(
-        &schema,
-        program.output_plan(),
-        keys.iter().map(|key| key.expr.clone()),
-    )?;
     let memory = datafusion::execution::memory_pool::MemoryConsumer::new("test matcher")
         .register(&task_context.runtime_env().memory_pool);
     let mut engine = AwareEngine::try_new(
@@ -805,7 +799,6 @@ pub(super) fn gated_test_stream(
         task_context,
         0,
         metrics.clone(),
-        bindings,
         flush_threshold,
         slice.clone(),
         1,

@@ -66,7 +66,7 @@ CTE that defines the input when it must remove rows before matching.
 | `PARTITION BY` | Optional. One or more expressions create independent match partitions. Without it, the complete input is one partition. |
 | `ORDER BY` | Optional. Omitted direction is `ASC`; omitted null placement is `NULLS LAST`, including for `DESC`. Omitted or tied keys leave relative order unspecified. |
 | `MEASURES` | Optional. Every measure needs an identifier alias; `AS` is optional. Aliases are unique by ASCII case-insensitive comparison. |
-| `ONE ROW PER MATCH` | Default output mode. It returns partition expressions followed by measures. |
+| `ONE ROW PER MATCH` | Default output mode. It returns partition expressions followed by measures. When output columns are derived automatically, at least one `PARTITION BY` expression or `MEASURES` item is required. |
 | `ALL ROWS PER MATCH` | Returns partition and ordering input columns, then measures, then remaining input columns. Repeated input columns appear once. |
 | `AFTER MATCH SKIP PAST LAST ROW` | Default skip mode. A non-empty match resumes after its final row. |
 | `AFTER MATCH SKIP TO NEXT ROW` | A non-empty match resumes one row after its first row, permitting overlap. |
@@ -77,8 +77,12 @@ The bare spelling `AFTER MATCH SKIP TO <symbol>` does not parse. Write
 
 Input column names, input qualifiers, and pattern symbols beginning with the
 ASCII case-insensitive prefix `__mr_` are reserved. Alias the input column or
-choose another symbol. A pattern symbol also cannot have the same
-ASCII case-insensitive name as an input table qualifier.
+choose another symbol. A pattern symbol may share the input table qualifier
+name: `PARTITION BY` and `ORDER BY` bind qualifiers to the input table, while
+`DEFINE` and `MEASURES` bind qualifiers to pattern variables. `MATCH_RECOGNIZE`
+strips the input table qualifier from output columns when bare output column
+names are unique (an outer query qualifies output columns using an alias on the
+`MATCH_RECOGNIZE` table factor, if provided).
 An unquoted pattern symbol cannot contain `$`: write `B $` for a symbol
 followed by the end anchor. A quoted name such as `"B$"` is an ordinary symbol.
 
@@ -110,24 +114,14 @@ scalar functions evaluate normally (so `COALESCE(id, 99)` returns `99`).
 `PREV` and `NEXT` return null even with a supplied default; defaults still
 apply to missing targets in non-empty matches.
 
-### Terminal empty match
+### End anchor and empty input
 
-The end anchor `$` denotes the single position after a partition's final input
-row. Matching considers this position once per nonempty logical partition,
-after its end is known. A nullable pattern can select an empty match there,
-with or without `$`, including after a preceding non-empty match. Trino 484
-does not select this terminal empty match; see the
-[porting guidance](porting.md#compare-complete-results).
-
-At this rowless position, `ONE ROW PER MATCH` preserves partition-expression
-values and `ALL ROWS PER MATCH` preserves input columns named directly in
-`PARTITION BY` (all other input values are null, including columns used only
-inside a partition expression). Measures keep the empty-match results above.
-`ONE ROW PER MATCH` and `SHOW EMPTY MATCHES` emit the match, while
-`OMIT EMPTY MATCHES` suppresses its row. With `WITH UNMATCHED ROWS`, an input
-row is unmatched only if no non-empty match consumes it and no empty match
-starts there; the result also includes the terminal empty marker. Use an outer
-`ORDER BY` to place the marker relative to physical rows.
+The end anchor `$` denotes the boundary immediately after a partition's final
+physical input row. Matching attempts start only at physical input rows: a
+consuming match that reaches the final physical row can satisfy a trailing `$`,
+but no empty match is attempted after the final physical row (matching Trino,
+DuckDB, and Oracle). Every emitted row—matched, empty, or unmatched—therefore
+originates from a physical input row.
 
 An empty input creates no logical partition and no candidate position, so it
 produces no match, marker, or unmatched row even for a nullable pattern.
@@ -137,8 +131,8 @@ produces no match, marker, or unmatched row even for a nullable pattern.
 | Feature | Support and restrictions |
 | --- | --- |
 | Concatenation, grouping, alternation | Supported. Alternatives have written left-to-right priority. |
-| Greedy quantifiers | `*`, `+`, `?`, `{n}`, `{n,}`, `{,m}`, and `{n,m}`. Prefer another repetition when both continuing and leaving can succeed. A bounded minimum cannot exceed its maximum. |
-| Reluctant quantifiers | Append `?` to any greedy form: `*?`, `+?`, `??`, `{n}?`, `{n,}?`, `{,m}?`, and `{n,m}?`. Prefer leaving the repetition when the rest of the pattern can succeed. Bounds still apply. |
+| Greedy quantifiers | `*`, `+`, `?`, `{n}`, `{n,}`, `{,m}`, and `{n,m}`. Prefer another repetition when both continuing and leaving can succeed. Bounded upper limits must be at least `1` (zero upper-bound forms such as `{0}`, `{0,0}`, and `{,0}` are rejected), and a bounded minimum cannot exceed its maximum. |
+| Reluctant quantifiers | Append `?` to any greedy form: `*?`, `+?`, `??`, `{n}?`, `{n,}?`, `{,m}?`, and `{n,m}?`. Prefer leaving the repetition when the rest of the pattern can succeed. The same positive upper-bound and min-le-max rules apply. |
 | Partition anchors | `^` and `$` represent the start and end positions of a partition. |
 | Exclusion | Limited to one named symbol, such as `{- A -}`. After another pattern element, parenthesize it: `A ({- B -}) C`. Anchors and compound subpatterns cannot be excluded. |
 | `PERMUTE` | Limited to named-symbol arguments. The default deduplicated branch limit is 5,040: seven distinct arguments fit; eight expand to 40,320 and are rejected. |
@@ -269,10 +263,10 @@ function retain separate evaluations in `DEFINE` and `MEASURES`.
 | `MATCH_NUMBER()` | No arguments. Match numbering starts at `1` in each partition. |
 | `MATCH_SEQUENCE_NUMBER()` | Project extension. No arguments. Numbers rows from `1` within a match. |
 | `EXCLUDED()` | Project extension. No arguments. Excluded rows are removed before row-level output, so emitted rows observe `FALSE`. A one-row aggregate measure can count `TRUE` before final exclusion filtering. |
-| `PREV(expr [, offset [, default]])`, `NEXT(...)` | One to three arguments. An omitted or null offset means `1`; otherwise it must be a non-negative integer literal no greater than `(2^62) - 1`. The omitted default is null. A supplied default must simplify to a constant literal, is coerced to the value type, and cannot depend on an input row or pattern variable. `expr` may also directly be `FIRST(...)` or `LAST(...)` for compound navigation. |
-| `FIRST(expr [, offset])`, `LAST(expr [, offset])` | One or two arguments. An omitted offset means `0`; otherwise it must simplify to a non-null, non-negative exact numeric constant with scale `0` (integer or scale-0 decimal) no greater than `(2^62) - 1`. Unqualified and single-symbol-qualified expressions are supported. |
+| `PREV(expr [, offset [, default]])`, `NEXT(...)` | One to three arguments. An omitted offset means `1`; `NULL` offsets are rejected; otherwise it must be a non-negative integer literal no greater than `(2^62) - 1`. The omitted default is null. A supplied default must simplify to a constant literal, is coerced to the value type, and cannot depend on an input row or pattern variable. `expr` must reference at least one input column or row-level metadata (`CLASSIFIER()`, `MATCH_SEQUENCE_NUMBER()`, `EXCLUDED()`), and may directly be `FIRST(...)` or `LAST(...)` for compound navigation. |
+| `FIRST(expr [, offset])`, `LAST(expr [, offset])` | One or two arguments. An omitted offset means `0`; otherwise it must simplify to a non-null, non-negative exact numeric constant with scale `0` (integer or scale-0 decimal) no greater than `(2^62) - 1`. `expr` must reference at least one input column or row-level metadata (`CLASSIFIER()`, `MATCH_SEQUENCE_NUMBER()`, `EXCLUDED()`). Unqualified and single-symbol-qualified expressions are supported. |
 | Registered DataFusion aggregates | Supported in `MEASURES` and `DEFINE`, subject to argument and type rules. Coverage includes count, sum, average, extrema, bitwise and Boolean aggregates, variance and standard deviation, covariance and correlation, and regression families. |
-| Aggregate modifiers | `DISTINCT`, `FILTER (WHERE ...)`, and aggregate `ORDER BY` are supported, subject to the aggregate's rules and single-symbol scope. |
+| Aggregate modifiers | `DISTINCT` and `FILTER (WHERE ...)` are supported, subject to the aggregate's rules and single-symbol scope. Aggregate `ORDER BY` is supported in `DEFINE` and `ONE ROW PER MATCH` `MEASURES` (not `ALL ROWS PER MATCH` `MEASURES`) and cannot contain pattern-qualified references. |
 | Wildcards | `COUNT(*)` and `COUNT(<symbol>.*)` are supported. No other aggregate accepts a wildcard, and `COUNT(DISTINCT <symbol>.*)` is rejected. |
 | Symbol scope | One aggregate or navigation call may refer to at most one pattern symbol. Navigation calls also reject mixing unqualified row references (input columns or `CLASSIFIER()`) with a symbol-qualified reference. |
 | DataFusion window functions | Registered window functions and aggregate `OVER` forms are supported in `DEFINE`, including explicit frames. They are rejected in `MEASURES`; named windows are not supported in `DEFINE`. |

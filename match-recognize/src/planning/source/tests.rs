@@ -1013,17 +1013,53 @@ fn rejects_ambiguous_unqualified_source_columns() -> Result<()> {
 }
 
 #[test]
-fn rejects_pattern_symbol_input_qualifier_collision() {
+fn allows_pattern_symbol_matching_input_table_qualifier() -> Result<()> {
     let schema = qualified_schema("A", &["price"]);
-    let err = canonicalize_default(
+    let canonical = canonicalize_default(
         &schema,
         base_spec(BoundMatchExpr::InputColumn(Column::from_name("price"))),
-    )
-    .expect_err("pattern symbol should not collide with table qualifier");
+    )?;
+    assert_eq!(canonical.as_spec().symbols, vec!["A"]);
+    Ok(())
+}
 
+#[test]
+fn rejects_zero_upper_bound_quantifiers_and_zero_column_one_row_output() {
+    use crate::core::RepetitionQuantifier as Q;
+
+    let schema = qualified_schema("t", &["price"]);
+    for bad_q in [
+        Q::Exactly(0),
+        Q::AtMost(0),
+        Q::Range(0, 0),
+        Q::ExactlyReluctant(0),
+        Q::AtMostReluctant(0),
+        Q::RangeReluctant(0, 0),
+    ] {
+        let mut spec = base_spec(BoundMatchExpr::InputColumn(Column::from_name("price")));
+        spec.pattern = Pattern::Repetition(
+            Box::new(Pattern::Symbol(Symbol::Named("A".to_string()))),
+            bad_q.clone(),
+        );
+        let error = canonicalize_default(&schema, spec)
+            .expect_err("zero upper-bound quantifier must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("quantifier upper bound must be greater than zero"),
+            "{bad_q:?}: {error}"
+        );
+    }
+
+    let mut zero_col = base_spec(BoundMatchExpr::InputColumn(Column::from_name("price")));
+    zero_col.measures.clear();
+    let error = canonicalize_default(&schema, zero_col)
+        .expect_err("ONE ROW PER MATCH without PARTITION BY or MEASURES must fail");
     assert!(
-        err.to_string()
-            .contains("ambiguous with an input qualifier")
+        error
+            .to_string()
+            .contains("ONE ROW PER MATCH requires at least one PARTITION BY or MEASURES"),
+        "{error}"
     );
 }
 
@@ -1308,18 +1344,57 @@ fn rejects_row_pattern_constructs_in_partition_by() {
 }
 
 #[test]
-fn rejects_mr_navigation_aliases_as_scalar_functions() {
+fn rejects_mr_reserved_names_as_scalar_functions_and_allows_custom_mr_prefixed_udfs() {
     let schema = qualified_schema("t", &["price"]);
-    let err = canonicalize_default(
-        &schema,
-        base_spec(BoundMatchExpr::ScalarFunction {
-            name: "mr_prev".to_string(),
-            args: vec![BoundMatchExpr::InputColumn(Column::from_name("price"))],
-        }),
-    )
-    .expect_err("MR navigation alias should use structured expression");
+    for name in [
+        "prev",
+        "next",
+        "first",
+        "last",
+        "classifier",
+        "match_number",
+    ] {
+        let err = canonicalize_default(
+            &schema,
+            base_spec(BoundMatchExpr::ScalarFunction {
+                name: name.to_string(),
+                args: vec![BoundMatchExpr::InputColumn(Column::from_name("price"))],
+            }),
+        )
+        .expect_err("reserved MR function should use structured expression");
 
-    assert!(err.to_string().contains("structured source expression"));
+        assert!(
+            err.to_string().contains("structured source expression"),
+            "{name}: {err}"
+        );
+    }
+    // Only `__mr_*` is reserved internally; ordinary custom functions named
+    // `mr_first`/`mr_last`/`mr_prev`/`mr_next` are allowed.
+    for name in ["mr_first", "mr_last", "mr_prev", "mr_next"] {
+        canonicalize_default(
+            &schema,
+            base_spec(BoundMatchExpr::ScalarFunction {
+                name: name.to_string(),
+                args: vec![BoundMatchExpr::InputColumn(Column::from_name("price"))],
+            }),
+        )
+        .unwrap_or_else(|err| {
+            panic!("custom scalar UDF '{name}' should be allowed: {err}")
+        });
+        canonicalize_default(
+            &schema,
+            base_spec(BoundMatchExpr::Aggregate(MatchAggregateCall {
+                name: name.to_string(),
+                args: vec![BoundMatchExpr::InputColumn(Column::from_name("price"))],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                null_treatment: None,
+                wildcard_symbol: None,
+            })),
+        )
+        .unwrap_or_else(|err| panic!("custom UDAF '{name}' should be allowed: {err}"));
+    }
 }
 
 #[test]
@@ -1330,10 +1405,6 @@ fn rejects_mr_reserved_names_as_aggregates() {
         "next",
         "first",
         "last",
-        "mr_prev",
-        "mr_next",
-        "mr_first",
-        "mr_last",
         "classifier",
         "match_number",
     ] {

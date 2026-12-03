@@ -443,10 +443,10 @@ fn structured_expression_export_is_rejected() {
         (
             BoundMatchExpr::Binary {
                 left: Box::new(text.clone()),
-                op: datafusion::logical_expr::Operator::IsDistinctFrom,
+                op: datafusion::logical_expr::Operator::BitwiseAnd,
                 right: Box::new(text),
             },
-            "binary operator IsDistinctFrom",
+            "binary operator BitwiseAnd",
         ),
     ] {
         let error =

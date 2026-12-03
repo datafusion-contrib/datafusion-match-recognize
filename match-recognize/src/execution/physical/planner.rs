@@ -146,11 +146,7 @@ impl ExtensionPlanner for MatchRecognizeExtensionPlanner {
             .map(Some);
         }
         if let Some(matcher) = node.as_any().downcast_ref::<MatchRecognize>()
-            && let Some(grouped) = matcher.grouped_output_plan_with(|rows| {
-                Ok(LogicalPlan::Extension(Extension {
-                    node: Arc::new(rows),
-                }))
-            })?
+            && let Some(grouped) = matcher.grouped_output_plan()?
         {
             return plan_grouped_output(
                 planner,
@@ -172,7 +168,7 @@ impl ExtensionPlanner for MatchRecognizeExtensionPlanner {
 }
 
 /// Directly plan the fallback `Projection(Aggregate(Projection*(rows)))`
-/// subtree emitted by [`MatchRecognize::grouped_output_plan_with`] without
+/// subtree emitted by [`MatchRecognize::grouped_output_plan`] without
 /// invoking `PhysicalPlanner::create_physical_plan` recursively.
 ///
 /// Running a nested `create_physical_plan` would run physical optimizers

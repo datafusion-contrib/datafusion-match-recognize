@@ -17,7 +17,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::byte_view::{MAX_SHARED_VIEW_BUFFERS, VIEW_SHARE_THRESHOLD_BYTES};
 use super::*;
 use crate::config::CooperativeBudget;
 use datafusion::arrow::array::{
@@ -554,7 +553,7 @@ fn multi_owner_repeated_rows_hit_copy_limit_and_share_buffers_without_amplificat
         .chain(b1.data_buffers().iter())
         .map(Buffer::capacity)
         .sum();
-    assert!(src_buf_bytes > VIEW_SHARE_THRESHOLD_BYTES);
+    assert!(src_buf_bytes > 64 * 1024);
 
     // Repeatedly gather rows across both owners so total logical bytes >> src_buf_bytes.
     let mut indices = Vec::with_capacity(20_000);
@@ -845,8 +844,31 @@ fn share_byte_views_retains_only_referenced_backing_buffers() -> Result<()> {
     let unreferenced_batch =
         StringViewArray::from(vec!["unreferenced-dense-batch-payload"]);
 
-    // Pass both arrays to `gather_byte_views` -> `share_byte_views`
-    // to check that unreferenced backing buffers are not retained.
+    // With `share_views = true`, `gather_byte_views` -> `share_byte_views`
+    // pins only the referenced backing buffer without copying.
+    let shared = byte_view::gather_byte_views::<StringViewType>(
+        &[&multi_buf, &unreferenced_batch],
+        &[(0, 1), (0, 2), (0, 1)],
+        true,
+    )?;
+    let out_shared = shared.as_any().downcast_ref::<StringViewArray>().unwrap();
+    out_shared.to_data().validate_full()?;
+    assert_eq!(
+        out_shared.iter().collect::<Vec<_>>(),
+        vec![Some(used_block), Some("tiny"), Some(used_block)]
+    );
+    assert_eq!(
+        out_shared.data_buffers().len(),
+        1,
+        "unreferenced multi-buffer block and dense batch buffer must not be pinned"
+    );
+    assert_eq!(
+        out_shared.data_buffers()[0].as_ptr(),
+        multi_buf.data_buffers()[1].as_ptr()
+    );
+
+    // With `share_views = false` (`columns`), sparse backing buffers (> 2x live
+    // bytes) compact so downstream Arrow BatchCoalescer does not trigger GC.
     let gathered = columns(2, 1, &mut [(0, 1), (0, 2), (0, 1)], |b, _| {
         if b == 0 {
             &multi_buf
@@ -863,14 +885,10 @@ fn share_byte_views_retains_only_referenced_backing_buffers() -> Result<()> {
         out.iter().collect::<Vec<_>>(),
         vec![Some(used_block), Some("tiny"), Some(used_block)]
     );
-    assert_eq!(
-        out.data_buffers().len(),
-        1,
-        "unreferenced multi-buffer block and dense batch buffer must not be pinned"
-    );
-    assert_eq!(
-        out.data_buffers()[0].as_ptr(),
-        multi_buf.data_buffers()[1].as_ptr()
+    assert_eq!(out.data_buffers().len(), 1);
+    assert!(
+        out.data_buffers()[0].capacity() <= out.total_buffer_bytes_used() * 2,
+        "sparse bounded gather must stay within Arrow's 2x coalescer threshold"
     );
 
     // Selecting only inline views across multi-owner batches pins zero buffers.
@@ -1049,7 +1067,7 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
 
     // Build-side column sharing a single backing buffer across 140 batches,
     // alongside an inline-only column and a fragmented column with 140 unique
-    // buffers (> MAX_SHARED_VIEW_BUFFERS and > VIEW_SHARE_THRESHOLD_BYTES).
+    // buffers.
     let build_values: StringViewArray = (0..64)
         .map(|i| {
             if i == 0 {
@@ -1061,7 +1079,7 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
             }
         })
         .collect();
-    let num_batches = MAX_SHARED_VIEW_BUFFERS + 12;
+    let num_batches = 140usize;
     let batches: Vec<RecordBatch> = (0..num_batches)
         .map(|b| {
             let inline_col: StringViewArray = (0..64)
@@ -1090,7 +1108,7 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
         .collect::<std::result::Result<_, _>>()?;
 
     // Under share_views = true (unbounded pool), all multi-buffer columns stay
-    // zero-copy Shared (even with > MAX_SHARED_VIEW_BUFFERS distinct buffers).
+    // zero-copy Shared regardless of distinct buffer count.
     let shared_plans = build_byte_view_plans(
         schema.as_ref(),
         &batches,
@@ -1125,8 +1143,8 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
     ));
     assert!(byte_view_plans_allocated_bytes(&shared_plans) > 0);
 
-    // Under share_views = false (bounded pool), columns exceeding
-    // MAX_SHARED_VIEW_BUFFERS / VIEW_SHARE_THRESHOLD_BYTES compact instead.
+    // Under share_views = false (bounded pool), every out-of-line column plans
+    // Compact with the 2x copy_limit (`total_unique_bytes / 2`).
     let bounded_plans = build_byte_view_plans(
         schema.as_ref(),
         &batches,
@@ -1145,11 +1163,10 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
     ));
     assert!(matches!(
         bounded_plans[1],
-        Some(ByteViewColumnPlan::Shared {
+        Some(ByteViewColumnPlan::Compact {
             any_nulls: true,
-            ref buffers,
             ..
-        }) if buffers.len() == build_values.data_buffers().len()
+        })
     ));
     assert!(matches!(
         bounded_plans[2],
@@ -1219,12 +1236,12 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
     );
     assert!(
         Arc::ptr_eq(frag_shared_a.data_buffers(), frag_shared_b.data_buffers()),
-        "share_views=true must keep >MAX_SHARED_VIEW_BUFFERS columns zero-copy Shared"
+        "share_views=true must keep fragmented columns zero-copy Shared"
     );
     assert_eq!(
         frag_compact.data_buffers().len(),
         1,
-        "Bounded Compact ByteViewColumnPlan must compact >MAX_SHARED_VIEW_BUFFERS into 1 buffer"
+        "Bounded Compact ByteViewColumnPlan must compact fragmented columns into 1 buffer"
     );
     for (pos, row) in rows.iter().enumerate() {
         let (b, r) = row.coords();
@@ -1667,5 +1684,107 @@ async fn columns_from_rows_does_not_double_charge_shared_byte_view_buffers() -> 
         (plan_pool.reserved(), tiny_pool.reserved(), pool.reserved()),
         (0, 0, 0)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn planned_bounded_byte_view_gather_compacts_at_and_above_64kib() -> Result<()> {
+    let schema = Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8View, true)]));
+    let plan_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let plan_mem = MemoryConsumer::new("bounded-plan-64kib").register(&plan_pool);
+
+    // Cover both <= 64 KiB (formerly ByteViewColumnPlan::Shared) and just above
+    // 64 KiB (where subtracting a 64 KiB threshold left too small a copy_limit).
+    for (label, rows_per_batch, gather_rows) in [
+        ("under_64kib", 150usize, 64usize),
+        ("above_64kib", 450usize, 450usize),
+    ] {
+        let batches: Vec<RecordBatch> = (0..2)
+            .map(|b| {
+                let col: StringViewArray = (0..rows_per_batch)
+                    .map(|r| {
+                        Some(format!("{label}-b{b}-r{r:04}-0123456789abcdef0123456789"))
+                    })
+                    .collect();
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(col) as ArrayRef])
+            })
+            .collect::<std::result::Result<_, _>>()?;
+        let src_buf_bytes: usize = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap()
+                    .data_buffers()
+                    .iter()
+            })
+            .map(Buffer::capacity)
+            .sum();
+        if label == "under_64kib" {
+            assert!(src_buf_bytes < 64 * 1024, "got {src_buf_bytes}");
+        } else {
+            assert!(
+                src_buf_bytes > 64 * 1024 && src_buf_bytes <= 128 * 1024,
+                "got {src_buf_bytes}"
+            );
+        }
+
+        let plans = build_byte_view_plans(
+            schema.as_ref(),
+            &batches,
+            None,
+            &[false],
+            false,
+            &plan_mem,
+            CooperativeBudget::default(),
+            &mut Instant::now(),
+        )
+        .await?
+        .expect("bounded plans expected");
+        assert!(
+            matches!(
+                plans[0],
+                Some(ByteViewColumnPlan::Compact { copy_limit, .. })
+                    if copy_limit == src_buf_bytes / 2
+            ),
+            "{label}: expected Compact with copy_limit = src_buf_bytes / 2"
+        );
+
+        let sparse_rows: Vec<RowRef> = (0..gather_rows)
+            .map(|i| RowRef::new((i % 2) as u32, (i / 2) as u32))
+            .collect();
+        let mut bucket = BatchBucketPlan::new(2, sparse_rows.len());
+        bucket.build(2, &sparse_rows);
+        for bp in [None, Some(&bucket)] {
+            let out = columns_from_rows(
+                &batches,
+                &sparse_rows,
+                |_| None,
+                false,
+                Some(plans.as_slice()),
+                bp,
+                None,
+            )?;
+            let sv = out[0].as_any().downcast_ref::<StringViewArray>().unwrap();
+            sv.to_data().validate_full()?;
+            let live_bytes: usize = (0..sv.len()).map(|i| sv.value(i).len()).sum();
+            if label == "above_64kib" {
+                // Live bytes exceed the old `(src - 64 KiB) / 2` limit while
+                // staying below the true `src / 2` limit.
+                assert!(live_bytes > (src_buf_bytes - 64 * 1024) / 2);
+                assert!(live_bytes < src_buf_bytes / 2);
+            }
+            let out_buf_bytes: usize =
+                sv.data_buffers().iter().map(Buffer::capacity).sum();
+            assert!(
+                out_buf_bytes <= live_bytes * 2,
+                "{label}: out_buf_bytes={out_buf_bytes} exceeded 2x live_bytes={live_bytes} (src={src_buf_bytes})"
+            );
+        }
+    }
+    drop(plan_mem);
+    assert_eq!(plan_pool.reserved(), 0);
     Ok(())
 }

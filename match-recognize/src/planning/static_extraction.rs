@@ -95,7 +95,12 @@ impl<'a> ExtractionContext<'a> {
     }
 
     fn can_prepare(&self, expr: &Expr) -> bool {
-        !expr.is_volatile() && can_precompute(expr, self.input_schema)
+        !expr.is_volatile()
+            && can_precompute(expr, self.input_schema)
+            && !crate::planning::define::preparation::expr_can_produce_undeclared_nulls(
+                expr,
+                self.input_schema,
+            )
     }
 
     /// Return a generated column, sharing equal nonvolatile extraction meanings.
@@ -488,12 +493,11 @@ mod rewrite_tests {
             Field::new("price", DataType::Float64, true),
         ]))
         .expect("schema");
-        let vars = BTreeSet::from(["A".to_string()]);
         let generated = BTreeSet::from([
             classifier_bits_col_name("A"),
             managed_aggregate_col_name(0),
         ]);
-        let analysis = StaticAnalysis::new(&vars, &generated);
+        let analysis = StaticAnalysis::new(&generated);
 
         let null_case = Expr::Case(Case::new(
             None,

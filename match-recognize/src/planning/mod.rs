@@ -37,6 +37,8 @@ use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
 pub(crate) use deferred_program::{
     DeferredHistorySlotOwner, DeferredOperationSpec, DeferredProgramSpec,
 };
+#[cfg(feature = "substrait")]
+pub(crate) use define::preparation::static_define_predicate_expr;
 pub use define::{
     DefineRequirement, MatchRecognizeRequirements, analyze_match_recognize_requirements,
 };
@@ -58,7 +60,6 @@ pub use source::{
     BoundMatchSpec, CanonicalBoundMatchSpec, MatchAggregateCall, MatchExpr,
     MatchExprSort, MatchMetadataFunction, MatchNavigation, MatchPatternFieldRef,
     MatchPredicateKind, MatchRecognizePlanningCapabilities, MatchUnaryOperator,
-    validate_pattern_qualifiers,
 };
 #[cfg(feature = "substrait")]
 pub(crate) use source_lowering::plan_match_recognize_native_one_row_node_from_source_with_capabilities;

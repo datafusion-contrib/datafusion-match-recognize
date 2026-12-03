@@ -90,12 +90,7 @@ fn calibrated_cases() -> Vec<Case> {
             id: "WP03-03",
             pattern: optional(repeat(symbol("A"), OneOrMore)),
             input: &["A", "A", ""],
-            expected: &[
-                (0, 1, Some("A")),
-                (1, 1, Some("A")),
-                (2, 2, None),
-                (3, 3, None),
-            ],
+            expected: &[(0, 1, Some("A")), (1, 1, Some("A")), (2, 2, None)],
         },
         Case {
             id: "WP03-04",
@@ -131,7 +126,7 @@ fn calibrated_cases() -> Vec<Case> {
                 optional(symbol("B")),
             ]),
             input: &["B", "", "C"],
-            expected: &[(0, 1, Some("B")), (1, 2, None), (2, 3, None), (3, 4, None)],
+            expected: &[(0, 1, Some("B")), (1, 2, None), (2, 3, None)],
         },
         Case {
             id: "WP03-07",
@@ -146,7 +141,7 @@ fn calibrated_cases() -> Vec<Case> {
             id: "WP03-08",
             pattern: optional(concat(vec![optional(symbol("A")), symbol("A")])),
             input: &["A", "A"],
-            expected: &[(0, 1, Some("A")), (1, 1, Some("A")), (2, 2, None)],
+            expected: &[(0, 1, Some("A")), (1, 1, Some("A"))],
         },
         Case {
             id: "WP03-09",
@@ -155,23 +150,13 @@ fn calibrated_cases() -> Vec<Case> {
                 ZeroOrMore,
             ),
             input: &["AB", "AB", "AB"],
-            expected: &[
-                (0, 1, Some("A")),
-                (1, 1, Some("B")),
-                (2, 1, Some("A")),
-                (3, 2, None),
-            ],
+            expected: &[(0, 1, Some("A")), (1, 1, Some("B")), (2, 1, Some("A"))],
         },
         Case {
             id: "WP03-C1",
             pattern: repeat(concat(vec![symbol("A"), optional(symbol("B"))]), ZeroOrMore),
             input: &["AB", "AB", "AB"],
-            expected: &[
-                (0, 1, Some("A")),
-                (1, 1, Some("B")),
-                (2, 1, Some("A")),
-                (3, 2, None),
-            ],
+            expected: &[(0, 1, Some("A")), (1, 1, Some("B")), (2, 1, Some("A"))],
         },
         Case {
             id: "WP03-C2",
@@ -474,7 +459,7 @@ fn ordered_repeat_preserves_accepted_edges_across_budget_one_yields() {
             choice(branches.iter().map(|name| symbol(name)).collect()),
             RepetitionQuantifier::OneOrMore,
         );
-        let expected = all_matches_with_policy(&pattern, &rows, EndPolicy::PartitionEnd);
+        let expected = all_matches(&pattern, &rows);
         let normalized = NormalizedPattern::Ast(pattern);
         for cuts in [&[4][..], &[1, 3, 4]] {
             for budget in [0, 1] {
@@ -544,7 +529,7 @@ fn calibrated_preference_survives_every_batch_split_and_yield() {
     for case in calibrated_cases() {
         let expected = recorded_rows(&case);
         assert_eq!(
-            all_matches_with_policy(&case.pattern, case.input, EndPolicy::PartitionEnd),
+            all_matches(&case.pattern, case.input),
             expected,
             "reference calibration: {}",
             case.id,
@@ -601,7 +586,7 @@ fn compact_preference_matches_reference_across_batches_and_yields() {
             vec!["ABC", "ABC", "ABC", "ABC", "ABC"],
         ),
     ] {
-        let expected = all_matches_with_policy(&pattern, &rows, EndPolicy::PartitionEnd);
+        let expected = all_matches(&pattern, &rows);
         for cuts in [vec![rows.len()], (1..=rows.len()).collect()] {
             for budget in [0, 1] {
                 let actual = run(&pattern, &rows, Route::Compact, &cuts, budget, 0);
@@ -652,7 +637,7 @@ fn reluctant_preference_survives_batch_splits_and_yields() {
             id: "reluctant-empty",
             pattern: repeat(symbol("A"), ZeroOrMoreReluctant),
             input: &["A", "A"],
-            expected: &[(0, 1, None), (1, 2, None), (2, 3, None)],
+            expected: &[(0, 1, None), (1, 2, None)],
         },
         Case {
             id: "reluctant-forced-end",
@@ -676,7 +661,7 @@ fn reluctant_preference_survives_batch_splits_and_yields() {
     for case in cases {
         let expected = recorded_rows(&case);
         assert_eq!(
-            all_matches_with_policy(&case.pattern, case.input, EndPolicy::PartitionEnd),
+            all_matches(&case.pattern, case.input),
             expected,
             "{}",
             case.id
@@ -750,7 +735,7 @@ fn seeded_preference_matches_calibrated_reference() {
                 ["", "A", "B", "AB", "C", "AC", "BC", "ABC"][next(&mut seed, 8) as usize]
             })
             .collect::<Vec<_>>();
-        let expected = all_matches_with_policy(&pattern, &rows, EndPolicy::PartitionEnd);
+        let expected = all_matches(&pattern, &rows);
         for route in [Route::General, Route::Automatic] {
             let actual = run(&pattern, &rows, route, &[length], 0, 0);
             assert_eq!(
@@ -806,7 +791,7 @@ fn anchor_preference_uses_partition_position_at_nonzero_input_offset() {
             false,
         ),
     ] {
-        let expected = all_matches_with_policy(&pattern, &rows, EndPolicy::PartitionEnd);
+        let expected = all_matches(&pattern, &rows);
         for cuts in [vec![rows.len()], (1..=rows.len()).collect()] {
             for offset in [0, 100] {
                 let actual = run(&pattern, &rows, Route::Automatic, &cuts, 1, offset);
@@ -955,7 +940,7 @@ fn optimized_possessive_execution_matches_raw_reference() {
             NormalizedPattern::Ast(pattern) => possessive_count(pattern),
             _ => 0,
         };
-        let expected = all_matches_with_policy(&pattern, &rows, EndPolicy::PartitionEnd);
+        let expected = all_matches(&pattern, &rows);
         for route in [Route::General, Route::Automatic] {
             let actual = run_normalized(
                 &optimized,
@@ -1093,7 +1078,7 @@ fn partition_end_reference_matches_directed_answers() {
             },
         ] {
             let actual = run(&case.pattern, case.input, Route::General, &cuts, 1, 100);
-            assert_eq!(actual.rows, expected, "{}, cuts={cuts:?}", case.id);
+            assert_eq!(actual.rows, physical, "{}, cuts={cuts:?}", case.id);
         }
     }
 }

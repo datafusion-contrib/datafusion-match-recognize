@@ -102,12 +102,7 @@ pub(in super::super) fn fixture(
             input.output = matcher_output;
         },
     )?;
-    driver.accumulator = MatchAccumulator::try_new_unbounded(
-        Arc::clone(driver.collection.schema()),
-        compiled,
-        flush,
-        output,
-    )?;
+    driver.accumulator = MatchAccumulator::try_new_unbounded(compiled, flush, output)?;
     let slots = driver.matcher.bound_input_slots();
     let memory = crate::execution::common::memory::new_unbounded_state_memory();
     while !driver
@@ -130,7 +125,7 @@ pub(in super::super) fn candidates(
                 &driver.bool_columns,
             )),
             total_rows: rows + 1,
-            variant: ActiveVariant::Base { min_match_rows: 1 },
+            variant: ActiveVariant::Base,
             input_buffer: &driver.collection,
             final_flush: true,
             history_buffer: None,

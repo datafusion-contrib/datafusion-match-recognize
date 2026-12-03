@@ -24,7 +24,6 @@ use crate::core::{
 };
 use crate::execution::classification::StaticClassification;
 use crate::execution::common::scheduling::SliceControl;
-use crate::execution::matching::OutputPartitionBindings;
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::MatchRecognizeStream;
 use crate::execution::stream::stateful_stream::match_aware_stream;
@@ -271,11 +270,6 @@ fn observed_stream(
     } else {
         Arc::clone(exec.program())
     };
-    let output_bindings = OutputPartitionBindings::try_new(
-        schema.as_ref(),
-        exec.program().output_plan(),
-        [Arc::clone(&key)],
-    )?;
     let mut config = MatchRecognizeConfig::default();
     config.diagnostics.disable_compact_paths = matches!(mode, Mode::General);
     config.diagnostics.disable_pattern_optimizer = matches!(mode, Mode::NoOptimizer);
@@ -284,7 +278,6 @@ fn observed_stream(
         ExecutePatternInput {
             input: crate::execution::stream::MatchInput::Ordered(input),
             program,
-            output_bindings,
             partition_by_sort_keys: vec![PhysicalSortExpr::new_default(key)],
             retention: PartitionRetention::ThresholdSafe,
             candidate_start_core_rows: None,
@@ -674,20 +667,16 @@ async fn static_head_views_preserve_nullable_matches_and_partition_end_rows() ->
         row(None, Some(1), true, 2),
         row(None, Some(2), true, 3),
         row(None, Some(3), true, 4),
-        row(None, None, false, 5),
         row(Some(1), Some(4), true, 1),
-        row(Some(1), None, false, 2),
         row(Some(2), Some(5), true, 1),
         row(Some(2), Some(6), true, 2),
         row(Some(2), Some(7), false, 3),
         row(Some(2), Some(8), true, 4),
         row(Some(2), Some(9), true, 5),
-        row(Some(2), None, false, 6),
         row(Some(3), Some(10), false, 1),
         row(Some(3), Some(11), false, 2),
         row(Some(3), Some(12), false, 3),
         row(Some(3), Some(13), false, 4),
-        row(Some(3), None, false, 5),
     ];
     let empty_cuts = (0..=INPUT.len())
         .flat_map(|row| [row, row])
@@ -1009,7 +998,7 @@ async fn end_guard_preserves_later_starts_unmatched_rows_and_nullable_end_matche
             )
         })
         .collect::<Vec<_>>();
-    let mut nullable = INPUT
+    let nullable = INPUT
         .iter()
         .enumerate()
         .filter_map(|(id, (key, _))| {
@@ -1024,9 +1013,6 @@ async fn end_guard_preserves_later_starts_unmatched_rows_and_nullable_end_matche
             })
         })
         .collect::<Vec<_>>();
-    for key in [None, Some(1), Some(2), Some(3)] {
-        nullable.push(row(key, None, false, if key == Some(3) { 1 } else { 2 }));
-    }
     let cuts = (0..=INPUT.len())
         .flat_map(|row| [row, row])
         .collect::<Vec<_>>();

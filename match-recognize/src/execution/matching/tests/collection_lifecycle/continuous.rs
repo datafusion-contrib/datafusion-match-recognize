@@ -143,8 +143,7 @@ fn group_driver(
             input.output = matcher_output;
         },
     )?;
-    driver.accumulator =
-        MatchAccumulator::try_new_unbounded(schema, compiled, 8, output)?;
+    driver.accumulator = MatchAccumulator::try_new_unbounded(compiled, 8, output)?;
     assert!(driver.accumulator.can_append_direct_winner());
     let variant = driver.matcher.program.base_variant();
     assert!(
@@ -506,8 +505,7 @@ fn suffix_driver_with_skip(
             input.output = matcher_output;
         },
     )?;
-    driver.accumulator =
-        MatchAccumulator::try_new_unbounded(schema, compiled, flush, output)?;
+    driver.accumulator = MatchAccumulator::try_new_unbounded(compiled, flush, output)?;
     assert!(
         driver
             .matcher

@@ -171,11 +171,9 @@ impl<'a> ClosedDirectDriver<'a> {
             accumulator,
             yield_policy,
             true,
-            false,
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn try_new_for_variant(
         matcher: &'a PatternMatcher,
         variant: &'a Arc<ExecutablePatternVariant>,
@@ -184,7 +182,6 @@ impl<'a> ClosedDirectDriver<'a> {
         accumulator: &MatchAccumulator,
         yield_policy: YieldPolicy,
         use_packed: bool,
-        allow_partition_flush: bool,
     ) -> Option<Self> {
         #[cfg(test)]
         if matcher.generic_scan_forced_by_control() {
@@ -203,16 +200,7 @@ impl<'a> ClosedDirectDriver<'a> {
         }
         let automaton = variant.automaton();
         let min_match_rows = automaton.min_match_rows();
-        if program.requires_partition_end()
-            || (min_match_rows == 0
-                && !allow_partition_flush
-                && matcher
-                    .program
-                    .prepared
-                    .output_plan()
-                    .stream()
-                    .emits_terminal_empty_match())
-        {
+        if program.requires_partition_end() {
             return None;
         }
         let symbols = variant.symbol_execution_plan();
@@ -599,7 +587,6 @@ impl MatchAwareCandidates<'_, '_> {
             self.out,
             self.yield_policy,
             self.setup.variant.is_base(),
-            true,
         ) else {
             return Ok(DirectStop::Handoff);
         };

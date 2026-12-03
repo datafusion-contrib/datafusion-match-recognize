@@ -31,7 +31,7 @@ EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+01)Projection: wp14_t.id AS id, __mr_match_number AS mn, __mr_classifier AS cls
 02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+] symbols=[A] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] incremental_defines=[A: CASE WHEN __mr_managed_agg_0 IS NOT NULL THEN __mr_managed_agg_0 ELSE Int64(0) END < Int64(10)] managed_aggregates=[__mr_managed_agg_0: sum(wp14_t.x)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
 03)----Projection: wp14_t.id, wp14_t.x, Int64(NULL) AS __mr_managed_agg_0
 04)------TableScan: wp14_t projection=[id, x]
@@ -53,7 +53,7 @@ EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: wp14_t.id, __mr_match_number AS mn, __mr_classifier AS cls
+01)Projection: wp14_t.id AS id, __mr_match_number AS mn, __mr_classifier AS cls
 02)--MatchRecognize: order_by=[wp14_t.id ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+] symbols=[A] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] incremental_defines=[A: __mr_managed_agg_0 < Int64(10) IS TRUE] managed_aggregates=[__mr_managed_agg_0: sum(wp14_t.x)] output={passthrough_columns=[wp14_t.id], metadata=[__mr_classifier,__mr_match_number]}
 03)----Projection: wp14_t.id, wp14_t.x, Int64(NULL) AS __mr_managed_agg_0
 04)------TableScan: wp14_t projection=[id, x]

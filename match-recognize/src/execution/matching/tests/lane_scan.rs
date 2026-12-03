@@ -1500,7 +1500,6 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
             .unwrap();
             driver.enable_matcher_metrics();
             driver.accumulator = MatchAccumulator::try_new_unbounded(
-                batch.schema(),
                 Arc::clone(&compiled),
                 32,
                 Arc::clone(&output),

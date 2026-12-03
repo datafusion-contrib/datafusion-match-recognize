@@ -121,17 +121,7 @@ impl MatchAccumulator {
             return ClassifierDemand::All;
         }
         match &self.finalizer {
-            OutputFinalizerRuntime::DirectCounts {
-                symbol_demand,
-                needs_classifier_endpoint,
-                ..
-            } => {
-                if *needs_classifier_endpoint {
-                    symbol_demand.with_runs()
-                } else {
-                    *symbol_demand
-                }
-            }
+            OutputFinalizerRuntime::DirectCounts { symbol_demand, .. } => *symbol_demand,
             _ => ClassifierDemand::Symbols(0),
         }
     }
@@ -149,10 +139,10 @@ impl MatchAccumulator {
             OutputFinalizerRuntime::DirectCounts {
                 summaries,
                 has_reductions,
-                has_offset_edges,
+                edge_states,
                 ..
             } if *has_reductions
-                || *has_offset_edges
+                || !edge_states.is_empty()
                 || summaries.len() > COARSE_WORK_BATCH_SIZE =>
             {
                 (Phase::Reductions(CompactReductions::default()), 1)
@@ -301,27 +291,6 @@ impl MatchAccumulator {
             }
     }
 
-    /// True when the accumulator holds buffered rows and `selected` would not fit
-    /// in the remaining space of the current output batch before flushing.
-    #[inline]
-    pub(crate) fn direct_winner_needs_flush(
-        &self,
-        selected: &CompactSelection<'_>,
-    ) -> bool {
-        if self.is_empty() {
-            return false;
-        }
-        match self.finalizer {
-            OutputFinalizerRuntime::DirectCounts { .. } => {
-                self.output.rows_until_flush() <= 1
-            }
-            OutputFinalizerRuntime::Rows => {
-                let room = self.output.rows_until_flush().saturating_sub(1);
-                selected.expected_steps.as_u64() > room as u64
-            }
-        }
-    }
-
     /// Publish one complete winner to the current column buffers. The row
     /// that fills the batch still belongs to the resumable flush transaction.
     /// Callers have checked the restart and own an infallible cursor commit.
@@ -371,13 +340,13 @@ impl MatchAccumulator {
             OutputFinalizerRuntime::DirectCounts {
                 summaries,
                 has_reductions,
-                has_offset_edges,
+                edge_states,
                 ..
             } => {
                 let needs_runs = summaries
                     .iter()
                     .any(|summary| selected.symbol_facts(summary.symbol_id()).is_none());
-                if *has_reductions || *has_offset_edges || needs_runs {
+                if *has_reductions || !edge_states.is_empty() || needs_runs {
                     let Some(mut budget) =
                         COARSE_WORK_BATCH_SIZE.checked_sub(4 + 2 * summaries.len())
                     else {
@@ -1044,7 +1013,6 @@ mod tests {
 
         // Without history, a cross-head winner is rejected against the current origin.
         let mut without_history = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&schema),
             Arc::clone(&compiled),
             16,
             Arc::clone(&plan),
@@ -1072,7 +1040,6 @@ mod tests {
         // spanning history (rows 1..3) into the current head (rows 3..5).
         for flush_threshold in [16, 2] {
             let mut acc = MatchAccumulator::try_new_unbounded(
-                Arc::clone(&schema),
                 Arc::clone(&compiled),
                 flush_threshold,
                 Arc::clone(&plan),
@@ -1136,7 +1103,6 @@ mod tests {
         history.prune(2);
         assert_eq!(history.head_index(), 2);
         let mut after_prune = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&schema),
             Arc::clone(&compiled),
             16,
             Arc::clone(&plan),
@@ -1217,7 +1183,6 @@ mod tests {
         )?;
 
         let mut acc = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&schema),
             Arc::clone(&compiled),
             16,
             Arc::clone(&plan),
@@ -1287,12 +1252,8 @@ mod tests {
             assert_eq!(values.value(0), expected, "summary column {index}");
         }
 
-        let mut cancelling = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&schema),
-            Arc::clone(&compiled),
-            16,
-            plan,
-        )?;
+        let mut cancelling =
+            MatchAccumulator::try_new_unbounded(Arc::clone(&compiled), 16, plan)?;
         let mut staged = PendingOutput::default();
         let mut preparation = cancelling.begin_compact_match(
             1,
@@ -1487,12 +1448,8 @@ mod tests {
             &compiled,
         )?;
         assert!(!plan.stream().emits_navigation_buffer_rows());
-        let mut acc = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&schema),
-            Arc::clone(&compiled),
-            16,
-            plan,
-        )?;
+        let mut acc =
+            MatchAccumulator::try_new_unbounded(Arc::clone(&compiled), 16, plan)?;
         // Match covers rows 3..=7 (5 rows: [NULL, 50, 60, 70, 80]) inside partition 0..8.
         let selected = CompactSelection::from_extent(
             AbsoluteRow::new(3),
@@ -1653,12 +1610,7 @@ mod tests {
                 summaries.clone(),
                 &compiled,
             )?;
-            MatchAccumulator::try_new_unbounded(
-                Arc::clone(&schema),
-                Arc::clone(&compiled),
-                16,
-                plan,
-            )
+            MatchAccumulator::try_new_unbounded(Arc::clone(&compiled), 16, plan)
         };
         let selected = CompactSelection::from_extent(
             AbsoluteRow::new(3),

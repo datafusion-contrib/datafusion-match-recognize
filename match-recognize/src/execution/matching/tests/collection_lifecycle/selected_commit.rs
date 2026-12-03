@@ -306,8 +306,7 @@ fn compact_selected_driver(
         )
         .unwrap();
         driver.accumulator =
-            MatchAccumulator::try_new_unbounded(Arc::clone(schema), compiled, 1, output)
-                .unwrap();
+            MatchAccumulator::try_new_unbounded(compiled, 1, output).unwrap();
     }
     driver.enable_matcher_metrics();
     driver

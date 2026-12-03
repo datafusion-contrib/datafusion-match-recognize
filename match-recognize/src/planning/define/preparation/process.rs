@@ -26,10 +26,14 @@ use crate::planning::phases::{
 use crate::planning::static_extraction::{
     ExtractionContext, StaticAnalysis, StaticExtraction, extract_static_subexpressions,
 };
-use crate::planning::{ManagedAggregate, MatchRecognizePlanningContext, NamedExpr};
-use datafusion::common::{Column, DFSchema, Result};
+use crate::planning::{
+    ManagedAggregate, MatchRecognizePlanningContext, NamedExpr,
+    can_have_nulls_outside_bitmap,
+};
+use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{Column, DFSchema, Result, ScalarValue};
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, lit,
+    BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, lit,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -265,6 +269,74 @@ fn extract_static_extractions(
     static_extractions
 }
 
+fn contains_nulls_outside_bitmap(data_type: &DataType) -> bool {
+    if can_have_nulls_outside_bitmap(data_type) {
+        return true;
+    }
+    match data_type {
+        DataType::List(field)
+        | DataType::ListView(field)
+        | DataType::LargeList(field)
+        | DataType::LargeListView(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_nulls_outside_bitmap(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_nulls_outside_bitmap(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| contains_nulls_outside_bitmap(field.data_type())),
+        _ => false,
+    }
+}
+
+fn is_guaranteed_non_null_boolean_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::IsTrue(_)
+            | Expr::IsFalse(_)
+            | Expr::IsNotTrue(_)
+            | Expr::IsNotFalse(_)
+            | Expr::IsUnknown(_)
+            | Expr::IsNotUnknown(_)
+            | Expr::IsNull(_)
+            | Expr::IsNotNull(_)
+            | Expr::Literal(ScalarValue::Boolean(Some(_)), _)
+            | Expr::BinaryExpr(BinaryExpr {
+                op: Operator::IsDistinctFrom | Operator::IsNotDistinctFrom,
+                ..
+            })
+    )
+}
+
+/// Return whether `expr` is declared non-nullable by DataFusion's schema rules
+/// yet can still evaluate to logical SQL `NULL`s because it reads a column
+/// whose encoded representation (`Dictionary`/`RunEndEncoded`/`Null`) can store
+/// nulls outside the outer validity bitmap.
+pub(crate) fn expr_can_produce_undeclared_nulls(expr: &Expr, schema: &DFSchema) -> bool {
+    !expr.nullable(schema).unwrap_or(true)
+        && !is_guaranteed_non_null_boolean_expr(expr)
+        && expr.column_refs().into_iter().any(|column| {
+            schema
+                .qualified_field_from_column(column)
+                .is_ok_and(|(_, field)| contains_nulls_outside_bitmap(field.data_type()))
+        })
+}
+
+/// Lower a static `DEFINE` predicate for row-level projection, wrapping in
+/// `IS TRUE` whenever evaluation can yield SQL `NULL` (including undeclared
+/// logical nulls from non-nullable encoded columns).
+pub(crate) fn static_define_predicate_expr(
+    expr: &Expr,
+    schema: &DFSchema,
+) -> Result<Expr> {
+    if expr.nullable(schema)? || expr_can_produce_undeclared_nulls(expr, schema) {
+        Ok(Expr::IsTrue(Box::new(expr.clone())))
+    } else {
+        Ok(expr.clone())
+    }
+}
+
 fn build_define_projection(
     input: LogicalPlan,
     symbol_plans: &[SymbolPlan],
@@ -280,10 +352,9 @@ fn build_define_projection(
 
     for plan in symbol_plans {
         let expr = match &plan.predicate {
-            SymbolPlanPredicate::Static(expr) if expr.nullable(input.schema())? => {
-                Expr::IsTrue(Box::new(expr.clone()))
+            SymbolPlanPredicate::Static(expr) => {
+                static_define_predicate_expr(expr, input.schema())?
             }
-            SymbolPlanPredicate::Static(expr) => expr.clone(),
             SymbolPlanPredicate::Demanded(_) => lit(true),
             // A candidate evaluator owns this result; no input field reads it.
             SymbolPlanPredicate::MatchAware(_) => continue,
@@ -322,8 +393,7 @@ pub fn process_defines(
         }
         generated_match_columns
             .extend(managed_aggregates.iter().map(ManagedAggregate::column_name));
-        let static_analysis =
-            StaticAnalysis::new(&pattern_vars, &generated_match_columns);
+        let static_analysis = StaticAnalysis::new(&generated_match_columns);
         input = plan_define_windows(
             input,
             static_analysis,

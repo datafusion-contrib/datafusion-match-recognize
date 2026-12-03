@@ -54,7 +54,7 @@ pub(crate) use matcher::{AggregateHotTables, MatcherConfiguration};
 pub(crate) use output_plan::{
     ExecutableDirectCountSummary, ExecutableEdge, ExecutableOutputFinalizer,
     ExecutableOutputPlan, ExecutableReduction, ExecutableRowStreamPlan,
-    OutputPartitionBindings, PartitionPassthrough, SelectedReductionOp, WinningValue,
+    SelectedReductionOp, WinningValue,
 };
 #[cfg(test)]
 pub(crate) use partition_key::owned_partition_key;

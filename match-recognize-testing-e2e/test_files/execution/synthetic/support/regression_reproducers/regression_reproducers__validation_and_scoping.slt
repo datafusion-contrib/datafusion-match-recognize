@@ -1,0 +1,290 @@
+# Licensed under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# CASE_ID: EXS-VAL-PREV-NULL-OFFSET
+# B1: PREV rejects an explicit NULL offset.
+query error PREV offset must be a non-null, non-negative integer literal
+WITH t(ord, v) AS (VALUES (1, 10), (2, 20))
+SELECT m FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES PREV(v, NULL) AS m
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-VAL-NEXT-NULL-OFFSET
+# B1: NEXT rejects an explicit NULL offset even with a default value.
+query error NEXT offset must be a non-null, non-negative integer literal
+WITH t(ord, v) AS (VALUES (1, 10), (2, 20))
+SELECT m FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES NEXT(v, NULL, 0) AS m
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-VAL-DEMANDED-SIMPLIFY-DEFINE
+# B2: Demanded static DEFINEs simplify arrow_cast and nvl2 before physical binding.
+query II
+WITH t(ord, v) AS (VALUES (1, 10), (2, 0), (3, 30))
+SELECT ord, v FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    ALL ROWS PER MATCH
+    PATTERN (A B)
+    DEFINE
+        A AS ord = 1,
+        B AS (v > 0 AND 10 / v > 0)
+            OR (arrow_cast(v, 'Int64') = 0 AND nvl2(v, 1, 0) = 1)
+)
+ORDER BY ord;
+----
+1 10
+2 0
+
+# CASE_ID: EXS-VAL-NEXT-ZERO-OFFSET
+# B3: NEXT(..., 0) evaluates cleanly in DEFINE and MEASURES.
+query II
+WITH t(ord, v) AS (VALUES (1, 10), (2, 20))
+SELECT ord, m FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES NEXT(v, 0) AS m
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE A AS NEXT(v, 0) >= 10
+)
+ORDER BY ord;
+----
+1 10
+2 20
+
+# CASE_ID: EXS-VAL-ZERO-QUANTIFIER-EXACT
+# V1: Zero upper-bound quantifiers are rejected.
+query error quantifier upper bound must be greater than zero
+WITH t(ord) AS (VALUES (1))
+SELECT mn FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS mn
+    PATTERN (A{0})
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-VAL-ZERO-QUANTIFIER-RANGE
+# V1: {0,0} and {,0} (including reluctant forms) are rejected.
+query error quantifier upper bound must be greater than zero
+WITH t(ord) AS (VALUES (1))
+SELECT mn FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS mn
+    PATTERN (A{0,0}?)
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-VAL-ZERO-QUANTIFIER-OPEN-LOW
+query error quantifier upper bound must be greater than zero
+WITH t(ord) AS (VALUES (1))
+SELECT mn FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS mn
+    PATTERN (A{,0})
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-VAL-ONE-ROW-EMPTY-OUTPUT
+# V2: ONE ROW PER MATCH with neither PARTITION BY nor MEASURES is rejected.
+query error MATCH_RECOGNIZE ONE ROW PER MATCH requires at least one PARTITION BY or MEASURES expression
+WITH t(ord) AS (VALUES (1))
+SELECT * FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-VAL-NAV-CONSTANT-FIRST
+# V3: Navigation arguments must reference at least one input column or row-scoped metadata.
+query error argument must reference at least one input column or CLASSIFIER
+WITH t(ord, v) AS (VALUES (1, 10))
+SELECT m FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES FIRST(1) AS m
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-VAL-NAV-MATCH-NUMBER-ONLY
+# V3: MATCH_NUMBER() alone does not satisfy the row-reference requirement.
+query error argument must reference at least one input column or CLASSIFIER
+WITH t(ord, v) AS (VALUES (1, 10))
+SELECT m FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES PREV(MATCH_NUMBER()) AS m
+    ONE ROW PER MATCH
+    PATTERN (A)
+    DEFINE A AS TRUE
+);
+
+# CASE_ID: EXS-VAL-OUTPUT-QUALIFIER-STRIPPED
+# V5a: Input table qualifier is stripped from MATCH_RECOGNIZE output columns.
+query error No field named t\.v
+WITH t(ord, v) AS (VALUES (1, 10), (2, 20))
+SELECT t.v FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE A AS v > 0
+);
+
+# CASE_ID: EXS-VAL-OUTPUT-QUALIFIER-ALIASED
+query II
+WITH t(ord, v) AS (VALUES (1, 10), (2, 20))
+SELECT m.ord, m.v FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE A AS v > 0
+) AS m
+ORDER BY m.ord;
+----
+1 10
+2 20
+
+# CASE_ID: EXS-VAL-SHADOWED-INPUT-QUALIFIER
+# V5b: Pattern variable sharing the input table qualifier binds per clause scope.
+query II
+WITH t(k, v) AS (VALUES (1, 10), (1, 20), (2, 5))
+SELECT k, total FROM t MATCH_RECOGNIZE (
+    PARTITION BY t.k
+    ORDER BY t.v
+    MEASURES SUM(t.v) AS total
+    ONE ROW PER MATCH
+    PATTERN (t+)
+    DEFINE t AS t.v > 0
+)
+ORDER BY k;
+----
+1 30
+2 5
+
+# CASE_ID: EXS-VAL-NO-TERMINAL-EMPTY
+# S1: Empty matches start only at physical rows; bare `$` emits no rows.
+query I
+WITH t(ord) AS (VALUES (1), (2), (3))
+SELECT mn FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS mn
+    ONE ROW PER MATCH
+    PATTERN (A* $)
+    DEFINE A AS FALSE
+);
+----
+
+# CASE_ID: EXS-VAL-PHYSICAL-EMPTY-ONLY
+query II
+WITH t(ord) AS (VALUES (1), (2), (3))
+SELECT ord, mn FROM t MATCH_RECOGNIZE (
+    ORDER BY ord
+    MEASURES MATCH_NUMBER() AS mn
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (A*)
+    DEFINE A AS FALSE
+)
+ORDER BY ord;
+----
+1 1
+2 2
+3 3
+
+# CASE_ID: EXS-VAL-NULLABLE-WITH-UNMATCHED-START-ANCHOR-ORDER
+# Anchored nullable pattern with WITH UNMATCHED ROWS preserves input order.
+query IIT
+WITH t(id, v) AS (VALUES (1, 0), (2, 0), (3, 1))
+SELECT id, mn, cls FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (^ | B)
+    DEFINE B AS v = 1
+)
+ORDER BY id;
+----
+1 1 NULL
+2 NULL NULL
+3 2 B
+
+# CASE_ID: EXS-VAL-NULLABLE-WITH-UNMATCHED-END-ANCHOR-ORDER
+query IIT
+WITH t(id, v) AS (VALUES (1, 0), (2, 1))
+SELECT id, mn, cls FROM t MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (A? $)
+    DEFINE A AS v = 1
+)
+ORDER BY id;
+----
+1 NULL NULL
+2 1 A
+
+# CASE_ID: EXS-VAL-SHADOWED-INPUT-QUALIFIER-BARE-DEFINE
+# Bare input columns stay static when a pattern variable matches the table name.
+query II
+WITH t(k, v) AS (VALUES (1, 10), (1, 20), (2, 5))
+SELECT k, total FROM t MATCH_RECOGNIZE (
+    PARTITION BY t.k
+    ORDER BY t.v
+    MEASURES SUM(t.v) AS total
+    ONE ROW PER MATCH
+    PATTERN (t+)
+    DEFINE t AS v > 0
+)
+ORDER BY k;
+----
+1 30
+2 5
+
+# CASE_ID: EXS-VAL-SHADOWED-INPUT-QUALIFIER-SIBLING-BARE
+query III
+WITH t(k, v) AS (VALUES (1, 10), (1, 20), (2, 5), (2, 15))
+SELECT k, first_v, second_v FROM t MATCH_RECOGNIZE (
+    PARTITION BY t.k
+    ORDER BY t.v
+    MEASURES t.v AS first_v, a.v AS second_v
+    ONE ROW PER MATCH
+    PATTERN (t a)
+    DEFINE t AS v <= 10, a AS v > 10
+)
+ORDER BY k;
+----
+1 10 20
+2 5 15
+
+# CASE_ID: EXS-VAL-SHADOWED-INPUT-QUALIFIER-WINDOW-AND-PREV
+query II
+WITH t(k, v) AS (VALUES (1, 10), (1, 20), (1, 30))
+SELECT k, total FROM t MATCH_RECOGNIZE (
+    PARTITION BY t.k
+    ORDER BY t.v
+    MEASURES SUM(t.v) AS total
+    ONE ROW PER MATCH
+    PATTERN (t+)
+    DEFINE t AS (PREV(t.v) IS NULL OR t.v > PREV(t.v)) AND v <= MAX(v) OVER (PARTITION BY k)
+)
+ORDER BY k;
+----
+1 60

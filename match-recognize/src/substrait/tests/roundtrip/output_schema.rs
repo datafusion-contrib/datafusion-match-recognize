@@ -87,7 +87,7 @@ async fn equal_volatile_prepared_windows_roundtrip_as_distinct_fields() -> Resul
         &ctx,
         "SELECT ts FROM t MATCH_RECOGNIZE (
             ORDER BY ts ALL ROWS PER MATCH PATTERN (A+)
-            DEFINE A AS PREV(RANDOM()) <> PREV(RANDOM()))",
+            DEFINE A AS PREV(RANDOM() + price) <> PREV(RANDOM() + price))",
     )
     .await?;
     let state = ctx.state();

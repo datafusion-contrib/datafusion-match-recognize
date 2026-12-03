@@ -15,7 +15,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::core::{AfterMatchSkip, MatchRecognizeOutputContract, Pattern, Symbol};
+use crate::core::{
+    AfterMatchSkip, MatchRecognizeOutputContract, Pattern, RowsPerMatch, Symbol,
+};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
     Column, DFSchema, Result, ScalarValue, TableReference, plan_err,
@@ -28,7 +30,7 @@ use super::spec::{BoundMatchSpec, CanonicalBoundMatchSpec};
 use super::validate::{
     SourceClause, is_mr_reserved_function_name, reject_reserved_identifier,
     validate_clause_source_expr, validate_column_identifiers, validate_input_expr,
-    validate_input_schema_identifiers, validate_pattern_symbols_and_input_qualifiers,
+    validate_input_schema_identifiers, validate_pattern_symbols_and_quantifiers,
 };
 
 pub(super) struct CanonicalSymbolMap {
@@ -80,7 +82,7 @@ pub(crate) fn canonicalize_bound_match_spec(
     capabilities.validate_for_spec(spec)?;
     crate::planning::type_validation::validate_schema(input_schema)?;
     validate_input_schema_identifiers(input_schema)?;
-    validate_pattern_symbols_and_input_qualifiers(input_schema, spec)?;
+    validate_pattern_symbols_and_quantifiers(spec)?;
 
     let pattern_symbols = CanonicalSymbolMap::new(&spec.symbols);
     spec.symbols = pattern_symbols.canonical_symbols();
@@ -152,6 +154,16 @@ pub(crate) fn canonicalize_bound_match_spec(
                 raw,
             )?;
         }
+    }
+
+    if spec.source_rows_per_match == RowsPerMatch::OneRow
+        && matches!(spec.output, MatchRecognizeOutputContract::Derived)
+        && spec.partition_by.is_empty()
+        && spec.measures.is_empty()
+    {
+        return plan_err!(
+            "MATCH_RECOGNIZE ONE ROW PER MATCH requires at least one PARTITION BY or MEASURES expression"
+        );
     }
 
     Ok(canonical)
@@ -284,7 +296,7 @@ fn canonicalize_source_expr(
             _ => Ok(()),
         },
         &mut |input| {
-            validate_input_expr(pattern_symbols, &input)?;
+            validate_input_expr(input_schema, pattern_symbols, &input)?;
             canonicalize_input_expr_columns(input_schema, input)
         },
         &mut |column| {
@@ -326,6 +338,7 @@ fn canonicalize_source_column(
 ) -> Result<Column> {
     if let Some(relation) = &column.relation
         && pattern_symbols.contains_relation(relation)
+        && input_schema.qualified_field_from_column(&column).is_err()
     {
         return plan_err!(
             "MATCH_RECOGNIZE source {context} '{}.{}' uses pattern symbol qualifier '{}'; source-column qualifiers must identify input relations",

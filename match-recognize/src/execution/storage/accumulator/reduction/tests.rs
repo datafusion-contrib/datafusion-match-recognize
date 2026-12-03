@@ -132,9 +132,7 @@ fn selected_reduction_wide_cycle_matches_checked_history_and_empty() -> Result<(
     ];
     let empty = [None, Some(0), None, None, None, Some(0)];
     for compact in [true, false] {
-        let mut acc = MatchAccumulator::try_new_unbounded(
-            f.schema.clone(),
-            f.compiled.clone(),
+        let mut acc = MatchAccumulator::try_new_unbounded(            f.compiled.clone(),
             8,
             plan.clone(),
         )?;
@@ -210,7 +208,6 @@ fn selected_reduction_cancellation_and_denial_release_private_winner() -> Result
             f.compiled.clone(),
             1,
             plan.clone(),
-            OutputPartitionBindings::default(),
             memory.new_empty(),
             memory.new_empty(),
         )?;
@@ -269,7 +266,6 @@ fn selected_reduction_retries_a_partially_prepared_flush() -> Result<()> {
         f.compiled.clone(),
         8,
         mixed_plan(&f, 3)?,
-        OutputPartitionBindings::default(),
         memory.new_empty(),
         memory.new_empty(),
     )?;
@@ -323,7 +319,6 @@ fn selected_reductions_resume_after_admission_denial_and_publication_cancellatio
         test_case.compiled.clone(),
         2,
         mixed_plan(&test_case, 6)?,
-        OutputPartitionBindings::default(),
         reservation.new_empty(),
         reservation.new_empty(),
     )?;
@@ -407,9 +402,7 @@ fn slice_reductions_use_bounded_resumable_work() -> Result<()> {
             )],
             &test_case.compiled,
         )?;
-        let mut acc = MatchAccumulator::try_new_unbounded(
-            test_case.schema.clone(),
-            test_case.compiled.clone(),
+        let mut acc = MatchAccumulator::try_new_unbounded(            test_case.compiled.clone(),
             8,
             plan,
         )?;
@@ -493,9 +486,7 @@ fn named_facts_after_a_register_resume_from_runs() -> Result<()>
             summaries,
             &f.compiled,
         )?;
-        let mut acc = MatchAccumulator::try_new_unbounded(
-            f.schema.clone(),
-            f.compiled.clone(),
+        let mut acc = MatchAccumulator::try_new_unbounded(            f.compiled.clone(),
             8,
             plan,
         )?;
@@ -576,7 +567,6 @@ fn register_winner_retries_after_a_missing_value_or_late_denial() -> Result<()> 
         f.compiled.clone(),
         8,
         plan,
-        OutputPartitionBindings::default(),
         block.new_empty(),
         block.new_empty(),
     )?;
@@ -678,9 +668,7 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
             summaries,
             &f.compiled,
         )?;
-        let mut acc = MatchAccumulator::try_new_unbounded(
-            f.schema.clone(),
-            f.compiled.clone(),
+        let mut acc = MatchAccumulator::try_new_unbounded(            f.compiled.clone(),
             8,
             plan,
         )?;
@@ -758,9 +746,7 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
         ],
         &f.compiled,
     )?;
-    let mut acc = MatchAccumulator::try_new_unbounded(
-        f.schema.clone(),
-        f.compiled.clone(),
+    let mut acc = MatchAccumulator::try_new_unbounded(        f.compiled.clone(),
         8,
         plan,
     )?;
@@ -834,9 +820,7 @@ fn offset_edges_resume_inside_long_cycle_words_and_check_cancellation() -> Resul
         &f.compiled,
     )?;
     for cancel in [false, true] {
-        let mut acc = MatchAccumulator::try_new_unbounded(
-            f.schema.clone(),
-            f.compiled.clone(),
+        let mut acc = MatchAccumulator::try_new_unbounded(            f.compiled.clone(),
             8,
             plan.clone(),
         )?;

@@ -27,9 +27,10 @@ mod output_finalization;
 pub(crate) use crate::planning::define::preparation::{
     prepare_input_from_logical_spec, process_defines,
 };
+#[cfg(feature = "substrait")]
+pub(crate) use input_keys::prepared_key_source;
 pub(crate) use input_keys::{
     materialize_partition_keys, materialize_volatile_keys, normalize_partition_keys,
-    prepared_key_source,
 };
 pub(crate) use node_assembly::{
     MatcherNodeSpec, MatcherOutputMode, NodeOutputSpec, assemble_node_from_logical_parts,

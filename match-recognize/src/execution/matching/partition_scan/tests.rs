@@ -1182,7 +1182,6 @@ impl PartitionActivationHarness {
             crate::config::YieldPolicy::from_test_budget(100),
             Arc::clone(&compiled),
             1,
-            Default::default(),
             false,
             None,
             ExecutionPartitionId::new(0),
@@ -2066,11 +2065,6 @@ fn unmatched_finalization_bounds_batch_size_and_pool_memory_on_large_sole_partit
     let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched);
     let resolved_output =
         resolve_test_output(&schema, compiled.as_ref(), rows_per_match.clone());
-    let output_bindings = OutputPartitionBindings::try_new(
-        schema.as_ref(),
-        resolved_output.as_ref(),
-        std::iter::empty(),
-    )?;
 
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL_LIMIT));
     let state_memory =
@@ -2081,7 +2075,6 @@ fn unmatched_finalization_bounds_batch_size_and_pool_memory_on_large_sole_partit
         crate::config::YieldPolicy::from_test_budget(64),
         Arc::clone(&compiled),
         1,
-        output_bindings,
         false,
         None,
         ExecutionPartitionId::new(0),
@@ -2272,7 +2265,7 @@ fn unmatched_finalization_preserves_virtual_eof_match_order_with_bounded_batches
     assert!(emitted.len() >= 5);
     let combined =
         datafusion::arrow::compute::concat_batches(&emitted[0].schema(), &emitted)?;
-    assert_eq!(combined.num_rows(), ROWS + 1);
+    assert_eq!(combined.num_rows(), ROWS);
     let ids = combined
         .column_by_name("id")
         .unwrap()
@@ -2297,15 +2290,11 @@ fn unmatched_finalization_preserves_virtual_eof_match_order_with_bounded_batches
         .as_any()
         .downcast_ref::<Int64Array>()
         .unwrap();
-    assert!(ids.is_null(0));
-    assert!(classifiers.is_null(0));
-    assert_eq!(match_nums.value(0), 1);
-    assert_eq!(seq_nums.value(0), 1);
     for row in 0..ROWS {
-        assert_eq!(ids.value(row + 1), row as u32);
-        assert!(classifiers.is_null(row + 1));
-        assert!(match_nums.is_null(row + 1));
-        assert!(seq_nums.is_null(row + 1));
+        assert_eq!(ids.value(row), row as u32);
+        assert!(classifiers.is_null(row));
+        assert!(match_nums.is_null(row));
+        assert!(seq_nums.is_null(row));
     }
     drop(bound);
     context.accumulator.validate_no_pending_builder_tail()?;

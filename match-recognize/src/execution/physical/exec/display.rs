@@ -119,22 +119,11 @@ pub(super) fn format_exec_display(
     format_runtime_shape(exec, f)?;
     let stream = exec.program().output_plan().stream();
     use crate::core::{EmptyMatchesMode, RowsPerMatch};
-    if stream.original_rows_per_match() != stream.rows_per_match()
-        && *stream.rows_per_match() == RowsPerMatch::AllRows(EmptyMatchesMode::Omit)
-    {
-        write!(f, ", synthetic_filter=[omit_empty]")?;
-    } else {
-        match (
-            stream.original_rows_per_match() != stream.rows_per_match(),
-            stream.suppresses_terminal_empty(),
-        ) {
-            (true, true) => write!(
-                f,
-                ", synthetic_filter=[omit_unmatched, omit_terminal_empty]"
-            )?,
-            (true, false) => write!(f, ", synthetic_filter=[omit_unmatched]")?,
-            (false, true) => write!(f, ", synthetic_filter=[omit_terminal_empty]")?,
-            (false, false) => {}
+    if stream.original_rows_per_match() != stream.rows_per_match() {
+        if *stream.rows_per_match() == RowsPerMatch::AllRows(EmptyMatchesMode::Omit) {
+            write!(f, ", synthetic_filter=[omit_empty]")?;
+        } else {
+            write!(f, ", synthetic_filter=[omit_unmatched]")?;
         }
     }
     if let Some(group) = exec.grouped_input() {

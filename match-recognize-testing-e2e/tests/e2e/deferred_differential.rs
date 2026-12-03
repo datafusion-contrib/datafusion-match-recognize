@@ -692,7 +692,7 @@ ORDER BY part, match_no";
         .await?;
     assert_eq!(
         run_query_lines(&context, QUERY, "metadata COUNT measures equivalence").await?,
-        ["1 1 2 2 2 2 2", "1 2 0 0 0 0 0", "1 3 0 0 0 0 0"]
+        ["1 1 2 2 2 2 2", "1 2 0 0 0 0 0"]
     );
 
     Ok(())

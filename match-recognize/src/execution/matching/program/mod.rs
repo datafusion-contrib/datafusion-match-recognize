@@ -87,14 +87,9 @@ impl ExecutableMatchProgram {
         self.output_plan().rows_per_match()
     }
 
-    pub(crate) fn with_synthetic_row_filter(
-        &self,
-        rows: RowsPerMatch,
-        suppress_terminal_empty: bool,
-    ) -> Result<Self> {
+    pub(crate) fn with_synthetic_row_filter(&self, rows: RowsPerMatch) -> Result<Self> {
         self.with_filtered_output(
-            Arc::clone(self.output_plan())
-                .with_synthetic_row_filter(rows, suppress_terminal_empty)?,
+            Arc::clone(self.output_plan()).with_synthetic_row_filter(rows)?,
         )
     }
 
@@ -120,7 +115,6 @@ impl ExecutableMatchProgram {
             RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::WithUnmatched)
         ) && matches!(self.after_match_skip(), ResolvedAfterMatchSkip::PastLastRow)
             && !self.output_plan().stream().emits_navigation_buffer_rows()
-            && self.compiled_automaton().min_match_rows() > 0
             && !self.stream_requirements().interleaves_logical_partitions
     }
 

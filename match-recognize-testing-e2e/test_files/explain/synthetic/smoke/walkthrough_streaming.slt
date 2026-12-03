@@ -30,8 +30,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: readings.sensor ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.sensor, readings.seq, readings.temperature, __mr_match_number AS match_no, __mr_classifier AS role
+01)Sort: sensor ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.sensor AS sensor, readings.seq AS seq, readings.temperature AS temperature, __mr_match_number AS match_no, __mr_classifier AS role
 03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.sensor,readings.seq,readings.temperature], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < Int64(20) IS TRUE AS __mr_symbol_cold, readings.temperature >= Int64(20) IS TRUE AS __mr_symbol_warm
 05)--------TableScan: readings projection=[sensor, seq, temperature]
@@ -48,11 +48,12 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: readings.sensor ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[RISING] symbols=[RISING] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[RISING: readings.temperature < __mr_expr_0] output={passthrough_columns=[readings.sensor,readings.seq,readings.temperature]}
-03)----Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < __mr_expr_0 IS TRUE AS __mr_symbol_rising
-04)------WindowAggr: windowExpr=[[lead(readings.temperature, UInt64(1), NULL) PARTITION BY [readings.sensor] ORDER BY [readings.seq ASC NULLS LAST] ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING AS __mr_expr_0]]
-05)--------TableScan: readings projection=[sensor, seq, temperature]
+01)Sort: sensor ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.sensor AS sensor, readings.seq AS seq, readings.temperature AS temperature
+03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[RISING] symbols=[RISING] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[RISING: readings.temperature < __mr_expr_0] output={passthrough_columns=[readings.sensor,readings.seq,readings.temperature]}
+04)------Projection: readings.sensor, readings.seq, readings.temperature, readings.temperature < __mr_expr_0 IS TRUE AS __mr_symbol_rising
+05)--------WindowAggr: windowExpr=[[lead(readings.temperature, UInt64(1), NULL) PARTITION BY [readings.sensor] ORDER BY [readings.seq ASC NULLS LAST] ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING AS __mr_expr_0]]
+06)----------TableScan: readings projection=[sensor, seq, temperature]
 physical_plan
 01)MatchRecognizePatternExec: pattern=[RISING], input_mode=HashGrouped, defines=[RISING: Static], static_input=PackedNavigation output={passthrough_columns=[sensor,seq,temperature]}
 02)--HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
@@ -65,11 +66,12 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: readings.sensor ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[TAIL] symbols=[TAIL] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[TAIL: __mr_expr_0 IS NULL] output={passthrough_columns=[readings.sensor,readings.seq,readings.temperature]}
-03)----Projection: readings.sensor, readings.seq, readings.temperature, __mr_expr_0 IS NULL AS __mr_symbol_tail
-04)------WindowAggr: windowExpr=[[lead(readings.temperature, UInt64(1), NULL) PARTITION BY [readings.sensor] ORDER BY [readings.seq ASC NULLS LAST] ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING AS __mr_expr_0]]
-05)--------TableScan: readings projection=[sensor, seq, temperature]
+01)Sort: sensor ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.sensor AS sensor, readings.seq AS seq, readings.temperature AS temperature
+03)----MatchRecognize: partition_by=[readings.sensor] order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[TAIL] symbols=[TAIL] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[TAIL: __mr_expr_0 IS NULL] output={passthrough_columns=[readings.sensor,readings.seq,readings.temperature]}
+04)------Projection: readings.sensor, readings.seq, readings.temperature, __mr_expr_0 IS NULL AS __mr_symbol_tail
+05)--------WindowAggr: windowExpr=[[lead(readings.temperature, UInt64(1), NULL) PARTITION BY [readings.sensor] ORDER BY [readings.seq ASC NULLS LAST] ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING AS __mr_expr_0]]
+06)----------TableScan: readings projection=[sensor, seq, temperature]
 physical_plan
 01)MatchRecognizePatternExec: pattern=[TAIL], input_mode=HashGrouped, defines=[TAIL: Static], static_input=PackedNavigation output={passthrough_columns=[sensor,seq,temperature]}
 02)--HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted

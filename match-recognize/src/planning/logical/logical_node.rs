@@ -48,7 +48,6 @@ use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::common::float_semantics::has_float_leaf;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, plan_err};
-#[cfg(any(test, feature = "substrait"))]
 use datafusion::logical_expr::Extension;
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{
@@ -60,13 +59,6 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
-
-/// Remove aliases at every level of an expression before formatting it.
-pub(crate) fn unalias_fully(expr: Expr) -> Expr {
-    expr.transform_down(|e| Ok(Transformed::yes(e.unalias())))
-        .expect("unalias should never fail")
-        .data
-}
 
 /// DataFusion's logical-plan node for matching patterns in ordered rows.
 #[derive(Clone, Debug)]
@@ -236,7 +228,7 @@ impl fmt::Display for MatchRecognize {
         let define_strs: Vec<String> = self
             .program
             .static_defines()
-            .map(|ne| format!("{}: {}", ne.name, unalias_fully(ne.expr.clone())))
+            .map(|ne| format!("{}: {}", ne.name, ne.expr.clone().unalias_nested().data))
             .collect();
         fmt_list(f, "defines", &define_strs)?;
 
@@ -248,9 +240,10 @@ impl fmt::Display for MatchRecognize {
                 .selected_match_summaries()
                 .iter()
                 .map(|summary| {
-                    let display_expr = unalias_fully(Expr::AggregateFunction(
-                        summary.aggregate().clone(),
-                    ));
+                    let display_expr =
+                        Expr::AggregateFunction(summary.aggregate().clone())
+                            .unalias_nested()
+                            .data;
                     format!("{}: {}", summary.column_name(), display_expr)
                 })
                 .collect::<Vec<_>>();
@@ -447,6 +440,7 @@ impl MatchRecognize {
 
     /// Return the original defining expression of a prepared input column.
     /// Source exporters use it to reject changes hidden by projection merging.
+    #[cfg(feature = "substrait")]
     pub(crate) fn prepared_expr(&self, name: &str) -> Option<&Expr> {
         self.prepared_exprs
             .iter()
@@ -456,8 +450,8 @@ impl MatchRecognize {
 
     /// Return the source form of a retained prepared input expression.
     ///
-    /// Export rebases window keys to their source expressions. Physical output
-    /// retains named partition columns on empty rows even after key preparation.
+    /// Export rebases window keys to their source expressions.
+    #[cfg(feature = "substrait")]
     pub(crate) fn prepared_source_expr(&self, name: &str) -> Option<&Expr> {
         self.prepared_expr(name).map(|expr| {
             crate::planning::phases::prepared_key_source(expr).unwrap_or(expr)
@@ -533,7 +527,7 @@ fn validate_selected_match_summaries(
     Ok(())
 }
 
-pub(super) fn validate_candidate_types(
+fn validate_candidate_types(
     program: &LogicalMatchProgram,
     input_schema: &DFSchemaRef,
 ) -> Result<()> {
@@ -567,7 +561,7 @@ pub(super) fn validate_candidate_types(
     Ok(())
 }
 
-pub(super) fn format_candidate_defines(
+fn format_candidate_defines(
     program: &LogicalMatchProgram,
     f: &mut fmt::Formatter,
 ) -> fmt::Result {
@@ -584,7 +578,7 @@ pub(super) fn format_candidate_defines(
                 "{} ({}): {}",
                 extraction.column_name(),
                 kind_str,
-                unalias_fully(extraction.expr().clone())
+                extraction.expr().clone().unalias_nested().data
             )
         })
         .collect();
@@ -598,7 +592,7 @@ pub(super) fn format_candidate_defines(
             Some(format!(
                 "{}: {}",
                 symbol.name(),
-                unalias_fully(expr.clone())
+                expr.clone().unalias_nested().data
             ))
         })
         .collect();
@@ -608,7 +602,9 @@ pub(super) fn format_candidate_defines(
         .managed_aggregates()
         .iter()
         .map(|agg| {
-            let display_expr = unalias_fully(Expr::AggregateFunction(agg.func().clone()));
+            let display_expr = Expr::AggregateFunction(agg.func().clone())
+                .unalias_nested()
+                .data;
             format!("{}: {}", agg.column_name(), display_expr)
         })
         .collect();
@@ -617,7 +613,7 @@ pub(super) fn format_candidate_defines(
     Ok(())
 }
 
-pub(super) fn extend_required_inputs(
+fn extend_required_inputs(
     program: &LogicalMatchProgram,
     input_schema: &DFSchemaRef,
     required_input_indices: &mut HashSet<usize>,
@@ -661,9 +657,11 @@ impl datafusion::logical_expr::UserDefinedLogicalNodeCore for MatchRecognize {
     }
 
     fn expressions(&self) -> Vec<Expr> {
-        // `defines` and `static_extractions` are excluded — the child Projection
-        // consumes their column references to compute __mr_symbol_* columns.
-        // Excluding them allows OptimizeProjections to prune dead columns.
+        // Precomputed static `defines` and `static_extractions` are excluded —
+        // the child Projection consumes their column references to compute
+        // __mr_symbol_* columns, allowing OptimizeProjections to prune dead
+        // columns. Demanded static defines are included because the matcher
+        // evaluates them directly and relies on SimplifyExpressions.
         self.expr_adapter().expressions()
     }
 
@@ -731,8 +729,8 @@ impl datafusion::logical_expr::UserDefinedLogicalNodeCore for MatchRecognize {
             .output()
             .remap(self.input().schema(), new_child_schema);
 
-        // Defines and static extractions are outside the rewrite adapter,
-        // so this rewrite preserves them unchanged.
+        // Non-demanded static defines and static extractions stay outside the
+        // rewrite adapter (their child Projection owns their expressions).
         self.rebuild_with(Arc::new(inputs[0].clone()), exprs, new_output)
     }
 
@@ -816,21 +814,7 @@ impl MatchRecognize {
     /// Expand an explicitly requested one-row boundary whose measures require
     /// DataFusion aggregation. The boundary exposes the first selected row and
     /// stable summary fields, including after a caller prunes or reorders them.
-    #[cfg(any(test, feature = "substrait"))]
     pub(crate) fn grouped_output_plan(&self) -> Result<Option<LogicalPlan>> {
-        self.grouped_output_plan_with(|rows| {
-            Ok(LogicalPlan::Extension(Extension {
-                node: Arc::new(rows),
-            }))
-        })
-    }
-
-    /// Plan the same boundary over an already bound row-matcher input.
-    #[doc(hidden)]
-    pub(crate) fn grouped_output_plan_with(
-        &self,
-        bind_rows: impl FnOnce(MatchRecognize) -> Result<LogicalPlan>,
-    ) -> Result<Option<LogicalPlan>> {
         let program = self.program();
         let LogicalMatchOutput::SelectedSummaries {
             spec,
@@ -886,13 +870,14 @@ impl MatchRecognize {
             metadata,
             classifiers.into_iter().collect(),
             spec.navigation_offsets(),
-        )
-        .with_partition_expr_inputs(true);
+        );
         let rows = self.rebuild_with_output(LogicalMatchOutput::rows(
             RowsPerMatch::AllRows(EmptyMatchesMode::Show),
             row_spec,
         ))?;
-        let rows = bind_rows(rows)?;
+        let rows = LogicalPlan::Extension(Extension {
+            node: Arc::new(rows),
+        });
         let mut bindings = ExprBindings::new(
             rows.schema(),
             self.schema().fields().iter().map(|f| f.name().as_str()),
@@ -1012,6 +997,7 @@ impl ScalarUDFImpl for RawGroupKey {
 enum RewriteSlot<'a> {
     Partition(usize, &'a Expr),
     Order(usize, &'a Expr),
+    Demanded(LogicalSymbolId, &'a Expr),
     Local(LogicalSymbolId, &'a Expr),
     Deferred(LogicalSymbolId, &'a Expr),
     Managed(&'a LogicalManagedAggregate),
@@ -1021,6 +1007,7 @@ impl RewriteSlot<'_> {
         match self {
             Self::Partition(_, expr)
             | Self::Order(_, expr)
+            | Self::Demanded(_, expr)
             | Self::Local(_, expr)
             | Self::Deferred(_, expr) => (*expr).clone(),
             Self::Managed(aggregate) => Expr::AggregateFunction(aggregate.func().clone())
@@ -1028,9 +1015,9 @@ impl RewriteSlot<'_> {
         }
     }
 }
-pub(crate) struct MatchRecognizeExprAdapter<'a>(&'a MatchRecognize);
+struct MatchRecognizeExprAdapter<'a>(&'a MatchRecognize);
 impl<'a> MatchRecognizeExprAdapter<'a> {
-    pub(crate) const fn new(node: &'a MatchRecognize) -> Self {
+    const fn new(node: &'a MatchRecognize) -> Self {
         Self(node)
     }
     fn slots(&self) -> Vec<RewriteSlot<'a>> {
@@ -1050,6 +1037,11 @@ impl<'a> MatchRecognizeExprAdapter<'a> {
                 .enumerate()
                 .map(|(index, order)| RewriteSlot::Order(index, &order.expr)),
         );
+        for symbol in program.symbols() {
+            if let Some(expr) = symbol.demanded_expr() {
+                slots.push(RewriteSlot::Demanded(symbol.id(), expr));
+            }
+        }
         for symbol in program.symbols() {
             if let Some(expr) = symbol.predicate().local_expr() {
                 slots.push(RewriteSlot::Local(symbol.id(), expr));
@@ -1087,6 +1079,7 @@ impl<'a> MatchRecognizeExprAdapter<'a> {
         let program = self.0.program();
         let mut partition_by = program.partition_by().to_vec();
         let mut order_by = program.order_by().to_vec();
+        let mut demanded = vec![None; program.symbols().len()];
         let mut local = vec![None; program.symbols().len()];
         let mut deferred = vec![None; program.symbols().len()];
         let mut aggregates = program
@@ -1098,6 +1091,7 @@ impl<'a> MatchRecognizeExprAdapter<'a> {
             match slot {
                 RewriteSlot::Partition(index, _) => partition_by[index] = expr,
                 RewriteSlot::Order(index, _) => order_by[index].expr = expr,
+                RewriteSlot::Demanded(id, _) => demanded[id.index()] = Some(expr),
                 RewriteSlot::Local(id, _) => local[id.index()] = Some(expr),
                 RewriteSlot::Deferred(id, _) => deferred[id.index()] = Some(expr),
                 RewriteSlot::Managed(old) => {
@@ -1113,10 +1107,15 @@ impl<'a> MatchRecognizeExprAdapter<'a> {
             .symbols()
             .iter()
             .map(|symbol| match symbol.predicate() {
-                LogicalSymbolPredicate::Static { expr }
+                LogicalSymbolPredicate::Static { .. }
                     if symbol.demanded_expr().is_some() =>
                 {
-                    LogicalSymbolInput::demanded(symbol.name(), expr.clone())
+                    LogicalSymbolInput::demanded(
+                        symbol.name(),
+                        demanded[symbol.id().index()]
+                            .take()
+                            .expect("complete demanded rewrite slot"),
+                    )
                 }
                 LogicalSymbolPredicate::Static { expr } => {
                     LogicalSymbolInput::static_(symbol.name(), expr.clone())

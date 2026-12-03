@@ -196,7 +196,7 @@ impl OutputBatchBuilder {
         completed: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<BatchAssembly> {
         let batch = RecordBatch::try_new_with_options(
-            gather::gathered_schema(self.stream.schema(), &output.columns),
+            Arc::clone(self.stream.schema()),
             output.columns,
             &datafusion::arrow::record_batch::RecordBatchOptions::new()
                 .with_row_count(Some(rows)),
@@ -243,7 +243,6 @@ mod tests {
         let mut builder = OutputBatchBuilder::try_new(
             Arc::clone(&template.stream),
             16,
-            PartitionPassthrough::default(),
             0,
             MemoryConsumer::new("compact classifier").register(&pool),
         )?;

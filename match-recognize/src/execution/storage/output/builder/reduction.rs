@@ -403,7 +403,7 @@ impl ReductionColumn {
         Ok(())
     }
 
-    fn reserve(&mut self, spec: &ExecutableReduction) -> Result<()> {
+    pub(super) fn reserve(&mut self, spec: &ExecutableReduction) -> Result<()> {
         if !self.finalized && spec.op == Op::Avg && self.non_null != 0 {
             match (&mut self.result, &spec.input_type, &spec.output_type) {
                 (PrimitiveResult::Float64(col), _, _) => {
@@ -428,7 +428,7 @@ impl ReductionColumn {
         primitive!(&mut self.result, col, col.reserve_result())
     }
 
-    fn append_reserved(&mut self, op: Op) {
+    pub(super) fn append_reserved(&mut self, op: Op) {
         debug_assert!(self.finalized);
         primitive!(&mut self.result, col, col.push_reserved());
         self.reset(op);
@@ -678,62 +678,6 @@ impl OutputBatchBuilder {
     ) -> Result<()> {
         let (summary, slot) = self.summary_output.reduction_mut(index)?;
         slot.set(summary.reduction().expect("bound reduction"), value)
-    }
-
-    /// Capacity and any fallible final arithmetic are settled before a single
-    /// output column consumes its result. The caller can yield between fields.
-    pub(in crate::execution::storage) fn reserve_summary_value(
-        &mut self,
-        index: usize,
-    ) -> Result<()> {
-        let SummaryOutputStorage::DirectCounts {
-            columns,
-            summaries,
-            reductions,
-            row_capacity,
-            ..
-        } = &mut self.summary_output
-        else {
-            return internal_err!("selected summary has no native output storage");
-        };
-        *row_capacity = 0;
-        if let Some(slot) = reductions.as_mut().and_then(|r| r.slots[index].as_mut()) {
-            return slot.reserve(summaries[index].reduction().expect("bound reduction"));
-        }
-        let column = &mut columns[index];
-        if column.values.len() == column.values.capacity() {
-            try_reserve_accounted(
-                &mut column.values,
-                &column.memory,
-                1,
-                "count-summary values",
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(in crate::execution::storage) fn append_reserved_summary_value(
-        &mut self,
-        index: usize,
-        fact: u64,
-    ) {
-        let SummaryOutputStorage::DirectCounts {
-            columns,
-            summaries,
-            reductions,
-            ..
-        } = &mut self.summary_output
-        else {
-            unreachable!("selected summary has native output storage");
-        };
-        if let Some(slot) = reductions.as_mut().and_then(|r| r.slots[index].as_mut()) {
-            slot.append_reserved(
-                summaries[index].reduction().expect("bound reduction").op,
-            );
-        } else {
-            debug_assert!(columns[index].values.len() < columns[index].values.capacity());
-            columns[index].values.push(fact);
-        }
     }
 }
 

@@ -886,3 +886,236 @@ async fn streaming_window_over_order_preserving_repartition_keeps_ordering_requi
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn single_partition_one_row_aggregate_collapses_roundrobin_roundtrip_under_small_batches()
+-> Result<()> {
+    use datafusion::arrow::array::{ArrayRef, Int64Array, StringViewArray};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::physical_plan::aggregates::{
+        AggregateExec, AggregateMode, GroupClusteringMode,
+    };
+    use datafusion::physical_plan::displayable;
+    use datafusion::prelude::SessionConfig;
+
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_limit(16 * 1024 * 1024, 1.0)
+        .build_arc()?;
+    let config = SessionConfig::new()
+        .with_target_partitions(4)
+        .with_batch_size(3);
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_config(config)
+        .with_runtime_env(runtime);
+    let ctx = crate::new_match_recognize_context(state)?;
+    let n = 600_i64;
+    let labels: StringViewArray = (0..n)
+        .map(|i| {
+            Some(if i % 3 == 0 {
+                "DELIVER IN PERSON"
+            } else {
+                "TAKE BACK RETURN!"
+            })
+        })
+        .collect();
+    ctx.register_batch(
+        "items",
+        RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(Int64Array::from_iter_values(0..n)) as ArrayRef,
+            ),
+            ("label", Arc::new(labels) as ArrayRef),
+        ])?,
+    )?;
+
+    let sql = "SELECT mn, first_lbl, next_lbl, d FROM items MATCH_RECOGNIZE (
+        ORDER BY ts
+        MEASURES
+            MATCH_NUMBER() AS mn,
+            FIRST(A.label) AS first_lbl,
+            NEXT(B.label, 1) AS next_lbl,
+            COUNT(DISTINCT A.ts) AS d
+        ONE ROW PER MATCH
+        PATTERN (B* A)
+        DEFINE
+            B AS ts % 3 <> 2,
+            A AS ts % 3 = 2
+    ) ORDER BY mn";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let rendered = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(
+        !rendered.contains("RepartitionExec: partitioning=RoundRobinBatch"),
+        "expected no RoundRobinBatch fan-out above 1-partition matcher:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("mode=FinalPartitioned"),
+        "expected single streaming aggregate instead of FinalPartitioned:\n{rendered}"
+    );
+    let mut found_single_full = false;
+    let mut stack = vec![Arc::clone(&plan)];
+    while let Some(node) = stack.pop() {
+        if let Some(agg) = node.downcast_ref::<AggregateExec>()
+            && agg.mode() == &AggregateMode::Single
+            && agg.group_clustering_mode() == &GroupClusteringMode::Full
+        {
+            found_single_full = true;
+        }
+        for child in node.children() {
+            stack.push(Arc::clone(child));
+        }
+    }
+    assert!(
+        found_single_full,
+        "expected AggregateExec(mode=Single, group_clustering_mode=Full):\n{rendered}"
+    );
+
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 200);
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_offset()
+-> Result<()> {
+    use super::collapse_roundrobin_window_roundtrip;
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::compute::concat_batches;
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+    use datafusion::physical_plan::Partitioning;
+    use datafusion::physical_plan::aggregates::{
+        AggregateExec, AggregateMode, PhysicalGroupBy,
+    };
+    use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+    use datafusion::physical_plan::limit::GlobalLimitExec;
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
+    use datafusion::prelude::SessionConfig;
+
+    let ctx = crate::new_match_recognize_context(
+        datafusion::execution::SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(SessionConfig::new().with_target_partitions(1)),
+    )?;
+    ctx.register_batch(
+        "items",
+        RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])) as ArrayRef,
+            ),
+            (
+                "v",
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50, 60])) as ArrayRef,
+            ),
+        ])?,
+    )?;
+    let base_plan = ctx
+        .sql(
+            "SELECT mn, total FROM items MATCH_RECOGNIZE (
+                ORDER BY ts
+                MEASURES MATCH_NUMBER() AS mn, COUNT(DISTINCT v) AS total
+                ONE ROW PER MATCH
+                PATTERN (A A)
+                DEFINE A AS v > 0
+            )",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    fn find_single_agg(plan: &Plan) -> Option<&AggregateExec> {
+        if let Some(agg) = plan.downcast_ref::<AggregateExec>() {
+            return Some(agg);
+        }
+        plan.children().into_iter().find_map(find_single_agg)
+    }
+    let orig_agg = find_single_agg(&base_plan).expect("aggregate over matcher");
+    assert_eq!(orig_agg.mode(), &AggregateMode::Single);
+    let matcher_input = Arc::clone(orig_agg.input());
+    assert_eq!(matcher_input.output_partitioning().partition_count(), 1);
+
+    let rr: Plan = Arc::new(RepartitionExec::try_new(
+        Arc::clone(&matcher_input),
+        Partitioning::RoundRobinBatch(2),
+    )?);
+    let partial: Plan = Arc::new(AggregateExec::try_new(
+        AggregateMode::Partial,
+        orig_agg.group_expr().clone(),
+        orig_agg.aggr_expr().to_vec(),
+        orig_agg.filter_expr().to_vec(),
+        rr,
+        matcher_input.schema(),
+    )?);
+    let coalesce: Plan = Arc::new(CoalescePartitionsExec::new(Arc::clone(&partial)));
+    // Sort partial groups in descending order on the group key (`mn DESC`).
+    let partial_mn_idx = partial.schema().index_of("__mr_match_number")?;
+    let reversed_sort: Plan = Arc::new(SortExec::new(
+        LexOrdering::new(vec![PhysicalSortExpr {
+            expr: Arc::new(Column::new("__mr_match_number", partial_mn_idx)),
+            options: datafusion::arrow::compute::SortOptions {
+                descending: true,
+                nulls_first: true,
+            },
+        }])
+        .unwrap(),
+        coalesce,
+    ));
+    let final_group = PhysicalGroupBy::new_single(
+        orig_agg
+            .group_expr()
+            .output_exprs()
+            .into_iter()
+            .zip(orig_agg.group_expr().expr())
+            .map(|(expr, (_, name))| (expr, name.clone()))
+            .collect(),
+    );
+    let final_agg: Plan = Arc::new(AggregateExec::try_new(
+        AggregateMode::Final,
+        final_group,
+        orig_agg.aggr_expr().to_vec(),
+        orig_agg.filter_expr().to_vec(),
+        reversed_sort,
+        matcher_input.schema(),
+    )?);
+    assert!(final_agg.output_ordering().is_some());
+
+    // Place a key-dropping ProjectionExec and an OFFSET/LIMIT above `final_agg`
+    // so the root exposes no output_ordering while still observing group order.
+    let total_idx = final_agg.schema().fields().len() - 1;
+    let total_name = final_agg.schema().field(total_idx).name().clone();
+    let projected: Plan = Arc::new(ProjectionExec::try_new(
+        vec![(
+            Arc::new(Column::new(&total_name, total_idx)) as Arc<dyn PhysicalExpr>,
+            total_name,
+        )],
+        Arc::clone(&final_agg),
+    )?);
+    let offset: Plan = Arc::new(CoalescePartitionsExec::new(Arc::new(
+        GlobalLimitExec::new(final_agg, 1, Some(1)),
+    )));
+    for root in [projected, offset] {
+        assert!(root.output_ordering().is_none());
+        assert!(super::input_requirements_hold(&root));
+        check_plan_tree_sanity(&root, &ConfigOptions::default().optimizer)?;
+        let result = collapse_roundrobin_window_roundtrip(Arc::clone(&root))?;
+        assert!(
+            Arc::ptr_eq(&root, &result),
+            "reversed SortExec below Final AggregateExec must not be dropped"
+        );
+        let expected = collect(reset_plan_states(root)?, ctx.task_ctx()).await?;
+        let actual =
+            collect(reset_plan_states(Arc::clone(&result))?, ctx.task_ctx()).await?;
+        assert_eq!(
+            concat_batches(&result.schema(), &actual)?,
+            concat_batches(&result.schema(), &expected)?
+        );
+    }
+    Ok(())
+}

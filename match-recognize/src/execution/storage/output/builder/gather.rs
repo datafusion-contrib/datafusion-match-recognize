@@ -24,16 +24,14 @@ use datafusion::arrow::array::{AsArray, PrimitiveArray, make_array};
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use datafusion::arrow::datatypes::{
     ArrowPrimitiveType, DataType, Date32Type, Date64Type, Decimal128Type, Float32Type,
-    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit,
+    Float64Type, Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit,
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::common::ScalarValue;
-pub(crate) use datafusion_hash_grouped_order::gather::{
-    canonical_interleave_type, contains_run_end_encoded, retype_gather_data,
-};
 use datafusion_hash_grouped_order::gather::{
-    compact_byte_view_array, interleave_compact_with_memory,
+    canonical_interleave_type, compact_byte_view_array, interleave_compact_with_memory,
+    retype_gather_data,
 };
 
 /// Sentinel coordinate in an edge column indicating that the edge resolved to
@@ -54,7 +52,7 @@ impl OutputBatchBuilder {
     ) -> Result<Option<RecordBatch>> {
         self.release_unused_classifier_bytes()?;
         let output_len = self.len();
-        self.validate_pending_output(output_len, output_len == 0, completed)?;
+        self.validate_pending_output(output_len, completed)?;
         if output_len == 0 {
             return Ok(None);
         }
@@ -140,7 +138,6 @@ fn gather_edges(
     else {
         return Ok(());
     };
-    let expected = builder.rows_without_input.unwrap_or(builder.row_refs.len());
     let mut source = None;
     for (index, (summary, column)) in summaries.iter().zip(columns.iter_mut()).enumerate()
     {
@@ -152,11 +149,6 @@ fn gather_edges(
         }
         if let Some(Some(slot)) = reductions.as_mut().and_then(|r| r.slots.get_mut(index))
         {
-            if slot.len() != expected {
-                return internal_err!(
-                    "selected reduction output length changed during flush"
-                );
-            }
             let reservation = builder.memory.new_empty();
             let spec = summary.reduction().expect("bound reduction");
             let array = slot.prepare_array(&spec.output_type, &reservation)?;
@@ -164,12 +156,7 @@ fn gather_edges(
             completed(1)?;
             continue;
         }
-        if reductions.is_some() && column.values.len() != expected {
-            return internal_err!(
-                "selected count or edge output length changed during flush"
-            );
-        }
-        if reductions.is_some() || summary.edge().is_none() {
+        if summary.edge().is_none() {
             completed(1)?;
         }
         if let Some(endpoint) = summary.metadata() {
@@ -299,11 +286,7 @@ fn gather_edges(
             }
         }
         completed(chunk.len())?;
-        let null_type = coordinates
-            .sources
-            .batches
-            .contains(&SourceBatch::Virtual)
-            .then_some(field_type);
+        let has_virtual = coordinates.sources.batches.contains(&SourceBatch::Virtual);
         let default_scalar = if coordinates
             .sources
             .batches
@@ -321,7 +304,8 @@ fn gather_edges(
         let memory = builder.memory.new_empty();
         let array = source.interleave_column(
             input_index,
-            null_type,
+            field_type,
+            has_virtual,
             default_scalar,
             &coordinates.sources.batches,
             &coordinates.indices,
@@ -696,32 +680,20 @@ impl FlushSource<'_> {
     /// A missing row reads a single typed NULL or literal default. Borrowed
     /// arrays and their temporary reservations are released before the caller
     /// admits the result.
+    #[allow(clippy::too_many_arguments)]
     fn interleave_column(
         &self,
         input_index: usize,
-        null_type: Option<&DataType>,
+        target_type: &DataType,
+        has_virtual: bool,
         default_value: Option<&ScalarValue>,
         sources: &[SourceBatch],
         indices: &[(usize, usize)],
         memory: &MemoryReservation,
     ) -> Result<ArrayRef> {
         let scratch_memory = memory.new_empty();
-        let field_type = match null_type {
-            Some(field_type) => field_type,
-            None => self
-                .current
-                .schema()
-                .fields()
-                .get(input_index)
-                .ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "MATCH_RECOGNIZE gather is missing input column {input_index}"
-                    ))
-                })?
-                .data_type(),
-        };
-        let canonical_type = canonical_interleave_type(field_type)?;
-        let nulls = null_type.map(|_| new_null_array(&canonical_type, 1));
+        let canonical_type = canonical_interleave_type(target_type)?;
+        let nulls = has_virtual.then(|| new_null_array(&canonical_type, 1));
         if let Some(nulls) = &nulls {
             scratch_memory.try_grow(nulls.get_array_memory_size())?;
         }
@@ -784,43 +756,15 @@ impl FlushSource<'_> {
             }
         }
         let array = interleave_compact_with_memory(&arrays, indices, Some(memory))?;
-        if field_type != &canonical_type {
+        if target_type != &canonical_type {
             return Ok(make_array(retype_gather_data(
                 array.to_data(),
-                field_type,
-                true,
+                target_type,
+                false,
             )?));
         }
         Ok(array)
     }
-}
-
-/// REE represents a virtual NULL in its values child rather than an outer
-/// bitmap. Carry that nullability into the materialized batch schema while
-/// preserving all field names and metadata from the output plan.
-pub(super) fn gathered_schema(schema: &SchemaRef, columns: &[ArrayRef]) -> SchemaRef {
-    if schema
-        .fields()
-        .iter()
-        .zip(columns)
-        .all(|(field, array)| field.data_type() == array.data_type())
-    {
-        return Arc::clone(schema);
-    }
-    let mut fields = Vec::with_capacity(schema.fields().len());
-    for (field, array) in schema.fields().iter().zip(columns) {
-        if contains_run_end_encoded(field.data_type()) {
-            fields.push(Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_data_type(array.data_type().clone()),
-            ));
-        } else {
-            fields.push(Arc::clone(field));
-        }
-    }
-    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// A native result and its reservation move together until final assembly.
@@ -832,7 +776,6 @@ pub(super) struct GatherBatch {
 struct GatherColumns {
     sources: GatherSources,
     indices: Vec<(usize, usize)>,
-    partition_indices: Vec<(usize, usize)>,
     columns: Vec<ArrayRef>,
     rows: usize,
     payload_bytes: usize,
@@ -840,21 +783,12 @@ struct GatherColumns {
 }
 
 impl GatherColumns {
-    fn try_new(
-        rows: usize,
-        columns: usize,
-        partition_keys: bool,
-        memory: MemoryReservation,
-    ) -> Result<Self> {
-        let partition_capacity = if partition_keys { rows } else { 0 };
+    fn try_new(rows: usize, columns: usize, memory: MemoryReservation) -> Result<Self> {
         let indices = reserved_vec(rows, &memory, "gather indices")?;
-        let partition_indices =
-            reserved_vec(partition_capacity, &memory, "gather partition indices")?;
         let columns = reserved_vec(columns, &memory, "gather columns")?;
         Ok(Self {
             sources: GatherSources::default(),
             indices,
-            partition_indices,
             columns,
             rows,
             payload_bytes: 0,
@@ -883,7 +817,7 @@ impl GatherColumns {
                 super::super::resource_error("gather result size overflow".into())
             })?;
         let batch = RecordBatch::try_new_with_options(
-            gathered_schema(builder.stream.passthrough_schema(), &columns),
+            Arc::clone(builder.stream.passthrough_schema()),
             columns,
             &datafusion::arrow::record_batch::RecordBatchOptions::new()
                 .with_row_count(Some(self.rows)),
@@ -932,8 +866,6 @@ fn gather_input(
     completed: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<GatherBatch> {
     let columns = builder.stream.spec().passthrough_input_indices();
-    let virtual_rows = plan.has_virtual_rows();
-    let has_keys = builder.partition_passthrough.has_keys() && virtual_rows;
     'copy_fallback: loop {
         let mut gathered = GatherColumns::try_new(
             if source_slice.is_some() {
@@ -942,37 +874,19 @@ fn gather_input(
                 plan.len()
             },
             columns.len(),
-            has_keys,
             builder.memory.new_empty(),
         )?;
         gathered.rows = plan.len();
         if source_slice.is_none() {
-            for &reference in &builder.row_refs {
-                let (batch, row) = match reference {
-                    OutputRowRef::Input(row) => {
-                        source.locate(plan.relative_input_row(row)?, completed)?
-                    }
-                    OutputRowRef::Virtual | OutputRowRef::VirtualFrom(_) => {
-                        (SourceBatch::Virtual, 0)
-                    }
-                };
+            for &row_ref in &builder.row_refs {
+                let (batch, row) =
+                    source.locate(plan.relative_input_row(row_ref)?, completed)?;
                 let ordinary = (gathered.sources.index(batch, &gathered.memory)?, row);
                 gathered.indices.push(ordinary);
-                if has_keys {
-                    let representative = if let OutputRowRef::VirtualFrom(row) = reference
-                    {
-                        let (batch, row) =
-                            source.locate(plan.relative_input_row(row)?, completed)?;
-                        (gathered.sources.index(batch, &gathered.memory)?, row)
-                    } else {
-                        ordinary
-                    };
-                    gathered.partition_indices.push(representative);
-                }
             }
             completed(plan.len())?;
         }
-        for (output_index, &input_index) in columns.iter().enumerate() {
+        for &input_index in columns {
             if let Some((batch, offset)) = *source_slice {
                 let array = source.batch(batch).expect("physical input slice")
                     .columns().get(input_index).ok_or_else(|| DataFusionError::Internal(
@@ -995,27 +909,25 @@ fn gather_input(
                 }
                 completed(1)?;
             } else {
-                let null_type = virtual_rows.then(|| {
-                    builder
-                        .stream
-                        .passthrough_schema()
-                        .field(output_index)
-                        .data_type()
-                });
-                let indices = if virtual_rows
-                    && builder.partition_passthrough.retains(output_index)
-                {
-                    &gathered.partition_indices
-                } else {
-                    &gathered.indices
-                };
+                let target_type = source
+                    .current
+                    .schema()
+                    .fields()
+                    .get(input_index)
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "MATCH_RECOGNIZE gather is missing input column {input_index}"
+                        ))
+                    })?
+                    .data_type();
                 let result = source
                     .interleave_column(
                         input_index,
-                        null_type,
+                        target_type,
+                        false,
                         None,
                         &gathered.sources.batches,
-                        indices,
+                        &gathered.indices,
                         &gathered.memory,
                     )
                     .and_then(|array| gathered.push_column(array));
@@ -1079,7 +991,6 @@ mod tests {
             Arc::clone(summaries),
             Arc::clone(&compiled),
             16,
-            PartitionPassthrough::default(),
             0,
             new_unbounded_state_memory().new_empty(),
         )?;
@@ -1153,7 +1064,6 @@ mod tests {
         let mut builder = OutputBatchBuilder::try_new(
             Arc::clone(plan.stream()),
             FLUSH_THRESHOLD,
-            PartitionPassthrough::default(),
             0,
             MemoryConsumer::new("unmatched-prefix-staging-test").register(&pool),
         )?;
@@ -1296,7 +1206,8 @@ mod dictionary_tests {
             let memory = MemoryConsumer::new("dictionary output").register(&pool);
             let output = source.interleave_column(
                 0,
-                None,
+                schema.field(0).data_type(),
+                false,
                 None,
                 &[SourceBatch::Current(0), SourceBatch::Current(1)],
                 &[(1, 0), (0, 0)],

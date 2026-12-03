@@ -821,7 +821,7 @@ async fn navigation_windows_retain_unmasked_shift_under_programmatic_show_empty(
     // Empty matches carry no navigation anchor and emit no halo rows, so
     // programmatic PREV and NEXT shifts both evaluate to NULL for every empty
     // match while keeping the FilterExec -> window pipeline intact.
-    let expected = vec![(1, None), (2, None), (3, None), (4, None)];
+    let expected = vec![(1, None), (2, None), (3, None)];
     let cases = [
         (
             "prev_v",

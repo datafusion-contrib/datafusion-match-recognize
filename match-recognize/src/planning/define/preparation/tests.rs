@@ -141,7 +141,7 @@ mod static_tests {
             else_expr: None,
         };
         let prev_null = BoundMatchExpr::Navigation(MatchNavigation::Prev {
-            expr: Box::new(BoundMatchExpr::Literal(ScalarValue::Null)),
+            expr: Box::new(BoundMatchExpr::InputColumn(Column::from_name("null_col"))),
             offset: None,
             default: None,
         });
@@ -268,7 +268,7 @@ mod static_tests {
             |down_rhs: BoundMatchExpr, up_rhs: BoundMatchExpr| BoundMatchSpec {
                 partition_by: vec![],
                 order_by: vec![],
-                source_rows_per_match: RowsPerMatch::OneRow,
+                source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
                 after_match_skip: AfterMatchSkip::PastLastRow,
                 pattern: Pattern::Concat(vec![
                     Pattern::Symbol(Symbol::Named("DOWN".to_owned())),
@@ -334,11 +334,11 @@ mod static_tests {
             vec![("DOWN".to_owned(), "UP".to_owned())]
         );
 
-        // Volatile PREV(random()) gets distinct window columns and must not prove disjointness.
+        // Volatile PREV(random() + price) gets distinct window columns and must not prove disjointness.
         let prev_random = || {
             BoundMatchExpr::Navigation(MatchNavigation::Prev {
                 expr: Box::new(BoundMatchExpr::InputExpr(
-                    datafusion::functions::math::random().call(vec![]),
+                    datafusion::functions::math::random().call(vec![]) + col("price"),
                 )),
                 offset: None,
                 default: None,
@@ -475,7 +475,6 @@ mod input_tests {
             let schema = DFSchema::try_from(Schema::new(vec![Field::new(
                 "qty", data_type, true,
             )]))?;
-            let vars = pattern_vars(&["A"]);
             let masks = BTreeMap::from([(classifier_bits_col_name("A"), "A".into())]);
             let mask_names = masks.keys().cloned().collect();
             let expr = match_window(
@@ -488,7 +487,7 @@ mod input_tests {
                 planned_symbol("A", expr.clone()),
                 &schema,
                 &masks,
-                StaticAnalysis::new(&vars, &mask_names),
+                StaticAnalysis::new(&mask_names),
                 false,
                 &ConfigOptions::default(),
             )?;
@@ -680,7 +679,7 @@ mod input_tests {
                         planned_symbol("B", predicate.clone()),
                         &schema,
                         &masks,
-                        StaticAnalysis::new(&vars, &mask_names),
+                        StaticAnalysis::new(&mask_names),
                         false,
                         &ConfigOptions::default(),
                     )
@@ -700,7 +699,7 @@ mod input_tests {
                             ),
                             &schema,
                             &masks,
-                            StaticAnalysis::new(&vars, &mask_names),
+                            StaticAnalysis::new(&mask_names),
                             false,
                             &ConfigOptions::default(),
                         )
@@ -784,7 +783,7 @@ mod input_tests {
                 ),
                 &schema,
                 &masks,
-                StaticAnalysis::new(&vars, &mask_names),
+                StaticAnalysis::new(&mask_names),
                 false,
                 &ConfigOptions::default(),
             )?;
@@ -1006,7 +1005,7 @@ mod input_tests {
                 planned_symbol("B", predicate.clone()),
                 &schema,
                 &masks,
-                StaticAnalysis::new(&vars, &mask_names),
+                StaticAnalysis::new(&mask_names),
                 false,
                 &ConfigOptions::default(),
             )?;
@@ -1055,7 +1054,7 @@ mod input_tests {
                 planned_symbol("B", predicate.clone()),
                 &schema,
                 &masks,
-                StaticAnalysis::new(&vars, &mask_names),
+                StaticAnalysis::new(&mask_names),
                 false,
                 &ConfigOptions::default(),
             )?;
@@ -1146,7 +1145,7 @@ mod input_tests {
                     planned_symbol(symbol, expr),
                     &schema,
                     &masks,
-                    StaticAnalysis::new(&vars, &mask_names),
+                    StaticAnalysis::new(&mask_names),
                     false,
                     &ConfigOptions::default(),
                 )
@@ -1203,7 +1202,7 @@ mod input_tests {
                     planned_symbol(name, expr),
                     &schema,
                     &classifiers,
-                    StaticAnalysis::new(&vars, &classifier_columns),
+                    StaticAnalysis::new(&classifier_columns),
                     false,
                     &ConfigOptions::default(),
                 )
@@ -1829,13 +1828,12 @@ mod input_tests {
         window.params.order_by =
             vec![col(MatchMetadataColumn::PathId.as_ref()).sort(true, false)];
         let predicate = Expr::WindowFunction(window).gt(lit(0_i64));
-        let vars = pattern_vars(&["A"]);
         let plan = SymbolPlanner::new(&schema, &[])
             .plan_symbol(
                 planned_symbol("A", predicate.clone()),
                 &schema,
                 &BTreeMap::new(),
-                StaticAnalysis::new(&vars, &BTreeSet::new()),
+                StaticAnalysis::new(&BTreeSet::new()),
                 false,
                 &ConfigOptions::default(),
             )
@@ -1849,7 +1847,6 @@ mod input_tests {
 
     #[test]
     fn managed_window_classification_distinguishes_match_scope_from_plain_rows() {
-        let vars = pattern_vars(&["A", "B", "C"]);
         let generated = BTreeSet::from(["__mr_classifier_b".into()]);
         for (expression, match_scoped) in [
             (
@@ -1865,7 +1862,7 @@ mod input_tests {
             assert_eq!(
                 extract::contains_match_scoped_call(
                     &expression,
-                    StaticAnalysis::new(&vars, &generated)
+                    StaticAnalysis::new(&generated)
                 )
                 .unwrap(),
                 match_scoped
@@ -1967,14 +1964,15 @@ mod input_tests {
                 distinct: false,
             },
         }));
+        let masks = BTreeMap::from([(classifier_bits_col_name("A"), "A".into())]);
+        let mask_names = masks.keys().cloned().collect();
         let tautology = sum_zero.clone().is_null().or(sum_zero.gt_eq(lit(0_i64)));
-        let vars = pattern_vars(&["A"]);
         let aggregate_plan = SymbolPlanner::new(&schema, &[])
             .plan_symbol(
                 planned_symbol("A", tautology.clone()),
                 &schema,
-                &BTreeMap::new(),
-                StaticAnalysis::new(&vars, &BTreeSet::new()),
+                &masks,
+                StaticAnalysis::new(&mask_names),
                 false,
                 &ConfigOptions::default(),
             )
@@ -1994,8 +1992,8 @@ mod input_tests {
             .plan_symbol(
                 planned_symbol("A", tautology.and(fallible.clone())),
                 &schema,
-                &BTreeMap::new(),
-                StaticAnalysis::new(&vars, &BTreeSet::new()),
+                &masks,
+                StaticAnalysis::new(&mask_names),
                 false,
                 &ConfigOptions::default(),
             )
@@ -2209,7 +2207,7 @@ mod processing_tests {
         let make_spec = |order_by: Vec<BoundMatchExprSort>| BoundMatchSpec {
             partition_by: vec![],
             order_by: vec![],
-            source_rows_per_match: RowsPerMatch::OneRow,
+            source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
             after_match_skip: AfterMatchSkip::PastLastRow,
             pattern: Pattern::Symbol(Symbol::Named("A".to_owned())),
             symbols: vec!["A".to_owned()],

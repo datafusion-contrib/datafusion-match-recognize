@@ -550,8 +550,8 @@ impl<'a> SymbolPlanner<'a> {
             // column-name prefix alone is not a safety proof.
             let aggregate_schema =
                 self.build_aggregate_demand_schema(schema, classifier_symbols)?;
-            let only_pattern_symbol = static_analysis.pattern_vars.len() == 1
-                && static_analysis.pattern_vars.contains(&name);
+            let only_pattern_symbol = classifier_symbols.len() == 1
+                && classifier_symbols.values().any(|symbol| symbol == &name);
             extraction.managed_aggregates.iter().any(|aggregate| {
                 // Managed state needs a typed NULL placeholder in the input
                 // projection, even when the aggregate itself stays demanded.

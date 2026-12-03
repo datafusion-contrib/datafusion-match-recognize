@@ -24,9 +24,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::execution::matching::{
-    ExecutableMatchProgram, OutputPartitionBindings, PartitionPassthrough,
-};
+use crate::execution::matching::ExecutableMatchProgram;
 use crate::nfa::{CompiledAutomaton, PatternCompileLimits, SymbolStatus};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::catalog::Session;
@@ -64,7 +62,6 @@ pub(crate) struct MatchPlanLayout {
     pub(super) cache: Arc<datafusion::physical_plan::execution_plan::PlanProperties>,
     pub(super) maintains_input_order: bool,
     pub(super) ordered_partition_by_indices: Vec<usize>,
-    pub(super) output_bindings: OutputPartitionBindings,
 }
 
 /// Pattern semantics needed to normalize and compile an automaton.
@@ -245,24 +242,6 @@ impl MatchPlanLayout {
         });
         let ordered_partition_by_indices =
             ordered_partition_by_indices(&partition_by, &input)?;
-        // Virtual empty rows retain declared PARTITION BY columns (and, for
-        // ONE ROW / retained-expression layouts, their input leaves) whenever
-        // they pass through output, even before `EnforceSorting` establishes
-        // `ordered_partition_by_indices`. Binding declared keys keeps
-        // `compute_output_partitioning()` accurate during `EnforceDistribution`
-        // so downstream `KeyPartitioned` operators do not insert redundant
-        // `RepartitionExec` + `SortExec` pairs above the matcher.
-        let binding_keys = match grouped {
-            Some(group) => group.output_group_keys(),
-            None => partition_by.as_slice(),
-        };
-        let output_bindings = OutputPartitionBindings::try_new(
-            input.schema().as_ref(),
-            program.output_plan(),
-            binding_keys.iter().cloned(),
-        )?;
-        let virtual_partition_passthrough =
-            virtual_partition_passthrough(program, &output_bindings);
         let skips_past_last_row = matches!(
             program.after_match_skip(),
             crate::execution::matching::ResolvedAfterMatchSkip::PastLastRow
@@ -272,9 +251,8 @@ impl MatchPlanLayout {
             .stream()
             .emits_navigation_buffer_rows();
         // Keys describe this physical stream, before navigation rows are removed.
-        let preserves_input_uniqueness = skips_past_last_row
-            && virtual_partition_passthrough.is_none()
-            && has_zero_navigation_offsets;
+        let preserves_input_uniqueness =
+            skips_past_last_row && has_zero_navigation_offsets;
         let properties = PropertiesBuilder::try_new(PhysicalPropertiesInput {
             input: &input,
             schema: program.output_schema(),
@@ -297,7 +275,6 @@ impl MatchPlanLayout {
             retention: super::PartitionRetention::for_program(program),
             bounded_match: program.compiled_automaton().max_match_rows().is_some(),
             bypass_never_ordering,
-            virtual_partition_passthrough,
         })?;
         let maintains_input_order = properties.maintains_input_order();
         let cache = Arc::new(properties.compute()?);
@@ -311,7 +288,6 @@ impl MatchPlanLayout {
             cache,
             maintains_input_order,
             ordered_partition_by_indices,
-            output_bindings,
         })
     }
 
@@ -368,14 +344,4 @@ pub(super) fn program_bypasses_ordering_for_never(
                 .iter()
                 .all(|sort| sort.expr.downcast_ref::<Column>().is_some())
         })
-}
-
-/// Identify visible virtual rows and the output slots that retain partition values.
-pub(super) fn virtual_partition_passthrough(
-    program: &ExecutableMatchProgram,
-    output_bindings: &OutputPartitionBindings,
-) -> Option<PartitionPassthrough> {
-    (program.compiled_automaton().min_match_rows() == 0
-        && program.output_plan().stream().emits_terminal_empty_match())
-    .then(|| output_bindings.visible())
 }

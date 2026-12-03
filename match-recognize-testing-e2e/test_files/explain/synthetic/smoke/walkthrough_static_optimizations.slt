@@ -17,8 +17,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD{1}] symbols=[COLD] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold
 05)--------SubqueryAlias: readings
@@ -37,8 +37,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD ^ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
 05)--------SubqueryAlias: readings
@@ -57,18 +57,18 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
-03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD{0}] symbols=[COLD] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
-04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
+03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[(COLD ^ WARM)?] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
+04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
 05)--------SubqueryAlias: readings
 06)----------Projection: column1 AS seq, column2 AS temperature
 07)------------Values: (Int64(1), Int64(18)), (Int64(2), Int64(22))
 physical_plan
 01)ProjectionExec: expr=[seq@0 as seq, __mr_match_number@2 as mn, __mr_classifier@1 as role]
-02)--MatchRecognizePatternExec: pattern=[COLD{0}], normalized_pattern=[epsilon], lane_scan=[generic:path], defines=[COLD: Static] output={passthrough_columns=[seq], metadata=[__mr_classifier,__mr_match_number]}
+02)--MatchRecognizePatternExec: pattern=[(COLD ^ WARM)?], normalized_pattern=[epsilon], lane_scan=[generic:path], defines=[COLD: Static, WARM: Static] output={passthrough_columns=[seq], metadata=[__mr_classifier,__mr_match_number]}
 03)----SortExec: expr=[seq@0 ASC NULLS LAST], preserve_partitioning=[false]
-04)------ProjectionExec: expr=[column1@0 as seq, column2@1 < 20 as __mr_symbol_cold]
+04)------ProjectionExec: expr=[column1@0 as seq, column2@1 < 20 as __mr_symbol_cold, column2@1 >= 20 as __mr_symbol_warm]
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-SUPERSET-FIRST
@@ -77,8 +77,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD|FREEZING] symbols=[COLD,FREEZING] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), FREEZING: readings.temperature < Int64(19)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) IS TRUE AS __mr_symbol_cold, readings.temperature < Int64(19) IS TRUE AS __mr_symbol_freezing
 05)--------SubqueryAlias: readings
@@ -97,8 +97,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[FREEZING|COLD] symbols=[COLD,FREEZING] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), FREEZING: readings.temperature < Int64(19)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) IS TRUE AS __mr_symbol_cold, readings.temperature < Int64(19) IS TRUE AS __mr_symbol_freezing
 05)--------SubqueryAlias: readings
@@ -117,8 +117,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
 05)--------SubqueryAlias: readings
@@ -137,8 +137,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[^ COLD+ WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
 05)--------SubqueryAlias: readings
@@ -157,8 +157,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[COLD+] symbols=[COLD] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold
 05)--------SubqueryAlias: readings
@@ -177,8 +177,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD+] symbols=[COLD] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold
 05)--------SubqueryAlias: readings
@@ -197,8 +197,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD|HOT] symbols=[COLD,HOT] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), HOT: readings.temperature > Int64(100)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) IS TRUE AS __mr_symbol_cold, readings.temperature > Int64(100) IS TRUE AS __mr_symbol_hot
 05)--------SubqueryAlias: readings
@@ -217,8 +217,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[COLD WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) IS TRUE AS __mr_symbol_cold, readings.temperature >= Int64(20) IS TRUE AS __mr_symbol_warm
 05)--------SubqueryAlias: readings
@@ -243,8 +243,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: mn ASC NULLS LAST, readings.seq ASC NULLS LAST
-02)--Projection: readings.seq, __mr_match_number AS mn, __mr_classifier AS role
+01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
+02)--Projection: readings.seq AS seq, __mr_match_number AS mn, __mr_classifier AS role
 03)----MatchRecognize: order_by=[readings.seq ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[COLD WARM] symbols=[COLD,WARM] rows_per_match=[ALL ROWS PER MATCH SHOW EMPTY MATCHES] defines=[COLD: readings.temperature < Int64(20), WARM: readings.temperature >= Int64(20)] output={passthrough_columns=[readings.seq], metadata=[__mr_classifier,__mr_match_number]}
 04)------Projection: readings.seq, readings.temperature < Int64(20) AS __mr_symbol_cold, readings.temperature >= Int64(20) AS __mr_symbol_warm
 05)--------SubqueryAlias: readings

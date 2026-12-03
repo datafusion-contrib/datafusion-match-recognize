@@ -104,7 +104,6 @@ async fn one_row_per_match_prev_next_multi_batch_multi_partition_preserves_order
     use std::collections::HashSet;
 
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-    use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 
     const CREATE_TABLE: &str = "
@@ -249,19 +248,14 @@ ORDER BY match_no";
                 .await?;
                 assert_eq!(agg_rows, EXPECTED, "{agg_label}");
                 let mut modes = Vec::new();
-                let mut partial_state_names = Vec::new();
+                let mut state_field_names = Vec::new();
                 agg_plan.apply(|node| {
                     if let Some(aggregate) = node.downcast_ref::<AggregateExec>() {
-                        let mode = *aggregate.mode();
-                        modes.push(mode);
-                        if mode == AggregateMode::Partial {
-                            partial_state_names.extend(
-                                aggregate
-                                    .schema()
-                                    .fields()
-                                    .iter()
-                                    .map(|field| field.name().clone()),
-                            );
+                        modes.push(*aggregate.mode());
+                        for aggr_expr in aggregate.aggr_expr() {
+                            for field in aggr_expr.state_fields()? {
+                                state_field_names.push(field.name().clone());
+                            }
                         }
                     }
                     Ok(TreeNodeRecursion::Continue)
@@ -269,23 +263,23 @@ ORDER BY match_no";
 
                 assert_eq!(
                     modes,
-                    vec![AggregateMode::FinalPartitioned, AggregateMode::Partial],
-                    "{agg_label}: expected two-phase partitioned aggregation"
+                    vec![AggregateMode::Single],
+                    "{agg_label}: expected collapsed streaming single-partition aggregation"
                 );
                 let unique_names: HashSet<&str> =
-                    partial_state_names.iter().map(String::as_str).collect();
+                    state_field_names.iter().map(String::as_str).collect();
                 assert_eq!(
                     unique_names.len(),
-                    partial_state_names.len(),
-                    "{agg_label}: duplicate Partial state columns: {partial_state_names:?}"
+                    state_field_names.len(),
+                    "{agg_label}: duplicate aggregate state columns: {state_field_names:?}"
                 );
                 assert_eq!(
-                    partial_state_names
+                    state_field_names
                         .iter()
                         .filter(|name| name.ends_with("[ordering_0]"))
                         .count(),
                     7,
-                    "{agg_label}: expected 7 distinct serialized ordering state fields: {partial_state_names:?}"
+                    "{agg_label}: expected 7 distinct serialized ordering state fields: {state_field_names:?}"
                 );
             }
         }

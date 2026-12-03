@@ -545,6 +545,8 @@ pub enum BinaryOperator {
     Modulo = 11,
     And = 12,
     Or = 13,
+    IsDistinctFrom = 14,
+    IsNotDistinctFrom = 15,
 }
 
 #[derive(

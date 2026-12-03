@@ -82,14 +82,14 @@ fn nullable_end_anchor_starts_after_a_rejected_row() {
             assert_eq!(physical_ids(&output), expected);
             assert_eq!(
                 i64_values(&output, MatchMetadataColumn::MatchNumber.as_ref()),
-                [vec![1; expected.len()], vec![2]].concat(),
+                vec![1; expected.len()],
             );
         }
     }
 }
 
 #[test]
-fn end_anchor_alternation_preserves_physical_matches_before_final_empty() {
+fn end_anchor_alternation_preserves_physical_matches_without_terminal_empty() {
     for budget in [0, 1] {
         let batch = make_batch(&[1, 2, 3], &[("A", vec![true, false, true])]);
         let output = run(
@@ -103,7 +103,7 @@ fn end_anchor_alternation_preserves_physical_matches_before_final_empty() {
         assert_eq!(physical_ids(&output), vec![1, 3]);
         assert_eq!(
             i64_values(&output, MatchMetadataColumn::MatchNumber.as_ref()),
-            vec![1, 2, 3],
+            vec![1, 2],
         );
     }
 }
@@ -135,20 +135,20 @@ fn nullable_end_anchor_keeps_the_real_alternation_path() {
         assert_eq!(physical_ids(&output), vec![1, 2, 3]);
         assert_eq!(
             i64_values(&output, MatchMetadataColumn::MatchNumber.as_ref()),
-            vec![1, 1, 1, 2],
+            vec![1, 1, 1],
         );
     }
 }
 
 #[test]
-fn successful_end_anchored_matches_keep_the_terminal_empty_start() {
+fn successful_end_anchored_matches_emit_only_physical_starts() {
     let batch = make_batch(&[1, 2, 3], &[("A", vec![true, true, true])]);
     for budget in [0, 1] {
         for (skip, expected_matches, expected_ids) in [
-            (AfterMatchSkip::PastLastRow, vec![1, 1, 1, 2], vec![1, 2, 3]),
+            (AfterMatchSkip::PastLastRow, vec![1, 1, 1], vec![1, 2, 3]),
             (
                 AfterMatchSkip::ToNextRow,
-                vec![1, 1, 1, 2, 2, 3, 4],
+                vec![1, 1, 1, 2, 2, 3],
                 vec![1, 2, 3, 2, 3, 3],
             ),
         ] {
@@ -170,30 +170,37 @@ fn successful_end_anchored_matches_keep_the_terminal_empty_start() {
                 expected_matches,
             );
             assert_eq!(physical_ids(&output), expected_ids);
-            assert_eq!(output.num_rows(), physical_ids(&output).len() + 1);
+            assert_eq!(output.num_rows(), expected_ids.len());
         }
     }
 }
 
 #[test]
-fn terminal_empty_attempt_survives_output_yields_once() {
+fn rejected_nullable_end_anchor_emits_no_terminal_empty_match() {
     let batch = make_batch(&[1, 2, 3], &[("A", vec![false, false, false])]);
     for rows_per_match in [
         RowsPerMatch::OneRow,
         RowsPerMatch::AllRows(EmptyMatchesMode::Show),
     ] {
-        let output = run(
-            concat(vec![
-                rep(sym("A"), RepetitionQuantifier::ZeroOrMore),
-                end_anchor(),
-            ]),
+        let pattern = concat(vec![
+            rep(sym("A"), RepetitionQuantifier::ZeroOrMore),
+            end_anchor(),
+        ]);
+        let compiled = compile_test_pattern(pattern.clone(), &["A"]);
+        let mut matcher = test_matcher_with_skip_target(
             &batch,
-            &["A"],
-            AfterMatchSkip::ToNextRow,
+            NormalizedPattern::Ast(pattern),
+            compiled,
+            &AfterMatchSkip::ToNextRow,
+            None,
             rows_per_match,
-            1,
+            &MatchRecognizeConfig::default(),
         );
-        assert_single_empty_match_metadata(&output);
+        let (batches, metrics, yielded, _, _) =
+            run_partitioned_matcher_to_batches(&mut matcher, &batch, 1);
+        assert!(yielded, "the directed case must cover resumable execution");
+        assert!(batches.is_empty());
+        assert_selected_path_counts(&metrics, 0);
     }
 }
 
@@ -498,7 +505,6 @@ fn fallible_define_on_short_and_trailing_min_match_rows_tails_raises_error() {
             .unwrap();
             driver.enable_matcher_metrics();
             driver.accumulator = MatchAccumulator::try_new_unbounded(
-                Arc::clone(&schema),
                 Arc::clone(&compiled),
                 16,
                 Arc::clone(&direct_output),

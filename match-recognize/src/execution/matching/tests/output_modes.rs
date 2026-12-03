@@ -195,7 +195,7 @@ fn omit_empty_matches_preserves_match_number_gaps() {
     let (out, metrics, _, _, _) =
         run_partitioned_matcher_to_batch(&mut matcher, &batch, 0);
     assert_eq!(out.num_rows(), 2);
-    assert_selected_path_counts(&metrics, 4);
+    assert_selected_path_counts(&metrics, 3);
 
     assert_match_rows(&out, &[3, 4], &[3, 3], &[1, 2], Some("A"));
 }
@@ -240,9 +240,9 @@ fn with_unmatched_rows_emits_every_input_row() {
 }
 
 #[test]
-fn optional_symbols_emit_matched_rows_and_a_terminal_empty_match() {
-    // WithUnmatched retains each matched B row and the terminal empty match;
-    // this nullable pattern does not produce an unmatched physical row.
+fn optional_symbols_emit_only_physical_matched_rows() {
+    // WithUnmatched retains each matched B row; no terminal empty match is
+    // emitted past the final physical row.
     let batch = make_batch(
         &[1, 2, 3],
         &[
@@ -266,11 +266,11 @@ fn optional_symbols_emit_matched_rows_and_a_terminal_empty_match() {
 
     let out = run_matcher_to_batch(&mut matcher, &batch);
 
-    // Every physical row matches B, followed by one terminal empty match.
-    assert_eq!(out.num_rows(), 4);
+    // Every physical row matches B with no trailing virtual empty match.
+    assert_eq!(out.num_rows(), 3);
     assert_eq!(
         array_at::<UInt32Array>(&out, 0).iter().collect::<Vec<_>>(),
-        vec![Some(1), Some(2), Some(3), None]
+        vec![Some(1), Some(2), Some(3)]
     );
 
     let base = batch.num_columns();
@@ -279,9 +279,9 @@ fn optional_symbols_emit_matched_rows_and_a_terminal_empty_match() {
 
     assert_eq!(
         classifier,
-        &StringArray::from(vec![Some("B"), Some("B"), Some("B"), None])
+        &StringArray::from(vec![Some("B"), Some("B"), Some("B")])
     );
-    assert_eq!(match_num, &Int64Array::from(vec![1, 2, 3, 4]));
+    assert_eq!(match_num, &Int64Array::from(vec![1, 2, 3]));
 }
 
 fn run_empty_match_pattern(
@@ -323,30 +323,30 @@ fn run_empty_match_pattern(
     .spec
     .build_arrow_schema(batch.schema().as_ref());
     let out = datafusion::arrow::compute::concat_batches(&schema, &batches).unwrap();
-    assert_selected_path_counts(&metrics, if anchored_at_end { 1 } else { 4 });
+    assert_selected_path_counts(&metrics, if anchored_at_end { 0 } else { 3 });
     out
 }
 
 #[test]
-fn terminal_empty_output_policies_preserve_virtual_and_unmatched_metadata() {
+fn end_anchored_empty_pattern_emits_only_unmatched_rows_under_with_unmatched() {
     for (mode, skip, ids, numbers) in [
         (
             RowsPerMatch::OneRow,
             AfterMatchSkip::PastLastRow,
-            vec![None],
-            vec![Some(1)],
+            vec![],
+            vec![],
         ),
         (
             RowsPerMatch::OneRow,
             AfterMatchSkip::ToNextRow,
-            vec![None],
-            vec![Some(1)],
+            vec![],
+            vec![],
         ),
         (
             RowsPerMatch::AllRows(EmptyMatchesMode::Show),
             AfterMatchSkip::PastLastRow,
-            vec![None],
-            vec![Some(1)],
+            vec![],
+            vec![],
         ),
         (
             RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
@@ -357,8 +357,8 @@ fn terminal_empty_output_policies_preserve_virtual_and_unmatched_metadata() {
         (
             RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched),
             AfterMatchSkip::PastLastRow,
-            vec![None, Some(1), Some(2), Some(3)],
-            vec![Some(1), None, None, None],
+            vec![Some(1), Some(2), Some(3)],
+            vec![None, None, None],
         ),
     ] {
         let out = run_empty_match_pattern(mode, true, skip);
@@ -400,16 +400,15 @@ fn terminal_empty_output_policies_preserve_virtual_and_unmatched_metadata() {
         &MatchRecognizeConfig::default(),
     );
 
-    let out = run_matcher_to_batch(&mut matcher, &batch);
-    assert_single_empty_match_metadata(&out);
+    let batches = run_matcher_to_batches(&mut matcher, &batch);
+    assert!(batches.is_empty());
 }
 
 #[test]
-fn virtual_end_empty_match_advances_for_symbol_target_skips() {
-    for (anchored, expected_ids) in [
-        (true, vec![None]),
-        (false, vec![Some(1), Some(2), Some(3), None]),
-    ] {
+fn empty_matches_advance_for_symbol_target_skips_without_terminal_empty() {
+    for (anchored, expected_ids) in
+        [(true, vec![]), (false, vec![Some(1), Some(2), Some(3)])]
+    {
         let out = run_empty_match_pattern(
             RowsPerMatch::OneRow,
             anchored,
@@ -429,7 +428,7 @@ fn virtual_end_empty_match_advances_for_symbol_target_skips() {
 }
 
 #[test]
-fn unanchored_empty_pattern_includes_partition_end() {
+fn unanchored_empty_pattern_matches_only_physical_rows() {
     let out = run_empty_match_pattern(
         RowsPerMatch::AllRows(EmptyMatchesMode::Show),
         false,
@@ -438,10 +437,10 @@ fn unanchored_empty_pattern_includes_partition_end() {
     let ids = output_array::<UInt32Array>(&out, "id");
     assert_eq!(
         ids.iter().collect::<Vec<_>>(),
-        vec![Some(1), Some(2), Some(3), None]
+        vec![Some(1), Some(2), Some(3)]
     );
     assert_eq!(
         i64_values(&out, MatchMetadataColumn::MatchNumber.as_ref()),
-        vec![1, 2, 3, 4]
+        vec![1, 2, 3]
     );
 }

@@ -541,11 +541,6 @@ ORDER BY company, ts
                 vec!["acme".into(), 1_i64.into(), 0_i64.into()],
                 vec!["acme".into(), 2_i64.into(), 0_i64.into()],
                 vec!["acme".into(), 3_i64.into(), 0_i64.into()],
-                vec![
-                    "acme".into(),
-                    datafusion::common::ScalarValue::Int64(None),
-                    0_i64.into(),
-                ],
             ],
         ),
     ];

@@ -374,7 +374,7 @@ pub(super) fn to_substrait_cast_type(
 /// `UTC` timezone-aware timestamps, unnamed struct fields `c0, c1, ...`,
 /// nullable `item` list elements, and `entries`/`key`/`value` map fields, all
 /// without metadata.
-fn bare_decoded_type(data_type: &DataType) -> DataType {
+pub(super) fn bare_decoded_type(data_type: &DataType) -> DataType {
     let field = |data_type: &DataType, name: &str, nullable: bool| {
         Arc::new(Field::new(name, bare_decoded_type(data_type), nullable))
     };

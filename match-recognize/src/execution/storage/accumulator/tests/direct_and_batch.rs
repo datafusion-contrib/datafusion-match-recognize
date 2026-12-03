@@ -67,8 +67,6 @@ fn check_direct_winners_across_flush(passthrough: bool) -> Result<()> {
         ],
         &test_case.compiled,
     )?;
-    let bindings =
-        OutputPartitionBindings::try_new(&test_case.schema, &plan, std::iter::empty())?;
     const LIMIT: usize = 65536;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(LIMIT));
     let memory = MemoryConsumer::new("direct-winner").register(&pool);
@@ -76,7 +74,6 @@ fn check_direct_winners_across_flush(passthrough: bool) -> Result<()> {
         Arc::clone(&test_case.compiled),
         2,
         plan,
-        bindings,
         memory.new_empty(),
         memory.new_empty(),
     )?;
@@ -227,7 +224,6 @@ fn classified_rows_preserve_metadata_across_flush_thresholds() {
     let mut collected = Vec::new();
     for threshold in [9usize, 7usize, 2usize] {
         let mut acc = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&test_case.schema),
             Arc::clone(&test_case.compiled),
             threshold,
             Arc::clone(&plan),
@@ -381,7 +377,6 @@ fn wide_classified_rows_account_for_columns_and_poll_cancellation() -> Result<()
         assert_eq!(history.edge_and_period(1, 0)?.1, 1);
         let make_acc = || {
             MatchAccumulator::try_new_unbounded(
-                Arc::clone(&test_case.schema),
                 Arc::clone(&test_case.compiled),
                 rows + 1,
                 Arc::clone(&plan),
@@ -500,6 +495,125 @@ fn wide_classified_rows_account_for_columns_and_poll_cancellation() -> Result<()
 }
 
 #[test]
+fn non_classifier_compact_rows_poll_cancellation_before_mutation() -> Result<()> {
+    use crate::config::{CancellationPolicy, YieldPolicy};
+    use crate::execution::matching::row_loop::state::WorkGovernor;
+    use crate::execution::matching::{
+        ResolvedAfterMatchSkip, ResolvedBoolColumn, SymbolColumn, scan_test_lane,
+        static_test_program,
+    };
+
+    const POPULATED_COLUMNS: usize = 2; // input gather + match number
+    let rows = 4usize;
+    let mut test_case = NamedAccumulatorHarness::new(
+        "v",
+        Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+        BooleanArray::from(vec![true; rows]),
+        EmptyMatchesMode::Omit,
+    );
+    let names = vec!["A".to_owned()];
+    let pattern = NormalizedPattern::Ast(Pattern::Repetition(
+        Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+        RepetitionQuantifier::OneOrMore,
+    ));
+    test_case.compiled = Arc::new(CompiledAutomaton::compile(&pattern, &names)?);
+    let ids = vec![SymbolId::try_new(1, test_case.compiled.num_symbols()).unwrap()];
+    let plan = ExecutableOutputPlan::try_rows(
+        &test_case.schema,
+        MatchRecognizeOutputSpec::new(
+            vec![0],
+            vec![MatchMetadataColumn::MatchNumber],
+            vec![],
+        ),
+        Arc::from(Vec::new()),
+        RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
+        &test_case.compiled,
+    )?;
+    let program = static_test_program(
+        Arc::clone(&test_case.schema),
+        pattern,
+        Arc::clone(&test_case.compiled),
+        ids.into_iter()
+            .map(|id| SymbolColumn {
+                id,
+                column: ResolvedBoolColumn::new_validated(1),
+            })
+            .collect(),
+        ResolvedAfterMatchSkip::PastLastRow,
+        Arc::clone(&plan),
+        crate::planning::SymbolRelationships::default(),
+    )?;
+    let scan = scan_test_lane(&program, &test_case.batches, 0);
+    let selected = scan.selected_runs()?.unwrap();
+
+    // Direct fast path: pre-mutation cancellation leaves output empty and floor unset.
+    let mut acc = MatchAccumulator::try_new_unbounded(
+        Arc::clone(&test_case.compiled),
+        rows + 1,
+        Arc::clone(&plan),
+    )?;
+    assert!(!acc.output.needs_compact_classifier());
+    let mut governor = WorkGovernor::default();
+    governor
+        .bind_cancellation_policy(CancellationPolicy::try_from_configured(256, 0)?)?;
+    let expected_work = rows * POPULATED_COLUMNS + 1;
+    governor.record_completed(256 - expected_work, || false)?;
+    let error = acc
+        .try_publish_direct_winner(
+            1,
+            &selected,
+            0..rows,
+            0,
+            &test_case.batches,
+            &mut governor,
+            || true,
+            |_, _| None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    assert_eq!(acc.output.len(), 0);
+    assert_eq!(acc.min_buffered_row(), None);
+    assert_eq!(acc.matches_emitted, 0);
+
+    // Resumable compact path: pre-mutation cancellation leaves output empty and progress untouched.
+    let mut acc = MatchAccumulator::try_new_unbounded(
+        Arc::clone(&test_case.compiled),
+        rows + 1,
+        Arc::clone(&plan),
+    )?;
+    let mut governor = WorkGovernor::default();
+    governor
+        .bind_cancellation_policy(CancellationPolicy::try_from_configured(256, 0)?)?;
+    let mut staged = PendingOutput::default();
+    let mut progress = acc.begin_compact_match(
+        1,
+        &selected,
+        &test_case.emission_context(0..rows, 0, &mut staged),
+        &mut |units| governor.record_completed(units, || false),
+    )?;
+    // First run of `A+` has 1 row; reach the poll right at its pre-mutation gate.
+    let first_run_work = POPULATED_COLUMNS + 1;
+    governor.record_completed(256 - first_run_work, || false)?;
+    let error = progress
+        .advance(
+            &mut acc,
+            &selected,
+            test_case.emission_context(0..rows, 0, &mut staged),
+            &mut governor,
+            YieldPolicy::Disabled,
+            || true,
+        )
+        .err()
+        .expect("resumable compact append must poll cancellation");
+    assert!(error.to_string().contains("cancelled"));
+    assert_eq!(acc.output.len(), 0);
+    assert_eq!(acc.min_buffered_row(), None);
+    assert_eq!(acc.matches_emitted, 0);
+    assert!(staged.is_empty());
+    Ok(())
+}
+
+#[test]
 fn compact_overlapping_winners_preserve_rows_on_both_sides_of_flush() {
     let (mut test_case, first) = compact_cycle_harness(4, 0);
     let (_, second) = compact_cycle_harness(4, 2);
@@ -526,7 +640,6 @@ fn compact_overlapping_winners_preserve_rows_on_both_sides_of_flush() {
 
     for threshold in [7, 8, 9] {
         let mut acc = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&test_case.schema),
             Arc::clone(&test_case.compiled),
             threshold,
             Arc::clone(&plan),
@@ -634,7 +747,6 @@ fn compact_publication_cancellation_and_pool_denial_keep_output_private() {
                 Arc::clone(&test_case.compiled),
                 threshold,
                 Arc::clone(&output),
-                OutputPartitionBindings::default(),
                 memory.new_empty(),
                 memory.new_empty(),
             )
@@ -703,24 +815,19 @@ fn direct_summary_rows_distinguish_qualified_counts_projection_and_empty_sources
         Selected,
         NoSummaries,
         PhysicalEmpty,
-        VirtualEmpty,
         PrunedPhysicalEmpty,
-        PrunedVirtualEmpty,
     }
     for case in [
         Case::Selected,
         Case::NoSummaries,
         Case::PhysicalEmpty,
-        Case::VirtualEmpty,
         Case::PrunedPhysicalEmpty,
-        Case::PrunedVirtualEmpty,
     ] {
         let (schema, input) = single_column_input(
             Field::new("id", DataType::Int32, false),
             Arc::new(Int32Array::from(vec![10, 20, 30])),
         );
         let empty = !matches!(case, Case::Selected | Case::NoSummaries);
-        let virtual_empty = matches!(case, Case::VirtualEmpty | Case::PrunedVirtualEmpty);
         let pattern = if empty {
             Pattern::Concat(vec![])
         } else {
@@ -746,24 +853,13 @@ fn direct_summary_rows_distinguish_qualified_counts_projection_and_empty_sources
                 ],
                 vec![3, 2],
             ),
-            Case::NoSummaries | Case::PrunedPhysicalEmpty | Case::PrunedVirtualEmpty => {
-                (vec![], vec![])
-            }
-            _ => (vec![None], vec![0]),
+            Case::NoSummaries | Case::PrunedPhysicalEmpty => (vec![], vec![]),
+            Case::PhysicalEmpty => (vec![None], vec![0]),
         };
         let output = direct_count_output(&schema, &compiled, vec![0], counts);
-        let mut accumulator = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&schema),
-            compiled,
-            1024,
-            output,
-        )
-        .unwrap();
-        let batches = if virtual_empty {
-            BatchCollection::empty(schema)
-        } else {
-            input
-        };
+        let mut accumulator =
+            MatchAccumulator::try_new_unbounded(compiled, 1024, output).unwrap();
+        let batches = input;
         let path = if empty {
             vec![path_step(0, Sym::Empty)]
         } else {
@@ -797,10 +893,7 @@ fn direct_summary_rows_distinguish_qualified_counts_projection_and_empty_sources
             (output.num_rows(), output.num_columns()),
             (1, 1 + expected_counts.len())
         );
-        assert_eq!(
-            output.column(0).as_ref(),
-            &Int32Array::from(vec![if virtual_empty { None } else { Some(10) }])
-        );
+        assert_eq!(output.column(0).as_ref(), &Int32Array::from(vec![Some(10)]));
         for (column, count) in expected_counts.into_iter().enumerate() {
             assert_eq!(
                 output.column(column + 1).as_ref(),
@@ -968,7 +1061,6 @@ fn invalid_gather_does_not_consume_pending_output() {
         Arc::clone(&test_case.compiled),
         1024,
         plan,
-        OutputPartitionBindings::default(),
         memory.new_empty(),
         memory.new_empty(),
     )

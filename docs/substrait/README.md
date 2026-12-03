@@ -49,6 +49,7 @@ Separate version markers describe the relation format and its supported features
 | `match_recognize.reluctant_quantifiers_v1` | The pattern contains a reluctant repetition quantifier |
 | `match_recognize.logical_navigation_offset_v1` | A `FIRST` or `LAST` navigation expression specifies a logical offset argument |
 | `match_recognize.compound_navigation_v1` | A `PREV` or `NEXT` navigation expression directly wraps `FIRST` or `LAST` |
+| `match_recognize.distinct_from_v1` | A source expression uses `IS DISTINCT FROM` or `IS NOT DISTINCT FROM` with matcher-specific operands |
 | `match_recognize.datafusion_match_sequence_number` | Required when a source expression uses `MATCH_SEQUENCE_NUMBER()` |
 | `match_recognize.datafusion_excluded` | Required when a source expression uses `EXCLUDED()` |
 | `match_recognize.datafusion_semantic_one_row_v2` | Current typed semantic-node summary encoding emitted by this package |
@@ -123,11 +124,11 @@ The `semantic_node` field distinguishes two payload shapes:
 Standard parent relations address semantic-node fields by ordinal, so import
 validates their field count, types, and nullability. Because upstream Substrait
 relations drop intermediate column aliases and `SubqueryAlias` qualifiers (for
-example across chained `MATCH_RECOGNIZE` nodes, aliased `__mr_*` source columns,
-or CTEs that rename a table matching a pattern symbol), semantic-node import
-re-aliases offending positional input columns before planning. Complete source
-payloads (`semantic_node = false`) require valid source input names and exact
-output field names.
+example across chained `MATCH_RECOGNIZE` nodes or projections/CTEs aliasing
+`__mr_*` source columns or qualifiers), semantic-node import re-aliases
+positional input columns with reserved `__mr_*` names or qualifiers before
+planning. Complete source payloads (`semantic_node = false`) require valid
+source input names and exact output field names.
 
 Output contracts check nested nullability, represented struct field names,
 decimal precision and scale, and timestamp units and timezone presence.

@@ -36,7 +36,7 @@ pub(super) fn resolve_boundary(
 ) -> Result<Boundary> {
     let waiting_for_next = if let Some(end) = incumbent_end {
         let readable = readable_end.position();
-        if end > readable || (!final_input && end == readable) {
+        if end >= readable {
             return internal_err!(
                 "MATCH_RECOGNIZE incumbent end {end} reaches or exceeds its readable boundary {readable_end} (final input: {final_input})"
             );
@@ -174,8 +174,8 @@ mod tests {
             (false, Some(110), 9, Boundary::Commit),
             (false, Some(110), 10, Boundary::NeedNext),
             (true, Some(110), 10, Boundary::Commit),
-            (true, Some(120), 1, Boundary::Commit),
-            (true, Some(120), 0, Boundary::Commit),
+            (true, Some(119), 1, Boundary::Commit),
+            (true, Some(119), 0, Boundary::Commit),
         ] {
             assert_eq!(
                 resolve_boundary(
@@ -190,21 +190,24 @@ mod tests {
                 expected
             );
         }
-        let error = resolve_boundary(
-            false,
-            true,
-            false,
-            Some(row(120)),
-            end(120),
-            NavigationOffset::ZERO,
-        )
-        .unwrap_err();
-        assert!(matches!(error, DataFusionError::Internal(_)));
-        assert!(
-            error
-                .to_string()
-                .contains("incumbent end 120 reaches or exceeds")
-        );
+        for (final_input, incumbent) in [(false, 120), (true, 120), (true, 121)] {
+            let error = resolve_boundary(
+                final_input,
+                true,
+                false,
+                Some(row(incumbent)),
+                end(120),
+                NavigationOffset::ZERO,
+            )
+            .unwrap_err();
+            assert!(matches!(error, DataFusionError::Internal(_)));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("incumbent end {incumbent} reaches or exceeds")),
+                "final_input={final_input}, incumbent={incumbent}: {error}"
+            );
+        }
         for mode in [
             RowsPerMatch::OneRow,
             RowsPerMatch::AllRows(EmptyMatchesMode::Show),

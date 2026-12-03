@@ -892,37 +892,57 @@ fn output_navigation_offsets_ignore_define_navigation() -> Result<()> {
 }
 
 #[test]
-fn omitted_and_null_navigation_offsets_normalize_to_uint64_one() -> Result<()> {
+fn omitted_navigation_offset_defaults_to_one_and_null_offset_is_rejected() -> Result<()> {
     for is_next in [false, true] {
-        for offset in [
-            None,
-            Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Null))),
-            Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(None)))),
-            Some(Box::new(BoundMatchExpr::Literal(ScalarValue::UInt64(None)))),
+        let expr = Box::new(BoundMatchExpr::InputColumn(Column::from_name("price")));
+        let navigation = if is_next {
+            MatchNavigation::Next {
+                expr: expr.clone(),
+                offset: None,
+                default: None,
+            }
+        } else {
+            MatchNavigation::Prev {
+                expr: expr.clone(),
+                offset: None,
+                default: None,
+            }
+        };
+        let window = lower_define_window(BoundMatchExpr::Navigation(navigation))?;
+        assert_eq!(
+            window.params.args,
+            [
+                col("price"),
+                lit(ScalarValue::UInt64(Some(1))),
+                lit(ScalarValue::Null)
+            ]
+        );
+
+        for null_offset in [
+            BoundMatchExpr::Literal(ScalarValue::Null),
+            BoundMatchExpr::Literal(ScalarValue::Int64(None)),
+            BoundMatchExpr::Literal(ScalarValue::UInt64(None)),
         ] {
-            let expr = Box::new(BoundMatchExpr::InputColumn(Column::from_name("price")));
             let navigation = if is_next {
                 MatchNavigation::Next {
-                    expr,
-                    offset,
+                    expr: expr.clone(),
+                    offset: Some(Box::new(null_offset)),
                     default: None,
                 }
             } else {
                 MatchNavigation::Prev {
-                    expr,
-                    offset,
+                    expr: expr.clone(),
+                    offset: Some(Box::new(null_offset)),
                     default: None,
                 }
             };
-            let window = lower_define_window(BoundMatchExpr::Navigation(navigation))?;
-
-            assert_eq!(
-                window.params.args,
-                [
-                    col("price"),
-                    lit(ScalarValue::UInt64(Some(1))),
-                    lit(ScalarValue::Null)
-                ]
+            let error = lower_define_window(BoundMatchExpr::Navigation(navigation))
+                .expect_err("null physical navigation offset must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("offset must be a non-null, non-negative integer literal"),
+                "{error}"
             );
         }
     }
@@ -963,7 +983,9 @@ fn define_last_of_defining_symbol_is_the_current_row() -> Result<()> {
         ("implicit", Some("A"), false, None, false),
     ] {
         let value = if kind == "volatile" {
-            BoundMatchExpr::InputExpr(datafusion::functions::math::random().call(vec![]))
+            BoundMatchExpr::InputExpr(
+                datafusion::functions::math::random().call(vec![]) + col("price"),
+            )
         } else {
             navigation_operand(qualifier, metadata)
         };
@@ -1039,10 +1061,7 @@ fn assert_current_row_stays_static(
     let mut normalizer = define_normalizer(&mut context, schema);
     let lowered = normalizer.lower_define("A", predicate.clone(), &predicate)?;
     assert!(
-        is_static(
-            &lowered.expr,
-            StaticAnalysis::new(&normalizer.pattern_symbols, &BTreeSet::new()),
-        ),
+        is_static(&lowered.expr, StaticAnalysis::new(&BTreeSet::new())),
         "{predicate:?} lowered to {}",
         lowered.expr,
     );
@@ -1215,7 +1234,7 @@ fn define_prev_next_fallible_null_value_keeps_default_type() -> Result<()> {
 fn define_prev_next_separates_input_and_match_dependent_navigation() -> Result<()> {
     let pattern_symbols = BTreeSet::from(["A".to_string(), "B".to_string()]);
     let generated_match_columns = BTreeSet::new();
-    let static_analysis = StaticAnalysis::new(&pattern_symbols, &generated_match_columns);
+    let static_analysis = StaticAnalysis::new(&generated_match_columns);
 
     for (name, qualifier, metadata, expected_function, match_independent) in [
         ("prev", None, false, "lag", true),
@@ -2280,18 +2299,26 @@ fn zero_offset_compound_navigation_preserves_typed_null_default() -> Result<()> 
     let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
     for clause in [SourceClause::Define { symbol: "A" }, SourceClause::Measures] {
-        // PREV(FIRST(NULL, 0), 0, CAST(NULL AS BIGINT)) must return Int64.
+        // PREV(FIRST(CASE WHEN ts > 0 THEN NULL END, 0), 0, CAST(NULL AS BIGINT)) must return Int64.
         let zero = || {
             Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(Some(
                 0,
             )))))
+        };
+        let null_with_col = BoundMatchExpr::Case {
+            expr: None,
+            when_then: vec![(
+                BoundMatchExpr::InputExpr(col("ts").gt(lit(0_i64))),
+                BoundMatchExpr::Literal(ScalarValue::Null),
+            )],
+            else_expr: None,
         };
         let lowered = normalizer.lower_expr(
             clause,
             ExprRole::Scalar,
             BoundMatchExpr::Navigation(MatchNavigation::Prev {
                 expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::First {
-                    expr: Box::new(BoundMatchExpr::Literal(ScalarValue::Null)),
+                    expr: Box::new(null_with_col),
                     offset: zero(),
                 })),
                 offset: zero(),
@@ -2307,6 +2334,76 @@ fn zero_offset_compound_navigation_preserves_typed_null_default() -> Result<()> 
         );
         assert_eq!(lowered.max_prev_offset.as_u64(), 0);
     }
+    Ok(())
+}
+
+#[test]
+fn navigation_requires_column_reference_or_classifier() -> Result<()> {
+    let schema = test_input_schema();
+    let mut context = datafusion::common::config::ConfigOptions::default();
+    let mut normalizer = define_normalizer(&mut context, &schema);
+    let constant = BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)));
+    let match_num = BoundMatchExpr::Metadata(MatchMetadataFunction::MatchNumber);
+    for bad in [
+        MatchNavigation::First {
+            expr: Box::new(constant.clone()),
+            offset: None,
+        },
+        MatchNavigation::Last {
+            expr: Box::new(match_num.clone()),
+            offset: None,
+        },
+        MatchNavigation::Prev {
+            expr: Box::new(constant.clone()),
+            offset: None,
+            default: None,
+        },
+        MatchNavigation::Next {
+            expr: Box::new(match_num),
+            offset: None,
+            default: None,
+        },
+    ] {
+        let error = normalizer
+            .lower_expr(
+                SourceClause::Measures,
+                ExprRole::Scalar,
+                BoundMatchExpr::Navigation(bad),
+            )
+            .expect_err("navigation without column ref or CLASSIFIER() must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("must reference at least one input column or CLASSIFIER()"),
+            "{error}"
+        );
+    }
+    // CLASSIFIER() is a valid row-pattern reference for navigation.
+    normalizer.lower_expr(
+        SourceClause::Measures,
+        ExprRole::Scalar,
+        BoundMatchExpr::Navigation(MatchNavigation::First {
+            expr: Box::new(BoundMatchExpr::Metadata(MatchMetadataFunction::Classifier)),
+            offset: None,
+        }),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn next_zero_offset_uses_current_row_upper_bound() -> Result<()> {
+    assert_eq!(
+        functions::measures_navigation_frame("next", NavigationOffset::ZERO).end_bound,
+        WindowFrameBound::CurrentRow
+    );
+    assert_eq!(
+        functions::partition_navigation_frame("next", NavigationOffset::ZERO).end_bound,
+        WindowFrameBound::CurrentRow
+    );
+    assert_eq!(
+        functions::measures_navigation_frame("next", NavigationOffset::ONE).end_bound,
+        WindowFrameBound::Following(ScalarValue::UInt64(Some(1)))
+    );
     Ok(())
 }
 

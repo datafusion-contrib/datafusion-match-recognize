@@ -20,143 +20,9 @@ use super::consumer::decode_input_field;
 use super::schema::decode_data_type;
 use super::*;
 
-pub(super) fn validate_payload_source_roles(
-    payload: &payload::MatchRecognizeRel,
-) -> Result<()> {
-    if !payload.retained_passthrough_input_fields.is_empty() && !payload.semantic_node {
-        return plan_err!(
-            "MATCH_RECOGNIZE retained_passthrough_input_fields requires positional semantic-node output"
-        );
-    }
-    if !payload.prepared_output_fields.is_empty() && !payload.semantic_node {
-        return plan_err!(
-            "MATCH_RECOGNIZE prepared_output_fields requires positional semantic-node output"
-        );
-    }
-    if !payload.summary_output_fields.is_empty()
-        && (!payload.semantic_node || !payload.semantic_node_finalizes_one_row)
-    {
-        return plan_err!(
-            "MATCH_RECOGNIZE summary_output_fields requires one-row semantic-node output"
-        );
-    }
-    let pattern_symbols = payload
-        .symbols
-        .iter()
-        .map(|symbol| symbol.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-
-    for expr in &payload.partition_expressions {
-        validate_payload_source_expr(expr, &pattern_symbols)?;
-    }
-    for sort in &payload.sorts {
-        validate_optional_payload_expr(sort.expr.as_ref(), &pattern_symbols)?;
-    }
-    for definition in &payload.definitions {
-        validate_optional_payload_expr(definition.predicate.as_ref(), &pattern_symbols)?;
-    }
-    for measure in &payload.measures {
-        validate_optional_payload_expr(measure.expression.as_ref(), &pattern_symbols)?;
-    }
-    if let Some(payload::output_contract::Kind::Explicit(explicit)) = payload
-        .output_contract
-        .as_ref()
-        .and_then(|output| output.kind.as_ref())
-    {
-        for expression in &explicit.expressions {
-            validate_optional_payload_expr(
-                expression.expression.as_ref(),
-                &pattern_symbols,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn validate_optional_payload_expr(
-    expr: Option<&payload::SourceExpression>,
-    pattern_symbols: &BTreeSet<String>,
-) -> Result<()> {
-    match expr {
-        Some(expr) => validate_payload_source_expr(expr, pattern_symbols),
-        None => Ok(()),
-    }
-}
-
-fn validate_payload_source_expr(
-    expr: &payload::SourceExpression,
-    pattern_symbols: &BTreeSet<String>,
-) -> Result<()> {
-    use payload::source_expression::Kind;
-
-    let mut pending = vec![expr];
-    let mut children = Vec::new();
-    while let Some(expr) = pending.pop() {
-        let Some(kind) = &expr.kind else {
-            continue;
-        };
-        match kind {
-            Kind::PatternField(field) => {
-                if field.input_field.is_none() {
-                    return plan_err!(
-                        "MATCH_RECOGNIZE Substrait pattern_field requires input_field"
-                    );
-                }
-                if !pattern_symbols.contains(&field.symbol.to_ascii_lowercase()) {
-                    return plan_err!(
-                        "MATCH_RECOGNIZE Substrait pattern_field references unknown symbol '{}'",
-                        field.symbol
-                    );
-                }
-            }
-            Kind::Aggregate(aggregate) => {
-                if let Some(symbol) = &aggregate.wildcard_symbol {
-                    if !pattern_symbols.contains(&symbol.to_ascii_lowercase()) {
-                        return plan_err!(
-                            "MATCH_RECOGNIZE Substrait aggregate wildcard references unknown symbol '{symbol}'"
-                        );
-                    }
-                    if !aggregate.name.eq_ignore_ascii_case("count") {
-                        return plan_err!(
-                            "MATCH_RECOGNIZE Substrait aggregate '{}({symbol}.*)' is only supported for COUNT",
-                            aggregate.name
-                        );
-                    }
-                    if !aggregate.args.is_empty() {
-                        return plan_err!(
-                            "MATCH_RECOGNIZE Substrait COUNT({symbol}.*) cannot also contain positional arguments"
-                        );
-                    }
-                    if aggregate.distinct {
-                        return plan_err!(
-                            "MATCH_RECOGNIZE Substrait COUNT(DISTINCT {symbol}.*) is not supported"
-                        );
-                    }
-                }
-            }
-            Kind::InputField(_)
-            | Kind::Navigation(_)
-            | Kind::Alias(_)
-            | Kind::ScalarFunction(_)
-            | Kind::Unary(_)
-            | Kind::Binary(_)
-            | Kind::Case(_)
-            | Kind::Predicate(_)
-            | Kind::Between(_)
-            | Kind::InList(_)
-            | Kind::Cast(_)
-            | Kind::InputExpression(_)
-            | Kind::Metadata(_) => {}
-        }
-        source_children(kind, &mut children)?;
-        pending.extend(children.drain(..).rev().map(|(expr, _)| expr));
-    }
-    Ok(())
-}
-
-/// Child order is shared by validation and iterative decoding. The flag applies
-/// only to a direct navigation offset/default literal, which planning represents
-/// as `Literal` rather than an importer-native `InputExpr`.
+/// Child order for iterative decoding. The flag applies only to a direct
+/// navigation offset/default literal, which planning represents as `Literal`
+/// rather than an importer-native `InputExpr`.
 fn source_children<'a>(
     kind: &'a payload::source_expression::Kind,
     children: &mut Vec<(&'a payload::SourceExpression, bool)>,
@@ -277,11 +143,14 @@ fn source_children<'a>(
 pub(super) async fn decode_exprs(
     consumer: &impl SubstraitConsumer,
     input_schema: &DFSchema,
+    pattern_symbols: &BTreeSet<String>,
     exprs: Vec<payload::SourceExpression>,
 ) -> Result<Vec<BoundMatchExpr>> {
     let mut out = Vec::with_capacity(exprs.len());
     for expr in exprs {
-        out.push(decode_source_expr(consumer, input_schema, expr).await?);
+        out.push(
+            decode_source_expr(consumer, input_schema, pattern_symbols, expr).await?,
+        );
     }
     Ok(out)
 }
@@ -289,6 +158,7 @@ pub(super) async fn decode_exprs(
 pub(super) async fn decode_source_expr(
     consumer: &impl SubstraitConsumer,
     input_schema: &DFSchema,
+    pattern_symbols: &BTreeSet<String>,
     expr: payload::SourceExpression,
 ) -> Result<BoundMatchExpr> {
     use payload::source_expression::Kind;
@@ -331,22 +201,51 @@ pub(super) async fn decode_source_expr(
                         decode_input_field(input_schema, *index)?,
                     ),
                     Kind::PatternField(field) => {
+                        let input_field = field.input_field.ok_or_else(|| {
+                            datafusion::common::DataFusionError::Plan(
+                                "MATCH_RECOGNIZE Substrait pattern_field requires input_field".into(),
+                            )
+                        })?;
+                        if !pattern_symbols.contains(&field.symbol.to_ascii_lowercase()) {
+                            return plan_err!(
+                                "MATCH_RECOGNIZE Substrait pattern_field references unknown symbol '{}'",
+                                field.symbol
+                            );
+                        }
                         BoundMatchExpr::PatternField(MatchPatternFieldRef {
                             symbol: field.symbol.clone(),
-                            column: decode_input_field(
-                                input_schema,
-                                field.input_field.ok_or_else(|| {
-                                    datafusion::common::DataFusionError::Plan(
-                                        "MATCH_RECOGNIZE Substrait pattern_field requires input_field".into(),
-                                    )
-                                })?,
-                            )?,
+                            column: decode_input_field(input_schema, input_field)?,
                         })
                     }
                     Kind::Metadata(metadata) => {
                         BoundMatchExpr::Metadata(decode_metadata(*metadata)?)
                     }
                     kind => {
+                        if let Kind::Aggregate(aggregate) = kind
+                            && let Some(symbol) = &aggregate.wildcard_symbol
+                        {
+                            if !pattern_symbols.contains(&symbol.to_ascii_lowercase()) {
+                                return plan_err!(
+                                    "MATCH_RECOGNIZE Substrait aggregate wildcard references unknown symbol '{symbol}'"
+                                );
+                            }
+                            if !aggregate.name.eq_ignore_ascii_case("count") {
+                                return plan_err!(
+                                    "MATCH_RECOGNIZE Substrait aggregate '{}({symbol}.*)' is only supported for COUNT",
+                                    aggregate.name
+                                );
+                            }
+                            if !aggregate.args.is_empty() {
+                                return plan_err!(
+                                    "MATCH_RECOGNIZE Substrait COUNT({symbol}.*) cannot also contain positional arguments"
+                                );
+                            }
+                            if aggregate.distinct {
+                                return plan_err!(
+                                    "MATCH_RECOGNIZE Substrait COUNT(DISTINCT {symbol}.*) is not supported"
+                                );
+                            }
+                        }
                         source_children(kind, &mut children)?;
                         pending.push(Step::Build(kind, values.len()));
                         pending.extend(
@@ -497,6 +396,7 @@ fn rebuild_source_expr(
 pub(super) async fn decode_source_sorts(
     consumer: &impl SubstraitConsumer,
     input_schema: &DFSchema,
+    pattern_symbols: &BTreeSet<String>,
     sorts: Vec<payload::SourceSortExpr>,
 ) -> Result<Vec<MatchRecognizeSortExpr<BoundMatchExpr>>> {
     let mut out = Vec::with_capacity(sorts.len());
@@ -507,7 +407,8 @@ pub(super) async fn decode_source_sorts(
             )
         })?;
         out.push(MatchRecognizeSortExpr {
-            expr: decode_source_expr(consumer, input_schema, expr).await?,
+            expr: decode_source_expr(consumer, input_schema, pattern_symbols, expr)
+                .await?,
             direction: decode_sort_direction(sort.direction, "ORDER BY")?,
             null_ordering: decode_null_ordering(sort.null_ordering, "ORDER BY")?,
         });
@@ -518,6 +419,7 @@ pub(super) async fn decode_source_sorts(
 pub(super) async fn decode_definitions(
     consumer: &impl SubstraitConsumer,
     input_schema: &DFSchema,
+    pattern_symbols: &BTreeSet<String>,
     definitions: Vec<payload::PatternDefinition>,
 ) -> Result<Vec<MatchRecognizeDefinition<BoundMatchExpr>>> {
     let mut out = Vec::with_capacity(definitions.len());
@@ -530,7 +432,13 @@ pub(super) async fn decode_definitions(
         })?;
         out.push(MatchRecognizeDefinition {
             symbol: definition.symbol,
-            predicate: decode_source_expr(consumer, input_schema, predicate).await?,
+            predicate: decode_source_expr(
+                consumer,
+                input_schema,
+                pattern_symbols,
+                predicate,
+            )
+            .await?,
         });
     }
     Ok(out)
@@ -539,6 +447,7 @@ pub(super) async fn decode_definitions(
 pub(super) async fn decode_measures(
     consumer: &impl SubstraitConsumer,
     input_schema: &DFSchema,
+    pattern_symbols: &BTreeSet<String>,
     measures: Vec<payload::RowPatternMeasure>,
 ) -> Result<Vec<MatchRecognizeMeasure<BoundMatchExpr>>> {
     let mut out = Vec::with_capacity(measures.len());
@@ -550,7 +459,13 @@ pub(super) async fn decode_measures(
         })?;
         out.push(MatchRecognizeMeasure {
             name: measure.name,
-            expression: decode_source_expr(consumer, input_schema, expression).await?,
+            expression: decode_source_expr(
+                consumer,
+                input_schema,
+                pattern_symbols,
+                expression,
+            )
+            .await?,
         });
     }
     Ok(out)
@@ -559,6 +474,7 @@ pub(super) async fn decode_measures(
 pub(super) async fn decode_output_contract(
     consumer: &impl SubstraitConsumer,
     input_schema: &DFSchema,
+    pattern_symbols: &BTreeSet<String>,
     output: Option<payload::OutputContract>,
 ) -> Result<MatchRecognizeOutputContract<BoundMatchExpr>> {
     let output = output.ok_or_else(|| {
@@ -589,7 +505,13 @@ pub(super) async fn decode_output_contract(
         })?;
         expressions.push(MatchRecognizeNamedExpression {
             name: expr.name,
-            expression: decode_source_expr(consumer, input_schema, expression).await?,
+            expression: decode_source_expr(
+                consumer,
+                input_schema,
+                pattern_symbols,
+                expression,
+            )
+            .await?,
         });
     }
     Ok(MatchRecognizeOutputContract::ExplicitNamedExpressions(
@@ -694,6 +616,8 @@ pub(super) fn decode_binary_operator(op: i32) -> Result<Operator> {
         payload::BinaryOperator::Modulo => Ok(Operator::Modulo),
         payload::BinaryOperator::And => Ok(Operator::And),
         payload::BinaryOperator::Or => Ok(Operator::Or),
+        payload::BinaryOperator::IsDistinctFrom => Ok(Operator::IsDistinctFrom),
+        payload::BinaryOperator::IsNotDistinctFrom => Ok(Operator::IsNotDistinctFrom),
         payload::BinaryOperator::Unspecified => {
             plan_err!("binary operator is unspecified")
         }

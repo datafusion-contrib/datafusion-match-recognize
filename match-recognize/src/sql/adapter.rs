@@ -104,14 +104,13 @@ struct SqlAdapter<'a> {
 ///
 /// # Errors
 ///
-/// Returns a planning error when a pattern-symbol qualifier is ambiguous with
-/// an input qualifier, binding fails, or source planning rejects the request.
+/// Returns a planning error when binding fails or source planning rejects the
+/// request.
 pub(crate) fn plan_sql_match_recognize(
     context: &mut dyn RelationPlannerContext,
     input: LogicalPlan,
     parsed_clause: ParsedMatchClause,
 ) -> Result<LogicalPlan> {
-    reject_ambiguous_pattern_table_qualifiers(input.schema(), &parsed_clause)?;
     let bound_spec = bind_parsed_match_clause(context, input.schema(), parsed_clause)?;
     plan_bound_match(context, input, bound_spec)
 }
@@ -290,11 +289,11 @@ pub(crate) fn build_parsed_match_clause_parts(
 
 mod binding;
 mod expression;
+#[cfg(any(test, feature = "test-support"))]
 mod rendering;
 mod syntax;
 
 use binding::{bind_parsed_match_clause, plan_bound_match};
-use rendering::reject_ambiguous_pattern_table_qualifiers;
 use syntax::reject_reserved_pattern_symbols;
 
 #[cfg(any(test, feature = "test-support"))]

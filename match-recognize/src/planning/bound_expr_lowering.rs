@@ -75,6 +75,7 @@ struct LoweredExpr {
     expr: Expr,
     symbols: BTreeSet<String>,
     has_universal_rpv: bool,
+    has_row_metadata: bool,
     max_prev_offset: NavigationOffset,
     max_next_offset: NavigationOffset,
 }
@@ -85,6 +86,7 @@ impl LoweredExpr {
             expr,
             symbols: BTreeSet::new(),
             has_universal_rpv: false,
+            has_row_metadata: false,
             max_prev_offset: NavigationOffset::ZERO,
             max_next_offset: NavigationOffset::ZERO,
         }
@@ -106,6 +108,7 @@ impl LoweredExpr {
         self.merge_offsets(&child);
         self.symbols.extend(child.symbols);
         self.has_universal_rpv |= child.has_universal_rpv;
+        self.has_row_metadata |= child.has_row_metadata;
         child.expr
     }
 }
@@ -380,10 +383,7 @@ impl BoundExprLowerer<'_> {
             // matcher. In a mixed expression, folding a leaf can move a fallible
             // operand or a volatile call away from its original candidate.
             if !can_precompute(&lowered.expr, &self.expression_schema)
-                && !is_static(
-                    &lowered.expr,
-                    StaticAnalysis::new(&self.pattern_symbols, &BTreeSet::new()),
-                )
+                && !is_static(&lowered.expr, StaticAnalysis::new(&BTreeSet::new()))
             {
                 self.current_row = CurrentRow::Disabled;
                 return self.lower_expr(clause, ExprRole::Scalar, original.clone());

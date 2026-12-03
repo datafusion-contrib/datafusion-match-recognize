@@ -45,7 +45,6 @@ fn compact_classifier_demand_is_bound_at_construction() {
             Arc::clone(&test_case.compiled),
             16,
             output,
-            OutputPartitionBindings::default(),
             reservation.new_empty(),
             reservation.new_empty(),
         )
@@ -315,7 +314,6 @@ fn compact_cycle_output_matches_checked_rows_counts_and_metadata() {
     } in cases
     {
         let mut compact = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&test_case.schema),
             Arc::clone(&test_case.compiled),
             flush_threshold,
             Arc::clone(&output),
@@ -337,7 +335,6 @@ fn compact_cycle_output_matches_checked_rows_counts_and_metadata() {
         }
 
         let mut reference = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&test_case.schema),
             Arc::clone(&test_case.compiled),
             flush_threshold,
             output,
@@ -512,13 +509,9 @@ fn compact_all_rows_cardinality_uses_the_entire_selected_span() {
         &test_case.compiled,
     )
     .unwrap();
-    let mut acc = MatchAccumulator::try_new_unbounded(
-        Arc::clone(&test_case.schema),
-        Arc::clone(&test_case.compiled),
-        40,
-        layout,
-    )
-    .unwrap();
+    let mut acc =
+        MatchAccumulator::try_new_unbounded(Arc::clone(&test_case.compiled), 40, layout)
+            .unwrap();
     let mut governor = crate::execution::common::work::WorkGovernor::default();
     assert!(
         acc.try_publish_direct_winner(
@@ -561,13 +554,9 @@ fn compact_cardinality_keeps_validation_flush_and_publication_boundaries() {
     let selected = scan.selected_runs().unwrap().unwrap();
     let output =
         direct_count_output(&test_case.schema, &test_case.compiled, vec![], vec![]);
-    let mut accumulator = MatchAccumulator::try_new_unbounded(
-        Arc::clone(&test_case.schema),
-        Arc::clone(&test_case.compiled),
-        3,
-        output,
-    )
-    .unwrap();
+    let mut accumulator =
+        MatchAccumulator::try_new_unbounded(Arc::clone(&test_case.compiled), 3, output)
+            .unwrap();
     let mut staged = PendingOutput::default();
     let mut pending = PendingOutput::default();
     for (id, range) in [(1, 0..19), (i64::MAX as u64 + 1, 0..20)] {
@@ -669,12 +658,8 @@ fn expanded_metadata_respects_sequence_gaps_and_absent_symbols() -> Result<()> {
         ],
         &test_case.compiled,
     )?;
-    let mut acc = MatchAccumulator::try_new_unbounded(
-        Arc::clone(&test_case.schema),
-        Arc::clone(&test_case.compiled),
-        1,
-        plan,
-    )?;
+    let mut acc =
+        MatchAccumulator::try_new_unbounded(Arc::clone(&test_case.compiled), 1, plan)?;
     let mut pending = PendingOutput::default();
     let a = Sym::from_index(1);
     // The second step visits the same physical row. Only the first is
@@ -774,7 +759,6 @@ fn compact_summary_preparation_preserves_named_cycle_edges_across_yield_and_flus
             .flat_map(|threshold| [0, 1, 2, 3, 7].map(|budget| (threshold, budget)))
         {
             let mut acc = MatchAccumulator::try_new_unbounded(
-                Arc::clone(&test_case.schema),
                 Arc::clone(&test_case.compiled),
                 threshold,
                 Arc::clone(&plan),
@@ -915,7 +899,6 @@ fn compact_count_words_finish_bounded_summaries_and_chunk_long_cycles() -> Resul
             assert_eq!(selected.can_skip_atomically(&skip)?, period == 2);
             for cancel in [false, true] {
                 let acc = MatchAccumulator::try_new_unbounded(
-                    test_case.schema.clone(),
                     test_case.compiled.clone(),
                     8,
                     plan.clone(),
@@ -985,7 +968,6 @@ fn compact_count_words_finish_bounded_summaries_and_chunk_long_cycles() -> Resul
         }
         for cancel in [false, true] {
             let mut acc = MatchAccumulator::try_new_unbounded(
-                test_case.schema.clone(),
                 test_case.compiled.clone(),
                 8,
                 plan.clone(),

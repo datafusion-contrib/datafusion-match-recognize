@@ -72,13 +72,12 @@ selected path for a true Boolean membership. After checked preparation succeeds,
 the transition adds the successor to the next frontier. Row finalization swaps
 the frontiers once the consuming transitions finish.
 
-The virtual position after the final physical row admits zero-width anchor and
-empty-match work only. A named symbol never consumes it. A physical candidate's
-zero-row source cannot survive into later rows and consume from a different
-start. A separate final attempt considers empty acceptance once per nonempty
-logical partition, including after a successful match and without an end
-anchor. See [Partition-End Output](output.md#partition-end-terminal-row) for
-output values and partition identity.
+The boundary after the final physical row admits zero-width end-anchor (`$`)
+acceptance for a consuming candidate that has reached that boundary. A named
+symbol never consumes past the final row, a candidate's zero-row source cannot
+survive into later rows and consume from a different start, and no separate
+empty match is attempted past the final physical row. See
+[Partition-End Output](output.md#partition-end-terminal-row).
 
 ## Selection and skip
 
@@ -232,7 +231,7 @@ unmatched-row output, and Halo scans retain ordinary start search.
 Static inputs use the same candidate continuation as stateful inputs. Mandatory
 leading `^` restricts candidate admission to the partition's first row. A proved
 trailing-symbol guard rejects a closed partition when its final row cannot end
-a match. Nullable patterns retain their terminal empty-match attempt.
+a match.
 
 Packed anchor windows and start guards skip only starts proved impossible.
 A failed candidate resumes the shared skip/search loop; a live candidate retains

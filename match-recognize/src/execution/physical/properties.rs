@@ -35,7 +35,6 @@ use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitio
 use crate::core::{
     EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeOutputSpec, RowsPerMatch,
 };
-use crate::execution::matching::PartitionPassthrough;
 use crate::execution::physical::exec::PartitionRetention;
 use datafusion::physical_plan::windows::get_ordered_partition_by_indices;
 
@@ -150,27 +149,9 @@ impl<'a> OutputProjectionContext<'a> {
         schema: &'a SchemaRef,
         input: &'a Arc<dyn ExecutionPlan>,
         passthrough_input_indices: &'a [usize],
-        virtual_partition_passthrough: Option<&PartitionPassthrough>,
     ) -> Result<Self> {
-        let mut mapping =
+        let mapping =
             ProjectionMapping::from_indices(passthrough_input_indices, &input.schema())?;
-        if let Some(partition) = virtual_partition_passthrough {
-            // Virtual empty rows retain only these exact output slots. An input
-            // equivalence between a retained key and another column does not
-            // survive when that other column is replaced by NULL. Filter target
-            // slots before projecting facts, preserving their output indices.
-            mapping = mapping
-                .iter()
-                .filter_map(|(source, targets)| {
-                    let targets = targets
-                        .iter()
-                        .filter(|(_, index)| partition.retains(*index))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    (!targets.is_empty()).then(|| (Arc::clone(source), targets.into()))
-                })
-                .collect();
-        }
         Ok(Self {
             schema,
             input,
@@ -262,8 +243,6 @@ pub(super) struct PhysicalPropertiesInput<'a> {
     /// Whether ordering/distribution enforcement is bypassed for an infallible
     /// `NormalizedPattern::Never` plan (never emits rows, never preserves order).
     pub(super) bypass_never_ordering: bool,
-    /// Values preserved by visible virtual empty rows, if such rows can occur.
-    pub(super) virtual_partition_passthrough: Option<PartitionPassthrough>,
 }
 
 /// Computes partitioning and ordering properties for one match operator.
@@ -295,7 +274,6 @@ impl<'a> PropertiesBuilder<'a> {
             input.schema,
             input.input,
             input.output_spec.passthrough_input_indices(),
-            input.virtual_partition_passthrough.as_ref(),
         )?;
         Ok(Self {
             projection,
@@ -601,7 +579,6 @@ mod tests {
             retention: PartitionRetention::ThresholdSafe,
             bounded_match: true,
             bypass_never_ordering: false,
-            virtual_partition_passthrough: None,
         })?
         .compute()
     }
@@ -1372,7 +1349,6 @@ mod tests {
                     retention,
                     bounded_match,
                     bypass_never_ordering: false,
-                    virtual_partition_passthrough: None,
                 })?
                 .compute()?;
                 assert_eq!(
@@ -1446,7 +1422,6 @@ mod tests {
                 retention: PartitionRetention::ThresholdSafe,
                 bounded_match: true,
                 bypass_never_ordering: false,
-                virtual_partition_passthrough: None,
             })?;
             assert_eq!(builder.maintains_input_order(), ordered);
             let properties = builder.compute()?;

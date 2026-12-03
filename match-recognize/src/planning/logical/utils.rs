@@ -57,9 +57,11 @@ pub fn causal_window_frame() -> WindowFrame {
 ///   then remaining input columns. Input columns are de-duplicated.
 /// - With `UNMATCHED`: wrap measures with
 ///   `CASE WHEN __mr_match_number IS NOT NULL THEN <measure> END`
-///   unless a direct metadata column already supplies the required NULL.
-pub fn rows_projection_expr(
+///   unless a direct metadata column (or a RunEndEncoded FIRST/LAST window
+///   column whose mask is already false on unmatched rows) supplies the NULL.
+pub(crate) fn rows_projection_expr(
     rows_per_match: &RowsPerMatch,
+    plan: &LogicalPlan,
     table_schema: &DFSchemaRef,
     partition_by_exprs: &[Expr],
     order_by_exprs: &[SortExpr],
@@ -81,7 +83,12 @@ pub fn rows_projection_expr(
         // Remove nested aliases before assigning the one user-visible name.
         let unaliased = named.expr.clone().unalias_nested().data;
 
-        let projected = if with_unmatched && !is_null_on_unmatched_row(&unaliased) {
+        let mut metadata = None;
+        let projected = if with_unmatched && !is_null_on_unmatched_row(&unaliased, plan) {
+            metadata = unaliased
+                .metadata(plan.schema())
+                .ok()
+                .filter(|m| !m.is_empty());
             let match_number_not_null = Expr::Column(Column::from_name(
                 MatchMetadataColumn::MatchNumber.as_ref(),
             ))
@@ -94,7 +101,10 @@ pub fn rows_projection_expr(
         } else {
             unaliased
         };
-        projected.alias(&named.name)
+        match metadata {
+            Some(metadata) => projected.alias_with_metadata(&named.name, Some(metadata)),
+            None => projected.alias(&named.name),
+        }
     }));
 
     if !one_row {
@@ -111,13 +121,58 @@ pub fn rows_projection_expr(
     exprs
 }
 
-fn is_null_on_unmatched_row(expr: &Expr) -> bool {
-    matches!(expr, Expr::Column(c) if c.relation.is_none() && matches!(
+fn is_null_on_unmatched_row(expr: &Expr, plan: &LogicalPlan) -> bool {
+    let Expr::Column(c) = expr else {
+        return false;
+    };
+    if c.relation.is_some() {
+        return false;
+    }
+    if matches!(
         c.name.parse::<MatchMetadataColumn>(),
         Ok(MatchMetadataColumn::Classifier
             | MatchMetadataColumn::MatchNumber
             | MatchMetadataColumn::MatchSequenceNumber)
-    ))
+    ) {
+        return true;
+    }
+    // `mr_first`/`mr_last` windows already mask on `__mr_classifier` (false on
+    // every unmatched row) and preserve custom REE field names/metadata, whereas
+    // `CASE WHEN __mr_match_number IS NOT NULL THEN col END` invokes Arrow
+    // `nullif`, which resets REE child fields to canonical names.
+    if !plan
+        .schema()
+        .field_with_unqualified_name(&c.name)
+        .is_ok_and(|f| crate::execution::storage::contains_run_end_encoded(f.data_type()))
+    {
+        return false;
+    }
+    let first = crate::functions::udwf::mr_first_udwf();
+    let last = crate::functions::udwf::mr_last_udwf();
+    let mut cursor = plan;
+    loop {
+        match cursor {
+            LogicalPlan::Filter(filter) => cursor = &filter.input,
+            LogicalPlan::Window(window) => {
+                if window.window_expr.iter().any(|expr| {
+                    expr.qualified_name().1 == c.name
+                        && matches!(
+                            expr.clone().unalias(),
+                            Expr::WindowFunction(wf)
+                                if matches!(
+                                    &wf.fun,
+                                    WindowFunctionDefinition::WindowUDF(u)
+                                        if u.as_ref() == first.as_ref() || u.as_ref() == last.as_ref()
+                                )
+                        )
+                }) {
+                    return true;
+                }
+                cursor = &window.input;
+            }
+            _ => return false,
+        }
+    }
 }
 
 fn all_rows_leading_input_exprs(
@@ -172,7 +227,21 @@ fn push_input_column_by_index(
     }
 
     let (qualifier, field) = table_schema.qualified_field(idx);
-    exprs.push(Expr::Column(Column::new(qualifier.cloned(), field.name())));
+    let col_expr = Expr::Column(Column::new(qualifier.cloned(), field.name()));
+    // Strip the input table qualifier on the anonymous MATCH_RECOGNIZE output
+    // table whenever the bare field name is unique in the input schema.
+    if qualifier.is_some()
+        && table_schema
+            .fields()
+            .iter()
+            .filter(|candidate| candidate.name() == field.name())
+            .count()
+            == 1
+    {
+        exprs.push(col_expr.alias(field.name()));
+    } else {
+        exprs.push(col_expr);
+    }
 }
 
 /// Resolve a column against a schema, falling back to name-only matching when
@@ -291,7 +360,6 @@ pub(in crate::planning::logical) fn remap_output_spec(
         output_spec.classifier_bitset_symbols().to_vec(),
         output_spec.navigation_offsets(),
     )
-    .with_partition_expr_inputs(output_spec.retains_partition_expr_inputs())
 }
 
 /// A pruned row selection and the retained summary positions owned by its
@@ -374,8 +442,7 @@ pub(in crate::planning::logical) fn prune_output_spec(
             required_metadata,
             required_classifiers,
             output_spec.navigation_offsets(),
-        )
-        .with_partition_expr_inputs(output_spec.retains_partition_expr_inputs()),
+        ),
         summary_positions: required_summary_positions,
     })
 }
@@ -841,8 +908,7 @@ mod schema_utils_tests {
             )]))
             .expect("schema"),
         );
-        let output = MatchRecognizeOutputSpec::new(vec![0], vec![], vec![])
-            .with_partition_expr_inputs(true);
+        let output = MatchRecognizeOutputSpec::new(vec![0], vec![], vec![]);
 
         let pruned = prune_output_spec(&output, 0, &[])
             .expect("the passthrough column should be removed")
@@ -851,8 +917,6 @@ mod schema_utils_tests {
 
         assert!(pruned.is_empty());
         assert_eq!(remapped.passthrough_input_indices(), [0]);
-        assert!(pruned.retains_partition_expr_inputs());
-        assert!(remapped.retains_partition_expr_inputs());
     }
 
     #[test]

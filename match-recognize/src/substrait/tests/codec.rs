@@ -507,13 +507,14 @@ async fn source_decode_handles_allowed_depth_on_worker_stack() -> Result<()> {
                 ..Default::default()
             };
             let mut decoded = wire::decode_detail(&original.encode_to_vec())?;
-            decode::validate_payload_source_roles(&decoded)?;
             let extensions = producer.get_extensions();
             let consumer = MatchRecognizeSubstraitConsumer::new(&extensions, &state);
+            let symbols = BTreeSet::new();
             assert_eq!(
                 decode_source_expr(
                     &consumer,
                     &schema,
+                    &symbols,
                     decoded.partition_expressions.pop().unwrap()
                 )
                 .await?,
@@ -553,17 +554,18 @@ async fn positional_fields_preserve_zero_and_current_input_order() -> Result<()>
                 .collect(),
             Metadata::new(),
         )?;
+        let symbols = BTreeSet::from(["b".to_string()]);
         for (index, relation) in relations.into_iter().enumerate() {
             let index = u32::try_from(index).expect("two-field test schema");
             let expected = Column::new(Some(relation), "id");
             let restored = input_field(index);
             assert_eq!(
-                decode_source_expr(&consumer, &schema, restored).await?,
+                decode_source_expr(&consumer, &schema, &symbols, restored).await?,
                 BoundMatchExpr::InputColumn(expected.clone())
             );
             let restored = pattern_field("B", index);
             assert_eq!(
-                decode_source_expr(&consumer, &schema, restored).await?,
+                decode_source_expr(&consumer, &schema, &symbols, restored).await?,
                 BoundMatchExpr::PatternField(MatchPatternFieldRef {
                     symbol: "B".into(),
                     column: expected,
@@ -1472,7 +1474,13 @@ async fn structured_cast_export_rejects_types_a_bare_type_cannot_preserve() -> R
         let extensions = producer.get_extensions();
         let consumer = MatchRecognizeSubstraitConsumer::new(&extensions, &state);
         assert_eq!(
-            decode_source_expr(&consumer, &schema, encoded).await?,
+            decode_source_expr(
+                &consumer,
+                &schema,
+                &BTreeSet::from(["b".to_string()]),
+                encoded,
+            )
+            .await?,
             cast(data_type),
         );
     }
@@ -1757,8 +1765,22 @@ async fn first_and_last_reject_offset_and_default_presence() -> Result<()> {
                 decoded.spec.measures[0].expression,
                 BoundMatchExpr::Navigation(expected)
             );
-            from_substrait_plan_with_match_recognize(&state, &plan_for_payload(payload))
-                .await?;
+            let planned = from_substrait_plan_with_match_recognize(
+                &state,
+                &plan_for_payload(payload),
+            )
+            .await;
+            if expected_offset.is_none() {
+                let error = planned.expect_err("NULL navigation offset must be rejected");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("non-null, non-negative integer literal"),
+                    "{kind:?}: {error}"
+                );
+            } else {
+                planned?;
+            }
         }
     }
 
@@ -2063,5 +2085,140 @@ async fn after_match_skip_rejects_unused_symbol_on_past_last_row_and_to_next_row
             "{kind:?}: {error}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_from_requires_feature() -> Result<()> {
+    for (wire_op, expected_op) in [
+        (
+            payload::BinaryOperator::IsDistinctFrom,
+            Operator::IsDistinctFrom,
+        ),
+        (
+            payload::BinaryOperator::IsNotDistinctFrom,
+            Operator::IsNotDistinctFrom,
+        ),
+    ] {
+        let mut payload = base_payload();
+        payload.definitions[0].predicate = Some(payload::SourceExpression {
+            kind: Some(payload::source_expression::Kind::Binary(
+                payload::BinaryExpr {
+                    left: Some(Box::new(pattern_field("A", 2))),
+                    op: wire_op as i32,
+                    right: Some(Box::new(source_i64(10))),
+                },
+            )),
+        });
+        let error = decode_test_detail(&encode_detail(payload.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE),
+            "{wire_op:?}: {error}"
+        );
+        payload
+            .required_features
+            .push(MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE.into());
+        let decoded = decode_test_detail(&encode_detail(payload)).await?;
+        assert!(matches!(
+            &decoded.spec.definitions[0].predicate,
+            BoundMatchExpr::Binary { op, .. } if *op == expected_op
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_from_next_zero_and_shadowed_table_roundtrip() -> Result<()> {
+    let ctx = context_with_input().await?;
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "company",
+            Arc::new(StringArray::from(vec!["acme", "acme", "acme", "acme"])) as _,
+        ),
+        ("ts", Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as _),
+        (
+            "price",
+            Arc::new(Int64Array::from(vec![None, None, Some(10), Some(10)])) as _,
+        ),
+    ])?;
+    ctx.register_batch("t_null", batch)?;
+
+    let distinct_sql =
+        "SELECT company, changed, same_as_first FROM t_null MATCH_RECOGNIZE (
+        PARTITION BY company ORDER BY ts
+        MEASURES
+            LAST(a.price) IS DISTINCT FROM FIRST(a.price) AS changed,
+            LAST(b.price) IS NOT DISTINCT FROM FIRST(b.price) AS same_as_first
+        ONE ROW PER MATCH
+        PATTERN (a+ b+)
+        DEFINE
+            a AS a.price IS NOT DISTINCT FROM PREV(a.price),
+            b AS b.price IS DISTINCT FROM PREV(b.price)
+    ) ORDER BY company";
+    let df = ctx.sql(distinct_sql).await?;
+    let expected = pretty_format_batches(&df.clone().collect().await?)?.to_string();
+    let exported =
+        to_substrait_plan_with_match_recognize(df.logical_plan(), &ctx.state())?;
+    let payload = root_payload(&exported)?;
+    assert!(
+        payload
+            .required_features
+            .iter()
+            .any(|feature| feature == MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE),
+        "expected distinct_from_v1 feature in {:?}",
+        payload.required_features
+    );
+    let imported =
+        from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
+    let actual = pretty_format_batches(
+        &ctx.execute_logical_plan(imported).await?.collect().await?,
+    )?
+    .to_string();
+    assert_eq!(actual, expected);
+
+    // B3: NEXT(..., 0) exports with CURRENT ROW upper bound.
+    let next_zero_sql = "SELECT company, cur_p FROM t MATCH_RECOGNIZE (
+        PARTITION BY company ORDER BY ts
+        MEASURES NEXT(a.price, 0) AS cur_p
+        ALL ROWS PER MATCH
+        PATTERN (a+)
+        DEFINE a AS NEXT(price, 0) >= 10
+    ) ORDER BY company, ts";
+    let df = ctx.sql(next_zero_sql).await?;
+    let expected = pretty_format_batches(&df.clone().collect().await?)?.to_string();
+    let exported =
+        to_substrait_plan_with_match_recognize(df.logical_plan(), &ctx.state())?;
+    let imported =
+        from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
+    let actual = pretty_format_batches(
+        &ctx.execute_logical_plan(imported).await?.collect().await?,
+    )?
+    .to_string();
+    assert_eq!(actual, expected);
+
+    // V5b: Pattern symbol matching the input table name round-trips cleanly.
+    let shadowed_sql = "SELECT company, p FROM t MATCH_RECOGNIZE (
+        PARTITION BY t.company ORDER BY t.ts
+        MEASURES LAST(t.price) AS p
+        ONE ROW PER MATCH
+        PATTERN (t b+)
+        DEFINE t AS t.price = 10, b AS b.price > 10
+    ) ORDER BY company";
+    let df = ctx.sql(shadowed_sql).await?;
+    let expected = pretty_format_batches(&df.clone().collect().await?)?.to_string();
+    let exported =
+        to_substrait_plan_with_match_recognize(df.logical_plan(), &ctx.state())?;
+    let imported =
+        from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
+    let actual = pretty_format_batches(
+        &ctx.execute_logical_plan(imported).await?.collect().await?,
+    )?
+    .to_string();
+    assert_eq!(actual, expected);
+
     Ok(())
 }

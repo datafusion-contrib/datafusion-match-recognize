@@ -126,15 +126,16 @@ fn eligible_cross_symbol_navigation(
     {
         return None;
     }
-    // Probe the analyzed type without moving evaluation out of candidate scope.
-    // Raw branch types do not establish coercion validity or the final type.
-    let value_type = value
+    // Probe the analyzed field without moving evaluation out of candidate scope.
+    // Raw branch types do not establish coercion validity, final type, or metadata.
+    let (_, value_field) = value
         .clone()
         .rewrite(&mut TypeCoercionRewriter::new(table_schema.as_ref()))
         .ok()?
         .data
-        .get_type(table_schema.as_ref())
+        .to_field(table_schema.as_ref())
         .ok()?;
+    let value_type = value_field.data_type().clone();
     // Rewriting introduces typed NULLs in CASE, window defaults and managed
     // placeholders, so their result type must support ScalarValue expansion.
     // Native LAG/LEAD rebuilds dictionaries without deduplicating values, so even
@@ -206,7 +207,11 @@ fn eligible_cross_symbol_navigation(
             WindowFrame::new_bounds(
                 WindowFrameUnits::Rows,
                 WindowFrameBound::CurrentRow,
-                WindowFrameBound::Following(ScalarValue::UInt64(Some(offset))),
+                if offset == 0 {
+                    WindowFrameBound::CurrentRow
+                } else {
+                    WindowFrameBound::Following(ScalarValue::UInt64(Some(offset)))
+                },
             ),
         )
     };
@@ -228,6 +233,12 @@ fn eligible_cross_symbol_navigation(
     let value = if prepare_value {
         NavigationValue::Prepared(shift(value.clone(), lit(window_default.clone())))
     } else {
+        // Candidate-only expressions wrap the value in `Expr::Case`, which strips
+        // Arrow field metadata in DataFusion. Keep metadata-bearing fallible
+        // values on Deferred navigation so downstream UDFs see their metadata.
+        if !value_field.metadata().is_empty() {
+            return None;
+        }
         // Candidate-only expressions shift their columns individually, each with
         // a NULL default. Safe result types alone do not make those inputs safe.
         if !value.column_refs().into_iter().all(|column| {
@@ -433,12 +444,12 @@ mod tests {
     use crate::core::{
         EmptyMatchesMode, MatchMetadataColumn, RowsPerMatch, classifier_bits_col_name,
     };
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::logical_expr::{EmptyRelation, col};
-
     use crate::planning::MatchRecognizePlanningContext;
+    use crate::planning::bound_expr_lowering::canonical_define_navigation_window_params;
     use crate::planning::logical::valid_match_row_expr;
     use crate::planning::phases::PreparedInput;
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::logical_expr::{EmptyRelation, col};
 
     struct NavigationContext {
         options: ConfigOptions,
@@ -460,6 +471,170 @@ mod tests {
         }
     }
 
+    struct NavFixture {
+        schema: Arc<DFSchema>,
+        symbols: BTreeSet<String>,
+        classifiers: BTreeSet<String>,
+        options: ConfigOptions,
+    }
+
+    impl NavFixture {
+        fn new(fields: Vec<Field>) -> Result<Self> {
+            Ok(Self {
+                schema: Arc::new(DFSchema::try_from(Schema::new(fields))?),
+                symbols: BTreeSet::from(["A".into(), "B".into()]),
+                classifiers: BTreeSet::from([classifier_bits_col_name("A")]),
+                options: ConfigOptions::default(),
+            })
+        }
+
+        fn analysis(&self) -> StaticAnalysis<'_> {
+            StaticAnalysis::new(&self.classifiers)
+        }
+
+        fn empty_plan(&self) -> LogicalPlan {
+            LogicalPlan::EmptyRelation(EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::clone(&self.schema),
+            })
+        }
+
+        fn eligible(
+            &self,
+            expr: &Expr,
+            managed_enabled: bool,
+        ) -> Option<CrossSymbolNavigationRewrite> {
+            eligible_cross_symbol_navigation(
+                expr,
+                &self.schema,
+                &[],
+                &[],
+                self.analysis(),
+                managed_enabled,
+                &self.options,
+            )
+        }
+
+        fn materialize(
+            &self,
+            expr: Expr,
+            managed_enabled: bool,
+        ) -> Result<(LogicalPlan, Vec<NamedExpr>, Expr)> {
+            let mut definitions = vec![NamedExpr {
+                name: "B".into(),
+                expr,
+            }];
+            let (input, bindings) = materialize_cross_symbol_navigation(
+                self.empty_plan(),
+                &mut definitions,
+                &self.schema,
+                &[],
+                &[],
+                self.analysis(),
+                managed_enabled,
+                &self.options,
+            )?;
+            Ok((input, bindings, definitions.pop().unwrap().expr))
+        }
+
+        fn prepare(
+            &self,
+            predicate: Expr,
+            partition_by: &[Expr],
+            order_by: &[SortExpr],
+            disable_managed: bool,
+        ) -> Result<PreparedInput> {
+            let mut context = NavigationContext {
+                options: self.options.clone(),
+                disable_managed,
+            };
+            prepare_input_from_planned_symbols(
+                &mut context,
+                self.empty_plan(),
+                self.symbols.clone(),
+                vec![
+                    NamedExpr {
+                        name: "A".into(),
+                        expr: lit(true),
+                    },
+                    NamedExpr {
+                        name: "B".into(),
+                        expr: predicate,
+                    },
+                ],
+                partition_by,
+                order_by,
+                &RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
+                true,
+                false,
+            )
+        }
+    }
+
+    fn nav_window(
+        is_next: bool,
+        value: Expr,
+        offset: u64,
+        default: Expr,
+        mask: Expr,
+        anchor: Option<(Expr, Expr)>,
+    ) -> WindowFunction {
+        let mut args = vec![value, lit(offset), default, valid_match_row_expr(), mask];
+        if let Some((is_first, logical_offset)) = anchor {
+            args.extend([is_first, logical_offset]);
+        }
+        let mut params = canonical_define_navigation_window_params(&[], args);
+        let udaf = if is_next {
+            params.window_frame = WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::CurrentRow,
+                WindowFrameBound::Following(ScalarValue::UInt64(Some(offset))),
+            );
+            crate::functions::udaf::mr_next_udaf()
+        } else {
+            crate::functions::udaf::mr_prev_udaf()
+        };
+        WindowFunction {
+            fun: WindowFunctionDefinition::AggregateUDF(udaf),
+            params,
+        }
+    }
+
+    fn nav_expr(
+        is_next: bool,
+        value: Expr,
+        offset: u64,
+        default: Expr,
+        mask: Expr,
+        anchor: Option<(Expr, Expr)>,
+    ) -> Expr {
+        Expr::WindowFunction(Box::new(nav_window(
+            is_next, value, offset, default, mask, anchor,
+        )))
+    }
+
+    fn mask_a() -> Expr {
+        col(classifier_bits_col_name("A"))
+    }
+
+    fn cast_expr(expr: Expr, data_type: DataType) -> Expr {
+        Expr::Cast(datafusion::logical_expr::expr::Cast::new(
+            Box::new(expr),
+            data_type,
+        ))
+    }
+
+    fn fallible_case(divisor: &str, then_expr: Expr, else_expr: Option<Expr>) -> Expr {
+        Expr::Case(Case::new(
+            None,
+            vec![(
+                Box::new((lit(1_i64) / col(divisor)).gt(lit(0_i64))),
+                Box::new(then_expr),
+            )],
+            else_expr.map(Box::new),
+        ))
+    }
+
     fn prepare_scoped_prev(
         depth: u64,
         value: Expr,
@@ -467,57 +642,31 @@ mod tests {
         order_by: &[SortExpr],
         disable_managed: bool,
     ) -> PreparedInput {
-        let schema = Arc::new(
-            DFSchema::try_from(Schema::new(vec![
-                Field::new("v", DataType::Int64, true),
-                Field::new("d", DataType::Decimal128(37, 0), true),
-                Field::new("e", DataType::Decimal128(37, 0), true),
-            ]))
-            .expect("schema"),
-        );
-        let input = LogicalPlan::EmptyRelation(EmptyRelation {
-            produce_one_row: false,
-            schema,
-        });
+        let fixture = NavFixture::new(vec![
+            Field::new("v", DataType::Int64, true),
+            Field::new("d", DataType::Decimal128(37, 0), true),
+            Field::new("e", DataType::Decimal128(37, 0), true),
+        ])
+        .expect("schema");
         let prev = Expr::WindowFunction(Box::new(WindowFunction {
             fun: WindowFunctionDefinition::AggregateUDF(
                 crate::functions::udaf::mr_prev_udaf(),
             ),
-            params: crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
+            params: canonical_define_navigation_window_params(
                 partition_by,
                 vec![
                     value,
                     lit(depth),
                     lit(-1_i64),
                     valid_match_row_expr(),
-                    col(classifier_bits_col_name("A")),
+                    mask_a(),
                 ],
             ),
         }))
         .gt(lit(0_i64));
-        let definitions = [("A", lit(true)), ("B", prev)]
-            .into_iter()
-            .map(|(name, expr)| NamedExpr {
-                name: name.into(),
-                expr,
-            })
-            .collect();
-        let mut context = NavigationContext {
-            options: Default::default(),
-            disable_managed,
-        };
-        prepare_input_from_planned_symbols(
-            &mut context,
-            input,
-            BTreeSet::from(["A".into(), "B".into()]),
-            definitions,
-            partition_by,
-            order_by,
-            &RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-            true,
-            false,
-        )
-        .expect("navigation preparation")
+        fixture
+            .prepare(prev, partition_by, order_by, disable_managed)
+            .expect("navigation preparation")
     }
 
     #[test]
@@ -528,43 +677,17 @@ mod tests {
             Arc::new(Field::new("run_ends", DataType::Int16, false)),
             Arc::new(Field::new("values", DataType::Int64, true)),
         );
-        let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
+        let fixture = NavFixture::new(vec![
             Field::new("r", ree.clone(), true),
             Field::new("v", DataType::Int64, true),
-        ]))?);
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        let analysis = StaticAnalysis::new(&symbols, &classifiers);
-        let options = ConfigOptions::default();
-        for function in [
-            crate::functions::udaf::mr_prev_udaf(),
-            crate::functions::udaf::mr_next_udaf(),
-        ] {
-            let navigation = |value, default| {
-                let args = vec![
-                    value,
-                    lit(1_u64),
-                    default,
-                    valid_match_row_expr(),
-                    col(classifier_bits_col_name("A")),
-                ];
-                WindowFunction {
-                    fun: WindowFunctionDefinition::AggregateUDF(Arc::clone(&function)),
-                    params: crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(&[], args),
-                }
-            };
-            let plain = navigation(col("v"), lit(ScalarValue::Null));
+        ])?;
+        for is_next in [false, true] {
+            let plain =
+                nav_window(is_next, col("v"), 1, lit(ScalarValue::Null), mask_a(), None);
             assert!(
-                eligible_cross_symbol_navigation(
-                    &Expr::WindowFunction(Box::new(plain.clone())),
-                    &schema,
-                    &[],
-                    &[],
-                    analysis,
-                    true,
-                    &options,
-                )
-                .is_some()
+                fixture
+                    .eligible(&Expr::WindowFunction(Box::new(plain.clone())), true)
+                    .is_some()
             );
             let mut filtered = plain.clone();
             filtered.params.filter = Some(Box::new(lit(false)));
@@ -574,85 +697,58 @@ mod tests {
             ignore_nulls.params.null_treatment = Some(NullTreatment::IgnoreNulls);
             let mut respect_nulls = plain;
             respect_nulls.params.null_treatment = Some(NullTreatment::RespectNulls);
-            let fallible_value = |value: Expr| {
-                Expr::Case(Case::new(
-                    None,
-                    vec![(
-                        Box::new((lit(1_i64) / col("v")).gt(lit(0_i64))),
-                        Box::new(value.clone()),
-                    )],
-                    Some(Box::new(value)),
-                ))
-            };
             // A safe Boolean expression can still be prepared without shifting
             // its REE input or synthesizing an REE literal.
             assert!(
-                eligible_cross_symbol_navigation(
-                    &Expr::WindowFunction(Box::new(navigation(
-                        col("r").is_null(),
-                        lit(false)
-                    ))),
-                    &schema,
-                    &[],
-                    &[],
-                    analysis,
-                    true,
-                    &options,
-                )
-                .is_some()
+                fixture
+                    .eligible(
+                        &nav_expr(
+                            is_next,
+                            col("r").is_null(),
+                            1,
+                            lit(false),
+                            mask_a(),
+                            None
+                        ),
+                        true,
+                    )
+                    .is_some()
             );
             for window in [
-                navigation(col("r"), lit(ScalarValue::Null)),
-                navigation(fallible_value(col("r")), lit(ScalarValue::Null)),
+                nav_window(is_next, col("r"), 1, lit(ScalarValue::Null), mask_a(), None),
+                nav_window(
+                    is_next,
+                    fallible_case("v", col("r"), Some(col("r"))),
+                    1,
+                    lit(ScalarValue::Null),
+                    mask_a(),
+                    None,
+                ),
                 // The result is Boolean, but shifting r still needs an unsafe NULL.
-                navigation(fallible_value(col("r").is_null()), lit(false)),
-                navigation(lit(ScalarValue::Null), lit(ScalarValue::try_from(&ree)?)),
+                nav_window(
+                    is_next,
+                    fallible_case("v", col("r").is_null(), Some(col("r").is_null())),
+                    1,
+                    lit(false),
+                    mask_a(),
+                    None,
+                ),
+                nav_window(
+                    is_next,
+                    lit(ScalarValue::Null),
+                    1,
+                    lit(ScalarValue::try_from(&ree)?),
+                    mask_a(),
+                    None,
+                ),
                 filtered,
                 distinct,
                 ignore_nulls,
                 respect_nulls,
             ] {
                 let expr = Expr::WindowFunction(Box::new(window));
-                assert!(
-                    eligible_cross_symbol_navigation(
-                        &expr,
-                        &schema,
-                        &[],
-                        &[],
-                        analysis,
-                        true,
-                        &options,
-                    )
-                    .is_none(),
-                    "{expr}"
-                );
-                let mut context = NavigationContext {
-                    options: options.clone(),
-                    disable_managed: false,
-                };
-                let prepared = prepare_input_from_planned_symbols(
-                    &mut context,
-                    LogicalPlan::EmptyRelation(EmptyRelation {
-                        produce_one_row: false,
-                        schema: Arc::clone(&schema),
-                    }),
-                    symbols.clone(),
-                    vec![
-                        NamedExpr {
-                            name: "A".into(),
-                            expr: lit(true),
-                        },
-                        NamedExpr {
-                            name: "B".into(),
-                            expr: expr.is_not_null(),
-                        },
-                    ],
-                    &[],
-                    &[],
-                    &RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                    true,
-                    false,
-                )?;
+                assert!(fixture.eligible(&expr, true).is_none(), "{expr}");
+                let prepared = fixture.prepare(expr.is_not_null(), &[], &[], false)?;
                 assert!(prepared.prepared_exprs.is_empty());
                 assert!(prepared.managed_aggregates.is_empty());
                 assert!(matches!(
@@ -666,20 +762,15 @@ mod tests {
                 (lit(true), col("v")),
                 (lit(false), lit(-1_i64)),
             ] {
-                let mut window = navigation(col("v"), lit(ScalarValue::Null));
-                window.params.args.extend([first, offset]);
-                assert!(
-                    eligible_cross_symbol_navigation(
-                        &Expr::WindowFunction(Box::new(window)),
-                        &schema,
-                        &[],
-                        &[],
-                        analysis,
-                        true,
-                        &options,
-                    )
-                    .is_none()
+                let expr = nav_expr(
+                    is_next,
+                    col("v"),
+                    1,
+                    lit(ScalarValue::Null),
+                    mask_a(),
+                    Some((first, offset)),
                 );
+                assert!(fixture.eligible(&expr, true).is_none());
             }
         }
         Ok(())
@@ -690,36 +781,26 @@ mod tests {
     -> Result<()> {
         let dictionary =
             DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        let analysis = StaticAnalysis::new(&symbols, &classifiers);
-        let options = ConfigOptions::default();
         for data_type in [
             dictionary.clone(),
             DataType::Struct(vec![Field::new("d", dictionary, true)].into()),
         ] {
-            let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
+            let fixture = NavFixture::new(vec![
                 Field::new("v", data_type.clone(), true),
                 Field::new("n", DataType::Int64, true),
-            ]))?);
+            ])?;
             // The Boolean result is safe, but candidate evaluation would shift
             // the dictionary-bearing input before selecting the target row.
-            let candidate = Expr::Case(Case::new(
-                None,
-                vec![(
-                    Box::new((lit(1_i64) / col("n")).gt(lit(0_i64))),
-                    Box::new(col("v").is_null()),
-                )],
-                Some(Box::new(lit(false))),
-            ));
-            assert_eq!(candidate.get_type(schema.as_ref())?, DataType::Boolean);
+            let candidate = fallible_case("n", col("v").is_null(), Some(lit(false)));
+            assert_eq!(
+                candidate.get_type(fixture.schema.as_ref())?,
+                DataType::Boolean
+            );
             assert!(!crate::planning::expr_safety::can_precompute(
-                &candidate, &schema
+                &candidate,
+                &fixture.schema
             ));
-            for function in [
-                crate::functions::udaf::mr_prev_udaf(),
-                crate::functions::udaf::mr_next_udaf(),
-            ] {
+            for is_next in [false, true] {
                 // Five arguments represent qualified PREV/NEXT. Seven retain
                 // the FIRST/LAST anchor and its logical offset.
                 for anchor in [None, Some(true), Some(false)] {
@@ -734,57 +815,26 @@ mod tests {
                         // Preparing IS NULL does not materialize the dictionary.
                         (col("v").is_null(), ScalarValue::Boolean(None), true),
                     ] {
-                        let mut args = vec![
+                        let nav = nav_expr(
+                            is_next,
                             value,
-                            lit(1_u64),
+                            1,
                             lit(default),
-                            valid_match_row_expr(),
-                            col(classifier_bits_col_name("A")),
-                        ];
-                        if let Some(is_first) = anchor {
-                            args.extend([lit(is_first), lit(0_u64)]);
-                        }
-                        let nav = Expr::WindowFunction(Box::new(WindowFunction {
-                            fun: WindowFunctionDefinition::AggregateUDF(Arc::clone(&function)),
-                            params: crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(&[], args),
-                        }));
+                            mask_a(),
+                            anchor.map(|is_first| (lit(is_first), lit(0_u64))),
+                        );
                         assert_eq!(
-                            eligible_cross_symbol_navigation(
-                                &nav,
-                                &schema,
-                                &[],
-                                &[],
-                                analysis,
-                                true,
-                                &options,
-                            )
-                            .is_some(),
+                            fixture.eligible(&nav, true).is_some(),
                             eligible,
                             "{data_type}: {nav}"
                         );
-                        if eligible {
-                            continue;
+                        if !eligible {
+                            let (input, bindings, rewritten) =
+                                fixture.materialize(nav.clone(), true)?;
+                            assert!(bindings.is_empty(), "{data_type}: {nav}");
+                            assert!(matches!(input, LogicalPlan::EmptyRelation(_)));
+                            assert_eq!(rewritten, nav);
                         }
-                        let mut definitions = vec![NamedExpr {
-                            name: "B".into(),
-                            expr: nav.clone(),
-                        }];
-                        let (input, bindings) = materialize_cross_symbol_navigation(
-                            LogicalPlan::EmptyRelation(EmptyRelation {
-                                produce_one_row: false,
-                                schema: Arc::clone(&schema),
-                            }),
-                            &mut definitions,
-                            &schema,
-                            &[],
-                            &[],
-                            analysis,
-                            true,
-                            &options,
-                        )?;
-                        assert!(bindings.is_empty(), "{data_type}: {nav}");
-                        assert!(matches!(input, LogicalPlan::EmptyRelation(_)));
-                        assert_eq!(definitions[0].expr, nav);
                     }
                 }
             }
@@ -793,57 +843,48 @@ mod tests {
     }
 
     #[test]
-    fn mixed_type_navigation_preserves_coerced_defaults_and_rejects_invalid_values()
-    -> Result<()> {
-        let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
+    fn navigation_default_coercion_and_invalid_values() -> Result<()> {
+        let fixture = NavFixture::new(vec![
             Field::new("i", DataType::Int64, true),
             Field::new("f", DataType::Float64, true),
+            Field::new("v32", DataType::Int32, true),
+            Field::new("s16", DataType::Int16, true),
+            Field::new("d", DataType::Date32, true),
+            Field::new("dec", DataType::Decimal128(15, 2), true),
             Field::new("items", DataType::new_list(DataType::Int64, true), true),
-        ]))?);
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        let analysis = StaticAnalysis::new(&symbols, &classifiers);
-        let options = ConfigOptions::default();
-        // Symbol qualification has been lowered to the classifier mask here.
-        let navigation = |value: Expr, default: ScalarValue| {
-            Expr::WindowFunction(Box::new(WindowFunction {
-                fun: WindowFunctionDefinition::AggregateUDF(
-                    crate::functions::udaf::mr_prev_udaf(),
-                ),
-                params: crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
-                    &[],
-                    vec![value, lit(1_u64), lit(default), valid_match_row_expr(),
-                         col(classifier_bits_col_name("A"))],
-                ),
-            }))
-        };
-        let case = |condition: Expr, other: Expr| {
+        ])?;
+        let case_i = |condition: Expr, other: Expr| {
             Expr::Case(Case::new(
                 None,
                 vec![(Box::new(condition), Box::new(col("i")))],
                 Some(Box::new(other)),
             ))
         };
+
+        // 1. Mixed numeric branch coercion (prepared and candidate) + invalid branch decline.
         for (value, candidate) in [
             (
                 datafusion::functions::core::coalesce().call(vec![col("i"), col("f")]),
                 false,
             ),
-            (case(col("i").gt(lit(0_i64)), col("f")), false),
-            (case((lit(1_i64) / col("i")).gt(lit(0_i64)), col("f")), true),
+            (case_i(col("i").gt(lit(0_i64)), col("f")), false),
+            (
+                case_i((lit(1_i64) / col("i")).gt(lit(0_i64)), col("f")),
+                true,
+            ),
         ] {
             for default in [ScalarValue::Float64(Some(1.5)), ScalarValue::Null] {
-                let nav = navigation(value.clone(), default.clone());
-                let rewrite = eligible_cross_symbol_navigation(
-                    &nav,
-                    &schema,
-                    &[],
-                    &[],
-                    analysis,
+                let nav = nav_expr(
                     false,
-                    &options,
-                )
-                .expect("mixed numeric branches must be eligible");
+                    value.clone(),
+                    1,
+                    lit(default.clone()),
+                    mask_a(),
+                    None,
+                );
+                let rewrite = fixture
+                    .eligible(&nav, false)
+                    .expect("mixed numeric branches must be eligible");
                 assert_eq!(rewrite.value_type, DataType::Float64);
                 assert_eq!(rewrite.default, default);
                 assert_eq!(
@@ -857,52 +898,221 @@ mod tests {
                         panic!("expected prepared navigation");
                     };
                     assert_eq!(window.params.args[2], lit(default));
-                    continue;
-                }
-                let mut definitions = vec![NamedExpr {
-                    name: "B".into(),
-                    expr: nav,
-                }];
-                materialize_cross_symbol_navigation(
-                    LogicalPlan::EmptyRelation(EmptyRelation {
-                        produce_one_row: false,
-                        schema: Arc::clone(&schema),
-                    }),
-                    &mut definitions,
-                    &schema,
-                    &[],
-                    &[],
-                    analysis,
-                    false,
-                    &options,
-                )?;
-                let Expr::Case(rewritten) = &definitions[0].expr else {
-                    panic!("fallible value must retain candidate evaluation");
-                };
-                let expected = if default.is_null() {
-                    ScalarValue::Float64(None)
                 } else {
-                    default
-                };
-                assert_eq!(rewritten.else_expr.as_deref(), Some(&lit(expected)));
+                    let (_, _, rewritten) = fixture.materialize(nav, false)?;
+                    let Expr::Case(rewritten) = rewritten else {
+                        panic!("fallible value must retain candidate evaluation");
+                    };
+                    let expected = if default.is_null() {
+                        ScalarValue::Float64(None)
+                    } else {
+                        default
+                    };
+                    assert_eq!(rewritten.else_expr.as_deref(), Some(&lit(expected)));
+                }
             }
         }
         for value in [
             datafusion::functions::core::coalesce().call(vec![col("i"), col("items")]),
-            case(col("i").gt(lit(0_i64)), col("items")),
+            case_i(col("i").gt(lit(0_i64)), col("items")),
         ] {
+            let nav = nav_expr(
+                false,
+                value,
+                1,
+                lit(ScalarValue::Float64(Some(1.5))),
+                mask_a(),
+                None,
+            );
             assert!(
-                eligible_cross_symbol_navigation(
-                    &navigation(value, ScalarValue::Float64(Some(1.5))),
-                    &schema,
-                    &[],
-                    &[],
-                    analysis,
-                    false,
-                    &options,
-                )
-                .is_none(),
+                fixture.eligible(&nav, false).is_none(),
                 "invalid branch coercion must decline the rewrite"
+            );
+        }
+
+        // 2. Typed NULL defaults normalize to untyped NULL for non-Null values, while
+        // Null-typed values preserve a typed NULL default on both prepared and candidate paths.
+        for (label, value, offset, expected_type) in [
+            ("bare Date32", col("d"), 1, DataType::Date32),
+            (
+                "bare Decimal128",
+                col("dec"),
+                1,
+                DataType::Decimal128(15, 2),
+            ),
+            (
+                "compound Decimal128",
+                col("dec") + col("dec"),
+                2,
+                DataType::Decimal128(16, 2),
+            ),
+        ] {
+            let nav = nav_expr(
+                true,
+                value,
+                offset,
+                lit(ScalarValue::Boolean(None)),
+                mask_a(),
+                None,
+            );
+            let rewrite = fixture
+                .eligible(&nav, true)
+                .unwrap_or_else(|| panic!("{label} must be eligible"));
+            let NavigationValue::Prepared(Expr::WindowFunction(window)) = rewrite.value
+            else {
+                panic!("{label} must prepare a LEAD window");
+            };
+            assert_eq!(
+                window.fun,
+                WindowFunctionDefinition::WindowUDF(
+                    datafusion::functions_window::lead_lag::lead_udwf()
+                )
+            );
+            assert_eq!(window.params.args[2], lit(ScalarValue::Null), "{label}");
+            assert_eq!(
+                Expr::WindowFunction(window).get_type(fixture.schema.as_ref())?,
+                expected_type,
+                "{label}"
+            );
+        }
+        for (value, candidate) in [
+            (lit(ScalarValue::Null), false),
+            (fallible_case("i", lit(ScalarValue::Null), None), true),
+        ] {
+            let nav = nav_expr(
+                false,
+                value,
+                1,
+                lit(ScalarValue::Boolean(None)),
+                valid_match_row_expr(),
+                Some((lit(true), lit(0_u64))),
+            );
+            let (input, bindings, rewritten) = fixture.materialize(nav, false)?;
+            assert!(!bindings.is_empty(), "navigation must be rewritten");
+            assert_eq!(matches!(&rewritten, Expr::Case(_)), candidate);
+            let expression_schema =
+                crate::planning::logical::utils::build_match_aware_schema(
+                    input.schema(),
+                    &fixture.symbols,
+                )?;
+            assert_eq!(rewritten.get_type(&expression_schema)?, DataType::Boolean);
+        }
+
+        // 3. Non-null defaults coerce to the value type; uncastable defaults fall back.
+        let cast_s_i32 = cast_expr(col("s16"), DataType::Int32);
+        for (label, is_next, value, default, expected_default, expected_type) in [
+            (
+                "bare NEXT(i, 1, -1)",
+                true,
+                col("i"),
+                lit(-1_i64),
+                lit(-1_i64),
+                DataType::Int64,
+            ),
+            (
+                "PREV(v32, 1, 0.5)",
+                false,
+                col("v32"),
+                lit(0.5_f64),
+                lit(0_i32),
+                DataType::Int32,
+            ),
+            (
+                "NEXT(v32, 1, 0.5)",
+                true,
+                col("v32"),
+                lit(0.5_f64),
+                lit(0_i32),
+                DataType::Int32,
+            ),
+            (
+                "PREV(v32, 1, 1)",
+                false,
+                col("v32"),
+                lit(1_i64),
+                lit(1_i32),
+                DataType::Int32,
+            ),
+            (
+                "NEXT(v32, 1, 1)",
+                true,
+                col("v32"),
+                lit(1_i64),
+                lit(1_i32),
+                DataType::Int32,
+            ),
+            (
+                "PREV(v32, 1, '42')",
+                false,
+                col("v32"),
+                lit("42"),
+                lit(42_i32),
+                DataType::Int32,
+            ),
+            (
+                "compound PREV(CAST(s16 AS INT), 1, 0.5)",
+                false,
+                cast_s_i32.clone(),
+                lit(0.5_f64),
+                lit(0_i32),
+                DataType::Int32,
+            ),
+            (
+                "compound NEXT(CAST(s16 AS INT), 1, 0.5)",
+                true,
+                cast_s_i32.clone(),
+                lit(0.5_f64),
+                lit(0_i32),
+                DataType::Int32,
+            ),
+        ] {
+            let nav = nav_expr(is_next, value, 1, default, mask_a(), None);
+            let rewrite = fixture
+                .eligible(&nav, true)
+                .unwrap_or_else(|| panic!("{label} must be eligible"));
+            assert_eq!(lit(rewrite.default), expected_default, "{label}");
+            let NavigationValue::Prepared(Expr::WindowFunction(window)) = rewrite.value
+            else {
+                panic!("{label} must prepare a physical window");
+            };
+            assert_eq!(window.params.args[2], expected_default, "{label}");
+            assert_eq!(
+                Expr::WindowFunction(window).get_type(fixture.schema.as_ref())?,
+                expected_type,
+                "{label}"
+            );
+        }
+        for (label, is_next, value, default) in [
+            (
+                "bare PREV uncastable string",
+                false,
+                col("v32"),
+                lit("not_an_int"),
+            ),
+            (
+                "bare NEXT uncastable string",
+                true,
+                col("v32"),
+                lit("not_an_int"),
+            ),
+            ("bare PREV overflow", false, col("v32"), lit(i64::MAX)),
+            (
+                "compound PREV uncastable string",
+                false,
+                cast_s_i32,
+                lit("not_an_int"),
+            ),
+            (
+                "candidate PREV uncastable string",
+                false,
+                col("v32") + col("v32"),
+                lit("not_an_int"),
+            ),
+        ] {
+            let nav = nav_expr(is_next, value, 1, default, mask_a(), None);
+            assert!(
+                fixture.eligible(&nav, true).is_none(),
+                "{label} must fall back to Deferred"
             );
         }
         Ok(())
@@ -946,10 +1156,7 @@ mod tests {
 
     #[test]
     fn compound_prev_prepares_only_safe_values_and_preserves_each_lag_input() {
-        let cast = Expr::Cast(datafusion::logical_expr::expr::Cast::new(
-            Box::new(col("v")),
-            DataType::Float64,
-        ));
+        let cast = cast_expr(col("v"), DataType::Float64);
         for (value, expected_inputs) in [
             (col("d") + col("e"), vec![col("d") + col("e")]),
             (col("d") - col("e"), vec![col("d") - col("e")]),
@@ -987,121 +1194,6 @@ mod tests {
     }
 
     #[test]
-    fn compound_next_preserves_an_independently_typed_null_default() {
-        let schema = Arc::new(
-            DFSchema::try_from(Schema::new(vec![Field::new(
-                "v",
-                DataType::Decimal128(15, 2),
-                true,
-            )]))
-            .unwrap(),
-        );
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        let next = Expr::WindowFunction(Box::new(WindowFunction {
-            fun: WindowFunctionDefinition::AggregateUDF(
-                crate::functions::udaf::mr_next_udaf(),
-            ),
-            params: crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
-                &[],
-                vec![
-                    col("v") + col("v"),
-                    lit(2_u64),
-                    lit(ScalarValue::Boolean(None)),
-                    valid_match_row_expr(),
-                    col(classifier_bits_col_name("A")),
-                ],
-            ),
-        }));
-        let rewrite = eligible_cross_symbol_navigation(
-            &next,
-            &schema,
-            &[],
-            &[],
-            StaticAnalysis::new(&symbols, &classifiers),
-            true,
-            &ConfigOptions::default(),
-        )
-        .unwrap();
-        let NavigationValue::Prepared(Expr::WindowFunction(window)) = rewrite.value
-        else {
-            panic!("infallible NEXT must retain physical input navigation");
-        };
-        assert_eq!(window.params.args[2], lit(ScalarValue::Null));
-        assert_eq!(
-            Expr::WindowFunction(window)
-                .get_type(schema.as_ref())
-                .unwrap(),
-            DataType::Decimal128(16, 2)
-        );
-    }
-
-    #[test]
-    fn compound_prev_null_value_preserves_typed_null_default() -> Result<()> {
-        let schema = Arc::new(DFSchema::try_from(Schema::new(vec![Field::new(
-            "v",
-            DataType::Int64,
-            true,
-        )]))?);
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        // Exercise both prepared values and values evaluated only at the candidate.
-        for (value, candidate) in [
-            (lit(ScalarValue::Null), false),
-            (
-                Expr::Case(Case::new(
-                    None,
-                    vec![(
-                        Box::new((lit(1_i64) / col("v")).gt(lit(0_i64))),
-                        Box::new(lit(ScalarValue::Null)),
-                    )],
-                    None,
-                )),
-                true,
-            ),
-        ] {
-            // Lowered PREV(FIRST(value, 0), 1, CAST(NULL AS BOOLEAN)).
-            let prev = Expr::WindowFunction(Box::new(WindowFunction {
-                fun: WindowFunctionDefinition::AggregateUDF(crate::functions::udaf::mr_prev_udaf()),
-                params: crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
-                    &[],
-                    vec![value, lit(1_u64), lit(ScalarValue::Boolean(None)),
-                         valid_match_row_expr(), valid_match_row_expr(), lit(true), lit(0_u64)],
-                ),
-            }));
-            let mut definitions = vec![NamedExpr {
-                name: "B".into(),
-                expr: prev,
-            }];
-            let (input, bindings) = materialize_cross_symbol_navigation(
-                LogicalPlan::EmptyRelation(EmptyRelation {
-                    produce_one_row: false,
-                    schema: Arc::clone(&schema),
-                }),
-                &mut definitions,
-                &schema,
-                &[],
-                &[],
-                StaticAnalysis::new(&symbols, &classifiers),
-                false,
-                &ConfigOptions::default(),
-            )?;
-            assert!(!bindings.is_empty(), "navigation must be rewritten");
-            assert_eq!(matches!(&definitions[0].expr, Expr::Case(_)), candidate);
-            let expression_schema =
-                crate::planning::logical::utils::build_match_aware_schema(
-                    input.schema(),
-                    &symbols,
-                )?;
-            assert_eq!(
-                definitions[0].expr.get_type(&expression_schema)?,
-                DataType::Boolean
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn declined_cross_symbol_prev_remains_deferred() {
         let random = datafusion::functions::math::random().call(vec![]);
         for (value, partition_by, order_by) in [
@@ -1127,196 +1219,151 @@ mod tests {
     }
 
     #[test]
-    fn metadata_and_unqualified_navigation_values_remain_deferred() {
-        let schema = Arc::new(
-            DFSchema::try_from(Schema::new(vec![Field::new("v", DataType::Int64, true)]))
-                .expect("schema"),
-        );
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        let static_analysis = StaticAnalysis::new(&symbols, &classifiers);
-        let options = ConfigOptions::default();
-
-        let make_nav = |is_next: bool, value: Expr, default: Expr, mask: Expr| {
-            let mut params =
-                crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
-                    &[],
-                    vec![value, lit(1_u64), default, valid_match_row_expr(), mask],
-                );
-            let udaf = if is_next {
-                params.window_frame = WindowFrame::new_bounds(
-                    WindowFrameUnits::Rows,
-                    WindowFrameBound::CurrentRow,
-                    WindowFrameBound::Following(ScalarValue::UInt64(Some(1))),
-                );
-                crate::functions::udaf::mr_next_udaf()
-            } else {
-                crate::functions::udaf::mr_prev_udaf()
-            };
-            Expr::WindowFunction(Box::new(WindowFunction {
-                fun: WindowFunctionDefinition::AggregateUDF(udaf),
-                params,
-            }))
-        };
-
+    fn metadata_and_unqualified_navigation_values_remain_deferred() -> Result<()> {
+        let fixture = NavFixture::new(vec![Field::new("v", DataType::Int64, true)])?;
         let classifier_is_not_null =
             col(MatchMetadataColumn::Classifier.as_ref()).is_not_null();
-        let cast_match_number = Expr::Cast(datafusion::logical_expr::expr::Cast::new(
-            Box::new(col(MatchMetadataColumn::MatchNumber.as_ref())),
+        let cast_match_number = cast_expr(
+            col(MatchMetadataColumn::MatchNumber.as_ref()),
             DataType::Int64,
-        ));
-        let cast_v_plus_match_number =
-            Expr::Cast(datafusion::logical_expr::expr::Cast::new(
-                Box::new(col("v") + col(MatchMetadataColumn::MatchNumber.as_ref())),
-                DataType::Int64,
-            ));
-        let cast_missing_column = Expr::Cast(datafusion::logical_expr::expr::Cast::new(
-            Box::new(col("missing")),
+        );
+        let cast_v_plus_match_number = cast_expr(
+            col("v") + col(MatchMetadataColumn::MatchNumber.as_ref()),
             DataType::Int64,
-        ));
-        let mask_a = col(classifier_bits_col_name("A"));
+        );
+        let cast_missing_column = cast_expr(col("missing"), DataType::Int64);
 
         for (label, nav) in [
             (
                 "unqualified NEXT(CLASSIFIER() IS NOT NULL)",
-                make_nav(
+                nav_expr(
                     true,
                     classifier_is_not_null.clone(),
+                    1,
                     lit(false),
                     valid_match_row_expr(),
+                    None,
                 ),
             ),
             (
                 "scoped NEXT(CLASSIFIER() IS NOT NULL)",
-                make_nav(true, classifier_is_not_null, lit(false), mask_a.clone()),
+                nav_expr(
+                    true,
+                    classifier_is_not_null.clone(),
+                    1,
+                    lit(false),
+                    mask_a(),
+                    None,
+                ),
             ),
             (
                 "unqualified NEXT(CAST(MATCH_NUMBER() AS BIGINT))",
-                make_nav(
+                nav_expr(
                     true,
                     cast_match_number.clone(),
+                    1,
                     lit(0_i64),
                     valid_match_row_expr(),
+                    None,
                 ),
             ),
             (
                 "scoped NEXT(CAST(MATCH_NUMBER() AS BIGINT))",
-                make_nav(true, cast_match_number, lit(0_i64), mask_a.clone()),
+                nav_expr(
+                    true,
+                    cast_match_number.clone(),
+                    1,
+                    lit(0_i64),
+                    mask_a(),
+                    None,
+                ),
             ),
             (
                 "scoped PREV(CAST(v + MATCH_NUMBER() AS BIGINT))",
-                make_nav(false, cast_v_plus_match_number, lit(0_i64), mask_a.clone()),
+                nav_expr(
+                    false,
+                    cast_v_plus_match_number.clone(),
+                    1,
+                    lit(0_i64),
+                    mask_a(),
+                    None,
+                ),
             ),
             (
                 "unqualified NEXT(v) with validity mask",
-                make_nav(true, col("v"), lit(0_i64), valid_match_row_expr()),
+                nav_expr(true, col("v"), 1, lit(0_i64), valid_match_row_expr(), None),
             ),
             (
                 "NEXT(v) with unknown classifier mask",
-                make_nav(true, col("v"), lit(0_i64), col("__mr_classifier_unknown")),
+                nav_expr(
+                    true,
+                    col("v"),
+                    1,
+                    lit(0_i64),
+                    col("__mr_classifier_unknown"),
+                    None,
+                ),
             ),
             (
                 "scoped PREV(CAST(missing AS BIGINT))",
-                make_nav(false, cast_missing_column, lit(0_i64), mask_a.clone()),
+                nav_expr(false, cast_missing_column, 1, lit(0_i64), mask_a(), None),
             ),
         ] {
             assert!(
-                eligible_cross_symbol_navigation(
-                    &nav,
-                    &schema,
-                    &[],
-                    &[],
-                    static_analysis,
-                    true,
-                    &options,
-                )
-                .is_none(),
+                fixture.eligible(&nav, true).is_none(),
                 "{label} must remain Deferred"
             );
         }
 
         // Positive control: a static scoped NEXT over a table column is eligible.
-        let eligible_next = make_nav(true, col("v"), lit(0_i64), mask_a.clone());
         assert!(
-            eligible_cross_symbol_navigation(
-                &eligible_next,
-                &schema,
-                &[],
-                &[],
-                static_analysis,
-                true,
-                &options,
-            )
-            .is_some()
+            fixture
+                .eligible(
+                    &nav_expr(true, col("v"), 1, lit(0_i64), mask_a(), None),
+                    true
+                )
+                .is_some()
         );
 
         // End-to-end input preparation keeps metadata navigation Deferred without FieldNotFound.
         for (label, predicate) in [
             (
                 "NEXT(CLASSIFIER() IS NOT NULL, 1, false)",
-                make_nav(
+                nav_expr(
                     true,
-                    col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
+                    classifier_is_not_null,
+                    1,
                     lit(false),
                     valid_match_row_expr(),
+                    None,
                 ),
             ),
             (
                 "NEXT(CAST(MATCH_NUMBER() AS BIGINT), 1, 0) > 0",
-                make_nav(
+                nav_expr(
                     true,
-                    Expr::Cast(datafusion::logical_expr::expr::Cast::new(
-                        Box::new(col(MatchMetadataColumn::MatchNumber.as_ref())),
-                        DataType::Int64,
-                    )),
+                    cast_match_number,
+                    1,
                     lit(0_i64),
                     valid_match_row_expr(),
+                    None,
                 )
                 .gt(lit(0_i64)),
             ),
             (
                 "PREV(CAST(A.v + MATCH_NUMBER() AS BIGINT), 1, 0) > 0",
-                make_nav(
+                nav_expr(
                     false,
-                    Expr::Cast(datafusion::logical_expr::expr::Cast::new(
-                        Box::new(
-                            col("v") + col(MatchMetadataColumn::MatchNumber.as_ref()),
-                        ),
-                        DataType::Int64,
-                    )),
+                    cast_v_plus_match_number,
+                    1,
                     lit(0_i64),
-                    mask_a,
+                    mask_a(),
+                    None,
                 )
                 .gt(lit(0_i64)),
             ),
         ] {
-            let input = LogicalPlan::EmptyRelation(EmptyRelation {
-                produce_one_row: false,
-                schema: Arc::clone(&schema),
-            });
-            let definitions = [("A", lit(true)), ("B", predicate)]
-                .into_iter()
-                .map(|(name, expr)| NamedExpr {
-                    name: name.into(),
-                    expr,
-                })
-                .collect();
-            let mut context = NavigationContext {
-                options: ConfigOptions::default(),
-                disable_managed: false,
-            };
-            let prepared = prepare_input_from_planned_symbols(
-                &mut context,
-                input,
-                symbols.clone(),
-                definitions,
-                &[],
-                &[],
-                &RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                true,
-                false,
-            )
-            .unwrap_or_else(|err| panic!("{label}: unexpected planning error: {err}"));
+            let prepared = fixture.prepare(predicate, &[], &[], false)?;
             let plan_text = prepared.input.display_indent().to_string();
             assert!(
                 !plan_text.contains("lag(") && !plan_text.contains("lead("),
@@ -1331,312 +1378,16 @@ mod tests {
                 "{label}"
             );
         }
-    }
-
-    #[test]
-    fn bare_column_next_normalizes_typed_null_default_to_untyped_null() {
-        let schema = Arc::new(
-            DFSchema::try_from(Schema::new(vec![
-                Field::new("d", DataType::Date32, true),
-                Field::new("dec", DataType::Decimal128(15, 2), true),
-                Field::new("v", DataType::Int64, true),
-            ]))
-            .unwrap(),
-        );
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        let static_analysis = StaticAnalysis::new(&symbols, &classifiers);
-        let options = ConfigOptions::default();
-
-        for column in ["d", "dec"] {
-            let next = Expr::WindowFunction(Box::new(WindowFunction {
-                fun: WindowFunctionDefinition::AggregateUDF(
-                    crate::functions::udaf::mr_next_udaf(),
-                ),
-                params:
-                    crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
-                        &[],
-                        vec![
-                            col(column),
-                            lit(1_u64),
-                            lit(ScalarValue::Boolean(None)),
-                            valid_match_row_expr(),
-                            col(classifier_bits_col_name("A")),
-                        ],
-                    ),
-            }));
-            let rewrite = eligible_cross_symbol_navigation(
-                &next,
-                &schema,
-                &[],
-                &[],
-                static_analysis,
-                true,
-                &options,
-            )
-            .unwrap_or_else(|| panic!("bare-column NEXT({column}) must be eligible"));
-            let NavigationValue::Prepared(Expr::WindowFunction(window)) = rewrite.value
-            else {
-                panic!("bare-column NEXT({column}) must prepare a LEAD window");
-            };
-            assert_eq!(
-                window.fun,
-                WindowFunctionDefinition::WindowUDF(
-                    datafusion::functions_window::lead_lag::lead_udwf()
-                )
-            );
-            assert_eq!(
-                window.params.args[2],
-                lit(ScalarValue::Null),
-                "bare-column NEXT({column}) must normalize typed NULL default to untyped Null"
-            );
-        }
-
-        // Positive control: a non-null default on bare-column NEXT is preserved.
-        let next_with_default = Expr::WindowFunction(Box::new(WindowFunction {
-            fun: WindowFunctionDefinition::AggregateUDF(
-                crate::functions::udaf::mr_next_udaf(),
-            ),
-            params: crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
-                &[],
-                vec![
-                    col("v"),
-                    lit(1_u64),
-                    lit(-1_i64),
-                    valid_match_row_expr(),
-                    col(classifier_bits_col_name("A")),
-                ],
-            ),
-        }));
-        let rewrite = eligible_cross_symbol_navigation(
-            &next_with_default,
-            &schema,
-            &[],
-            &[],
-            static_analysis,
-            true,
-            &options,
-        )
-        .unwrap();
-        let NavigationValue::Prepared(Expr::WindowFunction(window)) = rewrite.value
-        else {
-            panic!("bare-column NEXT(v) must prepare a LEAD window");
-        };
-        assert_eq!(window.params.args[2], lit(-1_i64));
-    }
-
-    #[test]
-    fn navigation_coerces_non_null_defaults_to_value_type_and_defers_uncastable() {
-        let schema = Arc::new(
-            DFSchema::try_from(Schema::new(vec![
-                Field::new("v", DataType::Int32, true),
-                Field::new("s", DataType::Int16, true),
-            ]))
-            .expect("schema"),
-        );
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        let static_analysis = StaticAnalysis::new(&symbols, &classifiers);
-        let options = ConfigOptions::default();
-        let make_nav = |is_next: bool, value: Expr, default: Expr| {
-            let mut params =
-                crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
-                    &[],
-                    vec![
-                        value,
-                        lit(1_u64),
-                        default,
-                        valid_match_row_expr(),
-                        col(classifier_bits_col_name("A")),
-                    ],
-                );
-            let udaf = if is_next {
-                params.window_frame = WindowFrame::new_bounds(
-                    WindowFrameUnits::Rows,
-                    WindowFrameBound::CurrentRow,
-                    WindowFrameBound::Following(ScalarValue::UInt64(Some(1))),
-                );
-                crate::functions::udaf::mr_next_udaf()
-            } else {
-                crate::functions::udaf::mr_prev_udaf()
-            };
-            Expr::WindowFunction(Box::new(WindowFunction {
-                fun: WindowFunctionDefinition::AggregateUDF(udaf),
-                params,
-            }))
-        };
-        let cast_s_i32 = Expr::Cast(datafusion::logical_expr::expr::Cast::new(
-            Box::new(col("s")),
-            DataType::Int32,
-        ));
-
-        for (label, is_next, value, default, expected_default) in [
-            (
-                "PREV(A.v, 1, 0.5)",
-                false,
-                col("v"),
-                lit(0.5_f64),
-                lit(0_i32),
-            ),
-            (
-                "NEXT(A.v, 1, 0.5)",
-                true,
-                col("v"),
-                lit(0.5_f64),
-                lit(0_i32),
-            ),
-            ("PREV(A.v, 1, 1)", false, col("v"), lit(1_i64), lit(1_i32)),
-            ("NEXT(A.v, 1, 1)", true, col("v"), lit(1_i64), lit(1_i32)),
-            (
-                "PREV(A.v, 1, '42')",
-                false,
-                col("v"),
-                lit("42"),
-                lit(42_i32),
-            ),
-            (
-                "compound PREV(CAST(A.s AS INT), 1, 0.5)",
-                false,
-                cast_s_i32.clone(),
-                lit(0.5_f64),
-                lit(0_i32),
-            ),
-            (
-                "compound NEXT(CAST(A.s AS INT), 1, 0.5)",
-                true,
-                cast_s_i32.clone(),
-                lit(0.5_f64),
-                lit(0_i32),
-            ),
-        ] {
-            let nav = make_nav(is_next, value, default);
-            let rewrite = eligible_cross_symbol_navigation(
-                &nav,
-                &schema,
-                &[],
-                &[],
-                static_analysis,
-                true,
-                &options,
-            )
-            .unwrap_or_else(|| panic!("{label} must be eligible"));
-            assert_eq!(lit(rewrite.default), expected_default, "{label}");
-            let NavigationValue::Prepared(Expr::WindowFunction(window)) = rewrite.value
-            else {
-                panic!("{label} must prepare a physical window");
-            };
-            assert_eq!(window.params.args[2], expected_default, "{label}");
-            assert_eq!(
-                Expr::WindowFunction(window)
-                    .get_type(schema.as_ref())
-                    .unwrap(),
-                DataType::Int32,
-                "{label} must preserve value type Int32"
-            );
-        }
-
-        for (label, is_next, value, default) in [
-            (
-                "bare PREV uncastable string",
-                false,
-                col("v"),
-                lit("not_an_int"),
-            ),
-            (
-                "bare NEXT uncastable string",
-                true,
-                col("v"),
-                lit("not_an_int"),
-            ),
-            ("bare PREV overflow", false, col("v"), lit(i64::MAX)),
-            (
-                "compound PREV uncastable string",
-                false,
-                cast_s_i32,
-                lit("not_an_int"),
-            ),
-            (
-                "candidate PREV uncastable string",
-                false,
-                col("v") + col("v"),
-                lit("not_an_int"),
-            ),
-        ] {
-            let nav = make_nav(is_next, value, default);
-            assert!(
-                eligible_cross_symbol_navigation(
-                    &nav,
-                    &schema,
-                    &[],
-                    &[],
-                    static_analysis,
-                    true,
-                    &options,
-                )
-                .is_none(),
-                "{label} must fall back to Deferred"
-            );
-        }
+        Ok(())
     }
 
     #[test]
     fn compound_seven_arg_navigation_rewrites_qualified_and_unqualified_and_declines_zero_offset()
-     {
-        let schema = Arc::new(
-            DFSchema::try_from(Schema::new(vec![Field::new("v", DataType::Int64, true)]))
-                .expect("schema"),
-        );
-        let symbols = BTreeSet::from(["A".into(), "B".into()]);
-        let classifiers = BTreeSet::from([classifier_bits_col_name("A")]);
-        let static_analysis = StaticAnalysis::new(&symbols, &classifiers);
-        let options = ConfigOptions::default();
-
-        fn make_compound(
-            is_next: bool,
-            po: u64,
-            mask: Expr,
-            is_first: bool,
-            lo: u64,
-        ) -> Expr {
-            let udaf = if is_next {
-                crate::functions::udaf::mr_next_udaf()
-            } else {
-                crate::functions::udaf::mr_prev_udaf()
-            };
-            let params =
-                crate::planning::bound_expr_lowering::canonical_define_navigation_window_params(
-                    &[],
-                    vec![
-                        col("v"),
-                        lit(po),
-                        lit(-1_i64),
-                        valid_match_row_expr(),
-                        mask,
-                        lit(is_first),
-                        lit(lo),
-                    ],
-                );
-            Expr::WindowFunction(Box::new(WindowFunction {
-                fun: WindowFunctionDefinition::AggregateUDF(udaf),
-                params,
-            }))
-        }
-
+    -> Result<()> {
+        let fixture = NavFixture::new(vec![Field::new("v", DataType::Int64, true)])?;
         for (label, is_next, mask, is_first, lo) in [
-            (
-                "qualified PREV(FIRST(A.v, 1), 2)",
-                false,
-                col(classifier_bits_col_name("A")),
-                true,
-                1,
-            ),
-            (
-                "qualified NEXT(LAST(A.v, 2), 2)",
-                true,
-                col(classifier_bits_col_name("A")),
-                false,
-                2,
-            ),
+            ("qualified PREV(FIRST(A.v, 1), 2)", false, mask_a(), true, 1),
+            ("qualified NEXT(LAST(A.v, 2), 2)", true, mask_a(), false, 2),
             (
                 "unqualified PREV(FIRST(v, 1), 2)",
                 false,
@@ -1652,17 +1403,17 @@ mod tests {
                 0,
             ),
         ] {
-            let nav = make_compound(is_next, 2, mask.clone(), is_first, lo);
-            let rewrite = eligible_cross_symbol_navigation(
-                &nav,
-                &schema,
-                &[],
-                &[],
-                static_analysis,
-                true,
-                &options,
-            )
-            .unwrap_or_else(|| panic!("{label} must be eligible"));
+            let nav = nav_expr(
+                is_next,
+                col("v"),
+                2,
+                lit(-1_i64),
+                mask.clone(),
+                Some((lit(is_first), lit(lo))),
+            );
+            let rewrite = fixture
+                .eligible(&nav, true)
+                .unwrap_or_else(|| panic!("{label} must be eligible"));
             assert_eq!(
                 rewrite.compound_anchor,
                 Some((lit(is_first), lit(lo))),
@@ -1673,19 +1424,16 @@ mod tests {
 
         // Physical offset 0 on compound 7-arg navigation is declined so Deferred reads directly.
         for is_next in [false, true] {
-            let nav = make_compound(is_next, 0, valid_match_row_expr(), true, 1);
-            assert!(
-                eligible_cross_symbol_navigation(
-                    &nav,
-                    &schema,
-                    &[],
-                    &[],
-                    static_analysis,
-                    true,
-                    &options,
-                )
-                .is_none()
+            let nav = nav_expr(
+                is_next,
+                col("v"),
+                0,
+                lit(-1_i64),
+                valid_match_row_expr(),
+                Some((lit(true), lit(1_u64))),
             );
+            assert!(fixture.eligible(&nav, true).is_none());
         }
+        Ok(())
     }
 }
