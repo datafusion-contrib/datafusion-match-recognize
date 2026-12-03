@@ -1,0 +1,97 @@
+name: Rust Build Environment
+description: Set up pinned Rust toolchain, sccache, mold linker, lean Cargo registry cache, and optional tools.
+
+inputs:
+  toolchain:
+    description: Rust toolchain version to install and retain.
+    required: true
+  components:
+    description: Comma-separated rustup components to install (e.g. clippy or llvm-tools-preview).
+    required: false
+    default: ''
+  use-sccache:
+    description: Enable sccache backed by GitHub Actions cache.
+    required: false
+    default: 'true'
+  sccache-version:
+    description: Pinned sccache release tag from ci/tool-versions.env.
+    required: false
+    default: ''
+  mold-version:
+    description: Pinned mold release version from ci/tool-versions.env.
+    required: true
+  install-protoc:
+    description: Install prebuilt protoc and standard protobuf headers.
+    required: false
+    default: 'true'
+  protoc-version:
+    description: Pinned protoc version from ci/tool-versions.env.
+    required: false
+    default: '29.x'
+  extra-tools:
+    description: Optional comma-separated extra tools for taiki-e/install-action.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+  - name: Prune unused pre-installed rustup toolchains
+    shell: bash
+    run: |
+      for tc in $(rustup toolchain list | awk '{print $1}'); do
+        case "$tc" in
+          "${{ inputs.toolchain }}"*) ;;
+          *) rustup toolchain uninstall "$tc" || true ;;
+        esac
+      done
+
+  - name: Install Rust toolchain
+    uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+    with:
+      toolchain: ${{ inputs.toolchain }}
+      components: ${{ inputs.components }}
+
+  - name: Setup sccache
+    if: inputs.use-sccache == 'true'
+    uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+    with:
+      version: ${{ inputs.sccache-version }}
+
+  - name: Configure Cargo build environment
+    shell: bash
+    run: |
+      {
+        echo "CARGO_INCREMENTAL=0"
+        echo "CARGO_PROFILE_DEV_DEBUG=0"
+        echo "CARGO_PROFILE_TEST_DEBUG=0"
+        echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold"
+      } >> "$GITHUB_ENV"
+      if [ "${{ inputs.use-sccache }}" = "true" ]; then
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_GHA_ENABLED=true"
+          echo "SCCACHE_SKIP_CACHE_CHECK=1"
+        } >> "$GITHUB_ENV"
+      fi
+
+  - name: Cache Cargo registry archives
+    uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+    with:
+      path: |
+        ~/.cargo/registry/cache
+        ~/.cargo/git/db
+      key: cargo-registry-linux-${{ hashFiles('Cargo.lock', 'ci/external-adopter-smoke/Cargo.lock') }}
+      restore-keys: |
+        cargo-registry-linux-
+
+  - name: Install mold and prebuilt CI tools
+    uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+    with:
+      tool: ${{ inputs.extra-tools != '' && format('mold@{0},{1}', inputs.mold-version, inputs.extra-tools) || format('mold@{0}', inputs.mold-version) }}
+
+  - name: Install Protocol Buffers compiler
+    if: inputs.install-protoc == 'true'
+    uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b
+    with:
+      version: ${{ inputs.protoc-version }}

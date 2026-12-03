@@ -19,16 +19,16 @@ workspace root.
 | [`docs_lint.py`](docs_lint.py) | Checks relative Markdown links against files and directories known to Git, rejects absolute local links, allows ignored build paths in backticks, and reports stale DataFusion releases and unmatched fences |
 | [`download_trino.sh`](download_trino.sh) | Downloads or reuses the pinned Trino server and connector archives, verifies the versioned checksums, and writes the ignored artifact cache under the shared test files |
 | [`setup_duckdb.sh`](setup_duckdb.sh) | Installs the pinned native-MR DuckDB preview and PyArrow in `target/duckdb/venv` for `cargo sqltest --duckdb` and the optional `-e duckdb` CLI engine; `--test` also runs the live worker suite in that environment |
-| [`external_quickstart_smoke.sh`](external_quickstart_smoke.sh) | Uses a temporary app directory under `target/external-adopter-smoke/` and removes it on exit. Tests the four SQL/Substrait adapter configurations and their dependency graphs, and runs the `quickstart` and `running_count` examples with default features |
+| [`external_quickstart_smoke.sh`](external_quickstart_smoke.sh) | Uses a deterministic app directory under `target/external-adopter-smoke/mr-adopter` and removes it on exit. Tests the four SQL/Substrait adapter configurations and their dependency graphs, and runs the `quickstart` and `running_count` examples with default features |
 | [`fuzz_differential.sh`](fuzz_differential.sh) | Runs seeded differential tests with a prebuilt release `matchtool` and retains failures. Choose `pr`, `nightly`, or `nightly-trino`, followed optionally by the SQL grammar (`static` or the default `match-aware`) |
-| [`free_disk_space.sh`](free_disk_space.sh) | Removes preinstalled packages and SDK directories from an Ubuntu CI runner; it is destructive and is not a local cleanup command |
+| [`free_disk_space.sh`](free_disk_space.sh) | Checks available runner disk space against a threshold (`CI_MIN_FREE_GB`, default 40 GiB) and removes large preinstalled SDK directories on Ubuntu CI runners only when below threshold; it is destructive and is not a local cleanup command |
 | [`hawkeye_fmt.sh`](hawkeye_fmt.sh) | Enforces the pinned HawkEye version and runs the repository source-header check using `ci/license/header.txt` |
 
 ## Check modules
 
 | Path | Contract |
 | --- | --- |
-| [`modules/github_workflow_pins.py`](modules/github_workflow_pins.py) | Checks immutable Action refs, pinned Ubuntu labels, and explicit least-privilege permission blocks (read-only except job-scoped `id-token: write` on `release.yml`'s `publish` job for crates.io Trusted Publishing); GitHub owns environment protection |
+| [`modules/github_workflow_pins.py`](modules/github_workflow_pins.py) | Checks immutable Action refs in workflows and local composite actions, pinned Ubuntu labels, and explicit least-privilege permission blocks (read-only except job-scoped `id-token: write` on `release.yml`'s `publish` job for crates.io Trusted Publishing); GitHub owns environment protection |
 | [`modules/tracked_file_policy.py`](modules/tracked_file_policy.py) | Checks staged blob and tracked worktree sizes against a 1 MiB limit; rejects archives, Parquet and PDF files unless their exact path is allowlisted; reads metadata only |
 | [`modules/rust_fmt.sh`](modules/rust_fmt.sh) | Checks workspace Rust formatting |
 | [`modules/rust_toml_fmt.sh`](modules/rust_toml_fmt.sh) | Runs `taplo format --check` for repository TOML |

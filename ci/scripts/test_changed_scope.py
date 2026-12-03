@@ -41,6 +41,19 @@ class ScopeTest(unittest.TestCase):
             (["test_files/new.slt"], (True, False)),
             (["ci/scripts/new_check.py"], (True, False)),
             (["new-unknown-format"], (True, False)),
+            # Release / extended / Python-policy tooling validated by Code Quality skips Rust jobs.
+            ([".github/workflows/release.yml", ".github/workflows/extended.yml"], (False, False)),
+            ([".github/dependabot.yml", "ci/README.md", "ci/scripts/README.md"], (False, False)),
+            (["ci/scripts/modules/workspace_packages.py", "ci/scripts/test_release.py"], (False, False)),
+            (["ci/scripts/modules/github_workflow_pins.py", "ci/scripts/docs_lint.py"], (False, False)),
+            (["ci/scripts/setup_duckdb.sh", "ci/trino-artifacts-484.sha256"], (False, False)),
+            # Shared Rust build actions, tool pins, and ci.yml must trigger both Rust and MSRV.
+            ([".github/actions/rust-build-env/action.yml"], (True, True)),
+            (["ci/tool-versions.env"], (True, True)),
+            ([".github/workflows/ci.yml"], (True, True)),
+            (["ci/scripts/changed_scope.py"], (True, False)),
+            (["ci/scripts/external_quickstart_smoke.sh"], (True, False)),
+            (["ci/scripts/free_disk_space.sh"], (True, False)),
         ]:
             with self.subTest(paths=paths):
                 self.assertEqual(scope(paths), expected)

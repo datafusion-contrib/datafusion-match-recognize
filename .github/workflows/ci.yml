@@ -85,84 +85,251 @@ jobs:
         CI_STEPS_JSON: ${{ toJSON(steps) }}
         CI_LOG_DIR: target/ci/quality
 
-  test:
-    name: Build and Test
+  rust-tests:
+    name: Rust Unit and Integration Tests
     needs: lint
     if: needs.lint.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
+    timeout-minutes: 45
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with: { fetch-depth: 1 }
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
-    - name: Free build space
+    - name: Check build disk space
       run: ./ci/scripts/free_disk_space.sh
-    - name: Configure linker swap
-      run: |
-        sudo fallocate -l 4G /mnt/swapfile
-        sudo chmod 600 /mnt/swapfile
-        sudo mkswap /mnt/swapfile
-        sudo swapon /mnt/swapfile
-    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+    - uses: ./.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
-        components: clippy
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      with:
-        cache-all-crates: true
-        cache-on-failure: true
-        key: workspace
-        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS CC CFLAGS CXX CMAKE RUST'
-    - name: Install Protocol Buffers compiler
-      run: |
-        sudo apt-get update -qq
-        sudo apt-get install --no-install-recommends -y -qq protobuf-compiler libprotobuf-dev
-    - name: Execute standalone consumers and dependency isolation checks
-      id: adopters
-      run: |
-        mkdir -p target/ci/test
-        ./ci/scripts/external_quickstart_smoke.sh 2>&1 | tee target/ci/test/adopters.log
-    - name: Execute workspace tests
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+        extra-tools: cargo-nextest@${{ env.NEXTEST_VERSION }}
+    - name: Execute workspace Rust tests
       id: workspace
-      run: cargo test --workspace --all-features --all-targets --locked 2>&1 | tee target/ci/test/workspace.log
+      run: |
+        mkdir -p target/ci/rust-tests
+        cargo nextest run --workspace --exclude match-recognize-testing-e2e --all-features --lib --bins --tests --examples --locked --no-fail-fast 2>&1 | tee target/ci/rust-tests/nextest-workspace.log
+    - name: Execute E2E Rust integration tests
+      id: e2e
+      run: |
+        mkdir -p target/ci/rust-tests
+        cargo nextest run -p match-recognize-testing-e2e --test e2e --all-features --locked --no-fail-fast 2>&1 | tee target/ci/rust-tests/nextest-e2e.log
     - name: Execute documentation tests
       id: doctests
-      run: cargo test --workspace --all-features --doc --locked 2>&1 | tee target/ci/test/doctests.log
-    - name: Check Clippy
-      id: clippy
-      run: ./ci/scripts/modules/rust_clippy.sh 2>&1 | tee "target/ci/test/clippy.log"
-    - name: Build Rust documentation
-      id: rustdoc
-      run: ./ci/scripts/modules/rust_docs.sh 2>&1 | tee "target/ci/test/rustdoc.log"
-    - name: Verify docs.rs crate builds
-      id: docsrs
-      run: cargo doc --no-deps -p datafusion-hash-grouped-order -p datafusion-match-recognize --all-features --locked
-      env:
-        RUSTDOCFLAGS: -D warnings --cfg docsrs
+      run: |
+        mkdir -p target/ci/rust-tests
+        cargo test --workspace --all-features --doc --locked 2>&1 | tee target/ci/rust-tests/doctests.log
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
     - name: Preserve failure diagnostics
       if: failure()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
-        name: test-diagnostics
+        name: rust-tests-diagnostics
         path: |
-          target/ci/test/
+          target/ci/rust-tests/
         if-no-files-found: ignore
         retention-days: 7
     - name: Summarize checks
       if: always()
       run: python3 ci/scripts/job_summary.py
       env:
-        CI_TITLE: Build and test
+        CI_TITLE: Rust unit and integration tests
         CI_JOB_STATUS: ${{ job.status }}
-        CI_SCOPE: 'Workspace Rust/SQL/source snapshots and doctests; four independent adapter configurations; Clippy/Rustdoc. Full TPC-DS, extended Substrait/fuzz and line coverage run in Extended CI.'
+        CI_SCOPE: 'Workspace unit, binary, integration, example, consolidated E2E Rust tests (cargo-nextest), and doctests.'
         CI_STEPS_JSON: ${{ toJSON(steps) }}
-        CI_LOG_DIR: target/ci/test
-        CI_ARTIFACT: test-diagnostics (on failure)
+        CI_LOG_DIR: target/ci/rust-tests
+        CI_ARTIFACT: rust-tests-diagnostics (on failure)
+
+  sql-tests:
+    name: SQL Logic and Snapshot Tests
+    needs: lint
+    if: needs.lint.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with: { fetch-depth: 1 }
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+    - name: Check build disk space
+      run: ./ci/scripts/free_disk_space.sh
+    - uses: ./.github/actions/rust-build-env
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+    - name: Execute SQL logic and source snapshot tests
+      id: sqltests
+      run: |
+        mkdir -p target/ci/sql-tests
+        cargo test --locked -p match-recognize-testing-e2e --test sqltests --all-features 2>&1 | tee target/ci/sql-tests/sqltests.log
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
+    - name: Preserve failure diagnostics
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: sql-tests-diagnostics
+        path: |
+          target/ci/sql-tests/
+        if-no-files-found: ignore
+        retention-days: 7
+    - name: Summarize checks
+      if: always()
+      run: python3 ci/scripts/job_summary.py
+      env:
+        CI_TITLE: SQL logic and snapshot tests
+        CI_JOB_STATUS: ${{ job.status }}
+        CI_SCOPE: 'SQL logic (.slt) and source snapshot (.srt) suites; full TPC-DS and extended Substrait/fuzz run in Extended CI.'
+        CI_STEPS_JSON: ${{ toJSON(steps) }}
+        CI_LOG_DIR: target/ci/sql-tests
+        CI_ARTIFACT: sql-tests-diagnostics (on failure)
+
+  clippy-docs:
+    name: Clippy and Documentation
+    needs: lint
+    if: needs.lint.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with: { fetch-depth: 1 }
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+    - name: Check build disk space
+      run: ./ci/scripts/free_disk_space.sh
+    - uses: ./.github/actions/rust-build-env
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+        components: clippy
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+    - name: Check Clippy
+      id: clippy
+      run: |
+        mkdir -p target/ci/clippy-docs
+        ./ci/scripts/modules/rust_clippy.sh 2>&1 | tee target/ci/clippy-docs/clippy.log
+    - name: Build Rust documentation
+      id: rustdoc
+      run: |
+        mkdir -p target/ci/clippy-docs
+        ./ci/scripts/modules/rust_docs.sh 2>&1 | tee target/ci/clippy-docs/rustdoc.log
+    - name: Verify docs.rs crate builds
+      id: docsrs
+      run: cargo doc --no-deps -p datafusion-hash-grouped-order -p datafusion-match-recognize --all-features --locked
+      env:
+        RUSTDOCFLAGS: -D warnings --cfg docsrs
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
+    - name: Preserve failure diagnostics
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: clippy-docs-diagnostics
+        path: |
+          target/ci/clippy-docs/
+        if-no-files-found: ignore
+        retention-days: 7
+    - name: Summarize checks
+      if: always()
+      run: python3 ci/scripts/job_summary.py
+      env:
+        CI_TITLE: Clippy and documentation
+        CI_JOB_STATUS: ${{ job.status }}
+        CI_SCOPE: 'Workspace Clippy (--all-targets), workspace Rustdoc, and docs.rs builds for publishable crates.'
+        CI_STEPS_JSON: ${{ toJSON(steps) }}
+        CI_LOG_DIR: target/ci/clippy-docs
+        CI_ARTIFACT: clippy-docs-diagnostics (on failure)
+
+  adopters:
+    name: Standalone Adopters
+    needs: lint
+    if: needs.lint.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with: { fetch-depth: 1 }
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+    - name: Check build disk space
+      run: ./ci/scripts/free_disk_space.sh
+    - uses: ./.github/actions/rust-build-env
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+    - name: Execute standalone consumers and dependency isolation checks
+      id: adopters
+      run: |
+        mkdir -p target/ci/adopters
+        ./ci/scripts/external_quickstart_smoke.sh 2>&1 | tee target/ci/adopters/adopters.log
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
+    - name: Preserve failure diagnostics
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: adopters-diagnostics
+        path: |
+          target/ci/adopters/
+        if-no-files-found: ignore
+        retention-days: 7
+    - name: Summarize checks
+      if: always()
+      run: python3 ci/scripts/job_summary.py
+      env:
+        CI_TITLE: Standalone adopters
+        CI_JOB_STATUS: ${{ job.status }}
+        CI_SCOPE: 'Four standalone adapter configurations (programmatic, sql, substrait, sql-substrait), dependency isolation checks, and examples.'
+        CI_STEPS_JSON: ${{ toJSON(steps) }}
+        CI_LOG_DIR: target/ci/adopters
+        CI_ARTIFACT: adopters-diagnostics (on failure)
+
+  test:
+    name: Build and Test
+    needs: [lint, rust-tests, sql-tests, clippy-docs, adopters]
+    # Keep always() so a failed worker fails this required check instead of skipping it;
+    # still skip cleanly when Code Quality fails or when Rust checks are out of scope.
+    if: always() && needs.lint.result == 'success' && needs.lint.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - name: Verify parallel build and test workers
+      env:
+        RUST_TESTS: ${{ needs.rust-tests.result }}
+        SQL_TESTS: ${{ needs.sql-tests.result }}
+        CLIPPY_DOCS: ${{ needs.clippy-docs.result }}
+        ADOPTERS: ${{ needs.adopters.result }}
+      run: |
+        status=0
+        for check in \
+          "Rust Unit and Integration Tests:$RUST_TESTS" \
+          "SQL Logic and Snapshot Tests:$SQL_TESTS" \
+          "Clippy and Documentation:$CLIPPY_DOCS" \
+          "Standalone Adopters:$ADOPTERS"
+        do
+          label="${check%%:*}"
+          result="${check#*:}"
+          printf '%s: %s\n' "$label" "$result"
+          if [ "$result" != "success" ]; then
+            status=1
+          fi
+        done
+        exit "$status"
 
   msrv:
     name: Public API MSRV
@@ -170,36 +337,33 @@ jobs:
     if: needs.lint.outputs.msrv == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with: { fetch-depth: 1 }
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
     - name: Read declared minimum Rust
       id: version
       run: |
         msrv=$(python3 -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["rust-version"])')
         printf 'rust=%s\n' "$msrv" >> "$GITHUB_OUTPUT"
-    - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+    - uses: ./.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.version.outputs.rust }}
-    - name: Select minimum Rust toolchain for cache and commands
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+    - name: Select minimum Rust toolchain for commands
       run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${{ steps.version.outputs.rust }}" >> "$GITHUB_ENV"
-    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-      with:
-        cache-on-failure: true
-        key: public-api-msrv
-        env-vars: 'CARGO_PROFILE CARGO_INCREMENTAL CARGO_ENCODED_RUSTFLAGS CC CFLAGS CXX CMAKE RUST'
-    - name: Install Protocol Buffers compiler
-      run: |
-        sudo apt-get update -qq
-        sudo apt-get install --no-install-recommends -y -qq protobuf-compiler libprotobuf-dev
     - name: Compile minimal and complete public API
       id: msrv
       run: |
         mkdir -p target/ci/msrv
         ./ci/scripts/modules/rust_msrv.sh 2>&1 | tee target/ci/msrv/msrv.log
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
     - name: Summarize checks
       if: always()
       run: python3 ci/scripts/job_summary.py

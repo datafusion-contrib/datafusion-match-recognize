@@ -14,7 +14,7 @@
 #
 # This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-"""Check literal workflow pins and least-privilege permission blocks."""
+"""Check literal workflow pins, local action pins, and least-privilege permission blocks."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from pathlib import Path
 
 
 WORKFLOW_DIR = Path(".github/workflows")
+ACTIONS_DIR = Path(".github/actions")
 PINNED_ACTION_REF_RE = re.compile(r"^[0-9a-f]{40}$")
 PINNED_UBUNTU_RE = re.compile(r"^ubuntu-\d{2}\.\d{2}$")
 KEY_VALUE_RE = re.compile(r"^\s*([A-Za-z0-9_-]+):\s*(.*?)\s*(?:#.*)?$")
@@ -47,6 +48,18 @@ def workflow_files() -> list[Path]:
     )
 
 
+def action_files() -> list[Path]:
+    if not ACTIONS_DIR.is_dir():
+        return []
+    return sorted(
+        path
+        for directory in ACTIONS_DIR.iterdir()
+        if directory.is_dir()
+        for name in ("action.yml", "action.yaml")
+        if (path := directory / name).is_file()
+    )
+
+
 def permissions_block(
     lines: list[str],
     start: int,
@@ -62,6 +75,35 @@ def permissions_block(
         if match:
             permissions[match.group(1)] = strip_inline_comment(match.group(2))
     return permissions
+
+
+def validate_action_uses(rel_path: Path, index: int, line: str) -> str | None:
+    if not (re.match(r"^\s*uses:\s*", line) or re.match(r"^\s*-\s+uses:\s*", line)):
+        return None
+    action = strip_inline_comment(line.split("uses:", 1)[1])
+    if action.startswith("./") or action.startswith("docker://"):
+        return None
+    if "@" not in action:
+        return f"{rel_path}:{index}: action reference is missing '@'"
+    ref = action.rsplit("@", 1)[1]
+    if not PINNED_ACTION_REF_RE.fullmatch(ref):
+        return (
+            f"{rel_path}:{index}: action '{action}' must be pinned to a "
+            "40-character commit SHA"
+        )
+    return None
+
+
+def validate_action(path: Path) -> list[str]:
+    rel_path = path.relative_to(Path.cwd()) if path.is_absolute() else path
+    errors: list[str] = []
+    for index, line in enumerate(path.read_text().splitlines(), start=1):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if error := validate_action_uses(rel_path, index, line):
+            errors.append(error)
+    return errors
 
 
 def validate_workflow(path: Path) -> list[str]:
@@ -90,19 +132,8 @@ def validate_workflow(path: Path) -> list[str]:
                 job_key = KEY_VALUE_RE.match(line)
                 current_job = job_key.group(1) if job_key else None
 
-        if re.match(r"^\s*uses:\s*", line) or re.match(r"^\s*-\s+uses:\s*", line):
-            action = strip_inline_comment(line.split("uses:", 1)[1])
-            if action.startswith("./") or action.startswith("docker://"):
-                continue
-            if "@" not in action:
-                errors.append(f"{rel_path}:{index}: action reference is missing '@'")
-                continue
-            ref = action.rsplit("@", 1)[1]
-            if not PINNED_ACTION_REF_RE.fullmatch(ref):
-                errors.append(
-                    f"{rel_path}:{index}: action '{action}' must be pinned to a "
-                    "40-character commit SHA"
-                )
+        if error := validate_action_uses(rel_path, index, line):
+            errors.append(error)
 
         if re.match(r"^\s*runs-on:\s*", line):
             runner = strip_inline_comment(line.split("runs-on:", 1)[1])
@@ -151,10 +182,11 @@ def validate_workflow(path: Path) -> list[str]:
 
 
 def main() -> int:
+    workflows = workflow_files()
+    actions = action_files()
     errors = [
-        error
-        for workflow in workflow_files()
-        for error in validate_workflow(workflow)
+        *(error for workflow in workflows for error in validate_workflow(workflow)),
+        *(error for action in actions for error in validate_action(action)),
     ]
     if errors:
         print("GitHub workflow pin check failed:", file=sys.stderr)
@@ -162,7 +194,10 @@ def main() -> int:
             print(f"- {error}", file=sys.stderr)
         return 1
 
-    print(f"GitHub workflow pin check passed for {len(workflow_files())} workflows.")
+    print(
+        f"GitHub workflow pin check passed for {len(workflows)} workflows "
+        f"and {len(actions)} local actions."
+    )
     return 0
 
 

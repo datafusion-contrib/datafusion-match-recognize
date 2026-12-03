@@ -86,6 +86,11 @@ unused_qualifications = "deny"
 # Enable incremental compilation even in release mode to speed up rebuilds.
 incremental = true
 
-# Enable higher optimization for the diff helper in dev mode.
-[profile.dev.package]
-similar.opt-level = 3
+# Optimize external dependencies once (cached in sccache / local target/) so
+# debug test suites and sqltests run faster without slowing workspace rebuilds.
+[profile.dev.package."*"]
+opt-level = 1
+
+# Keep higher optimization for the diff helper in dev mode.
+[profile.dev.package.similar]
+opt-level = 3

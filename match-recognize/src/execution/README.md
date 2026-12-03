@@ -145,5 +145,5 @@ Keep changes aligned with these runtime invariants:
 
 - Execution unit tests: `cargo test -p datafusion-match-recognize --lib execution::`
 - SQL execution tests: `cargo sqltest execution`
-- Route and tier selection: `cargo test -p match-recognize-testing-e2e --test route_confidence --test aggregate_tier_confidence`
-- Scheduling and memory lifecycle: `cargo test -p match-recognize-testing-e2e --test workload_regressions`
+- Route and tier selection: `cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: aggregate_tier_confidence::`
+- Scheduling and memory lifecycle: `cargo test -p match-recognize-testing-e2e --test e2e workload_regressions::`

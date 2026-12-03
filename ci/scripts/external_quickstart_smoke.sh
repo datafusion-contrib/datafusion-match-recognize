@@ -22,11 +22,11 @@ SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)"
 TEMPLATE_DIR="$REPO_ROOT/ci/external-adopter-smoke"
 # Cargo.toml.in resolves its local dependencies three levels above this app.
-mkdir -p "$REPO_ROOT/target/external-adopter-smoke"
-APP_DIR="$(mktemp -d "$REPO_ROOT/target/external-adopter-smoke/mr-adopter.XXXXXX")"
-trap 'rm -rf "$APP_DIR"' EXIT
-
+# Use a deterministic directory so sccache hits stay consistent across runs.
+APP_DIR="$REPO_ROOT/target/external-adopter-smoke/mr-adopter"
+rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/src" "$APP_DIR/examples"
+trap 'rm -rf "$APP_DIR"' EXIT
 
 cp "$TEMPLATE_DIR/Cargo.toml.in" "$APP_DIR/Cargo.toml"
 cp "$TEMPLATE_DIR/Cargo.lock" "$APP_DIR/Cargo.lock"

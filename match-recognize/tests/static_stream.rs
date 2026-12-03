@@ -1980,12 +1980,26 @@ async fn running_float_measures_match_datafusion_bits_across_batches() {
                         batch
                             .columns()
                             .iter()
-                            .map(|column| {
+                            .enumerate()
+                            .map(|(col_idx, column)| {
                                 let values = column
                                     .as_any()
                                     .downcast_ref::<Float64Array>()
                                     .unwrap();
-                                values.is_valid(row).then(|| values.value(row).to_bits())
+                                values.is_valid(row).then(|| {
+                                    let value = values.value(row);
+                                    // IEEE 754 / Rust leave NaN payload selection on `NaN + NaN`
+                                    // unspecified across optimization levels (LLVM may commute
+                                    // `fadd` in DataFusion's SlidingSumAccumulator). Preserve
+                                    // exact bit checks for signed zeros, infinities, finite sums,
+                                    // and MIN/MAX NaN payloads (which follow `total_cmp`), while
+                                    // canonicalizing NaN payloads for SUM (column 0).
+                                    if col_idx == 0 && value.is_nan() {
+                                        f64::NAN.to_bits()
+                                    } else {
+                                        value.to_bits()
+                                    }
+                                })
                             })
                             .collect::<Vec<_>>(),
                     );

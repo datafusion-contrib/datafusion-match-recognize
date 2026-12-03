@@ -402,7 +402,7 @@ Route and backend names shown in plans are defined in
 
 `cargo test -p datafusion-match-recognize --all-features`
 covers the cross-crate state contract.
-`cargo test -p match-recognize-testing-e2e --test route_confidence --test aggregate_tier_confidence`
+`cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: aggregate_tier_confidence::`
 covers aggregate backend and symbol-route selection.
 
 ### Shared packed navigation storage

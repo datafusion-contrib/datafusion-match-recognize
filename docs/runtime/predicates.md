@@ -357,7 +357,7 @@ those observations.
 | Evaluator and kernel binding | [`program/build.rs`](../../match-recognize/src/execution/matching/program/build.rs) and [`direct_predicate/`](../../match-recognize/src/execution/matching/row_loop/direct_predicate) | route-confidence and crate VM tests |
 | Deferred history | [`execution/deferred/`](../../match-recognize/src/execution/deferred/) | Deferred differential and evaluator tests |
 
-`cargo test -p match-recognize-testing-e2e --test route_confidence --test temporal_route_confidence --test fixed_binary_route_confidence --test aggregate_tier_confidence`
+`cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::`
 covers planned route selection.
 `cargo test -p datafusion-match-recognize --all-features`
 covers the cross-crate typed-predicate contract.

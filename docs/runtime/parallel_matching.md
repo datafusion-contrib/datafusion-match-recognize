@@ -148,7 +148,7 @@ whose existing keys already provide enough parallel work. These values are
 cost hints. They do not identify partition boundaries or affect correctness.
 The chunker discovers actual key changes from the ordered rows. Missing or
 unsuitable statistics keep the ordinary keyed route. The
-[keyed strategy tests](../../match-recognize-testing-e2e/tests/execution_strategy_confidence.rs)
+[keyed strategy tests](../../match-recognize-testing-e2e/tests/e2e/execution_strategy_confidence.rs)
 exercise this decision with exact and inexact statistics.
 
 Halo duplicates context and adds scheduling and ordered merging. Larger cores
