@@ -68,16 +68,18 @@ local cleanup command.
 Prebuilt quality tools (`zizmor`, `taplo`, `lychee`) install directly in seconds;
 `hawkeye` uses a small versioned binary cache independent of the workspace dependency graph.
 
-[`release.yml`](../.github/workflows/release.yml) defines release-candidate and
-crates.io publication jobs. Its release gate uses `cargo-deny` ([`deny.toml`](../deny.toml))
-for advisories and licenses, `zizmor`, `lychee`, and the package/SemVer support
-in this directory. It first requires successful
-`Code Quality`, `Build and Test`, and every ordinary build/test worker job on
-the exact release commit. If a documentation-only or partial-scope change
-skipped any build/test worker, manually dispatch ordinary CI on the release
-commit. External comparison engines (Trino and DuckDB) are run
-locally by contributors and maintainers rather than in hosted CI. Maintainers
-follow the
+[`release.yml`](../.github/workflows/release.yml) defines two parallel
+release-candidate gates (`Release Package Gate` and `Release SemVer Gate`) and
+the crates.io publication job. The package gate uses `cargo-deny`
+([`deny.toml`](../deny.toml)) for advisories and licenses, `zizmor`, `lychee`,
+package-contents checks, Cargo publication dry run, and packaged examples, while
+the SemVer gate runs `cargo-semver-checks` in parallel. The package gate first
+requires successful `Code Quality`, `Build and Test`, `Public API MSRV`, and
+every ordinary build/test worker job (including `docs.rs` builds) on the exact
+release commit. If a documentation-only or partial-scope change skipped any
+required job, manually dispatch ordinary CI on the release commit. External
+comparison engines (Trino and DuckDB) are run locally by contributors and
+maintainers rather than in hosted CI. Maintainers follow the
 [release publication guide](../docs/workflows/publication_checklist.md).
 
 [`match-recognize-devtools/src/cli/README.md`](../match-recognize-devtools/src/cli/README.md)

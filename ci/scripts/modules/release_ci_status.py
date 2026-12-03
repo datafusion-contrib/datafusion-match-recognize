@@ -34,6 +34,7 @@ REQUIRED_JOBS = (
     "Clippy and Documentation",
     "Standalone Adopters (Core)",
     "Standalone Adopters (Substrait)",
+    "Public API MSRV",
 )
 
 
