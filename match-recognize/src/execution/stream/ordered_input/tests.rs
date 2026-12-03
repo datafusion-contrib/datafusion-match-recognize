@@ -18,11 +18,11 @@ use crate::execution::storage::buffer::PhysicalHeadEnd;
 use datafusion::arrow::array::Float64Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::physical_expr::PhysicalSortExpr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_hash_grouped_order::PartitionRange;
-use datafusion_physical_expr::PhysicalSortExpr;
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
 
 fn setup(
     threshold: usize,
@@ -202,7 +202,7 @@ async fn grouped_denial_invalid_coverage_and_unfinished_eof_preserve_admission()
         input
             .admit(Some(grouped(&schema, &[None], &[(0, 1, true)])?), &metrics)
             .await,
-        Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+        Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
     ));
     drop(blocker);
     input
@@ -309,7 +309,7 @@ async fn dense_group_metadata_can_yield_and_drop_before_publication() -> Result<
 #[tokio::test]
 async fn empty_batches_enforce_abort_and_execution_deadline() -> Result<()> {
     use crate::config::CancellationPolicy;
-    use datafusion_common::DataFusionError;
+    use datafusion::common::DataFusionError;
     use std::time::{Duration, Instant};
 
     // Abort cancellation on an empty batch.
@@ -466,7 +466,7 @@ async fn full_open_tail_heads_select_across_unpartitioned_split_and_grouped_inpu
 async fn oversized_grouped_chunks_keep_open_group_origins_through_admission() -> Result<()>
 {
     use super::super::UpstreamInput;
-    use datafusion_physical_plan::metrics::Time;
+    use datafusion::physical_plan::metrics::Time;
 
     let (schema, pool, mut input, metrics) = setup(3)?;
     input

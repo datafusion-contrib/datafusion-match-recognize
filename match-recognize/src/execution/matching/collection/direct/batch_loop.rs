@@ -34,8 +34,8 @@ use crate::execution::matching::row_loop::symbol_evaluator::LaneRow;
 use crate::execution::storage::accumulator::{DirectPublicationBatch, MatchAccumulator};
 use datafusion::arrow::array::{Array, AsArray, BooleanArray};
 use datafusion::arrow::datatypes::UInt64Type;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::sync::Arc;
 

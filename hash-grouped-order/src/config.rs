@@ -17,7 +17,7 @@
 
 use std::time::Duration;
 
-use datafusion_common::{Result, plan_err};
+use datafusion::common::{Result, plan_err};
 
 /// Order in which distinct logical partitions are emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

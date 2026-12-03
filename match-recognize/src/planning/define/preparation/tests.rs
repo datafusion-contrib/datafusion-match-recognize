@@ -526,7 +526,7 @@ mod input_tests {
             // must not cause the otherwise local volatile occurrence to be dropped.
             let predicate = if source_is_local {
                 predicate.and(
-                    datafusion_functions_window::lead_lag::lag_udwf()
+                    datafusion::functions_window::lead_lag::lag_udwf()
                         .call(vec![col("qty"), lit(1_u64), lit(0_i64)])
                         .gt(lit(0_i64)),
                 )
@@ -1382,9 +1382,9 @@ mod input_tests {
     #[test]
     fn placeholder_inference_preserves_aggregate_argument_metadata() -> Result<()> {
         use datafusion::arrow::datatypes::{FieldRef, Metadata};
+        use datafusion::functions_aggregate::count::count_udaf;
         use datafusion::logical_expr::function::AccumulatorArgs;
         use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, Signature};
-        use datafusion_functions_aggregate::count::count_udaf;
 
         #[derive(Debug, PartialEq, Eq, Hash)]
         struct TaggedCount;
@@ -2233,7 +2233,7 @@ mod processing_tests {
             output: MatchRecognizeOutputContract::Derived,
         };
 
-        let lag_window = datafusion_functions_window::lead_lag::lag_udwf().call(vec![
+        let lag_window = datafusion::functions_window::lead_lag::lag_udwf().call(vec![
             col("v"),
             lit(1_u64),
             lit(0_i64),

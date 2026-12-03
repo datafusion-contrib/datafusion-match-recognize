@@ -266,7 +266,7 @@ fn canonical_operation(func: &AggregateFunction) -> Option<CanonicalOperation> {
             )),
         ),
         "first_value" => (
-            datafusion_functions_aggregate::first_last::first_value_udaf(),
+            datafusion::functions_aggregate::first_last::first_value_udaf(),
             CanonicalOperation::Navigation(VmNavigationFunctionFamily::First),
         ),
         "__mr_first_agg" => (
@@ -274,7 +274,7 @@ fn canonical_operation(func: &AggregateFunction) -> Option<CanonicalOperation> {
             CanonicalOperation::Navigation(VmNavigationFunctionFamily::First),
         ),
         "last_value" => (
-            datafusion_functions_aggregate::first_last::last_value_udaf(),
+            datafusion::functions_aggregate::first_last::last_value_udaf(),
             CanonicalOperation::Navigation(VmNavigationFunctionFamily::Last),
         ),
         "__mr_last_agg" => (

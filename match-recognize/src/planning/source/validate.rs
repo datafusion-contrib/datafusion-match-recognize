@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 use crate::core::{Pattern, is_reserved_internal_column_name};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{Column, DFSchema, Result, TableReference, plan_err};
 use datafusion::logical_expr::Expr;
-use datafusion_common::{Column, DFSchema, Result, TableReference, plan_err};
 
 use super::bind::CanonicalSymbolMap;
 use super::expr::{BoundMatchExpr, MatchNavigation};

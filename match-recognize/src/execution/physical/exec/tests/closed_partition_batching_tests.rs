@@ -28,16 +28,16 @@ use crate::nfa_executor::ExecutePatternInput;
 use datafusion::arrow::array::{BooleanArray, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::RecordBatchStream;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::scalar::ScalarValue;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::RecordBatchStream;
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
-use datafusion_physical_plan::SendableRecordBatchStream;
-use datafusion_physical_plan::empty::EmptyExec;
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -229,7 +229,7 @@ fn build_stream(
             flush_threshold: threshold,
             config: Default::default(),
             metrics_set: ExecutionPlanMetricsSet::new(),
-            task_context: Arc::new(datafusion_execution::TaskContext::default()),
+            task_context: Arc::new(datafusion::execution::TaskContext::default()),
             partition: 0,
         },
         slice.clone(),

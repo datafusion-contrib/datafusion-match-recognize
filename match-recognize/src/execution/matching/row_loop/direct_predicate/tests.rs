@@ -19,7 +19,7 @@ use crate::planning::predicate::{
     compile_direct_predicate, vm_type_from_data_type,
 };
 use datafusion::logical_expr::{ColumnarValue, Expr, Operator, binary_expr, col, lit};
-use datafusion_physical_expr_common::datum::apply_cmp;
+use datafusion::physical_expr_common::datum::apply_cmp;
 use std::sync::Arc;
 
 #[test]
@@ -216,8 +216,8 @@ fn three_valued_short_circuit_and_error_work_are_exact() {
 }
 #[test]
 fn wrapping_integer_arithmetic_matches_datafusion_binary_expr() {
-    use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::expressions::{
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{
         BinaryExpr as PhysicalBinaryExpr, Literal as PhysicalLiteral,
     };
 
@@ -369,11 +369,11 @@ fn wrapping_integer_arithmetic_matches_datafusion_binary_expr() {
 }
 #[cfg(feature = "sql")]
 #[tokio::test]
-async fn decimal_overflow_preserves_physical_error() -> datafusion_common::Result<()> {
+async fn decimal_overflow_preserves_physical_error() -> datafusion::common::Result<()> {
     use datafusion::arrow::error::ArrowError;
+    use datafusion::common::DataFusionError::ArrowError as Arrow;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion_common::DataFusionError::ArrowError as Arrow;
-    use datafusion_physical_plan::{collect, displayable};
+    use datafusion::physical_plan::{collect, displayable};
     let builder = SessionStateBuilder::new().with_default_features();
     let ctx = crate::new_match_recognize_context(builder)?;
     let x = ScalarValue::Decimal128(Some(10_i128.pow(38) - 1), 38, 0).to_array()?;
@@ -401,8 +401,8 @@ async fn decimal_overflow_preserves_physical_error() -> datafusion_common::Resul
 fn checked_temporal_and_decimal_boundaries() {
     use datafusion::arrow::compute::{CastOptions, cast_with_options};
     use datafusion::logical_expr::expr::Cast;
-    use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::expressions::{
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::{
         BinaryExpr as PhysicalBinaryExpr, Literal as PhysicalLiteral,
     };
 
@@ -491,15 +491,15 @@ fn checked_temporal_and_decimal_boundaries() {
 #[test]
 fn decimal_arithmetic_matches_physical_expr_beyond_declared_precision() {
     use datafusion::arrow::datatypes::Field;
+    use datafusion::common::DFSchema;
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-    use datafusion_common::DFSchema;
-    use datafusion_physical_expr::{
+    use datafusion::physical_expr::{
         create_physical_expr, execution_props::ExecutionProps,
     };
 
     let decimal = |v| ScalarValue::Decimal128(v, 38, 0);
     let literal = |v| lit(decimal(Some(v)));
-    let abs = |expr| datafusion_functions::math::abs().call(vec![expr]);
+    let abs = |expr| datafusion::functions::math::abs().call(vec![expr]);
     let six = 6 * 10_i128.pow(37);
     let twelve = 2 * six;
     let half_min = -(1_i128 << 126);
@@ -697,7 +697,7 @@ fn abs_is_not_total_and_overflows_on_signed_min() {
     use super::super::vm_scratch::bind_state_cells;
     use crate::core::vm::{AggregateLayout, AggregateValueSource};
     use crate::execution::matching::predicate_test_helper::compile;
-    use datafusion_functions::math::abs;
+    use datafusion::functions::math::abs;
     let schema = Schema::empty();
     let aggregate = AggregateLayout {
         value_source: AggregateValueSource::Register { slot: 0 },
@@ -1628,7 +1628,7 @@ fn is_distinct_from_and_general_coalesce_preserve_nulls_and_short_circuit_errors
             Some(Box::new(y)),
         ))
     };
-    let fallible_abs = datafusion_functions::math::abs().call(vec![lit(i64::MIN)]);
+    let fallible_abs = datafusion::functions::math::abs().call(vec![lit(i64::MIN)]);
 
     // When `left` is non-null, `right` MUST NOT be evaluated (preserves SQL error timing).
     let short_circuited =
@@ -1641,7 +1641,7 @@ fn is_distinct_from_and_general_coalesce_preserve_nulls_and_short_circuit_errors
 
     // Direct 2-arg ScalarFunction COALESCE also compiles and evaluates.
     let fn_coalesce =
-        datafusion_functions::core::coalesce().call(vec![null_i64, lit(50_i64)]);
+        datafusion::functions::core::coalesce().call(vec![null_i64, lit(50_i64)]);
     assert_eq!(
         run(&fn_coalesce.gt_eq(lit(42_i64))).result.unwrap(),
         VmTriBool::True
@@ -1651,11 +1651,11 @@ fn is_distinct_from_and_general_coalesce_preserve_nulls_and_short_circuit_errors
 #[cfg(feature = "sql")]
 #[tokio::test]
 async fn temporal_interval_overflow_preserves_physical_error()
--> datafusion_common::Result<()> {
+-> datafusion::common::Result<()> {
     use datafusion::arrow::array::Date32Array;
     use datafusion::arrow::datatypes::Date32Type;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion_physical_plan::{collect, displayable};
+    use datafusion::physical_plan::{collect, displayable};
     let builder = SessionStateBuilder::new().with_default_features();
     let ctx = crate::new_match_recognize_context(builder)?;
     let (mut lo, mut hi) = (0_i64, i64::from(i32::MAX));

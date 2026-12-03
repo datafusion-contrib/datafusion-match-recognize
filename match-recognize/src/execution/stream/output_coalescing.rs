@@ -21,8 +21,8 @@ use datafusion::arrow::array::Array;
 use datafusion::arrow::compute::BatchCoalescer;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_hash_grouped_order::gather::{
     contains_dictionary, contains_run_end_encoded,
 };
@@ -124,8 +124,8 @@ mod tests {
 
     use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

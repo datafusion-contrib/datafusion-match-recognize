@@ -29,7 +29,7 @@ use std::cell::Cell;
 struct PrecheckReadProvider {
     symbol_values: Vec<bool>,
     pre_check_values: Vec<Vec<bool>>,
-    column_to_precheck: datafusion_common::HashMap<ResolvedBoolColumn, usize>,
+    column_to_precheck: datafusion::common::HashMap<ResolvedBoolColumn, usize>,
     pre_check_reads: Cell<usize>,
 }
 
@@ -41,8 +41,8 @@ impl BoolColumnProvider for PrecheckReadProvider {
     fn locate_with_work(
         &self,
         row_idx: usize,
-        _completed: &mut dyn FnMut(usize) -> datafusion_common::Result<()>,
-    ) -> datafusion_common::Result<Option<RowLocation>> {
+        _completed: &mut dyn FnMut(usize) -> datafusion::common::Result<()>,
+    ) -> datafusion::common::Result<Option<RowLocation>> {
         Ok((row_idx == 0).then_some(RowLocation { local_row: 0 }))
     }
 
@@ -67,8 +67,8 @@ impl BoolColumnProvider for PrecheckReadProvider {
     fn symbol_is_present(
         &self,
         _symbol_id: SymbolId,
-        _completed: &mut impl FnMut(usize) -> datafusion_common::Result<()>,
-    ) -> datafusion_common::Result<bool> {
+        _completed: &mut impl FnMut(usize) -> datafusion::common::Result<()>,
+    ) -> datafusion::common::Result<bool> {
         unreachable!("the cancellation spy supports only row-level evaluation")
     }
 }

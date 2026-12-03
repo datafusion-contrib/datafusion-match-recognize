@@ -20,9 +20,9 @@ use crate::core::{EmptyMatchesMode, MatchMetadataColumn, RowsPerMatch};
 use crate::execution::matching::ExecutableOutputFinalizer;
 use crate::planning::can_have_nulls_outside_bitmap;
 use datafusion::arrow::datatypes::{DataType, Schema};
+use datafusion::common::{Result, tree_node::TreeNode};
 use datafusion::logical_expr::Operator;
-use datafusion_common::{Result, tree_node::TreeNode};
-use datafusion_physical_expr::{
+use datafusion::physical_expr::{
     PhysicalExpr,
     expressions::{
         BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
@@ -30,7 +30,7 @@ use datafusion_physical_expr::{
     projection::ProjectionExprs,
     utils::{conjunction, split_conjunction},
 };
-use datafusion_physical_plan::{
+use datafusion::physical_plan::{
     ExecutionPlan,
     filter::{FilterExec, FilterExecBuilder},
     limit::LocalLimitExec,
@@ -178,7 +178,7 @@ fn try_absorb_through_match_windows(
     filter: &FilterExec,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     use crate::execution::physical::running_window::StreamingMatchWindowExec;
-    use datafusion_physical_expr::window::PlainAggregateWindowExpr;
+    use datafusion::physical_expr::window::PlainAggregateWindowExpr;
     let Some(check) = filter.predicate().downcast_ref::<IsNotNullExpr>() else {
         return Ok(None);
     };
@@ -244,7 +244,7 @@ fn try_absorb_through_match_windows(
                 if let Some(aggregate) =
                     expr.as_any().downcast_ref::<PlainAggregateWindowExpr>()
                     && aggregate.get_aggregate_expr().fun()
-                        == datafusion_functions_aggregate::average::avg_udaf().as_ref()
+                        == datafusion::functions_aggregate::average::avg_udaf().as_ref()
                     && expr.expressions().iter().any(|arg| {
                         matches!(arg.data_type(&input.schema()),
                             Ok(DataType::Decimal128(_, scale)) if scale < 0)
@@ -342,7 +342,7 @@ fn try_absorb_through_match_windows(
     let mut rewritten: Arc<dyn ExecutionPlan> =
         Arc::new(matcher.with_synthetic_row_filter(mode.clone(), true)?);
     for parent in chain.into_iter().rev() {
-        rewritten = parent.replace_children(vec![rewritten], datafusion_physical_plan::execution_plan::ReplaceChildrenOptions::new(datafusion_physical_plan::execution_plan::ChildrenPropertiesMode::Recompute))?;
+        rewritten = parent.replace_children(vec![rewritten], datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute))?;
     }
     Ok(Some(replace_absorbed_filter(filter, rewritten, vec![])?))
 }
@@ -377,7 +377,7 @@ impl MatchRecognizePatternExec {
 fn infallible_projection(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
     expr.exists(|node| {
         Ok(
-            !node.is::<datafusion_physical_expr::expressions::CaseExpr>()
+            !node.is::<datafusion::physical_expr::expressions::CaseExpr>()
                 && !infallible_node(node, schema),
         )
     })

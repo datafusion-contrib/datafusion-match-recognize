@@ -32,8 +32,8 @@ pub use crate::core::{
     NormalizedPattern, Pattern, PatternStructuralInfo, RepetitionPreference,
     RepetitionQuantifier, RowsPerMatch, Symbol,
 };
+use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
-use datafusion_common::config::ConfigOptions;
 pub(crate) use deferred_program::{
     DeferredHistorySlotOwner, DeferredOperationSpec, DeferredProgramSpec,
 };
@@ -100,7 +100,7 @@ mod vm_assembly;
 /// without changing errors or the number of volatile calls.
 pub(crate) fn can_reorder_input_scalar(
     expr: &datafusion::logical_expr::Expr,
-    schema: &datafusion_common::DFSchema,
+    schema: &datafusion::common::DFSchema,
 ) -> bool {
     expr_safety::can_discard_scalar(expr, Some(schema))
 }

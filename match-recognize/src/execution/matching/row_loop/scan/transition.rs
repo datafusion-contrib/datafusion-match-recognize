@@ -55,8 +55,8 @@ use crate::execution::matching::row_loop::vm_executor;
 use crate::nfa::AutomatonStateId;
 use crate::nfa::CompiledAutomaton;
 use crate::nfa::CompiledStateRef;
-use datafusion_common::DataFusionError;
-use datafusion_common::Result;
+use datafusion::common::DataFusionError;
+use datafusion::common::Result;
 
 pub(super) struct TransitionScratch<'a> {
     pub(super) traversal: &'a mut EpsilonClosureScratch,
@@ -148,7 +148,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
             || (loops.active_idx == active_states.len()
                 && !loops.is_clean_unbound_active_cursor())
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE transition resumed with an out-of-bounds active cursor {} for {} active states",
                 loops.active_idx,
                 active_states.len()
@@ -158,14 +158,14 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
             EpsilonSource::Anchored(bound)
                 if Some(bound) != anchor_policy.anchor_environment() =>
             {
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE anchored epsilon environment changed across resume"
                 );
             }
             EpsilonSource::Precomputed
                 if anchor_policy.anchor_environment().is_some() =>
             {
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE anchored transition resumed with an unconditional epsilon source"
                 );
             }
@@ -187,7 +187,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
             let source = pending.source;
             let disposition = pending.completion.disposition;
             let active = self.active_states.get(active_idx).ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE pending transition lost its source"
                 )
             })?;
@@ -198,7 +198,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                 || moved != active.is_consumed()
                 || (!moved && active.path() != source.path)
             {
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE pending transition source changed"
                 );
             }
@@ -269,12 +269,12 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                     .mark_epsilon_ready(EpsilonSource::Anchored(environment)),
                 EpsilonSource::Anchored(bound) if bound == environment => {}
                 EpsilonSource::Anchored(_) => {
-                    return datafusion_common::internal_err!(
+                    return datafusion::common::internal_err!(
                         "MATCH_RECOGNIZE anchored epsilon environment changed across resume"
                     );
                 }
                 EpsilonSource::Precomputed | EpsilonSource::Scratch { .. } => {
-                    return datafusion_common::internal_err!(
+                    return datafusion::common::internal_err!(
                         "MATCH_RECOGNIZE anchored transition resumed with the wrong epsilon source"
                     );
                 }
@@ -297,12 +297,12 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                         )?;
                     }
                     EpsilonSource::Precomputed => {
-                        return datafusion_common::internal_err!(
+                        return datafusion::common::internal_err!(
                             "MATCH_RECOGNIZE possessive transition cannot resume a precomputed epsilon source"
                         );
                     }
                     EpsilonSource::Anchored(_) => {
-                        return datafusion_common::internal_err!(
+                        return datafusion::common::internal_err!(
                             "MATCH_RECOGNIZE possessive transition cannot resume an anchored epsilon source"
                         );
                     }
@@ -337,7 +337,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                         .mark_epsilon_ready(EpsilonSource::Precomputed),
                     EpsilonSource::Precomputed => {}
                     EpsilonSource::Anchored(_) | EpsilonSource::Scratch { .. } => {
-                        return datafusion_common::internal_err!(
+                        return datafusion::common::internal_err!(
                             "MATCH_RECOGNIZE ordinary transition cannot resume a scratch epsilon source"
                         );
                     }
@@ -376,7 +376,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
             EpsilonSource::Scratch { .. } => {
                 Ok(self.ctx.scratch.traversal.tmp[self.ctx.scratch.loops.eps_idx])
             }
-            EpsilonSource::Unbound => datafusion_common::internal_err!(
+            EpsilonSource::Unbound => datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE transition has no epsilon source"
             ),
         }
@@ -432,7 +432,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
 
     fn bind_active(&mut self, index: usize) -> Result<AutomatonStateId> {
         let active = self.active_states.get(index).ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE active state cursor {index} exceeds active state length {}",
                 self.active_states.len()
             )
@@ -486,7 +486,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         let Some(user_program) =
             self.ctx.program.symbol_programs()[symbol.index()].user()
         else {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE numeric transition resolved to an Empty executable program: nfa_state_id={}, symbol_id={}",
                 dispatch,
                 symbol
@@ -864,7 +864,7 @@ impl<'a, 'state> TransitionContext<'a, 'state> {
         let current_row = self.agg_engine.current_row;
         let partition_len = self.partition_len;
         if current_row >= partition_len {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE numeric transition requested at virtual end or beyond the physical partition: \
                  row={current_row}, partition_len={partition_len}, nfa_state_id={nfa_state_id}, symbol_id={symbol_id}, \
                  next_state_id={next_state_id}"
@@ -1071,7 +1071,7 @@ impl<'a, 'state> TransitionContext<'a, 'state> {
         check: &mut PendingHistory,
     ) -> Result<Option<bool>> {
         let node = node.ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "History predicate requires a labelled candidate path"
             )
         })?;
@@ -1242,8 +1242,8 @@ mod tests {
     use crate::execution::matching::{PatternMatcher, build_test_matcher};
     use crate::nfa::{AutomatonStateId, CompiledAutomaton};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::cell::Cell;

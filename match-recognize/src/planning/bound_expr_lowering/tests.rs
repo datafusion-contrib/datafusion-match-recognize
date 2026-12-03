@@ -81,7 +81,7 @@ fn timestamp_casts_use_seconds_for_int64_match_values() -> Result<()> {
     use datafusion::arrow::datatypes::TimeUnit;
 
     let input_schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let target = DataType::Timestamp(TimeUnit::Nanosecond, Some("+02:00".into()));
     for (clause, value, seconds) in [
         (
@@ -133,7 +133,7 @@ fn timestamp_casts_use_seconds_for_int64_match_values() -> Result<()> {
 }
 
 fn lower_define_window(expr: BoundMatchExpr) -> Result<WindowFunction> {
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let input_schema = test_input_schema();
     let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
         SourceClause::Define { symbol: "A" },
@@ -214,11 +214,11 @@ fn positive(expr: BoundMatchExpr) -> BoundMatchExpr {
 }
 
 struct CustomCountContext {
-    options: datafusion_common::config::ConfigOptions,
+    options: datafusion::common::config::ConfigOptions,
 }
 
 impl MatchRecognizePlanningContext for CustomCountContext {
-    fn options(&self) -> &datafusion_common::config::ConfigOptions {
+    fn options(&self) -> &datafusion::common::config::ConfigOptions {
         &self.options
     }
 
@@ -248,7 +248,7 @@ fn deep_binary_lowering_preserves_operand_order() -> Result<()> {
     // Exercise both iterative work-stack directions well beyond a small tree.
     const DEPTH: i64 = 96;
     let input_schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     for right_deep in [false, true] {
         let mut expr = BoundMatchExpr::PatternField(MatchPatternFieldRef {
             symbol: "A".to_string(),
@@ -293,7 +293,7 @@ fn deep_binary_lowering_preserves_operand_order() -> Result<()> {
 #[test]
 fn binary_lowering_preserves_leaf_roles_symbols_and_navigation_offsets() -> Result<()> {
     let input_schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer_with_symbols(
         &mut context,
         &input_schema,
@@ -360,7 +360,7 @@ fn binary_lowering_preserves_leaf_roles_symbols_and_navigation_offsets() -> Resu
 #[test]
 fn binary_lowering_reports_isolated_child_errors() {
     let input_schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let field = |name| BoundMatchExpr::InputColumn(Column::from_name(name));
     for (left, right, expected) in [
         ("__mr_left", "price", "__mr_left"),
@@ -422,7 +422,7 @@ fn builtin_count_of_each_exact_metadata_value_becomes_count_one() -> Result<()> 
 
     let input_schema = test_input_schema();
     let mut context = CustomCountContext {
-        options: datafusion_common::config::ConfigOptions::default(),
+        options: datafusion::common::config::ConfigOptions::default(),
     };
     let mut normalizer = define_normalizer(&mut context, &input_schema);
     let lowered = normalizer.lower_expr(
@@ -443,7 +443,7 @@ fn builtin_count_of_each_exact_metadata_value_becomes_count_one() -> Result<()> 
 
 #[test]
 fn count_metadata_rewrite_preserves_ordinary_decorators_and_symbol_scope() -> Result<()> {
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let input_schema = test_input_schema();
     let mut normalizer = define_normalizer(&mut context, &input_schema);
     let symbol_price = BoundMatchExpr::PatternField(MatchPatternFieldRef {
@@ -506,7 +506,7 @@ fn all_rows_literal_counts_use_non_null_sequence_without_a_window() -> Result<()
             BoundMatchExpr::Literal(ScalarValue::Utf8(Some("row".to_string()))),
             BoundMatchExpr::InputExpr(lit("row")),
         ] {
-            let mut context = datafusion_common::config::ConfigOptions::default();
+            let mut context = datafusion::common::config::ConfigOptions::default();
             let mut normalizer = define_normalizer(&mut context, &input_schema);
             normalizer.rows_per_match =
                 RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
@@ -531,7 +531,7 @@ fn all_rows_literal_counts_use_non_null_sequence_without_a_window() -> Result<()
         vec![],
     );
     lower_define_window(expression.clone())?;
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
         SourceClause::Measures,
         ExprRole::Scalar,
@@ -577,7 +577,7 @@ fn all_rows_counts_with_value_or_decorator_semantics_keep_their_window() -> Resu
             "column" => aggregate.args = vec![source_price_column()],
             _ => unreachable!(),
         }
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let mut normalizer = define_normalizer(&mut context, &input_schema);
         normalizer.rows_per_match =
             RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
@@ -595,7 +595,7 @@ fn all_rows_counts_with_value_or_decorator_semantics_keep_their_window() -> Resu
 fn same_name_custom_count_does_not_inherit_builtin_count_rewrites() {
     let input_schema = test_input_schema();
     let mut context = CustomCountContext {
-        options: datafusion_common::config::ConfigOptions::default(),
+        options: datafusion::common::config::ConfigOptions::default(),
     };
     let mut normalizer = define_normalizer(&mut context, &input_schema);
     normalizer.rows_per_match =
@@ -633,7 +633,7 @@ fn same_name_custom_count_does_not_inherit_builtin_count_rewrites() {
 
 #[test]
 fn unqualified_first_in_all_rows_measures_filters_empty_rows() -> Result<()> {
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let input_schema = test_input_schema();
     let mut normalizer = define_normalizer(&mut context, &input_schema);
     normalizer.rows_per_match =
@@ -669,7 +669,7 @@ fn one_row_match_edges_use_native_filtered_aggregates() -> Result<()> {
                 expr: Box::new(source_price_column()),
                 offset: None,
             },
-            datafusion_functions_aggregate::first_last::first_value_udaf(),
+            datafusion::functions_aggregate::first_last::first_value_udaf(),
             None,
         ),
         (
@@ -680,11 +680,11 @@ fn one_row_match_edges_use_native_filtered_aggregates() -> Result<()> {
                 })),
                 offset: None,
             },
-            datafusion_functions_aggregate::first_last::last_value_udaf(),
+            datafusion::functions_aggregate::first_last::last_value_udaf(),
             Some("A"),
         ),
     ] {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let input_schema = test_input_schema();
         let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
             SourceClause::Measures,
@@ -730,7 +730,7 @@ fn one_row_edge_carriers_use_native_group_states() -> Result<()> {
                     .with_metadata(metadata.clone()),
             ]),
         )?;
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
             SourceClause::Measures,
             ExprRole::Scalar,
@@ -755,7 +755,7 @@ fn one_row_edge_carriers_use_native_group_states() -> Result<()> {
         };
         assert_eq!(
             aggregate.func,
-            datafusion_functions_aggregate::first_last::first_value_udaf()
+            datafusion::functions_aggregate::first_last::first_value_udaf()
         );
         assert_eq!(aggregate.params.order_by, vec![sequence_sort_expr()]);
         assert_eq!(
@@ -796,7 +796,7 @@ fn one_row_edge_carriers_restore_non_null_values_as_nullable() -> Result<()> {
                         .with_metadata(field_metadata.clone()),
                 ]),
             )?;
-            let mut context = datafusion_common::config::ConfigOptions::default();
+            let mut context = datafusion::common::config::ConfigOptions::default();
             let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
                 SourceClause::Measures,
                 ExprRole::Scalar,
@@ -876,7 +876,7 @@ fn output_navigation_offsets_ignore_define_navigation() -> Result<()> {
         ],
         output: MatchRecognizeOutputContract::Derived,
     };
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let source = crate::planning::logical::BoundMatchSource::try_new(
         &mut context,
         input,
@@ -978,7 +978,7 @@ fn define_last_of_defining_symbol_is_the_current_row() -> Result<()> {
             }),
             _ => value,
         };
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let input_schema = test_input_schema();
         let mut normalizer = define_normalizer_with_symbols(
             &mut context,
@@ -1009,7 +1009,7 @@ fn define_last_of_defining_symbol_is_the_current_row() -> Result<()> {
         }
     }
     // CLASSIFIER in the defining symbol is another current-row substitution.
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let input_schema = test_input_schema();
     let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
         SourceClause::Define { symbol: "A" },
@@ -1035,7 +1035,7 @@ fn assert_current_row_stays_static(
     schema: &DFSchema,
     predicate: BoundMatchExpr,
 ) -> Result<()> {
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, schema);
     let lowered = normalizer.lower_define("A", predicate.clone(), &predicate)?;
     assert!(
@@ -1121,7 +1121,7 @@ fn current_row_lowering_shares_nested_arithmetic_safety() -> Result<()> {
 #[test]
 fn define_prev_keeps_the_value_type_for_both_evaluation_paths() -> Result<()> {
     let schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
     for (value, deferred) in [(col("price"), false), (col("price") / col("ts"), true)] {
         let navigation = MatchNavigation::Prev {
@@ -1151,7 +1151,7 @@ fn define_prev_keeps_the_value_type_for_both_evaluation_paths() -> Result<()> {
 #[test]
 fn define_prev_next_fallible_null_value_keeps_default_type() -> Result<()> {
     let schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
     let safe_null = Expr::Case(Case::new(
         None,
@@ -1245,7 +1245,7 @@ fn define_prev_next_separates_input_and_match_dependent_navigation() -> Result<(
             },
             _ => unreachable!(),
         };
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let input_schema = test_input_schema();
         let mut normalizer = define_normalizer_with_symbols(
             &mut context,
@@ -1317,7 +1317,10 @@ fn navigation_offset_rejects_first_metadata_overlap_as_plan_error() {
     let expr = Expr::Literal(ScalarValue::UInt64(Some(MAX_NAVIGATION_OFFSET + 1)), None);
     let error = functions::navigation_offset(Some(&expr), "next")
         .expect_err("buffer sequence numbers must not overlap matched rows");
-    assert!(matches!(error, datafusion_common::DataFusionError::Plan(_)));
+    assert!(matches!(
+        error,
+        datafusion::common::DataFusionError::Plan(_)
+    ));
     assert!(
         error
             .to_string()
@@ -1341,7 +1344,7 @@ fn navigation_offset_accepts_exact_metadata_boundary_when_representable() -> Res
 #[test]
 fn define_aggregate_filters_require_boolean_before_folding() -> Result<()> {
     let schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
     for (name, arg) in [
         (
@@ -1387,7 +1390,7 @@ fn define_aggregate_filters_require_boolean_before_folding() -> Result<()> {
 
 #[test]
 fn define_aggregate_filter_is_folded_into_nullable_args() -> Result<()> {
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let input_schema = test_input_schema();
     let mut normalizer = define_normalizer(&mut context, &input_schema);
     normalizer.partition_by.clear();
@@ -1619,7 +1622,7 @@ fn define_aggregate_filter_guards_observable_order_by_keys_and_preserves_volatil
 
     // 5) Volatile FILTER with a single arg and only discardable ORDER BY keys
     // still folds once into the sole argument and leaves the sort key bare.
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
         SourceClause::Define { symbol: "A" },
         ExprRole::Scalar,
@@ -1673,7 +1676,7 @@ fn define_aggregate_filter_guards_observable_order_by_keys_and_preserves_volatil
 
 #[test]
 fn count_distinct_symbol_wildcard_is_rejected() {
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let input_schema = test_input_schema();
     let mut normalizer = define_normalizer(&mut context, &input_schema);
     normalizer.partition_by.clear();
@@ -1709,7 +1712,7 @@ fn all_rows_aggregate_order_by_is_rejected() {
                 vec![source_price_sort(false, true)],
             ),
         ] {
-            let mut context = datafusion_common::config::ConfigOptions::default();
+            let mut context = datafusion::common::config::ConfigOptions::default();
             let mut normalizer = define_normalizer(&mut context, &input_schema);
             normalizer.rows_per_match =
                 RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
@@ -1717,7 +1720,7 @@ fn all_rows_aggregate_order_by_is_rejected() {
                 .lower_expr(clause, ExprRole::Scalar, call)
                 .expect_err("ALL ROWS PER MATCH aggregate ORDER BY should be rejected");
             assert!(
-                matches!(err, datafusion_common::DataFusionError::Plan(_)),
+                matches!(err, datafusion::common::DataFusionError::Plan(_)),
                 "{err}"
             );
             assert!(err.to_string().contains("ALL ROWS PER MATCH"), "{err}");
@@ -1769,7 +1772,7 @@ fn define_aggregate_conditions_retain_metadata_and_null_sum() -> Result<()> {
         }],
         output: MatchRecognizeOutputContract::Derived,
     };
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let source = crate::planning::logical::BoundMatchSource::try_new(
         &mut context,
         input,
@@ -1814,7 +1817,7 @@ fn define_input_windows_bind_to_normalized_float_and_materialized_volatile_keys(
     // while an explicit different PARTITION BY stays untouched.
     let inherited_float_window = Expr::WindowFunction(Box::new(WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::sum::sum_udaf(),
+            datafusion::functions_aggregate::sum::sum_udaf(),
         ),
         params: WindowFunctionParams {
             args: vec![Expr::Column(Column::new(Some("t"), "price"))],
@@ -1832,7 +1835,7 @@ fn define_input_windows_bind_to_normalized_float_and_materialized_volatile_keys(
     }));
     let explicit_other_window = Expr::WindowFunction(Box::new(WindowFunction {
         fun: WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::sum::sum_udaf(),
+            datafusion::functions_aggregate::sum::sum_udaf(),
         ),
         params: WindowFunctionParams {
             args: vec![Expr::Column(Column::new(Some("t"), "price"))],
@@ -1873,7 +1876,7 @@ fn define_input_windows_bind_to_normalized_float_and_materialized_volatile_keys(
         }],
         output: MatchRecognizeOutputContract::Derived,
     };
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let float_source = crate::planning::logical::BoundMatchSource::try_new(
         &mut context,
         input.clone(),
@@ -1911,7 +1914,7 @@ fn define_input_windows_bind_to_normalized_float_and_materialized_volatile_keys(
     let random = datafusion::functions::math::random().call(vec![]);
     let volatile_window = Expr::WindowFunction(Box::new(WindowFunction {
         fun: WindowFunctionDefinition::WindowUDF(
-            datafusion_functions_window::lead_lag::lag_udwf(),
+            datafusion::functions_window::lead_lag::lag_udwf(),
         ),
         params: WindowFunctionParams {
             args: vec![Expr::Column(Column::new(Some("t"), "price"))],
@@ -1977,12 +1980,12 @@ fn define_input_windows_bind_to_normalized_float_and_materialized_volatile_keys(
 fn noncanonical_and_navigation_aggregate_names_require_exact_context_registration()
 -> Result<()> {
     struct ExactCustomFirstContext {
-        options: datafusion_common::config::ConfigOptions,
+        options: datafusion::common::config::ConfigOptions,
         custom_first: Arc<AggregateUDF>,
     }
 
     impl MatchRecognizePlanningContext for ExactCustomFirstContext {
-        fn options(&self) -> &datafusion_common::config::ConfigOptions {
+        fn options(&self) -> &datafusion::common::config::ConfigOptions {
             &self.options
         }
 
@@ -2082,7 +2085,7 @@ fn noncanonical_and_navigation_aggregate_names_require_exact_context_registratio
         name: "FIRST",
     }));
     let mut custom_context = ExactCustomFirstContext {
-        options: datafusion_common::config::ConfigOptions::default(),
+        options: datafusion::common::config::ConfigOptions::default(),
         custom_first: Arc::clone(&custom_first),
     };
     let (source, lowered) =
@@ -2099,7 +2102,7 @@ fn noncanonical_and_navigation_aggregate_names_require_exact_context_registratio
     assert_eq!(aggregate.func.as_ref(), custom_first.as_ref());
     assert_ne!(
         aggregate.func.as_ref(),
-        datafusion_functions_aggregate::first_last::first_value_udaf().as_ref()
+        datafusion::functions_aggregate::first_last::first_value_udaf().as_ref()
     );
     let unregistered_last = crate::planning::logical::BoundMatchSource::try_new(
         &mut custom_context,
@@ -2148,7 +2151,7 @@ fn first_last_logical_offset_lowering_preserves_zero_fast_paths_and_routes_posit
 
     // 1) DEFINE A: LAST(A.price, 0) collapses to current row; LAST(A.price, 1) does NOT.
     {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let lowered_zero = define_normalizer(&mut context, &input_schema).lower_expr(
             SourceClause::Define { symbol: "A" },
             ExprRole::Scalar,
@@ -2187,13 +2190,13 @@ fn first_last_logical_offset_lowering_preserves_zero_fast_paths_and_routes_posit
         (
             true,
             0_u64,
-            datafusion_functions_aggregate::first_last::first_value_udaf(),
+            datafusion::functions_aggregate::first_last::first_value_udaf(),
             1,
         ),
         (
             false,
             0_u64,
-            datafusion_functions_aggregate::first_last::last_value_udaf(),
+            datafusion::functions_aggregate::first_last::last_value_udaf(),
             1,
         ),
         (
@@ -2209,7 +2212,7 @@ fn first_last_logical_offset_lowering_preserves_zero_fast_paths_and_routes_posit
             2,
         ),
     ] {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let nav = if is_first {
             MatchNavigation::First {
                 expr: Box::new(a_price()),
@@ -2239,7 +2242,7 @@ fn first_last_logical_offset_lowering_preserves_zero_fast_paths_and_routes_posit
 
     // 3) ALL ROWS MEASURES: offset 0 uses 2-arg UDWF; offset > 0 uses 3-arg UDWF with mask last.
     {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let mut normalizer = define_normalizer(&mut context, &input_schema);
         normalizer.rows_per_match =
             RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
@@ -2274,7 +2277,7 @@ fn first_last_logical_offset_lowering_preserves_zero_fast_paths_and_routes_posit
 #[test]
 fn zero_offset_compound_navigation_preserves_typed_null_default() -> Result<()> {
     let schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
     for clause in [SourceClause::Define { symbol: "A" }, SourceClause::Measures] {
         // PREV(FIRST(NULL, 0), 0, CAST(NULL AS BIGINT)) must return Int64.
@@ -2324,7 +2327,7 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
 
     // 1) PREV(LAST(A.price, 0), 2) in DEFINE A canonicalizes to standard LAG (non-compound).
     {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
             SourceClause::Define { symbol: "A" },
             ExprRole::Scalar,
@@ -2343,7 +2346,7 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
         assert_eq!(
             window.fun,
             WindowFunctionDefinition::WindowUDF(
-                datafusion_functions_window::lead_lag::lag_udwf()
+                datafusion::functions_window::lead_lag::lag_udwf()
             )
         );
     }
@@ -2351,7 +2354,7 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
     // 2) PREV(FIRST(A.price, 1), 0) with no non-null default canonicalizes to FIRST(A.price, 1)
     //    with zero halo offset.
     {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
             SourceClause::Measures,
             ExprRole::Scalar,
@@ -2378,7 +2381,7 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
 
     // 3) NEXT(FIRST(A.price, 1), 0, -1) in DEFINE lowers to causal 7-arg __mr_prev_agg.
     {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
             SourceClause::Define { symbol: "B" },
             ExprRole::Scalar,
@@ -2406,7 +2409,7 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
 
     // 4) ALL ROWS compound PREV(FIRST(A.price, 1), 2, -1) emits 6-arg mr_prev_udwf (mask last).
     {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let mut normalizer = define_normalizer(&mut context, &input_schema);
         normalizer.rows_per_match =
             RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
@@ -2479,7 +2482,7 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
             default: None,
         },
     ] {
-        let mut context = datafusion_common::config::ConfigOptions::default();
+        let mut context = datafusion::common::config::ConfigOptions::default();
         let error = define_normalizer(&mut context, &input_schema)
             .lower_expr(
                 SourceClause::Measures,
@@ -2500,13 +2503,13 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
 
 #[test]
 fn deferred_static_navigation_probes_coercions_for_the_default_type() -> Result<()> {
-    use datafusion_functions::core::expr_fn::coalesce;
-    use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+    use datafusion::functions::core::expr_fn::coalesce;
+    use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
     let schema = DFSchema::try_from(Schema::new(vec![
         Field::new("x", DataType::Int32, true),
         Field::new("y", DataType::Int32, true),
     ]))?;
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
     normalizer.partition_by.clear();
     normalizer.order_by = vec![SortExpr::new(col("x"), true, false)];
@@ -2581,7 +2584,7 @@ fn deferred_prev_keeps_timestamp_coercions_for_the_session_analyzer() -> Result<
         ),
         Field::new("denom", DataType::Int64, true),
     ]))?;
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     context.execution.time_zone = Some("+02:00".parse()?);
     let mut normalizer = define_normalizer(&mut context, &schema);
     normalizer.partition_by.clear();
@@ -2618,7 +2621,7 @@ fn deferred_prev_keeps_timestamp_coercions_for_the_session_analyzer() -> Result<
                 assert_eq!(
                     window.fun,
                     WindowFunctionDefinition::WindowUDF(
-                        datafusion_functions_window::lead_lag::lag_udwf(),
+                        datafusion::functions_window::lead_lag::lag_udwf(),
                     )
                 );
                 Ok(Transformed::yes(window.params.args[0].clone()))
@@ -2634,9 +2637,9 @@ fn deferred_prev_keeps_timestamp_coercions_for_the_session_analyzer() -> Result<
 #[test]
 fn measure_filters_guard_user_work_with_searched_case() -> Result<()> {
     use super::functions::nullable_filtered_arg;
-    use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+    use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
     let schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     for all_rows in [false, true] {
         for symbol_scoped in [false, true] {
             let mut normalizer = define_normalizer(&mut context, &schema);
@@ -2654,7 +2657,7 @@ fn measure_filters_guard_user_work_with_searched_case() -> Result<()> {
             };
             for filter in [
                 (lit(1_i64) / col("ts")).gt(lit(0_i64)),
-                datafusion_functions::math::random()
+                datafusion::functions::math::random()
                     .call(vec![])
                     .gt(lit(0.5_f64)),
                 lit(ScalarValue::Null),
@@ -2710,7 +2713,7 @@ fn all_rows_measure_windows_guard_args_when_materialized() -> Result<()> {
     use crate::planning::logical::utils::materialize_windows;
     use datafusion::logical_expr::LogicalPlanBuilder;
     let schema = test_input_schema();
-    let mut context = datafusion_common::config::ConfigOptions::default();
+    let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
     normalizer.rows_per_match =
         RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
@@ -2721,14 +2724,14 @@ fn all_rows_measure_windows_guard_args_when_materialized() -> Result<()> {
             Operator::Divide,
             source_price_column(),
         ),
-        BoundMatchExpr::InputExpr(datafusion_functions::math::random().call(vec![])),
+        BoundMatchExpr::InputExpr(datafusion::functions::math::random().call(vec![])),
     ] {
         let lowered = normalizer.lower_expr(
             SourceClause::Measures,
             ExprRole::Scalar,
             BoundMatchExpr::Aggregate(MatchAggregateCall {
                 filter: Some(Box::new(BoundMatchExpr::InputExpr(
-                    datafusion_functions::math::random()
+                    datafusion::functions::math::random()
                         .call(vec![])
                         .gt(lit(0.5_f64)),
                 ))),

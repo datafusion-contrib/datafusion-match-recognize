@@ -18,11 +18,11 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use datafusion_common::Result;
-use datafusion_execution::TaskContext;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
-use datafusion_physical_plan::SendableRecordBatchStream;
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::common::Result;
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
 use crate::config::MatchRecognizeConfig;
 use crate::core::{EmptyMatchesMode, RowsPerMatch};
@@ -32,7 +32,7 @@ use crate::execution::metrics::PatternMetrics;
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::stateful_stream::match_aware_stream;
 use crate::execution::stream::{MatchInput, drain_empty_stream};
-use datafusion_physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::Column;
 
 /// Partition-local inputs kept outside the immutable executable program.
 pub(crate) struct ExecutePatternInput {
@@ -64,7 +64,7 @@ impl ExecutePatternInput {
             .and_then(|index| index.checked_mul(1_000_000_000_000))
             .and_then(|offset| offset.checked_add(1))
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::ResourcesExhausted(
+                datafusion::common::DataFusionError::ResourcesExhausted(
                     "MATCH_RECOGNIZE physical partition exceeds match-number range"
                         .into(),
                 )

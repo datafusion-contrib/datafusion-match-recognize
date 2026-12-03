@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use crate::core::AbsoluteRow;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 use super::direct_payload::{DirectRouteCounters, DirectRow};
 use super::ir::LaneScanProgram;
@@ -135,7 +135,7 @@ pub(crate) fn resume_candidate_scan<'a, 'ctx>(
         .lane_scan_state()
         .is_none_or(|state| !state.is_for(program))
     {
-        return datafusion_common::internal_err!(
+        return datafusion::common::internal_err!(
             "MATCH_RECOGNIZE lane continuation changed executable identity"
         );
     }
@@ -703,7 +703,7 @@ impl MatchAwareLaneEffects<'_, '_, '_, '_> {
                             ExecutableIncrementalEvaluator::Direct { predicate, .. },
                         ) => predicate,
                         _ => {
-                            return datafusion_common::internal_err!(
+                            return datafusion::common::internal_err!(
                                 "MATCH_RECOGNIZE lane evaluation requires a static or direct evaluator"
                             );
                         }
@@ -748,7 +748,7 @@ impl MatchAwareLaneEffects<'_, '_, '_, '_> {
                 TransitionDecision::AcceptFinal => {}
                 TransitionDecision::Reject => return Ok(false),
                 TransitionDecision::CheckHistory => {
-                    return datafusion_common::internal_err!(
+                    return datafusion::common::internal_err!(
                         "MATCH_RECOGNIZE lane evaluator cannot request Deferred evaluation"
                     );
                 }
@@ -822,9 +822,9 @@ fn staged_successor_still_demands_a_fallible_define() {
     };
     use crate::execution::storage::collection::BatchCollection;
     use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch};
+    use datafusion::logical_expr::lit;
+    use datafusion::physical_expr::expressions::Literal;
     use datafusion::scalar::ScalarValue;
-    use datafusion_expr::lit;
-    use datafusion_physical_expr::expressions::Literal;
 
     let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
         Pattern::Symbol(Symbol::Named("A".into())),

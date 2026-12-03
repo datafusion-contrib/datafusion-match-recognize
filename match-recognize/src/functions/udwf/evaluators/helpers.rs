@@ -20,7 +20,9 @@
 
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, UInt64Array, make_array};
 use datafusion::arrow::compute::take as arrow_take;
-use datafusion_common::{Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err};
+use datafusion::common::{
+    Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err,
+};
 
 use crate::execution::storage::{contains_run_end_encoded, retype_gather_data};
 
@@ -99,7 +101,7 @@ mod tests {
     use datafusion::arrow::array::{Array, ArrayRef, StructArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_common::ScalarValue;
+    use datafusion::common::ScalarValue;
 
     use super::{contains_dictionary, gather_array_by_indices, gather_with_default};
     use crate::functions::navigation_common::{
@@ -108,7 +110,7 @@ mod tests {
     };
 
     #[test]
-    fn navigation_results_match_declared_run_field() -> datafusion_common::Result<()> {
+    fn navigation_results_match_declared_run_field() -> datafusion::common::Result<()> {
         let data = custom_run_array(false);
         let input = Arc::new(Field::new("input", data.data_type().clone(), false));
         let field = navigation_return_field(NavigationKind::First, &[input], "result");

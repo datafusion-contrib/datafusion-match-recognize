@@ -279,7 +279,7 @@ mod analysis_tests {
     fn test_window(value: Expr) -> WindowFunction {
         WindowFunction::new(
             WindowFunctionDefinition::AggregateUDF(
-                datafusion_functions_aggregate::sum::sum_udaf(),
+                datafusion::functions_aggregate::sum::sum_udaf(),
             ),
             vec![value],
         )

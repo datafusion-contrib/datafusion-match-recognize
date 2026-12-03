@@ -18,7 +18,7 @@ use super::StaticClassification;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::nfa::RequiredAnchor;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::Result;
+use datafusion::common::Result;
 use datafusion_hash_grouped_order::PartitionMaskExtractor;
 use std::sync::Arc;
 

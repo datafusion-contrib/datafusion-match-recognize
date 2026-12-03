@@ -23,9 +23,9 @@ use crate::execution::matching::{ExecutableOutputPlan, OutputPartitionBindings};
 use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::array::{Array, BooleanArray, Int32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Metadata};
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::Column;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::Column;
 
 fn test_case(
     projection: Vec<usize>,

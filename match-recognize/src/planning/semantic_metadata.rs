@@ -346,7 +346,7 @@ mod tests {
         let x_desc = SortExpr::new(col("x"), false, true);
 
         let make_first_agg = |arg: Expr, order_by: Vec<SortExpr>| AggregateFunction {
-            func: datafusion_functions_aggregate::first_last::first_value_udaf(),
+            func: datafusion::functions_aggregate::first_last::first_value_udaf(),
             params: AggregateFunctionParams {
                 args: vec![arg],
                 distinct: false,
@@ -358,7 +358,7 @@ mod tests {
         let make_first_window = |arg: Expr, order_by: Vec<SortExpr>| {
             let mut window = WindowFunction::new(
                 WindowFunctionDefinition::AggregateUDF(
-                    datafusion_functions_aggregate::first_last::first_value_udaf(),
+                    datafusion::functions_aggregate::first_last::first_value_udaf(),
                 ),
                 vec![arg],
             );

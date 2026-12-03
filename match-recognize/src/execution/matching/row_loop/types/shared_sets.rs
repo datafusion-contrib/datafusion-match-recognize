@@ -18,10 +18,10 @@ use crate::core::{
     PositionHistoryError, PositionOffset,
 };
 use datafusion::arrow::array::ArrayRef;
+use datafusion::common::{DataFusionError, Result, ScalarValue, hash_utils::RandomState};
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_plan::Accumulator;
-use datafusion_common::{DataFusionError, Result, ScalarValue, hash_utils::RandomState};
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
 use parking_lot::Mutex;
 use std::hash::{BuildHasher, Hash};
 use std::mem::{size_of, size_of_val};
@@ -461,7 +461,7 @@ impl<H: AggregateHistory> HistoryTable<H> {
             .iter()
             .any(|entry| !entry.history.entries().is_empty())
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "nonempty history used as executable template"
             );
         }
@@ -803,18 +803,18 @@ mod tests {
     use crate::execution::matching::row_loop::state::WorkGovernor;
     use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::logical_expr::Accumulator;
-    use datafusion::scalar::ScalarValue;
-    use datafusion_common::{DataFusionError, Result};
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::{DataFusionError, Result};
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
     };
-    use datafusion_expr::{Volatility, create_udaf};
-    use datafusion_physical_expr::PhysicalExpr;
-    use datafusion_physical_expr::aggregate::{
+    use datafusion::logical_expr::Accumulator;
+    use datafusion::logical_expr::{Volatility, create_udaf};
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::aggregate::{
         AggregateExprBuilder, AggregateFunctionExpr,
     };
-    use datafusion_physical_expr::expressions::Literal;
+    use datafusion::physical_expr::expressions::Literal;
+    use datafusion::scalar::ScalarValue;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::{
         mem::{size_of, size_of_val},
@@ -897,7 +897,7 @@ mod tests {
             self.probe.state_calls.fetch_add(1, Ordering::SeqCst);
             let value = std::mem::take(&mut self.value);
             if matches!(self.probe.failure, CloneFailure::State) {
-                return datafusion_common::internal_err!("state failed after consuming");
+                return datafusion::common::internal_err!("state failed after consuming");
             }
             Ok((0..self.probe.state_fields)
                 .map(|index| {
@@ -916,7 +916,7 @@ mod tests {
             let call = self.probe.merge_calls.fetch_add(1, Ordering::SeqCst) + 1;
             if matches!(self.probe.failure, CloneFailure::Merge(failure) if call == failure)
             {
-                return datafusion_common::internal_err!("merge {call} failed");
+                return datafusion::common::internal_err!("merge {call} failed");
             }
             self.payload.resize(self.probe.restored_bytes, 0);
             self.update_batch(&states[..1])
@@ -956,7 +956,7 @@ mod tests {
                 let call = factory_probe.create_calls.fetch_add(1, Ordering::SeqCst) + 1;
                 if matches!(factory_probe.failure, CloneFailure::Create(failure) if call == failure)
                 {
-                    return datafusion_common::internal_err!("create {call} failed");
+                    return datafusion::common::internal_err!("create {call} failed");
                 }
                 Ok(consuming_accumulator(&factory_probe, 0))
             }),

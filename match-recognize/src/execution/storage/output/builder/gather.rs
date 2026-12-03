@@ -28,7 +28,7 @@ use datafusion::arrow::datatypes::{
     TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
     TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
-use datafusion_common::ScalarValue;
+use datafusion::common::ScalarValue;
 pub(crate) use datafusion_hash_grouped_order::gather::{
     canonical_interleave_type, contains_run_end_encoded, retype_gather_data,
 };
@@ -1113,7 +1113,7 @@ mod tests {
         use crate::core::{EmptyMatchesMode, RowsPerMatch};
         use datafusion::arrow::array::{AsArray, BooleanArray, Int32Array};
         use datafusion::arrow::datatypes::{Int32Type, Int64Type};
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 
@@ -1251,7 +1251,7 @@ mod dictionary_tests {
         DictionaryArray, Int8Array, StringViewArray, StructArray,
     };
     use datafusion::arrow::datatypes::Field;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

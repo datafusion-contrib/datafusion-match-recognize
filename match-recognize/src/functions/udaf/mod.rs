@@ -32,10 +32,10 @@ pub(crate) mod navigation;
 
 /// Return DataFusion's native `first_value` aggregate used for zero-offset match-level `FIRST`.
 #[cfg(test)]
-pub use datafusion_functions_aggregate::first_last::first_value_udaf as mr_first_udaf;
+pub use datafusion::functions_aggregate::first_last::first_value_udaf as mr_first_udaf;
 /// Return DataFusion's native `last_value` aggregate used for zero-offset match-level `LAST`.
 #[cfg(test)]
-pub use datafusion_functions_aggregate::first_last::last_value_udaf as mr_last_udaf;
+pub use datafusion::functions_aggregate::first_last::last_value_udaf as mr_last_udaf;
 
 fn new_navigation_udaf(kind: NavigationKind) -> Arc<AggregateUDF> {
     Arc::new(AggregateUDF::from(NavigationAgg::new(kind)))

@@ -15,10 +15,10 @@
 
 use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::common::utils::memory::get_record_batch_memory_size;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::physical_expr::aggregate::{AggregateExprBuilder, LoweredAggregate};
 use datafusion::physical_expr::expressions::Column;
-use datafusion_common::utils::memory::get_record_batch_memory_size;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion_physical_expr::aggregate::{AggregateExprBuilder, LoweredAggregate};
 
 use crate::execution::deferred::DeferredSchemaColumnPlan;
 use crate::execution::deferred::compiler::DeferredPredicateProgram;

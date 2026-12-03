@@ -25,9 +25,9 @@ use crate::execution::matching::partition_scan::PartitionScan;
 use crate::execution::metrics::PatternMetrics;
 use crate::execution::storage::PendingOutput;
 use crate::execution::stream::PhysicalInput;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_physical_plan::SendableRecordBatchStream;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::physical_plan::SendableRecordBatchStream;
 use futures::channel::mpsc::UnboundedSender;
 use parking_lot::Mutex;
 use std::num::NonZeroUsize;
@@ -44,12 +44,12 @@ use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::array::{BooleanArray, Int32Array, UInt32Array};
 use datafusion::arrow::datatypes::{Int64Type, SchemaRef, UInt32Type};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::DataFusionError;
-use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion_execution::runtime_env::RuntimeEnvBuilder;
-use datafusion_physical_expr::expressions::Column;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::common::DataFusionError;
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -164,7 +164,7 @@ impl TestHarness {
         let automaton =
             Arc::new(CompiledAutomaton::compile(&normalized_pattern, &names).unwrap());
         let metrics_set =
-            datafusion_physical_plan::metrics::ExecutionPlanMetricsSet::new();
+            datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
         let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
         let output_spec = MatchRecognizeOutputSpec::new(
             vec![0],

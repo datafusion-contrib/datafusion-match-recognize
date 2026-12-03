@@ -22,8 +22,8 @@ use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::array::{Array, ArrayRef, AsArray, make_comparator};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::ops::Range;
 
 #[inline]

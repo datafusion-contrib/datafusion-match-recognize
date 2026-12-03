@@ -19,9 +19,9 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, make_comparator};
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use crate::execution::matching::{
     PartitionKey, PartitionKeyRows, PartitionKeySchema, shared_empty_partition_key,
@@ -85,7 +85,7 @@ impl HeadPartitions {
         self.open_key
             .as_ref()
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE open partition has no input representative"
                 )
             })?
@@ -263,7 +263,7 @@ impl PartitionedBuffer {
         use crate::execution::common::scheduling::SliceControl;
         use crate::execution::common::work::WorkGovernor;
         use crate::execution::storage::history_buffer::SharedHistoryBuffer;
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             MemoryConsumer, MemoryPool, UnboundedMemoryPool,
         };
         if batch.num_rows() == 0 {
@@ -339,7 +339,7 @@ impl PartitionedBuffer {
         slice: &crate::execution::common::scheduling::SliceControl,
         is_aborted: impl Fn() -> bool,
     ) -> Result<Option<RawPhysicalHead>> {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             MemoryConsumer, MemoryPool, UnboundedMemoryPool,
         };
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
@@ -388,7 +388,7 @@ impl HeadSegment {
     ) -> Result<Option<PartitionKey>> {
         match self.fresh_index {
             None => previous.cloned().map(Some).ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE continued segment has no open logical key"
                 )
             }),

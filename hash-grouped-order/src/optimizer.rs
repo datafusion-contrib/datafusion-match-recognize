@@ -37,18 +37,18 @@
 use std::fmt::Debug;
 use std::sync::Arc;
 
+use datafusion::common::Result;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::Transformed;
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_optimizer::PhysicalOptimizerRule;
-use datafusion_common::Result;
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::Transformed;
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr_common::physical_expr::is_volatile;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
-use datafusion_physical_plan::execution_plan::replace_children_if_necessary;
-use datafusion_physical_plan::sorts::sort::SortExec;
-use datafusion_physical_plan::union::UnionExec;
-use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
-use datafusion_physical_plan::{
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::union::UnionExec;
+use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+use datafusion::physical_plan::{
     ChildSatisfactionOptions, ChildrenPropertiesMode, ExecutionPlan,
     ExecutionPlanProperties, LimitBehavior, ReplaceChildrenOptions,
 };
@@ -263,7 +263,7 @@ impl HashGroupedOrderRule {
         }
         if !consumer.partition_zeros_normalized() {
             for key in &partition_by {
-                if datafusion_common::float_semantics::has_float_leaf(
+                if datafusion::common::float_semantics::has_float_leaf(
                     &key.data_type(&sort_input.schema())?,
                 ) {
                     return Ok(Transformed::no(node));
@@ -375,21 +375,21 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::{ArrayRef, Int32Array};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_plan::streaming::StreamingTableExec;
+    use datafusion::physical_plan::test::TestPartitionStream;
     use datafusion::prelude::SessionContext;
-    use datafusion_physical_plan::streaming::StreamingTableExec;
-    use datafusion_physical_plan::test::TestPartitionStream;
 
     #[test]
     fn unordered_rewrite_respects_observed_ordering() -> Result<()> {
-        use datafusion_physical_expr::expressions::Column;
-        use datafusion_physical_expr_common::sort_expr::LexOrdering;
-        use datafusion_physical_plan::aggregates::{
+        use datafusion::physical_expr::expressions::Column;
+        use datafusion::physical_expr_common::sort_expr::LexOrdering;
+        use datafusion::physical_plan::aggregates::{
             AggregateExec, AggregateMode, PhysicalGroupBy,
         };
-        use datafusion_physical_plan::buffer::BufferExec;
-        use datafusion_physical_plan::coalesce_partitions::CoalescePartitionsExec;
-        use datafusion_physical_plan::limit::GlobalLimitExec;
-        use datafusion_physical_plan::projection::ProjectionExec;
+        use datafusion::physical_plan::buffer::BufferExec;
+        use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+        use datafusion::physical_plan::limit::GlobalLimitExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
 
         #[derive(Debug)]
         struct UnorderedConsumer;

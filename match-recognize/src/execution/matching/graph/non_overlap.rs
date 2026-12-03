@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::nfa::{AutomatonStateId, CompiledAutomaton};
 use crate::planning::SymbolRelationships;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 use super::fallible_vec::{filled, reserved};
 

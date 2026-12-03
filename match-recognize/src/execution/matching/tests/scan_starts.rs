@@ -91,10 +91,10 @@ fn candidate_start_guard_skips_impossibilities_without_replacing_residual_predic
     let compiled = compile_single_a_pattern();
     let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
     let predicate: Arc<dyn PhysicalExpr> =
-        Arc::new(datafusion_physical_expr::expressions::BinaryExpr::new(
-            Arc::new(datafusion_physical_expr::expressions::Column::new("id", 0)),
+        Arc::new(datafusion::physical_expr::expressions::BinaryExpr::new(
+            Arc::new(datafusion::physical_expr::expressions::Column::new("id", 0)),
             datafusion::logical_expr::Operator::Gt,
-            Arc::new(datafusion_physical_expr::expressions::Literal::new(
+            Arc::new(datafusion::physical_expr::expressions::Literal::new(
                 datafusion::scalar::ScalarValue::UInt32(Some(30)),
             )),
         ));
@@ -304,7 +304,7 @@ fn fourth_row_rejection_is_left_to_the_matcher() {
         .next(0, &view, plan, &mut |_| {
             reads += 1;
             if reads == 1 {
-                return datafusion_common::exec_err!("cancel start guard");
+                return datafusion::common::exec_err!("cancel start guard");
             }
             Ok(())
         })

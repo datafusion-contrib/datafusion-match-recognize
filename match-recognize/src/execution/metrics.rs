@@ -21,8 +21,8 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use datafusion_common::human_readable_duration;
-use datafusion_physical_plan::metrics::{
+use datafusion::common::human_readable_duration;
+use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, CustomMetricValue, ExecutionPlanMetricsSet, MetricBuilder,
     MetricCategory, MetricValue,
 };

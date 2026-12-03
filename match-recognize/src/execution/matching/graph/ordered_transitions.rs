@@ -16,7 +16,7 @@
 use std::ops::Range;
 
 use crate::core::SymbolId;
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 use crate::execution::matching::graph::fallible_vec::reserved;
 use crate::nfa::{AutomatonStateId, CompiledAutomaton};

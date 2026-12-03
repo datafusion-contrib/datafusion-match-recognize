@@ -20,16 +20,16 @@ use crate::core::AggregateValue;
 use crate::execution::test_support::test_automaton_state_id;
 use datafusion::arrow::array::{ArrayRef, Int64Array};
 use datafusion::arrow::datatypes::DataType;
-use datafusion::logical_expr::Accumulator;
-use datafusion::scalar::ScalarValue;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::{
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
 };
-use datafusion_expr::{Volatility, create_udaf};
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
-use datafusion_physical_expr::expressions::Literal;
+use datafusion::logical_expr::Accumulator;
+use datafusion::logical_expr::{Volatility, create_udaf};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::aggregate::{AggregateExprBuilder, AggregateFunctionExpr};
+use datafusion::physical_expr::expressions::Literal;
+use datafusion::scalar::ScalarValue;
 use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

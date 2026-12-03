@@ -30,10 +30,10 @@ use crate::execution::matching::row_loop::lane_scan::path::LanePathPosition;
 use crate::nfa::CompactPathShape;
 use crate::nfa::CompactPrefixSuffixInfo;
 use crate::nfa::CompiledAutomaton;
-use datafusion_common::DataFusionError;
-use datafusion_common::Result;
-use datafusion_common::internal_err;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::DataFusionError;
+use datafusion::common::Result;
+use datafusion::common::internal_err;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 /// Exact equality of the path facts read by deferred predicates.
 ///
@@ -736,7 +736,7 @@ impl SelectedSteps {
                 .lane
                 .as_mut()
                 .ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "selected Lane lost its cursor"
                     )
                 })?
@@ -771,7 +771,7 @@ impl SelectedSteps {
                     .try_next()?,
             }
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "selected path ended before its declared length"
                 )
             })?;

@@ -592,9 +592,9 @@ fn lane_checkpoint_cancellation_releases_owned_resources_without_fallback() {
 
 #[test]
 fn lane_direct_predicate_failure_matches_generic_without_publication() {
+    use datafusion::logical_expr::{Operator, lit};
     use datafusion::physical_expr::PhysicalExpr;
-    use datafusion_expr::{Operator, lit};
-    use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
+    use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
     let runtime_a = SymbolId::try_new(1, 3).unwrap();
     let runtime_b = SymbolId::try_new(2, 3).unwrap();
     let max_duration =
@@ -708,7 +708,7 @@ fn lane_direct_predicate_failure_matches_generic_without_publication() {
                 continue;
             };
             assert!(
-                matches!(error, datafusion_common::DataFusionError::Context(_, _)),
+                matches!(error, datafusion::common::DataFusionError::Context(_, _)),
                 "{error}"
             );
             assert!(

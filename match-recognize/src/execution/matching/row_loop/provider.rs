@@ -27,10 +27,10 @@ use crate::execution::storage::collection::BatchCollection;
 use crate::planning::AccumulatorInputMode;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_physical_expr::expressions::{Column, Literal};
 
 /// Values needed to update accumulators for one transition.
 pub(crate) enum ValueProvider<'a> {
@@ -252,9 +252,9 @@ mod tests {
     use datafusion::arrow::array::{ArrayRef, Int64Array, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_expr::expressions::{Column, Literal};
     use datafusion::physical_plan::PhysicalExpr;
     use datafusion::scalar::ScalarValue;
-    use datafusion_physical_expr::expressions::{Column, Literal};
     use std::sync::Arc;
 
     #[test]
@@ -337,6 +337,7 @@ mod tests {
         use crate::execution::matching::ResolvedInputColumn;
         use crate::execution::matching::program::contracts::AggregateProgram;
         use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
+        use datafusion::common::DFSchema;
         use datafusion::functions_aggregate::count::count_udaf;
         use datafusion::logical_expr::expr::{
             AggregateFunction, AggregateFunctionParams,
@@ -345,9 +346,8 @@ mod tests {
             ColumnarValue, Volatility, col, create_udf,
             physical_planning_context::PhysicalPlanningContext,
         };
-        use datafusion_common::DFSchema;
-        use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-        use datafusion_physical_expr::{
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_expr::{
             create_physical_expr, execution_props::ExecutionProps,
         };
         use std::sync::atomic::{AtomicI64, Ordering};

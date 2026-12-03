@@ -367,7 +367,7 @@ fn handle_comparison(
         } else if !is_literal_or_column_cast_chain(&side) && ctx.can_prepare(&side) {
             let name =
                 ctx.get_or_create_extraction(&side, ExtractionKind::Scalar, symbol);
-            Expr::Column(datafusion_common::Column::from_name(name))
+            Expr::Column(datafusion::common::Column::from_name(name))
         } else {
             side
         }
@@ -414,7 +414,7 @@ fn handle_boolean_chain(
             } else {
                 let column =
                     ctx.get_or_create_extraction(&prefix, kind.extraction_kind(), symbol);
-                Expr::Column(datafusion_common::Column::from_name(column))
+                Expr::Column(datafusion::common::Column::from_name(column))
             };
             result_children.push(guard);
         }
@@ -500,7 +500,7 @@ mod rewrite_tests {
             vec![(Box::new(col("flag")), Box::new(lit(ScalarValue::Null)))],
             None,
         ));
-        let null_coalesce = datafusion_functions::core::coalesce()
+        let null_coalesce = datafusion::functions::core::coalesce()
             .call(vec![lit(ScalarValue::Null), lit(ScalarValue::Null)]);
         let candidate = col(managed_aggregate_col_name(0)).gt_eq(lit(2_i64));
 

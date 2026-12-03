@@ -33,8 +33,8 @@ use datafusion::arrow::datatypes::{
 };
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::row::{RowConverter, SortField};
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use super::ScratchReservation;
 use super::byte_view::gather_byte_views;

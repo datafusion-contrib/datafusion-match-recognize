@@ -22,8 +22,8 @@ use datafusion::arrow::datatypes::{DataType, TimeUnit};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::logical_expr::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{Expr, Operator};
-use datafusion_expr::binary::BinaryTypeCoercer;
 
 pub fn validate_decimal_scalar_value(value: &ScalarValue) -> Result<(), ArrowError> {
     match value {
@@ -504,13 +504,13 @@ impl Compiler<'_> {
             }
             Expr::TryCast(_) => return Err(UnsupportedCast),
             Expr::ScalarFunction(func)
-                if func.func == datafusion_functions::core::coalesce()
+                if func.func == datafusion::functions::core::coalesce()
                     && func.args.len() == 2 =>
             {
                 self.lower_coalesce(&func.args[0], &func.args[1])?
             }
             Expr::ScalarFunction(func)
-                if func.func == datafusion_functions::math::abs()
+                if func.func == datafusion::functions::math::abs()
                     && func.args.len() == 1 =>
             {
                 let (input, ty, slots, work, literal) = self.lower(&func.args[0])?;

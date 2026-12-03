@@ -17,7 +17,7 @@
 
 use crate::execution::matching::path::PathNodeIndex;
 use crate::nfa::{AnchorEnvironment, AutomatonStateId};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 pub(crate) use crate::execution::common::work::WorkGovernor;
 pub(crate) use crate::execution::matching::selection::{AcceptingCandidate, BestMatch};
@@ -184,12 +184,12 @@ impl TransitionFrame {
         current: ActiveContainerGeneration,
     ) -> Result<()> {
         if self.active_generation.get() == 0 {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE transition frame has an unbound active generation"
             );
         }
         if self.active_generation != current {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE transition frame generation {:?} does not match active container {:?}",
                 self.active_generation,
                 current
@@ -200,7 +200,7 @@ impl TransitionFrame {
 
     pub(crate) fn validate_define_cache_generation(&self, current: u32) -> Result<()> {
         if self.symbols.define_cache_generation != current {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE transition frame cache generation {} does not match prepared cache generation {current}",
                 self.symbols.define_cache_generation
             );
@@ -266,17 +266,17 @@ impl ResumeFrame {
         active_generation: ActiveContainerGeneration,
     ) -> Result<()> {
         if define_cache_generation == 0 {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot publish transitions with an unbound cache generation"
             );
         }
         if active_generation.get() == 0 {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot begin transitions with an unbound active generation"
             );
         }
         if !matches!(self, Self::StartRow) {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot begin transitions from resume phase {}",
                 self.name()
             );
@@ -294,7 +294,7 @@ impl ResumeFrame {
 
     pub(crate) fn finish_row(&mut self) -> Result<()> {
         if !matches!(self, Self::Transitions(_)) {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot finish a row from resume phase {}",
                 self.name()
             );
@@ -323,12 +323,12 @@ impl TransitionLoopState {
             return Ok(());
         };
         if generation == 0 {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE epsilon scratch source has an unbound generation"
             );
         }
         if generation != current {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE epsilon scratch generation {generation} does not match current generation {current}"
             );
         }
@@ -390,7 +390,7 @@ impl TransitionLoopState {
                 Ok(())
             }
             Some(bound) if bound == expected => Ok(()),
-            Some(bound) => datafusion_common::internal_err!(
+            Some(bound) => datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE active cursor identity mismatch: bound {:?}, current {:?}",
                 bound,
                 expected
@@ -430,7 +430,7 @@ impl TransitionLoopState {
                 Ok(())
             }
             Some(cached) if cached == value => Ok(()),
-            Some(cached) => datafusion_common::internal_err!(
+            Some(cached) => datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE active match-sequence cache conflict for {:?}: cached value {}, new value {}",
                 cursor.identity,
                 cached,

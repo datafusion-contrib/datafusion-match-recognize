@@ -21,9 +21,9 @@ use std::mem::size_of;
 
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::scalar::ScalarValue;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
 use hashbrown::{Equivalent, HashTable};
 
 use crate::config::{
@@ -480,11 +480,11 @@ impl SingleRowArrayArena {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::scalar::ScalarValue;
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
+    use datafusion::scalar::ScalarValue;
 
     use super::{ArrayRef, SingleRowArrayArena, SingleRowArrayArenaPolicy};
 

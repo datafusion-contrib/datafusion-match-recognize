@@ -33,8 +33,8 @@ use crate::core::{
     Pattern, RowsPerMatch, StaticPredicateKind, Symbol, SymbolEvalMode,
 };
 use crate::planning::logical::{ExtractionKind, StaticExtractionInput};
+use datafusion::physical_expr::expressions::Column;
 use datafusion::prelude::SessionContext;
-use datafusion_physical_expr::expressions::Column;
 
 fn logical_extension(node: MatchRecognize) -> LogicalPlan {
     LogicalPlan::Extension(Extension {
@@ -220,7 +220,7 @@ async fn semantic_fields_lower_to_structured_physical_contract() -> Result<()> {
                     .columns()
                     .iter()
                     .map(|column| {
-                        datafusion_common::ScalarValue::try_from_array(column, row)
+                        datafusion::common::ScalarValue::try_from_array(column, row)
                     })
                     .collect::<Result<Vec<_>>>()
             })
@@ -232,9 +232,9 @@ async fn semantic_fields_lower_to_structured_physical_contract() -> Result<()> {
     let expected =
         [(1, false), (-2, true), (3, false), (4, false)].map(|(value, is_b)| {
             vec![
-                datafusion_common::ScalarValue::Int64(Some(value)),
-                datafusion_common::ScalarValue::Int64(Some(1)),
-                datafusion_common::ScalarValue::Boolean(Some(is_b)),
+                datafusion::common::ScalarValue::Int64(Some(value)),
+                datafusion::common::ScalarValue::Int64(Some(1)),
+                datafusion::common::ScalarValue::Boolean(Some(is_b)),
             ]
         });
     assert_eq!(rows, expected);
@@ -416,11 +416,11 @@ fn match_window_expr(
     filter: Option<Expr>,
     alias: &str,
 ) -> Expr {
+    use datafusion::common::ScalarValue;
     use datafusion::logical_expr::{
         WindowFrame, WindowFrameUnits,
         expr::{WindowFunction, WindowFunctionParams},
     };
-    use datafusion_common::ScalarValue;
 
     Expr::WindowFunction(Box::new(WindowFunction {
         fun,
@@ -467,7 +467,7 @@ fn assert_int64_columns(
 
 #[tokio::test]
 async fn stacked_windows_preserve_column_reordering_projection() -> Result<()> {
-    use datafusion_functions_aggregate::sum::sum_udaf;
+    use datafusion::functions_aggregate::sum::sum_udaf;
 
     let matcher = single_symbol_window_matcher(
         &[&[1, 10, 20]],
@@ -536,9 +536,9 @@ async fn navigation_windows_preserve_subsetting_projection_under_outer_window()
 -> Result<()> {
     use crate::core::MIN_VALID_MATCH_SEQUENCE_NUMBER;
     use crate::functions::udwf::mr_prev_udwf;
+    use datafusion::common::ScalarValue;
+    use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion::prelude::SessionConfig;
-    use datafusion_common::ScalarValue;
-    use datafusion_functions_aggregate::sum::sum_udaf;
 
     let matcher = single_symbol_window_matcher(
         &[&[1, 10, 20], &[2, 30, 40]],
@@ -619,8 +619,8 @@ async fn navigation_windows_preserve_subsetting_projection_under_outer_window()
 async fn navigation_windows_preserve_reordering_projection() -> Result<()> {
     use crate::core::MIN_VALID_MATCH_SEQUENCE_NUMBER;
     use crate::functions::udwf::mr_prev_udwf;
+    use datafusion::common::ScalarValue;
     use datafusion::prelude::SessionConfig;
-    use datafusion_common::ScalarValue;
 
     let matcher = single_symbol_window_matcher(
         &[&[1, 10, 20], &[2, 30, 40]],
@@ -694,7 +694,7 @@ async fn navigation_window_retains_unmasked_prev_under_programmatic_with_unmatch
 -> Result<()> {
     use crate::core::MIN_VALID_MATCH_SEQUENCE_NUMBER;
     use crate::functions::udwf::mr_prev_udwf;
-    use datafusion_common::ScalarValue;
+    use datafusion::common::ScalarValue;
 
     let matcher = single_symbol_window_matcher(
         &[&[1, 10], &[2, 20]],
@@ -748,7 +748,7 @@ async fn navigation_windows_retain_unfiltered_aggregates_and_edges_with_prev_buf
 -> Result<()> {
     use crate::core::MIN_VALID_MATCH_SEQUENCE_NUMBER;
     use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
-    use datafusion_functions_aggregate::sum::sum_udaf;
+    use datafusion::functions_aggregate::sum::sum_udaf;
 
     let matcher = single_symbol_window_matcher(
         &[&[1, 100], &[2, 20]],
@@ -810,7 +810,7 @@ async fn navigation_windows_retain_unmasked_shift_under_programmatic_show_empty(
     };
     use crate::functions::udwf::{mr_next_udwf, mr_prev_udwf};
     use datafusion::arrow::array::Int64Array;
-    use datafusion_common::ScalarValue;
+    use datafusion::common::ScalarValue;
 
     let pattern = Pattern::Repetition(
         Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
@@ -907,16 +907,16 @@ async fn statistical_absence_pruning_preserves_fallible_and_volatile_match_aware
 -> Result<()> {
     use crate::core::NormalizedPattern;
     use datafusion::arrow::array::{BooleanArray, Int64Array, StringArray};
+    use datafusion::common::stats::{ColumnStatistics, Precision};
+    use datafusion::common::{ScalarValue, Statistics};
     use datafusion::execution::SessionStateBuilder;
     use datafusion::logical_expr::{
         ColumnarValue, Operator, Volatility, binary_expr, create_udf,
     };
-    use datafusion::prelude::SessionConfig;
-    use datafusion_common::stats::{ColumnStatistics, Precision};
-    use datafusion_common::{ScalarValue, Statistics};
-    use datafusion_physical_plan::operator_statistics::{
+    use datafusion::physical_plan::operator_statistics::{
         ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
     };
+    use datafusion::prelude::SessionConfig;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Exact source statistics prove static symbol B (`x > 100`) cannot match
@@ -1202,9 +1202,9 @@ async fn physical_fallback_match_number_predicate_rejects_halo_and_preserves_glo
         plan_match_recognize_node_from_source_with_capabilities,
     };
     use datafusion::arrow::array::Int64Array;
+    use datafusion::common::{Column as LogicalColumn, ScalarValue};
     use datafusion::logical_expr::Operator;
     use datafusion::prelude::SessionConfig;
-    use datafusion_common::{Column as LogicalColumn, ScalarValue};
 
     let mut config = SessionConfig::new().with_target_partitions(4);
     let mut mr_cfg = MatchRecognizeConfig::default();
@@ -1586,16 +1586,16 @@ async fn private_groups_rejects_selected_summaries_and_shadowed_partition_keys()
     use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::arrow::datatypes::{Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::stats::{ColumnStatistics, Precision};
+    use datafusion::common::{Column as LogicalColumn, ScalarValue, Statistics};
     use datafusion::datasource::MemTable;
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::logical_expr::expr::AggregateFunction;
-    use datafusion::prelude::SessionConfig;
-    use datafusion_common::stats::{ColumnStatistics, Precision};
-    use datafusion_common::{Column as LogicalColumn, ScalarValue, Statistics};
-    use datafusion_functions_aggregate::count::count_udaf;
-    use datafusion_physical_plan::operator_statistics::{
+    use datafusion::physical_plan::operator_statistics::{
         ClosureStatisticsProvider, StatisticsRegistry, StatisticsResult,
     };
+    use datafusion::prelude::SessionConfig;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
@@ -1872,7 +1872,7 @@ fn running_window_wrap_cow_borrows_when_no_match_window_present() -> Result<()> 
     )?;
     let sum_a = match_window_expr(
         WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::sum::sum_udaf(),
+            datafusion::functions_aggregate::sum::sum_udaf(),
         ),
         vec![col("a")],
         WindowFrameBound::CurrentRow,
@@ -1890,12 +1890,12 @@ fn running_window_wrap_cow_borrows_when_no_match_window_present() -> Result<()> 
 
 #[tokio::test]
 async fn grouped_selected_summaries_over_nested_materialized_ctes() -> Result<()> {
+    use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion::logical_expr::{
         MaterializedCte, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan,
         expr::AggregateFunction,
     };
     use datafusion::prelude::SessionConfig;
-    use datafusion_functions_aggregate::sum::sum_udaf;
 
     let scan = |id, name, schema| {
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(MaterializedCteScan::new(

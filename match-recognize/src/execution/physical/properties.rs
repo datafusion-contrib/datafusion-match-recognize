@@ -18,26 +18,26 @@ use std::sync::Arc;
 
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion_common::{Result, exec_err};
-use datafusion_physical_expr::equivalence::{EquivalenceGroup, ProjectionMapping};
-use datafusion_physical_expr::expressions::{Column, col};
-use datafusion_physical_expr::{EquivalenceProperties, PhysicalExpr};
-use datafusion_physical_expr_common::physical_expr::is_volatile;
-use datafusion_physical_expr_common::sort_expr::{
+use datafusion::common::{Result, exec_err};
+use datafusion::physical_expr::equivalence::{EquivalenceGroup, ProjectionMapping};
+use datafusion::physical_expr::expressions::{Column, col};
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_expr_common::sort_expr::{
     LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
     PhysicalSortRequirement,
 };
-use datafusion_physical_plan::execution_plan::{
+use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, PlanProperties,
 };
-use datafusion_physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 
 use crate::core::{
     EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeOutputSpec, RowsPerMatch,
 };
 use crate::execution::matching::PartitionPassthrough;
 use crate::execution::physical::exec::PartitionRetention;
-use datafusion_physical_plan::windows::get_ordered_partition_by_indices;
+use datafusion::physical_plan::windows::get_ordered_partition_by_indices;
 
 /// Retain a complete satisfied partition ordering, including computed keys.
 pub(super) fn ordered_partition_by_indices(
@@ -532,16 +532,16 @@ mod tests {
     use super::*;
     use datafusion::arrow::compute::SortOptions;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::ScalarValue;
     use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::{
+        RangePartitioning, SplitPoint,
+        expressions::{BinaryExpr, Column},
+    };
     use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::sorts::sort::SortExec;
-    use datafusion_common::ScalarValue;
-    use datafusion_physical_expr::{
-        RangePartitioning, SplitPoint,
-        expressions::{BinaryExpr, Column},
-    };
 
     fn input_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![
@@ -668,10 +668,10 @@ mod tests {
 
     #[test]
     fn constraint_satisfied_partition_keys_are_all_retained() -> Result<()> {
+        use datafusion::common::{Constraint, Constraints};
         use datafusion::datasource::{
             memory::MemorySourceConfig, source::DataSourceExec,
         };
-        use datafusion_common::{Constraint, Constraints};
 
         let schema = input_schema();
         let source = MemorySourceConfig::try_new(&[vec![]], Arc::clone(&schema), None)?;
@@ -893,12 +893,12 @@ mod tests {
 
     #[test]
     fn computed_partitioning_does_not_re_evaluate_volatile_keys() -> Result<()> {
+        use datafusion::common::DFSchema;
         use datafusion::logical_expr::{
             Volatility, create_udf, lit,
             physical_planning_context::PhysicalPlanningContext,
         };
-        use datafusion_common::DFSchema;
-        use datafusion_physical_expr::{
+        use datafusion::physical_expr::{
             create_physical_expr, execution_props::ExecutionProps,
         };
 
@@ -1187,8 +1187,8 @@ mod tests {
     #[test]
     fn streaming_properties_follow_retention_match_bound_and_child() -> Result<()> {
         use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion_physical_plan::streaming::StreamingTableExec;
-        use datafusion_physical_plan::test::TestPartitionStream;
+        use datafusion::physical_plan::streaming::StreamingTableExec;
+        use datafusion::physical_plan::test::TestPartitionStream;
 
         let threshold = PartitionRetention::ThresholdSafe;
         let boundary = PartitionRetention::LogicalPartitionBoundaryOnly;
@@ -1387,8 +1387,8 @@ mod tests {
 
     #[test]
     fn output_orderings_require_serial_partition_emission() -> Result<()> {
-        use datafusion_physical_plan::projection::ProjectionExec;
-        use datafusion_physical_plan::sorts::sort::SortExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion::physical_plan::sorts::sort::SortExec;
 
         let schema = create_test_schema();
         let a = col("a", &schema)?;

@@ -26,15 +26,15 @@ use datafusion::arrow::datatypes::{
     DataType, Field, Int8Type, Int64Type, Schema, UnionFields,
 };
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use datafusion::logical_expr::Operator;
-use datafusion_common::ScalarValue;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion_physical_expr::PhysicalExpr;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Literal};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, IsNullExpr, Literal};
 use std::sync::Arc;
 
 #[test]
-fn encoded_null_checks_visit_only_selected_rows() -> datafusion_common::Result<()> {
+fn encoded_null_checks_visit_only_selected_rows() -> datafusion::common::Result<()> {
     // Two physical values describe a billion rows. Expanding this child's
     // logical nulls would allocate 125 MB even for a one-row dictionary.
     let huge: ArrayRef = Arc::new(RunArray::<Int64Type>::try_new(
@@ -313,7 +313,7 @@ fn current_expression_fallback_preserves_chunk_error_boundaries() {
         let error = nav.classify_current(&batch, 0, &mut out).unwrap_err();
         assert!(!matches!(
             error,
-            datafusion_common::DataFusionError::ResourcesExhausted(_)
+            datafusion::common::DataFusionError::ResourcesExhausted(_)
         ));
         assert!(out[..chunk_rows].iter().all(|&mask| mask == 17));
         assert_eq!(out[chunk_rows], 16);
@@ -561,7 +561,7 @@ fn offset_expression_requires_boolean_root_and_matching_arity() {
     let err = bool_expr.apply(&null_batch, &mut out, 0b01).unwrap_err();
     assert!(matches!(
         err,
-        datafusion_common::DataFusionError::Internal(msg) if msg.contains("non-boolean")
+        datafusion::common::DataFusionError::Internal(msg) if msg.contains("non-boolean")
     ));
     assert_eq!(out, [0, 0]);
 }

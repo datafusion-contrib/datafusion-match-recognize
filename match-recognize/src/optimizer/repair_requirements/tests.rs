@@ -20,12 +20,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::config::MatchRecognizeConfig;
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::Result;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::options::ArrowReadOptions;
 use datafusion::physical_optimizer::optimizer::ConfigOnlyContext;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_common::Result;
 
 use super::optimize;
 use crate::{advanced, new_match_recognize_context};
@@ -451,14 +451,14 @@ async fn constant_cse_partition_key_variants_preserve_rows_and_root_order() -> R
 #[tokio::test]
 async fn ordered_aggregate_over_constant_cse_matcher_preserves_requirements() -> Result<()>
 {
+    use datafusion::common::test_util::batches_to_sort_string;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::physical_expr::Distribution;
     use datafusion::physical_expr_common::sort_expr::OrderingRequirements;
     use datafusion::physical_optimizer::sanity_checker::{
         check_plan_tree_sanity, input_requirements_hold,
     };
     use datafusion::physical_plan::aggregates::AggregateExec;
-    use datafusion_common::test_util::batches_to_sort_string;
-    use datafusion_common::tree_node::TreeNode;
 
     let dir = TempDataDir::new("repair_ordered_aggregate")?;
     let file = write_skewed_arrow(&dir).await?;
@@ -528,7 +528,7 @@ async fn ordered_aggregate_over_constant_cse_matcher_preserves_requirements() ->
             batches_to_sort_string(std::slice::from_ref(&expected)),
             "disable_grouped={disable_grouped}"
         );
-        datafusion_common::assert_batches_sorted_eq!(
+        datafusion::common::assert_batches_sorted_eq!(
             [
                 "+-------------+-----+------------+",
                 "| skew_bucket | grp | quantities |",

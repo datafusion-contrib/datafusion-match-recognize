@@ -23,17 +23,17 @@ use crate::core::{
 use datafusion::arrow::array::{BooleanArray, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::stats::Precision::{Absent, Exact};
+use datafusion::common::{Constraint, Constraints, Result, ScalarValue};
 use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
+use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
-use datafusion_common::stats::Precision::{Absent, Exact};
-use datafusion_common::{Constraint, Constraints, Result, ScalarValue};
-use datafusion_execution::TaskContext;
-use datafusion_physical_expr::{
+use datafusion::physical_expr::{
     PhysicalExpr, RangePartitioning, SplitPoint,
     expressions::{BinaryExpr, Column, Literal},
 };
-use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
-use datafusion_physical_plan::{
+use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_plan::{
     ColumnStatistics, ExecutionPlan, ExecutionPlanProperties, Partitioning, collect,
     empty::EmptyExec, execution_plan::Statistics, filter::FilterExec,
     projection::ProjectionExec, repartition::RepartitionExec, sorts::sort::SortExec,
@@ -823,8 +823,8 @@ fn virtual_rows_retain_declared_partitioning_before_input_sorting() -> Result<()
 async fn computed_partition_keys_preserve_every_partition_without_resorting() -> Result<()>
 {
     use datafusion::arrow::compute::SortOptions;
-    use datafusion_physical_expr::expressions::CastExpr;
-    use datafusion_physical_expr_common::sort_expr::OrderingRequirements;
+    use datafusion::physical_expr::expressions::CastExpr;
+    use datafusion::physical_expr_common::sort_expr::OrderingRequirements;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int32, true),
@@ -912,7 +912,7 @@ fn unsorted_child_cannot_silently_drop_partition_keys() -> Result<()> {
     let error = exec.partition_by_sort_keys().unwrap_err();
     assert!(matches!(
         error,
-        datafusion_common::DataFusionError::Execution(_)
+        datafusion::common::DataFusionError::Execution(_)
     ));
     assert!(error.to_string().contains("every PARTITION BY key"));
     let error = exec
@@ -921,7 +921,7 @@ fn unsorted_child_cannot_silently_drop_partition_keys() -> Result<()> {
         .unwrap();
     assert!(matches!(
         error,
-        datafusion_common::DataFusionError::Execution(_)
+        datafusion::common::DataFusionError::Execution(_)
     ));
     Ok(())
 }

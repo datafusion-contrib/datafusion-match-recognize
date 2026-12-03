@@ -20,7 +20,7 @@
 
 use crate::core::MatchMetadataColumn;
 use crate::core::vm::NavigationSource;
-use datafusion_common::ScalarValue;
+use datafusion::common::ScalarValue;
 
 use super::{
     AggregateKind, AggregateValueSource, MAX_FIRST_OFFSET, MAX_NAV_SLOTS,

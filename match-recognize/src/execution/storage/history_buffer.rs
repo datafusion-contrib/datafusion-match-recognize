@@ -22,9 +22,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::utils::memory::RecordBatchMemoryCounter;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::matching::{
@@ -407,7 +407,7 @@ mod tests {
     use crate::execution::storage::collection::PreparingReplayCollection;
     use datafusion::arrow::array::{ArrayRef, Int32Array, new_null_array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::ops::Range;

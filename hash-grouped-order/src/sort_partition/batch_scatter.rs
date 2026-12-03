@@ -30,8 +30,8 @@ use super::{PartitionSorter, RowRef, SingleColumnKind, SortOutcome, SortStrategy
 use crate::config::CooperativeBudget;
 
 use datafusion::arrow::array::{Array, ArrayRef, Decimal128Array};
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 struct ScatterTarget<'a, K> {
     batch_idx: u32,
@@ -282,7 +282,7 @@ impl PartitionSorter {
                 .as_any()
                 .downcast_ref::<Decimal128Array>()
                 .ok_or_else(|| {
-                    datafusion_common::DataFusionError::Internal(
+                    datafusion::common::DataFusionError::Internal(
                         "expected Decimal128 array".into(),
                     )
                 })?;

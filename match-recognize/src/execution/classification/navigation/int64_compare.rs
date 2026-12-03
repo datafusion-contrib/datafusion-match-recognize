@@ -20,10 +20,10 @@ use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::array::{Array, AsArray};
 use datafusion::arrow::datatypes::{DataType, Int64Type, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::{Result, ScalarValue};
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
 
 /// Checked arithmetic on two current or shifted Int64 leaves. Results stay
 /// private until the entire chunk succeeds, including across partition edges.

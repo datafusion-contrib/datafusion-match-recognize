@@ -13,7 +13,7 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 pub(crate) fn reserved<T>(count: usize, label: &str) -> Result<Vec<T>> {
     let mut values = Vec::new();

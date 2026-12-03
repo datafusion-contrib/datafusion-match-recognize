@@ -23,7 +23,7 @@ use crate::execution::matching::{
     SelectedReductionOp,
 };
 use crate::execution::storage::accumulator::MatchAccumulator;
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 #[derive(Clone, Copy)]
 enum GroupMeasure {
@@ -331,7 +331,7 @@ fn denied_cursor_reservation_leaves_the_candidate_unpublished() -> Result<()> {
     assert!(
         matches!(
             error,
-            datafusion_common::DataFusionError::ResourcesExhausted(_)
+            datafusion::common::DataFusionError::ResourcesExhausted(_)
         ),
         "{error}"
     );

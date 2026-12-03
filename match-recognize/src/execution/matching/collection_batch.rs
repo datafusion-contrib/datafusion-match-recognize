@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::{Array, AsArray, BooleanArray};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use super::symbol_columns::MultiBatchBoolColumnsBacking;
 use super::{ResolvedBoolColumn, SymbolColumn};
@@ -231,7 +231,7 @@ mod tests {
     use crate::core::SymbolId;
     use datafusion::arrow::array::{ArrayRef, BooleanArray, Int32Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::sync::Arc;

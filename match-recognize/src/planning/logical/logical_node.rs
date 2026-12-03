@@ -927,7 +927,7 @@ impl MatchRecognize {
                 outputs.push(value);
             } else {
                 let first =
-                    datafusion_functions_aggregate::first_last::first_value_udaf()
+                    datafusion::functions_aggregate::first_last::first_value_udaf()
                         .call(vec![value])
                         .order_by(vec![sequence_sort_expr()])
                         .filter(valid_match_row_expr())

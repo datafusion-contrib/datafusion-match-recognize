@@ -27,13 +27,17 @@ use crate::execution::physical::is_match_recognize_exec;
 use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::runtime::SpawnedTask;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::{Result, Statistics, internal_err};
 use datafusion::execution::TaskContext;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_plan::aggregates::{AggregateExec, GroupClusteringMode};
-use datafusion::physical_plan::execution_plan::{CardinalityEffect, EvaluationType};
+use datafusion::physical_plan::aggregates::AggregateExec;
+use datafusion::physical_plan::execution_plan::{
+    CardinalityEffect, EmissionType, EvaluationType,
+};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::metrics::{
     ExecutionPlanMetricsSet, MetricBuilder, MetricCategory, MetricsSet,
@@ -46,8 +50,6 @@ use datafusion::physical_plan::{
     ExecutionPlanProperties, PlanProperties, RecordBatchStream, ReplaceChildrenOptions,
     SendableRecordBatchStream,
 };
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion_common::{Result, Statistics, internal_err};
 use futures::future::select;
 use futures::{FutureExt, Stream, StreamExt};
 use tokio::sync::Notify;
@@ -120,7 +122,7 @@ fn has_streaming_matcher(mut plan: &Arc<dyn ExecutionPlan>) -> bool {
         } else if let Some(filter) = plan.downcast_ref::<FilterExec>() {
             filter.input()
         } else if let Some(aggregate) = plan.downcast_ref::<AggregateExec>()
-            && aggregate.group_clustering_mode() != &GroupClusteringMode::None
+            && plan.pipeline_behavior() != EmissionType::Final
         {
             aggregate.input()
         } else {
@@ -670,8 +672,8 @@ mod tests {
 
     use datafusion::arrow::array::{Int32Array, UInt8Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::exec_err;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
-    use datafusion_common::exec_err;
     use tokio::time::timeout;
 
     use super::*;

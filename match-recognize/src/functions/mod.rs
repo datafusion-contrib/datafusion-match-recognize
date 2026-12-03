@@ -57,7 +57,7 @@ pub mod udwf;
 /// function does not roll them back.
 pub fn register_all(
     registry: &mut dyn FunctionRegistry,
-) -> datafusion_common::Result<()> {
+) -> datafusion::common::Result<()> {
     for function in udf::functions() {
         let name = function.name().to_string();
         if registry.register_udf(function)?.is_some() {

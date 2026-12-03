@@ -32,13 +32,13 @@ use crate::planning::SymbolRelationships;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, Int32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::ScalarValue;
+use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
+use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::ScalarValue;
-use datafusion_execution::TaskContext;
-use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
-use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
 
 fn build_static_tail_program(
@@ -243,8 +243,8 @@ fn build_static_unmatched_program(
 async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extended_partitions()
 -> Result<()> {
     use datafusion::arrow::array::{Array, Int64Array, StringArray};
-    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
-    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
     const FLUSH_THRESHOLD: usize = 64;
 

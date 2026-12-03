@@ -24,10 +24,10 @@ use datafusion::arrow::datatypes::{
     ArrowPrimitiveType, DataType, FieldRef, Float16Type, Float32Type, Float64Type, Schema,
 };
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::float_semantics::{FloatSemantics, has_float_leaf};
-use datafusion_common::{Result, ScalarValue};
-use datafusion_expr::ColumnarValue;
-use datafusion_physical_expr::PhysicalExpr;
+use datafusion::common::float_semantics::{FloatSemantics, has_float_leaf};
+use datafusion::common::{Result, ScalarValue};
+use datafusion::logical_expr::ColumnarValue;
+use datafusion::physical_expr::PhysicalExpr;
 
 #[derive(Debug, Eq)]
 struct CanonicalFloatKey(Arc<dyn PhysicalExpr>);
@@ -84,7 +84,7 @@ impl PhysicalExpr for CanonicalFloatKey {
         children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let [arg]: [_; 1] = children.try_into().map_err(|_| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "canonical_float_group requires one child"
             )
         })?;

@@ -21,7 +21,7 @@ use crate::execution::matching::row_loop::compiled_program::SymbolExecutionPlan;
 use crate::execution::matching::row_loop::state::SymbolEvaluationContext;
 use crate::execution::matching::symbol_columns::{BooleanInput, MultiBatchBoolColumns};
 use crate::execution::matching::symbols::{BoolColumnProvider, RowLocation};
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LaneRow {
@@ -206,7 +206,7 @@ impl<'a> SymbolEvaluator<'a> {
         matched: &mut Vec<SymbolId>,
         matched_seen: &mut [u32],
         seen_gen: u32,
-        memory: &mut datafusion_execution::memory_pool::MemoryReservation,
+        memory: &mut datafusion::execution::memory_pool::MemoryReservation,
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<u64> {
         let mut matched_bitmap = 0u64;

@@ -24,10 +24,10 @@
 //! The index retains capacity across rows; new peers admit growth before publication.
 
 use crate::execution::matching::row_loop::types::ActiveThread;
-use datafusion_common::utils::memory::estimate_memory_size;
-use datafusion_common::utils::proxy::VecAllocExt;
-use datafusion_common::{DataFusionError, HashMap, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::utils::memory::estimate_memory_size;
+use datafusion::common::utils::proxy::VecAllocExt;
+use datafusion::common::{DataFusionError, HashMap, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::mem::size_of;
 
 /// Complete proof hashes available for one overflow state.
@@ -357,7 +357,7 @@ pub(crate) struct DedupArena<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::sync::Arc;

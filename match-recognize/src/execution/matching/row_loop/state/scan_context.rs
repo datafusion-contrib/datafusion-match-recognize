@@ -35,9 +35,9 @@ use crate::execution::matching::row_loop::continuation::lookbehind_floor;
 use crate::execution::matching::row_loop::lane_scan::LaneScanState;
 use crate::execution::matching::symbol_columns::MultiBatchBoolColumns;
 use crate::execution::matching::symbol_columns::MultiBatchBoolColumnsBacking;
-use datafusion_common::DataFusionError;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::DataFusionError;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::ops::Deref;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -143,7 +143,7 @@ impl ScanContext {
     ) -> Result<()> {
         let expected = self.partition.logical()?.partition_id;
         if expected != supplied {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection partition mismatch: expected {expected}, supplied {supplied}"
             );
         }
@@ -245,7 +245,7 @@ impl ScanContext {
         };
         let requested = Self::lookbehind_count(max_prev_offset)?;
         if continuation.required_lookbehind() != requested {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE continuation PREV requirement changed from {} to {}",
                 continuation.required_lookbehind(),
                 requested
@@ -302,7 +302,7 @@ impl ScanContext {
     /// resume point. No caller reconstructs these coordinates on the next head.
     pub(crate) fn checkpoint_continuation(&mut self) -> Result<()> {
         let Some(continuation) = self.continuation.as_ref() else {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot checkpoint an idle candidate"
             );
         };
@@ -357,7 +357,7 @@ impl ScanContext {
             );
         }
         if self.lane_candidate_is_live() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE local lane reached an external retention boundary"
             );
         }
@@ -376,7 +376,7 @@ impl ScanContext {
             });
         let next_start = absolute_row_from_usize(next_start, "next candidate start")?;
         if next_start < partition_start {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE next candidate start {} precedes partition start {}",
                 next_start,
                 partition_start
@@ -460,7 +460,7 @@ impl ScanContext {
         if let Some(existing) = self.partition.execution
             && existing.execution_partition_id != execution_partition_id
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE scan context execution partition changed from {} to {}",
                 existing.execution_partition_id,
                 execution_partition_id
@@ -469,7 +469,7 @@ impl ScanContext {
         if let Some(existing) = self.partition.execution
             && existing.program_id != program_id
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE scan context program changed from {} to {}",
                 existing.program_id,
                 program_id
@@ -529,7 +529,7 @@ impl ScanContext {
         let partition_key = self.partition.logical()?.key.clone();
         let provider = Self::provider_extent(provider_origin, provider_end)?;
         if self.continuation.is_some() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE candidate continuation already exists"
             );
         }
@@ -632,12 +632,12 @@ impl ScanContext {
             || self.lane_candidate_is_live()
             || self.selected_output.is_some()
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot prepare a new start while another candidate is live"
             );
         }
         if self.scan_state.incumbent.is_some() || self.selection_is_open() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot prepare a new start with residual candidate state"
             );
         }
@@ -951,7 +951,7 @@ impl CollectionBinding {
             .checked_add(expected_rows)
             .is_none_or(|end| end > self.provider_backing.num_rows())
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection provider backing has {} rows for extent [{}, {})",
                 self.provider_backing.num_rows(),
                 self.window.provider_origin,
@@ -979,7 +979,7 @@ impl CollectionLifecycle {
 
     pub(crate) fn validate_not_poisoned(&self, operation: &str) -> Result<()> {
         if self.poisoned {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection {operation} rejected a terminally poisoned selected-match transaction"
             );
         }
@@ -998,7 +998,7 @@ impl CollectionLifecycle {
                 || pending.identity
                     != scan.required_partition_identity("pattern preparation")?)
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE pattern preparation resumed with a changed collection"
             );
         }
@@ -1067,7 +1067,7 @@ impl CollectionLifecycle {
         supplied_id: MatchPartitionId,
     ) -> Result<()> {
         if let CollectionPhase::Bound(expected) = &self.phase {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection Start found existing continuation: expected {}, supplied {}",
                 expected.identity.match_partition_id,
                 supplied_id
@@ -1083,7 +1083,7 @@ impl CollectionLifecycle {
             || scan.active_program_generation.is_some()
             || self.is_preparing()
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection Start {} found residual collection state",
                 supplied_id
             );
@@ -1106,12 +1106,12 @@ impl CollectionLifecycle {
             ..
         } = window;
         let CollectionPhase::Bound(expected) = &self.phase else {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection Resume has no continuation: expected <none>, supplied {supplied_id}"
             );
         };
         if supplied_id != expected.identity.match_partition_id {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection partition mismatch: expected {}, supplied {}",
                 expected.identity.match_partition_id,
                 supplied_id
@@ -1121,7 +1121,7 @@ impl CollectionLifecycle {
         let supplied_identity =
             scan.required_partition_identity("collection continuation")?;
         if supplied_identity != expected.identity {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection identity mismatch: expected {:?}, supplied {:?}",
                 expected.identity,
                 supplied_identity
@@ -1135,7 +1135,7 @@ impl CollectionLifecycle {
                 ))
             })?;
         if supplied_program_generation != expected.active_program_generation {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection variant generation mismatch: expected {}, supplied {}",
                 expected.active_program_generation,
                 supplied_program_generation
@@ -1144,14 +1144,14 @@ impl CollectionLifecycle {
         if scan.selected_output.is_some()
             && supplied_head_generation != expected.window.head_generation
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE candidate completion must finish on collection head {}, supplied {}",
                 expected.window.head_generation,
                 supplied_head_generation
             );
         }
         if supplied_head_generation < expected.window.head_generation {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE stale collection head generation: expected at least {}, supplied {}",
                 expected.window.head_generation,
                 supplied_head_generation
@@ -1160,7 +1160,7 @@ impl CollectionLifecycle {
         if supplied_head_generation == expected.window.head_generation
             && window != expected.window
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection head {} changed: expected {:?}, supplied {:?}",
                 expected.window.head_generation,
                 expected.window,
@@ -1178,7 +1178,7 @@ impl CollectionLifecycle {
             && (scan.cursor.row_idx < provider_origin
                 || scan.cursor.row_idx > provider_work_end)
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection cursor {} is outside resumed provider [{}, {}]",
                 scan.cursor.row_idx,
                 provider_origin,

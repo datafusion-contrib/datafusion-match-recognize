@@ -21,8 +21,8 @@ use crate::core::{
     Symbol,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
+use datafusion::common::{Column, DFSchema, Result, ScalarValue, TableReference};
 use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, Operator};
-use datafusion_common::{Column, DFSchema, Result, ScalarValue, TableReference};
 
 use super::*;
 use crate::planning::DefaultMatchRecognizePlanningContext;
@@ -404,7 +404,7 @@ fn right_deep_adapter_mapping_preserves_order_and_tears_down_on_error() {
                         assert_eq!(value, next);
                         next += 1;
                         if fail && value == TERMS {
-                            return datafusion_common::plan_err!(
+                            return datafusion::common::plan_err!(
                                 "stop at operand {value}"
                             );
                         }
@@ -478,7 +478,7 @@ fn binary_adapter_mapping_stops_at_the_first_operand_error() {
                     &mut |value| {
                         seen.push(value);
                         if value == failure {
-                            return datafusion_common::plan_err!(
+                            return datafusion::common::plan_err!(
                                 "stop at operand {value}"
                             );
                         }
@@ -509,7 +509,7 @@ fn binary_adapter_mapping_stops_at_the_first_operand_error() {
                     &mut |value| {
                         seen.push(value);
                         if value == failure {
-                            return datafusion_common::plan_err!(
+                            return datafusion::common::plan_err!(
                                 "stop at operand {value}"
                             );
                         }
@@ -532,7 +532,7 @@ fn binary_adapter_mapping_stops_at_the_first_operand_error() {
             };
             let mapped: Result<AdapterExpr> =
                 expr.try_map_adapter_parts(&mut Ok, &mut Ok, &mut Ok, &mut |_| {
-                    datafusion_common::plan_err!("invalid cast target")
+                    datafusion::common::plan_err!("invalid cast target")
                 });
             assert!(
                 mapped
@@ -743,7 +743,7 @@ fn try_fold_binary_tears_down_deep_trees_on_leaf_error() {
                             BoundMatchExpr::InputColumn(column) => {
                                 Ok(Expr::Column(column))
                             }
-                            other => datafusion_common::plan_err!(
+                            other => datafusion::common::plan_err!(
                                 "stop at leaf {visited}: {other}"
                             ),
                         }
@@ -1002,12 +1002,12 @@ fn rejects_ambiguous_unqualified_source_columns() -> Result<()> {
     )
     .expect_err("ambiguous unqualified column should fail");
 
-    let datafusion_common::DataFusionError::SchemaError(error, _) = err.find_root()
+    let datafusion::common::DataFusionError::SchemaError(error, _) = err.find_root()
     else {
         panic!("expected schema ambiguity, got {err}");
     };
     assert!(
-        matches!(error.as_ref(), datafusion_common::SchemaError::AmbiguousReference { field } if field.name() == "price")
+        matches!(error.as_ref(), datafusion::common::SchemaError::AmbiguousReference { field } if field.name() == "price")
     );
     Ok(())
 }

@@ -17,8 +17,8 @@ use super::EpsilonClosureScratch;
 use crate::core::{NormalizedPattern, Pattern, RepetitionQuantifier, Symbol, SymbolId};
 use crate::execution::common::memory::new_unbounded_state_memory;
 use crate::nfa::{AutomatonStateId, CompiledAutomaton};
-use datafusion_common::DataFusionError;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use std::sync::Arc;
 
 fn possessive_automaton() -> (CompiledAutomaton, AutomatonStateId) {

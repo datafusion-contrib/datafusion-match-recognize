@@ -25,6 +25,9 @@ use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{
+    Constraint, Constraints, Result, ScalarValue, config::ConfigOptions,
+};
 use datafusion::datasource::MemTable;
 use datafusion::datasource::memory::MemorySourceConfig;
 use datafusion::datasource::source::DataSourceExec;
@@ -43,9 +46,6 @@ use datafusion::physical_plan::{
     collect,
 };
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_common::{
-    Constraint, Constraints, Result, ScalarValue, config::ConfigOptions,
-};
 
 pub(in crate::optimizer) fn context() -> Result<SessionContext> {
     let mut config = SessionConfig::new()

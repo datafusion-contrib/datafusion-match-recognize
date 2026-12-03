@@ -19,9 +19,9 @@ use datafusion::arrow::{
     datatypes::{DataType, Schema},
     record_batch::RecordBatch,
 };
+use datafusion::common::{DataFusionError, Result, ScalarValue};
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ColumnarValue;
-use datafusion_common::{DataFusionError, Result, ScalarValue};
-use datafusion_physical_expr::PhysicalExpr;
 use std::hash::{Hash, Hasher};
 use std::sync::{
     Arc,

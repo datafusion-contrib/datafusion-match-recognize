@@ -16,13 +16,13 @@
 //! Reusable, memory-accounted path nodes shared by the static and match-aware frontiers.
 
 use crate::execution::common::memory::try_reserve_accounted;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::ops::Deref;
 
 use crate::execution::matching::path::{
     PathNode, PathNodeIndex, PathStep, checked_path_node, is_reserved_path_node,
 };
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 pub(crate) const INITIAL_PATH_NODE_CAPACITY: usize = 1024;
 
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn path_growth_denial_preserves_existing_nodes() {
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
         use std::sync::Arc;

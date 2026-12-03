@@ -24,10 +24,10 @@ use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::datatypes::{
     BinaryType, DataType, Field, Int32Type, Schema, Utf8Type,
 };
-use datafusion_execution::memory_pool::{
+use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool,
 };
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
 // Observe the actual key/value allocations, not just reservation counters.
 // Independent equal dictionaries trigger IPC's retention of an older batch.
@@ -331,7 +331,7 @@ fn radix_batch_row_count_fits_u32() -> Result<()> {
     if let Some(oversized) = limit.checked_add(1) {
         assert!(matches!(
             validate_batch_row_count(oversized),
-            Err(datafusion_common::DataFusionError::Internal(_))
+            Err(datafusion::common::DataFusionError::Internal(_))
         ));
     }
     Ok(())
@@ -361,7 +361,7 @@ fn radix_bucket_storage_requires_pool_admission() {
     );
     assert!(matches!(
         result,
-        Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+        Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
     ));
     assert_eq!(pool.reserved(), 0);
 }
@@ -616,8 +616,8 @@ async fn radix_wide_buckets_share_one_fair_pool_reservation() -> Result<()> {
 
 #[test]
 fn radix_spill_creation_failure_preserves_staged_rows_and_is_fatal() -> Result<()> {
-    use datafusion_execution::disk_manager::{DiskManager, DiskManagerMode};
-    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::disk_manager::{DiskManager, DiskManagerMode};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
     let batch = RecordBatch::try_from_iter([(
         "id",
@@ -780,7 +780,7 @@ async fn filtered_external_group_replays_in_order_in_bounded_fragments_or_refund
                         )),
                     ],
                 )
-                .map_err(datafusion_common::DataFusionError::from)
+                .map_err(datafusion::common::DataFusionError::from)
             })
             .collect::<Result<Vec<_>>>()?;
         let limit = 12 * 1024;
@@ -820,7 +820,7 @@ async fn filtered_external_group_replays_in_order_in_bounded_fragments_or_refund
             assert_eq!(pool.reserved(), limit);
             assert!(matches!(
                 next.await,
-                Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+                Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
             ));
             drop(blocker);
             assert!(pool.reserved() > 0);
@@ -854,9 +854,9 @@ async fn filtered_external_group_replays_in_order_in_bounded_fragments_or_refund
 
 #[tokio::test]
 async fn radix_computed_partition_by_flushes_chunks_or_returns_none() -> Result<()> {
-    use datafusion_common::ScalarValue;
-    use datafusion_expr::Operator;
-    use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("p", DataType::Int32, false),
@@ -1257,7 +1257,7 @@ async fn dictionary_external_sort_fallback_releases_buffered_batches_incremental
 
 fn test_hgo_stream(
     items: Vec<Result<RecordBatch>>,
-    order_by: Vec<datafusion_physical_expr_common::sort_expr::PhysicalSortExpr>,
+    order_by: Vec<datafusion::physical_expr_common::sort_expr::PhysicalSortExpr>,
     emit_order: crate::config::GroupEmitOrder,
     (batch_rows, quantum_rows, yield_every): (usize, usize, bool),
     pool: &Arc<dyn MemoryPool>,
@@ -1313,7 +1313,7 @@ fn test_hgo_stream(
 
 fn probe_first_batch(
     batch: &RecordBatch,
-    order_by: &[datafusion_physical_expr_common::sort_expr::PhysicalSortExpr],
+    order_by: &[datafusion::physical_expr_common::sort_expr::PhysicalSortExpr],
 ) -> Result<usize> {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
     let mut engine = crate::engine::InMemoryGroupedEngine::try_new(
@@ -1465,10 +1465,10 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
     use crate::config::GroupEmitOrder;
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::datatypes::Int64Type;
-    use datafusion_common::{DataFusionError, ScalarValue};
-    use datafusion_expr::Operator;
-    use datafusion_physical_expr::expressions::{BinaryExpr, Literal};
-    use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+    use datafusion::common::{DataFusionError, ScalarValue};
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
+    use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("p", DataType::Int32, false),

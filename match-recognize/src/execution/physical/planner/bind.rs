@@ -59,14 +59,14 @@ use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{DFSchema, DFSchemaRef, DataFusionError, Result};
+use datafusion::common::{internal_err, plan_err};
 use datafusion::logical_expr::{
     Expr, LogicalPlan, Operator, physical_planning_context::PhysicalPlanningContext,
 };
+use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+use datafusion::physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion::physical_planner::PhysicalPlanner;
-use datafusion_common::{internal_err, plan_err};
-use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-use datafusion_physical_expr_common::sort_expr::{LexOrdering, PhysicalSortExpr};
 
 struct PhysicalPredicateBinder<'a> {
     planner: &'a dyn PhysicalPlanner,
@@ -487,7 +487,10 @@ fn unwrap_static_membership(expr: Expr) -> Expr {
             if binary.op == Operator::IsNotDistinctFrom
                 && matches!(
                     binary.right.as_ref(),
-                    Expr::Literal(datafusion_common::ScalarValue::Boolean(Some(true)), _)
+                    Expr::Literal(
+                        datafusion::common::ScalarValue::Boolean(Some(true)),
+                        _
+                    )
                 ) =>
         {
             *binary.left
@@ -1159,7 +1162,7 @@ fn build_executable_output_plan(
                 })
                 .collect::<Option<Vec<_>>>();
             let summaries = direct.ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE aggregate summary reached the native endpoint binder"
                 )
             })?;
@@ -1185,12 +1188,12 @@ mod tests {
     use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
     use datafusion::arrow::array::{Array, Int64Array};
     use datafusion::arrow::datatypes::Field;
+    use datafusion::common::ScalarValue;
     use datafusion::logical_expr::{
         col, expr::AggregateFunction, expr::NullTreatment, lit,
     };
     use datafusion::physical_planner::DefaultPhysicalPlanner;
     use datafusion::prelude::SessionContext;
-    use datafusion_common::ScalarValue;
 
     #[test]
     fn slot_nullability_can_change_except_for_managed_aggregates() -> Result<()> {

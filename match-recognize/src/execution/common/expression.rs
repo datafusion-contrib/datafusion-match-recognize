@@ -23,9 +23,9 @@ use datafusion::catalog::Session;
 use datafusion::common::{DFSchema, DataFusionError, Result, plan_err};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{Expr, simplify::SimplifyContext};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_planner::PhysicalPlanner;
-use datafusion_optimizer::simplify_expressions::ExprSimplifier;
 
 /// Classify caller-controlled DEFINE binding failures at their owning boundary.
 fn predicate_plan_error(

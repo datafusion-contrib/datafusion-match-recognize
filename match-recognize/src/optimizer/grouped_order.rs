@@ -23,6 +23,8 @@ use crate::execution::physical::{
     is_match_recognize_exec, match_recognize_grouped_order_rule,
     running_window::StreamingMatchWindowExec,
 };
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Result, config::ConfigOptions};
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
@@ -40,8 +42,6 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, LimitBehavior, Partitioning,
 };
-use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{Result, config::ConfigOptions};
 use datafusion_hash_grouped_order::{GroupEmitOrder, HashGroupedOrderRule};
 
 /// Collapse a redundant `1 -> RoundRobinBatch(N) -> [Filter/Projection]+ ->

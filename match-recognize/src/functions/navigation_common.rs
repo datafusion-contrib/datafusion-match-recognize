@@ -24,9 +24,9 @@ use std::sync::Arc;
 
 use datafusion::arrow::array::make_array;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-use datafusion_common::{DataFusionError, Result, ScalarValue, exec_err};
-use datafusion_physical_expr::expressions::Literal;
-use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
+use datafusion::common::{DataFusionError, Result, ScalarValue, exec_err};
+use datafusion::physical_expr::expressions::Literal;
+use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
 
 use crate::execution::storage::{
     canonical_interleave_type, contains_run_end_encoded, retype_gather_data,
@@ -425,7 +425,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use datafusion::arrow::datatypes::DataType;
-    use datafusion_common::ScalarValue;
+    use datafusion::common::ScalarValue;
 
     use super::{
         LogicalAnchor, NavigationKind, resolve_navigation_default,

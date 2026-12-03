@@ -30,11 +30,11 @@ use crate::execution::matching::test_symbol_columns;
 use crate::execution::matching::{ExecutableMatchProgram, add_count_accumulator};
 use datafusion::arrow::array::{BooleanArray, Int32Array};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::Result;
 use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
+use datafusion::physical_expr::{PhysicalExpr, expressions::Literal};
+use datafusion::physical_plan::{ExecutionPlan, empty::EmptyExec};
 use datafusion::scalar::ScalarValue;
-use datafusion_common::Result;
-use datafusion_physical_expr::{PhysicalExpr, expressions::Literal};
-use datafusion_physical_plan::{ExecutionPlan, empty::EmptyExec};
 use futures::TryStreamExt;
 use std::sync::Arc;
 
@@ -56,7 +56,7 @@ async fn match_aware_runtime_registers_and_records_stateful_metrics() -> Result<
         Vec::new(),
     )?;
     let batches: Vec<RecordBatch> = exec
-        .execute(0, Arc::new(datafusion_execution::TaskContext::default()))?
+        .execute(0, Arc::new(datafusion::execution::TaskContext::default()))?
         .try_collect()
         .await?;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
@@ -255,7 +255,7 @@ fn physical_fallback_match_number_rejects_halo_qualification() -> Result<()> {
     use crate::core::MatchMetadataColumn;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::logical_expr::Operator;
-    use datafusion_physical_expr::expressions::{BinaryExpr, CastExpr};
+    use datafusion::physical_expr::expressions::{BinaryExpr, CastExpr};
 
     let match_num_name = MatchMetadataColumn::MatchNumber.as_ref();
     let schema = Arc::new(Schema::new(vec![

@@ -28,8 +28,8 @@ use crate::execution::identity::PartitionKeyBinding;
 use crate::execution::matching::PartitionKey;
 use crate::execution::matching::epsilon::EpsilonClosureScratch;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
 pub(super) fn absolute_provider_row(
@@ -194,7 +194,7 @@ impl ScanResources {
             .as_ref()
             .is_some_and(LaneScanState::candidate_is_live)
         {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot replace a live lane candidate"
             );
         }
@@ -551,7 +551,7 @@ pub(crate) use crate::execution::matching::NextMatchCursor;
 mod tests {
     use super::{ScanFrontiers, lookbehind_floor};
     use crate::core::{AbsoluteRow, PhysicalRowCount};
-    use datafusion_common::DataFusionError;
+    use datafusion::common::DataFusionError;
 
     #[test]
     fn lookbehind_floor_is_exact_and_partition_clamped() {

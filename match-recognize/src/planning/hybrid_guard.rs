@@ -198,7 +198,7 @@ mod tests {
     fn treats_window_with_local_arguments_as_unknown() {
         let window = WindowFunction::new(
             WindowFunctionDefinition::AggregateUDF(
-                datafusion_functions_aggregate::count::count_udaf(),
+                datafusion::functions_aggregate::count::count_udaf(),
             ),
             vec![lit(1_i64)],
         );

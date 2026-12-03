@@ -26,8 +26,8 @@ use crate::execution::matching::row_loop::transition_kernel::PendingTransition;
 use crate::execution::matching::row_loop::types::ActiveThread;
 #[cfg(test)]
 use crate::execution::matching::state_set::overflow_keys;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
 /// State buffers for one selected execution tier.
@@ -270,8 +270,8 @@ mod tests {
     use crate::execution::matching::row_loop::types::ActiveNFAState;
     use crate::execution::matching::row_loop::types::ActiveThread;
     use crate::nfa::AutomatonStateId;
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

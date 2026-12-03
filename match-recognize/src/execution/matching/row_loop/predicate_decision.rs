@@ -20,7 +20,7 @@
 //! applies cached and static-check results, then invokes that selected evaluator.
 
 use crate::core::{AbsoluteRow, SymbolId};
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 use super::aggregate_engine::AggregateEngine;
 use crate::execution::matching::DefineCachePolicy;

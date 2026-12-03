@@ -27,7 +27,7 @@ use crate::execution::storage::accumulator::{
     CompactMatchPreparation, ExpandedMatchPreparation, PreparedMatchEmission,
     SelectedPathFill,
 };
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 /// Idle storage shared by sequential collections within one physical head.
 /// Active transactions own their storage separately; capacity stays accounted.
@@ -179,7 +179,7 @@ impl MatchAwareCandidates<'_, '_> {
         let bm = candidate.best_match;
         let steps = if lane {
             let lane = self.scan_ctx.lane_scan.as_ref().ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!("selected Lane disappeared")
+                datafusion::common::internal_datafusion_err!("selected Lane disappeared")
             })?;
             if lane.incumbent() != Some(candidate) {
                 return internal_err!("MATCH_RECOGNIZE selected Lane incumbent changed");
@@ -488,7 +488,7 @@ impl MatchAwareCandidates<'_, '_> {
                                 .as_ref()
                                 .and_then(|lane| lane.incumbent_path())
                                 .ok_or_else(|| {
-                                    datafusion_common::internal_datafusion_err!(
+                                    datafusion::common::internal_datafusion_err!(
                                         "selected Lane lost its incumbent cursor"
                                     )
                                 })?
@@ -571,7 +571,7 @@ impl MatchAwareCandidates<'_, '_> {
                 SelectedEncodingInput::Compact { progress, .. } => {
                     let resources = self.scan_ctx.resources_mut();
                     let lane = resources.lane_scan.as_ref().ok_or_else(|| {
-                        datafusion_common::internal_datafusion_err!(
+                        datafusion::common::internal_datafusion_err!(
                             "selected Lane disappeared"
                         )
                     })?;
@@ -678,11 +678,11 @@ mod tests {
     use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::{ScalarValue, config::ConfigOptions};
+    use datafusion::logical_expr::{Volatility, create_udf};
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use datafusion::physical_expr::aggregate::{AggregateExprBuilder, LoweredAggregate};
     use datafusion::physical_expr::expressions::{Column, Literal};
-    use datafusion_common::{ScalarValue, config::ConfigOptions};
-    use datafusion_expr::{Volatility, create_udf};
-    use datafusion_physical_expr::ScalarFunctionExpr;
-    use datafusion_physical_expr::aggregate::{AggregateExprBuilder, LoweredAggregate};
 
     #[test]
     fn empty_winner_retires_losing_deferred_history_before_publication() -> Result<()> {

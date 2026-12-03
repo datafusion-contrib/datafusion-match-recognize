@@ -27,9 +27,9 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::float_semantics::normalize_float;
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
-use datafusion_common::float_semantics::normalize_float;
-use datafusion_common::{Result, ScalarValue};
 #[cfg(test)]
 use std::ops::Range;
 use std::{cmp::Ordering, collections::BTreeMap};
@@ -805,7 +805,7 @@ mod tests {
     use super::*;
     use crate::execution::storage::history_buffer::SharedHistoryBuffer;
     use datafusion::arrow::array::{Decimal128Array, Float64Array, Int64Array};
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::cell::Cell;
@@ -1289,8 +1289,8 @@ mod tests {
     fn mixed_formula_and_offset_expression_includes_formula_node_work() {
         use super::super::navigation::OffsetExpression;
         use datafusion::arrow::datatypes::{Field, Schema};
-        use datafusion_physical_expr::PhysicalExpr;
-        use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 
         let atom = |op, value| {
             Box::new(StaticFormula::Atom(StaticAtom::Literal(

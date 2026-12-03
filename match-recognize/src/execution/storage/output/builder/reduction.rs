@@ -19,6 +19,7 @@
 use std::cmp::Ordering;
 
 use super::*;
+use crate::execution::common::decimal::DecimalAverager;
 use crate::execution::matching::{
     ExecutableReduction, SelectedReductionOp as Op, WinningValue,
 };
@@ -29,10 +30,9 @@ use datafusion::arrow::datatypes::{
     ArrowNativeTypeOp, ArrowPrimitiveType, DataType, Decimal128Type, FieldRef,
     Float32Type, Float64Type, Int32Type, Int64Type, Schema,
 };
-use datafusion::logical_expr::{EmitTo, function::AccumulatorArgs};
 #[cfg(test)]
-use datafusion_common::ScalarValue;
-use datafusion_functions_aggregate_common::utils::DecimalAverager;
+use datafusion::common::ScalarValue;
+use datafusion::logical_expr::{EmitTo, function::AccumulatorArgs};
 
 struct PrimitiveValues<T: ArrowPrimitiveType> {
     carry: Option<T::Native>,
@@ -595,7 +595,7 @@ fn exceptional_float_add(
     field: FieldRef,
     memory: &MemoryReservation,
 ) -> Result<f64> {
-    use datafusion_functions_aggregate::{average::avg_udaf, sum::sum_udaf};
+    use datafusion::functions_aggregate::{average::avg_udaf, sum::sum_udaf};
     let scratch = memory.new_empty();
     // One accumulator object and its single-group state, two input scalars,
     // two state arrays (count and sum for AVG), their bitmaps and Arc headers.

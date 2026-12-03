@@ -25,26 +25,26 @@ use crate::functions::navigation_common::{
     resolve_navigation_default,
 };
 use datafusion::catalog::Session;
+use datafusion::common::{
+    DFSchemaRef,
+    tree_node::{Transformed, TreeNode},
+};
 use datafusion::logical_expr::{
     Expr, Extension, LogicalPlan, UserDefinedLogicalNodeCore, Window,
     physical_planning_context::PhysicalPlanningContext,
 };
-use datafusion::physical_planner::{PhysicalPlanner, create_window_expr};
-use datafusion_common::{
-    DFSchemaRef,
-    tree_node::{Transformed, TreeNode},
-};
-use datafusion_expr::{Operator, WindowFrameBound, WindowFrameUnits};
-use datafusion_physical_expr::expressions::{BinaryExpr, IsNotNullExpr};
-use datafusion_physical_expr::expressions::{CastExpr, Literal};
-use datafusion_physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
-use datafusion_physical_plan::execution_plan::InputOrderMode;
-use datafusion_physical_plan::windows::WindowUDFExpr;
-use datafusion_physical_plan::{
+use datafusion::logical_expr::{Operator, WindowFrameBound, WindowFrameUnits};
+use datafusion::physical_expr::expressions::{BinaryExpr, IsNotNullExpr};
+use datafusion::physical_expr::expressions::{CastExpr, Literal};
+use datafusion::physical_expr::window::{PlainAggregateWindowExpr, StandardWindowExpr};
+use datafusion::physical_plan::execution_plan::InputOrderMode;
+use datafusion::physical_plan::windows::WindowUDFExpr;
+use datafusion::physical_plan::{
     filter::FilterExec,
     projection::ProjectionExec,
     windows::{BoundedWindowAggExec, WindowAggExec},
 };
+use datafusion::physical_planner::{PhysicalPlanner, create_window_expr};
 
 type WindowPlanParts<'a> = (&'a [Arc<dyn WindowExpr>], &'a Arc<dyn ExecutionPlan>);
 
@@ -376,7 +376,7 @@ pub(crate) fn plan(
             };
             if w.params.distinct
                 || w.params.null_treatment.is_some_and(|n| {
-                    n != datafusion_expr::expr::NullTreatment::RespectNulls
+                    n != datafusion::logical_expr::expr::NullTreatment::RespectNulls
                 })
             {
                 return Ok(None);
@@ -504,7 +504,7 @@ impl Measure {
                     return Ok(None);
                 }
                 // Compare registered implementations, not user-replaceable names.
-                use datafusion_functions_aggregate::{
+                use datafusion::functions_aggregate::{
                     average, count, first_last, min_max, sum,
                 };
                 let fun = agg.fun();
@@ -540,7 +540,7 @@ impl Measure {
                 use crate::functions::udwf::{
                     mr_first_udwf, mr_last_udwf, mr_next_udwf, mr_prev_udwf,
                 };
-                use datafusion_functions_window::nth_value::{
+                use datafusion::functions_window::nth_value::{
                     first_value_udwf, last_value_udwf,
                 };
                 let fun = udf.fun();

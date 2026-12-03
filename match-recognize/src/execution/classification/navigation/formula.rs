@@ -21,8 +21,8 @@ use crate::execution::classification::PACKED_CLASSIFY_CHUNK_ROWS;
 use crate::execution::classification::packed::{ColumnThresholds, StaticClassification};
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
-use datafusion_common::{Result, ScalarValue};
 use std::collections::BTreeMap;
 use std::ops::Range;
 

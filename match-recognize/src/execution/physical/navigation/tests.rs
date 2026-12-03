@@ -18,19 +18,19 @@ use crate::execution::classification::{StaticClassification, StaticRule};
 use crate::planning::logical::MatchRecognize;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::common::DFSchema;
+use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::{Expr, LogicalPlan, Operator, WindowFunctionDefinition};
-use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
-use datafusion::prelude::SessionContext;
-use datafusion_common::DFSchema;
-use datafusion_common::{Result, ScalarValue};
-use datafusion_physical_expr::ScalarFunctionExpr;
-use datafusion_physical_expr::expressions::{
+use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr,
     Literal,
 };
-use datafusion_physical_expr::projection::ProjectionExpr;
-use datafusion_physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion::physical_expr::projection::ProjectionExpr;
+use datafusion::physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use datafusion::prelude::SessionContext;
 use std::{collections::HashSet, sync::Arc};
 
 #[test]
@@ -119,8 +119,8 @@ async fn flatten_projections_preserves_fallible_in_list_item() -> Result<()> {
     use datafusion::arrow::array::Int64Array;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
-    use datafusion_execution::TaskContext;
-    use datafusion_physical_plan::collect;
+    use datafusion::execution::TaskContext;
+    use datafusion::physical_plan::collect;
 
     let batch = RecordBatch::try_from_iter([(
         "a",
@@ -502,7 +502,7 @@ fn coalesce_shifted_comparison_binds_exact_3vl_formula() -> Result<()> {
     use crate::execution::storage::history_buffer::SharedHistoryBuffer;
     use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -613,7 +613,7 @@ fn shifted_literal_comparisons_absorb_defaults_and_nulls_across_partitions() -> 
     use crate::execution::storage::history_buffer::SharedHistoryBuffer;
     use datafusion::arrow::array::{ArrayRef, Int32Array};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
@@ -1622,8 +1622,8 @@ fn bind_formula_rolls_back_raw_on_speculative_fallback() -> Result<()> {
 
 #[test]
 fn flatten_projections_stops_at_lambda_expr() -> Result<()> {
+    use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable};
     use datafusion::physical_plan::empty::EmptyExec;
-    use datafusion_physical_expr::expressions::{LambdaExpr, LambdaVariable};
 
     let s2 = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int64, false),

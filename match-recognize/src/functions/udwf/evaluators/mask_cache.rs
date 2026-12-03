@@ -19,7 +19,7 @@
 use std::collections::VecDeque;
 
 use datafusion::arrow::array::{Array, BooleanArray};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 /// Find the `offset`-th (0-indexed) match without allocating an index table.
 pub(super) fn nth_first_match_index(

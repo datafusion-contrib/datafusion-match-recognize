@@ -671,7 +671,7 @@ fn child_pruning_rechecks_newly_mandatory_anchor_constraints() {
 
 #[test]
 fn impossible_grouped_anchor_normalizes_before_nfa_compile_limits()
--> datafusion_common::Result<()> {
+-> datafusion::common::Result<()> {
     use crate::nfa::{CompiledAutomaton, PatternCompileLimits};
 
     let pattern = concat(vec![
@@ -705,7 +705,7 @@ fn impossible_grouped_anchor_normalizes_before_nfa_compile_limits()
 
 #[test]
 fn required_prefix_prunes_start_anchored_arms_before_compile_limits()
--> datafusion_common::Result<()> {
+-> datafusion::common::Result<()> {
     use crate::nfa::{CompiledAutomaton, PatternCompileLimits};
     use RepetitionQuantifier::{AtMostOne, Exactly};
 

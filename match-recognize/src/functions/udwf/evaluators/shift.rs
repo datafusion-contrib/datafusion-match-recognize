@@ -19,8 +19,8 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, ArrayRef, new_null_array};
 use datafusion::arrow::compute::concat;
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::{Result, ScalarValue, arrow_datafusion_err};
 use datafusion::logical_expr::PartitionEvaluator;
-use datafusion_common::{Result, ScalarValue, arrow_datafusion_err};
 
 use crate::functions::navigation_common::{
     LogicalAnchor, NavigationKind, nullable_navigation_data_type,
@@ -170,7 +170,7 @@ impl PartitionEvaluator for MatchRecognizeShiftEvaluator {
         // With bounded execution disabled for masked NEXT/PREV, the mask should always
         // cover all rows being evaluated. If not, there's a bug in partition construction.
         if mask_arr.len() != data_arr.len() {
-            return Err(datafusion_common::DataFusionError::Internal(format!(
+            return Err(datafusion::common::DataFusionError::Internal(format!(
                 "Mask length {} does not match data length {} in MATCH_RECOGNIZE window function",
                 mask_arr.len(),
                 data_arr.len()
@@ -207,7 +207,7 @@ impl PartitionEvaluator for MatchRecognizeShiftEvaluator {
         range: &Range<usize>,
     ) -> Result<ScalarValue> {
         if self.mask_provided {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "masked navigation requires whole-partition evaluate_all"
             );
         }

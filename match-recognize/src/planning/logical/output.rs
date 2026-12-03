@@ -85,11 +85,12 @@ fn edge_direction(aggregate: &AggregateFunction) -> Option<bool> {
         return None;
     }
     let function = aggregate.func.as_ref();
-    if function == datafusion_functions_aggregate::first_last::first_value_udaf().as_ref()
+    if function
+        == datafusion::functions_aggregate::first_last::first_value_udaf().as_ref()
     {
         Some(false)
     } else if function
-        == datafusion_functions_aggregate::first_last::last_value_udaf().as_ref()
+        == datafusion::functions_aggregate::first_last::last_value_udaf().as_ref()
     {
         Some(true)
     } else {
@@ -366,7 +367,7 @@ fn direct_summary<'a>(
         return direct_shift_summary(aggregate, target_type);
     };
     let simple_classifier = || assigned_classifier(filter);
-    let count = datafusion_functions_aggregate::count::count_udaf();
+    let count = datafusion::functions_aggregate::count::count_udaf();
     if Arc::ptr_eq(aggregate.func.inner(), count.inner())
         && params.order_by.is_empty()
         && matches!(

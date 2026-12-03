@@ -30,8 +30,8 @@ use crate::execution::physical::virtual_input::VirtualInputMapping;
 use crate::nfa::{AutomatonStateId, CompiledAutomaton, PatternCompileLimits};
 use crate::planning::{ManagedAggregateBackend, ManagedAggregateBackendSet};
 use datafusion::arrow::datatypes::DataType;
-use datafusion_common::Result;
-use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::common::Result;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use smallvec::SmallVec;
 
 use super::aggregate_runtime::ManagedAccumulatorEvaluator;
@@ -212,10 +212,10 @@ impl MatcherProgram {
 
     pub(super) fn new_candidate_history(
         &self,
-        memory: &datafusion_execution::memory_pool::MemoryReservation,
+        memory: &datafusion::execution::memory_pool::MemoryReservation,
     ) -> Result<crate::execution::deferred::CandidateHistory> {
         let factory = self.history_factory.as_ref().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "History predicate has no bound evaluator"
             )
         })?;

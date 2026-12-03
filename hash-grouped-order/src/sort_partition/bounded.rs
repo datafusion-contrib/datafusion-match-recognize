@@ -22,8 +22,8 @@ use crate::gather::ScratchReservation;
 use crate::stream::maybe_yield;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::row::{Row, RowConverter, Rows, SortField};
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
@@ -219,14 +219,14 @@ pub(crate) async fn sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
         .checked_mul(size_of::<(K, T)>())
         .and_then(|n| n.checked_add(count.checked_mul(size_of::<Entry<K, T>>())?))
         .ok_or_else(|| {
-            datafusion_common::DataFusionError::ResourcesExhausted(
+            datafusion::common::DataFusionError::ResourcesExhausted(
                 "HashGroupedOrder prekeyed sort scratch overflow".to_string(),
             )
         })?;
     scratch.try_grow(copy_bytes)?;
     let mut src = Vec::new();
     src.try_reserve_exact(entries.len()).map_err(|e| {
-        datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+        datafusion::common::DataFusionError::ResourcesExhausted(e.to_string())
     })?;
     for chunk in entries.chunks(quantum) {
         src.extend_from_slice(chunk);
@@ -278,7 +278,7 @@ mod tests {
     use super::*;
     use datafusion::arrow::array::UInt32Array;
     use datafusion::arrow::datatypes::DataType;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::sync::Arc;
@@ -302,7 +302,7 @@ mod tests {
                     if deny {
                         assert!(matches!(
                             result,
-                            Err(datafusion_common::DataFusionError::ResourcesExhausted(
+                            Err(datafusion::common::DataFusionError::ResourcesExhausted(
                                 _
                             ))
                         ));
@@ -377,7 +377,7 @@ mod tests {
         .await;
         assert!(matches!(
             result,
-            Err(datafusion_common::DataFusionError::ResourcesExhausted(_))
+            Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
         ));
         assert_eq!(pool.reserved(), 0);
     }

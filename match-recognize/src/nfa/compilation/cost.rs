@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use crate::core::{Pattern, RepetitionQuantifier, Symbol};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 pub(crate) const METRIC_PERMUTE_BRANCHES: &str = "permute branches";
 pub(crate) const METRIC_NFA_STATES: &str = "NFA states";

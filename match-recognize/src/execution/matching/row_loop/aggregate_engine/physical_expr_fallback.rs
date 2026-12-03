@@ -23,12 +23,12 @@ use datafusion::arrow::array::Array;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::array::BooleanArray;
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::DataFusionError;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::ColumnarValue;
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::scalar::ScalarValue;
-use datafusion_common::DataFusionError;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
 /// Own the materialized columns' charge through evaluation, including arrays
@@ -173,12 +173,12 @@ mod fallback_tests {
     use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, UInt32Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::physical_plan::PhysicalExpr;
-    use datafusion::scalar::ScalarValue;
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
+    use datafusion::physical_plan::PhysicalExpr;
+    use datafusion::scalar::ScalarValue;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -750,8 +750,8 @@ mod extended_batch_tests {
     use datafusion::arrow::array::{Array, BooleanArray, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::DataFusionError;
     use datafusion::scalar::ScalarValue;
-    use datafusion_common::DataFusionError;
     use std::sync::Arc;
 
     fn metadata_batch() -> RecordBatch {
@@ -776,7 +776,7 @@ mod extended_batch_tests {
     #[test]
     fn live_batch_keeps_evicted_and_uncached_columns_charged() {
         use crate::execution::matching::row_loop::arena::SingleRowArrayArenaPolicy;
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 
@@ -1057,7 +1057,7 @@ mod extended_batch_tests {
 fn normalize_columnar_bool(result: ColumnarValue) -> Result<Option<bool>> {
     match result {
         ColumnarValue::Scalar(ScalarValue::Boolean(value)) => Ok(value),
-        ColumnarValue::Scalar(value) => datafusion_common::internal_err!(
+        ColumnarValue::Scalar(value) => datafusion::common::internal_err!(
             "MATCH_RECOGNIZE DEFINE expression returned scalar type {:?}, expected Boolean",
             value.data_type()
         ),

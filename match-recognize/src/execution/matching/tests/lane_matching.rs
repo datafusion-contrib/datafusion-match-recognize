@@ -716,7 +716,7 @@ fn lane_possessive_nullable_suffix_matches_generic() {
 
 #[test]
 fn lane_match_number_predicate_matches_generic() {
-    use datafusion_expr::{col, lit};
+    use datafusion::logical_expr::{col, lit};
 
     for skip in [
         ResolvedAfterMatchSkip::PastLastRow,
@@ -742,7 +742,7 @@ fn lane_match_number_predicate_matches_generic() {
                 vec![],
             );
             let local_b: Arc<dyn PhysicalExpr> =
-                Arc::new(datafusion_physical_expr::expressions::Literal::new(
+                Arc::new(datafusion::physical_expr::expressions::Literal::new(
                     datafusion::scalar::ScalarValue::Boolean(Some(true)),
                 ));
             let programs = SymbolProgramTable::try_new(
@@ -871,17 +871,18 @@ fn permutation_range_lane_matches_general_precedence_and_output() {
         .try_build()
         .unwrap();
         let physical = Arc::new(datafusion::physical_plan::expressions::BinaryExpr::new(
-            Arc::new(datafusion_physical_expr::expressions::Column::new(
+            Arc::new(datafusion::physical_expr::expressions::Column::new(
                 &managed_a,
                 batch.num_columns() - 1,
             )),
             datafusion::logical_expr::Operator::GtEq,
-            Arc::new(datafusion_physical_expr::expressions::Literal::new(
+            Arc::new(datafusion::physical_expr::expressions::Literal::new(
                 datafusion::scalar::ScalarValue::Int64(Some(2)),
             )),
         )) as Arc<dyn PhysicalExpr>;
         let predicate = predicate_test_helper::compile(
-            datafusion_expr::col("__mr_managed_agg_0").gt_eq(datafusion_expr::lit(2_i64)),
+            datafusion::logical_expr::col("__mr_managed_agg_0")
+                .gt_eq(datafusion::logical_expr::lit(2_i64)),
             &[VmScalarType::Int64],
             vec![],
         );

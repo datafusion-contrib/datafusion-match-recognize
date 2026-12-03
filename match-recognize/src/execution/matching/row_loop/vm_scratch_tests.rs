@@ -28,8 +28,8 @@ use crate::execution::matching::row_loop::types::{
     NavigationReadView, PackedNavigationLayout,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::Result;
 use datafusion::scalar::ScalarValue;
-use datafusion_common::Result;
 
 fn bind(data_type: DataType, source: AggregateValueSource) -> BoundStateCell {
     bind_with_nonnull(data_type, source, None)
@@ -994,7 +994,7 @@ fn long_register_hydration_cancels_coarsely_and_retries_exactly() {
             &mut |units| {
                 reports.push(units);
                 if cancel {
-                    datafusion_common::exec_err!("cancelled")
+                    datafusion::common::exec_err!("cancelled")
                 } else {
                     Ok(())
                 }
@@ -1167,7 +1167,7 @@ fn decimal_hydration_overflow_precedes_cancellation_and_empty_average_is_null()
         &mut scalars,
         &mut |units| {
             reports.push(units);
-            datafusion_common::exec_err!("cancelled")
+            datafusion::common::exec_err!("cancelled")
         },
     )
     .unwrap_err();

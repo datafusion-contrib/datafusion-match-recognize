@@ -33,7 +33,7 @@ use datafusion::arrow::datatypes::{
     TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type,
     UInt64Type,
 };
-use datafusion_common::{Result, internal_err};
+use datafusion::common::{Result, internal_err};
 
 /// Supported specialized single-column `ORDER BY` dispatch modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +249,7 @@ pub(super) fn cap_bytes<T>(v: &Vec<T>) -> usize {
 
 pub(super) fn checked_scratch_bytes(rows: usize, elem_bytes: usize) -> Result<usize> {
     rows.checked_mul(elem_bytes).ok_or_else(|| {
-        datafusion_common::DataFusionError::ResourcesExhausted(
+        datafusion::common::DataFusionError::ResourcesExhausted(
             "HashGroupedOrder sort scratch size overflow".to_string(),
         )
     })
@@ -295,7 +295,7 @@ impl<'a> FixedCol<SliceStorage<'a>> {
                 .as_any()
                 .downcast_ref::<PrimitiveArray<T>>()
                 .ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "HashGroupedOrder batch key downcast failed"
                     )
                 })?;
@@ -317,7 +317,7 @@ impl<'a> FixedCol<SliceStorage<'a>> {
 
 pub(super) fn order_column(batch: &[ArrayRef], col_idx: usize) -> Result<&ArrayRef> {
     batch.get(col_idx).ok_or_else(|| {
-        datafusion_common::internal_datafusion_err!(
+        datafusion::common::internal_datafusion_err!(
             "HashGroupedOrder sorter missing ORDER BY column {col_idx} (batch has {} columns)",
             batch.len()
         )
@@ -334,10 +334,10 @@ async fn extract_prim<T: ArrowPrimitiveType>(
     let mut nulls = Vec::new();
     let mut has_nulls = false;
     values.try_reserve_exact(order_columns.len()).map_err(|e| {
-        datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+        datafusion::common::DataFusionError::ResourcesExhausted(e.to_string())
     })?;
     nulls.try_reserve_exact(order_columns.len()).map_err(|e| {
-        datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+        datafusion::common::DataFusionError::ResourcesExhausted(e.to_string())
     })?;
     let quantum = cooperative
         .as_ref()
@@ -348,7 +348,7 @@ async fn extract_prim<T: ArrowPrimitiveType>(
                 .as_any()
                 .downcast_ref::<PrimitiveArray<T>>()
                 .ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "HashGroupedOrder sorter primitive downcast failed"
                     )
                 })?;

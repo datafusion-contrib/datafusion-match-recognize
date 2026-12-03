@@ -37,7 +37,7 @@ use crate::execution::matching::{
 };
 use crate::nfa::CompiledAutomaton;
 use crate::planning::logical::MetadataEndpoint;
-use datafusion_common::{DataFusionError, Result, internal_err};
+use datafusion::common::{DataFusionError, Result, internal_err};
 
 use super::OutputRowRef;
 
@@ -683,7 +683,7 @@ impl MatchRowsEncoder {
         fill_order: SelectedPathFillOrder,
     ) -> Result<SelectedPathValidator<'a>> {
         if automaton.num_symbols() != self.automaton.num_symbols() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "selected runtime graph changed the output symbol domain"
             );
         }

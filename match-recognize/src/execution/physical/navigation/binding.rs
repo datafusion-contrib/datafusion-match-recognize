@@ -25,18 +25,18 @@ use crate::execution::physical::classification::{
     comparison_expr, comparison_type, membership, raw_column, typed_literal,
 };
 use datafusion::arrow::datatypes::DataType;
+use datafusion::common::ScalarValue;
 use datafusion::functions::core::coalesce::CoalesceFunc;
 use datafusion::logical_expr::Operator;
-use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::ScalarValue;
-use datafusion_physical_expr::ScalarFunctionExpr;
-use datafusion_physical_expr::expressions::{
+use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr,
     Literal,
 };
-use datafusion_physical_expr::projection::ProjectionExpr;
-use datafusion_physical_expr::utils::collect_columns;
-use datafusion_physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_expr::projection::ProjectionExpr;
+use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_plan::PhysicalExpr;
 use std::{collections::HashSet, sync::Arc};
 
 pub(super) fn bind_neighbor(

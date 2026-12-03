@@ -49,9 +49,9 @@ impl AggregateUDFImpl for SameNameCustomAggregate {
 
     fn return_field(&self, args: &[FieldRef]) -> Result<FieldRef> {
         if self.name == "count" {
-            datafusion_functions_aggregate::count::count_udaf().return_field(args)
+            datafusion::functions_aggregate::count::count_udaf().return_field(args)
         } else {
-            datafusion_expr::udaf_default_return_field(self, args)
+            datafusion::logical_expr::udaf_default_return_field(self, args)
         }
     }
 
@@ -59,14 +59,14 @@ impl AggregateUDFImpl for SameNameCustomAggregate {
         &self,
         acc_args: datafusion::logical_expr::function::AccumulatorArgs,
     ) -> Result<Box<dyn Accumulator>> {
-        datafusion_functions_aggregate::count::count_udaf().accumulator(acc_args)
+        datafusion::functions_aggregate::count::count_udaf().accumulator(acc_args)
     }
 
     fn state_fields(
         &self,
         args: datafusion::logical_expr::function::StateFieldsArgs,
     ) -> Result<Vec<FieldRef>> {
-        datafusion_functions_aggregate::count::count_udaf().state_fields(args)
+        datafusion::functions_aggregate::count::count_udaf().state_fields(args)
     }
 }
 

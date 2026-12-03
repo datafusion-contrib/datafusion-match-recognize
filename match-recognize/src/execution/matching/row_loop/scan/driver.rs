@@ -29,7 +29,7 @@ use crate::execution::matching::row_loop::state::{
 };
 use crate::execution::matching::row_loop::symbol_evaluator::SymbolEvaluator;
 use crate::execution::matching::row_loop::thread_store::ThreadBuffers;
-use datafusion_common::Result;
+use datafusion::common::Result;
 use std::mem::size_of;
 
 pub(super) struct ScanLoopDriver<'a, 'ctx, 'session, 'active, AP> {
@@ -88,7 +88,7 @@ where
 
     fn reconcile_position_history_memory(&mut self, absolute_row: usize) -> Result<()> {
         let exhausted = || {
-            datafusion_common::DataFusionError::ResourcesExhausted(
+            datafusion::common::DataFusionError::ResourcesExhausted(
                 "MATCH_RECOGNIZE position-history accounting exceeds usize".into(),
             )
         };
@@ -124,14 +124,14 @@ where
             .ctx
             .scan_frontiers(self.matcher.program.config().max_prev_offset)?
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE position-history accounting requires a live candidate"
                 )
             })?;
         let candidate_start =
             absolute_row_to_usize(frontiers.candidate_start_abs(), "candidate start")?;
         let candidate_offset = absolute_row.checked_sub(candidate_start).ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE position-history row {absolute_row} precedes candidate start {candidate_start}"
             )
         })?;
@@ -236,7 +236,7 @@ where
         let ctx = &mut *session.ctx;
         let active_generation = ctx.thread_store.active_generation;
         if active_generation.get() == 0 {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot execute transitions without an active container generation"
             );
         }
@@ -333,12 +333,12 @@ where
 
     fn finalize_row(&mut self, frame: &mut ScanResumeFrame) -> Result<()> {
         if self.buffers.pending_transition.is_some() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot publish a row with a pending successor"
             );
         }
         if !frame.resume.is_row_in_progress() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot finish a row from resume phase {}",
                 frame.resume.name()
             );
@@ -387,7 +387,7 @@ where
         );
 
         if frame.resume.is_row_in_progress() && frame.current_row >= total_proc_rows {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE resume phase {} has no processable active row",
                 frame.resume.name()
             );
@@ -399,7 +399,7 @@ where
             let absolute_row = provider_origin
                 .checked_add(frame.current_row)
                 .ok_or_else(|| {
-                    datafusion_common::DataFusionError::ResourcesExhausted(
+                    datafusion::common::DataFusionError::ResourcesExhausted(
                         "MATCH_RECOGNIZE scan row exceeds usize".to_string(),
                     )
                 })?;
@@ -427,7 +427,7 @@ where
         }
 
         if !frame.resume.is_start_row() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE cannot finish scan from resume phase {}",
                 frame.resume.name()
             );
@@ -444,7 +444,7 @@ mod tests {
     use crate::execution::matching::row_loop::state::{
         ActiveContainerGeneration, ResumeFrame, ScanContext,
     };
-    use datafusion_common::{DataFusionError, Result};
+    use datafusion::common::{DataFusionError, Result};
 
     fn restore_sentinel_frame(outcome: Result<ComputeStep>) -> Result<ComputeStep> {
         let mut context = ScanContext::new(3, 2, 1);

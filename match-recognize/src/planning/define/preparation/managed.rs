@@ -41,10 +41,10 @@ use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
     DistinctHandling, Expr, ExprSchemable, Operator, Volatility, WindowFunctionDefinition,
 };
-use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
-use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-use datafusion_physical_expr::expressions::{Column as PhysicalColumn, Literal};
-use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
+use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;

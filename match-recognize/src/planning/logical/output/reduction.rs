@@ -18,8 +18,8 @@ use super::{LogicalSelectedMatchSummary, assigned_classifier};
 use crate::core::is_reserved_internal_column_name;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Column, DFSchema};
+use datafusion::functions_aggregate::{average, count, min_max, sum};
 use datafusion::logical_expr::{AggregateUDF, Expr, ExprSchemable};
-use datafusion_functions_aggregate::{average, count, min_max, sum};
 use std::sync::Arc;
 
 /// Reduction over an original primitive input column in match order.

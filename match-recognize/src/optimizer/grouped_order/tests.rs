@@ -18,6 +18,8 @@ use std::sync::Arc;
 use crate::config::MatchRecognizeConfig;
 use crate::execution::physical::is_match_recognize_exec;
 use datafusion::arrow::compute::concat_batches;
+use datafusion::common::Result;
+use datafusion::common::config::ConfigOptions;
 use datafusion::physical_expr::LexOrdering;
 use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
 use datafusion::physical_plan::execution_plan::{
@@ -26,8 +28,6 @@ use datafusion::physical_plan::execution_plan::{
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, collect};
-use datafusion_common::Result;
-use datafusion_common::config::ConfigOptions;
 use datafusion_hash_grouped_order::{
     GroupEmitOrder, HashGroupedOrderExec, InputOrderHint,
 };
@@ -662,6 +662,7 @@ async fn roundtrip_collapse_keeps_valid_single_partition_order() -> Result<()> {
 #[tokio::test]
 async fn roundtrip_collapse_preserves_copartitioned_siblings() -> Result<()> {
     use super::collapse_roundrobin_window_roundtrip;
+    use datafusion::common::{JoinType, NullEquality};
     use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
     use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::execution_plan::InvariantLevel;
@@ -669,7 +670,6 @@ async fn roundtrip_collapse_preserves_copartitioned_siblings() -> Result<()> {
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
     use datafusion::physical_plan::union::InterleaveExec;
-    use datafusion_common::{JoinType, NullEquality};
 
     let (_, window) = roundtrip_window().await?;
     let left = add_window_roundtrip(&window, 2, false)?;

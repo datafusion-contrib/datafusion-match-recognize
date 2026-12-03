@@ -18,14 +18,14 @@ use std::sync::Mutex;
 use crate::core::MatchMetadataColumn;
 use datafusion::arrow::array::{Int64Array, StringArray};
 use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::utils::memory::get_record_batch_memory_size;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::logical_expr::{ColumnarValue, Operator, Volatility, create_udf};
+use datafusion::physical_expr::ScalarFunctionExpr;
+use datafusion::physical_expr::aggregate::{AggregateExprBuilder, LoweredAggregate};
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::utils::memory::get_record_batch_memory_size;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion_expr::{ColumnarValue, Operator, Volatility, create_udf};
-use datafusion_physical_expr::ScalarFunctionExpr;
-use datafusion_physical_expr::aggregate::{AggregateExprBuilder, LoweredAggregate};
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use crate::execution::deferred::compiler::{
     DeferredAggregateOperation, DeferredPredicateProgram,

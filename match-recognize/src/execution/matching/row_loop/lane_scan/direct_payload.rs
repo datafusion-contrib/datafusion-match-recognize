@@ -24,7 +24,7 @@ use crate::execution::matching::{
     ExecutableUserSymbolProgram, PatternMatcher,
 };
 use crate::execution::storage::bound_columns::BoundBatchRow;
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 #[inline]
 pub(crate) fn direct_quantum(yield_policy: YieldPolicy) -> usize {

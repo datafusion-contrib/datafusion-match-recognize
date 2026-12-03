@@ -24,8 +24,8 @@ use datafusion::arrow::array::UInt64Array;
 use datafusion::arrow::datatypes::SchemaRef;
 #[cfg(test)]
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use crate::config::CancellationPolicy;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
@@ -1141,7 +1141,7 @@ impl PartitionScan {
                     .canonical()
                     .cloned()
                     .ok_or_else(|| {
-                        datafusion_common::internal_datafusion_err!(
+                        datafusion::common::internal_datafusion_err!(
                             "MATCH_RECOGNIZE closed partition escaped its input head"
                         )
                     })
@@ -1328,7 +1328,7 @@ impl PartitionScan {
         let new_ranges = (head.ranges.len() + usize::from(implicit))
             .checked_sub(usize::from(head.continues_tail))
             .ok_or_else(|| {
-                datafusion_common::internal_datafusion_err!(
+                datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE continuing head has no physical range"
                 )
             })?;
@@ -1417,7 +1417,7 @@ impl PreparedPartitions {
             None => {
                 previous
                     .ok_or_else(|| {
-                        datafusion_common::internal_datafusion_err!(
+                        datafusion::common::internal_datafusion_err!(
                             "MATCH_RECOGNIZE prior partition lost its scan binding"
                         )
                     })?

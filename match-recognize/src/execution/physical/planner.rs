@@ -28,19 +28,19 @@ use datafusion::logical_expr::{
     Aggregate, Expr, ExprSchemable, Extension, LogicalPlan, Projection, col,
     expr::physical_name, physical_planning_context::PhysicalPlanningContext,
 };
+use datafusion::physical_expr::aggregate::LoweredAggregateBuilder;
+use datafusion::physical_expr::expressions::Column as PhysicalColumn;
+use datafusion::physical_expr::projection::ProjectionExpr;
+use datafusion::physical_plan::aggregates::{
+    AggregateExec, AggregateMode, PhysicalGroupBy,
+};
+use datafusion::physical_plan::execution_plan::Boundedness;
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties};
 use datafusion::physical_planner::{
     DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner,
 };
-use datafusion_physical_expr::aggregate::LoweredAggregateBuilder;
-use datafusion_physical_expr::expressions::Column as PhysicalColumn;
-use datafusion_physical_expr::projection::ProjectionExpr;
-use datafusion_physical_plan::aggregates::{
-    AggregateExec, AggregateMode, PhysicalGroupBy,
-};
-use datafusion_physical_plan::execution_plan::Boundedness;
-use datafusion_physical_plan::projection::ProjectionExec;
-use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
 use std::num::NonZeroUsize;
 
 use crate::core::{
@@ -838,7 +838,7 @@ fn unpartitioned_halo_is_profitable(
     let Ok(statistics) = context.compute(input.as_ref(), &StatisticsArgs::new()) else {
         return true;
     };
-    let datafusion_common::stats::Precision::Exact(rows) = statistics.num_rows else {
+    let datafusion::common::stats::Precision::Exact(rows) = statistics.num_rows else {
         return true;
     };
     // Qualification excludes empty matches. Use the physically pruned program
@@ -915,7 +915,7 @@ fn keyed_halo_is_profitable(
         let may_have_nulls = schema.field(column.index()).is_nullable()
             && !matches!(
                 key_stats.null_count,
-                datafusion_common::stats::Precision::Exact(0)
+                datafusion::common::stats::Precision::Exact(0)
             );
         let column_groups = distinct.saturating_add(usize::from(may_have_nulls));
         // Reject before multiplying so even extreme estimates cannot overflow.

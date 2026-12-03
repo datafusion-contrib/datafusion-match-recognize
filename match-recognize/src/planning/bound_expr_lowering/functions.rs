@@ -23,7 +23,7 @@ use crate::planning::logical::{
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::expr::AggregateFunctionParams;
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion_optimizer::simplify_expressions::ExprSimplifier;
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 
 pub(crate) fn simplified_literal(expr: &Expr, options: &ConfigOptions) -> Option<Expr> {
     if expr.is_volatile() || !expr.column_refs().is_empty() {
@@ -48,7 +48,7 @@ pub(crate) fn builtin_aggregate_udf(name: &str) -> Option<Arc<AggregateUDF>> {
         std::collections::HashMap<String, Arc<AggregateUDF>>,
     > = std::sync::LazyLock::new(|| {
         let mut by_name = std::collections::HashMap::new();
-        for udf in datafusion_functions_aggregate::all_default_aggregate_functions() {
+        for udf in datafusion::functions_aggregate::all_default_aggregate_functions() {
             for alias in udf.aliases() {
                 by_name.insert(alias.clone(), Arc::clone(&udf));
             }
@@ -57,11 +57,11 @@ pub(crate) fn builtin_aggregate_udf(name: &str) -> Option<Arc<AggregateUDF>> {
         // Source lowering also accepts these aliases for AVG and VAR_SAMP.
         by_name.insert(
             "average".to_string(),
-            datafusion_functions_aggregate::average::avg_udaf(),
+            datafusion::functions_aggregate::average::avg_udaf(),
         );
         by_name.insert(
             "variance".to_string(),
-            datafusion_functions_aggregate::variance::var_samp_udaf(),
+            datafusion::functions_aggregate::variance::var_samp_udaf(),
         );
         by_name
     });
@@ -72,8 +72,8 @@ pub(crate) fn builtin_aggregate_udf(name: &str) -> Option<Arc<AggregateUDF>> {
 
 pub(super) fn first_last_udaf(name: &str) -> Arc<AggregateUDF> {
     match name {
-        "first" => datafusion_functions_aggregate::first_last::first_value_udaf(),
-        "last" => datafusion_functions_aggregate::first_last::last_value_udaf(),
+        "first" => datafusion::functions_aggregate::first_last::first_value_udaf(),
+        "last" => datafusion::functions_aggregate::first_last::last_value_udaf(),
         _ => unreachable!("unsupported FIRST/LAST name"),
     }
 }
@@ -112,8 +112,8 @@ pub(super) fn mr_navigation_udwf(name: &str) -> Arc<WindowUDF> {
 
 pub(super) fn standard_navigation_udwf(name: &str) -> Arc<WindowUDF> {
     match name {
-        "prev" => datafusion_functions_window::lead_lag::lag_udwf(),
-        "next" => datafusion_functions_window::lead_lag::lead_udwf(),
+        "prev" => datafusion::functions_window::lead_lag::lag_udwf(),
+        "next" => datafusion::functions_window::lead_lag::lead_udwf(),
         _ => unreachable!("unsupported standard navigation name"),
     }
 }
@@ -440,8 +440,8 @@ mod tests {
     use crate::core::{MAX_NAVIGATION_OFFSET, NavigationOffset};
     use crate::planning::logical::valid_match_row_expr;
     use datafusion::arrow::datatypes::i256;
+    use datafusion::common::{ScalarValue, config::ConfigOptions};
     use datafusion::logical_expr::{col, lit};
-    use datafusion_common::{ScalarValue, config::ConfigOptions};
 
     #[test]
     fn navigation_offsets_share_exact_integer_and_decimal_validation() {
@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn aggregate_resolver_covers_datafusion_defaults_by_exact_identity() {
-        for expected in datafusion_functions_aggregate::all_default_aggregate_functions()
+        for expected in datafusion::functions_aggregate::all_default_aggregate_functions()
         {
             let actual = builtin_aggregate_udf(expected.name())
                 .unwrap_or_else(|| panic!("missing {}", expected.name()));
@@ -600,11 +600,11 @@ mod tests {
         for (name, expected) in [
             (
                 "average",
-                datafusion_functions_aggregate::average::avg_udaf(),
+                datafusion::functions_aggregate::average::avg_udaf(),
             ),
             (
                 "variance",
-                datafusion_functions_aggregate::variance::var_samp_udaf(),
+                datafusion::functions_aggregate::variance::var_samp_udaf(),
             ),
         ] {
             assert_eq!(
@@ -654,11 +654,11 @@ mod tests {
                 lit(3_i64),
             ),
             (
-                datafusion_functions::math::power().call(vec![lit(2_i64), lit(3_i64)]),
+                datafusion::functions::math::power().call(vec![lit(2_i64), lit(3_i64)]),
                 lit(8.0_f64),
             ),
             (
-                datafusion_functions::core::coalesce()
+                datafusion::functions::core::coalesce()
                     .call(vec![lit(1_i64), lit(2.5_f64)]),
                 lit(1.0_f64),
             ),

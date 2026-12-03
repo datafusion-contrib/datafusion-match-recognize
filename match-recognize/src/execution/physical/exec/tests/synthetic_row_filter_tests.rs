@@ -27,18 +27,18 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::concat_batches;
 use datafusion::arrow::datatypes::{DataType, Field, Int8Type, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::Result;
 use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
+use datafusion::execution::TaskContext;
 use datafusion::logical_expr::Operator;
-use datafusion_common::Result;
-use datafusion_execution::TaskContext;
-use datafusion_physical_expr::{
+use datafusion::physical_expr::{
     PhysicalExpr,
     expressions::{
         BinaryExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, NotExpr, lit,
     },
     utils::conjunction,
 };
-use datafusion_physical_plan::{
+use datafusion::physical_plan::{
     ExecutionPlan, collect,
     filter::{FilterExec, FilterExecBuilder},
     limit::LocalLimitExec,
@@ -69,8 +69,8 @@ fn window_matcher(pattern: Pattern) -> Result<Arc<dyn ExecutionPlan>> {
     let source = DataSourceExec::from_data_source(
         MemorySourceConfig::try_new(&[vec![batch]], schema, None)?
             .try_with_sort_information(vec![
-                datafusion_physical_expr::LexOrdering::new([
-                    datafusion_physical_expr::PhysicalSortExpr::new_default(Arc::new(
+                datafusion::physical_expr::LexOrdering::new([
+                    datafusion::physical_expr::PhysicalSortExpr::new_default(Arc::new(
                         Column::new("p", 1),
                     )),
                 ])
@@ -97,18 +97,18 @@ fn window_matcher(pattern: Pattern) -> Result<Arc<dyn ExecutionPlan>> {
 // optimization changing the Arrow fields before the filter under test.
 fn aggregate_window(
     input: Arc<dyn ExecutionPlan>,
-    function: Arc<datafusion_expr::AggregateUDF>,
-    argument: datafusion_expr::Expr,
-    filter: Option<datafusion_expr::Expr>,
+    function: Arc<datafusion::logical_expr::AggregateUDF>,
+    argument: datafusion::logical_expr::Expr,
+    filter: Option<datafusion::logical_expr::Expr>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     use crate::execution::physical::running_window;
-    use datafusion::physical_planner::DefaultPhysicalPlanner;
-    use datafusion::prelude::{SessionContext, col};
-    use datafusion_common::ScalarValue;
-    use datafusion_expr::{
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::{
         EmptyRelation, Expr, LogicalPlan, Window, WindowFrame, WindowFrameBound,
         WindowFrameUnits, WindowFunctionDefinition, expr::WindowFunction,
     };
+    use datafusion::physical_planner::DefaultPhysicalPlanner;
+    use datafusion::prelude::{SessionContext, col};
 
     let mut expr = WindowFunction::new(
         WindowFunctionDefinition::AggregateUDF(function),
@@ -149,8 +149,8 @@ fn aggregate_window(
 #[tokio::test]
 async fn fallible_window_filter_keeps_terminal_empty_match_and_error() -> Result<()> {
     use crate::execution::physical::running_window::StreamingMatchWindowExec;
+    use datafusion::physical_plan::windows::BoundedWindowAggExec;
     use datafusion::prelude::{col, lit};
-    use datafusion_physical_plan::windows::BoundedWindowAggExec;
 
     let matcher = window_matcher(Pattern::Symbol(Symbol::End))?;
     let ctx = Arc::new(TaskContext::default());
@@ -174,7 +174,7 @@ async fn fallible_window_filter_keeps_terminal_empty_match_and_error() -> Result
     // would block traversal before either fallible-FILTER guard is reached.
     let direct_window = aggregate_window(
         matcher.clone(),
-        datafusion_functions_aggregate::count::count_udaf(),
+        datafusion::functions_aggregate::count::count_udaf(),
         col("ord"),
         Some((lit(1i32) / col("p")).gt(lit(0i32))),
     )?;
@@ -187,7 +187,7 @@ async fn fallible_window_filter_keeps_terminal_empty_match_and_error() -> Result
 
     let direct_count = aggregate_window(
         matcher.clone(),
-        datafusion_functions_aggregate::count::count_udaf(),
+        datafusion::functions_aggregate::count::count_udaf(),
         col("ord"),
         None,
     )?;
@@ -200,27 +200,29 @@ async fn fallible_window_filter_keeps_terminal_empty_match_and_error() -> Result
 
     // This helper bypasses the physical optimizer, so supply the ordering
     // required by the bounded fallback explicitly, including both partition keys.
-    let ordering = datafusion_physical_expr::LexOrdering::new(
+    let ordering = datafusion::physical_expr::LexOrdering::new(
         [
             ("p", 1),
             ("__mr_match_number", 3),
             ("__mr_match_sequence_number", 4),
         ]
-        .map(|(name, index)| datafusion_physical_expr::PhysicalSortExpr {
-            expr: Arc::new(Column::new(name, index)),
-            options: datafusion::arrow::compute::SortOptions {
-                descending: false,
-                nulls_first: false,
+        .map(
+            |(name, index)| datafusion::physical_expr::PhysicalSortExpr {
+                expr: Arc::new(Column::new(name, index)),
+                options: datafusion::arrow::compute::SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
             },
-        }),
+        ),
     )
     .unwrap();
-    let matcher = Arc::new(datafusion_physical_plan::sorts::sort::SortExec::new(
+    let matcher = Arc::new(datafusion::physical_plan::sorts::sort::SortExec::new(
         ordering, matcher,
     ));
     let window = aggregate_window(
         matcher,
-        datafusion_functions_aggregate::count::count_udaf(),
+        datafusion::functions_aggregate::count::count_udaf(),
         col("ord"),
         Some((lit(1i32) / col("p")).gt(lit(0i32))),
     )?;
@@ -250,8 +252,8 @@ async fn absorbed_filter_through_window_keeps_ordered_dictionary_and_fetch() -> 
     ))?;
     let window = aggregate_window(
         matcher,
-        datafusion_functions_aggregate::count::count_udaf(),
-        datafusion_expr::col("ord"),
+        datafusion::functions_aggregate::count::count_udaf(),
+        datafusion::logical_expr::col("ord"),
         None,
     )?;
     assert!(window.is::<StreamingMatchWindowExec>());
@@ -307,14 +309,14 @@ async fn absorbed_filter_through_window_keeps_ordered_dictionary_and_fetch() -> 
 async fn streaming_decimal_avg_absorption_requires_safe_singleton_scaling() -> Result<()>
 {
     use crate::execution::physical::running_window::StreamingMatchWindowExec;
-    use datafusion_common::ScalarValue;
+    use datafusion::common::ScalarValue;
 
     for scale in [-1, 0] {
         for value in [None, Some(1)] {
             let window = aggregate_window(
                 window_matcher(Pattern::Symbol(Symbol::End))?,
-                datafusion_functions_aggregate::average::avg_udaf(),
-                datafusion_expr::lit(ScalarValue::Decimal128(value, 10, scale)),
+                datafusion::functions_aggregate::average::avg_udaf(),
+                datafusion::logical_expr::lit(ScalarValue::Decimal128(value, 10, scale)),
                 None,
             )?;
             assert!(window.is::<StreamingMatchWindowExec>());

@@ -71,7 +71,7 @@ fn coalesce_preparation_rejects_dictionary_bearing_results() {
     let dictionary =
         DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
     let nested = DataType::new_list(dictionary.clone(), true);
-    let coalesce = datafusion_functions::core::coalesce();
+    let coalesce = datafusion::functions::core::coalesce();
     for (data_type, safe) in [
         (dictionary, false),
         (nested, false),
@@ -414,20 +414,20 @@ fn scalar_function_preparation_admits_only_proven_infallible_builtins() {
         ("part_name", DataType::Utf8),
     ]);
 
-    let substr = datafusion_functions::unicode::substr();
-    let char_len = datafusion_functions::unicode::character_length();
-    let octet_len = datafusion_functions::string::octet_length();
-    let lower = datafusion_functions::string::lower();
-    let upper = datafusion_functions::string::upper();
-    let btrim = datafusion_functions::string::btrim();
-    let ltrim = datafusion_functions::string::ltrim();
-    let rtrim = datafusion_functions::string::rtrim();
-    let starts_with = datafusion_functions::string::starts_with();
-    let ends_with = datafusion_functions::string::ends_with();
-    let contains = datafusion_functions::string::contains();
-    let abs = datafusion_functions::math::abs();
-    let coalesce = datafusion_functions::core::coalesce();
-    let date_part = datafusion_functions::datetime::date_part();
+    let substr = datafusion::functions::unicode::substr();
+    let char_len = datafusion::functions::unicode::character_length();
+    let octet_len = datafusion::functions::string::octet_length();
+    let lower = datafusion::functions::string::lower();
+    let upper = datafusion::functions::string::upper();
+    let btrim = datafusion::functions::string::btrim();
+    let ltrim = datafusion::functions::string::ltrim();
+    let rtrim = datafusion::functions::string::rtrim();
+    let starts_with = datafusion::functions::string::starts_with();
+    let ends_with = datafusion::functions::string::ends_with();
+    let contains = datafusion::functions::string::contains();
+    let abs = datafusion::functions::math::abs();
+    let coalesce = datafusion::functions::core::coalesce();
+    let date_part = datafusion::functions::datetime::date_part();
     let fake_substr: ScalarUDF = create_udf(
         "substr",
         vec![DataType::Utf8View, DataType::Int64, DataType::Int64],
@@ -676,7 +676,7 @@ fn case_expressions_precompute_only_when_every_branch_is_infallible() {
         &decimal_case.clone().gt(lit(20000_i64)),
         &schema
     ));
-    let b_tier = datafusion_functions::core::coalesce()
+    let b_tier = datafusion::functions::core::coalesce()
         .call(vec![col("discount"), lit(0_i64)])
         .lt_eq(lit(0.06_f64))
         .and(decimal_case.gt(lit(20000_i64)));
@@ -923,7 +923,7 @@ fn run_end_encoded_results_are_rejected_in_case_coalesce_and_null_casts() {
     let list_ree = DataType::new_list(ree_i16.clone(), true);
     let struct_ree =
         DataType::Struct(vec![Field::new("r", ree_i16.clone(), true)].into());
-    let coalesce = datafusion_functions::core::coalesce();
+    let coalesce = datafusion::functions::core::coalesce();
 
     for (label, data_type) in [
         ("ree_i16", ree_i16.clone()),
@@ -1099,9 +1099,9 @@ fn starts_with_preparation_probes_escaped_like_regex_for_wildcard_literals() {
         ("large_text", DataType::LargeUtf8),
         ("prefix", DataType::Utf8),
     ]);
-    let starts_with = datafusion_functions::string::starts_with();
-    let lower = datafusion_functions::string::lower();
-    let coalesce = datafusion_functions::core::coalesce();
+    let starts_with = datafusion::functions::string::starts_with();
+    let lower = datafusion::functions::string::lower();
+    let coalesce = datafusion::functions::core::coalesce();
     let filler = "a".repeat(1_000_000);
 
     for (label, expr, safe) in [
@@ -1242,7 +1242,7 @@ fn union_results_are_rejected_in_case_and_coalesce() {
     let list_union = DataType::new_list(non_null_union.clone(), true);
     let plain_struct =
         DataType::Struct(vec![Field::new("i", DataType::Int64, true)].into());
-    let coalesce = datafusion_functions::core::coalesce();
+    let coalesce = datafusion::functions::core::coalesce();
 
     for (label, data_type, safe) in [
         ("empty_union", empty_union, false),
@@ -1539,7 +1539,7 @@ fn type_bounds_are_validated_in_ordering_case_coalesce_abs_and_octet_length() {
 
     // CASE and COALESCE must enforce scalar_value_type_is_safe(&target)
     // even when all branches share the same type.
-    let coalesce = datafusion_functions::core::coalesce();
+    let coalesce = datafusion::functions::core::coalesce();
     for (label, data_type, safe) in [
         ("valid map", make_map(false, false), true),
         ("nullable entries map", make_map(true, false), false),
@@ -1589,7 +1589,7 @@ fn type_bounds_are_validated_in_ordering_case_coalesce_abs_and_octet_length() {
     }
 
     // abs must reject invalid decimal precision/scale bounds.
-    let abs = datafusion_functions::math::abs();
+    let abs = datafusion::functions::math::abs();
     for (label, data_type, safe) in [
         ("d32 valid", DataType::Decimal32(9, 2), true),
         ("d32 prec=10", DataType::Decimal32(10, 0), false),
@@ -1608,7 +1608,7 @@ fn type_bounds_are_validated_in_ordering_case_coalesce_abs_and_octet_length() {
     }
 
     // octet_length must reject negative FixedSizeBinary lengths.
-    let octet_len = datafusion_functions::string::octet_length();
+    let octet_len = datafusion::functions::string::octet_length();
     for (len, safe) in [(0, true), (4, true), (-1, false)] {
         let schema = nullable_schema([("b", DataType::FixedSizeBinary(len))]);
         let expr = octet_len.call(vec![col("b")]);
@@ -1632,7 +1632,7 @@ fn date_part_and_two_arg_trim_match_datafusion_return_types() {
 
     // In Arrow 60.2.0 / DataFusion 56.0.0, Date32 supports Hour/Minute/Second
     // (returning 0) and DatePart::Second returns Int32 (not Float64).
-    let date_part = datafusion_functions::datetime::date_part();
+    let date_part = datafusion::functions::datetime::date_part();
     for (part, col_name) in [
         ("hour", "day"),
         ("minute", "day"),
@@ -1653,7 +1653,7 @@ fn date_part_and_two_arg_trim_match_datafusion_return_types() {
 
     // In DataFusion 56.0.0, btrim/ltrim/rtrim keep arg0's type and cast arg1
     // to arg0's type at runtime.
-    let btrim = datafusion_functions::string::btrim();
+    let btrim = datafusion::functions::string::btrim();
     let large_with_view = btrim.call(vec![col("large_col"), col("view_col")]);
     assert_eq!(
         large_with_view.get_type(&schema).unwrap(),
@@ -1678,7 +1678,7 @@ fn nullif_preparation_requires_safe_comparison_and_null_values() {
         (DataType::new_list(DataType::Int64, true), false),
     ] {
         let schema = nullable_schema([("a", data_type.clone()), ("b", data_type)]);
-        let expr = datafusion_functions::core::nullif().call(vec![col("a"), col("b")]);
+        let expr = datafusion::functions::core::nullif().call(vec![col("a"), col("b")]);
         assert_eq!(can_precompute(&expr, &schema), safe);
     }
 }
@@ -1686,18 +1686,18 @@ fn nullif_preparation_requires_safe_comparison_and_null_values() {
 #[test]
 fn null_function_results_use_coerced_types_in_enclosing_comparisons() {
     use datafusion::common::tree_node::TreeNode;
-    use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+    use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
     let schema =
         nullable_schema([("txt", DataType::Utf8), ("large_text", DataType::LargeUtf8)]);
     for (value, expected_type, other) in [
         (
-            datafusion_functions::math::abs().call(vec![lit(ScalarValue::Null)]),
+            datafusion::functions::math::abs().call(vec![lit(ScalarValue::Null)]),
             DataType::Float64,
             col("txt"),
         ),
         (
-            datafusion_functions::core::nullif()
+            datafusion::functions::core::nullif()
                 .call(vec![lit(ScalarValue::Null), lit(ScalarValue::Null)]),
             DataType::Utf8View,
             col("large_text"),
@@ -1802,7 +1802,7 @@ async fn abs_null_comparison_does_not_cast_text_on_unreached_rows() -> Result<()
 #[test]
 fn expanded_scalar_functions_match_datafusion_coercion_and_return_types() {
     use datafusion::common::tree_node::TreeNode;
-    use datafusion_optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+    use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
     let schema = nullable_schema([
         ("s", DataType::Utf8),
@@ -1821,47 +1821,55 @@ fn expanded_scalar_functions_match_datafusion_coercion_and_return_types() {
     ]);
 
     let precomputable = [
-        datafusion_functions::string::replace().call(vec![col("s"), lit("A"), lit("B")]),
-        datafusion_functions::string::replace().call(vec![col("sv"), lit("A"), lit("B")]),
-        datafusion_functions::string::replace().call(vec![col("sl"), lit("A"), lit("B")]),
-        datafusion_functions::string::concat().call(vec![col("s"), lit("-"), col("sv")]),
-        datafusion_functions::string::concat().call(vec![
+        datafusion::functions::string::replace().call(vec![col("s"), lit("A"), lit("B")]),
+        datafusion::functions::string::replace().call(vec![
+            col("sv"),
+            lit("A"),
+            lit("B"),
+        ]),
+        datafusion::functions::string::replace().call(vec![
+            col("sl"),
+            lit("A"),
+            lit("B"),
+        ]),
+        datafusion::functions::string::concat().call(vec![col("s"), lit("-"), col("sv")]),
+        datafusion::functions::string::concat().call(vec![
             col("s"),
             lit("x"),
             lit(ScalarValue::Null),
         ]),
-        datafusion_functions::string::concat_ws().call(vec![
+        datafusion::functions::string::concat_ws().call(vec![
             lit("-"),
             col("s"),
             col("sv"),
             lit("x"),
         ]),
-        datafusion_functions::string::concat_ws()
+        datafusion::functions::string::concat_ws()
             .call(vec![lit(ScalarValue::Null), col("s")]),
-        datafusion_functions::string::ascii().call(vec![col("sv")]),
-        datafusion_functions::string::bit_length().call(vec![col("sv")]),
-        datafusion_functions::string::bit_length().call(vec![col("sl")]),
-        datafusion_functions::unicode::reverse().call(vec![col("sv")]),
-        datafusion_functions::unicode::initcap().call(vec![col("s")]),
-        datafusion_functions::unicode::left().call(vec![col("sv"), col("i32")]),
-        datafusion_functions::unicode::right().call(vec![col("s"), col("i64")]),
-        datafusion_functions::unicode::strpos().call(vec![col("sv"), col("s")]),
-        datafusion_functions::unicode::strpos().call(vec![col("sl"), col("s")]),
-        datafusion_functions::unicode::translate().call(vec![
+        datafusion::functions::string::ascii().call(vec![col("sv")]),
+        datafusion::functions::string::bit_length().call(vec![col("sv")]),
+        datafusion::functions::string::bit_length().call(vec![col("sl")]),
+        datafusion::functions::unicode::reverse().call(vec![col("sv")]),
+        datafusion::functions::unicode::initcap().call(vec![col("s")]),
+        datafusion::functions::unicode::left().call(vec![col("sv"), col("i32")]),
+        datafusion::functions::unicode::right().call(vec![col("s"), col("i64")]),
+        datafusion::functions::unicode::strpos().call(vec![col("sv"), col("s")]),
+        datafusion::functions::unicode::strpos().call(vec![col("sl"), col("s")]),
+        datafusion::functions::unicode::translate().call(vec![
             col("sv"),
             lit("a"),
             lit("b"),
         ]),
-        datafusion_functions::math::signum().call(vec![col("f32")]),
-        datafusion_functions::math::signum().call(vec![col("i64")]),
-        datafusion_functions::math::isnan().call(vec![col("f64")]),
-        datafusion_functions::math::isnan().call(vec![col("i32")]),
-        datafusion_functions::math::iszero().call(vec![col("d")]),
-        datafusion_functions::math::nanvl().call(vec![col("f32"), col("f32")]),
-        datafusion_functions::math::nanvl().call(vec![col("f32"), col("f64")]),
-        datafusion_functions::core::nvl().call(vec![col("s"), col("sv")]),
-        datafusion_functions::core::greatest().call(vec![col("i32"), col("i64")]),
-        datafusion_functions::core::least().call(vec![col("s"), col("sv")]),
+        datafusion::functions::math::signum().call(vec![col("f32")]),
+        datafusion::functions::math::signum().call(vec![col("i64")]),
+        datafusion::functions::math::isnan().call(vec![col("f64")]),
+        datafusion::functions::math::isnan().call(vec![col("i32")]),
+        datafusion::functions::math::iszero().call(vec![col("d")]),
+        datafusion::functions::math::nanvl().call(vec![col("f32"), col("f32")]),
+        datafusion::functions::math::nanvl().call(vec![col("f32"), col("f64")]),
+        datafusion::functions::core::nvl().call(vec![col("s"), col("sv")]),
+        datafusion::functions::core::greatest().call(vec![col("i32"), col("i64")]),
+        datafusion::functions::core::least().call(vec![col("s"), col("sv")]),
     ];
 
     for expr in precomputable {
@@ -1889,28 +1897,32 @@ fn expanded_scalar_functions_match_datafusion_coercion_and_return_types() {
     // Unsafe / non-widening cases must stay candidate-local.
     let rejected = [
         // LargeUtf8 -> Utf8View is not cast-safe (may exceed i32 offset).
-        datafusion_functions::string::concat().call(vec![col("sl"), lit("-"), col("sv")]),
-        datafusion_functions::string::replace().call(vec![
+        datafusion::functions::string::concat().call(vec![
+            col("sl"),
+            lit("-"),
+            col("sv"),
+        ]),
+        datafusion::functions::string::replace().call(vec![
             col("sl"),
             col("sv"),
             lit("x"),
         ]),
         // UInt64 -> Int64 can overflow.
-        datafusion_functions::unicode::left().call(vec![col("s"), col("u64")]),
+        datafusion::functions::unicode::left().call(vec![col("s"), col("u64")]),
         // Translate arg1 Utf8View -> Utf8 is not cast-safe.
-        datafusion_functions::unicode::translate().call(vec![
+        datafusion::functions::unicode::translate().call(vec![
             col("s"),
             col("sv"),
             lit("b"),
         ]),
         // Dictionary merge in nvl/greatest is rejected.
-        datafusion_functions::core::nvl().call(vec![col("dict"), col("dict")]),
-        datafusion_functions::core::greatest().call(vec![col("dict"), col("dict")]),
+        datafusion::functions::core::nvl().call(vec![col("dict"), col("dict")]),
+        datafusion::functions::core::greatest().call(vec![col("dict"), col("dict")]),
         // Wrong nvl arity is rejected by NVLFunc::coerce_types.
-        datafusion_functions::core::nvl().call(vec![col("s")]),
-        datafusion_functions::core::nvl().call(vec![col("s"), col("s"), col("s")]),
+        datafusion::functions::core::nvl().call(vec![col("s")]),
+        datafusion::functions::core::nvl().call(vec![col("s"), col("s"), col("s")]),
         // All-NULL greatest is rejected.
-        datafusion_functions::core::greatest()
+        datafusion::functions::core::greatest()
             .call(vec![lit(ScalarValue::Null), lit(ScalarValue::Null)]),
     ];
     for expr in rejected {
@@ -1930,8 +1942,8 @@ fn concat_and_concat_ws_guard_against_simplifier_argument_collapse() {
         ("col_v", DataType::Utf8View),
         ("col_l", DataType::LargeUtf8),
     ]);
-    let concat = datafusion_functions::string::concat();
-    let concat_ws = datafusion_functions::string::concat_ws();
+    let concat = datafusion::functions::string::concat();
+    let concat_ws = datafusion::functions::string::concat_ws();
 
     for (label, expr, safe) in [
         // concat_ws: reject unless separator is a literal NULL or a value arg

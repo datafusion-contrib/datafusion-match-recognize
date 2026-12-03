@@ -19,7 +19,7 @@
 //! [`ActiveThread`] owns copy-on-write navigation values. Register-only
 //! and DataFusion-accumulator queries share one [`ActiveThread`] layout.
 
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 #[cfg(test)]
 mod accumulator_memory_tests;

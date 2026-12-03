@@ -19,7 +19,7 @@ use crate::core::{MatchRecognizeOutputSpec, RowsPerMatch, SymbolId};
 use crate::execution::matching::ExecutableOutputPlan;
 use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::datatypes::Schema;
-use datafusion_common::Result;
+use datafusion::common::Result;
 use std::sync::Arc;
 
 /// Compact ordinary-row test_case input used by execution tests and benchmarks.

@@ -21,8 +21,8 @@ use crate::execution::matching::row_loop::lane_scan::{
     SymbolCaptures, path::LanePathRun,
 };
 use arrayvec::ArrayVec;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 /// A winner shares the live prefix, possibly followed by one lower-ranked
 /// terminal edge. Only the last shared run can change after the checkpoint.
@@ -149,7 +149,7 @@ impl DirectHistory {
                 return Ok(true);
             }
             if tail.first_row().checked_add(tail.steps()) != Some(row) {
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE non-contiguous direct history"
                 );
             }
@@ -201,7 +201,7 @@ impl DirectHistory {
             if let Some(tail) = tail
                 && tail.first_row().checked_add(tail.steps()) != Some(row)
             {
-                return datafusion_common::internal_err!(
+                return datafusion::common::internal_err!(
                     "MATCH_RECOGNIZE non-contiguous terminal alternative"
                 );
             }
@@ -246,7 +246,7 @@ impl DirectHistory {
             };
         }
         let accepted = self.accepted.as_ref().ok_or_else(|| {
-            datafusion_common::internal_datafusion_err!(
+            datafusion::common::internal_datafusion_err!(
                 "MATCH_RECOGNIZE direct history has no accepted prefix"
             )
         })?;

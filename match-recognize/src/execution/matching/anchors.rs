@@ -18,7 +18,7 @@
 use super::symbols::packed_union;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::nfa::{MAX_REQUIRED_ANCHORS, RequiredAnchor};
-use datafusion_common::Result;
+use datafusion::common::Result;
 use std::ops::Range;
 
 /// Stream-local sampling cadence. A profitable sample resets the dense backoff.

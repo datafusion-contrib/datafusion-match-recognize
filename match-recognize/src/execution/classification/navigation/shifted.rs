@@ -21,7 +21,7 @@ use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
 use datafusion::arrow::compute::nullif;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::Result;
+use datafusion::common::Result;
 use std::sync::Arc;
 
 const MISSING_WORDS: usize = PACKED_CLASSIFY_CHUNK_ROWS / (u64::BITS as usize);
@@ -194,9 +194,9 @@ mod tests {
     };
     use datafusion::arrow::datatypes::{Field, Int8Type, Int32Type, Schema, UnionFields};
     use datafusion::arrow::util::display::array_value_to_string;
+    use datafusion::common::ScalarValue;
+    use datafusion::physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
     use datafusion::physical_plan::PhysicalExpr;
-    use datafusion_common::ScalarValue;
-    use datafusion_physical_expr::expressions::{Column, IsNotNullExpr, IsNullExpr};
 
     #[test]
     fn shifted_view_mask_shares_buffers() -> Result<()> {

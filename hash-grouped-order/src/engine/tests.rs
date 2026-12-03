@@ -18,10 +18,10 @@ use crate::sort_partition::PreKeyWidth;
 use datafusion::arrow::array::{Int32Array, StringArray};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::row::SortField;
-use datafusion_common::ScalarValue;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion_physical_expr::expressions::Literal;
-use datafusion_physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::common::ScalarValue;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::physical_expr::expressions::Literal;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 
 fn test_engine(
     schema: &SchemaRef,

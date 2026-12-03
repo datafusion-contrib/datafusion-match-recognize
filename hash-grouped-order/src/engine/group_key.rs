@@ -22,7 +22,7 @@ use datafusion::arrow::array::{ArrayRef, make_array};
 use datafusion::arrow::compute::take;
 use datafusion::arrow::datatypes::{DataType, Field, FieldRef, UnionFields};
 use datafusion::arrow::downcast_dictionary_array;
-use datafusion_common::{Result, internal_err};
+use datafusion::common::{Result, internal_err};
 
 // Group keys use decoded dictionary values, nullable union variants, and the
 // REE fields that Arrow's row decoder reconstructs with RunArray::try_new.

@@ -28,7 +28,7 @@ use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 impl InMemoryGroupedEngine {
     /// Pass 3: lazily L1-sort surviving partitions and pack up to

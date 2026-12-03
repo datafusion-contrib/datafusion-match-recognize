@@ -18,7 +18,7 @@
 use super::*;
 use datafusion::arrow::array::Int32Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
 fn make_batch(start: i32, count: i32) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));

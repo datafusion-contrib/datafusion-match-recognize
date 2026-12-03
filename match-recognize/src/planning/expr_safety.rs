@@ -503,39 +503,39 @@ fn scalar_function_type(
     schema: &DFSchema,
     proven_types: &ProvenTypes,
 ) -> Option<DataType> {
-    if func.func == datafusion_functions::unicode::substr() {
+    if func.func == datafusion::functions::unicode::substr() {
         return substr_type(&func.args, schema, proven_types);
     }
-    if func.func == datafusion_functions::unicode::character_length()
-        || func.func == datafusion_functions::string::bit_length()
+    if func.func == datafusion::functions::unicode::character_length()
+        || func.func == datafusion::functions::string::bit_length()
     {
         return character_length_type(&func.args, schema, proven_types);
     }
-    if func.func == datafusion_functions::string::octet_length() {
+    if func.func == datafusion::functions::string::octet_length() {
         return octet_length_type(&func.args, schema, proven_types);
     }
-    if func.func == datafusion_functions::string::ascii()
-        || func.func == datafusion_functions::unicode::strpos()
-        || func.func == datafusion_functions::unicode::translate()
+    if func.func == datafusion::functions::string::ascii()
+        || func.func == datafusion::functions::unicode::strpos()
+        || func.func == datafusion::functions::unicode::translate()
     {
         return coerced_udf_type(func, schema, proven_types, |coerced, _| {
             coerced.iter().all(is_plain_string)
         });
     }
-    if func.func == datafusion_functions::string::lower()
-        || func.func == datafusion_functions::string::upper()
-        || func.func == datafusion_functions::unicode::reverse()
-        || func.func == datafusion_functions::unicode::initcap()
+    if func.func == datafusion::functions::string::lower()
+        || func.func == datafusion::functions::string::upper()
+        || func.func == datafusion::functions::unicode::reverse()
+        || func.func == datafusion::functions::unicode::initcap()
     {
         return unary_string_type(&func.args, schema, proven_types);
     }
-    if func.func == datafusion_functions::string::btrim()
-        || func.func == datafusion_functions::string::ltrim()
-        || func.func == datafusion_functions::string::rtrim()
+    if func.func == datafusion::functions::string::btrim()
+        || func.func == datafusion::functions::string::ltrim()
+        || func.func == datafusion::functions::string::rtrim()
     {
         return trim_type(&func.args, schema, proven_types);
     }
-    if func.func == datafusion_functions::string::replace() {
+    if func.func == datafusion::functions::string::replace() {
         return coerced_udf_type(func, schema, proven_types, |coerced, _| {
             coerced
                 .split_first()
@@ -551,8 +551,8 @@ fn scalar_function_type(
                 })
         });
     }
-    let is_concat_ws = func.func == datafusion_functions::string::concat_ws();
-    if is_concat_ws || func.func == datafusion_functions::string::concat() {
+    let is_concat_ws = func.func == datafusion::functions::string::concat_ws();
+    if is_concat_ws || func.func == datafusion::functions::string::concat() {
         if !concat_args_are_safe(&func.args, is_concat_ws) {
             return None;
         }
@@ -563,8 +563,8 @@ fn scalar_function_type(
                     .all(|t| (is_plain_string(t) || t.is_null()) && cast_is_safe(t, ret))
         });
     }
-    if func.func == datafusion_functions::unicode::left()
-        || func.func == datafusion_functions::unicode::right()
+    if func.func == datafusion::functions::unicode::left()
+        || func.func == datafusion::functions::unicode::right()
     {
         return coerced_udf_type(
             func,
@@ -573,26 +573,26 @@ fn scalar_function_type(
             |coerced, _| matches!(coerced, [s, DataType::Int64] if is_plain_string(s)),
         );
     }
-    if func.func == datafusion_functions::string::starts_with() {
+    if func.func == datafusion::functions::string::starts_with() {
         return binary_string_predicate_type(&func.args, schema, proven_types, true);
     }
-    if func.func == datafusion_functions::string::ends_with()
-        || func.func == datafusion_functions::string::contains()
+    if func.func == datafusion::functions::string::ends_with()
+        || func.func == datafusion::functions::string::contains()
     {
         return binary_string_predicate_type(&func.args, schema, proven_types, false);
     }
-    if func.func == datafusion_functions::math::abs() {
+    if func.func == datafusion::functions::math::abs() {
         return abs_type(&func.args, schema, proven_types);
     }
-    if func.func == datafusion_functions::math::signum()
-        || func.func == datafusion_functions::math::nanvl()
+    if func.func == datafusion::functions::math::signum()
+        || func.func == datafusion::functions::math::nanvl()
     {
         return coerced_udf_type(func, schema, proven_types, |coerced, _| {
             coerced.iter().all(|t| t.is_floating() || t.is_null())
         });
     }
-    if func.func == datafusion_functions::math::isnan()
-        || func.func == datafusion_functions::math::iszero()
+    if func.func == datafusion::functions::math::isnan()
+        || func.func == datafusion::functions::math::iszero()
     {
         return coerced_udf_type(func, schema, proven_types, |coerced, _| {
             coerced
@@ -600,7 +600,7 @@ fn scalar_function_type(
                 .all(|t| t.is_null() || (t.is_numeric() && scalar_value_type_is_safe(t)))
         });
     }
-    if func.func == datafusion_functions::core::nullif() {
+    if func.func == datafusion::functions::core::nullif() {
         let [left, right] = func.args.as_slice() else {
             return None;
         };
@@ -621,8 +621,8 @@ fn scalar_function_type(
             && input_cast_is_safe(right, &right_type, &target))
         .then_some(target);
     }
-    if func.func == datafusion_functions::core::coalesce()
-        || func.func == datafusion_functions::core::nvl()
+    if func.func == datafusion::functions::core::coalesce()
+        || func.func == datafusion::functions::core::nvl()
     {
         return coerced_udf_type(func, schema, proven_types, |coerced, ret| {
             !coerced.is_empty()
@@ -630,8 +630,8 @@ fn scalar_function_type(
                 && !contains_unsupported_merge_type(ret)
         });
     }
-    if func.func == datafusion_functions::core::greatest()
-        || func.func == datafusion_functions::core::least()
+    if func.func == datafusion::functions::core::greatest()
+        || func.func == datafusion::functions::core::least()
     {
         return coerced_udf_type(func, schema, proven_types, |coerced, ret| {
             !coerced.is_empty()
@@ -640,7 +640,7 @@ fn scalar_function_type(
                 && !contains_unsupported_merge_type(ret)
         });
     }
-    if func.func == datafusion_functions::datetime::date_part() {
+    if func.func == datafusion::functions::datetime::date_part() {
         return date_part_type(&func.args, schema, proven_types);
     }
     None

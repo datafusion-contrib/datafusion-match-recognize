@@ -15,7 +15,7 @@
 
 use crate::core::{AbsoluteRow, PhysicalRowCount};
 use crate::execution::matching::path::{PathStep, Sym};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 use super::LaneScanProgram;
 use crate::execution::matching::graph::ordered_transitions::OrderedTransitionEdge;

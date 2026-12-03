@@ -25,8 +25,8 @@ use crate::sort_partition::{RowRef, SortOutcome, bounded};
 use crate::stream::maybe_yield;
 use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::row::SortField;
-use datafusion_common::{Result, internal_err};
-use datafusion_expr::GroupSelection;
+use datafusion::common::{Result, internal_err};
+use datafusion::logical_expr::GroupSelection;
 
 struct PruneStats {
     groups: usize,

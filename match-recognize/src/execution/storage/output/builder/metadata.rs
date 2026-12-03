@@ -127,7 +127,7 @@ pub(super) fn materialize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion_execution::memory_pool::{
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

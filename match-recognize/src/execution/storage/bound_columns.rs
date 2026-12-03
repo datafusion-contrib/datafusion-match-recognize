@@ -21,8 +21,8 @@ use datafusion::arrow::array::{Array, ArrayRef, AsArray};
 use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::*;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 use crate::execution::common::memory::reserved_vec;
 
@@ -492,7 +492,7 @@ mod tests {
     fn nullable_count_binds_two_giant_runs_under_a_small_pool() -> Result<()> {
         use crate::execution::storage::collection::BatchCollection;
         use datafusion::arrow::array::RunArray;
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
 

@@ -27,7 +27,7 @@ use crate::execution::matching::row_loop::lane_scan::{
 use crate::execution::matching::row_loop::state::WorkGovernor;
 use crate::execution::storage::bound_columns::{BoundBatchColumns, BoundBatchRow};
 use datafusion::arrow::array::{BooleanArray, RecordBatch};
-use datafusion_common::Result;
+use datafusion::common::Result;
 
 pub(super) enum InlineLaneOutcome {
     Resolved,

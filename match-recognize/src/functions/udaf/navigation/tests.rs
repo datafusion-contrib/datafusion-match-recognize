@@ -28,14 +28,14 @@ use datafusion::arrow::datatypes::{
     DataType, Field, FieldRef, Int8Type, Int16Type, Int32Type, Schema, TimeUnit,
     UInt8Type,
 };
+use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::groups_accumulator::EmitTo;
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{Accumulator, AggregateUDFImpl, GroupsAccumulator};
-use datafusion_common::{DataFusionError, ScalarValue};
-use datafusion_physical_expr::expressions::{Column, Literal};
-use datafusion_physical_expr_common::physical_expr::PhysicalExpr;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr_common::physical_expr::PhysicalExpr;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use super::NavigationAgg;
 use super::accumulator::NavigationAccumulator;
@@ -238,7 +238,7 @@ fn assert_dictionary_history_schema(state: &[ArrayRef], value_type: &DataType) {
 }
 
 #[test]
-fn grouped_evaluate_normalizes_nested_dictionary_struct() -> datafusion_common::Result<()>
+fn grouped_evaluate_normalizes_nested_dictionary_struct() -> datafusion::common::Result<()>
 {
     let x = Arc::new(Field::new("x", DataType::Int32, false));
     let values: ArrayRef = Arc::new(StructArray::from(vec![(x, int_values(vec![7, 9]))]));
@@ -262,7 +262,7 @@ fn grouped_evaluate_normalizes_nested_dictionary_struct() -> datafusion_common::
 }
 
 #[test]
-fn grouped_prefix_state_uses_only_referenced_batches() -> datafusion_common::Result<()> {
+fn grouped_prefix_state_uses_only_referenced_batches() -> datafusion::common::Result<()> {
     let input = dictionary_history_batch(custom_run_array(false));
     let mut acc = NavigationGroupsAccumulator::new(
         NavigationKind::Prev,

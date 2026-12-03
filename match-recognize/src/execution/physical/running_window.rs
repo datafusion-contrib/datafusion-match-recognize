@@ -24,6 +24,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::execution::common::decimal::DecimalAverager;
 use datafusion::arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array,
     FixedSizeListArray, Float64Array, GenericStringBuilder, Int32Array, Int64Array,
@@ -33,20 +34,19 @@ use datafusion::arrow::array::{
 use datafusion::arrow::compute::{cast, concat, concat_batches, take};
 use datafusion::arrow::datatypes::{DataType, Decimal128Type, Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{Result, ScalarValue, exec_err, tree_node::TreeNodeRecursion};
-use datafusion_execution::{
+use datafusion::common::{Result, ScalarValue, exec_err, tree_node::TreeNodeRecursion};
+use datafusion::execution::{
     TaskContext,
     memory_pool::{MemoryConsumer, MemoryReservation},
 };
-use datafusion_expr::ColumnarValue;
-use datafusion_functions_aggregate_common::utils::DecimalAverager;
-use datafusion_physical_expr::window::WindowExpr;
-use datafusion_physical_expr::{
+use datafusion::logical_expr::ColumnarValue;
+use datafusion::physical_expr::window::WindowExpr;
+use datafusion::physical_expr::{
     Distribution, LexRequirement, OrderingRequirements, PhysicalExpr,
     PhysicalSortRequirement, expressions::Column, projection::ProjectionMapping,
 };
-use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion_physical_plan::{
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
     SendableRecordBatchStream,
 };
@@ -134,8 +134,8 @@ impl StreamingMatchWindowExec {
             {
                 return m.uses_unordered_grouped_input();
             }
-            if plan.is::<datafusion_physical_plan::projection::ProjectionExec>()
-                || plan.is::<datafusion_physical_plan::filter::FilterExec>()
+            if plan.is::<datafusion::physical_plan::projection::ProjectionExec>()
+                || plan.is::<datafusion::physical_plan::filter::FilterExec>()
                 || plan.is::<StreamingMatchWindowExec>()
             {
                 return plan.children().first().is_some_and(|c| walk(c.as_ref()));
@@ -224,7 +224,7 @@ impl ExecutionPlan for StreamingMatchWindowExec {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
-        datafusion_physical_plan::apply_expression_roots(
+        datafusion::physical_plan::apply_expression_roots(
             self.measures
                 .iter()
                 .flat_map(|m| std::iter::once(&m.value).chain(m.mask.iter()))
@@ -268,18 +268,18 @@ impl ExecutionPlan for StreamingMatchWindowExec {
     fn child_stats_requests(
         &self,
         partition: Option<usize>,
-    ) -> Vec<datafusion_physical_plan::statistics::ChildStats> {
-        vec![datafusion_physical_plan::statistics::ChildStats::At(
+    ) -> Vec<datafusion::physical_plan::statistics::ChildStats> {
+        vec![datafusion::physical_plan::statistics::ChildStats::At(
             partition,
         )]
     }
     fn statistics_from_inputs(
         &self,
-        input_stats: &[Arc<datafusion_common::Statistics>],
-        _args: &datafusion_physical_plan::statistics::StatisticsArgs,
-    ) -> Result<Arc<datafusion_common::Statistics>> {
+        input_stats: &[Arc<datafusion::common::Statistics>],
+        _args: &datafusion::physical_plan::statistics::StatisticsArgs,
+    ) -> Result<Arc<datafusion::common::Statistics>> {
         let [input_stats] = input_stats else {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "StreamingMatchWindowExec expected statistics for 1 child, got {}",
                 input_stats.len()
             );
@@ -289,7 +289,7 @@ impl ExecutionPlan for StreamingMatchWindowExec {
         stats
             .column_statistics
             .resize_with(stats.column_statistics.len() + extra, Default::default);
-        stats.total_byte_size = datafusion_common::stats::Precision::Absent;
+        stats.total_byte_size = datafusion::common::stats::Precision::Absent;
         Ok(Arc::new(stats))
     }
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
@@ -374,7 +374,7 @@ impl ExecutionPlan for StreamingMatchWindowExec {
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let [child] = children.as_slice() else {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "StreamingMatchWindowExec requires exactly one child, got {}",
                 children.len()
             );
@@ -1338,7 +1338,7 @@ fn numeric(
             return Ok(arr);
         }
     }
-    datafusion_common::internal_err!(
+    datafusion::common::internal_err!(
         "unsupported streaming numeric measure {:?} for {}",
         measure.op,
         measure.output

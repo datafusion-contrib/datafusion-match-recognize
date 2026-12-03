@@ -19,22 +19,22 @@ use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
 use datafusion::arrow::compute::SortOptions;
-use datafusion_common::tree_node::TreeNodeRecursion;
-use datafusion_common::{Result, internal_err, plan_err};
-use datafusion_execution::{SendableRecordBatchStream, TaskContext};
-use datafusion_physical_expr::{Partitioning, PhysicalExpr};
-use datafusion_physical_expr_common::physical_expr::is_volatile;
-use datafusion_physical_expr_common::sort_expr::{
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{Result, internal_err, plan_err};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::{Partitioning, PhysicalExpr};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
+use datafusion::physical_expr_common::sort_expr::{
     LexOrdering, LexRequirement, OrderingRequirements, PhysicalSortExpr,
     PhysicalSortRequirement,
 };
-use datafusion_physical_plan::execution_plan::{
+use datafusion::physical_plan::execution_plan::{
     Boundedness, EmissionType, PlanProperties, Statistics,
 };
-use datafusion_physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
-use datafusion_physical_plan::statistics::{ChildStats, StatisticsArgs};
-use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion_physical_plan::{
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
+use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, Distribution, ExecutionPlan,
     ExecutionPlanProperties, InputDistributionRequirements, ReplaceChildrenOptions,
     apply_expression_roots,
@@ -630,17 +630,17 @@ impl ExecutionPlan for HashGroupedOrderExec {
 mod tests {
     use super::*;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::common::DataFusionError;
     use datafusion::functions::core::file_row_index;
-    use datafusion_common::DataFusionError;
-    use datafusion_physical_expr::ScalarFunctionExpr;
-    use datafusion_physical_expr::expressions::Column;
-    use datafusion_physical_plan::empty::EmptyExec;
+    use datafusion::physical_expr::ScalarFunctionExpr;
+    use datafusion::physical_expr::expressions::Column;
+    use datafusion::physical_plan::empty::EmptyExec;
 
     #[test]
     fn rejects_unbounded_input_on_construction_and_replacement() -> Result<()> {
         use datafusion::arrow::record_batch::RecordBatch;
-        use datafusion_physical_plan::streaming::StreamingTableExec;
-        use datafusion_physical_plan::test::TestPartitionStream;
+        use datafusion::physical_plan::streaming::StreamingTableExec;
+        use datafusion::physical_plan::test::TestPartitionStream;
 
         let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Int32, false)]));
         let source = TestPartitionStream::new_with_batches(vec![RecordBatch::new_empty(

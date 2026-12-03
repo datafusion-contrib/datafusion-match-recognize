@@ -16,7 +16,7 @@
 //! Temporal and Decimal128 word encodings shared by planning and execution.
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
-use datafusion_common::ScalarValue;
+use datafusion::common::ScalarValue;
 
 /// Whether a temporal Arrow type has a supported signed one-word representation.
 #[inline]

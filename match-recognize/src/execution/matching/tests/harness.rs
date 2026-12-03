@@ -39,8 +39,8 @@ use crate::execution::matching::symbol_program::{
 use crate::nfa::CompiledAutomaton;
 use crate::planning::SymbolRelationships;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::Result;
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::Result;
 
 pub(crate) fn deterministic_test_config() -> MatchRecognizeConfig {
     let mut config = MatchRecognizeConfig::default();
@@ -52,16 +52,16 @@ pub(crate) fn deterministic_test_config() -> MatchRecognizeConfig {
 pub(crate) fn build_test_task_context(
     task_id: &str,
     session_id: &str,
-) -> Arc<datafusion_execution::TaskContext> {
+) -> Arc<datafusion::execution::TaskContext> {
     let runtime = Arc::new(
-        datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+        datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
             .build()
             .unwrap(),
     );
-    Arc::new(datafusion_execution::TaskContext::new(
+    Arc::new(datafusion::execution::TaskContext::new(
         Some(task_id.to_owned()),
         session_id.to_owned(),
-        datafusion_execution::config::SessionConfig::new(),
+        datafusion::execution::config::SessionConfig::new(),
         Default::default(),
         Default::default(),
         Default::default(),

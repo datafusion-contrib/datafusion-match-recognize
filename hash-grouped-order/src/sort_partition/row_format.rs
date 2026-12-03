@@ -23,8 +23,8 @@ use super::{RowRef, SortOutcome};
 use datafusion::arrow::array::{Array, ArrayRef};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::row::{RowConverter, Rows};
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 
 pub(super) fn sort_bytes<'a, F>(
     rows: &mut [RowRef],
@@ -244,8 +244,8 @@ mod tests {
     };
     use datafusion::arrow::datatypes::{DataType, Field, Int32Type};
     use datafusion::arrow::row::SortField;
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
     use std::sync::Arc;

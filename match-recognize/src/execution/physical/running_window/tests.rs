@@ -17,7 +17,7 @@ use super::*;
 use datafusion::arrow::array::{BinaryViewArray, StringArray, StringViewArray};
 use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::datatypes::Field;
-use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
 #[test]
 fn boundaries_and_navigation_survive_every_batch_split() -> Result<()> {
@@ -950,13 +950,13 @@ fn sliced_string_tail_retains_only_referenced_payload() -> Result<()> {
 
 fn shift_exec(batches: Vec<RecordBatch>, next: bool) -> Result<StreamingMatchWindowExec> {
     use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
-    use datafusion_expr::{
+    use datafusion::logical_expr::{
         WindowFrame, WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
     };
-    use datafusion_physical_expr::expressions::Literal;
+    use datafusion::physical_expr::expressions::Literal;
     let schema = batches[0].schema();
     let value: Arc<dyn PhysicalExpr> = Arc::new(Column::new("seq", 1));
-    let expr = datafusion_physical_plan::windows::create_window_expr(
+    let expr = datafusion::physical_plan::windows::create_window_expr(
         &WindowFunctionDefinition::WindowUDF(if next {
             crate::functions::udwf::mr_next_udwf()
         } else {
@@ -1018,7 +1018,7 @@ fn shift_exec(batches: Vec<RecordBatch>, next: bool) -> Result<StreamingMatchWin
 
 #[tokio::test]
 async fn eof_releases_carry_before_returning_the_flushed_batch() -> Result<()> {
-    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     for next in [false, true] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
         let runtime = RuntimeEnvBuilder::new()
@@ -1050,8 +1050,8 @@ async fn eof_releases_carry_before_returning_the_flushed_batch() -> Result<()> {
 
 #[test]
 fn statistics_context_propagates_exact_child_rows() -> Result<()> {
-    use datafusion_common::stats::Precision;
-    use datafusion_physical_plan::statistics::{StatisticsArgs, StatisticsContext};
+    use datafusion::common::stats::Precision;
+    use datafusion::physical_plan::statistics::{StatisticsArgs, StatisticsContext};
     let batch = lookahead_batch(Arc::new(Int64Array::from(vec![10, 20, 30])), 0)?;
     let exec = shift_exec(vec![batch], true)?;
     let context = StatisticsContext::new();
@@ -1070,8 +1070,8 @@ async fn lookahead_declines_dictionary_passthrough_but_zero_offset_streams() -> 
 {
     use datafusion::arrow::array::DictionaryArray;
     use datafusion::arrow::datatypes::Int32Type;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion_common::tree_node::TreeNode;
     let context = crate::new_match_recognize_context(
         SessionStateBuilder::new().with_default_features(),
     )?;
@@ -1093,9 +1093,9 @@ async fn lookahead_declines_dictionary_passthrough_but_zero_offset_streams() -> 
             plan.exists(|p| Ok(p.is::<StreamingMatchWindowExec>()))?,
             offset == 0,
             "{}",
-            datafusion_physical_plan::displayable(plan.as_ref()).indent(false)
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
         );
-        let result = datafusion_physical_plan::collect(plan, context.task_ctx()).await?;
+        let result = datafusion::physical_plan::collect(plan, context.task_ctx()).await?;
         assert_eq!(result.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     }
     Ok(())
@@ -1122,7 +1122,7 @@ fn clear_carry_drops_all_retained_state_before_freeing_reservation() -> Result<(
 
 #[tokio::test]
 async fn errors_release_reservations_while_the_stream_is_still_alive() -> Result<()> {
-    use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
     for next in [false, true] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
         let runtime = RuntimeEnvBuilder::new()
@@ -1140,7 +1140,7 @@ async fn errors_release_reservations_while_the_stream_is_still_alive() -> Result
         assert!(
             matches!(
                 err,
-                datafusion_common::DataFusionError::ResourcesExhausted(_)
+                datafusion::common::DataFusionError::ResourcesExhausted(_)
             ),
             "{err}"
         );
@@ -1155,11 +1155,11 @@ async fn errors_release_reservations_while_the_stream_is_still_alive() -> Result
 #[tokio::test]
 async fn show_empty_matches_preserves_hash_partitioning_for_streaming_window()
 -> Result<()> {
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::prelude::SessionConfig;
-    use datafusion_common::tree_node::TreeNode;
-    use datafusion_physical_plan::repartition::RepartitionExec;
-    use datafusion_physical_plan::sorts::sort::SortExec;
 
     let config = SessionConfig::new().with_target_partitions(4);
     let context = crate::new_match_recognize_context(
@@ -1266,14 +1266,14 @@ async fn show_empty_matches_preserves_hash_partitioning_for_streaming_window()
                     !window.input().is::<SortExec>()
                         && !window.input().is::<RepartitionExec>(),
                     "redundant shuffle/sort below StreamingMatchWindowExec ({filter_clause}):\n{}",
-                    datafusion_physical_plan::displayable(plan.as_ref()).indent(false)
+                    datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
                 );
                 assert!(
                     crate::execution::physical::is_match_recognize_exec(
                         window.input().as_ref()
                     ),
                     "expected MatchRecognizePatternExec directly below StreamingMatchWindowExec ({filter_clause}):\n{}",
-                    datafusion_physical_plan::displayable(plan.as_ref()).indent(false)
+                    datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
                 );
             }
             Ok(TreeNodeRecursion::Continue)
@@ -1281,9 +1281,10 @@ async fn show_empty_matches_preserves_hash_partitioning_for_streaming_window()
         assert!(
             found_window,
             "expected StreamingMatchWindowExec in plan ({filter_clause}):\n{}",
-            datafusion_physical_plan::displayable(plan.as_ref()).indent(false)
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
         );
-        let batches = datafusion_physical_plan::collect(plan, context.task_ctx()).await?;
+        let batches =
+            datafusion::physical_plan::collect(plan, context.task_ctx()).await?;
         assert_eq!(collect_rows(&batches), expected, "filter={filter_clause:?}");
     }
     Ok(())
@@ -1295,9 +1296,9 @@ async fn unsupported_retained_types_use_general_windows_without_lookahead() -> R
 {
     use datafusion::arrow::array::{DictionaryArray, ListViewArray};
     use datafusion::arrow::datatypes::Int32Type;
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion_common::tree_node::TreeNode;
-    use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+    use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 
     let dictionary: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
         Int32Array::from(vec![0, 1, 0]),
@@ -1342,7 +1343,7 @@ async fn unsupported_retained_types_use_general_windows_without_lookahead() -> R
                 .await?
                 .create_physical_plan()
                 .await?;
-            let display = datafusion_physical_plan::displayable(plan.as_ref());
+            let display = datafusion::physical_plan::displayable(plan.as_ref());
             assert!(
                 !plan.exists(|p| Ok(p.is::<StreamingMatchWindowExec>()))?,
                 "{data_type}, {partition}, {measure}: {}",
@@ -1363,9 +1364,9 @@ async fn unsupported_retained_types_use_general_windows_without_lookahead() -> R
 #[cfg(feature = "sql")]
 #[tokio::test]
 async fn oversized_logical_last_offsets_use_general_windows() -> Result<()> {
+    use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::SessionStateBuilder;
-    use datafusion_common::tree_node::TreeNode;
-    use datafusion_physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+    use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
 
     let context = crate::new_match_recognize_context(
         SessionStateBuilder::new().with_default_features(),
@@ -1394,7 +1395,7 @@ async fn oversized_logical_last_offsets_use_general_windows() -> Result<()> {
                 plan.exists(|p| Ok(p.is::<StreamingMatchWindowExec>()))?,
                 streaming,
                 "{measure}: {}",
-                datafusion_physical_plan::displayable(plan.as_ref()).indent(false)
+                datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
             );
             if !streaming {
                 assert!(plan.exists(|p| Ok(
@@ -1402,7 +1403,7 @@ async fn oversized_logical_last_offsets_use_general_windows() -> Result<()> {
                 ))?);
             }
             let batches =
-                datafusion_physical_plan::collect(plan, context.task_ctx()).await?;
+                datafusion::physical_plan::collect(plan, context.task_ctx()).await?;
             assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
             assert!(
                 batches
@@ -1873,7 +1874,7 @@ fn min_max_repeated_views_share_payload() -> Result<()> {
 
 #[test]
 fn literal_navigation_broadcasts_one_row_across_batches() -> Result<()> {
-    use datafusion_physical_expr::expressions::Literal;
+    use datafusion::physical_expr::expressions::Literal;
 
     const ROWS: usize = 8;
     let literal = ScalarValue::Utf8(Some("x".repeat(64 * 1024)));
@@ -1958,7 +1959,7 @@ fn literal_navigation_broadcasts_one_row_across_batches() -> Result<()> {
 
 #[test]
 fn count_large_literal_never_expands_payload() -> Result<()> {
-    use datafusion_physical_expr::expressions::Literal;
+    use datafusion::physical_expr::expressions::Literal;
 
     const ROWS: usize = 8192;
     let batch = lookahead_batch(Arc::new(Int64Array::from(vec![0; ROWS])), 0)?
@@ -2005,11 +2006,11 @@ fn count_large_literal_never_expands_payload() -> Result<()> {
 
 #[test]
 fn decimal_sum_matches_native_window_within_and_across_batches() -> Result<()> {
-    use datafusion_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
-    use datafusion_functions_aggregate::sum::sum_udaf;
-    use datafusion_physical_expr::PhysicalSortExpr;
-    use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-    use datafusion_physical_expr::window::PlainAggregateWindowExpr;
+    use datafusion::functions_aggregate::sum::sum_udaf;
+    use datafusion::logical_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+    use datafusion::physical_expr::PhysicalSortExpr;
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_expr::window::PlainAggregateWindowExpr;
 
     for values in [
         vec![10_i128.pow(38) - 1, 1],
@@ -2077,14 +2078,14 @@ fn decimal_sum_matches_native_window_within_and_across_batches() -> Result<()> {
 #[test]
 #[allow(deprecated)]
 fn unmatched_distribution_and_child_arity_validation() -> Result<()> {
+    use datafusion::common::{
+        DataFusionError, config::ConfigOptions, tree_node::TreeNode,
+    };
     use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
     use datafusion::physical_optimizer::{
         PhysicalOptimizerRule, ensure_requirements::EnsureRequirements,
     };
-    use datafusion_common::{
-        DataFusionError, config::ConfigOptions, tree_node::TreeNode,
-    };
-    use datafusion_physical_plan::repartition::RepartitionExec;
+    use datafusion::physical_plan::repartition::RepartitionExec;
 
     let batch = lookahead_batch(Arc::new(Int64Array::from(vec![10, 20])), 0)?;
     let base = shift_exec(vec![batch.clone()], false)?;
@@ -2213,12 +2214,12 @@ fn admission_rejects_non_integer_offsets_and_uncompactable_shift_output() -> Res
     use crate::functions::udwf::{
         mr_first_udwf, mr_last_udwf, mr_next_udwf, mr_prev_udwf,
     };
-    use datafusion_expr::{
+    use datafusion::logical_expr::{
         WindowFrame, WindowFrameBound as Bound, WindowFrameUnits,
         WindowFunctionDefinition::WindowUDF,
     };
-    use datafusion_physical_expr::expressions::Literal;
-    use datafusion_physical_plan::windows::create_window_expr;
+    use datafusion::physical_expr::expressions::Literal;
+    use datafusion::physical_plan::windows::create_window_expr;
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("v", DataType::Int64, true),

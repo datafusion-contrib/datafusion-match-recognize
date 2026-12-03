@@ -229,7 +229,7 @@ fn selected_aggregate_guards_share_filters_and_preserve_output_fields() -> Resul
             vec![value.clone()],
             false,
             Some(Box::new(
-                datafusion_functions::math::random()
+                datafusion::functions::math::random()
                     .call(vec![])
                     .gt(lit(0.5_f64)),
             )),
@@ -410,9 +410,9 @@ fn partition_reductions_preserve_coercion_and_unsupported_type_errors() -> Resul
 #[test]
 fn direct_summary_outer_timestamps_keep_session_coercion() -> Result<()> {
     use datafusion::arrow::datatypes::TimeUnit;
+    use datafusion::common::config::ConfigOptions;
     use datafusion::logical_expr::{Operator, expr::BinaryExpr};
-    use datafusion_common::config::ConfigOptions;
-    use datafusion_optimizer::analyzer::{AnalyzerRule, type_coercion::TypeCoercion};
+    use datafusion::optimizer::analyzer::{AnalyzerRule, type_coercion::TypeCoercion};
 
     let input = Arc::new(DFSchema::try_from(Schema::new(vec![
         Field::new(
@@ -496,7 +496,7 @@ fn non_key_count_requires_a_logically_non_null_input_column() -> Result<()> {
         .build_df_schema(&source)?;
     let mut define = datafusion::logical_expr::expr::WindowFunction::new(
         WindowFunctionDefinition::AggregateUDF(
-            datafusion_functions_aggregate::count::count_udaf(),
+            datafusion::functions_aggregate::count::count_udaf(),
         ),
         vec![col("t.counted")],
     );
@@ -1327,7 +1327,7 @@ fn distinct_materializing_custom_and_parameterized_calls_use_datafusion() {
         Expr::AggregateFunction(distinct_count),
         array_agg(col("value")),
         nth_value(col("value"), -2, vec![]),
-        datafusion_functions_aggregate::grouping::grouping(col("value")),
+        datafusion::functions_aggregate::grouping::grouping(col("value")),
         custom_count,
         sum(col("value") + param).filter(scope).build().unwrap(),
     ] {
@@ -1390,7 +1390,7 @@ fn literal_partition_key_does_not_rebase_literal_measure_arguments() -> Result<(
     let input = LogicalPlanBuilder::values(vec![vec![lit(1_u64), lit(42_i64)]])?
         .project(vec![
             col("column1").alias("__mr_match_number"),
-            datafusion_functions::core::named_struct()
+            datafusion::functions::core::named_struct()
                 .call(vec![lit("a"), col("column2")])
                 .alias("s"),
             lit("A").alias("__mr_classifier"),
@@ -1406,7 +1406,7 @@ fn literal_partition_key_does_not_rebase_literal_measure_arguments() -> Result<(
         None,
     ));
     let measure =
-        datafusion_functions::core::get_field().call(vec![first_struct, lit("a")]);
+        datafusion::functions::core::get_field().call(vec![first_struct, lit("a")]);
     let (plan, measures, partitions) = apply_aggregate_and_rebase_measures(
         input,
         vec![NamedExpr {

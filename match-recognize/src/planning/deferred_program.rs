@@ -25,15 +25,15 @@ use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, internal_err, plan_err,
 };
+use datafusion::functions_window::lead_lag::lead_udwf;
 use datafusion::logical_expr::WindowFrameBound::{CurrentRow, Following};
 use datafusion::logical_expr::WindowFrameUnits::Rows;
 use datafusion::logical_expr::WindowFunctionDefinition::{AggregateUDF, WindowUDF};
 use datafusion::logical_expr::expr::Case;
+use datafusion::logical_expr::expr_rewriter::normalize_col_with_schemas_and_ambiguity_check;
 use datafusion::logical_expr::{
     Expr, ExprSchemable, WindowFrame, WindowFunctionDefinition, col, lit,
 };
-use datafusion_expr::expr_rewriter::normalize_col_with_schemas_and_ambiguity_check;
-use datafusion_functions_window::lead_lag::lead_udwf;
 
 use crate::planning::logical::utils::build_match_aware_schema;
 use crate::planning::logical::utils::causal_window_frame;
@@ -663,9 +663,9 @@ mod tests {
     };
     use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
     use datafusion::common::{Column, TableReference};
+    use datafusion::functions_aggregate::sum::sum_udaf;
     use datafusion::logical_expr::expr::WindowFunction;
     use datafusion::logical_expr::{Expr, lit};
-    use datafusion_functions_aggregate::sum::sum_udaf;
 
     use crate::planning::logical::{
         LogicalMatchOutput, LogicalMatchProgramInput, LogicalSymbolInput,
@@ -819,13 +819,13 @@ mod tests {
         for (package_window, native_window, aggregate) in [
             (
                 crate::functions::udwf::mr_first_udwf(),
-                datafusion_functions_window::nth_value::first_value_udwf(),
-                datafusion_functions_aggregate::first_last::first_value_udaf(),
+                datafusion::functions_window::nth_value::first_value_udwf(),
+                datafusion::functions_aggregate::first_last::first_value_udaf(),
             ),
             (
                 crate::functions::udwf::mr_last_udwf(),
-                datafusion_functions_window::nth_value::last_value_udwf(),
-                datafusion_functions_aggregate::first_last::last_value_udaf(),
+                datafusion::functions_window::nth_value::last_value_udwf(),
+                datafusion::functions_aggregate::first_last::last_value_udaf(),
             ),
         ] {
             let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
@@ -986,7 +986,7 @@ mod tests {
         let classifier_owner = HistoryOwner::Metadata(MatchMetadataColumn::Classifier);
         let count = |value| {
             Expr::WindowFunction(Box::new(WindowFunction::new(
-                AggregateUDF(datafusion_functions_aggregate::count::count_udaf()),
+                AggregateUDF(datafusion::functions_aggregate::count::count_udaf()),
                 vec![value],
             )))
             .gt(lit(0_i64))

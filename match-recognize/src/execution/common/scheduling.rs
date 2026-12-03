@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion_common::{DataFusionError, Result};
-use datafusion_execution::RecordBatchStream;
+use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::RecordBatchStream;
 use futures::{Stream, StreamExt};
 use parking_lot::Mutex;
 
@@ -238,7 +238,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use datafusion::arrow::datatypes::Schema;
-    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use futures::task::{ArcWake, waker};
 
     #[test]

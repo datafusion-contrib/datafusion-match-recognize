@@ -34,9 +34,9 @@ use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::Schema;
 use datafusion::arrow::row::{RowConverter, SortField};
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
 #[cfg(test)]
 use fixed_keys::extract_single;
@@ -207,7 +207,7 @@ impl SortScratch {
         memory.try_grow(bytes)?;
         *self = build().map_err(|e| {
             memory.shrink(bytes);
-            datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+            datafusion::common::DataFusionError::ResourcesExhausted(e.to_string())
         })?;
         Ok(())
     }
@@ -370,7 +370,7 @@ impl PartitionSorter {
             .saturating_sub(self.prepared_cols.capacity())
             .checked_mul(size_of::<PreparedFixedCol>())
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::ResourcesExhausted(
+                datafusion::common::DataFusionError::ResourcesExhausted(
                     "HashGroupedOrder prepared column handle accounting overflow"
                         .to_string(),
                 )
@@ -381,13 +381,13 @@ impl PartitionSorter {
             .checked_mul(num_batches)
             .and_then(|n| n.checked_mul(per_batch))
             .ok_or_else(|| {
-                datafusion_common::DataFusionError::ResourcesExhausted(
+                datafusion::common::DataFusionError::ResourcesExhausted(
                     "HashGroupedOrder prepared column handle accounting overflow"
                         .to_string(),
                 )
             })?;
         let growth = outer_growth.checked_add(handle_bytes).ok_or_else(|| {
-            datafusion_common::DataFusionError::ResourcesExhausted(
+            datafusion::common::DataFusionError::ResourcesExhausted(
                 "HashGroupedOrder prepared column handle accounting overflow".to_string(),
             )
         })?;
@@ -410,7 +410,7 @@ impl PartitionSorter {
         prepared
             .try_reserve_exact(planned_cols.len())
             .map_err(|e| {
-                datafusion_common::DataFusionError::ResourcesExhausted(e.to_string())
+                datafusion::common::DataFusionError::ResourcesExhausted(e.to_string())
             })?;
         for (col_idx, kind) in planned_cols.into_iter().enumerate() {
             let cooperative = cooperative
@@ -854,7 +854,7 @@ impl PartitionSorter {
                 .as_any()
                 .downcast_ref::<Decimal128Array>()
                 .ok_or_else(|| {
-                    datafusion_common::internal_datafusion_err!(
+                    datafusion::common::internal_datafusion_err!(
                         "HashGroupedOrder sorter expected Decimal128Array"
                     )
                 })

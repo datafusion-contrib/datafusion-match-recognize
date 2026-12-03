@@ -19,7 +19,7 @@ use super::fallible_vec::{filled, reserved};
 use crate::core::SymbolId;
 use crate::execution::matching::symbols::BoolColumnProvider;
 use crate::nfa::{AnchorEnvironment, CompiledAutomaton};
-use datafusion_common::Result;
+use datafusion::common::Result;
 use std::sync::Arc;
 
 pub(crate) fn last_symbols(

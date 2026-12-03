@@ -18,7 +18,7 @@ use super::fallible_vec::{filled, reserved};
 use crate::core::SymbolId;
 use crate::execution::matching::{ResolvedBoolColumn, SymbolColumn};
 use crate::nfa::{AnchorEnvironment, CompiledAutomaton};
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 
 /// Necessary conditions at consecutive row offsets before opening a candidate.
 #[derive(Debug, Default, PartialEq, Eq)]

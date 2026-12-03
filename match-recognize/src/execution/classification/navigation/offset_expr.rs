@@ -23,9 +23,9 @@ use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::array::{ArrayRef, AsArray};
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
+use datafusion::common::{Result, ScalarValue, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::PhysicalExpr;
-use datafusion_common::{Result, ScalarValue, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
 use std::ops::Range;
 use std::sync::Arc;
 

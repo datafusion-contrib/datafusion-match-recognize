@@ -21,6 +21,9 @@ use super::rewrite_is_valid;
 use crate::execution::physical::is_match_recognize_exec;
 use crate::planning::can_reorder_input_scalar;
 use datafusion::common::ScalarValue;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{DFSchema, Result};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::equivalence::AcrossPartitions;
@@ -43,9 +46,6 @@ use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, Partitioning,
     ReplaceChildrenOptions,
 };
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::{DFSchema, Result};
 use datafusion_hash_grouped_order::HashGroupedOrderExec;
 
 pub(super) fn optimize(
@@ -409,7 +409,7 @@ mod validation_tests {
                 assert_eq!(narrowed.is_none(), embedded);
                 let actual =
                     collect(narrowed.unwrap_or(original), ctx.task_ctx()).await?;
-                datafusion_common::assert_batches_sorted_eq!(
+                datafusion::common::assert_batches_sorted_eq!(
                     [
                         "+-----+----+------+",
                         "| seq | v  | flag |",
@@ -498,7 +498,7 @@ mod validation_tests {
             concat_batches(&expected[0].schema(), &expected)?,
             concat_batches(&actual[0].schema(), &actual)?
         );
-        datafusion_common::assert_batches_eq!(
+        datafusion::common::assert_batches_eq!(
             [
                 "+-----+----+------+",
                 "| seq | v  | flag |",

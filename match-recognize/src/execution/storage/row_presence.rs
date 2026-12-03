@@ -21,10 +21,10 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use crate::core::AbsoluteRow;
-use datafusion_common::{DataFusionError, Result, internal_err};
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::{DataFusionError, Result, internal_err};
+use datafusion::execution::memory_pool::MemoryReservation;
 #[cfg(test)]
-use datafusion_execution::memory_pool::{
+use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, UnboundedMemoryPool,
 };
 
@@ -339,7 +339,7 @@ fn invariant_error(detail: impl std::fmt::Display) -> DataFusionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     const MILLION_ROW_NEIGHBORS: [u64; 3] = [999_999, 1_000_000, 1_000_001];
 

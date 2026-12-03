@@ -32,6 +32,8 @@ use crate::planning::{
     MatchUnaryOperator, plan_match_recognize_from_source,
 };
 use datafusion::arrow::datatypes::DataType as ArrowDataType;
+use datafusion::common::Column;
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::{DFSchema, Result, ScalarValue, internal_err, plan_err};
 use datafusion::logical_expr::planner::{ContextProvider, RelationPlannerContext};
 use datafusion::logical_expr::{AggregateUDF, LogicalPlan, Operator, ScalarUDF};
@@ -48,8 +50,6 @@ use datafusion::sql::sqlparser::ast::{
     UnaryOperator, Value, ValueWithSpan, WindowFrame, WindowFrameBound, WindowFrameUnits,
     WindowSpec, WindowType,
 };
-use datafusion_common::Column;
-use datafusion_common::config::ConfigOptions;
 
 use crate::sql::conversions::{convert_after_match_skip, convert_rows_per_match};
 use crate::sql::parser::pattern::{

@@ -18,7 +18,7 @@
 use crate::config::{
     CancellationPolicy, DEFAULT_CANCELLATION_POLL_INTERVAL, YieldPolicy,
 };
-use datafusion_common::{DataFusionError, Result};
+use datafusion::common::{DataFusionError, Result};
 use std::time::Instant;
 
 /// Cooperative work and cancellation accounting persisted with a scan.
@@ -148,7 +148,7 @@ impl WorkGovernor {
         let next_poll_countdown = self.cancellation_poll_interval - remainder;
 
         if is_aborted() {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE execution cancelled"
             );
         }
@@ -257,7 +257,7 @@ mod work_governor_tests {
         governor: &mut WorkGovernor,
         interval: usize,
         deadline_millis: usize,
-    ) -> datafusion_common::Result<()> {
+    ) -> datafusion::common::Result<()> {
         governor.bind_cancellation_policy(
             CancellationPolicy::try_from_configured(interval, deadline_millis).unwrap(),
         )

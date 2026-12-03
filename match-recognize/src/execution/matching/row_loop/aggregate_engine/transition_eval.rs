@@ -37,9 +37,9 @@ use crate::execution::matching::row_loop::types::PrimitiveValueSet;
 use crate::execution::matching::row_loop::vm_scratch::CandidateInput;
 use crate::execution::matching::row_loop::vm_scratch::hydrate_fallback_aggregates;
 use crate::planning::predicate::VmTriBool;
-use datafusion_common::DataFusionError;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::DataFusionError;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 fn update_tracked_positions(
     next_state: &mut ActiveThread,
@@ -239,7 +239,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             .cached_batch_location
             .filter(|_| self.current_row < partition_len)
         else {
-            return datafusion_common::internal_err!(
+            return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE accumulator update reached virtual or unbound row {}",
                 self.current_row
             );
@@ -612,7 +612,7 @@ mod tests {
             &mut |units| {
                 reports.push(units);
                 if reports.len() == 3 {
-                    return Err(datafusion_common::DataFusionError::Execution(
+                    return Err(datafusion::common::DataFusionError::Execution(
                         "cancelled".into(),
                     ));
                 }
@@ -651,8 +651,8 @@ mod tests {
             add_count_accumulator, test_symbol_programs_for_automaton,
         };
         use crate::nfa::CompiledAutomaton;
+        use datafusion::physical_expr::PhysicalExpr;
         use datafusion::scalar::ScalarValue;
-        use datafusion_physical_expr::PhysicalExpr;
         let pattern = NormalizedPattern::Ast(Pattern::Repetition(
             Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
             RepetitionQuantifier::AtMostOne,
@@ -679,7 +679,7 @@ mod tests {
             .unwrap();
             let (batch, aggregate, _) = add_count_accumulator(base, a);
             let predicate: Arc<dyn PhysicalExpr> =
-                Arc::new(datafusion_physical_expr::expressions::Literal::new(
+                Arc::new(datafusion::physical_expr::expressions::Literal::new(
                     ScalarValue::Boolean(Some(expected != TransitionDecision::Reject)),
                 ));
             let programs = if expected == TransitionDecision::CheckHistory {
@@ -790,13 +790,13 @@ mod tests {
         use crate::execution::matching::state_set::overflow_keys;
         use crate::execution::matching::static_test_support::CountingBoolExpr;
         use crate::nfa::CompiledAutomaton;
-        use datafusion::logical_expr::Operator;
-        use datafusion::scalar::ScalarValue;
-        use datafusion_execution::memory_pool::{
+        use datafusion::execution::memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryPool,
         };
-        use datafusion_physical_expr::PhysicalExpr;
-        use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::scalar::ScalarValue;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let pattern = NormalizedPattern::Ast(Pattern::Repetition(
@@ -1054,7 +1054,7 @@ mod tests {
         let mut report = |units| {
             reports += 1;
             assert_eq!(units, 65);
-            datafusion_common::internal_err!("cancelled at predicate boundary")
+            datafusion::common::internal_err!("cancelled at predicate boundary")
         };
 
         let code = super::account_predicate_result(
@@ -1088,9 +1088,9 @@ mod tests {
             AggregateFunction, AggregateFunctionParams,
         };
         use datafusion::logical_expr::{col, lit};
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_expr::expressions::{Column, Literal};
         use datafusion::scalar::ScalarValue;
-        use datafusion_physical_expr::aggregate::AggregateExprBuilder;
-        use datafusion_physical_expr::expressions::{Column, Literal};
 
         for guard in [false, true] {
             let pattern =
@@ -1273,8 +1273,8 @@ mod tests {
         use crate::nfa::CompiledAutomaton;
         use crate::planning::predicate::VmScalarType;
         use datafusion::logical_expr::{col, lit};
+        use datafusion::physical_expr::PhysicalExpr;
         use datafusion::scalar::ScalarValue;
-        use datafusion_physical_expr::PhysicalExpr;
 
         let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
         let compiled =
@@ -1299,7 +1299,7 @@ mod tests {
             vec![],
         );
         let source_expr: Arc<dyn PhysicalExpr> =
-            Arc::new(datafusion_physical_expr::expressions::Literal::new(
+            Arc::new(datafusion::physical_expr::expressions::Literal::new(
                 ScalarValue::Boolean(Some(true)),
             ));
         let layout = RegisterLayout::builder(0, vec![AggregateLayout::default()])
@@ -1524,7 +1524,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            datafusion_common::DataFusionError::ResourcesExhausted(_)
+            datafusion::common::DataFusionError::ResourcesExhausted(_)
         ));
 
         let late_origin = u32::MAX as usize + 10_000;
@@ -1568,7 +1568,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result.unwrap_err(),
-                    datafusion_common::DataFusionError::Internal(_)
+                    datafusion::common::DataFusionError::Internal(_)
                 ));
             }
         }

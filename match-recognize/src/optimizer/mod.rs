@@ -19,6 +19,9 @@ use std::sync::Arc;
 
 use crate::config::MatchRecognizeConfig;
 use crate::execution::physical::try_absorb_synthetic_row_filter;
+use datafusion::common::Result;
+use datafusion::common::config::ConfigOptions;
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::physical_optimizer::optimizer::ConfigOnlyContext;
 use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
 use datafusion::physical_optimizer::{PhysicalOptimizerContext, PhysicalOptimizerRule};
@@ -26,9 +29,6 @@ use datafusion::physical_plan::execution_plan::InvariantLevel;
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, filter::FilterExec,
 };
-use datafusion_common::Result;
-use datafusion_common::config::ConfigOptions;
-use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 
 mod grouped_order;
 mod input_constants;

@@ -21,8 +21,8 @@ use std::time::Instant;
 use crate::config::CooperativeBudget;
 use crate::sort_partition::{PreKeyWidth, RowRef, SortOutcome, bounded};
 use crate::stream::maybe_yield;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
 
 /// Contiguous Pass 2 CSR storage, optionally co-locating sequentially
 /// extracted fixed-width `ORDER BY` keys alongside each [`RowRef`].

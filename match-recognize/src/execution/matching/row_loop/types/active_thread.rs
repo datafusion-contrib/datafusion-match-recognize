@@ -23,9 +23,9 @@ use crate::core::AbsoluteRow;
 use crate::core::vm::MAX_INLINE_REGISTERS;
 use crate::execution::matching::path::PathNodeIndex;
 use crate::nfa::AutomatonStateId;
-use datafusion_common::Result;
-use datafusion_execution::memory_pool::MemoryReservation;
-use datafusion_physical_expr::aggregate::AggregateFunctionExpr;
+use datafusion::common::Result;
+use datafusion::execution::memory_pool::MemoryReservation;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use std::sync::Arc;
 
 /// Graph position and DEFINE state owned by one General candidate.
@@ -375,8 +375,8 @@ mod tests {
         NavigationDatum, NavigationLookup,
     };
     use crate::execution::matching::state_set::overflow_keys;
-    use datafusion_common::DataFusionError;
-    use datafusion_execution::memory_pool::{
+    use datafusion::common::DataFusionError;
+    use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 

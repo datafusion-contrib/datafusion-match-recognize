@@ -18,9 +18,9 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use datafusion_common::{Result, internal_err};
-use datafusion_execution::TaskContext;
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::common::{Result, internal_err};
+use datafusion::execution::TaskContext;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 
 use crate::execution::common::progress::ComputeStep;
 use crate::execution::common::scheduling::SliceControl;
