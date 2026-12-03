@@ -25,9 +25,9 @@ inputs:
     required: false
     default: 'true'
   protoc-version:
-    description: Pinned protoc version from ci/tool-versions.env.
+    description: Pinned protoc version from ci/tool-versions.env (taiki-e/install-action manifest version, e.g. 3.29.5 for protobuf v29.5).
     required: false
-    default: '29.x'
+    default: '3.29.5'
   extra-tools:
     description: Optional comma-separated extra tools for taiki-e/install-action.
     required: false
@@ -92,6 +92,6 @@ runs:
 
   - name: Install Protocol Buffers compiler
     if: inputs.install-protoc == 'true'
-    uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b
+    uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
     with:
-      version: ${{ inputs.protoc-version }}
+      tool: protoc@${{ inputs.protoc-version }}
