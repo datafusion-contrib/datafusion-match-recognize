@@ -26,20 +26,25 @@ download script rejects missing or mismatched files.
 and `release/**`, and manual dispatches. Its branch/PR concurrency key cancels
 superseded runs and avoids duplicate feature-branch push runs.
 
-The fast job checks Python tooling, documentation policy, source headers, and
-formatting. Recognized documentation-only paths and non-Rust CI/release tooling
-validated by `Code Quality` skip Rust build jobs; crate READMEs, shared Rust
-build actions, and unrecognized paths conservatively select them. Rust,
-dependency, and build-environment changes also select a minimal/all-feature
-`datafusion-match-recognize` MSRV compile check. Manual dispatch selects every
-ordinary check.
+The fast `Code Quality` job checks workflow security (`zizmor`), documentation
+links (`lychee`), Python tooling, source headers, and formatting, and selects
+per-worker scope via `changed_scope.py`.
+Markdown files anywhere in the repository, legal and lint-config files, and
+non-CI Python/release tooling skip Rust build jobs.
+`.slt`/`.slt.part`/`.srt`-only edits run only Rust and SQL tests; standalone
+adopter-harness edits run only the adopter workers; non-publishable workspace
+crate edits skip adopters and MSRV; publishable crates, shared Rust build
+actions, and unrecognized paths conservatively select the full suite. Manual
+dispatch selects every ordinary check.
 
-When Rust checks are in scope, four parallel worker jobs run workspace Rust
-tests (`cargo-nextest` + doctests), SQL logic and source snapshot tests
-(`sqltests`), Clippy/Rustdoc/docs.rs builds, and standalone adopter smoke
-checks (four SQL/Substrait adapter configurations plus examples). A fan-in
-`Build and Test` aggregator job verifies all four workers so branch protection
-and the release prerequisite gate remain unchanged. Shared Rust setup lives in
+When build/test checks are in scope, up to five parallel worker jobs run
+workspace Rust tests (`cargo-nextest` + doctests), SQL logic and source snapshot
+tests (`sqltests`), Clippy/Rustdoc/docs.rs builds (sharing unified
+`RUSTDOCFLAGS`), and split standalone adopter smoke checks (`Standalone Adopters
+(Core)` for `programmatic` + `sql` + examples, and `Standalone Adopters
+(Substrait)` for `substrait` + `sql-substrait`). A fan-in `Build and Test`
+aggregator job verifies every worker against its requested scope so branch
+protection stays unchanged. Shared Rust setup lives in
 [`.github/actions/rust-build-env/action.yml`](../.github/actions/rust-build-env/action.yml),
 which uses `sccache` (GitHub Actions Cache v2), `mold`, prebuilt `protoc`, and
 a lean Cargo registry archive cache.
@@ -60,15 +65,17 @@ test totals. Failed test jobs retain logs and SQL reproductions for seven days.
 `free_disk_space.sh` exits immediately when the runner already meets its free-space
 threshold; it is still destructive when invoked below threshold and is not a
 local cleanup command.
-Formatting tools have a separate versioned binary cache, independent of the
-project's Cargo dependency graph.
+Prebuilt quality tools (`zizmor`, `taplo`, `lychee`) install directly in seconds;
+`hawkeye` uses a small versioned binary cache independent of the workspace dependency graph.
 
 [`release.yml`](../.github/workflows/release.yml) defines release-candidate and
-crates.io publication jobs. Its release gate uses the package, SemVer, license,
-and security support in this directory. It first requires successful
-Code Quality and Build and Test jobs on the exact release commit. If a
-documentation-only change skipped the build, manually dispatch ordinary CI on
-the release commit. External comparison engines (Trino and DuckDB) are run
+crates.io publication jobs. Its release gate uses `cargo-deny` ([`deny.toml`](../deny.toml))
+for advisories and licenses, `zizmor`, `lychee`, and the package/SemVer support
+in this directory. It first requires successful
+`Code Quality`, `Build and Test`, and every ordinary build/test worker job on
+the exact release commit. If a documentation-only or partial-scope change
+skipped any build/test worker, manually dispatch ordinary CI on the release
+commit. External comparison engines (Trino and DuckDB) are run
 locally by contributors and maintainers rather than in hosted CI. Maintainers
 follow the
 [release publication guide](../docs/workflows/publication_checklist.md).

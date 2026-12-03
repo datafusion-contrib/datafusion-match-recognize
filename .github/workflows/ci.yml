@@ -26,54 +26,65 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
-      rust: ${{ steps.scope.outputs.rust }}
+      rust_tests: ${{ steps.scope.outputs.rust_tests }}
+      sql_tests: ${{ steps.scope.outputs.sql_tests }}
+      clippy_docs: ${{ steps.scope.outputs.clippy_docs }}
+      adopters: ${{ steps.scope.outputs.adopters }}
+      build_and_test: ${{ steps.scope.outputs.build_and_test }}
       msrv: ${{ steps.scope.outputs.msrv }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       # The scope check compares the event's base commit with this checkout.
-      with: { fetch-depth: 0 }
+      with:
+        fetch-depth: 0
+        persist-credentials: false
     - name: Select affected checks
       id: scope
       run: python3 ci/scripts/changed_scope.py
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
-    - name: Check CI tooling and documentation policy
+    - name: Install prebuilt quality tools
+      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+      with:
+        tool: zizmor@${{ env.ZIZMOR_VERSION }},taplo@${{ env.TAPLO_VERSION }}
+    - name: Check CI tooling and workflow security
       id: tooling
       run: |
         mkdir -p target/ci/quality
-        python3 ci/scripts/modules/github_workflow_pins.py
+        zizmor --offline --no-progress .github
         python3 ci/scripts/modules/tracked_file_policy.py
-        python3 ci/scripts/docs_lint.py
         python3 -m unittest discover -s ci/scripts -p 'test_*.py' 2>&1 | tee target/ci/quality/tooling.log
+    - name: Check documentation links
+      id: docs-links
+      uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+      with:
+        lycheeVersion: ${{ env.LYCHEE_VERSION }}
+        args: "'**/*.md'"
+        output: target/ci/quality/lychee.md
+        jobSummary: false
     - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         components: rustfmt
-    - name: Restore formatting tools
+    - name: Restore HawkEye binary
       id: format-tools
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
-        path: |
-          ~/.cargo/bin/taplo
-          ~/.cargo/bin/hawkeye
-        key: format-tools-ubuntu-24.04-taplo-${{ env.TAPLO_VERSION }}-hawkeye-${{ env.HAWKEYE_VERSION }}
-    - name: Install formatting tools
+        path: ~/.cargo/bin/hawkeye
+        key: format-tools-ubuntu-24.04-hawkeye-${{ env.HAWKEYE_VERSION }}
+    - name: Install HawkEye
       id: install-tools
       if: steps.format-tools.outputs.cache-hit != 'true'
-      run: |
-        cargo install --locked taplo-cli@${{ env.TAPLO_VERSION }}
-        cargo install --locked hawkeye@${{ env.HAWKEYE_VERSION }}
+      run: cargo install --locked "hawkeye@$HAWKEYE_VERSION"
     - name: Check source headers and formatting
       id: formatting
       run: ./ci/scripts/modules/rust_lint.sh
-    - name: Cache installed formatting tools
+    - name: Cache installed HawkEye binary
       if: always() && steps.install-tools.outcome == 'success' && steps.format-tools.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
-        path: |
-          ~/.cargo/bin/taplo
-          ~/.cargo/bin/hawkeye
+        path: ~/.cargo/bin/hawkeye
         key: ${{ steps.format-tools.outputs.cache-primary-key }}
     - name: Summarize checks
       if: always()
@@ -81,25 +92,27 @@ jobs:
       env:
         CI_TITLE: Code quality
         CI_JOB_STATUS: ${{ job.status }}
-        CI_SCOPE: 'Python tooling tests, documentation policy, source headers, Rust and TOML formatting. Rust checks requested: ${{ steps.scope.outputs.rust }}. MSRV requested: ${{ steps.scope.outputs.msrv }}.'
+        CI_SCOPE: 'Workflow security (zizmor), documentation links (lychee), Python tooling tests, source headers, Rust and TOML formatting. Scope: rust_tests=${{ steps.scope.outputs.rust_tests }}, sql_tests=${{ steps.scope.outputs.sql_tests }}, clippy_docs=${{ steps.scope.outputs.clippy_docs }}, adopters=${{ steps.scope.outputs.adopters }}, msrv=${{ steps.scope.outputs.msrv }}.'
         CI_STEPS_JSON: ${{ toJSON(steps) }}
         CI_LOG_DIR: target/ci/quality
 
   rust-tests:
     name: Rust Unit and Integration Tests
     needs: lint
-    if: needs.lint.outputs.rust == 'true'
+    if: needs.lint.outputs.rust_tests == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with: { fetch-depth: 1 }
+      with:
+        fetch-depth: 1
+        persist-credentials: false
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
     - name: Check build disk space
       run: ./ci/scripts/free_disk_space.sh
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         sccache-version: ${{ env.SCCACHE_VERSION }}
@@ -147,18 +160,20 @@ jobs:
   sql-tests:
     name: SQL Logic and Snapshot Tests
     needs: lint
-    if: needs.lint.outputs.rust == 'true'
+    if: needs.lint.outputs.sql_tests == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with: { fetch-depth: 1 }
+      with:
+        fetch-depth: 1
+        persist-credentials: false
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
     - name: Check build disk space
       run: ./ci/scripts/free_disk_space.sh
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         sccache-version: ${{ env.SCCACHE_VERSION }}
@@ -195,18 +210,20 @@ jobs:
   clippy-docs:
     name: Clippy and Documentation
     needs: lint
-    if: needs.lint.outputs.rust == 'true'
+    if: needs.lint.outputs.clippy_docs == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with: { fetch-depth: 1 }
+      with:
+        fetch-depth: 1
+        persist-credentials: false
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
     - name: Check build disk space
       run: ./ci/scripts/free_disk_space.sh
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         components: clippy
@@ -220,6 +237,8 @@ jobs:
         ./ci/scripts/modules/rust_clippy.sh 2>&1 | tee target/ci/clippy-docs/clippy.log
     - name: Build Rust documentation
       id: rustdoc
+      env:
+        RUSTDOCFLAGS: -D warnings --cfg docsrs
       run: |
         mkdir -p target/ci/clippy-docs
         ./ci/scripts/modules/rust_docs.sh 2>&1 | tee target/ci/clippy-docs/rustdoc.log
@@ -251,31 +270,33 @@ jobs:
         CI_LOG_DIR: target/ci/clippy-docs
         CI_ARTIFACT: clippy-docs-diagnostics (on failure)
 
-  adopters:
-    name: Standalone Adopters
+  adopters-core:
+    name: Standalone Adopters (Core)
     needs: lint
-    if: needs.lint.outputs.rust == 'true'
+    if: needs.lint.outputs.adopters == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with: { fetch-depth: 1 }
+      with:
+        fetch-depth: 1
+        persist-credentials: false
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
     - name: Check build disk space
       run: ./ci/scripts/free_disk_space.sh
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         sccache-version: ${{ env.SCCACHE_VERSION }}
         mold-version: ${{ env.MOLD_VERSION }}
         protoc-version: ${{ env.PROTOC_VERSION }}
-    - name: Execute standalone consumers and dependency isolation checks
+    - name: Execute core standalone consumers and examples
       id: adopters
       run: |
-        mkdir -p target/ci/adopters
-        ./ci/scripts/external_quickstart_smoke.sh 2>&1 | tee target/ci/adopters/adopters.log
+        mkdir -p target/ci/adopters-core
+        ./ci/scripts/external_quickstart_smoke.sh programmatic sql 2>&1 | tee target/ci/adopters-core/adopters.log
     - name: Report sccache statistics
       if: always()
       run: sccache --show-stats || true
@@ -283,49 +304,111 @@ jobs:
       if: failure()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
-        name: adopters-diagnostics
+        name: adopters-core-diagnostics
         path: |
-          target/ci/adopters/
+          target/ci/adopters-core/
         if-no-files-found: ignore
         retention-days: 7
     - name: Summarize checks
       if: always()
       run: python3 ci/scripts/job_summary.py
       env:
-        CI_TITLE: Standalone adopters
+        CI_TITLE: Standalone adopters (core)
         CI_JOB_STATUS: ${{ job.status }}
-        CI_SCOPE: 'Four standalone adapter configurations (programmatic, sql, substrait, sql-substrait), dependency isolation checks, and examples.'
+        CI_SCOPE: 'Standalone programmatic and SQL adapter configurations, dependency isolation checks, and examples.'
         CI_STEPS_JSON: ${{ toJSON(steps) }}
-        CI_LOG_DIR: target/ci/adopters
-        CI_ARTIFACT: adopters-diagnostics (on failure)
+        CI_LOG_DIR: target/ci/adopters-core
+        CI_ARTIFACT: adopters-core-diagnostics (on failure)
+
+  adopters-substrait:
+    name: Standalone Adopters (Substrait)
+    needs: lint
+    if: needs.lint.outputs.adopters == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+    - name: Check build disk space
+      run: ./ci/scripts/free_disk_space.sh
+    - uses: $/.github/actions/rust-build-env
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+    - name: Execute Substrait standalone consumers and dependency isolation checks
+      id: adopters
+      run: |
+        mkdir -p target/ci/adopters-substrait
+        ./ci/scripts/external_quickstart_smoke.sh substrait sql-substrait 2>&1 | tee target/ci/adopters-substrait/adopters.log
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
+    - name: Preserve failure diagnostics
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: adopters-substrait-diagnostics
+        path: |
+          target/ci/adopters-substrait/
+        if-no-files-found: ignore
+        retention-days: 7
+    - name: Summarize checks
+      if: always()
+      run: python3 ci/scripts/job_summary.py
+      env:
+        CI_TITLE: Standalone adopters (Substrait)
+        CI_JOB_STATUS: ${{ job.status }}
+        CI_SCOPE: 'Standalone Substrait and SQL+Substrait adapter configurations and dependency isolation checks.'
+        CI_STEPS_JSON: ${{ toJSON(steps) }}
+        CI_LOG_DIR: target/ci/adopters-substrait
+        CI_ARTIFACT: adopters-substrait-diagnostics (on failure)
 
   test:
     name: Build and Test
-    needs: [lint, rust-tests, sql-tests, clippy-docs, adopters]
+    needs: [lint, rust-tests, sql-tests, clippy-docs, adopters-core, adopters-substrait]
     # Keep always() so a failed worker fails this required check instead of skipping it;
-    # still skip cleanly when Code Quality fails or when Rust checks are out of scope.
-    if: always() && needs.lint.result == 'success' && needs.lint.outputs.rust == 'true'
+    # still skip cleanly when Code Quality fails or when all build/test workers are out of scope.
+    if: always() && needs.lint.result == 'success' && needs.lint.outputs.build_and_test == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
     - name: Verify parallel build and test workers
       env:
+        REQ_RUST_TESTS: ${{ needs.lint.outputs.rust_tests }}
+        REQ_SQL_TESTS: ${{ needs.lint.outputs.sql_tests }}
+        REQ_CLIPPY_DOCS: ${{ needs.lint.outputs.clippy_docs }}
+        REQ_ADOPTERS: ${{ needs.lint.outputs.adopters }}
         RUST_TESTS: ${{ needs.rust-tests.result }}
         SQL_TESTS: ${{ needs.sql-tests.result }}
         CLIPPY_DOCS: ${{ needs.clippy-docs.result }}
-        ADOPTERS: ${{ needs.adopters.result }}
+        ADOPTERS_CORE: ${{ needs.adopters-core.result }}
+        ADOPTERS_SUBSTRAIT: ${{ needs.adopters-substrait.result }}
       run: |
         status=0
         for check in \
-          "Rust Unit and Integration Tests:$RUST_TESTS" \
-          "SQL Logic and Snapshot Tests:$SQL_TESTS" \
-          "Clippy and Documentation:$CLIPPY_DOCS" \
-          "Standalone Adopters:$ADOPTERS"
+          "Rust Unit and Integration Tests:$REQ_RUST_TESTS:$RUST_TESTS" \
+          "SQL Logic and Snapshot Tests:$REQ_SQL_TESTS:$SQL_TESTS" \
+          "Clippy and Documentation:$REQ_CLIPPY_DOCS:$CLIPPY_DOCS" \
+          "Standalone Adopters (Core):$REQ_ADOPTERS:$ADOPTERS_CORE" \
+          "Standalone Adopters (Substrait):$REQ_ADOPTERS:$ADOPTERS_SUBSTRAIT"
         do
           label="${check%%:*}"
-          result="${check#*:}"
-          printf '%s: %s\n' "$label" "$result"
-          if [ "$result" != "success" ]; then
+          rest="${check#*:}"
+          requested="${rest%%:*}"
+          result="${rest#*:}"
+          expected="skipped"
+          if [ "$requested" = "true" ]; then
+            expected="success"
+          fi
+          printf '%s: %s (expected: %s)\n' "$label" "$result" "$expected"
+          if [ "$result" != "$expected" ]; then
             status=1
           fi
         done
@@ -339,7 +422,9 @@ jobs:
     timeout-minutes: 30
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with: { fetch-depth: 1 }
+      with:
+        fetch-depth: 1
+        persist-credentials: false
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
@@ -348,14 +433,16 @@ jobs:
       run: |
         msrv=$(python3 -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["rust-version"])')
         printf 'rust=%s\n' "$msrv" >> "$GITHUB_OUTPUT"
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.version.outputs.rust }}
         sccache-version: ${{ env.SCCACHE_VERSION }}
         mold-version: ${{ env.MOLD_VERSION }}
         protoc-version: ${{ env.PROTOC_VERSION }}
     - name: Select minimum Rust toolchain for commands
-      run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${{ steps.version.outputs.rust }}" >> "$GITHUB_ENV"
+      env:
+        MSRV_RUST: ${{ steps.version.outputs.rust }}
+      run: printf 'RUSTUP_TOOLCHAIN=%s\n' "$MSRV_RUST" >> "$GITHUB_ENV"
     - name: Compile minimal and complete public API
       id: msrv
       run: |

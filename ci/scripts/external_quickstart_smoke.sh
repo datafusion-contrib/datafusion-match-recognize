@@ -16,7 +16,20 @@
 
 set -eu
 
-if [ "$#" -ne 0 ]; then printf 'Usage: external_quickstart_smoke.sh\n' >&2; exit 2; fi
+if [ "$#" -eq 0 ]; then
+    ADAPTERS="programmatic sql substrait sql-substrait"
+else
+    for adapter in "$@"; do
+        case "$adapter" in
+            programmatic|sql|substrait|sql-substrait) ;;
+            *)
+                printf 'Usage: external_quickstart_smoke.sh [programmatic|sql|substrait|sql-substrait ...]\n' >&2
+                exit 2
+                ;;
+        esac
+    done
+    ADAPTERS="$*"
+fi
 
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)"
@@ -37,7 +50,7 @@ cp "$REPO_ROOT/match-recognize/examples/running_count.rs" "$APP_DIR/examples/"
 export CARGO_TARGET_DIR
 cp "$TEMPLATE_DIR/library.rs" "$APP_DIR/src/lib.rs"
 cp "$TEMPLATE_DIR/stateful.rs" "$APP_DIR/src/stateful.rs"
-for adapters in programmatic sql substrait sql-substrait; do
+for adapters in $ADAPTERS; do
     case "$adapters" in
         programmatic) set -- --no-default-features ;;
         sql) set -- ;;

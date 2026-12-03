@@ -50,7 +50,9 @@ Run the local gates from the workspace root:
 
 ```bash
 python3 ci/scripts/modules/tracked_file_policy.py
-python3 ci/scripts/docs_lint.py
+lychee '**/*.md'
+zizmor .github
+cargo deny --locked check advisories licenses
 python3 -m unittest discover -s ci/scripts -p 'test_*.py'
 ./ci/scripts/modules/rust_lint.sh
 ./ci/scripts/modules/rust_clippy.sh
@@ -84,8 +86,11 @@ SemVer comparison is skipped for a crate only when crates.io confirms that it
 has no published non-yanked baseline version at or below the current version.
 Registry lookup failures fail the gate.
 
-The ordinary CI run must have completed Code Quality and Build and Test
-successfully. A documentation-only run with skipped builds does not qualify;
+The ordinary CI run must have completed `Code Quality`, `Build and Test`, and
+every ordinary build/test worker job (`Rust Unit and Integration Tests`,
+`SQL Logic and Snapshot Tests`, `Clippy and Documentation`, `Standalone Adopters
+(Core)`, and `Standalone Adopters (Substrait)`) successfully. A
+documentation-only or partial-scope run with skipped workers does not qualify;
 manually dispatch CI on the exact release commit to execute the full checks.
 The release gate rejects missing, pending and failed runs. Do not continue until
 that commit passes ordinary CI and the release-candidate job. Local checks do not

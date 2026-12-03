@@ -11,7 +11,7 @@ sections only when they help explain the change.
 
 <!--
 List only checks run beyond standard PR CI (for example, release-only checks
-such as `cargo audit` or license policy, local Trino/DuckDB parity, benchmarks,
+such as `cargo deny` advisories/licenses, local Trino/DuckDB parity, benchmarks,
 or extended fuzzing), and note anything important left unverified. Do not list
 standard PR CI checks or link the PR's CI run; GitHub surfaces PR checks
 natively. Leave empty or omit if PR CI covers the change. See CONTRIBUTING.md
