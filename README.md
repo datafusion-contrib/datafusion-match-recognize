@@ -320,7 +320,7 @@ crates.io release in your `Cargo.toml`:
 ```toml
 [dependencies]
 datafusion = { version = "56.0.0", default-features = false }
-datafusion-match-recognize = "0.56.0"
+datafusion-match-recognize = "0.56.1"
 ```
 
 See [Application integration](docs/integration.md) for feature flags, session

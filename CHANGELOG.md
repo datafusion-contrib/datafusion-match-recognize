@@ -8,6 +8,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Version numbers follow `0.<datafusion-major>.<patch>` while pre-1.0 for Apache
 DataFusion compatibility alignment (for example, `0.56.x` for DataFusion `56`).
 
+## [0.56.1] - 2026-12-03
+
+Preview patch release for Apache DataFusion `56.0.0`.
+
+### Changed
+
+- Depend only on top-level `datafusion` (plus optional `datafusion-substrait`),
+  removing direct internal `datafusion-*` subcrate dependencies
+- Align empty-match boundaries and qualifier scoping with Trino/DuckDB/Oracle
+  and deprecate `planning::validate_pattern_qualifiers`
+- Refresh crates.io READMEs and documentation
+
+### Fixed
+
+- Tighten SQL validation, Arrow field metadata preservation, encoded `NULL`
+  handling, and `--no-default-features` builds
+- Improve `ByteView` compaction, cancellation safety, and Substrait round-trip
+  coverage (including `IS [NOT] DISTINCT FROM`)
+
 ## [0.56.0] - 2026-12-02
 
 Initial public preview of `datafusion-match-recognize` and
@@ -31,4 +50,5 @@ Initial public preview of `datafusion-match-recognize` and
   `HashGroupedOrderExec` and `HashGroupedOrderRule` for per-partition ordering,
   pre-sort bitmask pruning, and radix hash-partitioned spilling
 
+[0.56.1]: https://github.com/datafusion-contrib/datafusion-match-recognize/compare/v0.56.0...v0.56.1
 [0.56.0]: https://github.com/datafusion-contrib/datafusion-match-recognize/releases/tag/v0.56.0
