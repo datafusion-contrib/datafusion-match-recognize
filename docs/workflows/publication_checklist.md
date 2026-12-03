@@ -73,29 +73,30 @@ env -u TRINO_URI cargo test -p match-recognize-devtools cli::tests -- --ignored 
 ```
 
 Next, dispatch the GitHub **Release** workflow with the intended
-`release_version` and leave `publish` disabled. The release-candidate job checks
-successful ordinary CI for that exact commit before the requested version,
-minimum-Rust and `datafusion-match-recognize` feature combinations,
-SemVer compatibility, dependency security,
-license metadata, package contents, and a native workspace publication dry run.
-It then runs the packaged quickstart and running-count examples. Pending workspace packages are supplied
-locally and upstream dependencies resolve from crates.io. This updates only the
-unpacked package lockfile, not the repository lockfile.
+`release_version` and leave `publish` disabled. Two parallel release-candidate
+gates validate the commit: `Release Package Gate` verifies successful ordinary
+CI for that exact commit (covering tests, Clippy, `docs.rs`, and MSRV) before
+checking the requested version, dependency security, license metadata, package
+contents, a native workspace publication dry run, and the packaged quickstart
+and running-count examples; `Release SemVer Gate` runs SemVer compatibility
+checks in parallel. Pending workspace packages are supplied locally and upstream
+dependencies resolve from crates.io. This updates only the unpacked package
+lockfile, not the repository lockfile.
 
 SemVer comparison is skipped for a crate only when crates.io confirms that it
 has no published non-yanked baseline version at or below the current version.
 Registry lookup failures fail the gate.
 
-The ordinary CI run must have completed `Code Quality`, `Build and Test`, and
-every ordinary build/test worker job (`Rust Unit and Integration Tests`,
-`SQL Logic and Snapshot Tests`, `Clippy and Documentation`, `Standalone Adopters
-(Core)`, and `Standalone Adopters (Substrait)`) successfully. A
-documentation-only or partial-scope run with skipped workers does not qualify;
-manually dispatch CI on the exact release commit to execute the full checks.
-The release gate rejects missing, pending and failed runs. Do not continue until
-that commit passes ordinary CI and the release-candidate job. Local checks do not
-substitute for a workflow that never started or for the configured publication
-environment.
+The ordinary CI run must have completed `Code Quality`, `Build and Test`,
+`Public API MSRV`, and every ordinary build/test worker job (`Rust Unit and
+Integration Tests`, `SQL Logic and Snapshot Tests`, `Clippy and Documentation`,
+`Standalone Adopters (Core)`, and `Standalone Adopters (Substrait)`)
+successfully. A documentation-only or partial-scope run with skipped workers
+does not qualify; manually dispatch CI on the exact release commit to execute
+the full checks. The release gate rejects missing, pending and failed runs. Do
+not continue until that commit passes ordinary CI and both release-candidate
+gates. Local checks do not substitute for a workflow that never started or for
+the configured publication environment.
 
 ## Publish the crates
 
@@ -108,9 +109,10 @@ Use one of the workflow's two publishing triggers:
   `publish` enabled; or
 - publish the GitHub release for the matching tag.
 
-A tag push by itself runs the release-candidate job but does not run the
-publish job. Cargo verifies all selected packages before the first upload.
-Publication jobs are serialized across branches and tags.
+A tag push by itself does not trigger the workflow; use a manual dry-run
+dispatch (`publish` disabled) to validate a commit before publishing. Cargo
+verifies all selected packages before the first upload. Publication jobs are
+serialized across branches and tags.
 
 ## Resume a partial publication
 
