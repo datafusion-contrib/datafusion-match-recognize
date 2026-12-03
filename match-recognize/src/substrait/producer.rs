@@ -18,9 +18,7 @@
 
 use super::schema::{to_substrait_cast_type, to_substrait_named_struct};
 use super::*;
-use crate::core::{
-    MatchMetadataColumn, classifier_bits_arrow_fields, classifier_bits_col_name,
-};
+use crate::core::MatchRecognizeOutputSpec;
 use datafusion::arrow::datatypes::FieldRef;
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -350,13 +348,16 @@ fn encode_payload(
     if has_reluctant_quantifier(&spec.pattern) {
         required_features.push(MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE.to_string());
     }
-    let (has_logical_offset, has_compound_navigation) = spec_navigation_features(spec)?;
-    if has_logical_offset {
+    let expr_features = spec_expr_features(spec)?;
+    if expr_features.has_logical_offset {
         required_features
             .push(MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE.to_string());
     }
-    if has_compound_navigation {
+    if expr_features.has_compound_navigation {
         required_features.push(MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE.to_string());
+    }
+    if expr_features.has_distinct_from {
+        required_features.push(MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE.to_string());
     }
     if wire_capabilities.match_sequence_number() {
         required_features.push(DATAFUSION_MATCH_SEQUENCE_NUMBER_FEATURE.to_string());
@@ -518,7 +519,9 @@ fn summary_output_fields(
     let summary_start = spec.passthrough_input_indices().len()
         + spec.metadata_columns().len()
         + spec.classifier_bitset_symbols().len();
-    let wire_schema = summary_wire_encode_schema(source_schema, symbols)?;
+    let full_schema = MatchRecognizeOutputSpec::full_from(source_schema, symbols)
+        .build_df_schema(source_schema)?;
+    let wire_schema = summary_wire_encode_schema(&full_schema)?;
     let mut fields = Vec::with_capacity(summaries.len());
     for (offset, summary) in summaries.iter().enumerate() {
         let aggregate = summary.aggregate();
@@ -532,8 +535,8 @@ fn summary_output_fields(
                     arg,
                     node,
                     source_schema,
+                    &full_schema,
                     &wire_schema,
-                    symbols,
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -546,8 +549,8 @@ fn summary_output_fields(
                     filter,
                     node,
                     source_schema,
+                    &full_schema,
                     &wire_schema,
-                    symbols,
                 )
             })
             .transpose()?;
@@ -561,8 +564,8 @@ fn summary_output_fields(
                         &sort.expr,
                         node,
                         source_schema,
+                        &full_schema,
                         &wire_schema,
-                        symbols,
                     )?),
                     direction: if sort.asc {
                         payload::SortDirection::Asc as i32
@@ -594,49 +597,23 @@ fn summary_output_fields(
     Ok(fields)
 }
 
-fn summary_wire_encode_schema(
-    source_schema: &DFSchemaRef,
-    symbols: &[String],
-) -> Result<DFSchemaRef> {
-    let metadata = MatchMetadataColumn::public_output();
-    let classifiers = classifier_bits_arrow_fields(symbols);
-    let mut fields = Vec::with_capacity(
-        source_schema.fields().len() + metadata.len() + classifiers.len(),
-    );
-    for field in source_schema.fields() {
-        let index = fields.len();
-        let mut field = field.as_ref().clone();
-        field.set_nullable(true);
-        fields.push((
-            None,
-            Arc::new(field.with_name(format!("__mr_wire_{index}"))),
-        ));
-    }
-    for column in metadata {
-        let index = fields.len();
-        let field = column.arrow_field();
-        fields.push((
-            None,
-            Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_name(format!("__mr_wire_{index}")),
-            ),
-        ));
-    }
-    for field in classifiers {
-        let index = fields.len();
-        fields.push((
-            None,
-            Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_name(format!("__mr_wire_{index}")),
-            ),
-        ));
-    }
+fn summary_wire_encode_schema(full_schema: &DFSchema) -> Result<DFSchemaRef> {
+    let fields = full_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            (
+                None,
+                Arc::new(
+                    field
+                        .as_ref()
+                        .clone()
+                        .with_name(format!("__mr_wire_{index}")),
+                ),
+            )
+        })
+        .collect();
     Ok(Arc::new(DFSchema::new_with_metadata(
         fields,
         HashMap::new(),
@@ -648,49 +625,22 @@ fn encode_summary_expr(
     expression: &Expr,
     node: &MatchRecognize,
     source_schema: &DFSchema,
+    full_schema: &DFSchema,
     wire_schema: &DFSchemaRef,
-    symbols: &[String],
 ) -> Result<proto::Expression> {
-    let rewritten =
-        rewrite_summary_expr_for_wire(expression, node, source_schema, symbols)?;
-    producer.handle_expr(&rewritten, wire_schema)
-}
-
-fn rewrite_summary_expr_for_wire(
-    expression: &Expr,
-    node: &MatchRecognize,
-    source_schema: &DFSchema,
-    symbols: &[String],
-) -> Result<Expr> {
-    let metadata = MatchMetadataColumn::public_output();
-    let source_len = source_schema.fields().len();
-    let classifier_start = source_len + metadata.len();
     let expanded = expand_prepared_source_exprs(expression.clone(), node, source_schema)?;
-    Ok(expanded
+    let rewritten = expanded
         .transform_up(|expr| {
             let Expr::Column(column) = &expr else {
                 return Ok(Transformed::no(expr));
             };
-            let index = if column.relation.is_none()
-                && let Some(offset) = metadata
-                    .iter()
-                    .position(|meta| meta.as_ref() == column.name.as_str())
-            {
-                source_len + offset
-            } else if column.relation.is_none()
-                && let Some(offset) = symbols
-                    .iter()
-                    .position(|symbol| classifier_bits_col_name(symbol) == column.name)
-            {
-                classifier_start + offset
-            } else {
-                source_schema.index_of_column(column)?
-            };
+            let index = full_schema.index_of_column(column)?;
             Ok(Transformed::yes(Expr::Column(Column::from_name(format!(
                 "__mr_wire_{index}"
             )))))
         })?
-        .data)
+        .data;
+    producer.handle_expr(&rewritten, wire_schema)
 }
 
 // Express computed preparation keys in their source columns rather than private
@@ -716,19 +666,20 @@ pub(super) fn expand_prepared_source_exprs(
 }
 
 // Follow identity projections to the window that created this value. Its
-// expression, rather than a display name containing source aliases, identifies
-// the corresponding value after import.
+// canonical prepared expression, rather than a live coerced/simplified AST or
+// display name containing source aliases, identifies the value after import.
 pub(super) fn prepared_window_expr(
     node: &MatchRecognize,
     index: usize,
     source_schema: &DFSchema,
 ) -> Result<Option<Expr>> {
-    current_prepared_window_expr(node.input(), index)?
+    current_prepared_window_expr(node, node.input(), index)?
         .map(|expression| expand_prepared_source_exprs(expression, node, source_schema))
         .transpose()
 }
 
 fn current_prepared_window_expr(
+    node: &MatchRecognize,
     input: &LogicalPlan,
     index: usize,
 ) -> Result<Option<Expr>> {
@@ -736,6 +687,7 @@ fn current_prepared_window_expr(
         LogicalPlan::Projection(projection) => {
             match projection.expr[index].clone().unalias() {
                 Expr::Column(column) => current_prepared_window_expr(
+                    node,
                     &projection.input,
                     projection.input.schema().index_of_column(&column)?,
                 ),
@@ -745,11 +697,11 @@ fn current_prepared_window_expr(
         LogicalPlan::Window(window) => {
             let source_fields = window.input.schema().fields().len();
             if index < source_fields {
-                current_prepared_window_expr(&window.input, index)
+                current_prepared_window_expr(node, &window.input, index)
             } else {
-                Ok(Some(
-                    window.window_expr[index - source_fields].clone().unalias(),
-                ))
+                let (_, name) =
+                    window.window_expr[index - source_fields].qualified_name();
+                Ok(node.prepared_expr(&name).cloned())
             }
         }
         _ => Ok(None),
@@ -1058,6 +1010,8 @@ pub(super) fn encode_binary_operator(op: &Operator) -> Result<i32> {
         Operator::Modulo => payload::BinaryOperator::Modulo,
         Operator::And => payload::BinaryOperator::And,
         Operator::Or => payload::BinaryOperator::Or,
+        Operator::IsDistinctFrom => payload::BinaryOperator::IsDistinctFrom,
+        Operator::IsNotDistinctFrom => payload::BinaryOperator::IsNotDistinctFrom,
         _ => {
             return plan_err!(
                 "MATCH_RECOGNIZE Substrait export does not support binary operator {:?}",

@@ -511,7 +511,7 @@ fn nullable_matches_finish_once_per_logical_partition() -> Result<()> {
         );
         let expected = (1..=2)
             .flat_map(|part| {
-                let mut rows = (0..2)
+                (0..2)
                     .map(|offset| {
                         let mut row = classified_row(
                             (part - 1) * 2 + offset + 1,
@@ -523,19 +523,7 @@ fn nullable_matches_finish_once_per_logical_partition() -> Result<()> {
                         row.insert(0, ScalarValue::UInt32(Some(part)));
                         row
                     })
-                    .collect::<Vec<_>>();
-                if mode == EmptyMatchesMode::Show {
-                    rows.push(vec![
-                        ScalarValue::UInt32(Some(part)),
-                        ScalarValue::UInt32(None),
-                        ScalarValue::Utf8(None),
-                        ScalarValue::Int64(Some(if anchored { 2 } else { 3 })),
-                        ScalarValue::Int64(Some(1)),
-                        ScalarValue::Boolean(Some(false)),
-                        ScalarValue::Boolean(Some(false)),
-                    ]);
-                }
-                rows
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         let schedule = PhysicalHeadSchedule::threshold_emit_all(splits);
@@ -570,7 +558,6 @@ fn unbounded_patterns_preserve_literal_results_at_exposing_splits() -> Result<()
     let mut star_rows = a_match_rows(&[(1, 2)], symbols);
     star_rows.push(empty(Some(3), 2));
     star_rows.push(classified_row(4, "A", 3, 1, symbols));
-    star_rows.push(empty(None, 4));
     for (pattern, input, splits, expected) in [
         (
             plus(),

@@ -46,7 +46,36 @@ INSERT INTO synthetic_metadata_navigation VALUES
 include ../../../../shared/setup/sql_adapter.slt.part
 
 # CASE_ID: EXS-META-018
-# Core case 7: PREV measures distinguish NULL offset defaults from explicit offsets.
+# Core case 7: PREV measures reject NULL offsets and support omitted or explicit offsets with constant defaults.
+query error PREV offset must be a non-null, non-negative integer literal
+WITH src(part, ord, phase, score) AS (
+    VALUES
+        (1, 1, 'A', 10),
+        (1, 2, 'A', 20),
+        (1, 3, 'A', 30),
+        (1, 4, 'B', 40)
+)
+SELECT
+    part,
+    match_no,
+    prev_null_offset
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        PREV(A.score, NULL, 2) AS prev_null_offset
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B'
+)
+ORDER BY match_no;
+
+# CASE_ID: EXS-META-018-EXPLICIT
+# PREV measures support omitted offsets and explicit offsets with constant defaults.
 query IIIIII
 WITH src(part, ord, phase, score) AS (
     VALUES
@@ -58,7 +87,7 @@ WITH src(part, ord, phase, score) AS (
 SELECT
     part,
     match_no,
-    prev_null_default,
+    prev_omitted_offset,
     prev_two_default,
     start_ord,
     b_ord
@@ -68,7 +97,7 @@ MATCH_RECOGNIZE (
     ORDER BY ord
     MEASURES
         MATCH_NUMBER() AS match_no,
-        PREV(A.score, NULL, 2) AS prev_null_default,
+        PREV(A.score) AS prev_omitted_offset,
         PREV(A.score, 2, 90 + 9) AS prev_two_default,
         FIRST(A.ord) AS start_ord,
         FIRST(B.ord) AS b_ord

@@ -34,10 +34,6 @@ static INPUT_SCHEMA: LazyLock<DFSchema> = LazyLock::new(|| {
     .unwrap()
 });
 
-fn pattern_vars(vars: &[&str]) -> BTreeSet<String> {
-    vars.iter().map(|s| s.to_string()).collect()
-}
-
 fn generated_match_columns() -> BTreeSet<String> {
     [
         core::classifier_bits_col_name("A"),
@@ -51,22 +47,20 @@ fn generated_match_columns() -> BTreeSet<String> {
 }
 
 fn extract_for_a(expr: Expr, symbol: &str) -> (Expr, ExtractionContext<'static>) {
-    let vars = pattern_vars(&["A", "B"]);
     let generated = generated_match_columns();
     let mut ctx = ExtractionContext::new(&INPUT_SCHEMA);
-    let analysis = StaticAnalysis::new(&vars, &generated);
+    let analysis = StaticAnalysis::new(&generated);
     let result = extract_static_subexpressions(expr, analysis, &mut ctx, symbol);
     (result, ctx)
 }
 
 #[test]
 fn test_static_classification_uses_declared_match_inputs() {
-    let vars = pattern_vars(&["A", "B"]);
     let generated = generated_match_columns();
-    let analysis = StaticAnalysis::new(&vars, &generated);
+    let analysis = StaticAnalysis::new(&generated);
 
     let qualified = Expr::Column(Column::new(Some("A"), "price"));
-    assert!(!is_static(&qualified, analysis));
+    assert!(is_static(&qualified, analysis));
     for (name, expected) in [
         ("__mr_classifier_a", false),
         ("__mr_managed_agg_0", false),
@@ -95,9 +89,8 @@ fn static_or_trivial_predicates_do_not_add_cached_columns() {
 
 #[test]
 fn shared_static_expression_keeps_both_symbol_owners() {
-    let vars = pattern_vars(&["A", "B"]);
     let generated = generated_match_columns();
-    let analysis = StaticAnalysis::new(&vars, &generated);
+    let analysis = StaticAnalysis::new(&generated);
     let mut ctx = ExtractionContext::new(&INPUT_SCHEMA);
     let static_part = col("price").gt(lit(100));
     for (symbol, classifier) in [("A", "__mr_classifier_a"), ("B", "__mr_classifier_b")] {

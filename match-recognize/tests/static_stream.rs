@@ -692,7 +692,7 @@ async fn static_overlap_uses_physical_navigation_and_boolean_validity() {
 }
 
 #[tokio::test]
-async fn static_empty_matches_include_one_terminal_marker_per_real_partition() {
+async fn static_empty_matches_stay_bounded_to_physical_rows_per_partition() {
     for batch_size in [1, 2, 8] {
         let ctx = context(batch_size, true);
         assert_eq!(
@@ -706,7 +706,7 @@ async fn static_empty_matches_include_one_terminal_marker_per_real_partition() {
                  ORDER BY p, mn"
             )
             .await,
-            ["1 1 1 0", "1 2 2 0", "1 NULL 3 0", "2 1 1 0", "2 NULL 2 0"]
+            ["1 1 1 0", "1 2 2 0", "2 1 1 0"]
         );
         assert_eq!(
             rows(
@@ -1822,11 +1822,7 @@ async fn running_prev_and_next_measures_suppress_buffer_rows_across_modes_and_ba
 async fn empty_and_unmatched_rows_with_non_null_source_keep_sql_measure_values() {
     let ctx = context(1, true);
     for (mode, pattern, expected) in [
-        (
-            "SHOW EMPTY MATCHES",
-            "a*",
-            vec!["1 9 1 9", "2 NULL 0 NULL", "NULL NULL 0 NULL"],
-        ),
+        ("SHOW EMPTY MATCHES", "a*", vec!["1 9 1 9", "2 NULL 0 NULL"]),
         (
             "WITH UNMATCHED ROWS",
             "a+",
@@ -1847,11 +1843,7 @@ async fn empty_and_unmatched_rows_with_non_null_source_keep_sql_measure_values()
             explanation.contains("StreamingMatchWindowExec"),
             "{explanation}"
         );
-        let expected = if mode == "SHOW EMPTY MATCHES" {
-            vec!["1 9", "2 NULL", "NULL NULL"]
-        } else {
-            vec!["1 9", "2 NULL"]
-        };
+        let expected = vec!["1 9", "2 NULL"];
         assert_eq!(rows(&ctx, &sum_only).await, expected, "{mode}");
     }
 }

@@ -1283,18 +1283,6 @@ fn bind_parsed_match_clause_preserves_explicit_output_contract() -> Result<()> {
             },
         ])
     );
-
-    let ambiguous_schema = DFSchema::try_from_qualified_schema(
-        "a",
-        &Schema::new(vec![Field::new("price", ArrowDataType::Int64, true)]),
-    )?;
-    let error = reject_ambiguous_pattern_table_qualifiers(&ambiguous_schema, &clause)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("pattern symbol 'A' is ambiguous with an input qualifier"),
-        "{error}"
-    );
     Ok(())
 }
 
@@ -1378,25 +1366,6 @@ fn deep_binary_adaptation_errors_and_ordinary_chains_do_not_overflow() {
     let adapted = adapt_test_expr(ordinary).unwrap();
     assert!(!adapted.structured);
     expression::dismantle_parsed_match_expr(adapted.expr);
-}
-
-#[test]
-fn deep_pattern_qualifier_collection_is_iterative() {
-    let mut expr = ParsedMatchExpr::PatternField(ParsedPatternField {
-        symbol: "A".to_string(),
-        column: Ident::new("value"),
-    });
-    for _ in 0..10_000 {
-        expr = ParsedMatchExpr::Binary {
-            left: Box::new(expr),
-            op: Operator::Plus,
-            right: Box::new(ParsedMatchExpr::Literal(ScalarValue::Int64(Some(1)))),
-        };
-    }
-    let mut qualifiers = BTreeSet::new();
-    rendering::collect_pattern_qualifiers(&expr, &mut qualifiers);
-    assert_eq!(qualifiers, BTreeSet::from(["A".to_string()]));
-    expression::dismantle_parsed_match_expr(expr);
 }
 
 #[test]

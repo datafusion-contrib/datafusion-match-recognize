@@ -44,7 +44,7 @@ The physical planner can also wrap the matcher in a
 [Halo physical plan](../../../docs/runtime/parallel_matching.md#physical-plan)
 (chunking and hash distribution below, global match renumbering above when
 needed) or push down an immediate physical filter (`synthetic_filter`) to
-suppress terminal markers, unmatched rows, or empty matches in visible
+suppress unmatched rows or empty matches in visible
 `ALL ROWS` output while preserving match numbers. See the
 [parallel-matching reference](../../../docs/runtime/parallel_matching.md) and
 [output reference](../../../docs/runtime/output.md#partition-end-terminal-row).

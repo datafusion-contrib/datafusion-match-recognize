@@ -28,7 +28,6 @@ struct CaseOptions {
     classifiers: Option<&'static [&'static str]>,
     null_classifiers: bool,
     match_numbers: Option<&'static [i64]>,
-    terminal_empty: bool,
 }
 
 impl Default for CaseOptions {
@@ -43,18 +42,12 @@ impl Default for CaseOptions {
             classifiers: None,
             null_classifiers: false,
             match_numbers: None,
-            terminal_empty: false,
         }
     }
 }
 
-fn expected_values<T: Copy>(values: &[T], terminal_empty: bool) -> Vec<Option<T>> {
-    values
-        .iter()
-        .copied()
-        .map(Some)
-        .chain(terminal_empty.then_some(None))
-        .collect()
+fn expected_values<T: Copy>(values: &[T]) -> Vec<Option<T>> {
+    values.iter().copied().map(Some).collect()
 }
 
 fn run_pattern_semantics_case(
@@ -99,24 +92,15 @@ fn run_pattern_semantics_case(
         },
     );
 
-    assert_eq!(
-        output.num_rows(),
-        expected_rows + usize::from(case.terminal_empty),
-        "{label}"
-    );
+    assert_eq!(output.num_rows(), expected_rows, "{label}");
     let classifiers =
         || output_array::<StringArray>(&output, MatchMetadataColumn::Classifier.as_ref());
-    if case.terminal_empty {
-        let last = output.num_rows() - 1;
-        assert!(output_array::<UInt32Array>(&output, "id").is_null(last));
-        assert!(classifiers().is_null(last));
-    }
     if let Some(expected) = case.ids {
         assert_eq!(
             output_array::<UInt32Array>(&output, "id")
                 .iter()
                 .collect::<Vec<_>>(),
-            expected_values(expected, case.terminal_empty),
+            expected_values(expected),
             "{label}"
         );
     }
@@ -124,7 +108,7 @@ fn run_pattern_semantics_case(
         let classifiers = classifiers();
         assert_eq!(
             classifiers.iter().collect::<Vec<_>>(),
-            expected_values(expected, case.terminal_empty),
+            expected_values(expected),
             "{label}"
         );
     }
@@ -613,7 +597,6 @@ pattern_semantics_tests! {
         rep(sym("A"), ZeroOrMore);
         all_rows: true,
         classifiers: Some(&["A"]),
-        terminal_empty: true,
     }
 
     quantifier_bounded_range_greedy_precedence {
@@ -643,8 +626,7 @@ pattern_semantics_tests! {
         all_rows: true,
         ids: Some(&[1]),
         null_classifiers: true,
-        match_numbers: Some(&[1, 2]),
-        terminal_empty: true,
+        match_numbers: Some(&[1]),
     }
 
     quantifier_empty_fallback_survives_partial_alternative {
@@ -656,8 +638,7 @@ pattern_semantics_tests! {
         all_rows: true,
         ids: Some(&[1]),
         null_classifiers: true,
-        match_numbers: Some(&[1, 2]),
-        terminal_empty: true,
+        match_numbers: Some(&[1]),
     }
 
     ambiguous_bounded_and_unbounded_quantifiers_preserve_priority {
@@ -680,8 +661,7 @@ pattern_semantics_tests! {
         all_rows: true,
         ids: Some(&[1]),
         null_classifiers: true,
-        match_numbers: Some(&[1, 2]),
-        terminal_empty: true,
+        match_numbers: Some(&[1]),
     }
 
     quantifier_no_fallback_when_left_fails_minimum {
@@ -718,6 +698,5 @@ pattern_semantics_tests! {
         all_rows: true,
         ids: Some(&[1, 2, 3, 4, 5, 6]),
         classifiers: Some(&["A", "B", "A", "A", "B", "A"]),
-        terminal_empty: true,
     }
 }

@@ -23,6 +23,7 @@ use crate::core::{
     OutputSpecWithDFSchema, RowsPerMatch, classifier_bits_col_name,
     is_reserved_internal_column_name,
 };
+use crate::functions::navigation_common::nullable_navigation_data_type;
 use crate::functions::udaf::{
     mr_first_offset_udaf, mr_last_offset_udaf, mr_next_udaf, mr_prev_udaf,
 };
@@ -390,7 +391,11 @@ fn direct_summary<'a>(
             return None;
         }
         let logical_offset = parse_logical_offset_expr(lo_expr)?;
-        let classifier = explicit_edge_classifier(filter)?;
+        let classifier = explicit_edge_classifier(filter).or_else(|| {
+            (is_last && logical_offset == 0)
+                .then(simple_classifier)
+                .flatten()
+        })?;
         return Some(SelectedPathSummary {
             classifier,
             edge: Some(SelectedEdge {
@@ -536,7 +541,8 @@ impl LogicalSelectedMatchSummary {
                     return false;
                 };
                 return input_schema.fields().get(input_idx).is_some_and(|input| {
-                    input.data_type() == arrow_field.data_type()
+                    nullable_navigation_data_type(input.data_type())
+                        == *arrow_field.data_type()
                         && input.metadata() == arrow_field.metadata()
                         && arrow_field.is_nullable()
                 });

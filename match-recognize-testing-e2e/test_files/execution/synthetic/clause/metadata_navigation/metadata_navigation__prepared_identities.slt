@@ -116,7 +116,6 @@ ORDER BY m;
 ----
 1 NULL 1 NULL NULL NULL NULL 0
 2 NULL 1 NULL NULL NULL NULL 0
-3 NULL 1 NULL NULL NULL NULL 0
 
 # CASE_ID: EXS-META-072
 # The first match has only excluded rows. The second ends on an unexcluded C.

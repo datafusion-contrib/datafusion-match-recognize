@@ -209,7 +209,7 @@ impl SubstraitConsumer for MatchRecognizeSubstraitConsumer<'_> {
         let input = if boundary == MatchRecognizeBoundary::CompletePlan {
             input
         } else {
-            sanitize_semantic_node_input(input, &payload.symbols)?
+            sanitize_semantic_node_input(input)?
         };
         let decoded = decode_match_recognize_detail_from_payload(
             self,
@@ -386,10 +386,8 @@ fn align_semantic_output(
             && let Some(expression) =
                 producer::prepared_window_expr(node, index, source_schema)?
         {
-            prepared_windows.insert(
-                position,
-                normalize_prepared_window_expr(expression, source_schema)?,
-            );
+            prepared_windows
+                .insert(position, normalize_wire_expr(expression, source_schema)?);
         }
     }
     let prepared_output_fields = prepared_output_fields
@@ -397,7 +395,7 @@ fn align_semantic_output(
         .map(|(position, expression)| {
             Ok((
                 *position,
-                normalize_prepared_window_expr(expression.clone(), source_schema)?,
+                normalize_wire_expr(expression.clone(), source_schema)?,
             ))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
@@ -414,7 +412,6 @@ fn align_semantic_output(
         || !summary_output_fields.is_empty()
     {
         let summary_schema = summary_wire_decode_schema(source_schema, &symbols)?;
-        let source_len = source_schema.fields().len();
         let planned_summaries = full
             .selected_match_summaries()
             .iter()
@@ -424,7 +421,6 @@ fn align_semantic_output(
                     node,
                     source_schema,
                     &summary_schema,
-                    &symbols,
                 )?;
                 let is_builtin_count =
                     Arc::ptr_eq(summary.aggregate().func.inner(), builtin_count.inner());
@@ -448,12 +444,7 @@ fn align_semantic_output(
             .map(|(position, summary)| {
                 Ok((
                     *position,
-                    normalize_decoded_summary(
-                        summary,
-                        &summary_schema,
-                        source_len,
-                        &symbols,
-                    )?,
+                    normalize_decoded_summary(summary, &summary_schema)?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -659,8 +650,7 @@ fn align_semantic_output(
         selected_metadata,
         selected_classifiers,
         spec.navigation_offsets(),
-    )
-    .with_partition_expr_inputs(spec.retains_partition_expr_inputs());
+    );
     let output = match full {
         LogicalMatchOutput::SelectedSummaries { input_spec, .. } => {
             LogicalMatchOutput::selected_summaries(
@@ -801,7 +791,6 @@ fn decode_match_recognize_payload(
     let payload = wire::decode_detail(detail.value.as_ref())?;
     validate_schema_version(payload.schema_version)?;
     let capabilities = decode_capabilities(&payload.required_features)?;
-    validate_payload_source_roles(&payload)?;
     let boundary = decode_boundary(&payload)?;
     Ok((payload, capabilities, boundary))
 }
@@ -811,24 +800,17 @@ fn decode_match_recognize_payload(
 ///
 /// Substrait `ProjectRel` strips column aliases and drops `SubqueryAlias` table
 /// qualifiers. A valid SQL query — such as chained `MATCH_RECOGNIZE` nodes where
-/// an inner semantic node exposes `__mr_*` outputs, a projection aliasing a
-/// `__mr_*` base column, or a CTE renaming a table whose original name matches a
-/// pattern symbol — can therefore arrive at an outer semantic node with reserved
-/// `__mr_*` field names/qualifiers or a colliding table qualifier. Because
-/// semantic-node inputs and outputs are strictly positional, introducing fresh
-/// unqualified names for only those offending columns preserves exact field
-/// ordinals, types, nullability, and metadata without weakening SQL validation.
-fn sanitize_semantic_node_input(
-    input: LogicalPlan,
-    symbols: &[String],
-) -> Result<LogicalPlan> {
-    let pattern_symbols = symbols
+/// an inner semantic node exposes `__mr_*` outputs or a projection aliasing a
+/// `__mr_*` base column — can therefore arrive at an outer semantic node with
+/// reserved `__mr_*` field names or qualifiers. Because semantic-node inputs and
+/// outputs are strictly positional, introducing fresh unqualified names for only
+/// those offending columns preserves exact field ordinals, types, nullability,
+/// and metadata without weakening SQL validation.
+fn sanitize_semantic_node_input(input: LogicalPlan) -> Result<LogicalPlan> {
+    let needs_sanitizing = input
+        .schema()
         .iter()
-        .map(|symbol| symbol.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    let needs_sanitizing = input.schema().iter().any(|(qualifier, field)| {
-        field_needs_sanitizing(qualifier, field, &pattern_symbols)
-    });
+        .any(|(qualifier, field)| field_needs_sanitizing(qualifier, field));
     if !needs_sanitizing {
         return Ok(input);
     }
@@ -842,7 +824,7 @@ fn sanitize_semantic_node_input(
     let mut exprs = Vec::with_capacity(input.schema().fields().len());
     for (index, (qualifier, field)) in input.schema().iter().enumerate() {
         let column = Expr::Column(Column::new(qualifier.cloned(), field.name()));
-        if field_needs_sanitizing(qualifier, field, &pattern_symbols) {
+        if field_needs_sanitizing(qualifier, field) {
             let mut candidate = format!("substrait_input_{index}");
             let mut suffix = 0usize;
             while !used_names.insert(candidate.to_ascii_lowercase()) {
@@ -861,16 +843,9 @@ fn sanitize_semantic_node_input(
     )?))
 }
 
-fn field_needs_sanitizing(
-    qualifier: Option<&TableReference>,
-    field: &Field,
-    pattern_symbols: &BTreeSet<String>,
-) -> bool {
+fn field_needs_sanitizing(qualifier: Option<&TableReference>, field: &Field) -> bool {
     is_reserved_internal_column_name(field.name())
-        || qualifier.is_some_and(|relation| {
-            has_reserved_relation(relation)
-                || pattern_symbols.contains(&relation.table().to_ascii_lowercase())
-        })
+        || qualifier.is_some_and(has_reserved_relation)
 }
 
 fn has_reserved_relation(relation: &TableReference) -> bool {
@@ -956,24 +931,56 @@ async fn decode_match_recognize_detail_from_payload(
         );
     }
 
+    let pattern_symbols = payload
+        .symbols
+        .iter()
+        .map(|symbol| symbol.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
     let spec = MatchRecognizeSpec {
-        partition_by: decode_exprs(consumer, input_schema, payload.partition_expressions)
-            .await?,
-        order_by: decode_source_sorts(consumer, input_schema, payload.sorts).await?,
+        partition_by: decode_exprs(
+            consumer,
+            input_schema,
+            &pattern_symbols,
+            payload.partition_expressions,
+        )
+        .await?,
+        order_by: decode_source_sorts(
+            consumer,
+            input_schema,
+            &pattern_symbols,
+            payload.sorts,
+        )
+        .await?,
         source_rows_per_match: decode_rows_per_match(payload.rows_per_match)?,
         after_match_skip: decode_after_match_skip(payload.after_match_skip)?,
         pattern,
         symbols: payload.symbols,
-        definitions: decode_definitions(consumer, input_schema, payload.definitions)
-            .await?,
-        measures: decode_measures(consumer, input_schema, payload.measures).await?,
-        output: decode_output_contract(consumer, input_schema, payload.output_contract)
-            .await?,
+        definitions: decode_definitions(
+            consumer,
+            input_schema,
+            &pattern_symbols,
+            payload.definitions,
+        )
+        .await?,
+        measures: decode_measures(
+            consumer,
+            input_schema,
+            &pattern_symbols,
+            payload.measures,
+        )
+        .await?,
+        output: decode_output_contract(
+            consumer,
+            input_schema,
+            &pattern_symbols,
+            payload.output_contract,
+        )
+        .await?,
     }
     .try_new()
     .map_err(|err| datafusion::common::DataFusionError::Plan(err.to_string()))?;
-    let (has_logical_offset, has_compound_navigation) = spec_navigation_features(&spec)?;
-    if has_logical_offset
+    let expr_features = spec_expr_features(&spec)?;
+    if expr_features.has_logical_offset
         && !payload
             .required_features
             .iter()
@@ -984,7 +991,7 @@ async fn decode_match_recognize_detail_from_payload(
             MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE
         );
     }
-    if has_compound_navigation
+    if expr_features.has_compound_navigation
         && !payload
             .required_features
             .iter()
@@ -993,6 +1000,17 @@ async fn decode_match_recognize_detail_from_payload(
         return plan_err!(
             "MATCH_RECOGNIZE Substrait compound navigation requires feature {}",
             MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE
+        );
+    }
+    if expr_features.has_distinct_from
+        && !payload
+            .required_features
+            .iter()
+            .any(|feature| feature == MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE)
+    {
+        return plan_err!(
+            "MATCH_RECOGNIZE Substrait IS [NOT] DISTINCT FROM requires feature {}",
+            MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE
         );
     }
     let summary_output_fields = decode_summary_output_fields(
@@ -1206,12 +1224,8 @@ fn summary_wire_decode_schema(
 fn normalize_decoded_summary(
     summary: &DecodedSummaryAggregate,
     summary_schema: &DFSchema,
-    source_len: usize,
-    symbols: &[String],
 ) -> Result<DecodedSummaryAggregate> {
-    let normalize = |expr: &Expr| {
-        normalize_summary_expr(expr.clone(), summary_schema, source_len, symbols)
-    };
+    let normalize = |expr: &Expr| normalize_wire_expr(expr.clone(), summary_schema);
     Ok(DecodedSummaryAggregate {
         function_name: summary.function_name.clone(),
         args: summary
@@ -1241,13 +1255,11 @@ fn planned_summary_identity(
     node: &MatchRecognize,
     source_schema: &DFSchema,
     summary_schema: &DFSchema,
-    symbols: &[String],
 ) -> Result<DecodedSummaryAggregate> {
-    let source_len = source_schema.fields().len();
     let normalize = |expr: &Expr| -> Result<Expr> {
         let expanded =
             producer::expand_prepared_source_exprs(expr.clone(), node, source_schema)?;
-        normalize_summary_expr(expanded, summary_schema, source_len, symbols)
+        normalize_wire_expr(expanded, summary_schema)
     };
     let aggregate = summary.aggregate();
     let params = &aggregate.params;
@@ -1276,12 +1288,171 @@ fn planned_summary_identity(
 }
 
 fn typed_null_identity(data_type: &DataType) -> Result<Expr> {
-    match ScalarValue::try_from(data_type)? {
+    let wire_type = schema::bare_decoded_type(data_type);
+    match ScalarValue::try_from(&wire_type)? {
         ScalarValue::Date64(value) => Ok(Expr::Cast(expr::Cast::new(
             Box::new(Expr::Literal(ScalarValue::Int64(value), None)),
             DataType::Date64,
         ))),
         value => Ok(Expr::Literal(value, None)),
+    }
+}
+
+fn normalize_wire_scalar(value: &ScalarValue) -> Result<Option<ScalarValue>> {
+    use datafusion::arrow::array::{Array, AsArray, MapArray, new_empty_array};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::common::scalar::ScalarStructBuilder;
+
+    match value {
+        v if v.is_null() && !v.data_type().is_null() => {
+            let dt = v.data_type();
+            let bare = schema::bare_decoded_type(&dt);
+            if bare != dt {
+                Ok(Some(ScalarValue::try_from(&bare)?))
+            } else {
+                Ok(None)
+            }
+        }
+        ScalarValue::TimestampSecond(v, Some(tz)) if tz.as_ref() != "UTC" => {
+            Ok(Some(ScalarValue::TimestampSecond(*v, Some("UTC".into()))))
+        }
+        ScalarValue::TimestampMillisecond(v, Some(tz)) if tz.as_ref() != "UTC" => Ok(
+            Some(ScalarValue::TimestampMillisecond(*v, Some("UTC".into()))),
+        ),
+        ScalarValue::TimestampMicrosecond(v, Some(tz)) if tz.as_ref() != "UTC" => Ok(
+            Some(ScalarValue::TimestampMicrosecond(*v, Some("UTC".into()))),
+        ),
+        ScalarValue::TimestampNanosecond(v, Some(tz)) if tz.as_ref() != "UTC" => Ok(
+            Some(ScalarValue::TimestampNanosecond(*v, Some("UTC".into()))),
+        ),
+        ScalarValue::Struct(s) => {
+            let mut builder = ScalarStructBuilder::new();
+            for (index, col) in s.columns().iter().enumerate() {
+                let child = ScalarValue::try_from_array(col.as_ref(), 0)?;
+                let child = normalize_wire_scalar(&child)?.unwrap_or(child);
+                builder = builder.with_scalar(
+                    Field::new(format!("c{index}"), child.data_type(), true),
+                    child,
+                );
+            }
+            let normalized = builder.build()?;
+            Ok((normalized != *value).then_some(normalized))
+        }
+        ScalarValue::List(l) => {
+            let DataType::List(item_field) = l.data_type() else {
+                return Ok(None);
+            };
+            let values = l.value(0);
+            let normalized = if values.is_empty() {
+                let elem_type = schema::bare_decoded_type(item_field.data_type());
+                ScalarValue::List(ScalarValue::new_list_nullable(&[], &elem_type))
+            } else {
+                let mut elements = Vec::with_capacity(values.len());
+                for i in 0..values.len() {
+                    let elem = ScalarValue::try_from_array(values.as_ref(), i)?;
+                    elements.push(normalize_wire_scalar(&elem)?.unwrap_or(elem));
+                }
+                let elem_type = elements[0].data_type();
+                ScalarValue::List(ScalarValue::new_list_nullable(&elements, &elem_type))
+            };
+            Ok((normalized != *value).then_some(normalized))
+        }
+        ScalarValue::LargeList(l) => {
+            let DataType::LargeList(item_field) = l.data_type() else {
+                return Ok(None);
+            };
+            let values = l.value(0);
+            let normalized = if values.is_empty() {
+                let elem_type = schema::bare_decoded_type(item_field.data_type());
+                ScalarValue::LargeList(ScalarValue::new_large_list(&[], &elem_type))
+            } else {
+                let mut elements = Vec::with_capacity(values.len());
+                for i in 0..values.len() {
+                    let elem = ScalarValue::try_from_array(values.as_ref(), i)?;
+                    elements.push(normalize_wire_scalar(&elem)?.unwrap_or(elem));
+                }
+                let elem_type = elements[0].data_type();
+                ScalarValue::LargeList(ScalarValue::new_large_list(&elements, &elem_type))
+            };
+            Ok((normalized != *value).then_some(normalized))
+        }
+        ScalarValue::Map(m) => {
+            let DataType::Map(entries_field, _) = m.data_type() else {
+                return Ok(None);
+            };
+            let DataType::Struct(kv_fields) = entries_field.data_type() else {
+                return Ok(None);
+            };
+            if kv_fields.len() != 2 {
+                return Ok(None);
+            }
+            let entries = m.value(0);
+            let normalized = if entries.is_empty() {
+                let key_field = Field::new(
+                    "key",
+                    schema::bare_decoded_type(kv_fields[0].data_type()),
+                    false,
+                );
+                let value_field = Field::new(
+                    "value",
+                    schema::bare_decoded_type(kv_fields[1].data_type()),
+                    kv_fields[1].is_nullable(),
+                );
+                let entries_type =
+                    Field::new_struct("entries", vec![key_field, value_field], false);
+                let struct_array = new_empty_array(entries_type.data_type())
+                    .as_struct()
+                    .to_owned();
+                ScalarValue::Map(Arc::new(MapArray::new(
+                    Arc::new(entries_type),
+                    OffsetBuffer::new(vec![0, 0].into()),
+                    struct_array,
+                    None,
+                    false,
+                )))
+            } else {
+                let mut rows = Vec::with_capacity(entries.len());
+                for i in 0..entries.len() {
+                    let key_sv =
+                        ScalarValue::try_from_array(entries.column(0).as_ref(), i)?;
+                    let key_sv = normalize_wire_scalar(&key_sv)?.unwrap_or(key_sv);
+                    let val_sv =
+                        ScalarValue::try_from_array(entries.column(1).as_ref(), i)?;
+                    let val_sv = normalize_wire_scalar(&val_sv)?.unwrap_or(val_sv);
+                    rows.push(
+                        ScalarStructBuilder::new()
+                            .with_scalar(
+                                Field::new("key", key_sv.data_type(), false),
+                                key_sv,
+                            )
+                            .with_scalar(
+                                Field::new("value", val_sv.data_type(), true),
+                                val_sv,
+                            )
+                            .build()?,
+                    );
+                }
+                ScalarValue::Map(Arc::new(MapArray::new(
+                    Arc::new(Field::new("entries", rows[0].data_type(), false)),
+                    OffsetBuffer::new(vec![0, rows.len() as i32].into()),
+                    ScalarValue::iter_to_array(rows)?.as_struct().to_owned(),
+                    None,
+                    false,
+                )))
+            };
+            Ok((normalized != *value).then_some(normalized))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn normalize_wire_literal(value: &ScalarValue) -> Result<Option<Expr>> {
+    match value {
+        ScalarValue::Date64(v) => Ok(Some(Expr::Cast(expr::Cast::new(
+            Box::new(Expr::Literal(ScalarValue::Int64(*v), None)),
+            DataType::Date64,
+        )))),
+        other => Ok(normalize_wire_scalar(other)?.map(|v| Expr::Literal(v, None))),
     }
 }
 
@@ -1347,58 +1518,7 @@ fn strip_wire_ambiguous_null_base_guard(
     Ok((case, true))
 }
 
-pub(crate) fn normalize_summary_expr(
-    expression: Expr,
-    summary_schema: &DFSchema,
-    source_len: usize,
-    symbols: &[String],
-) -> Result<Expr> {
-    let metadata = MatchMetadataColumn::public_output();
-    let classifier_start = source_len + metadata.len();
-    normalize_wire_expr(expression, summary_schema, |column| {
-        if column.relation.is_none()
-            && let Some(offset) = metadata
-                .iter()
-                .position(|meta| meta.as_ref() == column.name.as_str())
-        {
-            let (qualifier, field) = summary_schema.qualified_field(source_len + offset);
-            Column::new(qualifier.cloned(), field.name())
-        } else if column.relation.is_none()
-            && let Some(offset) = symbols
-                .iter()
-                .position(|symbol| classifier_bits_col_name(symbol) == column.name)
-        {
-            let (qualifier, field) =
-                summary_schema.qualified_field(classifier_start + offset);
-            Column::new(qualifier.cloned(), field.name())
-        } else if let Ok(index) = summary_schema.index_of_column(column) {
-            let (qualifier, field) = summary_schema.qualified_field(index);
-            Column::new(qualifier.cloned(), field.name())
-        } else {
-            column.clone()
-        }
-    })
-}
-
-fn normalize_prepared_window_expr(
-    expression: Expr,
-    source_schema: &DFSchema,
-) -> Result<Expr> {
-    normalize_wire_expr(expression, source_schema, |column| {
-        if let Ok(index) = source_schema.index_of_column(column) {
-            let (qualifier, field) = source_schema.qualified_field(index);
-            Column::new(qualifier.cloned(), field.name())
-        } else {
-            column.clone()
-        }
-    })
-}
-
-fn normalize_wire_expr(
-    expression: Expr,
-    schema: &DFSchema,
-    resolve_column: impl Fn(&Column) -> Column,
-) -> Result<Expr> {
+pub(crate) fn normalize_wire_expr(expression: Expr, schema: &DFSchema) -> Result<Expr> {
     // Desugar simple CASE top-down before child literal/cast/alias rewrites so
     // `when_operand_is_inert` and `base.nullable` inspect the same unrewritten
     // operands that DataFusion's Substrait `from_case` sees on export.
@@ -1488,7 +1608,12 @@ fn normalize_wire_expr(
                     })
                 }
                 Expr::Column(column) => {
-                    let resolved = resolve_column(&column);
+                    let resolved = if let Ok(index) = schema.index_of_column(&column) {
+                        let (qualifier, field) = schema.qualified_field(index);
+                        Column::new(qualifier.cloned(), field.name())
+                    } else {
+                        column.clone()
+                    };
                     Ok(if resolved != column {
                         Transformed::yes(Expr::Column(resolved))
                     } else if changed {
@@ -1508,11 +1633,42 @@ fn normalize_wire_expr(
                         cast.field.data_type(),
                     )?))
                 }
-                Expr::Literal(ScalarValue::Date64(value), _) => {
-                    Ok(Transformed::yes(Expr::Cast(expr::Cast::new(
-                        Box::new(Expr::Literal(ScalarValue::Int64(value), None)),
-                        DataType::Date64,
-                    ))))
+                Expr::Cast(mut cast)
+                    if cast.field.as_ref()
+                        == &Field::new("", cast.field.data_type().clone(), true) =>
+                {
+                    let bare = schema::bare_decoded_type(cast.field.data_type());
+                    if bare != *cast.field.data_type() {
+                        cast.field = Arc::new(Field::new("", bare, true));
+                        Ok(Transformed::yes(Expr::Cast(cast)))
+                    } else if changed {
+                        Ok(Transformed::yes(Expr::Cast(cast)))
+                    } else {
+                        Ok(Transformed::no(Expr::Cast(cast)))
+                    }
+                }
+                Expr::TryCast(mut try_cast)
+                    if try_cast.field.as_ref()
+                        == &Field::new("", try_cast.field.data_type().clone(), true) =>
+                {
+                    let bare = schema::bare_decoded_type(try_cast.field.data_type());
+                    if bare != *try_cast.field.data_type() {
+                        try_cast.field = Arc::new(Field::new("", bare, true));
+                        Ok(Transformed::yes(Expr::TryCast(try_cast)))
+                    } else if changed {
+                        Ok(Transformed::yes(Expr::TryCast(try_cast)))
+                    } else {
+                        Ok(Transformed::no(Expr::TryCast(try_cast)))
+                    }
+                }
+                Expr::Literal(value, meta) => {
+                    if let Some(normalized) = normalize_wire_literal(&value)? {
+                        Ok(Transformed::yes(normalized))
+                    } else if changed {
+                        Ok(Transformed::yes(Expr::Literal(value, meta)))
+                    } else {
+                        Ok(Transformed::no(Expr::Literal(value, meta)))
+                    }
                 }
                 Expr::Between(between) => {
                     let expr = *between.expr;
@@ -1653,6 +1809,23 @@ fn is_stored_source_column(mut input: &LogicalPlan, mut col_index: usize) -> boo
 fn decode_boundary(
     payload: &payload::MatchRecognizeRel,
 ) -> Result<MatchRecognizeBoundary> {
+    if !payload.retained_passthrough_input_fields.is_empty() && !payload.semantic_node {
+        return plan_err!(
+            "MATCH_RECOGNIZE retained_passthrough_input_fields requires positional semantic-node output"
+        );
+    }
+    if !payload.prepared_output_fields.is_empty() && !payload.semantic_node {
+        return plan_err!(
+            "MATCH_RECOGNIZE prepared_output_fields requires positional semantic-node output"
+        );
+    }
+    if !payload.summary_output_fields.is_empty()
+        && (!payload.semantic_node || !payload.semantic_node_finalizes_one_row)
+    {
+        return plan_err!(
+            "MATCH_RECOGNIZE summary_output_fields requires one-row semantic-node output"
+        );
+    }
     let finalizes_one_row = payload
         .required_features
         .iter()
@@ -1715,6 +1888,7 @@ pub(super) fn decode_capabilities(
             | MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE
             | MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE
             | MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE
+            | MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE
             | MATCH_RECOGNIZE_MATCH_AWARE_DEFINES_FEATURE
             | DATAFUSION_MATCH_SEQUENCE_NUMBER_FEATURE
             | DATAFUSION_EXCLUDED_FEATURE

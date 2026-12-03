@@ -43,7 +43,7 @@ ORDER BY mn, seq;
 ----
 
 # CASE_ID: EXS-SMK-WALK-OPT-EPSILON
-# Zero repetitions accept without consuming a row.
+# An optional impossible branch simplifies to epsilon without consuming rows.
 query IIT
 WITH readings(seq, temperature) AS (VALUES (1, 18), (2, 22))
 SELECT seq, mn, role
@@ -51,14 +51,13 @@ FROM readings MATCH_RECOGNIZE (
     ORDER BY seq
     MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
     ALL ROWS PER MATCH SHOW EMPTY MATCHES
-    PATTERN (COLD{0})
-    DEFINE COLD AS temperature < 20
+    PATTERN ((COLD ^ WARM)?)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
 )
 ORDER BY mn, seq;
 ----
 1 1 NULL
 2 2 NULL
-NULL 3 NULL
 
 # CASE_ID: EXS-SMK-WALK-OPT-SUPERSET-FIRST
 # A later subset can never win this one-row alternation.

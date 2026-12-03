@@ -57,7 +57,8 @@ impl SqlAdapter<'_> {
                 clause_name(clause)
             );
         }
-        if let SQLExpr::CompoundIdentifier(parts) = &expr
+        if matches!(clause, SqlClause::Define | SqlClause::Measures)
+            && let SQLExpr::CompoundIdentifier(parts) = &expr
             && let [qualifier, column] = parts.as_slice()
             && let Some(symbol) = self.pattern_symbol(&qualifier.value)
         {
@@ -425,18 +426,23 @@ impl SqlAdapter<'_> {
     // need no MATCH_RECOGNIZE-specific adaptation.
     fn contains_match_expr(&self, clause: SqlClause, expr: &SQLExpr) -> bool {
         let is_define = matches!(clause, SqlClause::Define);
+        let in_pattern_scope = matches!(clause, SqlClause::Define | SqlClause::Measures);
         visit_expressions(expr, |expr| {
             let is_match_expr = match expr {
                 SQLExpr::CompoundIdentifier(parts) => {
-                    // Only symbol.column is a matcher field; longer input paths
-                    // may begin with a schema/catalog named like a symbol.
-                    parts.len() == 2
+                    // Only symbol.column in DEFINE/MEASURES is a matcher field;
+                    // PARTITION BY / ORDER BY reference input table qualifiers, and
+                    // longer input paths may begin with a schema/catalog named like a symbol.
+                    in_pattern_scope
+                        && parts.len() == 2
                         && parts.first().is_some_and(|part| {
                             self.pattern_symbol(&part.value).is_some()
                         })
                 }
                 SQLExpr::CompoundFieldAccess { root, access_chain } => {
-                    self.compound_field_access_has_pattern_prefix(root, access_chain)
+                    in_pattern_scope
+                        && self
+                            .compound_field_access_has_pattern_prefix(root, access_chain)
                 }
                 SQLExpr::Function(func) => {
                     let name = function_name(func);

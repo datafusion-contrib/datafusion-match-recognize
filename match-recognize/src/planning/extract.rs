@@ -234,7 +234,14 @@ pub(super) fn extract_managed_aggregates(
             let func_name = wf.fun.name();
 
             let supported_name = is_ordinary_aggregate_name(func_name)
-                || NavigationFunctionFamily::from_name(func_name).is_some();
+                || match &wf.fun {
+                    WindowFunctionDefinition::AggregateUDF(udaf) => {
+                        NavigationFunctionFamily::from_aggregate_udf(udaf).is_some()
+                    }
+                    WindowFunctionDefinition::WindowUDF(udwf) => {
+                        NavigationFunctionFamily::from_window_udf(udwf).is_some()
+                    }
+                };
             let scalar_inputs = are_args_scalar(&wf.params.args, &aggregates)
                 && are_sort_exprs_scalar(&wf.params.order_by, &aggregates)
                 && wf
@@ -676,13 +683,12 @@ mod tests {
         match_partition_by: &[Expr],
     ) -> Result<ManagedAggregateExtraction> {
         let symbols = BTreeMap::from([("__mr_classifier_a".to_owned(), "A".to_owned())]);
-        let patterns = symbols.values().cloned().collect();
         let classifiers = symbols.keys().cloned().collect();
         extract_managed_aggregates(
             expr,
             next_id,
             &symbols,
-            StaticAnalysis::new(&patterns, &classifiers),
+            StaticAnalysis::new(&classifiers),
             match_partition_by,
         )
     }
@@ -772,20 +778,25 @@ mod tests {
     }
 
     #[test]
-    fn same_name_custom_navigation_keeps_ordinary_arguments() {
-        let window = with_same_name_custom_aggregate(
-            make_count_window_expr(false, vec![], None),
-            "prev",
-        );
-        let mut next_id = 0;
+    fn same_name_custom_navigation_stays_deferred_without_rewriting_args() {
+        for name in ["prev", "mr_prev"] {
+            let window = with_same_name_custom_aggregate(
+                make_count_window_expr(false, vec![], None),
+                name,
+            );
+            let mut next_id = 0;
 
-        let extraction = extract(window, &mut next_id).expect("extract succeeds");
+            let extraction =
+                extract(window.clone(), &mut next_id).expect("extract succeeds");
 
-        assert_eq!(extraction.managed_aggregates.len(), 1);
-        assert_eq!(
-            extraction.managed_aggregates[0].func.params.args,
-            vec![col("x")]
-        );
+            assert!(
+                extraction.managed_aggregates.is_empty(),
+                "custom aggregate `{name}` must not match built-in navigation"
+            );
+            assert!(extraction.has_deferred_dependent_subexpr);
+            assert_eq!(extraction.rewritten_expr, window);
+            assert_eq!(next_id, 0);
+        }
     }
 
     #[test]

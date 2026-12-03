@@ -17,6 +17,7 @@
 
 use super::functions::*;
 use super::*;
+use crate::functions::navigation_common::nullable_navigation_data_type;
 use crate::planning::define::{StaticAnalysis, is_static};
 use crate::planning::logical::utils::causal_window_frame;
 use crate::planning::logical::{
@@ -26,7 +27,37 @@ use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 
-fn guard_navigation_default(navigation: Expr, has_non_null_default: bool) -> Expr {
+/// Wrap `arg` in `CASE WHEN filter THEN arg END`, preserving Arrow field
+/// metadata when `arg` carries any (DataFusion's `Expr::Case` drops metadata).
+fn nullable_filtered_arg_preserving_metadata(
+    filter: Expr,
+    arg: Expr,
+    schema: &DFSchema,
+) -> Expr {
+    let field = arg
+        .clone()
+        .rewrite(&mut TypeCoercionRewriter::new(schema))
+        .and_then(|rewritten| rewritten.data.to_field(schema))
+        .ok()
+        .map(|(_, field)| field);
+    let guarded = nullable_filtered_arg(filter, arg);
+    let Some(field) = field.filter(|field| !field.metadata().is_empty()) else {
+        return guarded;
+    };
+    let target =
+        datafusion::arrow::datatypes::Field::new("", field.data_type().clone(), true)
+            .with_metadata(field.metadata().clone());
+    Expr::Cast(datafusion::logical_expr::expr::Cast::new_from_field(
+        Box::new(guarded),
+        Arc::new(target),
+    ))
+}
+
+fn guard_navigation_default(
+    navigation: Expr,
+    has_non_null_default: bool,
+    schema: &DFSchema,
+) -> Expr {
     if !has_non_null_default {
         return navigation;
     }
@@ -38,7 +69,11 @@ fn guard_navigation_default(navigation: Expr, has_non_null_default: bool) -> Exp
         vec![],
         None,
     ));
-    nullable_filtered_arg(matched_rows.gt(lit(0_i64)), navigation)
+    nullable_filtered_arg_preserving_metadata(
+        matched_rows.gt(lit(0_i64)),
+        navigation,
+        schema,
+    )
 }
 
 impl BoundExprLowerer<'_> {
@@ -389,15 +424,18 @@ impl BoundExprLowerer<'_> {
             MatchMetadataFunction::Excluded => MatchMetadataColumn::Excluded,
         };
         let mut lowered = LoweredExpr::new(col(column.as_ref()));
-        if matches!(metadata, MatchMetadataFunction::Classifier) {
-            lowered.has_universal_rpv = true;
+        match metadata {
+            MatchMetadataFunction::Classifier => lowered.has_universal_rpv = true,
+            MatchMetadataFunction::MatchSequenceNumber
+            | MatchMetadataFunction::Excluded => lowered.has_row_metadata = true,
+            MatchMetadataFunction::MatchNumber => {}
         }
         if matches!(role, ExprRole::Scalar) && self.use_match_level_aggregate(clause) {
-            return Ok(if matches!(metadata, MatchMetadataFunction::MatchNumber) {
-                lowered
+            return if matches!(metadata, MatchMetadataFunction::MatchNumber) {
+                Ok(lowered)
             } else {
-                Self::scalar_last_value(lowered, valid_match_row_expr())
-            });
+                self.scalar_last_value(lowered, valid_match_row_expr())
+            };
         }
         self.apply_scalar_leaf_semantics(clause, role, lowered)
     }
@@ -452,6 +490,7 @@ impl BoundExprLowerer<'_> {
         )?;
 
         let value = self.lower_expr(clause, ExprRole::FirstLastArg, expr)?;
+        require_navigation_rpv(&value, source_clause_name(clause), name)?;
         let symbol = single_rpv(&value, source_clause_name(clause), name)?;
         // Running DEFINE semantics include the current row in its defining symbol.
         // Its LAST(VE, 0) value is therefore just the input value, without match state.
@@ -462,16 +501,14 @@ impl BoundExprLowerer<'_> {
                 if symbol.as_deref().is_none_or(|symbol| define_symbol.eq_ignore_ascii_case(symbol)))
             // Keep volatile values in their existing candidate evaluation path.
             && !value.expr.is_volatile()
-            && is_static(
-                &value.expr,
-                StaticAnalysis::new(&self.pattern_symbols, &BTreeSet::new()),
-            )
+            && is_static(&value.expr, StaticAnalysis::new(&BTreeSet::new()))
         {
             self.current_row = CurrentRow::Applied;
             return Ok(LoweredExpr {
                 expr: value.expr,
                 symbols: BTreeSet::new(),
                 has_universal_rpv: false,
+                has_row_metadata: false,
                 max_prev_offset: value.max_prev_offset,
                 max_next_offset: value.max_next_offset,
             });
@@ -485,10 +522,12 @@ impl BoundExprLowerer<'_> {
             let filter = classifier_mask
                 .map(|mask| first_last_unqualified_filter_expr(clause).and(mask))
                 .unwrap_or_else(|| first_last_unqualified_filter_expr(clause));
-            if logical_offset.is_zero() {
-                // Lowered arguments can read match metadata as well as input fields.
-                let (_, value_field) =
-                    out.expr.to_field(self.expression_schema.as_ref())?;
+            // Lowered arguments can read match metadata as well as input fields.
+            let (_, value_field) = out.expr.to_field(self.expression_schema.as_ref())?;
+            let needs_nullable_ree =
+                nullable_navigation_data_type(value_field.data_type())
+                    != *value_field.data_type();
+            if logical_offset.is_zero() && !needs_nullable_ree {
                 let carrier_type =
                     native_match_edge_carrier_type(value_field.data_type());
                 // DataFusion's ordered groups accumulator does not cover Boolean
@@ -573,6 +612,7 @@ impl BoundExprLowerer<'_> {
         };
         out.symbols.clear();
         out.has_universal_rpv = false;
+        out.has_row_metadata = false;
         Ok(out)
     }
 
@@ -687,6 +727,7 @@ impl BoundExprLowerer<'_> {
         };
 
         let value = self.lower_expr(clause, ExprRole::NavigationValue, expr)?;
+        require_navigation_rpv(&value, source_clause_name(clause), name)?;
         let symbol = single_rpv(&value, source_clause_name(clause), name)?;
         let mut out = LoweredExpr::new(lit(true));
         out.merge_offsets(&value);
@@ -709,11 +750,38 @@ impl BoundExprLowerer<'_> {
             && matches!(clause, SourceClause::Define { .. })
             && (symbol.is_none() || is_self_symbol_define);
 
-        let input_only = is_partition_navigation
-            && is_static(
-                &value.expr,
-                StaticAnalysis::new(&self.pattern_symbols, &BTreeSet::new()),
-            );
+        let is_static_partition_navigation = is_partition_navigation
+            && is_static(&value.expr, StaticAnalysis::new(&BTreeSet::new()));
+        // Precomputing a fallible non-volatile value inside LAG/LEAD would
+        // raise errors on input rows no candidate ever reaches. Shift only
+        // its referenced columns and a presence marker so the matcher
+        // evaluates the expression when the symbol is demanded.
+        let defer_fallible_value = is_static_partition_navigation
+            && !value.expr.is_volatile()
+            && !can_precompute(&value.expr, self.input_schema)
+            && find_window_exprs(std::iter::once(&value.expr)).is_empty()
+            && find_aggregate_exprs(std::iter::once(&value.expr)).is_empty();
+        // Probe coercions only to choose the default type and detect Arrow
+        // field metadata. Preserve the original value for session-aware
+        // TypeCoercion after lowering, so timestamp casts do not bake in UTC.
+        let deferred_value_field = if defer_fallible_value {
+            let (_, field) = value
+                .expr
+                .clone()
+                .rewrite(&mut TypeCoercionRewriter::new(self.input_schema))?
+                .data
+                .to_field(self.input_schema)?;
+            Some(field)
+        } else {
+            None
+        };
+        // `defer_fallible_value` wraps the shifted expression in `Expr::Case`,
+        // which strips Arrow field metadata in DataFusion. Fall through to
+        // Deferred `mr_prev`/`mr_next` when the fallible value carries metadata.
+        let input_only = is_static_partition_navigation
+            && deferred_value_field
+                .as_ref()
+                .is_none_or(|field| field.metadata().is_empty());
 
         out.expr = if input_only {
             let partition_shift = |arg: Expr, shift_default: Expr| {
@@ -730,24 +798,8 @@ impl BoundExprLowerer<'_> {
                     },
                 )
             };
-            // Precomputing a fallible non-volatile value inside LAG/LEAD would
-            // raise errors on input rows no candidate ever reaches. Shift only
-            // its referenced columns and a presence marker so the matcher
-            // evaluates the expression when the symbol is demanded.
-            let defer_fallible_value = !value.expr.is_volatile()
-                && !can_precompute(&value.expr, self.input_schema)
-                && find_window_exprs(std::iter::once(&value.expr)).is_empty()
-                && find_aggregate_exprs(std::iter::once(&value.expr)).is_empty();
-            if defer_fallible_value {
-                // Probe coercions only to choose the default type. Preserve the
-                // original value for session-aware TypeCoercion after lowering,
-                // so timestamp casts do not bake in a default UTC time zone.
-                let value_type = value
-                    .expr
-                    .clone()
-                    .rewrite(&mut TypeCoercionRewriter::new(self.input_schema))?
-                    .data
-                    .get_type(self.input_schema)?;
+            if let Some(value_field) = deferred_value_field {
+                let value_type = value_field.data_type().clone();
                 let shifted_value = value
                     .expr
                     .transform_up(|node| match node {
@@ -854,7 +906,11 @@ impl BoundExprLowerer<'_> {
                     func: navigation_udaf(name),
                     params: canonical_navigation_aggregate_params(args),
                 });
-                guard_navigation_default(navigation, has_non_null_default)
+                guard_navigation_default(
+                    navigation,
+                    has_non_null_default,
+                    self.expression_schema.as_ref(),
+                )
             }
         } else {
             let mut args = vec![value.expr, offset_lit, default];
@@ -884,7 +940,11 @@ impl BoundExprLowerer<'_> {
                 },
             );
             // Empty matches have no navigation anchor, even with buffer rows.
-            nullable_filtered_arg(is_matched_expr(), navigation)
+            nullable_filtered_arg_preserving_metadata(
+                is_matched_expr(),
+                navigation,
+                self.expression_schema.as_ref(),
+            )
         };
         Ok(out)
     }
@@ -1139,6 +1199,7 @@ impl BoundExprLowerer<'_> {
         };
         out.symbols.clear();
         out.has_universal_rpv = false;
+        out.has_row_metadata = false;
         Ok(out)
     }
 
@@ -1189,7 +1250,7 @@ impl BoundExprLowerer<'_> {
                 .next()
                 .map(|symbol| classifier_mask_expr(symbol))
                 .unwrap_or_else(is_matched_expr);
-            return Ok(Self::scalar_last_value(lowered, filter));
+            return self.scalar_last_value(lowered, filter);
         }
         if !lowered.symbols.is_empty()
             && matches!(
@@ -1221,29 +1282,65 @@ impl BoundExprLowerer<'_> {
         ) && matches!(&lowered.expr, Expr::Column(column)
             if !is_reserved_internal_column_name(column.name()))
         {
+            let (_, value_field) =
+                lowered.expr.to_field(self.expression_schema.as_ref())?;
+            if nullable_navigation_data_type(value_field.data_type())
+                != *value_field.data_type()
+            {
+                return self.normalize_first_last(
+                    clause,
+                    "last",
+                    BoundMatchExpr::InputColumn(column_ref(&lowered.expr)?),
+                    None,
+                );
+            }
             return Ok(LoweredExpr {
-                expr: nullable_filtered_arg(is_matched_expr(), lowered.expr),
+                expr: nullable_filtered_arg_preserving_metadata(
+                    is_matched_expr(),
+                    lowered.expr,
+                    self.expression_schema.as_ref(),
+                ),
                 ..lowered
             });
         }
         Ok(lowered)
     }
 
-    fn scalar_last_value(lowered: LoweredExpr, filter: Expr) -> LoweredExpr {
-        LoweredExpr {
-            expr: Expr::AggregateFunction(AggregateFunction::new_udf(
+    fn scalar_last_value(
+        &self,
+        lowered: LoweredExpr,
+        filter: Expr,
+    ) -> Result<LoweredExpr> {
+        let (_, value_field) = lowered.expr.to_field(self.expression_schema.as_ref())?;
+        let needs_nullable_ree = nullable_navigation_data_type(value_field.data_type())
+            != *value_field.data_type();
+        let expr = if needs_nullable_ree {
+            Expr::AggregateFunction(AggregateFunction::new_udf(
+                first_last_offset_udaf("last"),
+                vec![lowered.expr, lit(0_u64)],
+                false,
+                Some(Box::new(filter)),
+                vec![sequence_sort_expr()],
+                None,
+            ))
+        } else {
+            Expr::AggregateFunction(AggregateFunction::new_udf(
                 datafusion::functions_aggregate::first_last::last_value_udaf(),
                 vec![lowered.expr],
                 false,
                 Some(Box::new(filter)),
                 vec![sequence_sort_expr()],
                 None,
-            )),
+            ))
+        };
+        Ok(LoweredExpr {
+            expr,
             symbols: BTreeSet::new(),
             has_universal_rpv: false,
+            has_row_metadata: false,
             max_prev_offset: lowered.max_prev_offset,
             max_next_offset: lowered.max_next_offset,
-        }
+        })
     }
 
     pub(super) fn use_match_level_aggregate(&self, clause: SourceClause<'_>) -> bool {

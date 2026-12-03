@@ -44,8 +44,8 @@ query TT
 EXPLAIN /* DERIVED_QUERY */ SELECT 1;
 ----
 logical_plan
-01)Sort: synthetic_rows_per_match.part ASC NULLS LAST, match_no ASC NULLS LAST
-02)--Projection: synthetic_rows_per_match.part, __mr_count_summary_0 AS start_ord, __mr_count_summary_1 AS end_ord, __mr_count_summary_2 AS run_len, __mr_match_number AS match_no
+01)Sort: part ASC NULLS LAST, match_no ASC NULLS LAST
+02)--Projection: synthetic_rows_per_match.part AS part, __mr_count_summary_0 AS start_ord, __mr_count_summary_1 AS end_ord, __mr_count_summary_2 AS run_len, __mr_match_number AS match_no
 03)----MatchRecognize: partition_by=[synthetic_rows_per_match.part] order_by=[synthetic_rows_per_match.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A+] symbols=[A] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_rows_per_match.metric >= Int64(10)] selected_summaries=[__mr_count_summary_0: first_value(synthetic_rows_per_match.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_1: last_value(synthetic_rows_per_match.ord) FILTER (WHERE __mr_match_sequence_number >= Int64(0) AND __mr_match_sequence_number <= Int64(4611686018427387903) AND __mr_classifier IS NOT NULL AND __mr_classifier_a) ORDER BY [__mr_match_sequence_number ASC NULLS LAST], __mr_count_summary_2: count(Int64(1)) FILTER (WHERE __mr_classifier_a)] output={passthrough_columns=[synthetic_rows_per_match.part], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int32?,__mr_count_summary_1:Int32?,__mr_count_summary_2:Int64]]}
 04)------Projection: synthetic_rows_per_match.part, synthetic_rows_per_match.ord, synthetic_rows_per_match.metric >= Int32(10) IS TRUE AS __mr_symbol_a
 05)--------TableScan: synthetic_rows_per_match projection=[part, ord, metric]

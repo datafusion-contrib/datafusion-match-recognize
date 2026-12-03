@@ -492,15 +492,13 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         self.resolve_completed_candidate()
     }
 
-    /// A consuming PAST LAST ROW winner cannot cover rows before the next
-    /// candidate. Publish that prefix before its winner to preserve input order.
+    /// A PAST LAST ROW winner (consuming or empty) cannot cover rows before the
+    /// next candidate. Publish that prefix before its winner to preserve input order.
     fn stage_ordered_unmatched_prefix(&mut self) -> Result<bool> {
-        if self.min_match_rows == 0
-            || !matches!(
-                self.matcher.program.after_match_skip(),
-                crate::execution::matching::ResolvedAfterMatchSkip::PastLastRow
-            )
-            || !self.out.requires_partition_output_flush()
+        if !matches!(
+            self.matcher.program.after_match_skip(),
+            crate::execution::matching::ResolvedAfterMatchSkip::PastLastRow
+        ) || !self.out.requires_partition_output_flush()
             || !self.out.max_next_offset().is_zero()
         {
             return Ok(true);
@@ -511,6 +509,12 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             let matcher = &*self.matcher;
             let mut completed =
                 |units| governor.record_completed(units, || matcher.is_aborted());
+            let finished = if self.out.len() < self.out.output_batch_size() {
+                self.out
+                    .append_unmatched_prefix_chunk(self.row_idx, &mut completed)?
+            } else {
+                false
+            };
             if self.out.len() >= self.out.output_batch_size() {
                 if let Some(batch) = self.out.flush_collection_with_work(
                     self.setup.input_buffer,
@@ -521,10 +525,8 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                     self.pending_output.push_back(batch)?;
                 }
                 return Ok(false);
-            } else if self
-                .out
-                .append_unmatched_prefix_chunk(self.row_idx, &mut completed)?
-            {
+            }
+            if finished {
                 return Ok(true);
             }
             if self
@@ -544,38 +546,6 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             return internal_err!(
                 "MATCH_RECOGNIZE candidate state escaped the outer loop (reject.candidate_state_escaped_outer_loop)"
             );
-        }
-        let automaton = self.variant().automaton();
-        if self.setup.final_flush
-            && self.end_row == self.read_end_row
-            && self.row_idx == self.end_row
-            && self.scan_ctx.partition.absolute_partition_start < self.read_end_row
-            && !self.scan_ctx.partition.terminal_empty_attempted
-            && !self.out.suppresses_terminal_empty()
-            && automaton.min_match_rows() == 0
-            && (if automaton.has_anchors() {
-                automaton.anchor_first_accepting_state(
-                    crate::nfa::AnchorEnvironment::VirtualEnd,
-                    automaton.nfa().start_state(),
-                )
-            } else {
-                automaton.unconditional_first_accepting_state()
-                    [automaton.nfa().start_state().index()]
-            })
-            .is_some()
-        {
-            // A zero-row source must never survive into later physical rows:
-            // doing so lets a candidate consume rows after its match start.
-            // The partition end is a separate zero-width start, including
-            // after a successful match. Its once-only state survives output
-            // yields and belongs to the logical partition, not a physical head.
-            self.begin_candidate_transaction();
-            self.scan_ctx.partition.terminal_empty_attempted = true;
-            let cursor = self.emit_virtual_end_output()?;
-            let Some(cursor) = cursor else {
-                return Ok(ComputeStep::Yield);
-            };
-            self.row_idx = cursor.row_idx;
         }
 
         self.yield_progress(ComputeStep::Complete)

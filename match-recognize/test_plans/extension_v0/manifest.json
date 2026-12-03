@@ -89,10 +89,8 @@
           ["acme", 1, "A", 1, 1, 10, true],
           ["acme", 2, "A", 1, 2, 12, true],
           ["acme", 3, null, 2, 1, 14, false],
-          ["acme", null, null, 3, 1, null, null],
           ["beta", 1, "A", 1, 1, 5, true],
-          ["beta", 2, null, 2, 1, 4, false],
-          ["beta", null, null, 3, 1, null, null]
+          ["beta", 2, null, 2, 1, 4, false]
         ]
       }
     },
@@ -352,10 +350,8 @@
           ["acme", 1, 10, true],
           ["acme", 2, 12, true],
           ["acme", 3, 14, false],
-          ["acme", null, null, null],
           ["beta", 1, 5, true],
-          ["beta", 2, 4, false],
-          ["beta", null, null, null]
+          ["beta", 2, 4, false]
         ]
       }
     },

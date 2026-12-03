@@ -127,7 +127,7 @@ async fn pruned_one_row_measures_count_selected_matches() -> TestResult<()> {
     let integers = "(CAST(NULL AS INTEGER),1),(CAST(NULL AS INTEGER),2),(2,3)";
     for (pattern, predicate, expected) in [
         ("A+", "TRUE", "2"),
-        ("A*", "FALSE", "5"), // One empty match per row and one at each partition end.
+        ("A*", "FALSE", "3"), // One empty match per physical row.
         ("A+", "FALSE", "0"),
     ] {
         let sql = query(integers, pattern, predicate);
@@ -152,7 +152,7 @@ async fn pruned_one_row_measures_count_selected_matches() -> TestResult<()> {
     assert!(!plan.contains("AggregateExec:"), "{plan}");
     assert_eq!(
         confidence::run_query_lines(&context, &sql, "partition-only projection").await?,
-        ["NULL", "NULL", "NULL", "2", "2"]
+        ["NULL", "NULL", "2"]
     );
 
     // The normalized key puts both signed zeros in one matcher partition.
@@ -252,7 +252,7 @@ async fn one_row_counts_share_required_column_counts_and_skip_null_values()
         "required and optional non-key counts",
     )
     .await?;
-    assert_eq!(rows, ["1 2 2 1 0", "2 0 0 0 0"]);
+    assert_eq!(rows, ["1 2 2 1 0"]);
     let rendered = datafusion::physical_plan::displayable(plan.as_ref())
         .indent(true)
         .to_string();
@@ -750,7 +750,7 @@ async fn post_pruning_one_row_summaries_and_column_formula_packed_comparisons()
             "empty match + mn retained DISTINCT",
         )
         .await?,
-        ["1 1 2 30 2", "1 2 0 NULL 0", "1 3 0 NULL 0"]
+        ["1 1 2 30 2", "1 2 0 NULL 0"]
     );
     let mn_empty_plan =
         explain_text(&context, mn_empty_sql, "empty match + MATCH_NUMBER folding")
@@ -762,7 +762,7 @@ async fn post_pruning_one_row_summaries_and_column_formula_packed_comparisons()
     assert!(!mn_empty_plan.contains("AggregateExec:"), "{mn_empty_plan}");
     assert_eq!(
         confidence::run_query_lines(&context, mn_empty_sql, "empty match + mn").await?,
-        ["1 1 2 30", "1 2 0 NULL", "1 3 0 NULL"]
+        ["1 1 2 30", "1 2 0 NULL"]
     );
 
     // 6. Overlapping PackedComparisons symbols across many partitions hand

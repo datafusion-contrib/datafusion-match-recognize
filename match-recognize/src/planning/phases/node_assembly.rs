@@ -134,13 +134,6 @@ fn assemble_match_recognize_core(
             LogicalMatchOutput::selected_summaries(output_spec, input_spec, summaries)
         }
         MatcherOutputMode::Rows(rows_per_match) => {
-            let output_spec = output_spec.with_partition_expr_inputs(matches!(
-                bound_source
-                    .canonical_spec()
-                    .as_spec()
-                    .source_rows_per_match,
-                RowsPerMatch::OneRow
-            ));
             LogicalMatchOutput::rows(rows_per_match, output_spec)
         }
     };

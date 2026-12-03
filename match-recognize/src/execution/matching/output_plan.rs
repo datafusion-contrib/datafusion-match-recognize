@@ -22,105 +22,13 @@ use crate::core::{
     EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeOutputSpec, MatchSummaryField,
     NavigationOffsets, RowsPerMatch, SymbolId,
 };
+use crate::functions::navigation_common::nullable_navigation_data_type;
 use crate::nfa::CompiledAutomaton;
 use crate::planning::logical::MAX_DIRECT_EDGE_OFFSET;
 use crate::planning::logical::MetadataEndpoint;
 pub(crate) use crate::planning::logical::SelectedReductionOp;
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, internal_err};
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-use datafusion::physical_plan::PhysicalExpr;
-
-/// Passthrough output slots that retain their partition values on virtual rows.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PartitionPassthrough(Option<Arc<[bool]>>);
-
-impl PartitionPassthrough {
-    fn try_new(
-        stream: &ExecutableRowStreamPlan,
-        partition_input_indices: &[usize],
-    ) -> Result<Self> {
-        if partition_input_indices.is_empty() {
-            return Ok(Self::default());
-        }
-        let passthrough = stream.spec().passthrough_input_indices();
-        let mut flags = Vec::new();
-        flags.try_reserve_exact(passthrough.len()).map_err(|error| {
-            DataFusionError::ResourcesExhausted(format!(
-                "MATCH_RECOGNIZE partition passthrough bindings could not reserve {} entries: {error}",
-                passthrough.len()
-            ))
-        })?;
-        flags.extend(
-            passthrough
-                .iter()
-                .map(|index| partition_input_indices.binary_search(index).is_ok()),
-        );
-        Ok(Self(flags.iter().any(|flag| *flag).then(|| flags.into())))
-    }
-
-    pub(crate) fn has_keys(&self) -> bool {
-        self.0.is_some()
-    }
-
-    pub(crate) fn retains(&self, output_index: usize) -> bool {
-        self.0.as_ref().is_some_and(|flags| flags[output_index])
-    }
-}
-
-/// Physical partition dependencies bound to each matcher output stream.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct OutputPartitionBindings {
-    visible: PartitionPassthrough,
-}
-
-impl OutputPartitionBindings {
-    pub(crate) fn try_new(
-        input_schema: &Schema,
-        output: &ExecutableOutputPlan,
-        partition_exprs: impl IntoIterator<Item = Arc<dyn PhysicalExpr>>,
-    ) -> Result<Self> {
-        let mut direct_partition_indices: BTreeSet<_> =
-            output.prepared_partition_inputs.iter().copied().collect();
-        let partition_input_indices =
-            ProjectionExprs::new(partition_exprs.into_iter().map(|expr| {
-                if let Some(column) = expr.downcast_ref::<Column>() {
-                    direct_partition_indices.insert(column.index());
-                }
-                ProjectionExpr::new(expr, "")
-            }))
-            .column_indices();
-        if let Some(index) = partition_input_indices
-            .iter()
-            .find(|index| **index >= input_schema.fields().len())
-        {
-            return internal_err!(
-                "MATCH_RECOGNIZE partition passthrough index {index} is out of bounds for input schema with {} columns",
-                input_schema.fields().len()
-            );
-        }
-        let direct_partition_indices =
-            direct_partition_indices.into_iter().collect::<Vec<_>>();
-        // ONE ROW grouping still evaluates partition expressions, including
-        // when an upper Aggregate finalizes a row stream. Public ALL ROWS
-        // exposes input fields, so expression arguments are not partition keys.
-        let visible_indices = if output.spec().retains_partition_expr_inputs()
-            || matches!(output.rows_per_match(), RowsPerMatch::OneRow)
-        {
-            &partition_input_indices
-        } else {
-            &direct_partition_indices
-        };
-        Ok(Self {
-            visible: PartitionPassthrough::try_new(output.stream(), visible_indices)?,
-        })
-    }
-
-    pub(crate) fn visible(&self) -> PartitionPassthrough {
-        self.visible.clone()
-    }
-}
 
 /// MATCH_NUMBER output column whose position and Int64 Arrow type were checked
 /// while the executable layout was constructed.
@@ -150,7 +58,6 @@ pub(crate) struct ExecutableRowStreamPlan {
     has_excluded: bool,
     rows_per_match: RowsPerMatch,
     original_rows_per_match: RowsPerMatch,
-    suppress_terminal_empty: bool,
     suppress_navigation_buffer_rows: bool,
 }
 
@@ -193,7 +100,6 @@ impl ExecutableRowStreamPlan {
         Ok(Arc::new(Self {
             original_rows_per_match: rows_per_match.clone(),
             rows_per_match,
-            suppress_terminal_empty: false,
             suppress_navigation_buffer_rows: false,
             has_classifier: spec
                 .metadata_columns()
@@ -256,16 +162,8 @@ impl ExecutableRowStreamPlan {
         &self.original_rows_per_match
     }
 
-    pub(crate) const fn suppresses_terminal_empty(&self) -> bool {
-        self.suppress_terminal_empty
-    }
-
     pub(crate) fn emits_navigation_buffer_rows(&self) -> bool {
         !self.navigation_offsets().is_zero() && !self.suppress_navigation_buffer_rows
-    }
-
-    pub(crate) fn emits_terminal_empty_match(&self) -> bool {
-        self.emits_virtual_empty_match() && !self.suppress_terminal_empty
     }
 
     pub(crate) fn empty_matches_mode(&self) -> &EmptyMatchesMode {
@@ -478,8 +376,6 @@ impl ExecutableDirectCountSummary {
 /// Complete executable matcher output, including its one finalization route.
 #[derive(Debug, Clone)]
 pub(crate) struct ExecutableOutputPlan {
-    /// Direct source columns whose normalized keys are materialized on the input.
-    pub(crate) prepared_partition_inputs: Box<[usize]>,
     stream: Arc<ExecutableRowStreamPlan>,
     finalizer: ExecutableOutputFinalizer,
 }
@@ -502,14 +398,12 @@ impl ExecutableOutputPlan {
     pub(crate) fn with_synthetic_row_filter(
         mut self: Arc<Self>,
         rows_per_match: RowsPerMatch,
-        suppress_terminal_empty: bool,
     ) -> Result<Arc<Self>> {
         use EmptyMatchesMode::{Omit, Show, WithUnmatched};
         use RowsPerMatch::AllRows;
         if !matches!(self.finalizer, ExecutableOutputFinalizer::Rows)
             || self.stream.emits_navigation_buffer_rows()
-            || (!self.stream.classifier_bitset_symbol_ids().is_empty()
-                && !(suppress_terminal_empty && self.rows_per_match() == &rows_per_match))
+            || !self.stream.classifier_bitset_symbol_ids().is_empty()
             || !matches!(
                 (self.rows_per_match(), &rows_per_match),
                 (AllRows(WithUnmatched), AllRows(_))
@@ -521,7 +415,6 @@ impl ExecutableOutputPlan {
         }
         let stream = Arc::make_mut(&mut Arc::make_mut(&mut self).stream);
         stream.rows_per_match = rows_per_match;
-        stream.suppress_terminal_empty |= suppress_terminal_empty;
         Ok(self)
     }
 
@@ -533,7 +426,6 @@ impl ExecutableOutputPlan {
         automaton: &CompiledAutomaton,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            prepared_partition_inputs: Box::default(),
             stream: ExecutableRowStreamPlan::try_new(
                 input_schema,
                 spec,
@@ -575,7 +467,6 @@ impl ExecutableOutputPlan {
         // retained history and lookahead windows without emitting halo rows.
         Arc::make_mut(&mut stream).suppress_navigation_buffer_rows = true;
         Ok(Arc::new(Self {
-            prepared_partition_inputs: Box::default(),
             stream,
             finalizer: ExecutableOutputFinalizer::DirectCounts {
                 summaries: summaries.into(),
@@ -620,11 +511,6 @@ impl ExecutableOutputPlan {
 
     pub(crate) fn mark_referenced_input_columns(&self, needed: &mut [bool]) {
         for &idx in self.spec().passthrough_input_indices() {
-            if let Some(slot) = needed.get_mut(idx) {
-                *slot = true;
-            }
-        }
-        for &idx in self.prepared_partition_inputs.iter() {
             if let Some(slot) = needed.get_mut(idx) {
                 *slot = true;
             }
@@ -675,7 +561,6 @@ impl ExecutableOutputPlan {
         )?;
         let updated = Arc::make_mut(&mut stream);
         updated.original_rows_per_match = self.stream.original_rows_per_match.clone();
-        updated.suppress_terminal_empty = self.stream.suppress_terminal_empty;
         updated.suppress_navigation_buffer_rows =
             self.stream.suppress_navigation_buffer_rows;
         Ok(Arc::new(Self {
@@ -803,7 +688,7 @@ fn validate_direct_counts(
                         edge.input_column
                     );
                 };
-                if input.data_type() != field.data_type()
+                if nullable_navigation_data_type(input.data_type()) != *field.data_type()
                     || input.metadata() != field.metadata()
                     || !field.is_nullable()
                 {
@@ -891,20 +776,18 @@ mod tests {
             AllRows(WithUnmatched),
             &graph,
         )?;
-        let show = Arc::clone(&base).with_synthetic_row_filter(AllRows(Show), true)?;
+        let show = Arc::clone(&base).with_synthetic_row_filter(AllRows(Show))?;
         assert_eq!(base.rows_per_match(), &AllRows(WithUnmatched));
-        assert!(base.stream().emits_terminal_empty_match());
         assert!(show.stream().emits_virtual_empty_match());
-        assert!(!show.stream().emits_terminal_empty_match());
         assert!(Arc::ptr_eq(base.schema(), show.schema()));
         assert!(
             Arc::clone(&show)
-                .with_synthetic_row_filter(AllRows(WithUnmatched), false)
+                .with_synthetic_row_filter(AllRows(WithUnmatched))
                 .is_err()
         );
 
         let projected = show
-            .with_synthetic_row_filter(AllRows(Omit), false)?
+            .with_synthetic_row_filter(AllRows(Omit))?
             .with_appended_passthrough(
                 &Schema::new(vec![key, Field::new("private", DataType::Int64, true)]),
                 1,
@@ -915,7 +798,6 @@ mod tests {
             projected.stream().original_rows_per_match(),
             &AllRows(WithUnmatched)
         );
-        assert!(projected.stream().suppresses_terminal_empty());
         Ok(())
     }
 

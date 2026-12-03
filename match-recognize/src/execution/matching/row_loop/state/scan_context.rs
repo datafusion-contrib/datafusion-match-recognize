@@ -317,8 +317,7 @@ impl ScanContext {
         let required_lookbehind = continuation.required_lookbehind();
         // A live candidate retains its own input and output representative.
         // An end anchor cannot reintroduce the partition prefix after an earlier
-        // failed candidate has released it. Terminal empty output retains its
-        // final physical representative separately at the idle boundary.
+        // failed candidate has released it.
         let frontiers = ScanFrontiers::try_new(
             partition_start,
             candidate_start,
@@ -382,19 +381,9 @@ impl ScanContext {
                 partition_start
             );
         }
-        // A nullable pattern can still emit a terminal empty match when a later
-        // head closes this partition. Keep one row for its partition columns;
-        // the rest of the already processed input can be released.
-        let needs_representative = !self.partition.terminal_empty_attempted
-            && self
-                .active_variant
-                .as_ref()
-                .is_some_and(|variant| variant.min_match_rows() == 0);
         let retained = lookbehind_floor(
             next_start,
-            Self::lookbehind_count(
-                max_prev_offset.max(usize::from(needs_representative)),
-            )?,
+            Self::lookbehind_count(max_prev_offset)?,
             partition_start,
         );
         absolute_row_to_usize(retained, "minimum retained input row")
@@ -517,8 +506,7 @@ impl ScanContext {
         };
         // A live candidate retains its own input and output representative.
         // An end anchor cannot reintroduce the partition prefix after an earlier
-        // failed candidate has released it. Terminal empty output retains its
-        // final physical representative separately at the idle boundary.
+        // failed candidate has released it.
         let frontiers = ScanFrontiers::try_new(
             partition_start,
             candidate_start,
@@ -890,14 +878,15 @@ mod collection_operation_tests {
             .expect_err("a newer head cannot strand the idle cursor");
         assert!(error.to_string().contains("cursor 110"), "{error}");
 
-        let mut after_virtual_end = bound_context();
-        after_virtual_end.cursor.row_idx = 121;
-        after_virtual_end
+        let mut past_provider_end = bound_context();
+        past_provider_end.cursor.row_idx = 121;
+        let error = past_provider_end
             .validate_collection_resume(
                 PARTITION,
                 window(CollectionHeadGeneration::new(5), 100, 120, true),
             )
-            .expect("a final head may resume after consuming its virtual end");
+            .expect_err("an idle cursor cannot advance past provider_end");
+        assert!(error.to_string().contains("cursor 121"), "{error}");
     }
 }
 
@@ -1102,7 +1091,6 @@ impl CollectionLifecycle {
             head_generation: supplied_head_generation,
             provider_origin,
             provider_end,
-            has_virtual_end,
             ..
         } = window;
         let CollectionPhase::Bound(expected) = &self.phase else {
@@ -1167,22 +1155,15 @@ impl CollectionLifecycle {
                 window
             );
         }
-        let provider_work_end = provider_end
-            .checked_add(usize::from(has_virtual_end))
-            .ok_or_else(|| {
-                DataFusionError::ResourcesExhausted(
-                    "MATCH_RECOGNIZE resumed provider work end exceeds usize".to_string(),
-                )
-            })?;
         if !scan.has_live_continuation()
             && (scan.cursor.row_idx < provider_origin
-                || scan.cursor.row_idx > provider_work_end)
+                || scan.cursor.row_idx > provider_end)
         {
             return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE collection cursor {} is outside resumed provider [{}, {}]",
                 scan.cursor.row_idx,
                 provider_origin,
-                provider_work_end
+                provider_end
             );
         }
         Ok(

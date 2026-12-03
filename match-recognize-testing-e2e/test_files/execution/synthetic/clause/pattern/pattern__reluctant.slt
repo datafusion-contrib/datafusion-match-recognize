@@ -305,7 +305,6 @@ SELECT id, mn, cls FROM input MATCH_RECOGNIZE (
 ----
 1 1 NULL
 2 2 NULL
-NULL 3 NULL
 
 # CASE_ID: EXS-PAT-REL-012
 # Omitting empty output does not let the later consuming alternative win.

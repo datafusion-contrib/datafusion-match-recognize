@@ -13,7 +13,9 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Virtual empty rows retain partition values and NULL-pad other passthroughs.
+//! Empty matches always originate from physical input rows, so nullable
+//! patterns preserve input ordering, statistics, equivalence facts, and
+//! partitioning without NULL-padded virtual rows.
 
 use super::{TestPlanSpec, build_test_exec, test_input_schema};
 use crate::core::{
@@ -23,7 +25,7 @@ use crate::core::{
 use datafusion::arrow::array::{BooleanArray, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::stats::Precision::{Absent, Exact};
+use datafusion::common::stats::Precision::Exact;
 use datafusion::common::{Constraint, Constraints, Result, ScalarValue};
 use datafusion::datasource::{memory::MemorySourceConfig, source::DataSourceExec};
 use datafusion::execution::TaskContext;
@@ -76,7 +78,8 @@ fn values(batches: Vec<RecordBatch>, index: usize) -> Vec<Option<i32>> {
 }
 
 #[tokio::test]
-async fn terminal_empty_row_requires_a_real_output_sort() -> Result<()> {
+async fn nullable_pattern_preserves_input_ordering_without_terminal_empty_row()
+-> Result<()> {
     let schema = test_input_schema();
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -88,8 +91,6 @@ async fn terminal_empty_row_requires_a_real_output_sort() -> Result<()> {
     let source: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
         MemorySourceConfig::try_new(&[vec![batch]], schema, None)?,
     );
-    // Cover inherited ordering, the explicit MR ORDER BY suffix, and an OMIT
-    // control where no virtual row can invalidate either proof.
     for (empty_mode, declared_order) in [
         (EmptyMatchesMode::Show, false),
         (EmptyMatchesMode::Show, true),
@@ -114,21 +115,18 @@ async fn terminal_empty_row_requires_a_real_output_sort() -> Result<()> {
         spec.order_by =
             declared_order.then(|| LexOrdering::new(requested.clone()).unwrap());
         let exec: Arc<dyn ExecutionPlan> = Arc::new(build_test_exec(spec)?);
-        let omits_empty = matches!(empty_mode, EmptyMatchesMode::Omit);
-        assert_eq!(
+        assert!(
             exec.equivalence_properties()
                 .ordering_satisfy(requested.iter().cloned())?,
-            omits_empty,
             "{empty_mode:?}, declared_order={declared_order}"
         );
         let within_match = [
             sort("__mr_match_number", 1).nulls_last(),
             requested[0].clone(),
         ];
-        assert_eq!(
+        assert!(
             exec.equivalence_properties()
                 .ordering_satisfy(within_match)?,
-            declared_order,
             "rows within a match, {empty_mode:?}, declared_order={declared_order}"
         );
 
@@ -139,19 +137,14 @@ async fn terminal_empty_row_requires_a_real_output_sort() -> Result<()> {
         let sorted: Arc<dyn ExecutionPlan> =
             Arc::new(SortExec::new(LexOrdering::new(requested).unwrap(), exec));
         let ordered = values(collect(sorted, Arc::new(TaskContext::default())).await?, 0);
-        if omits_empty {
-            assert_eq!(raw, vec![Some(1), Some(2)]);
-            assert_eq!(ordered, raw);
-        } else {
-            assert_eq!(raw, vec![Some(1), Some(2), None]);
-            assert_eq!(ordered, vec![None, Some(1), Some(2)]);
-        }
+        assert_eq!(raw, vec![Some(1), Some(2)]);
+        assert_eq!(ordered, raw);
     }
     Ok(())
 }
 
 #[test]
-fn statistics_account_for_virtual_empty_rows() -> Result<()> {
+fn statistics_preserve_physical_column_bounds_for_nullable_patterns() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("nullable_key", DataType::Int32, true),
         Field::new("payload", DataType::Int32, false),
@@ -199,10 +192,10 @@ fn statistics_account_for_virtual_empty_rows() -> Result<()> {
             ColumnStatistics::new_unknown(),
         ],
     });
-    for (mode, emits_virtual_rows) in [
-        (RowsPerMatch::AllRows(EmptyMatchesMode::Show), true),
-        (RowsPerMatch::AllRows(EmptyMatchesMode::Omit), false),
-        (RowsPerMatch::OneRow, true),
+    for mode in [
+        RowsPerMatch::AllRows(EmptyMatchesMode::Show),
+        RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
+        RowsPerMatch::OneRow,
     ] {
         let mut spec = TestPlanSpec::new(Arc::clone(&ordered));
         spec.pattern = repetition(true);
@@ -214,21 +207,9 @@ fn statistics_account_for_virtual_empty_rows() -> Result<()> {
             std::slice::from_ref(&input),
             &StatisticsArgs::new(),
         )?;
-        let mut columns = [non_null.clone(), non_null.clone(), nullable_key.clone()];
         let mut expected = input.as_ref().clone();
-        if emits_virtual_rows {
-            expected.num_rows = Absent;
-            expected.total_byte_size = Absent;
-            let [payload, key, nullable_key] = &mut columns;
-            payload.null_count = Absent;
-            key.sum_value = Absent;
-            nullable_key.null_count = Absent;
-            nullable_key.sum_value = Absent;
-            for column in &mut columns {
-                column.byte_size = Absent;
-            }
-        }
-        expected.column_statistics = columns.into();
+        expected.column_statistics =
+            vec![non_null.clone(), non_null.clone(), nullable_key.clone()];
         assert_eq!(actual.as_ref(), &expected.to_inexact(), "{mode:?}");
     }
     Ok(())
@@ -278,20 +259,18 @@ fn equivalent_partition_input(with_facts: bool) -> Result<Arc<dyn ExecutionPlan>
 }
 
 #[test]
-fn virtual_rows_keep_facts_only_for_actual_partition_passthrough_slots() -> Result<()> {
+fn nullable_patterns_keep_equivalence_facts_for_all_passthrough_slots() -> Result<()> {
     let input = equivalent_partition_input(true)?;
 
-    for (rows_per_match, pads_values) in [
-        (RowsPerMatch::AllRows(EmptyMatchesMode::Show), true),
-        (RowsPerMatch::OneRow, true),
-        (RowsPerMatch::AllRows(EmptyMatchesMode::Omit), false),
+    for rows_per_match in [
+        RowsPerMatch::AllRows(EmptyMatchesMode::Show),
+        RowsPerMatch::OneRow,
+        RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
     ] {
         let mut spec = TestPlanSpec::new(Arc::clone(&input));
         spec.pattern = repetition(true);
         spec.partition_by = vec![column("k", 0)];
         spec.rows_per_match = rows_per_match.clone();
-        // Two copies of input k really retain the partition value. The
-        // distinct input slot `copy`, though equivalent to k, is NULL-padded.
         spec.output_spec =
             MatchRecognizeOutputSpec::new(vec![1, 2, 0, 0], vec![], vec![]);
         let exec = build_test_exec(spec)?;
@@ -308,33 +287,25 @@ fn virtual_rows_keep_facts_only_for_actual_partition_passthrough_slots() -> Resu
             properties.eq_group().exprs_equal(&key, &duplicate_key),
             "{rows_per_match:?}"
         );
-        assert_eq!(
+        assert!(
             properties.is_expr_constant(&copy).is_some(),
-            !pads_values,
             "{rows_per_match:?}"
         );
-        assert_eq!(
+        assert!(
             properties.is_expr_constant(&payload).is_some(),
-            !pads_values,
             "{rows_per_match:?}"
         );
-        assert_eq!(
+        assert!(
             properties.eq_group().exprs_equal(&copy, &key),
-            !pads_values,
             "{rows_per_match:?}"
         );
-        assert_eq!(
-            properties.constraints().is_empty(),
-            pads_values,
-            "{rows_per_match:?}"
-        );
+        assert!(!properties.constraints().is_empty(), "{rows_per_match:?}");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn unmatched_rows_preserve_sort_options_only_for_consuming_nonoverlapping_matches()
--> Result<()> {
+async fn unmatched_rows_preserve_sort_options_for_nonoverlapping_matches() -> Result<()> {
     let schema = test_input_schema();
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -355,7 +326,7 @@ async fn unmatched_rows_preserve_sort_options_only_for_consuming_nonoverlapping_
     ));
     for (nullable, skip, preserves) in [
         (false, super::ResolvedAfterMatchSkip::PastLastRow, true),
-        (true, super::ResolvedAfterMatchSkip::PastLastRow, false),
+        (true, super::ResolvedAfterMatchSkip::PastLastRow, true),
         (false, super::ResolvedAfterMatchSkip::ToNextRow, false),
     ] {
         let mut spec = TestPlanSpec::new(Arc::clone(&ordered));
@@ -421,8 +392,7 @@ fn input_keys_survive_projection_independently_of_output_order() -> Result<()> {
 }
 
 #[test]
-fn virtual_rows_do_not_inherit_partitioning_on_null_padded_equivalent_columns()
--> Result<()> {
+fn nullable_patterns_inherit_partitioning_on_equivalent_columns() -> Result<()> {
     let projected = equivalent_partition_input(false)?;
     let ordered: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
         LexOrdering::new([sort("k", 0)]).unwrap(),
@@ -431,21 +401,11 @@ fn virtual_rows_do_not_inherit_partitioning_on_null_padded_equivalent_columns()
     for (is_range, computed) in
         [(false, false), (true, false), (false, true), (true, true)]
     {
-        for (key_name, key_index, mode, retains_partitioning) in [
-            ("k", 0, RowsPerMatch::AllRows(EmptyMatchesMode::Show), true),
-            (
-                "copy",
-                1,
-                RowsPerMatch::AllRows(EmptyMatchesMode::Show),
-                false,
-            ),
-            ("copy", 1, RowsPerMatch::OneRow, false),
-            (
-                "copy",
-                1,
-                RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                true,
-            ),
+        for (key_name, key_index, mode) in [
+            ("k", 0, RowsPerMatch::AllRows(EmptyMatchesMode::Show)),
+            ("copy", 1, RowsPerMatch::AllRows(EmptyMatchesMode::Show)),
+            ("copy", 1, RowsPerMatch::OneRow),
+            ("copy", 1, RowsPerMatch::AllRows(EmptyMatchesMode::Omit)),
         ] {
             let partitioning = |index| -> Result<Partitioning> {
                 let key = column(key_name, index);
@@ -481,25 +441,18 @@ fn virtual_rows_do_not_inherit_partitioning_on_null_padded_equivalent_columns()
             spec.output_spec = MatchRecognizeOutputSpec::new(vec![1, 0], vec![], vec![]);
             let exec = build_test_exec(spec)?;
             let output = exec.properties().output_partitioning();
-            if retains_partitioning {
-                assert_eq!(
-                    output,
-                    &partitioning(1 - key_index)?,
-                    "{key_name}, {mode:?}"
-                );
-            } else {
-                assert!(
-                    matches!(output, Partitioning::UnknownPartitioning(2)),
-                    "{key_name}, {mode:?}: {output:?}"
-                );
-            }
+            assert_eq!(
+                output,
+                &partitioning(1 - key_index)?,
+                "{key_name}, {mode:?}"
+            );
         }
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn virtual_row_properties_follow_partition_expression_output_bindings() -> Result<()>
+async fn nullable_pattern_properties_preserve_partition_expression_ordering() -> Result<()>
 {
     let schema = test_input_schema();
     let batch = RecordBatch::try_new(
@@ -522,37 +475,29 @@ async fn virtual_row_properties_follow_partition_expression_output_bindings() ->
         LexOrdering::new([requested.clone()]).unwrap(),
         source,
     ));
-    for (rows, retain_expression_inputs, retains_value) in [
-        (RowsPerMatch::OneRow, false, true),
-        (RowsPerMatch::AllRows(EmptyMatchesMode::Show), false, false),
-        (RowsPerMatch::AllRows(EmptyMatchesMode::Show), true, true),
+    for rows in [
+        RowsPerMatch::OneRow,
+        RowsPerMatch::AllRows(EmptyMatchesMode::Show),
     ] {
         let mut spec = TestPlanSpec::new(Arc::clone(&ordered));
         spec.pattern = repetition(true);
         spec.partition_by = vec![Arc::clone(&partition)];
         spec.rows_per_match = rows.clone();
-        spec.output_spec = MatchRecognizeOutputSpec::new(vec![0], vec![], vec![])
-            .with_partition_expr_inputs(retain_expression_inputs);
+        spec.output_spec = MatchRecognizeOutputSpec::new(vec![0], vec![], vec![]);
         let exec: Arc<dyn ExecutionPlan> = Arc::new(build_test_exec(spec)?);
-        assert_eq!(
+        assert!(
             exec.equivalence_properties()
                 .ordering_satisfy([requested.clone()])?,
-            retains_value,
-            "{rows:?}, retain_expression_inputs={retain_expression_inputs}"
+            "{rows:?}"
         );
         let actual = values(collect(exec, Arc::new(TaskContext::default())).await?, 0);
-        let expected = if retains_value {
-            vec![Some(1), Some(1), Some(2), Some(2)]
-        } else {
-            vec![Some(1), None, Some(2), None]
-        };
-        assert_eq!(actual, expected);
+        assert_eq!(actual, vec![Some(1), Some(2)]);
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn virtual_rows_retain_partition_and_match_metadata_ordering() -> Result<()> {
+async fn nullable_patterns_retain_partition_and_match_metadata_ordering() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
         Field::new("x", DataType::Int32, true),
@@ -601,10 +546,7 @@ async fn virtual_rows_retain_partition_and_match_metadata_ordering() -> Result<(
             exec.equivalence_properties()
                 .ordering_satisfy(metadata_order)?
         );
-        assert_eq!(
-            exec.equivalence_properties().ordering_satisfy(ordinary)?,
-            !nullable
-        );
+        assert!(exec.equivalence_properties().ordering_satisfy(ordinary)?);
         let batches = collect(exec, Arc::new(TaskContext::default())).await?;
         let mut actual = Vec::new();
         for batch in batches {
@@ -637,43 +579,30 @@ async fn virtual_rows_retain_partition_and_match_metadata_ordering() -> Result<(
                     }),
             );
         }
-        let mut expected = vec![
+        let expected = vec![
             (Some(1), Some(1), Some(1), Some(1)),
             (Some(1), Some(2), Some(1), Some(2)),
-        ];
-        if nullable {
-            expected.push((Some(1), None, Some(2), Some(1)));
-        }
-        expected.extend([
             (Some(2), Some(1), Some(1), Some(1)),
             (Some(2), Some(2), Some(1), Some(2)),
-        ]);
-        if nullable {
-            expected.push((Some(2), None, Some(2), Some(1)));
-        }
+        ];
         assert_eq!(actual, expected);
     }
     Ok(())
 }
 
 #[test]
-fn virtual_rows_retain_declared_partitioning_before_input_sorting() -> Result<()> {
+fn nullable_patterns_retain_declared_partitioning_before_input_sorting() -> Result<()> {
     // During `EnforceDistribution` (before `EnforceSorting` runs), the matcher
-    // receives an unsorted hash/range-repartitioned input. Declared partition
-    // keys must still project into output partitioning on nullable patterns,
-    // while equivalent non-partition columns (`copy`) remain excluded.
+    // receives an unsorted hash/range-repartitioned input. All output rows come
+    // from physical input rows, so partitioning on both declared partition keys
+    // and equivalent columns projects directly without fabricating ordering.
     let unsorted = equivalent_partition_input(false)?;
     for is_range in [false, true] {
-        for (key_name, key_index, mode, retains_partitioning) in [
-            ("k", 0, RowsPerMatch::AllRows(EmptyMatchesMode::Show), true),
-            ("k", 0, RowsPerMatch::OneRow, true),
-            (
-                "copy",
-                1,
-                RowsPerMatch::AllRows(EmptyMatchesMode::Show),
-                false,
-            ),
-            ("copy", 1, RowsPerMatch::OneRow, false),
+        for (key_name, key_index, mode) in [
+            ("k", 0, RowsPerMatch::AllRows(EmptyMatchesMode::Show)),
+            ("k", 0, RowsPerMatch::OneRow),
+            ("copy", 1, RowsPerMatch::AllRows(EmptyMatchesMode::Show)),
+            ("copy", 1, RowsPerMatch::OneRow),
         ] {
             let partitioning = |index| -> Result<Partitioning> {
                 let key = column(key_name, index);
@@ -700,18 +629,11 @@ fn virtual_rows_retain_declared_partitioning_before_input_sorting() -> Result<()
             spec.output_spec = MatchRecognizeOutputSpec::new(vec![1, 0], vec![], vec![]);
             let exec = build_test_exec(spec)?;
             let output = exec.properties().output_partitioning();
-            if retains_partitioning {
-                assert_eq!(
-                    output,
-                    &partitioning(1 - key_index)?,
-                    "is_range={is_range}, {key_name}, {mode:?}"
-                );
-            } else {
-                assert!(
-                    matches!(output, Partitioning::UnknownPartitioning(2 | 4)),
-                    "is_range={is_range}, {key_name}, {mode:?}: {output:?}"
-                );
-            }
+            assert_eq!(
+                output,
+                &partitioning(1 - key_index)?,
+                "is_range={is_range}, {key_name}, {mode:?}"
+            );
             assert!(
                 !exec
                     .properties()
@@ -723,9 +645,7 @@ fn virtual_rows_retain_declared_partitioning_before_input_sorting() -> Result<()
     }
 
     // Unsorted computed partition expression (`k + 1`): preserves hash
-    // partitioning only when expression inputs are retained on virtual rows
-    // (`OneRow` or `retain_expression_inputs = true`), never on public `Show`,
-    // and never fabricates ordering on unsorted input.
+    // partitioning across all modes and never fabricates ordering on unsorted input.
     let computed_expr = |index| -> Arc<dyn PhysicalExpr> {
         Arc::new(BinaryExpr::new(
             column("k", index),
@@ -737,31 +657,22 @@ fn virtual_rows_retain_declared_partitioning_before_input_sorting() -> Result<()
         Arc::clone(&unsorted),
         Partitioning::Hash(vec![computed_expr(0)], 4),
     )?);
-    for (mode, retain_expression_inputs, retains_partitioning) in [
-        (RowsPerMatch::OneRow, false, true),
-        (RowsPerMatch::AllRows(EmptyMatchesMode::Show), false, false),
-        (RowsPerMatch::AllRows(EmptyMatchesMode::Show), true, true),
+    for mode in [
+        RowsPerMatch::OneRow,
+        RowsPerMatch::AllRows(EmptyMatchesMode::Show),
     ] {
         let mut spec = TestPlanSpec::new(Arc::clone(&computed_input));
         spec.pattern = repetition(true);
         spec.partition_by = vec![computed_expr(0)];
         spec.rows_per_match = mode.clone();
-        spec.output_spec = MatchRecognizeOutputSpec::new(vec![1, 0], vec![], vec![])
-            .with_partition_expr_inputs(retain_expression_inputs);
+        spec.output_spec = MatchRecognizeOutputSpec::new(vec![1, 0], vec![], vec![]);
         let exec = build_test_exec(spec)?;
         let output = exec.properties().output_partitioning();
-        if retains_partitioning {
-            assert_eq!(
-                output,
-                &Partitioning::Hash(vec![computed_expr(1)], 4),
-                "{mode:?}, retain={retain_expression_inputs}"
-            );
-        } else {
-            assert!(
-                matches!(output, Partitioning::UnknownPartitioning(4)),
-                "{mode:?}, retain={retain_expression_inputs}: {output:?}"
-            );
-        }
+        assert_eq!(
+            output,
+            &Partitioning::Hash(vec![computed_expr(1)], 4),
+            "{mode:?}"
+        );
         assert!(
             !exec
                 .properties()

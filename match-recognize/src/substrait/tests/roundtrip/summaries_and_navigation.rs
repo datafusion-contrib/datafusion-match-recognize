@@ -293,9 +293,9 @@ async fn one_row_summary_roundtrip_preserves_identities_across_stored_column_shi
         )?,
     )?;
 
-    // SQL planning sees SubqueryAlias(clean, TableScan(t)) with
-    // stored_columns=true, while Substrait import wraps colliding qualifier `t`
-    // in a sanitizing Projection (stored_columns=false).
+    // SQL planning sees SubqueryAlias(clean, TableScan(t)); Substrait import
+    // preserves the unwrapped TableScan(t) even when table `t` shares a pattern
+    // symbol name.
     let direct_unreferenced_id = sql_plan(
         &ctx,
         "SELECT * FROM t AS clean MATCH_RECOGNIZE (
@@ -513,7 +513,7 @@ async fn structured_timestamptz_casts_require_utc_timezone() -> Result<()> {
 #[tokio::test]
 async fn normalize_summary_expr_desugars_simple_case_before_child_literal_rewrites()
 -> Result<()> {
-    use crate::substrait::consumer::normalize_summary_expr;
+    use crate::substrait::consumer::normalize_wire_expr;
     use datafusion::common::ScalarValue;
 
     let ctx = context_with_input().await?;
@@ -647,18 +647,9 @@ async fn normalize_summary_expr_desugars_simple_case_before_child_literal_rewrit
             .await?;
         assert_eq!(arm_count(&decoded), expected_wire_arms, "{label} wire arms");
 
-        let normalized_planned = normalize_summary_expr(
-            expression,
-            summary_schema.as_ref(),
-            summary_schema.fields().len(),
-            &[],
-        )?;
-        let normalized_decoded = normalize_summary_expr(
-            decoded,
-            summary_schema.as_ref(),
-            summary_schema.fields().len(),
-            &[],
-        )?;
+        let normalized_planned =
+            normalize_wire_expr(expression, summary_schema.as_ref())?;
+        let normalized_decoded = normalize_wire_expr(decoded, summary_schema.as_ref())?;
         assert_eq!(
             arm_count(&normalized_planned),
             expected_normalized_arms,
@@ -1083,6 +1074,373 @@ async fn logical_offset_and_compound_navigation_roundtrip_sql_execution() -> Res
                 "{sql}"
             );
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn analyzed_and_optimized_prepared_define_windows_roundtrip_substrait() -> Result<()>
+{
+    use datafusion::arrow::array::Int32Array;
+
+    let ctx = context_with_input().await?;
+    ctx.register_batch(
+        "coerced_input",
+        RecordBatch::try_from_iter([
+            (
+                "k",
+                Arc::new(Int64Array::from(vec![1, 1, 1, 1])) as ArrayRef,
+            ),
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])) as ArrayRef,
+            ),
+            (
+                "val32",
+                Arc::new(Int32Array::from(vec![0, 5, 10, 15])) as ArrayRef,
+            ),
+        ])?,
+    )?;
+
+    let state = ctx.state();
+    // Each query forces a prepared DEFINE window whose live LogicalPlan::Window
+    // AST is rewritten by DataFusion's Analyzer (TypeCoercion on Int32 vs Int64
+    // literals) or Optimizer (SimplifyExpressions on NOT (val32 = 10)).
+    for (label, sql) in [
+        (
+            "coerced_prev_eq_int32",
+            "SELECT k, ts, val32
+             FROM coerced_input
+             MATCH_RECOGNIZE (
+                 PARTITION BY k
+                 ORDER BY ts
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS PREV(val32 = 0) IS NULL OR val32 > 0
+             )
+             ORDER BY k, ts",
+        ),
+        (
+            "simplified_prev_not_eq",
+            "SELECT k, ts, val32
+             FROM coerced_input
+             MATCH_RECOGNIZE (
+                 PARTITION BY k
+                 ORDER BY ts
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS PREV(NOT (val32 = 10)) IS NULL OR val32 >= 0
+             )
+             ORDER BY k, ts",
+        ),
+        (
+            "coerced_input_window_sum",
+            "SELECT k, ts, val32
+             FROM coerced_input
+             MATCH_RECOGNIZE (
+                 PARTITION BY k
+                 ORDER BY ts
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS SUM(val32) OVER () > 0
+             )
+             ORDER BY k, ts",
+        ),
+    ] {
+        let direct = sql_plan(&ctx, sql).await?;
+        let analyzed = state.analyzer().execute_and_check(
+            direct.clone(),
+            state.config_options(),
+            |_, _| {},
+        )?;
+        let simplified = datafusion::optimizer::Optimizer::with_rules(vec![Arc::new(
+            datafusion::optimizer::simplify_expressions::SimplifyExpressions::new(),
+        )])
+        .optimize(analyzed.clone(), &state, |_, _| {})?;
+        let optimized = state.optimize(&direct)?;
+        for (stage, plan, expect_prepared) in [
+            ("direct", direct, true),
+            ("analyzed", analyzed, true),
+            ("simplified", simplified, true),
+            ("optimized", optimized, false),
+        ] {
+            let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+            if expect_prepared {
+                assert!(
+                    !root_payload(&exported)?.prepared_output_fields.is_empty(),
+                    "{label} ({stage}): expected retained prepared window field"
+                );
+            }
+            let imported =
+                from_substrait_plan_with_match_recognize(&state, &exported).await?;
+            assert_eq!(
+                plan_rows(&ctx, imported).await?,
+                plan_rows(&ctx, plan).await?,
+                "{label} ({stage})"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bare_decoded_wire_types_roundtrip_prepared_windows_and_one_row_summaries()
+-> Result<()> {
+    use datafusion::arrow::array::{ListArray, StructArray, TimestampMicrosecondArray};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::{Field, Fields, Schema, TimeUnit};
+
+    let struct_fields = Fields::from(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new("y", DataType::Int64, true),
+    ]);
+    let list_item = Arc::new(Field::new("elem", DataType::Int64, false));
+    let tz_type =
+        DataType::Timestamp(TimeUnit::Microsecond, Some("America/New_York".into()));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, true),
+        Field::new("s", DataType::Struct(struct_fields.clone()), true),
+        Field::new("tz", tz_type.clone(), true),
+        Field::new("lst", DataType::List(Arc::clone(&list_item)), true),
+    ]));
+    let s = Arc::new(StructArray::new(
+        struct_fields,
+        vec![
+            Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+        ],
+        None,
+    ));
+    let tz = Arc::new(
+        TimestampMicrosecondArray::from(vec![Some(1_000), Some(2_000), Some(3_000)])
+            .with_timezone("America/New_York"),
+    );
+    let lst = Arc::new(ListArray::new(
+        list_item,
+        OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+        Arc::new(Int64Array::from(vec![100, 200, 300])),
+        None,
+    ));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(3)])),
+            s,
+            tz,
+            lst,
+        ],
+    )?;
+
+    let ctx = context_with_input().await?;
+    ctx.register_batch("rich_types", batch)?;
+    let state = ctx.state();
+
+    for col_name in ["s", "tz", "lst"] {
+        // 1. Prepared DEFINE window with simple CASE over nullable base (synthesizes
+        //    a NULL-base guard literal whose wire type is bare-decoded on import).
+        let define_sql = format!(
+            "SELECT ts
+             FROM rich_types
+             MATCH_RECOGNIZE (
+                 ORDER BY ts
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS PREV(CASE (A.ts > 0) WHEN (A.ts = 1) THEN A.{col_name} END) IS NULL
+                     OR A.ts > 0
+             )
+             ORDER BY ts"
+        );
+        let direct = sql_plan(&ctx, &define_sql).await?;
+        let analyzed = state.analyzer().execute_and_check(
+            direct.clone(),
+            state.config_options(),
+            |_, _| {},
+        )?;
+        for (stage, plan) in [("direct", direct), ("analyzed", analyzed)] {
+            let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+            assert!(
+                !root_payload(&exported)?.prepared_output_fields.is_empty(),
+                "define {col_name} ({stage}): expected retained prepared window field"
+            );
+            let imported =
+                from_substrait_plan_with_match_recognize(&state, &exported).await?;
+            assert_eq!(
+                plan_rows(&ctx, imported).await?,
+                plan_rows(&ctx, plan).await?,
+                "define {col_name} ({stage})"
+            );
+        }
+
+        // 2. Native OneRowNode summary_output_fields with simple CASE over nullable
+        //    base (exercises bare_decoded_type normalization in align_semantic_output
+        //    for Struct, non-UTC TimestampTz, and non-nullable List without outer
+        //    DataFusion Aggregate Substrait encoding).
+        let one_row_sql = format!(
+            "SELECT mn, picked
+             FROM rich_types
+             MATCH_RECOGNIZE (
+                 ORDER BY ts
+                 MEASURES
+                     MATCH_NUMBER() AS mn,
+                     FIRST(CASE (A.ts > 0) WHEN (A.ts = 1) THEN A.{col_name} END) AS picked
+                 ONE ROW PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS ts > 0
+             )
+             ORDER BY mn"
+        );
+        let ordinary = sql_plan(&ctx, &one_row_sql).await?;
+        let source = match_recognize_node(&ordinary)
+            .expect("one-row matcher")
+            .bound_source()
+            .expect("bound source");
+        let native =
+            plan_match_recognize_native_one_row_node_from_source_with_capabilities(
+                &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
+                source.input().clone(),
+                source.canonical_spec().as_spec().clone(),
+                source.capabilities(),
+            )?;
+        let optimized_native = state.optimize(&native)?;
+        for (stage, plan) in [("direct", native), ("optimized", optimized_native)] {
+            let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+            assert!(
+                !root_payload(&exported)?.summary_output_fields.is_empty(),
+                "one_row {col_name} ({stage}): expected summary_output_fields"
+            );
+            let imported =
+                from_substrait_plan_with_match_recognize(&state, &exported).await?;
+            assert_eq!(
+                plan_rows(&ctx, imported).await?,
+                plan_rows(&ctx, plan).await?,
+                "one_row {col_name} ({stage})"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compound_non_null_literal_defaults_roundtrip_prepared_windows_and_one_row_summaries()
+-> Result<()> {
+    use datafusion::arrow::array::{ListArray, StructArray};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::{Field, Fields, Schema};
+
+    let struct_fields = Fields::from(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new("y", DataType::Int64, true),
+    ]);
+    let list_item = Arc::new(Field::new("elem", DataType::Int64, false));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("s", DataType::Struct(struct_fields.clone()), true),
+        Field::new("lst", DataType::List(Arc::clone(&list_item)), true),
+    ]));
+    let s = Arc::new(StructArray::new(
+        struct_fields,
+        vec![
+            Arc::new(Int64Array::from(vec![10, 20, 30])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef,
+        ],
+        None,
+    ));
+    let lst = Arc::new(ListArray::new(
+        list_item,
+        OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+        Arc::new(Int64Array::from(vec![100, 200, 300])),
+        None,
+    ));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int64Array::from(vec![1, 2, 3])), s, lst],
+    )?;
+
+    let ctx = context_with_input().await?;
+    ctx.register_batch("compound_defaults", batch)?;
+    let state = ctx.state();
+
+    for (label, define_expr) in [
+        (
+            "struct_default",
+            "PREV(s, 1, named_struct('x', CAST(0 AS BIGINT), 'y', CAST(NULL AS BIGINT))) IS NOT NULL",
+        ),
+        (
+            "list_default",
+            "PREV(lst, 1, make_array(CAST(1 AS BIGINT), CAST(2 AS BIGINT))) IS NOT NULL",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT ts
+             FROM compound_defaults
+             MATCH_RECOGNIZE (
+                 ORDER BY ts
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS {define_expr}
+             )
+             ORDER BY ts"
+        );
+        let direct = sql_plan(&ctx, &sql).await?;
+        let analyzed = state.analyzer().execute_and_check(
+            direct.clone(),
+            state.config_options(),
+            |_, _| {},
+        )?;
+        for (stage, plan) in [("direct", direct), ("analyzed", analyzed)] {
+            let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+            assert!(
+                !root_payload(&exported)?.prepared_output_fields.is_empty(),
+                "{label} ({stage}): expected retained prepared window field"
+            );
+            let imported =
+                from_substrait_plan_with_match_recognize(&state, &exported).await?;
+            assert_eq!(
+                plan_rows(&ctx, imported).await?,
+                plan_rows(&ctx, plan).await?,
+                "{label} ({stage})"
+            );
+        }
+    }
+
+    // Native OneRowNode with non-null named_struct default inside PREV summary.
+    let one_row_sql = "SELECT mn
+        FROM compound_defaults
+        MATCH_RECOGNIZE (
+            ORDER BY ts
+            MEASURES
+                MATCH_NUMBER() AS mn,
+                PREV(A.s, 1, named_struct('x', CAST(0 AS BIGINT), 'y', CAST(NULL AS BIGINT))) AS p_s
+            ONE ROW PER MATCH
+            PATTERN (A+)
+            DEFINE A AS ts > 0
+        )
+        ORDER BY mn";
+    let ordinary = sql_plan(&ctx, one_row_sql).await?;
+    let source = match_recognize_node(&ordinary)
+        .expect("one-row matcher")
+        .bound_source()
+        .expect("bound source");
+    let native = plan_match_recognize_native_one_row_node_from_source_with_capabilities(
+        &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
+        source.input().clone(),
+        source.canonical_spec().as_spec().clone(),
+        source.capabilities(),
+    )?;
+    let optimized_native = state.optimize(&native)?;
+    for (stage, plan) in [("direct", native), ("optimized", optimized_native)] {
+        let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+        assert!(
+            !root_payload(&exported)?.summary_output_fields.is_empty(),
+            "one_row struct_default ({stage}): expected summary_output_fields"
+        );
+        let imported =
+            from_substrait_plan_with_match_recognize(&state, &exported).await?;
+        assert_eq!(
+            plan_rows(&ctx, imported).await?,
+            plan_rows(&ctx, plan).await?,
+            "one_row struct_default ({stage})"
+        );
     }
     Ok(())
 }

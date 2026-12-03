@@ -136,7 +136,6 @@ impl NamedAccumulatorHarness {
         )
         .unwrap();
         MatchAccumulator::try_new_unbounded(
-            Arc::clone(&self.schema),
             Arc::clone(&self.compiled),
             flush_threshold,
             output,

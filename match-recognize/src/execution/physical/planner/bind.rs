@@ -1050,30 +1050,13 @@ fn build_executable_output_plan(
         LogicalMatchOutput::Rows {
             rows_per_match,
             spec,
-        } => {
-            let mut output = ExecutableOutputPlan::try_rows(
-                physical_input_schema,
-                spec.clone(),
-                classifier_ids,
-                rows_per_match.clone(),
-                automaton,
-            )?;
-            // ALL ROWS exposes the original partition column. On a virtual
-            // empty row gather it from the partition alongside its prepared key.
-            Arc::make_mut(&mut output).prepared_partition_inputs = mr
-                .program()
-                .partition_by()
-                .iter()
-                .filter_map(|key| {
-                    let Expr::Column(key) = key else { return None };
-                    let Expr::Column(source) = mr.prepared_source_expr(&key.name)? else {
-                        return None;
-                    };
-                    mr.input().schema().maybe_index_of_column(source)
-                })
-                .collect();
-            Ok(output)
-        }
+        } => ExecutableOutputPlan::try_rows(
+            physical_input_schema,
+            spec.clone(),
+            classifier_ids,
+            rows_per_match.clone(),
+            automaton,
+        ),
         LogicalMatchOutput::SelectedSummaries {
             spec,
             input_spec,

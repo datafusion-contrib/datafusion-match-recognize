@@ -23,8 +23,11 @@ use datafusion::arrow::compute::take as arrow_take;
 use datafusion::common::{
     Result, ScalarValue, arrow_datafusion_err, exec_datafusion_err,
 };
+use datafusion_hash_grouped_order::gather::interleave_compact;
 
-use crate::execution::storage::{contains_run_end_encoded, retype_gather_data};
+use crate::execution::storage::{
+    canonical_interleave_type, contains_run_end_encoded, retype_gather_data,
+};
 
 use crate::functions::navigation_common::nullable_navigation_data_type;
 pub(super) use datafusion_hash_grouped_order::gather::contains_dictionary;
@@ -52,6 +55,24 @@ pub(super) fn get_classifier_mask(values: &[ArrayRef]) -> Result<&BooleanArray> 
         })
 }
 
+fn align_default_run_end_type(
+    array: ArrayRef,
+    target_type: &datafusion::arrow::datatypes::DataType,
+) -> Result<ArrayRef> {
+    if contains_run_end_encoded(target_type)
+        && array.data_type() != target_type
+        && canonical_interleave_type(array.data_type())?
+            == canonical_interleave_type(target_type)?
+    {
+        return Ok(make_array(retype_gather_data(
+            array.to_data(),
+            target_type,
+            false,
+        )?));
+    }
+    Ok(array)
+}
+
 pub(super) fn gather_array_by_indices(
     data_arr: &ArrayRef,
     indices: Vec<Option<usize>>,
@@ -72,26 +93,27 @@ pub(super) fn gather_with_default(
 ) -> Result<ArrayRef> {
     // Handle an empty source and all-missing targets before invoking take.
     if indices.iter().all(Option::is_none) {
-        return nullable_navigation_array(
-            &default_value.to_array_of_size(indices.len())?,
-        );
+        let target_type = nullable_navigation_data_type(data_arr.data_type());
+        let result =
+            nullable_navigation_array(&default_value.to_array_of_size(indices.len())?)?;
+        return align_default_run_end_type(result, &target_type);
     }
     if default_value.is_null() || indices.iter().all(Option::is_some) {
         return gather_array_by_indices(data_arr, indices);
     }
-    let mask_array =
-        BooleanArray::from_iter(indices.iter().map(|idx| Some(idx.is_none())));
-    // Missing targets are overwritten by zip. At least one real target exists,
-    // so the source cannot be empty and row zero is a valid dummy.
-    let indices = indices
+    let data_arr = nullable_navigation_array(data_arr)?;
+    let default_one = align_default_run_end_type(
+        nullable_navigation_array(&default_value.to_array_of_size(1)?)?,
+        data_arr.data_type(),
+    )?;
+    let pairs: Vec<(usize, usize)> = indices
         .into_iter()
-        .map(|idx| Some(idx.unwrap_or(0)))
+        .map(|idx| match idx {
+            Some(row) => (0, row),
+            None => (1, 0),
+        })
         .collect();
-    let gathered = gather_array_by_indices(data_arr, indices)?;
-    let default_arr =
-        nullable_navigation_array(&default_value.to_array_of_size(gathered.len())?)?;
-    datafusion::arrow::compute::kernels::zip::zip(&mask_array, &default_arr, &gathered)
-        .map_err(|e| arrow_datafusion_err!(e))
+    interleave_compact(&[data_arr.as_ref(), default_one.as_ref()], &pairs)
 }
 
 #[cfg(test)]
@@ -288,5 +310,94 @@ mod tests {
             .downcast_ref::<Int32Array>()
             .unwrap();
         assert_eq!(values.value(0), 20);
+    }
+
+    #[test]
+    fn gather_with_default_preserves_custom_nested_ree_across_interleave_and_dict_overflow()
+    -> datafusion::common::Result<()> {
+        use datafusion::arrow::array::{
+            DictionaryArray, Int8Array, Int32Array, ListArray, RunArray, StringArray,
+        };
+        use datafusion::arrow::buffer::OffsetBuffer;
+        use datafusion::arrow::datatypes::{Int8Type, Int32Type};
+
+        // 1. Struct<d: Dictionary<Int8, Utf8> (128 values), r: custom REE> with non-null
+        // default that adds a 129th dictionary entry (previously triggered Arrow zip's
+        // dictionary-overflow fallback to interleave and failed on custom REE field names).
+        let dict_values = Arc::new(StringArray::from_iter_values(
+            (0..128).map(|i| format!("v{i}")),
+        ));
+        let dict_keys = Int8Array::from(vec![0_i8, 1_i8]);
+        let dict_arr: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
+            dict_keys,
+            dict_values,
+        )?);
+        let ree_arr = custom_run_array(false);
+        let struct_fields: datafusion::arrow::datatypes::Fields = vec![
+            Arc::new(Field::new("d", dict_arr.data_type().clone(), true)),
+            Arc::new(Field::new("r", ree_arr.data_type().clone(), true)),
+        ]
+        .into();
+        let data: ArrayRef = Arc::new(StructArray::try_new(
+            struct_fields.clone(),
+            vec![Arc::clone(&dict_arr), Arc::clone(&ree_arr)],
+            None,
+        )?);
+        let default_dict: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![0_i8]),
+            Arc::new(StringArray::from(vec!["fallback"])),
+        )?);
+        let default_ree = custom_run_array(true).slice(0, 1);
+        let default_struct = StructArray::try_new(
+            vec![
+                Arc::new(Field::new("d", default_dict.data_type().clone(), true)),
+                Arc::new(Field::new("r", default_ree.data_type().clone(), true)),
+            ]
+            .into(),
+            vec![default_dict, default_ree],
+            None,
+        )?;
+        let default_scalar = ScalarValue::Struct(Arc::new(default_struct));
+        let gathered = gather_with_default(&data, vec![None, Some(1)], &default_scalar)?;
+        let expected_type =
+            crate::functions::navigation_common::nullable_navigation_data_type(
+                data.data_type(),
+            );
+        assert_eq!(gathered.data_type(), &expected_type);
+        assert_eq!(gathered.len(), 2);
+
+        // 2. List<custom REE> over 1024 alternating rows (previously triggered Arrow zip's
+        // `should_use_interleave` path and panicked inside GenericListArray::new).
+        let list_item = Arc::new(Field::new("item", ree_arr.data_type().clone(), true));
+        let list_data: ArrayRef = Arc::new(ListArray::try_new(
+            Arc::clone(&list_item),
+            OffsetBuffer::new(vec![0_i32, 1, 2].into()),
+            Arc::clone(&ree_arr),
+            None,
+        )?);
+        let default_run: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1]),
+            &Int32Array::from(vec![Some(99)]),
+        )?);
+        let default_list = ListArray::try_new(
+            Arc::new(Field::new("item", default_run.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 1].into()),
+            default_run,
+            None,
+        )?;
+        let default_list_scalar = ScalarValue::List(Arc::new(default_list));
+        let alternating: Vec<Option<usize>> = (0..1024)
+            .map(|i| if i % 2 == 0 { Some(i % 2) } else { None })
+            .collect();
+        let gathered_list =
+            gather_with_default(&list_data, alternating, &default_list_scalar)?;
+        assert_eq!(
+            gathered_list.data_type(),
+            &crate::functions::navigation_common::nullable_navigation_data_type(
+                list_data.data_type()
+            )
+        );
+        assert_eq!(gathered_list.len(), 1024);
+        Ok(())
     }
 }

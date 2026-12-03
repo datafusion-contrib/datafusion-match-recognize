@@ -12,8 +12,8 @@
 # under the License.
 
 # CASE_ID: EXS-VME-009
-# VM PREV treats a NULL offset as 1 and does not confuse the default value with the offset.
-query IIII
+# VM PREV rejects a NULL offset and preserves explicit offset + default semantics.
+query error PREV offset must be a non-null, non-negative integer literal
 WITH src(part, ord, phase, score) AS (
     VALUES
         (1, 1, 'A', 10),
@@ -41,6 +41,39 @@ MATCH_RECOGNIZE (
     DEFINE
         A AS phase = 'A',
         B AS phase = 'B' AND PREV(A.score, NULL, 2) = 20
+)
+ORDER BY match_no;
+
+# CASE_ID: EXS-VME-009-EXPLICIT
+# VM PREV preserves explicit offset + default semantics.
+query IIII
+WITH src(part, ord, phase, score) AS (
+    VALUES
+        (1, 1, 'A', 10),
+        (1, 2, 'A', 20),
+        (1, 3, 'A', 30),
+        (1, 4, 'B', 40),
+        (1, 5, 'A', 5),
+        (1, 6, 'B', 50)
+)
+SELECT
+    part,
+    match_no,
+    start_ord,
+    b_ord
+FROM src
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS b_ord
+    ONE ROW PER MATCH
+    PATTERN (A+ B)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B' AND PREV(A.score, 1, 2) = 20
 )
 ORDER BY match_no;
 ----

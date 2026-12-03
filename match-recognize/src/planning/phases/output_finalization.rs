@@ -118,7 +118,8 @@ pub(crate) fn finalize_output_with_navigation_offsets(
         }
     };
 
-    // Group with prepared key columns, then restore the original public names.
+    // Group with prepared key columns, then restore the original public names
+    // without leaking the input table qualifier onto the anonymous output table.
     // ALL ROWS derives visible input-column order from the original expressions.
     let partition_outputs = if matches!(rows_per_match, RowsPerMatch::OneRow) {
         logical_partition_by
@@ -126,10 +127,21 @@ pub(crate) fn finalize_output_with_navigation_offsets(
             .zip(source_partition_by)
             .map(|(output, source)| {
                 let (relation, name) = source.qualified_name();
-                if output.qualified_name() == (relation.clone(), name.clone()) {
+                let target_relation = if relation.is_some()
+                    && source_partition_by
+                        .iter()
+                        .filter(|other| other.qualified_name().1 == name)
+                        .count()
+                        == 1
+                {
+                    None
+                } else {
+                    relation
+                };
+                if output.qualified_name() == (target_relation.clone(), name.clone()) {
                     output
                 } else {
-                    output.alias_qualified(relation, name)
+                    output.alias_qualified(target_relation, name)
                 }
             })
             .collect::<Vec<_>>()
@@ -140,6 +152,7 @@ pub(crate) fn finalize_output_with_navigation_offsets(
     // Select and order the user-visible columns.
     let projection_exprs = rows_projection_expr(
         rows_per_match,
+        &plan,
         table_schema,
         &partition_outputs,
         source_order_by,

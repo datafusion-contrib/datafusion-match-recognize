@@ -18,7 +18,7 @@
 use super::*;
 
 fn check(pattern: &Pattern, rows: &[&str]) {
-    let expected = all_matches_with_policy(pattern, rows, EndPolicy::PartitionEnd);
+    let expected = all_matches(pattern, rows);
     for route in [Route::General, Route::Automatic] {
         for cuts in [vec![rows.len()], (1..=rows.len()).collect()] {
             if cuts.is_empty() {

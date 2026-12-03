@@ -27,7 +27,7 @@ use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use crate::config::MatchRecognizeConfig;
 use crate::core::{EmptyMatchesMode, RowsPerMatch};
 use crate::execution::common::scheduling::SliceControl;
-use crate::execution::matching::{ExecutableMatchProgram, OutputPartitionBindings};
+use crate::execution::matching::ExecutableMatchProgram;
 use crate::execution::metrics::PatternMetrics;
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::stateful_stream::match_aware_stream;
@@ -38,7 +38,6 @@ use datafusion::physical_expr::expressions::Column;
 pub(crate) struct ExecutePatternInput {
     pub(crate) input: MatchInput,
     pub(crate) program: Arc<ExecutableMatchProgram>,
-    pub(crate) output_bindings: OutputPartitionBindings,
     pub(crate) partition_by_sort_keys: Vec<PhysicalSortExpr>,
     pub(crate) retention: PartitionRetention,
     /// Number of leading rows in each physical halo partition that own

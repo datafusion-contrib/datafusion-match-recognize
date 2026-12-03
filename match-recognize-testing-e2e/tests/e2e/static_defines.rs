@@ -403,7 +403,7 @@ WHERE mn IS NOT NULL GROUP BY mn ORDER BY mn"
 }
 
 #[tokio::test]
-async fn shared_static_starts_keep_unmatched_prefix_and_one_terminal_empty_per_partition()
+async fn shared_static_starts_keep_unmatched_prefix_without_terminal_empty_match()
 -> TestResult<()> {
     let sql = "WITH input(p, seq, kind) AS (VALUES
  (1, 1, 'C'), (1, 2, 'A'), (1, 3, 'A'), (1, 4, 'B'), (1, 5, 'B'),
@@ -428,11 +428,9 @@ ORDER BY p, seq NULLS LAST, mn";
                 "1 3 A 1",
                 "1 4 B 1",
                 "1 5 B 1",
-                "1 NULL NULL 2",
                 "2 1 NULL NULL",
                 "2 2 A 1",
                 "2 3 B 1",
-                "2 NULL NULL 2",
             ],
             "batch={batch_size}"
         );
@@ -588,7 +586,7 @@ async fn compact_selected_output_matches_general_for_counts_metadata_and_symbol_
         (
             "zero-field count",
             "SELECT count(*) FROM input MATCH_RECOGNIZE (
- ORDER BY seq ONE ROW PER MATCH PATTERN (A B+ A)",
+ ORDER BY seq MEASURES 1 AS unused ONE ROW PER MATCH PATTERN (A B+ A)",
             vec!["2"],
         ),
         (
@@ -1004,7 +1002,11 @@ async fn null_typed_define_predicates_reject_rows_and_preserve_errors() -> TestR
             "A | B",
             "A AS CASE WHEN id > 0 THEN NULL END, B AS id = 2",
         ),
-        ("static PREV(NULL)", "A | B", "A AS PREV(NULL), B AS id = 2"),
+        (
+            "static PREV(NULL CASE)",
+            "A | B",
+            "A AS PREV(CASE WHEN id > 0 THEN NULL END), B AS id = 2",
+        ),
         (
             "static PREV(null_col)",
             "A | B",
@@ -1113,8 +1115,8 @@ async fn deferred_metadata_navigation_and_typed_null_next_defaults_execute_clean
             [].as_slice(),
         ),
         (
-            "NEXT(CAST(MATCH_NUMBER() AS BIGINT), 1, 0) > 0",
-            "kind = 'B' AND NEXT(CAST(MATCH_NUMBER() AS BIGINT), 1, 0) > 0",
+            "NEXT(CASE WHEN seq > 0 THEN CAST(MATCH_NUMBER() AS BIGINT) END, 1, 0) > 0",
+            "kind = 'B' AND NEXT(CASE WHEN seq > 0 THEN CAST(MATCH_NUMBER() AS BIGINT) END, 1, 0) > 0",
             ["1 2"].as_slice(),
         ),
     ] {
@@ -1288,10 +1290,18 @@ async fn static_navigation_typed_null_defaults_and_coerced_fallible_values()
     for function in ["PREV", "NEXT"] {
         let sql = format!("{source} SELECT seq FROM t MATCH_RECOGNIZE (
             ORDER BY seq ALL ROWS PER MATCH PATTERN (B)
-            DEFINE B AS COALESCE({function}(NULL, 1, CAST(NULL AS BOOLEAN)), TRUE)) ORDER BY seq");
+            DEFINE B AS COALESCE({function}(CASE WHEN seq > 0 THEN NULL END, 1, CAST(NULL AS BOOLEAN)), TRUE)) ORDER BY seq");
         assert_eq!(
             run_query_lines(&ctx, &sql, "NULL value Boolean refinement").await?,
             ["1", "2"]
+        );
+        let invalid_nav = format!("{source} SELECT seq FROM t MATCH_RECOGNIZE (
+            ORDER BY seq ALL ROWS PER MATCH PATTERN (B)
+            DEFINE B AS COALESCE({function}(NULL, 1, CAST(NULL AS BOOLEAN)), TRUE)) ORDER BY seq");
+        assert!(
+            run_query_lines(&ctx, &invalid_nav, "constant navigation rejected")
+                .await
+                .is_err()
         );
         let sql = format!(
             "{source} SELECT seq FROM t MATCH_RECOGNIZE (

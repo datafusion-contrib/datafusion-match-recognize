@@ -348,6 +348,7 @@ SELECT COUNT(*)
 FROM input
 MATCH_RECOGNIZE (
     ORDER BY pos
+    MEASURES 1 AS unused
     PATTERN (A{200000} (^))
     DEFINE A AS TRUE
 );

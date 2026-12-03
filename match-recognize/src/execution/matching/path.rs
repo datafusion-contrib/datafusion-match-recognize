@@ -606,7 +606,6 @@ mod tests {
 }
 
 enum SelectedStepCursor {
-    Empty(PathStep),
     Arena(ArenaPathCursor),
     Compact(CompactPathCursor),
     Lane(LanePathPosition),
@@ -637,10 +636,6 @@ impl SelectedSteps {
             filled: 0,
             complete: false,
         }
-    }
-
-    pub(crate) fn empty(step: PathStep) -> Self {
-        Self::new(SelectedStepCursor::Empty(step), 1)
     }
 
     pub(crate) fn arena(nodes: &[PathNode], tip: PathNodeIndex) -> Result<Self> {
@@ -687,7 +682,6 @@ impl SelectedSteps {
         arena: &[PathNode],
     ) -> Result<Option<AbsoluteRow>> {
         let step = match &self.cursor {
-            SelectedStepCursor::Empty(step) => *step,
             SelectedStepCursor::Arena(cursor) if cursor.len == 1 => {
                 checked_path_node(arena, cursor.current.expect("unconsumed path"))?.step
             }
@@ -746,7 +740,6 @@ impl SelectedSteps {
         let mut work = CoarseWorkBatch::new(completed);
         while self.filled < end {
             let step = match &mut self.cursor {
-                SelectedStepCursor::Empty(step) => Some(*step),
                 SelectedStepCursor::Arena(cursor) => cursor.try_next(source.arena)?,
                 SelectedStepCursor::Compact(cursor) => match source.shape {
                     Some(PathRepresentation::CompactSingle(symbol)) => {

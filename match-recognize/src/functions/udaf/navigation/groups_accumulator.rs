@@ -28,7 +28,9 @@ use datafusion::common::utils::memory::RecordBatchMemoryTracker;
 use datafusion::common::utils::offset_span;
 use datafusion::common::{DataFusionError, HashMap, Result, ScalarValue};
 use datafusion::logical_expr::groups_accumulator::{EmitTo, GroupsAccumulator};
-use datafusion_hash_grouped_order::gather::interleave_compact_with_memory;
+use datafusion_hash_grouped_order::gather::{
+    compact_byte_view_array, interleave_compact_with_memory,
+};
 
 use crate::functions::navigation_common::{
     LogicalAnchor, NavigationKind, resolve_navigation_default,
@@ -215,7 +217,11 @@ impl NavigationGroupsAccumulator {
             .expect("navigation row reference points to a live batch")
     }
 
-    fn retain_batch(&mut self, batch: RetainedNavigationBatch) -> Result<u32> {
+    fn retain_batch(&mut self, mut batch: RetainedNavigationBatch) -> Result<u32> {
+        batch.value = compact_byte_view_array(batch.value);
+        for ordering in &mut batch.orderings {
+            *ordering = compact_byte_view_array(Arc::clone(ordering));
+        }
         let batch_idx = match self.free_batch_indices.pop() {
             Some(index) => index,
             None => {

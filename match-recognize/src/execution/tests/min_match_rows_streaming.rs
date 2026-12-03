@@ -27,8 +27,7 @@ use crate::core::{
 use crate::execution::common::scheduling::SliceControl;
 use crate::execution::matching::build_test_executable;
 use crate::execution::matching::{
-    ExecutableMatchProgram, OutputPartitionBindings, PatternMatcher,
-    ResolvedAfterMatchSkip,
+    ExecutableMatchProgram, PatternMatcher, ResolvedAfterMatchSkip,
 };
 use crate::execution::metrics::PatternMetrics;
 use crate::execution::storage::buffer::PartitionedBuffer;
@@ -286,11 +285,6 @@ fn open_candidate_emits_before_eof_when_min_match_rows_exceeds_flush_threshold()
             sort_keys.clone(),
             FLUSH_THRESHOLD,
         );
-        let bindings = OutputPartitionBindings::try_new(
-            &schema,
-            program.output_plan(),
-            sort_keys.iter().map(|key| Arc::clone(&key.expr)),
-        )?;
         let memory = MemoryConsumer::new("grouped-streaming-regression")
             .register(&task_context.runtime_env().memory_pool);
         let slice = SliceControl::default();
@@ -302,7 +296,6 @@ fn open_candidate_emits_before_eof_when_min_match_rows_exceeds_flush_threshold()
             task_context,
             0,
             metrics.clone(),
-            bindings,
             FLUSH_THRESHOLD,
             slice.clone(),
             1,

@@ -22,8 +22,8 @@ pub mod buffer;
 pub mod collection;
 pub mod history_buffer;
 mod output;
-pub(crate) use output::{
-    PendingOutput, canonical_interleave_type, contains_run_end_encoded,
-    retype_gather_data,
+pub(crate) use datafusion_hash_grouped_order::gather::{
+    canonical_interleave_type, contains_run_end_encoded, retype_gather_data,
 };
+pub(crate) use output::PendingOutput;
 mod row_presence;

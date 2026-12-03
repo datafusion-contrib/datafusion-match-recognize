@@ -63,7 +63,6 @@ FROM selected_partition MATCH_RECOGNIZE (
 ORDER BY mn;
 ----
 3 1 2 3 3 true true 3 3 ALPHA ALPHA ALPHA alpha
-3 2 0 NULL NULL NULL NULL NULL NULL NULL NULL NULL NULL
 
 statement ok
 DROP TABLE partition_reduction_events;

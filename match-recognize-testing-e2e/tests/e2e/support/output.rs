@@ -268,7 +268,6 @@ ORDER BY part, match_no, seq_no, ord",
             "1 7 L NULL 7 1",
             "1 8 H HIGH 8 1",
             "1 9 H HIGH 8 2",
-            "1 NULL NULL NULL 9 1",
             "2 1 L NULL 1 1",
             "2 2 M NULL 2 1",
             "2 3 L NULL 3 1",
@@ -276,7 +275,6 @@ ORDER BY part, match_no, seq_no, ord",
             "2 5 H HIGH 5 1",
             "2 6 L NULL 6 1",
             "2 7 H HIGH 7 1",
-            "2 NULL NULL NULL 8 1",
         ],
     },
     OutputCase {
@@ -376,7 +374,7 @@ ORDER BY part, match_no, seq_no",
 
 pub(crate) const SKIP_CASES: &[OutputCase] = &[
     OutputCase {
-        name: "skip_to_next_virtual_end_empty_match_once",
+        name: "skip_to_next_end_anchored_false_emits_no_rows",
         query: "
 SELECT part, match_no, a_rows
 FROM output_confidence_values
@@ -392,7 +390,7 @@ MATCH_RECOGNIZE (
     DEFINE A AS false
 )
 ORDER BY part, match_no",
-        expected_rows: &["1 1 0", "2 1 0"],
+        expected_rows: &[],
     },
     OutputCase {
         name: "skip_past_last_one_row",

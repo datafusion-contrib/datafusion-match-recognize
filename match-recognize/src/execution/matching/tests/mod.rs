@@ -246,25 +246,6 @@ fn assert_match_rows(
     }
 }
 
-fn assert_single_empty_match_metadata(out: &RecordBatch) {
-    assert_eq!(out.num_rows(), 1);
-
-    let ids = output_array::<UInt32Array>(out, "id");
-    assert!(ids.is_null(0));
-
-    let classifiers =
-        output_array::<StringArray>(out, MatchMetadataColumn::Classifier.as_ref());
-    assert!(classifiers.is_null(0));
-    assert_eq!(
-        i64_values(out, MatchMetadataColumn::MatchNumber.as_ref()),
-        vec![1]
-    );
-    assert_eq!(
-        i64_values(out, MatchMetadataColumn::MatchSequenceNumber.as_ref()),
-        vec![1]
-    );
-}
-
 fn matcher_for_pattern(
     batch: &RecordBatch,
     pattern: Pattern,

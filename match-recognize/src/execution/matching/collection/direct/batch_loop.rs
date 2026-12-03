@@ -111,11 +111,6 @@ fn publish_direct_winner(
     if !accumulator.can_append_direct_winner() {
         return Ok(DirectPublish::Handoff);
     }
-    if accumulator.direct_winner_needs_flush(selected) {
-        // Resumable output fills the current batch before continuing this
-        // winner. Flushing here would underfill every batch of small matches.
-        return Ok(DirectPublish::Handoff);
-    }
     let after_match_skip = matcher.program.after_match_skip();
     if !selected.can_skip_atomically(after_match_skip)? {
         return Ok(DirectPublish::Handoff);

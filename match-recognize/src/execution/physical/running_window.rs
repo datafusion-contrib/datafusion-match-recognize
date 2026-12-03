@@ -55,8 +55,6 @@ use futures::StreamExt;
 use crate::functions::navigation_common::LogicalAnchor;
 
 mod admission;
-#[cfg(test)]
-pub(super) use admission::wrap;
 pub(crate) use admission::{MatchWindow, plan, wrap_cow};
 
 /// Maximum physical shift or logical `LAST` offset admitted to streaming windows.
@@ -106,9 +104,12 @@ pub(crate) struct StreamingMatchWindowExec {
 }
 
 impl StreamingMatchWindowExec {
+    #[cfg(test)]
     pub(crate) fn input(&self) -> &Arc<dyn ExecutionPlan> {
         &self.input
     }
+
+    #[cfg(test)]
     pub(crate) fn window_expr(&self) -> &[Arc<dyn WindowExpr>] {
         &self.exprs
     }

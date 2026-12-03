@@ -41,15 +41,6 @@ impl ClassifierDemand {
             (Self::All, _) => Self::All,
         }
     }
-
-    pub(crate) fn with_runs(self) -> Self {
-        match self {
-            Self::Symbols(0) | Self::All => Self::All,
-            Self::Symbols(mask) | Self::AllWithCaptures(mask) => {
-                Self::AllWithCaptures(mask)
-            }
-        }
-    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -375,18 +366,9 @@ mod tests {
             ClassifierDemand::All
         );
         assert_eq!(
-            ClassifierDemand::Symbols(0).with_runs(),
-            ClassifierDemand::All
-        );
-        assert_eq!(
-            ClassifierDemand::Symbols(1 | (1 << 2)).with_runs(),
-            ClassifierDemand::AllWithCaptures(1 | (1 << 2))
-        );
-        assert_eq!(
             ClassifierDemand::AllWithCaptures(1)
                 .with_symbol(symbol(2))
-                .with_symbol(symbol(65))
-                .with_runs(),
+                .with_symbol(symbol(65)),
             ClassifierDemand::AllWithCaptures(1 | (1 << 1))
         );
         let pool: Arc<dyn MemoryPool> =

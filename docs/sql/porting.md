@@ -121,14 +121,11 @@ empty matches when the source query can produce them. Record intentional
 differences beside the application query so later changes do not mistake them
 for equivalent translations.
 
-Trino 484 does not select empty matches after the final input row. This matcher
-considers that position once per nonempty partition, including after a
-non-empty match and for nullable patterns without `$`. For example, `A* $`
-with A always false returns one empty match with `ONE ROW PER MATCH` or
-`SHOW EMPTY MATCHES`; Trino 484 returns no rows. With unanchored `A*`, both
-engines select empty matches at physical input rows, and this matcher selects
-one more at the end. Trino's
+Like Trino 484, DuckDB, and Oracle, this matcher starts match attempts only at
+physical input rows and does not select a terminal empty match after the final
+input row. For example, `A* $` with `A` always false returns no rows under
+`ONE ROW PER MATCH` or `SHOW EMPTY MATCHES`, and unanchored `A*` emits empty
+matches only at physical input rows. See Trino's
 [empty-match documentation](https://trino.io/docs/current/sql/match-recognize.html#evaluating-expressions-in-empty-matches-and-unmatched-rows)
-describes matches with physical starting rows. The
-[SQL reference](reference.md#empty-and-unmatched-rows) describes the output
+and the [SQL reference](reference.md#empty-and-unmatched-rows) for output
 values and empty-input behavior.

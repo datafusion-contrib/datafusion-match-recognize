@@ -45,7 +45,7 @@ pub fn try_absorb_synthetic_row_filter(
     filter: &FilterExec,
 ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let Some(matcher) = filter.input().downcast_ref::<MatchRecognizePatternExec>() else {
-        return try_absorb_through_match_windows(filter);
+        return Ok(None);
     };
     let program = matcher.program();
     let output = program.output_plan();
@@ -62,11 +62,9 @@ pub fn try_absorb_synthetic_row_filter(
 
     let schema = matcher.schema();
     let input = matcher.bound.layout.input.schema();
-    let visible = matcher.bound.layout.output_bindings.visible();
     let passthrough = program.output_spec().passthrough_input_indices();
     let metadata = program.output_spec().metadata_columns();
     let mut mode = original.clone();
-    let mut suppress_terminal = false;
     // Return whether IS NOT NULL itself becomes redundant on surviving rows.
     let mut reject_null = |expr: &Arc<dyn PhysicalExpr>| {
         let Some(col) = expr.downcast_ref::<Column>() else {
@@ -74,10 +72,6 @@ pub fn try_absorb_synthetic_row_filter(
         };
         let slot = col.index();
         if let Some(&source) = passthrough.get(slot) {
-            if visible.retains(slot) {
-                return false;
-            }
-            suppress_terminal = true;
             let field = input.field(source);
             return !field.is_nullable()
                 && !can_have_nulls_outside_bitmap(field.data_type());
@@ -90,7 +84,6 @@ pub fn try_absorb_synthetic_row_filter(
             }
             Some(MatchMetadataColumn::Classifier) => {
                 mode = EmptyMatchesMode::Omit;
-                suppress_terminal = true;
             }
             _ => return false,
         }
@@ -124,10 +117,8 @@ pub fn try_absorb_synthetic_row_filter(
         }
         residual.push(Arc::clone(expr));
     }
-    suppress_terminal &= program.compiled_automaton().min_match_rows() == 0
-        && output.stream().emits_terminal_empty_match();
-    let input: Arc<dyn ExecutionPlan> = if mode != *original || suppress_terminal {
-        Arc::new(matcher.with_synthetic_row_filter(mode, suppress_terminal)?)
+    let input: Arc<dyn ExecutionPlan> = if mode != *original {
+        Arc::new(matcher.with_synthetic_row_filter(mode)?)
     } else if residual.len() < conjuncts.len() {
         Arc::clone(filter.input())
     } else {
@@ -171,193 +162,12 @@ fn replace_absorbed_filter(
     Ok(plan)
 }
 
-/// Only remove the isolated terminal partition. Filter and key columns pass
-/// through infallible projections, and windows group by the matcher keys and match
-/// number. Other synthetic-row rewrites cannot cross these windows.
-fn try_absorb_through_match_windows(
-    filter: &FilterExec,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    use crate::execution::physical::running_window::StreamingMatchWindowExec;
-    use datafusion::physical_expr::window::PlainAggregateWindowExpr;
-    let Some(check) = filter.predicate().downcast_ref::<IsNotNullExpr>() else {
-        return Ok(None);
-    };
-    let Some(column) = check.arg().downcast_ref::<Column>() else {
-        return Ok(None);
-    };
-    let mut slot = column.index();
-    let mut current = filter.input();
-    let mut chain = Vec::new();
-    let mut window_keys: Vec<Vec<usize>> = Vec::new();
-    loop {
-        if let Some(projection) = current.downcast_ref::<ProjectionExec>() {
-            // Removing even one row must not hide a projection error or call.
-            if !projection
-                .expr()
-                .iter()
-                .all(|e| infallible_projection(&e.expr, &projection.input().schema()))
-            {
-                return Ok(None);
-            }
-            let map = |i: usize| {
-                projection
-                    .expr()
-                    .get(i)
-                    .and_then(|e| e.expr.downcast_ref::<Column>())
-                    .map(Column::index)
-            };
-            let Some(mapped) = map(slot) else {
-                return Ok(None);
-            };
-            slot = mapped;
-            for keys in &mut window_keys {
-                for key in keys {
-                    let Some(mapped) = map(*key) else {
-                        return Ok(None);
-                    };
-                    *key = mapped;
-                }
-            }
-            chain.push(current.clone());
-            current = projection.input();
-        } else {
-            // Streaming admission binds known built-ins, infallible masks and
-            // column ordering. General windows are a barrier: expressions()
-            // omits FILTER, ordering and the function's own errors/volatility.
-            // SUM/AVG may overflow over a match, but the removed partition has
-            // just one row: NULL stays NULL, and a valid non-null value fits the
-            // admitted output type (decimal AVG admission bounds its precision;
-            // negative scales are excluded below).
-            let Some(window) = current.downcast_ref::<StreamingMatchWindowExec>() else {
-                break;
-            };
-            let input = window.input();
-            let exprs = window.window_expr();
-            let width = input.schema().fields().len();
-            if slot >= width || window_keys.iter().flatten().any(|&i| i >= width) {
-                return Ok(None);
-            }
-            for expr in exprs {
-                // DecimalAverager uses powers of ten for scale conversion.
-                // Its unsigned exponents do not cover negative input scales,
-                // even for a singleton; keep that evaluation in place.
-                if let Some(aggregate) =
-                    expr.as_any().downcast_ref::<PlainAggregateWindowExpr>()
-                    && aggregate.get_aggregate_expr().fun()
-                        == datafusion::functions_aggregate::average::avg_udaf().as_ref()
-                    && expr.expressions().iter().any(|arg| {
-                        matches!(arg.data_type(&input.schema()),
-                            Ok(DataType::Decimal128(_, scale)) if scale < 0)
-                    })
-                {
-                    return Ok(None);
-                }
-                if !expr
-                    .expressions()
-                    .iter()
-                    .all(|e| infallible_projection(e, &input.schema()))
-                {
-                    return Ok(None);
-                }
-                let Some(keys) = expr
-                    .partition_by()
-                    .iter()
-                    .map(|e| e.downcast_ref::<Column>().map(Column::index))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return Ok(None);
-                };
-                window_keys.push(keys);
-            }
-            chain.push(current.clone());
-            current = input;
-        }
-    }
-    if window_keys.is_empty() {
-        return Ok(None);
-    }
-    let Some(matcher) = current.downcast_ref::<MatchRecognizePatternExec>() else {
-        return Ok(None);
-    };
-    let program = matcher.program();
-    let spec = program.output_spec();
-    let passthrough = spec.passthrough_input_indices();
-    let Some(&source) = passthrough.get(slot) else {
-        return Ok(None);
-    };
-    let input_schema = matcher.bound.layout.input.schema();
-    let field = input_schema.field(source);
-    if field.is_nullable()
-        || can_have_nulls_outside_bitmap(field.data_type())
-        || matcher.bound.layout.output_bindings.visible().retains(slot)
-        || program.compiled_automaton().min_match_rows() != 0
-        || !program.output_plan().stream().emits_terminal_empty_match()
-    {
-        return Ok(None);
-    }
-    let Some(mut required) = matcher
-        .partition_keys()
-        .iter()
-        .map(|e| {
-            let source = e.downcast_ref::<Column>()?.index();
-            passthrough.iter().position(|&i| i == source)
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    let Some(mn) = spec
-        .metadata_columns()
-        .iter()
-        .position(|m| matches!(m, MatchMetadataColumn::MatchNumber))
-    else {
-        return Ok(None);
-    };
-    required.push(passthrough.len() + mn);
-    required.sort_unstable();
-    required.dedup();
-    if window_keys.iter_mut().any(|keys| {
-        keys.sort_unstable();
-        keys.dedup();
-        *keys != required
-    }) {
-        return Ok(None);
-    }
-    let RowsPerMatch::AllRows(mode) = program.rows_per_match() else {
-        return Ok(None);
-    };
-    if !matches!(
-        program.output_plan().finalizer(),
-        ExecutableOutputFinalizer::Rows
-    ) || program
-        .output_plan()
-        .stream()
-        .emits_navigation_buffer_rows()
-        || matcher.candidate_start_core_rows.is_some()
-    {
-        return Ok(None);
-    }
-    // Classifier flags remain valid: only the isolated terminal match is
-    // removed, and every consuming or physical empty match is unchanged.
-    let mut rewritten: Arc<dyn ExecutionPlan> =
-        Arc::new(matcher.with_synthetic_row_filter(mode.clone(), true)?);
-    for parent in chain.into_iter().rev() {
-        rewritten = parent.replace_children(vec![rewritten], datafusion::physical_plan::execution_plan::ReplaceChildrenOptions::new(datafusion::physical_plan::execution_plan::ChildrenPropertiesMode::Recompute))?;
-    }
-    Ok(Some(replace_absorbed_filter(filter, rewritten, vec![])?))
-}
-
 impl MatchRecognizePatternExec {
-    fn with_synthetic_row_filter(
-        &self,
-        mode: EmptyMatchesMode,
-        suppress_terminal: bool,
-    ) -> Result<Self> {
-        let program =
-            Arc::new(self.program().with_synthetic_row_filter(
-                RowsPerMatch::AllRows(mode),
-                suppress_terminal,
-            )?);
+    fn with_synthetic_row_filter(&self, mode: EmptyMatchesMode) -> Result<Self> {
+        let program = Arc::new(
+            self.program()
+                .with_synthetic_row_filter(RowsPerMatch::AllRows(mode))?,
+        );
         let layout = &self.bound.layout;
         let layout = layout.rebuild_with_input(Arc::clone(&layout.input), &program)?;
         let bound = BoundMatchPlan::from_checked_parts(
@@ -372,16 +182,6 @@ impl MatchRecognizePatternExec {
         );
         Ok(Self::new(bound, policy).with_raw_float_groups(self.raw_float_groups))
     }
-}
-
-fn infallible_projection(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
-    expr.exists(|node| {
-        Ok(
-            !node.is::<datafusion::physical_expr::expressions::CaseExpr>()
-                && !infallible_node(node, schema),
-        )
-    })
-    .is_ok_and(|found| !found)
 }
 
 fn strict_comparison(op: &Operator) -> bool {

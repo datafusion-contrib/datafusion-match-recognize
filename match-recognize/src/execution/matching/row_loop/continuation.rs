@@ -77,17 +77,14 @@ pub(crate) struct ScanFrontiers {
 /// plan-global base variant across concurrent execution partitions.
 #[derive(Clone)]
 pub(crate) enum ActiveVariant {
-    Base { min_match_rows: usize },
+    Base,
     Pruned(Arc<ExecutablePatternVariant>),
 }
 
 impl ActiveVariant {
     #[inline]
-    pub(crate) fn base(variant: &ExecutablePatternVariant) -> Self {
-        let automaton = variant.automaton();
-        Self::Base {
-            min_match_rows: automaton.min_match_rows(),
-        }
+    pub(crate) fn base(_variant: &ExecutablePatternVariant) -> Self {
+        Self::Base
     }
 
     #[inline]
@@ -108,22 +105,14 @@ impl ActiveVariant {
         base: &'a Arc<ExecutablePatternVariant>,
     ) -> &'a Arc<ExecutablePatternVariant> {
         match self {
-            Self::Base { .. } => base,
+            Self::Base => base,
             Self::Pruned(variant) => variant,
         }
     }
 
     #[inline]
     pub(crate) const fn is_base(&self) -> bool {
-        matches!(self, Self::Base { .. })
-    }
-
-    #[inline]
-    pub(crate) fn min_match_rows(&self) -> usize {
-        match self {
-            Self::Base { min_match_rows, .. } => *min_match_rows,
-            Self::Pruned(variant) => variant.automaton().min_match_rows(),
-        }
+        matches!(self, Self::Base)
     }
 }
 

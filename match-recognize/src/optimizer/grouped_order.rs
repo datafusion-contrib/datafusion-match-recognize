@@ -25,11 +25,15 @@ use crate::execution::physical::{
 };
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, config::ConfigOptions};
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr::projection::update_expr;
-use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, physical_exprs_equal};
 #[cfg(all(test, feature = "sql"))]
 use datafusion::physical_optimizer::sanity_checker::input_requirements_hold;
+use datafusion::physical_plan::aggregates::{
+    AggregateExec, AggregateMode, GroupClusteringMode,
+};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{
     ChildrenPropertiesMode, ReplaceChildrenOptions, replace_children_if_necessary,
@@ -46,29 +50,35 @@ use datafusion_hash_grouped_order::{GroupEmitOrder, HashGroupedOrderRule};
 
 /// Collapse a redundant `1 -> RoundRobinBatch(N) -> [Filter/Projection]+ ->
 /// Hash/Coalesce -> [SortExec]` round-trip between a 1-partition matcher or
-/// streaming window and an outer `StreamingMatchWindowExec`.
+/// streaming window and an outer `StreamingMatchWindowExec` or ordered
+/// `AggregateExec`.
 ///
 /// Bottom-up `EnforceDistribution` can speculatively fan out a 1-partition
-/// `FilterExec` (e.g., navigation buffer-row stripping) when upstream row
-/// statistics are `Inexact`/`Absent`, forcing the immediately following
-/// `StreamingMatchWindowExec` to re-hash and re-sort what was already grouped
-/// and ordered on 1 partition.
+/// matcher stream when upstream row statistics are `Inexact`/`Absent` or when
+/// `repartition_aggregations` splits a single-partition `ONE ROW PER MATCH`
+/// aggregate, forcing downstream operators to re-hash and re-sort what was
+/// already grouped and ordered on 1 partition.
 pub(super) fn collapse_roundrobin_window_roundtrip(
     plan: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let original = Arc::clone(&plan);
     let transformed = plan.transform_up(|node| {
-        if !node.is::<StreamingMatchWindowExec>() {
-            return Ok(Transformed::no(node));
+        if node.is::<StreamingMatchWindowExec>() {
+            let Some(rebuilt_input) = try_peel_roundtrip(node.children()[0])? else {
+                return Ok(Transformed::no(node));
+            };
+            let rebuilt = node.replace_children(
+                vec![rebuilt_input],
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?;
+            return Ok(Transformed::yes(rebuilt));
         }
-        let Some(rebuilt_input) = try_peel_roundtrip(node.children()[0])? else {
-            return Ok(Transformed::no(node));
-        };
-        let rebuilt = node.replace_children(
-            vec![rebuilt_input],
-            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
-        )?;
-        Ok(Transformed::yes(rebuilt))
+        if let Some(final_agg) = node.downcast_ref::<AggregateExec>()
+            && let Some(rebuilt) = try_collapse_aggregate_roundtrip(final_agg)?
+        {
+            return Ok(Transformed::yes(rebuilt));
+        }
+        Ok(Transformed::no(node))
     })?;
     if transformed.transformed && rewrite_is_valid(&original, &transformed.data) {
         Ok(transformed.data)
@@ -77,13 +87,13 @@ pub(super) fn collapse_roundrobin_window_roundtrip(
     }
 }
 
-fn try_peel_roundtrip(
+fn peel_sort_and_gather(
     input: &Arc<dyn ExecutionPlan>,
-) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-    let after_sort = match input.downcast_ref::<SortExec>() {
-        Some(sort) if sort.fetch().is_none() => sort.input(),
-        Some(_) => return Ok(None),
-        None => input,
+) -> Option<(Option<&SortExec>, &Arc<dyn ExecutionPlan>)> {
+    let (sort, after_sort) = match input.downcast_ref::<SortExec>() {
+        Some(sort) if sort.fetch().is_none() => (Some(sort), sort.input()),
+        Some(_) => return None,
+        None => (None, input),
     };
     let after_gather = if let Some(repart) = after_sort.downcast_ref::<RepartitionExec>()
         && matches!(
@@ -96,11 +106,122 @@ fn try_peel_roundtrip(
     {
         coalesce.input()
     } else {
+        return None;
+    };
+    Some((sort, after_gather))
+}
+
+fn aggr_expr_compatible(
+    partial: &Arc<AggregateFunctionExpr>,
+    final_agg: &Arc<AggregateFunctionExpr>,
+) -> bool {
+    let base_equal = partial.eq(final_agg)
+        || (partial.order_sensitivity().is_beneficial()
+            && final_agg.order_sensitivity().is_beneficial()
+            && matches!(
+                (
+                    Arc::clone(partial).with_beneficial_ordering(false),
+                    Arc::clone(final_agg).with_beneficial_ordering(false),
+                ),
+                (Ok(Some(lhs)), Ok(Some(rhs))) if lhs == rhs
+            ));
+    base_equal
+        && partial.is_distinct() == final_agg.is_distinct()
+        && partial.ignore_nulls() == final_agg.ignore_nulls()
+        && partial.is_reversed() == final_agg.is_reversed()
+        && partial.order_bys() == final_agg.order_bys()
+}
+
+fn partial_final_compatible(partial: &AggregateExec, final_agg: &AggregateExec) -> bool {
+    let partial_group = partial.group_expr();
+    let final_group = final_agg.group_expr();
+    physical_exprs_equal(&partial_group.output_exprs(), &final_group.input_exprs())
+        && partial_group.groups() == final_group.groups()
+        && partial_group.null_expr().len() == final_group.null_expr().len()
+        && partial_group
+            .null_expr()
+            .iter()
+            .zip(final_group.null_expr().iter())
+            .all(|((lhs_expr, lhs_name), (rhs_expr, rhs_name))| {
+                lhs_expr.eq(rhs_expr) && lhs_name == rhs_name
+            })
+        && partial.aggr_expr().len() == final_agg.aggr_expr().len()
+        && partial
+            .aggr_expr()
+            .iter()
+            .zip(final_agg.aggr_expr().iter())
+            .all(|(lhs, rhs)| aggr_expr_compatible(lhs, rhs))
+        && partial.filter_expr().len() == final_agg.filter_expr().len()
+        && partial
+            .filter_expr()
+            .iter()
+            .zip(final_agg.filter_expr().iter())
+            .all(|(lhs, rhs)| match (lhs, rhs) {
+                (Some(l), Some(r)) => l.eq(r),
+                (None, None) => true,
+                _ => false,
+            })
+}
+
+fn try_collapse_aggregate_roundtrip(
+    final_agg: &AggregateExec,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    if !matches!(
+        final_agg.mode(),
+        AggregateMode::Final | AggregateMode::FinalPartitioned
+    ) || final_agg.limit_options().is_some()
+    {
+        return Ok(None);
+    }
+    let Some((_, after_gather)) = peel_sort_and_gather(final_agg.input()) else {
         return Ok(None);
     };
+    let Some(partial) = after_gather.downcast_ref::<AggregateExec>() else {
+        return Ok(None);
+    };
+    if partial.mode() != &AggregateMode::Partial
+        || partial.limit_options().is_some()
+        || !partial_final_compatible(partial, final_agg)
+    {
+        return Ok(None);
+    }
+    let Some(rebuilt_input) = try_peel_roundrobin_prefix(partial.input(), false)? else {
+        return Ok(None);
+    };
+    let input_schema = rebuilt_input.schema();
+    let single = AggregateExec::try_new(
+        AggregateMode::Single,
+        partial.group_expr().clone(),
+        partial.aggr_expr().to_vec(),
+        partial.filter_expr().to_vec(),
+        rebuilt_input,
+        input_schema,
+    )?;
+    if single.group_clustering_mode() != &GroupClusteringMode::Full
+        || single.schema() != final_agg.schema()
+    {
+        return Ok(None);
+    }
+    // GroupClusteringMode::Full holds for any direction or null order on the
+    // group keys. Preserve any ordering exposed by `final_agg` so an outer
+    // LIMIT/OFFSET or key-dropping projection never observes reordered groups.
+    if let Some(ordering) = final_agg.properties().output_ordering()
+        && !single
+            .properties()
+            .equivalence_properties()
+            .ordering_satisfy(ordering.clone())?
+    {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(single)))
+}
 
+fn try_peel_roundrobin_prefix(
+    input: &Arc<dyn ExecutionPlan>,
+    require_chain: bool,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
     let mut chain: Vec<Arc<dyn ExecutionPlan>> = Vec::new();
-    let mut cursor = after_gather;
+    let mut cursor = input;
     loop {
         if let Some(proj) = cursor.downcast_ref::<ProjectionExec>() {
             chain.push(Arc::clone(cursor));
@@ -114,7 +235,7 @@ fn try_peel_roundtrip(
             break;
         }
     }
-    if chain.is_empty() {
+    if require_chain && chain.is_empty() {
         return Ok(None);
     }
     let Some(rr) = cursor.downcast_ref::<RepartitionExec>() else {
@@ -137,11 +258,23 @@ fn try_peel_roundtrip(
             ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
         )?;
     }
+    Ok(Some(rebuilt))
+}
+
+fn try_peel_roundtrip(
+    input: &Arc<dyn ExecutionPlan>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    let Some((sort, after_gather)) = peel_sort_and_gather(input) else {
+        return Ok(None);
+    };
+    let Some(rebuilt) = try_peel_roundrobin_prefix(after_gather, true)? else {
+        return Ok(None);
+    };
     // Partition contiguity alone does not preserve the direction/null order
     // observed by a projection or LIMIT above the window. The rebuilt stream
     // has one partition, so it also preserves a non-partition-preserving sort's
     // global ordering contract.
-    if let Some(sort) = input.downcast_ref::<SortExec>()
+    if let Some(sort) = sort
         && !rebuilt
             .equivalence_properties()
             .ordering_satisfy(sort.expr().clone())?

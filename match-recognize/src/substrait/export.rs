@@ -236,10 +236,7 @@ fn validate_prepared_projection(
         {
             let expected = match symbol.predicate().static_expr() {
                 _ if symbol.demanded_expr().is_some() => lit(true),
-                Some(expr) if expr.nullable(child)? => {
-                    Expr::IsTrue(Box::new(expr.clone()))
-                }
-                Some(expr) => expr.clone(),
+                Some(expr) => crate::planning::static_define_predicate_expr(expr, child)?,
                 None => lit(true),
             };
             same_prepared_expression(&actual, &expected, child)?

@@ -76,7 +76,7 @@ async fn static_walkthrough_outputs_and_executed_routes() -> TestResult<()> {
                                 assert!(
                                     analyzed.contains("normalized_pattern=[epsilon]")
                                 );
-                                assert_eq!(metric("matches_emitted"), 3);
+                                assert_eq!(metric("matches_emitted"), 2);
                             }
                             "SUPERSET-FIRST" => {
                                 assert!(analyzed.contains("pattern=[COLD]"))
@@ -364,7 +364,7 @@ async fn sparse_symbol_slice_aggregate_keeps_direct_capture_budget() -> TestResu
 }
 
 #[tokio::test]
-async fn nullable_static_window_filter_omits_only_terminal_empty_matches()
+async fn nullable_static_window_emits_only_physical_rows_on_specialized_route()
 -> TestResult<()> {
     let mut config = MatchRecognizeConfig::default();
     config.diagnostics.disable_parallel_no_partition = true;
@@ -379,8 +379,8 @@ async fn nullable_static_window_filter_omits_only_terminal_empty_matches()
         PARTITION BY p ORDER BY id MEASURES MATCH_NUMBER() AS mn, COUNT(HIGH_DISC.id) AS n
         ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (HIGH_DISC* LOW_TAX?)
         DEFINE HIGH_DISC AS high, LOW_TAX AS low
-    ) WHERE id IS NOT NULL ORDER BY p, id",
-        "nullable window filter",
+    ) ORDER BY p, id",
+        "nullable window",
     )
     .await?;
     assert_eq!(
@@ -388,10 +388,6 @@ async fn nullable_static_window_filter_omits_only_terminal_empty_matches()
         ["1 0 1 0", "1 1 2 1", "1 2 2 2", "1 3 2 2", "2 0 1 0"]
     );
     let text = displayable(plan.as_ref()).indent(true).to_string();
-    assert!(
-        text.contains("synthetic_filter=[omit_terminal_empty]"),
-        "{text}"
-    );
     assert!(!text.contains("FilterExec:"), "{text}");
     assert_eq!(
         matcher_metric(plan.as_ref(), "route.scan.generic"),

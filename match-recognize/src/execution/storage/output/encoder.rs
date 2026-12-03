@@ -39,8 +39,6 @@ use crate::nfa::CompiledAutomaton;
 use crate::planning::logical::MetadataEndpoint;
 use datafusion::common::{DataFusionError, Result, internal_err};
 
-use super::OutputRowRef;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::execution::storage) struct ValidatedEmissionExtent {
     pub(in crate::execution::storage) partition_start: usize,
@@ -134,9 +132,8 @@ pub(in crate::execution::storage) struct PhysicalPathBounds {
 #[derive(Debug, Clone, Copy)]
 pub(in crate::execution::storage) struct ValidatedPathFacts {
     pub(in crate::execution::storage) will_emit_physical_row: bool,
-    pub(in crate::execution::storage) physical_bounds: Option<PhysicalPathBounds>,
-    // Physical steps form a prefix; only virtual end anchors may follow it.
-    pub(in crate::execution::storage) physical_steps: usize,
+    pub(in crate::execution::storage) physical_bounds: PhysicalPathBounds,
+    pub(in crate::execution::storage) path_len: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +265,6 @@ pub(crate) struct SelectedPathValidator<'a> {
     classifier_names: &'a [Option<String>],
     emit_sequence_numbers: bool,
     omit_empty_matches: bool,
-    allows_empty_end: bool,
     physical_end_abs: AbsoluteRow,
     emission_extent: ValidatedEmissionExtent,
     fill_order: SelectedPathFillOrder,
@@ -284,7 +280,6 @@ pub(crate) struct SelectedPathValidator<'a> {
 pub(crate) struct SelectedPathValidation {
     previous_observed_row: Option<AbsoluteRow>,
     observed_steps: usize,
-    physical_steps: usize,
     will_emit_physical_row: bool,
     physical_bounds: Option<PhysicalPathBounds>,
 }
@@ -314,8 +309,6 @@ impl<'a> SelectedPathValidator<'a> {
             classifier_names: automaton.id_to_symbol(),
             emit_sequence_numbers,
             omit_empty_matches: matches!(empty_matches_mode, EmptyMatchesMode::Omit),
-            allows_empty_end: automaton.has_end_anchor()
-                || automaton.min_match_rows() == 0,
             physical_end_abs,
             emission_extent,
             fill_order,
@@ -365,9 +358,6 @@ impl<'a> SelectedPathValidator<'a> {
         self.progress.previous_observed_row = Some(step.row);
 
         let is_empty = step.sym == Sym::Empty;
-        let is_virtual_partition_end = is_empty
-            && self.allows_empty_end
-            && step.row == self.emission_extent.partition_end_abs;
         let is_physical = step.row >= self.emission_extent.partition_start_abs
             && step.row < self.physical_end_abs;
 
@@ -382,13 +372,16 @@ impl<'a> SelectedPathValidator<'a> {
                     self.physical_end_abs
                 );
             }
-        } else if !is_physical && !is_virtual_partition_end {
+        } else if !is_physical {
             return internal_err!(
                 "MATCH_RECOGNIZE selected path has an empty control step at invalid absolute row {}",
                 step.row
             );
         }
 
+        if self.emit_sequence_numbers {
+            checked_sequence_successor(self.progress.observed_steps as i64)?;
+        }
         self.progress.observed_steps =
             self.progress.observed_steps.checked_add(1).ok_or_else(|| {
                 DataFusionError::ResourcesExhausted(
@@ -396,28 +389,22 @@ impl<'a> SelectedPathValidator<'a> {
                         .to_string(),
                 )
             })?;
-        if is_physical {
-            if self.emit_sequence_numbers {
-                checked_sequence_successor(self.progress.physical_steps as i64)?;
+        match &mut self.progress.physical_bounds {
+            Some(bounds) => match self.fill_order {
+                SelectedPathFillOrder::Forward => bounds.last = step.row,
+                SelectedPathFillOrder::Reverse => bounds.first = step.row,
+            },
+            None => {
+                self.progress.physical_bounds = Some(PhysicalPathBounds {
+                    first: step.row,
+                    last: step.row,
+                });
             }
-            self.progress.physical_steps += 1;
-            match &mut self.progress.physical_bounds {
-                Some(bounds) => match self.fill_order {
-                    SelectedPathFillOrder::Forward => bounds.last = step.row,
-                    SelectedPathFillOrder::Reverse => bounds.first = step.row,
-                },
-                None => {
-                    self.progress.physical_bounds = Some(PhysicalPathBounds {
-                        first: step.row,
-                        last: step.row,
-                    });
-                }
-            }
-            if !(self.omit_empty_matches && is_empty) {
-                // A visible empty marker still counts as output. The emission
-                // caller separately excludes empty paths from navigation halos.
-                self.progress.will_emit_physical_row = true;
-            }
+        }
+        if !(self.omit_empty_matches && is_empty) {
+            // A visible empty marker still counts as output. The emission
+            // caller separately excludes empty paths from navigation halos.
+            self.progress.will_emit_physical_row = true;
         }
         #[cfg(test)]
         if let Some(checked_steps) = self.checked_steps {
@@ -494,10 +481,14 @@ impl<'a> SelectedPathValidator<'a> {
                 self.progress.observed_steps
             );
         }
+        let physical_bounds = self
+            .progress
+            .physical_bounds
+            .expect("non-empty observed path records physical bounds");
         Ok(ValidatedPathFacts {
             will_emit_physical_row: self.progress.will_emit_physical_row,
-            physical_bounds: self.progress.physical_bounds,
-            physical_steps: self.progress.physical_steps,
+            physical_bounds,
+            path_len,
         })
     }
 }
@@ -514,7 +505,7 @@ pub(in crate::execution::storage) struct EncodedClassifier<'a> {
 /// reusable batch builder and is never retained as a second row vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::execution::storage) struct EncodedOutputRow<'a> {
-    pub(super) row_ref: OutputRowRef,
+    pub(super) row_ref: AbsoluteRow,
     pub(super) source_floor: usize,
     pub(super) classifier: Option<EncodedClassifier<'a>>,
     pub(super) match_number: i64,
@@ -532,10 +523,10 @@ impl EncodedOutputRow<'_> {
     }
 
     pub(super) const fn reservation_context(self) -> &'static str {
-        match (self.row_ref, self.matched_physical_row) {
-            (OutputRowRef::Virtual | OutputRowRef::VirtualFrom(_), _) => "virtual row",
-            (OutputRowRef::Input(_), Some(_)) => "matched row",
-            (OutputRowRef::Input(_), None) => "physical row",
+        if self.matched_physical_row.is_some() {
+            "matched row"
+        } else {
+            "physical row"
         }
     }
 }
@@ -651,10 +642,6 @@ impl MatchRowsEncoder {
         )
     }
 
-    pub(in crate::execution::storage) fn suppresses_terminal_empty(&self) -> bool {
-        self.stream.suppresses_terminal_empty()
-    }
-
     #[cfg(test)]
     pub(crate) fn selected_path_validator(
         &self,
@@ -719,11 +706,7 @@ impl MatchRowsEncoder {
         match_number: i64,
         include_halo: bool,
     ) -> Result<MatchRowProgress> {
-        let bounds = facts.physical_bounds.ok_or_else(|| {
-            DataFusionError::Internal(
-                "MATCH_RECOGNIZE physical match has no bounds".into(),
-            )
-        })?;
+        let bounds = facts.physical_bounds;
         let first = absolute_row_to_usize(bounds.first, "first matched path row")?;
         let last = absolute_row_to_usize(bounds.last, "last matched path row")?;
         let include_halo = include_halo && self.stream.emits_navigation_buffer_rows();
@@ -751,7 +734,7 @@ impl MatchRowsEncoder {
             },
             previous: previous_start..first,
             path_index: 0,
-            path_end: facts.physical_steps,
+            path_end: facts.path_len,
             sequence_number: 0,
             last_emitted_row: None,
             next: next_start..if include_halo { next_end } else { next_start },
@@ -892,51 +875,33 @@ impl MatchRowsEncoder {
         Ok(())
     }
 
-    /// An empty winner has one representative. At a physical position it keeps
-    /// the input columns; after the partition it keeps only the partition key.
+    /// An empty winner has one representative at its physical starting row.
     pub(in crate::execution::storage) fn empty_row(
         &self,
         match_number: i64,
         position: usize,
         partition: Range<usize>,
     ) -> Result<Option<EncodedOutputRow<'_>>> {
-        if !self.stream.emits_virtual_empty_match()
-            || (position == partition.end && self.suppresses_terminal_empty())
-        {
+        if !self.stream.emits_virtual_empty_match() {
             return Ok(None);
         }
-        let sequence_number = i64::from(self.emit_sequence_numbers);
-        if position < partition.end {
-            return self
-                .matched_row(
-                    absolute_row_from_usize(position, "empty match representative")?,
-                    position,
-                    match_number,
-                    sequence_number,
-                    None,
-                    false,
-                )
-                .map(Some);
+        if position < partition.start || position >= partition.end {
+            return internal_err!(
+                "MATCH_RECOGNIZE empty match position {position} is outside partition {}..{}",
+                partition.start,
+                partition.end
+            );
         }
-        debug_assert_eq!(position, partition.end);
-        let representative_input_row = (partition.start < partition.end)
-            .then(|| {
-                absolute_row_from_usize(
-                    partition.end - 1,
-                    "virtual partition representative",
-                )
-            })
-            .transpose()?;
-        Ok(Some(EncodedOutputRow {
-            row_ref: representative_input_row
-                .map_or(OutputRowRef::Virtual, OutputRowRef::VirtualFrom),
-            source_floor: partition.end.saturating_sub(1).max(partition.start),
-            classifier: None,
+        let sequence_number = i64::from(self.emit_sequence_numbers);
+        self.matched_row(
+            absolute_row_from_usize(position, "empty match representative")?,
+            position,
             match_number,
             sequence_number,
-            excluded: false,
-            matched_physical_row: None,
-        }))
+            None,
+            false,
+        )
+        .map(Some)
     }
 
     fn encode_next_rows<'a>(
@@ -977,7 +942,7 @@ impl MatchRowsEncoder {
         excluded: bool,
     ) -> Result<EncodedOutputRow<'a>> {
         Ok(EncodedOutputRow {
-            row_ref: OutputRowRef::Input(absolute_row),
+            row_ref: absolute_row,
             source_floor,
             classifier: classifier
                 .map(|symbol| self.classifier(symbol))
@@ -996,10 +961,7 @@ impl MatchRowsEncoder {
         sequence_number: i64,
     ) -> Result<EncodedOutputRow<'_>> {
         Ok(EncodedOutputRow {
-            row_ref: OutputRowRef::Input(absolute_row_from_usize(
-                row_idx,
-                "pending output row",
-            )?),
+            row_ref: absolute_row_from_usize(row_idx, "pending output row")?,
             source_floor: row_idx,
             classifier: None,
             match_number,
@@ -1077,7 +1039,7 @@ mod tests {
     fn encoding_chunks_bound_halos_and_non_emitting_path_steps() {
         let encoder = encoder(NavigationOffsets::try_from_raw(300, 300).unwrap(), true);
         let extent = validate_emission_extent(&(0..1200), 0, 1500).unwrap();
-        let mut path = (300..900)
+        let path = (300..900)
             .flat_map(|row| {
                 let step = PathStep {
                     row: AbsoluteRow::new(row),
@@ -1087,11 +1049,6 @@ mod tests {
                 [step, step]
             })
             .collect::<Vec<_>>();
-        path.push(PathStep {
-            row: AbsoluteRow::new(1200),
-            sym: Sym::Empty,
-            excluded: false,
-        });
         for (fill_order, step_limit) in [
             (SelectedPathFillOrder::Forward, 1),
             (SelectedPathFillOrder::Reverse, 256),
@@ -1111,7 +1068,7 @@ mod tests {
                 .finish(
                     path.clone(),
                     AbsoluteRow::new(300),
-                    AbsoluteRow::new(1200),
+                    AbsoluteRow::new(899),
                     AbsoluteRow::new(1200),
                 )
                 .unwrap();
@@ -1157,10 +1114,7 @@ mod tests {
             assert_eq!(visited, 1800, "deduplicated path steps still consume work");
             assert_eq!(rows.len(), 1200);
             for (index, row) in rows.iter().enumerate() {
-                assert_eq!(
-                    row.row_ref,
-                    OutputRowRef::Input(AbsoluteRow::new(index as u64))
-                );
+                assert_eq!(row.row_ref, AbsoluteRow::new(index as u64));
             }
             assert_eq!(rows[0].sequence_number, -300);
             assert_eq!(rows[299].sequence_number, -1);
@@ -1255,9 +1209,9 @@ mod tests {
                 )
                 .unwrap();
         }
-        rows.push(encoder.empty_row(8, 5, 0..5).unwrap().unwrap());
+        rows.push(encoder.empty_row(8, 4, 0..5).unwrap().unwrap());
 
-        let physical = |row| OutputRowRef::Input(AbsoluteRow::new(row));
+        let physical = AbsoluteRow::new;
         let actual: Vec<_> = rows
             .iter()
             .map(|row| {
@@ -1278,18 +1232,13 @@ mod tests {
                 (physical(2), 7, 1, Some("A"), true),
                 (physical(3), 7, i64::MAX - 2, None, false),
                 (physical(4), 7, i64::MAX - 1, None, false),
-                (
-                    OutputRowRef::VirtualFrom(AbsoluteRow::new(4)),
-                    8,
-                    1,
-                    None,
-                    false
-                ),
+                (physical(4), 8, 1, None, false),
             ]
         );
         assert_eq!(rows[2].matched_physical_row, Some(AbsoluteRow::new(2)));
         assert_eq!(rows[5].source_floor, 4);
-        assert_eq!(rows[5].matched_physical_row, None);
+        assert_eq!(rows[5].matched_physical_row, Some(AbsoluteRow::new(4)));
+        assert!(encoder.empty_row(9, 5, 0..5).is_err());
     }
     #[test]
     fn next_sequence_categories_cover_small_and_platform_maximum_offsets() {

@@ -33,6 +33,7 @@ async fn halo_without_match_numbers_preserves_rows_summaries_and_outer_ordering(
                 .await?;
         let source = "FROM unpartitioned_halo_events MATCH_RECOGNIZE (
             ORDER BY ord
+            MEASURES 1 AS unused
             PATTERN (A B) DEFINE A AS ord % 2 = 0, B AS ord % 2 = 1
         )";
         let (rows, plan) = run_query_with_plan(

@@ -631,11 +631,6 @@ fn replacing_children_preserves_program_and_recomputes_or_keeps_actual_propertie
         if matches!(mode, ChildrenPropertiesMode::Keep) {
             assert!(Arc::ptr_eq(exec.properties(), rebuilt.properties()));
         }
-        let visible = rebuilt.bound.layout.output_bindings.visible();
-        assert_eq!(
-            [visible.retains(0), visible.retains(1), visible.retains(2)],
-            [true, true, true]
-        );
     }
     let error = exec
         .replace_children(
@@ -775,7 +770,6 @@ async fn static_runtime_registers_only_shared_metric_catalogue() -> Result<()> {
 #[tokio::test]
 async fn static_compute_timing_excludes_upstream_polls_and_suspension() -> Result<()> {
     use crate::execution::common::scheduling::SliceControl;
-    use crate::execution::matching::OutputPartitionBindings;
     use crate::execution::stream::stateful_stream::match_aware_stream;
     use crate::nfa_executor::ExecutePatternInput;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -826,7 +820,6 @@ async fn static_compute_timing_excludes_upstream_polls_and_suspension() -> Resul
                 RecordBatchStreamAdapter::new(schema, input),
             )),
             program: Arc::clone(exec.program()),
-            output_bindings: OutputPartitionBindings::default(),
             partition_by_sort_keys: vec![],
             retention: PartitionRetention::ThresholdSafe,
             candidate_start_core_rows: None,

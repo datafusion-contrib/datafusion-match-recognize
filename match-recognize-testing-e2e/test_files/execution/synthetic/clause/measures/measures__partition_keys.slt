@@ -95,7 +95,6 @@ MATCH_RECOGNIZE (
  ONE ROW PER MATCH PATTERN(A*) DEFINE A AS true)
 ORDER BY n;
 ----
-NULL NULL 0 0
 p p 3 3
 
 # CASE_ID: EXS-MEASURES-PARTITION-KEY-NONNULL
@@ -119,7 +118,6 @@ SELECT n,absent_n,rows_in_match FROM t MATCH_RECOGNIZE (
  ONE ROW PER MATCH PATTERN(A* B?) DEFINE A AS true,B AS false)
 ORDER BY n;
 ----
-0 0 0
 2 0 2
 
 # CASE_ID: EXS-MEASURES-PARTITION-KEY-FLOAT-FALLBACK
@@ -187,9 +185,7 @@ ORDER BY ABS(p), mn, ord;
 ----
 -0.0 -4.0 1 1
 0.0 4.0 2 1
-0.0 NULL NULL 2
 2.5 -4.0 1 1
-2.5 NULL NULL 2
 
 statement ok
 DROP TABLE partition_measure_events;

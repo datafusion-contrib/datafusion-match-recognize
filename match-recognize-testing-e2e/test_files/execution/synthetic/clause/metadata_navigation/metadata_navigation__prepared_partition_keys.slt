@@ -51,7 +51,6 @@ SELECT "upper(t.sensor)",n FROM t MATCH_RECOGNIZE (
  PATTERN(A*) DEFINE A AS value>0)
 ORDER BY n;
 ----
-A 0
 A 2
 
 # CASE_ID: EXS-META-060

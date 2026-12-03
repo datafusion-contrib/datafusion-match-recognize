@@ -559,7 +559,7 @@ fn low_level_static_tag_rejects_raw_navigation_windows() -> Result<()> {
 
     let patterns = BTreeSet::from(["A".into()]);
     let generated = BTreeSet::new();
-    let analysis = StaticAnalysis::new(&patterns, &generated);
+    let analysis = StaticAnalysis::new(&generated);
     let child = LogicalPlanBuilder::from(input()?)
         .project(vec![lit(true).alias(symbol_col_name("A"))])?
         .build()?;
@@ -732,5 +732,576 @@ fn pure_count_metadata_comparison_retains_candidate_evaluation() -> Result<()> {
         input()?,
         spec(predicate),
     )?;
+    Ok(())
+}
+
+#[test]
+fn pattern_symbol_matching_input_table_qualifier_keeps_static_defines_static()
+-> Result<()> {
+    use crate::core::{
+        MatchRecognizeNullOrdering, MatchRecognizeSortDirection, MatchRecognizeSortExpr,
+    };
+    use datafusion::arrow::datatypes::Field;
+    use datafusion::common::{DFSchema, TableReference};
+    use datafusion::logical_expr::{EmptyRelation, WindowFunctionDefinition, expr};
+    use std::sync::Arc;
+
+    let qualified_input = LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(DFSchema::new_with_metadata(
+            vec![
+                (
+                    Some(TableReference::bare("t")),
+                    Arc::new(Field::new("k", DataType::Int64, false)),
+                ),
+                (
+                    Some(TableReference::bare("t")),
+                    Arc::new(Field::new("v", DataType::Int64, false)),
+                ),
+            ],
+            std::collections::HashMap::new(),
+        )?),
+    });
+
+    let build_spec = |pattern,
+                      symbols: Vec<&str>,
+                      defines: Vec<(&str, BoundMatchExpr)>| {
+        BoundMatchSpec {
+            partition_by: vec![BoundMatchExpr::InputColumn(Column::new(Some("t"), "k"))],
+            order_by: vec![MatchRecognizeSortExpr {
+                expr: BoundMatchExpr::InputColumn(Column::new(Some("t"), "v")),
+                direction: MatchRecognizeSortDirection::Asc,
+                null_ordering: MatchRecognizeNullOrdering::Last,
+            }],
+            measures: vec![],
+            source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Show),
+            after_match_skip: AfterMatchSkip::PastLastRow,
+            pattern,
+            symbols: symbols.into_iter().map(str::to_owned).collect(),
+            definitions: defines
+                .into_iter()
+                .map(|(symbol, predicate)| MatchRecognizeDefinition {
+                    symbol: symbol.to_owned(),
+                    predicate,
+                })
+                .collect(),
+            output: MatchRecognizeOutputContract::Derived,
+        }
+    };
+
+    let t_v_col = Column::new(Some("t"), "v");
+    let t_k_col = Column::new(Some("t"), "k");
+    let bare_gt_zero =
+        BoundMatchExpr::InputExpr(Expr::Column(t_v_col.clone()).gt(lit(0_i64)));
+    let self_qualified_gt_zero = bound_binary(
+        BoundMatchExpr::PatternField(MatchPatternFieldRef {
+            symbol: "T".into(),
+            column: t_v_col.clone(),
+        }),
+        Operator::Gt,
+        BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
+    );
+    let prev_self = bound_binary(
+        BoundMatchExpr::Navigation(MatchNavigation::Prev {
+            expr: Box::new(BoundMatchExpr::PatternField(MatchPatternFieldRef {
+                symbol: "T".into(),
+                column: t_v_col.clone(),
+            })),
+            offset: None,
+            default: None,
+        }),
+        Operator::Gt,
+        BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
+    );
+    let mut input_window = expr::WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion::functions_aggregate::sum::sum_udaf(),
+        ),
+        vec![Expr::Column(t_v_col.clone())],
+    );
+    input_window.params.partition_by = vec![Expr::Column(t_k_col)];
+    let window_gt_zero = BoundMatchExpr::InputExpr(
+        Expr::Column(t_v_col.clone()).lt(Expr::WindowFunction(Box::new(input_window))),
+    );
+
+    // Every input-only DEFINE (bare column, self-qualified column, self PREV,
+    // input window, and sibling bare column) stays static and plans cleanly.
+    for (label, spec) in [
+        (
+            "bare column on table-named symbol",
+            build_spec(
+                Pattern::Symbol(Symbol::Named("T".into())),
+                vec!["T"],
+                vec![("T", bare_gt_zero.clone())],
+            ),
+        ),
+        (
+            "self-qualified column on table-named symbol",
+            build_spec(
+                Pattern::Symbol(Symbol::Named("T".into())),
+                vec!["T"],
+                vec![("T", self_qualified_gt_zero)],
+            ),
+        ),
+        (
+            "self PREV on table-named symbol",
+            build_spec(
+                Pattern::Symbol(Symbol::Named("T".into())),
+                vec!["T"],
+                vec![("T", prev_self)],
+            ),
+        ),
+        (
+            "input window on table-named symbol",
+            build_spec(
+                Pattern::Symbol(Symbol::Named("T".into())),
+                vec!["T"],
+                vec![("T", window_gt_zero)],
+            ),
+        ),
+        (
+            "sibling bare column when table-named symbol is declared",
+            build_spec(
+                Pattern::Concat(vec![
+                    Pattern::Symbol(Symbol::Named("T".into())),
+                    Pattern::Symbol(Symbol::Named("A".into())),
+                ]),
+                vec!["T", "A"],
+                vec![("T", bare_gt_zero.clone()), ("A", bare_gt_zero)],
+            ),
+        ),
+    ] {
+        let reqs = analyze_match_recognize_requirements(
+            &mut DefaultMatchRecognizePlanningContext::new(),
+            &qualified_input,
+            &spec,
+            MatchRecognizePlanningCapabilities::default(),
+        )?;
+        assert!(
+            !reqs.requires_match_aware_defines(),
+            "{label}: expected static DEFINEs, got {reqs:?}"
+        );
+        crate::planning::plan_match_recognize_from_source(
+            &mut DefaultMatchRecognizePlanningContext::new(),
+            qualified_input.clone(),
+            spec,
+        )?;
+    }
+
+    // Cross-symbol PatternField referencing table-named symbol `T` inside `DEFINE A`
+    // remains match-aware (reads the last matched `T` row, not current row).
+    let cross_symbol_spec = build_spec(
+        Pattern::Concat(vec![
+            Pattern::Symbol(Symbol::Named("T".into())),
+            Pattern::Symbol(Symbol::Named("A".into())),
+        ]),
+        vec!["T", "A"],
+        vec![(
+            "A",
+            bound_binary(
+                BoundMatchExpr::PatternField(MatchPatternFieldRef {
+                    symbol: "T".into(),
+                    column: t_v_col,
+                }),
+                Operator::Gt,
+                BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
+            ),
+        )],
+    );
+    let cross_reqs = analyze_match_recognize_requirements(
+        &mut DefaultMatchRecognizePlanningContext::new(),
+        &qualified_input,
+        &cross_symbol_spec,
+        MatchRecognizePlanningCapabilities::default(),
+    )?;
+    assert!(cross_reqs.requires_match_aware_defines());
+    crate::planning::plan_match_recognize_from_source(
+        &mut DefaultMatchRecognizePlanningContext::new(),
+        qualified_input,
+        cross_symbol_spec,
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn define_preserves_arrow_field_metadata_and_allows_custom_mr_prefixed_udf()
+-> Result<()> {
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::exec_err;
+    use datafusion::logical_expr::{
+        ColumnarValue, ReturnFieldArgs, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+        Signature, Volatility,
+    };
+    use datafusion::physical_plan::collect;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct RequireTagUdf {
+        signature: Signature,
+    }
+    impl ScalarUDFImpl for RequireTagUdf {
+        fn name(&self) -> &str {
+            "require_tag"
+        }
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+        fn return_type(&self, _: &[DataType]) -> Result<DataType> {
+            Ok(DataType::Boolean)
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            let tag = args.arg_fields[0]
+                .metadata()
+                .get("unit")
+                .map(String::as_str);
+            if tag != Some("cents") {
+                return exec_err!("expected metadata unit=cents, got {tag:?}");
+            }
+            Ok(ColumnarValue::Scalar(ScalarValue::Boolean(Some(true))))
+        }
+    }
+
+    // Non-precomputable UDF that preserves Arrow field metadata on its output.
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct TagPassUdf {
+        signature: Signature,
+    }
+    impl ScalarUDFImpl for TagPassUdf {
+        fn name(&self) -> &str {
+            "tag_pass"
+        }
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+            Ok(arg_types[0].clone())
+        }
+        fn return_field_from_args(
+            &self,
+            args: ReturnFieldArgs,
+        ) -> Result<datafusion::arrow::datatypes::FieldRef> {
+            Ok(Arc::clone(&args.arg_fields[0]))
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            Ok(args.args[0].clone())
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq, Hash)]
+    struct CustomMrLastUdf {
+        signature: Signature,
+    }
+    impl ScalarUDFImpl for CustomMrLastUdf {
+        fn name(&self) -> &str {
+            "mr_last"
+        }
+        fn signature(&self) -> &Signature {
+            &self.signature
+        }
+        fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
+            Ok(arg_types[0].clone())
+        }
+        fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
+            Ok(args.args[0].clone())
+        }
+    }
+
+    let tagged_qty = Field::new("qty", DataType::Int64, true)
+        .with_metadata(HashMap::from([("unit".to_string(), "cents".to_string())]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        tagged_qty,
+        Field::new("x", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(10), Some(20), Some(30)])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+        ],
+    )?;
+
+    let ctx = crate::new_match_recognize_context(
+        datafusion::execution::SessionStateBuilder::new().with_default_features(),
+    )?;
+    ctx.register_udf(ScalarUDF::new_from_impl(RequireTagUdf {
+        signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+    }));
+    ctx.register_udf(ScalarUDF::new_from_impl(TagPassUdf {
+        signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+    }));
+    ctx.register_udf(ScalarUDF::new_from_impl(CustomMrLastUdf {
+        signature: Signature::exact(vec![DataType::Int64], Volatility::Immutable),
+    }));
+    ctx.register_batch("tagged_events", batch)?;
+
+    for (label, sql, expected_rows, tagged_output_cols) in [
+        // Managed aggregate placeholder preserves Arrow field metadata.
+        (
+            "managed_first_metadata",
+            "SELECT id FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 ALL ROWS PER MATCH
+                 PATTERN (A B)
+                 DEFINE A AS true, B AS require_tag(FIRST(A.qty))
+             )",
+            2usize,
+            &[][..],
+        ),
+        // Cross-symbol fallible PREV with metadata stays on Deferred.
+        (
+            "cross_symbol_fallible_prev_metadata",
+            "SELECT id FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 ALL ROWS PER MATCH
+                 PATTERN (A B)
+                 DEFINE A AS true, B AS require_tag(PREV(tag_pass(A.qty)))
+             )",
+            2usize,
+            &[][..],
+        ),
+        // Self-symbol fallible PREV (both unqualified and qualified) preserves metadata.
+        (
+            "self_symbol_unqualified_fallible_prev_metadata",
+            "SELECT id FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS require_tag(PREV(tag_pass(qty)))
+             )",
+            3usize,
+            &[][..],
+        ),
+        (
+            "self_symbol_qualified_fallible_prev_metadata",
+            "SELECT id FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS require_tag(PREV(tag_pass(A.qty)))
+             )",
+            3usize,
+            &[][..],
+        ),
+        // Custom scalar UDF named `mr_last` works with pattern-qualified args.
+        (
+            "custom_mr_last_udf",
+            "SELECT id, m FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES mr_last(A.qty) AS m
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS mr_last(A.qty) > 0
+             )",
+            3usize,
+            &[][..],
+        ),
+        // ONE ROW PREV with non-null default preserves Arrow field metadata.
+        (
+            "one_row_prev_with_default_metadata",
+            "SELECT m, ok FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES
+                     PREV(qty, 1, 0) AS m,
+                     require_tag(PREV(qty, 1, 0)) AS ok
+                 ONE ROW PER MATCH
+                 PATTERN (A B)
+                 DEFINE A AS true, B AS true
+             )",
+            1usize,
+            &["m"][..],
+        ),
+        // ALL ROWS PREV and bare column measures preserve Arrow field metadata.
+        (
+            "all_rows_prev_and_bare_measure_metadata",
+            "SELECT p, pok, q, qok FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES
+                     PREV(qty, 1) AS p,
+                     require_tag(PREV(qty, 1)) AS pok,
+                     qty AS q,
+                     require_tag(qty) AS qok
+                 ALL ROWS PER MATCH OMIT EMPTY MATCHES
+                 PATTERN (A B)
+                 DEFINE A AS true, B AS true
+             )",
+            2usize,
+            &["p", "q"][..],
+        ),
+        // ALL ROWS WITH UNMATCHED ROWS preserves measure Arrow field metadata.
+        (
+            "all_rows_with_unmatched_measure_metadata",
+            "SELECT f, p, q FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES
+                     FIRST(A.qty) AS f,
+                     PREV(qty, 1) AS p,
+                     qty AS q
+                 ALL ROWS PER MATCH WITH UNMATCHED ROWS
+                 PATTERN (A B)
+                 DEFINE A AS id >= 2, B AS true
+             )",
+            3usize,
+            &["f", "p", "q"][..],
+        ),
+        // DEFINE filtered aggregate keeps Arrow field metadata without CASE folding.
+        (
+            "define_filtered_aggregate_metadata",
+            "SELECT id FROM tagged_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS require_tag(MIN(qty) FILTER (WHERE x > 0))
+             )",
+            3usize,
+            &[][..],
+        ),
+    ] {
+        let plan = ctx
+            .sql(sql)
+            .await
+            .map_err(|e| {
+                datafusion::common::DataFusionError::Context(
+                    label.to_string(),
+                    Box::new(e),
+                )
+            })?
+            .create_physical_plan()
+            .await
+            .map_err(|e| {
+                datafusion::common::DataFusionError::Context(
+                    label.to_string(),
+                    Box::new(e),
+                )
+            })?;
+        for &col_name in tagged_output_cols {
+            let field = plan.schema().field_with_name(col_name)?.clone();
+            assert_eq!(
+                field.metadata().get("unit").map(String::as_str),
+                Some("cents"),
+                "{label}: output column `{col_name}` lost Arrow field metadata"
+            );
+        }
+        let batches = collect(plan, ctx.task_ctx()).await.map_err(|e| {
+            datafusion::common::DataFusionError::Context(label.to_string(), Box::new(e))
+        })?;
+        let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(rows, expected_rows, "{label}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn define_handles_logical_nulls_in_non_nullable_encoded_columns() -> Result<()> {
+    use datafusion::arrow::array::{
+        ArrayRef, DictionaryArray, Int8Array, Int32Array, Int64Array, RunArray,
+        StringArray,
+    };
+    use datafusion::arrow::datatypes::{DataType, Field, Int8Type, Int32Type, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_plan::collect;
+    use std::sync::Arc;
+
+    // Non-nullable REE and Dictionary fields whose inner values carry logical NULLs.
+    let ree1: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![1, 2, 3]),
+        &StringArray::from(vec![Some("a"), None, Some("b")]),
+    )?);
+    let ree2: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![2, 3]),
+        &StringArray::from(vec![Some("a"), Some("b")]),
+    )?);
+    let dict1: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![0_i8, 1_i8, 2_i8]),
+        Arc::new(StringArray::from(vec![Some("a"), None, Some("b")])),
+    )?);
+    let dict2: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![0_i8, 0_i8, 1_i8]),
+        Arc::new(StringArray::from(vec![Some("a"), Some("b")])),
+    )?);
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ord", DataType::Int64, false),
+        Field::new("r1", ree1.data_type().clone(), false),
+        Field::new("r2", ree2.data_type().clone(), false),
+        Field::new("d1", dict1.data_type().clone(), false),
+        Field::new("d2", dict2.data_type().clone(), false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            ree1,
+            ree2,
+            dict1,
+            dict2,
+        ],
+    )?;
+
+    let ctx = crate::new_match_recognize_context(
+        datafusion::execution::SessionStateBuilder::new().with_default_features(),
+    )?;
+    ctx.register_batch("encoded", batch)?;
+
+    for (label, sql) in [
+        (
+            "static_ree_eq",
+            "SELECT ord FROM encoded MATCH_RECOGNIZE (
+                 ORDER BY ord
+                 ALL ROWS PER MATCH
+                 PATTERN (A)
+                 DEFINE A AS r1 = r2
+             ) ORDER BY ord",
+        ),
+        (
+            "static_dict_eq",
+            "SELECT ord FROM encoded MATCH_RECOGNIZE (
+                 ORDER BY ord
+                 ALL ROWS PER MATCH
+                 PATTERN (A)
+                 DEFINE A AS d1 = d2
+             ) ORDER BY ord",
+        ),
+        (
+            "match_aware_ree_and_guard",
+            "SELECT ord FROM encoded MATCH_RECOGNIZE (
+                 ORDER BY ord
+                 ALL ROWS PER MATCH
+                 PATTERN (A)
+                 DEFINE A AS r1 = r2 AND COUNT(ord) > 0
+             ) ORDER BY ord",
+        ),
+        (
+            "match_aware_dict_and_guard",
+            "SELECT ord FROM encoded MATCH_RECOGNIZE (
+                 ORDER BY ord
+                 ALL ROWS PER MATCH
+                 PATTERN (A)
+                 DEFINE A AS d1 = d2 AND COUNT(ord) > 0
+             ) ORDER BY ord",
+        ),
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let batches = collect(plan, ctx.task_ctx()).await?;
+        let ords: Vec<i64> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(ords, vec![1, 3], "{label}");
+    }
     Ok(())
 }

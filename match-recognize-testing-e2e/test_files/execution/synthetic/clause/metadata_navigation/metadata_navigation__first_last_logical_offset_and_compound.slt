@@ -263,7 +263,6 @@ ORDER BY mn, ord NULLS LAST;
 1 1 NULL NULL NULL NULL
 2 2 NULL NULL 10 30
 3 2 30 20 10 -1
-NULL 3 NULL NULL NULL NULL
 
 # CASE_ID: EXS-META-FL-016
 # OMIT EMPTY MATCHES omits empty matches while evaluating RUNNING semantics on non-empty rows.

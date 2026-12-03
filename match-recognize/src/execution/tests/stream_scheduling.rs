@@ -48,9 +48,8 @@ use crate::execution::matching::program::contracts::{
     ExecutableMatchProgramInput, ExecutableSymbolProgramInput,
 };
 use crate::execution::matching::{
-    ExecutableMatchProgram, OutputPartitionBindings, RowOutputHarness,
-    TestCompiledAutomaton, build_test_task_context, seal_test_executable,
-    test_symbol_programs_for_automaton,
+    ExecutableMatchProgram, RowOutputHarness, TestCompiledAutomaton,
+    build_test_task_context, seal_test_executable, test_symbol_programs_for_automaton,
 };
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::stateful_stream::match_aware_stream;
@@ -334,21 +333,9 @@ fn build_partitioned_test_stream_with_options(
     let partition_by_sort_keys = vec![PhysicalSortExpr::new_default(Arc::new(
         Column::new("partition", 0),
     ))];
-    let output_bindings = OutputPartitionBindings::try_new(
-        schema.as_ref(),
-        program.output_plan(),
-        partition_by_sort_keys
-            .iter()
-            .map(|key| Arc::clone(&key.expr)),
-    )?;
 
-    let (stream, _) = execute_test_stream(
-        input_stream,
-        program,
-        output_bindings,
-        partition_by_sort_keys,
-        options,
-    )?;
+    let (stream, _) =
+        execute_test_stream(input_stream, program, partition_by_sort_keys, options)?;
     Ok(stream)
 }
 
@@ -363,7 +350,6 @@ fn build_no_partition_test_stream(
     execute_test_stream(
         input_stream,
         program,
-        Default::default(),
         vec![],
         StreamExecutionOptions {
             output_batch_size: None,
@@ -377,7 +363,6 @@ fn build_no_partition_test_stream(
 fn execute_test_stream(
     input_stream: SendableRecordBatchStream,
     program: Arc<ExecutableMatchProgram>,
-    output_bindings: OutputPartitionBindings,
     partition_by_sort_keys: Vec<PhysicalSortExpr>,
     options: StreamExecutionOptions,
 ) -> Result<(SendableRecordBatchStream, Arc<dyn MemoryPool>)> {
@@ -387,7 +372,6 @@ fn execute_test_stream(
     let input = ExecutePatternInput {
         input: crate::execution::stream::MatchInput::Ordered(input_stream),
         program,
-        output_bindings,
         partition_by_sort_keys,
         retention,
         candidate_start_core_rows: None,
@@ -494,7 +478,7 @@ struct EndAnchorOutputRow {
     sequence_number: Option<i64>,
 }
 
-fn unmatched_then_end_anchor(
+fn unmatched_end_anchor_rows(
     partition: u32,
     ids: impl IntoIterator<Item = u32>,
 ) -> Vec<EndAnchorOutputRow> {
@@ -506,13 +490,6 @@ fn unmatched_then_end_anchor(
             match_number: None,
             sequence_number: None,
         })
-        .chain(std::iter::once(EndAnchorOutputRow {
-            partition: Some(partition),
-            id: None,
-            classifier: None,
-            match_number: Some(1),
-            sequence_number: Some(1),
-        }))
         .collect()
 }
 
@@ -1433,20 +1410,14 @@ fn false_a_end_anchor_preserves_output_modes_at_final_head() -> Result<()> {
         make_partitioned_batch(&schema, &[20, 20], &[4, 5], &[("A", vec![false; 2])]),
         make_partitioned_batch(&schema, &[20], &[6], &[("A", vec![false])]),
     ][..];
-    let empty = [
-        unmatched_then_end_anchor(10, []),
-        unmatched_then_end_anchor(20, []),
-    ]
-    .concat();
-    let empty = empty.as_slice();
     let unmatched = [
-        unmatched_then_end_anchor(10, 1..=3),
-        unmatched_then_end_anchor(20, 4..=6),
+        unmatched_end_anchor_rows(10, 1..=3),
+        unmatched_end_anchor_rows(20, 4..=6),
     ]
     .concat();
     for (label, skip, mode, slice, input, expected) in [
-        ("one row", PastLastRow, OneRow, 0, batches, empty),
-        ("show empty", ToNextRow, AllRows(Show), 1, batches, empty),
+        ("one row", PastLastRow, OneRow, 0, batches, &[][..]),
+        ("show empty", ToNextRow, AllRows(Show), 1, batches, &[]),
         ("omit empty", PastLastRow, AllRows(Omit), 0, batches, &[]),
         (
             "with unmatched",
@@ -1550,7 +1521,7 @@ fn false_a_end_anchor_waits_for_finality_and_streams_known_partition_boundary()
     }
     assert_eq!(
         sorted_end_anchor_rows(&first_partition_batches),
-        unmatched_then_end_anchor(10, 1..=3)
+        unmatched_end_anchor_rows(10, 1..=3)
     );
 
     sender
@@ -1570,7 +1541,7 @@ fn false_a_end_anchor_waits_for_finality_and_streams_known_partition_boundary()
     let final_outputs = collect_stream_batches_with_poll_limit(stream, 128)?;
     assert_eq!(
         sorted_end_anchor_rows(&final_outputs),
-        unmatched_then_end_anchor(20, 4..=6)
+        unmatched_end_anchor_rows(20, 4..=6)
     );
 
     Ok(())
@@ -1647,7 +1618,7 @@ fn retained_head_yields_do_not_poll_late_input_or_change_finality() -> Result<()
         .expect("retained head exceeded the bounded yield schedule")?;
     assert_eq!(
         sorted_end_anchor_rows(&[first_output]),
-        unmatched_then_end_anchor(10, 1..=32)
+        unmatched_end_anchor_rows(10, 1..=32)
     );
 
     drop(sender);
@@ -1659,7 +1630,7 @@ fn retained_head_yields_do_not_poll_late_input_or_change_finality() -> Result<()
     );
     assert_eq!(
         sorted_end_anchor_rows(&tail),
-        unmatched_then_end_anchor(20, 33..=35)
+        unmatched_end_anchor_rows(20, 33..=35)
     );
 
     Ok(())

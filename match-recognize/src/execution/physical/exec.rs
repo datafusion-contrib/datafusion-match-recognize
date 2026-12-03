@@ -59,8 +59,7 @@ use crate::execution::physical::properties::{
 
 use crate::core::{EmptyMatchesMode, RowsPerMatch};
 use crate::execution::matching::{
-    ExecutableMatchProgram, ExecutableOutputFinalizer, PartitionPassthrough,
-    ResolvedAfterMatchSkip,
+    ExecutableMatchProgram, ExecutableOutputFinalizer, ResolvedAfterMatchSkip,
 };
 use crate::nfa::PatternCompileLimits;
 use crate::nfa_executor::{ExecutePatternInput, execute_pattern};
@@ -724,7 +723,6 @@ impl ExecutionPlan for MatchRecognizePatternExec {
         execute_pattern(ExecutePatternInput {
             input: input_stream,
             program: Arc::clone(&self.bound.program),
-            output_bindings: self.bound.layout.output_bindings.clone(),
             partition_by_sort_keys: self.partition_by_sort_keys()?,
             retention: self.policy.retention(),
             candidate_start_core_rows: self.candidate_start_core_rows,
@@ -759,10 +757,6 @@ impl ExecutionPlan for MatchRecognizePatternExec {
         Ok(Arc::new(compute_partition_statistics(
             input_stats.as_ref(),
             self.program(),
-            construction::virtual_partition_passthrough(
-                self.program(),
-                &self.bound.layout.output_bindings,
-            ),
         )))
     }
 
@@ -845,7 +839,6 @@ impl ExecutionPlan for MatchRecognizePatternExec {
 fn compute_partition_statistics(
     input_stats: &Statistics,
     program: &ExecutableMatchProgram,
-    virtual_partition_passthrough: Option<PartitionPassthrough>,
 ) -> Statistics {
     let output_spec = program.output_spec();
     // Row finalizers, including non-native ONE ROW summaries, can emit the
@@ -867,33 +860,18 @@ fn compute_partition_statistics(
             .output_plan()
             .stream()
             .emits_navigation_buffer_rows();
-    let can_emit_virtual_rows = virtual_partition_passthrough.is_some();
-    let can_add_rows = can_repeat_rows || can_emit_virtual_rows;
 
     // Keep statistics for selected passthrough columns in output order.
     let mut column_statistics: Vec<ColumnStatistics> = Vec::new();
-    for (output_idx, &input_idx) in
-        output_spec.passthrough_input_indices().iter().enumerate()
-    {
+    for &input_idx in output_spec.passthrough_input_indices() {
         let mut column = input_stats
             .column_statistics
             .get(input_idx)
             .cloned()
             .unwrap_or_else(ColumnStatistics::new_unknown);
-        let retains_partition_value = virtual_partition_passthrough
-            .as_ref()
-            .is_some_and(|slots| slots.retains(output_idx));
-        // Virtual rows copy partition values and NULL-pad other passthroughs.
-        if can_repeat_rows
-            || (can_emit_virtual_rows
-                && (!retains_partition_value || column.null_count != Precision::Exact(0)))
-        {
+        if can_repeat_rows {
             column.null_count = Precision::Absent;
-        }
-        if can_repeat_rows || retains_partition_value {
             column.sum_value = Precision::Absent;
-        }
-        if can_add_rows {
             column.byte_size = Precision::Absent;
         }
         column_statistics.push(column);
@@ -913,7 +891,7 @@ fn compute_partition_statistics(
         column_statistics.push(ColumnStatistics::new_unknown());
     }
 
-    let (num_rows, total_byte_size) = if can_add_rows {
+    let (num_rows, total_byte_size) = if can_repeat_rows {
         (Precision::Absent, Precision::Absent)
     } else {
         (input_stats.num_rows, input_stats.total_byte_size)

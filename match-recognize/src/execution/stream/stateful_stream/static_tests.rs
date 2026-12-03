@@ -21,9 +21,9 @@ use crate::core::{
     RowsPerMatch, Symbol, SymbolId,
 };
 use crate::execution::matching::{
-    ExecutableMatchProgram, ExecutableOutputPlan, OutputPartitionBindings,
-    ResolvedAfterMatchSkip, ResolvedBoolColumn, SymbolColumn, static_test_program,
-    test_executable_input, test_symbol_programs_for_automaton,
+    ExecutableMatchProgram, ExecutableOutputPlan, ResolvedAfterMatchSkip,
+    ResolvedBoolColumn, SymbolColumn, static_test_program, test_executable_input,
+    test_symbol_programs_for_automaton,
 };
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::MatchInput;
@@ -120,7 +120,6 @@ async fn run_static_tail_case(
         ExecutePatternInput {
             input: MatchInput::Ordered(input),
             program: Arc::new(program.clone()),
-            output_bindings: OutputPartitionBindings::default(),
             partition_by_sort_keys: vec![],
             retention: PartitionRetention::ThresholdSafe,
             candidate_start_core_rows: None,
@@ -303,7 +302,6 @@ async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extend
             ExecutePatternInput {
                 input: MatchInput::Ordered(input),
                 program: Arc::new(program),
-                output_bindings: OutputPartitionBindings::default(),
                 partition_by_sort_keys: vec![],
                 retention,
                 candidate_start_core_rows: None,
@@ -394,7 +392,6 @@ async fn unified_stream_preserves_virtual_eof_match_with_bounded_unmatched_batch
         ExecutePatternInput {
             input: MatchInput::Ordered(input),
             program: Arc::new(program),
-            output_bindings: OutputPartitionBindings::default(),
             partition_by_sort_keys: vec![],
             retention: PartitionRetention::LogicalPartitionBoundaryOnly,
             candidate_start_core_rows: None,
@@ -418,7 +415,7 @@ async fn unified_stream_preserves_virtual_eof_match_with_bounded_unmatched_batch
     }
     let combined =
         datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-    assert_eq!(combined.num_rows(), ROWS + 1);
+    assert_eq!(combined.num_rows(), ROWS);
     let values = combined
         .column_by_name("v")
         .unwrap()
@@ -437,16 +434,13 @@ async fn unified_stream_preserves_virtual_eof_match_with_bounded_unmatched_batch
         .as_any()
         .downcast_ref::<StringArray>()
         .unwrap();
-    assert!(values.is_null(0));
-    assert_eq!(match_nums.is_valid(0).then(|| match_nums.value(0)), Some(1));
-    assert!(classifiers.is_null(0));
     for row in 0..ROWS {
         assert_eq!(
-            values.is_valid(row + 1).then(|| values.value(row + 1)),
+            values.is_valid(row).then(|| values.value(row)),
             Some(row as i32)
         );
-        assert!(match_nums.is_null(row + 1));
-        assert!(classifiers.is_null(row + 1));
+        assert!(match_nums.is_null(row));
+        assert!(classifiers.is_null(row));
     }
     Ok(())
 }

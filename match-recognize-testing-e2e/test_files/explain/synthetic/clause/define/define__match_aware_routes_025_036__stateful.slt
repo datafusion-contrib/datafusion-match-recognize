@@ -32,7 +32,7 @@ MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: synthetic_agg_match_aware_matrix.part, __mr_match_number AS match_no
+01)Projection: synthetic_agg_match_aware_matrix.part AS part, __mr_match_number AS match_no
 02)--MatchRecognize: partition_by=[synthetic_agg_match_aware_matrix.part] order_by=[synthetic_agg_match_aware_matrix.ord ASC NULLS LAST] after_skip=[PAST LAST ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_agg_match_aware_matrix.phase = Utf8("A"), C: synthetic_agg_match_aware_matrix.phase = Utf8("C")] static_extractions=[__mr_static_predicate_and_0 (and_bool): synthetic_agg_match_aware_matrix.phase = Utf8("B")] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(3)] managed_aggregates=[__mr_managed_agg_0: sum(CAST(synthetic_agg_match_aware_matrix.qty AS Int64))] output={passthrough_columns=[synthetic_agg_match_aware_matrix.part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
 03)----Projection: synthetic_agg_match_aware_matrix.part, synthetic_agg_match_aware_matrix.ord, synthetic_agg_match_aware_matrix.qty, Int64(NULL) AS __mr_managed_agg_0, synthetic_agg_match_aware_matrix.phase = Utf8View("B") AS __mr_static_predicate_and_0, synthetic_agg_match_aware_matrix.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_agg_match_aware_matrix.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
 04)------TableScan: synthetic_agg_match_aware_matrix projection=[part, ord, phase, qty]
@@ -62,7 +62,7 @@ MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: synthetic_agg_match_aware_matrix.part, __mr_match_number AS match_no
+01)Projection: synthetic_agg_match_aware_matrix.part AS part, __mr_match_number AS match_no
 02)--MatchRecognize: partition_by=[synthetic_agg_match_aware_matrix.part] order_by=[synthetic_agg_match_aware_matrix.ord ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[A B+ C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_agg_match_aware_matrix.phase = Utf8("A"), C: synthetic_agg_match_aware_matrix.phase = Utf8("C")] static_extractions=[__mr_static_predicate_and_0 (and_bool): synthetic_agg_match_aware_matrix.phase = Utf8("B")] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(4)] managed_aggregates=[__mr_managed_agg_0: sum(__mr_expr_0)] output={passthrough_columns=[synthetic_agg_match_aware_matrix.part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
 03)----Projection: synthetic_agg_match_aware_matrix.part, synthetic_agg_match_aware_matrix.ord, CAST(CASE WHEN synthetic_agg_match_aware_matrix.flag THEN synthetic_agg_match_aware_matrix.qty END AS Int64) AS __mr_expr_0, Int64(NULL) AS __mr_managed_agg_0, synthetic_agg_match_aware_matrix.phase = Utf8View("B") AS __mr_static_predicate_and_0, synthetic_agg_match_aware_matrix.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_agg_match_aware_matrix.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
 04)------TableScan: synthetic_agg_match_aware_matrix projection=[part, ord, phase, qty, flag]
@@ -92,7 +92,7 @@ MATCH_RECOGNIZE (
 );
 ----
 logical_plan
-01)Projection: synthetic_agg_match_aware_matrix.part, __mr_match_number AS match_no
+01)Projection: synthetic_agg_match_aware_matrix.part AS part, __mr_match_number AS match_no
 02)--MatchRecognize: partition_by=[synthetic_agg_match_aware_matrix.part] order_by=[synthetic_agg_match_aware_matrix.ord ASC NULLS LAST] after_skip=[TO NEXT ROW] pattern=[A B{1,2} C] symbols=[A,B,C] rows_per_match=[ONE ROW PER MATCH] defines=[A: synthetic_agg_match_aware_matrix.phase = Utf8("A"), C: synthetic_agg_match_aware_matrix.phase = Utf8("C")] static_extractions=[__mr_static_predicate_and_0 (and_bool): synthetic_agg_match_aware_matrix.phase = Utf8("B")] incremental_defines=[B: __mr_static_predicate_and_0 AND __mr_managed_agg_0 >= Int64(2) AND __mr_match_number IS NOT NULL] managed_aggregates=[__mr_managed_agg_0: sum(CAST(synthetic_agg_match_aware_matrix.qty AS Int64))] output={passthrough_columns=[synthetic_agg_match_aware_matrix.part], metadata=[__mr_match_number], native_one_row=[summaries=[]]}
 03)----Projection: synthetic_agg_match_aware_matrix.part, synthetic_agg_match_aware_matrix.ord, synthetic_agg_match_aware_matrix.qty, Int64(NULL) AS __mr_match_number, Int64(NULL) AS __mr_managed_agg_0, synthetic_agg_match_aware_matrix.phase = Utf8View("B") AS __mr_static_predicate_and_0, synthetic_agg_match_aware_matrix.phase = Utf8View("A") IS TRUE AS __mr_symbol_a, synthetic_agg_match_aware_matrix.phase = Utf8View("C") IS TRUE AS __mr_symbol_c
 04)------TableScan: synthetic_agg_match_aware_matrix projection=[part, ord, phase, qty]

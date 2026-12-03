@@ -19,24 +19,18 @@ use crate::core::{
     Symbol,
 };
 use crate::execution::common::memory::new_unbounded_state_memory;
-use crate::execution::matching::{ExecutableOutputPlan, OutputPartitionBindings};
+use crate::execution::matching::ExecutableOutputPlan;
 use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::array::{Array, BooleanArray, Int32Array};
 use datafusion::arrow::datatypes::{DataType, Field, Metadata};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
-use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr::expressions::Column;
 
-fn test_case(
-    projection: Vec<usize>,
-    partitioned: bool,
-) -> (OutputBatchBuilder, BatchCollection) {
-    case_with_values(projection, partitioned, Int32Array::from(vec![10, 20, 30]))
+fn test_case(projection: Vec<usize>) -> (OutputBatchBuilder, BatchCollection) {
+    case_with_values(projection, Int32Array::from(vec![10, 20, 30]))
 }
 
 fn case_with_values(
     projection: Vec<usize>,
-    partitioned: bool,
     values: Int32Array,
 ) -> (OutputBatchBuilder, BatchCollection) {
     let rows = values.len();
@@ -75,17 +69,10 @@ fn case_with_values(
         &compiled,
     )
     .unwrap();
-    let output_bindings = OutputPartitionBindings::try_new(
-        schema.as_ref(),
-        resolved.as_ref(),
-        partitioned.then(|| Arc::new(Column::new("p0", 0)) as Arc<dyn PhysicalExpr>),
-    )
-    .unwrap();
     (
         OutputBatchBuilder::try_new(
             Arc::clone(resolved.stream()),
             16,
-            output_bindings.visible(),
             3,
             new_unbounded_state_memory().new_empty(),
         )
@@ -97,14 +84,14 @@ fn case_with_values(
 fn materialize(
     builder: &mut OutputBatchBuilder,
     batches: &BatchCollection,
-    rows: impl IntoIterator<Item = OutputRowRef>,
+    rows: impl IntoIterator<Item = AbsoluteRow>,
 ) -> RecordBatch {
     let source = FlushSource::try_new(batches, 0, None, Some(0)).unwrap();
     gather_from_source(builder, &source, rows).batch
 }
 
-fn stage_gather_rows(builder: &mut OutputBatchBuilder, rows: &[OutputRowRef]) {
-    let old_bytes = builder.row_refs.capacity() * size_of::<OutputRowRef>();
+fn stage_gather_rows(builder: &mut OutputBatchBuilder, rows: &[AbsoluteRow]) {
+    let old_bytes = builder.row_refs.capacity() * size_of::<AbsoluteRow>();
     builder.row_refs = Vec::new();
     builder.memory.shrink(old_bytes.min(builder.memory.size()));
     try_reserve_accounted(
@@ -120,7 +107,7 @@ fn stage_gather_rows(builder: &mut OutputBatchBuilder, rows: &[OutputRowRef]) {
 fn gather_from_source(
     builder: &mut OutputBatchBuilder,
     source: &FlushSource<'_>,
-    rows: impl IntoIterator<Item = OutputRowRef>,
+    rows: impl IntoIterator<Item = AbsoluteRow>,
 ) -> GatherBatch {
     let rows = rows.into_iter().collect::<Vec<_>>();
     stage_gather_rows(builder, &rows);
@@ -156,7 +143,7 @@ fn gather_projection_and_source_table_preserves_full_values_and_identity_reuse()
     for (projection, rows, split, expected, reuse) in [
         (
             vec![1, 0, 2],
-            vec![Some(0), Some(1), Some(2)],
+            vec![0, 1, 2],
             false,
             vec![
                 vec![Some(40), Some(50), Some(60)],
@@ -167,41 +154,28 @@ fn gather_projection_and_source_table_preserves_full_values_and_identity_reuse()
         ),
         (
             vec![0],
-            vec![Some(0), Some(0), Some(1)],
+            vec![0, 0, 1],
             false,
             vec![vec![Some(10), Some(10), Some(20)]],
             false,
         ),
         (
             vec![0],
-            vec![Some(2), Some(0)],
+            vec![2, 0],
             false,
             vec![vec![Some(30), Some(10)]],
             false,
         ),
         (
             vec![0],
-            vec![Some(0), Some(1), Some(2), None],
-            false,
-            vec![vec![Some(10), Some(20), Some(30), None]],
-            false,
-        ),
-        (
-            vec![0],
-            vec![Some(0), Some(1), Some(2)],
+            vec![0, 1, 2],
             true,
             vec![vec![Some(10), Some(20), Some(30)]],
             false,
         ),
-        (
-            vec![],
-            vec![Some(0), Some(1), Some(2)],
-            false,
-            vec![],
-            false,
-        ),
+        (vec![], vec![0, 1, 2], false, vec![], false),
     ] {
-        let (mut builder, batches) = test_case(projection.clone(), false);
+        let (mut builder, batches) = test_case(projection.clone());
         let source = if split {
             BatchCollection::try_new(
                 vec![batches.batch(0).slice(0, 2), batches.batch(0).slice(2, 1)],
@@ -215,11 +189,7 @@ fn gather_projection_and_source_table_preserves_full_values_and_identity_reuse()
         let output = materialize(
             &mut builder,
             &source,
-            rows.into_iter().map(|row| {
-                row.map_or(OutputRowRef::Virtual, |row| {
-                    OutputRowRef::Input(AbsoluteRow::new(row))
-                })
-            }),
+            rows.into_iter().map(AbsoluteRow::new),
         );
         assert_eq!(
             (output.num_rows(), output.num_columns()),
@@ -284,7 +254,6 @@ fn contiguous_gather_slices_preserve_nulls_and_own_retained_buffers() {
         for range in [0..2, 1..2, 1..3] {
             let (mut builder, mut batches) = case_with_values(
                 vec![0],
-                false,
                 Int32Array::from(vec![Some(10), None, Some(30)]),
             );
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
@@ -314,7 +283,7 @@ fn contiguous_gather_slices_preserve_nulls_and_own_retained_buffers() {
                 gather_from_source(
                     &mut builder,
                     &source,
-                    range.map(|row| OutputRowRef::Input(AbsoluteRow::new(row as u64))),
+                    range.map(|row| AbsoluteRow::new(row as u64)),
                 )
             };
             let output = result
@@ -341,7 +310,6 @@ fn contiguous_gather_slices_preserve_nulls_and_own_retained_buffers() {
 fn contiguous_gather_copies_when_retained_slice_buffers_exceed_the_pool() {
     let (mut builder, batches) = case_with_values(
         vec![0, 1],
-        false,
         Int32Array::from_iter((0..1024).map(|row| (row != 1).then_some(row))),
     );
     let limit = 6 * 1024;
@@ -352,11 +320,7 @@ fn contiguous_gather_copies_when_retained_slice_buffers_exceed_the_pool() {
     assert!(source_bytes + batches.batch(0).column(1).get_array_memory_size() > limit);
     let result = {
         let source = FlushSource::try_new(&batches, 0, None, Some(0)).unwrap();
-        gather_from_source(
-            &mut builder,
-            &source,
-            (1..3).map(|row| OutputRowRef::Input(AbsoluteRow::new(row))),
-        )
+        gather_from_source(&mut builder, &source, (1..3).map(AbsoluteRow::new))
     };
     for (column, expected) in [(0, vec![None, Some(2)]), (1, vec![Some(50), Some(60)])] {
         let input = batches
@@ -384,41 +348,6 @@ fn contiguous_gather_copies_when_retained_slice_buffers_exceed_the_pool() {
     assert_eq!(pool.reserved(), result.memory.size());
     drop(result);
     assert_eq!(pool.reserved(), 0);
-}
-
-#[test]
-fn atomic_gather_preserves_one_batch_and_virtual_partition_keys() {
-    let (mut builder, batches) = test_case(vec![1, 0, 0], true);
-    let source = FlushSource::try_new(&batches, 0, None, Some(0)).unwrap();
-    let rows: Vec<_> = (0..65)
-        .map(|index| match index % 3 {
-            0 => OutputRowRef::Input(AbsoluteRow::ZERO),
-            1 => OutputRowRef::VirtualFrom(AbsoluteRow::new(1)),
-            _ => OutputRowRef::Input(AbsoluteRow::new(2)),
-        })
-        .collect();
-    let output = gather_from_source(&mut builder, &source, rows.iter().copied()).batch;
-    assert_eq!(output.num_rows(), rows.len());
-    for (column, expected) in [
-        [Some(40), None, Some(60)],
-        [Some(10), Some(20), Some(30)],
-        [Some(10), Some(20), Some(30)],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let values = output
-            .column(column)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        assert!(
-            values
-                .iter()
-                .zip(expected.into_iter().cycle())
-                .all(|(value, expected)| value == expected)
-        );
-    }
 }
 
 #[test]
@@ -475,7 +404,6 @@ fn selected_edges_resolve_retained_coordinates_and_release_denied_work() -> Resu
             Arc::clone(summaries),
             Arc::clone(&compiled),
             ROWS + 1,
-            PartitionPassthrough::default(),
             ROWS + 1,
             memory,
         )?;
@@ -562,17 +490,12 @@ fn atomic_gather_merges_nested_dictionary_values_across_sources() {
     let mut builder = OutputBatchBuilder::try_new(
         Arc::clone(output.stream()),
         16,
-        PartitionPassthrough::default(),
         0,
         new_unbounded_state_memory().new_empty(),
     )
     .unwrap();
     let rows = [0, 2, 1, 3].into_iter().cycle().take(65);
-    let output = materialize(
-        &mut builder,
-        &batches,
-        rows.map(|row| OutputRowRef::Input(AbsoluteRow::new(row))),
-    );
+    let output = materialize(&mut builder, &batches, rows.map(AbsoluteRow::new));
     assert_eq!(output.num_rows(), 65);
     let lists = output
         .column(0)
@@ -608,7 +531,7 @@ fn atomic_gather_admission_cancellation_and_drop_release_retained_memory() {
         "result denial",
     ] {
         let limit = if mode == "early denial" { 96 } else { 1 << 20 };
-        let (mut builder, batches) = test_case(vec![0, 1], false);
+        let (mut builder, batches) = test_case(vec![0, 1]);
         let batches = BatchCollection::try_new(
             (0..65).map(|_| batches.batch(0).slice(0, 1)).collect(),
             Arc::clone(batches.schema()),
@@ -685,7 +608,7 @@ fn atomic_gather_admission_cancellation_and_drop_release_retained_memory() {
 
 #[test]
 fn source_resolution_locates_current_and_retained_rows_without_cloning() {
-    let (mut builder, batches) = test_case(vec![0], false);
+    let (mut builder, batches) = test_case(vec![0]);
     let mut completed = |_| Ok(());
     let source = FlushSource::try_new(&batches, 0, None, Some(0)).unwrap();
     let (batch, row) = source.locate(1, &mut completed).unwrap();
@@ -705,7 +628,7 @@ fn source_resolution_locates_current_and_retained_rows_without_cloning() {
     .unwrap();
     let source = FlushSource::try_new(&current, 3, Some(&history), Some(0)).unwrap();
     assert_eq!(source.rows, 6);
-    let rows = (0..6).map(|row| OutputRowRef::Input(AbsoluteRow::new(row)));
+    let rows = (0..6).map(AbsoluteRow::new);
     let output = gather_from_source(&mut builder, &source, rows).batch;
     assert_values(
         &output,
@@ -958,13 +881,7 @@ fn projection_builder(
         RowsPerMatch::AllRows(EmptyMatchesMode::Show),
         &compiled,
     )?;
-    OutputBatchBuilder::try_new(
-        Arc::clone(plan.stream()),
-        rows,
-        PartitionPassthrough::default(),
-        0,
-        memory,
-    )
+    OutputBatchBuilder::try_new(Arc::clone(plan.stream()), rows, 0, memory)
 }
 
 fn edge_builder(
@@ -987,7 +904,17 @@ fn edge_builder(
             ExecutableDirectCountSummary::new_edge(
                 MatchSummaryField::new(
                     index,
-                    Arc::new(field.as_ref().clone().with_nullable(true)),
+                    Arc::new(
+                        field
+                            .as_ref()
+                            .clone()
+                            .with_data_type(
+                                crate::functions::navigation_common::nullable_navigation_data_type(
+                                    field.data_type(),
+                                ),
+                            )
+                            .with_nullable(true),
+                    ),
                 ),
                 None,
                 index,
@@ -1010,7 +937,6 @@ fn edge_builder(
         Arc::clone(summaries),
         compiled,
         rows,
-        PartitionPassthrough::default(),
         0,
         memory,
     )
@@ -1218,98 +1144,385 @@ fn run_end_gather_preserves_custom_fields_and_nullable_absent_rows() -> Result<(
         )?);
     }
     let current = BatchCollection::try_new(batches, Arc::clone(&schema))?;
-    for edges in [false, true] {
-        for absent in [false, true] {
-            const ROWS: usize = 129;
-            let mut builder = if edges {
-                edge_builder(&schema, ROWS, new_unbounded_state_memory().new_empty())?
-            } else {
-                projection_builder(
-                    &schema,
-                    ROWS,
-                    new_unbounded_state_memory().new_empty(),
-                )?
-            };
-            if edges {
-                builder
-                    .append_compact_rows(ROWS, 0, None, 1, 1, false, &mut |_| Ok(()))?;
-                for row in 0..ROWS {
-                    let position = if absent && row == ROWS - 1 {
-                        0
-                    } else {
-                        (2 * (row % 4) + 1) as u64
-                    };
-                    builder.reserve_summary(2)?;
-                    builder.append_summary(&mut [position; 2], &mut |_| Ok(()))?;
-                }
-            } else {
-                let rows: Vec<_> = (0..ROWS)
-                    .map(|row| {
-                        if absent && row == ROWS - 1 {
-                            OutputRowRef::Virtual
-                        } else {
-                            OutputRowRef::Input(AbsoluteRow::new((2 * (row % 4)) as u64))
-                        }
-                    })
-                    .collect();
-                stage_gather_rows(&mut builder, &rows);
-                builder.set_min_buffered_row(Some(0));
+    for (edges, absent) in [(false, false), (true, false), (true, true)] {
+        const ROWS: usize = 129;
+        let mut builder = if edges {
+            edge_builder(&schema, ROWS, new_unbounded_state_memory().new_empty())?
+        } else {
+            projection_builder(&schema, ROWS, new_unbounded_state_memory().new_empty())?
+        };
+        if edges {
+            builder.append_compact_rows(ROWS, 0, None, 1, 1, false, &mut |_| Ok(()))?;
+            for row in 0..ROWS {
+                let position = if absent && row == ROWS - 1 {
+                    0
+                } else {
+                    (2 * (row % 4) + 1) as u64
+                };
+                builder.reserve_summary(2)?;
+                builder.append_summary(&mut [position; 2], &mut |_| Ok(()))?;
             }
-            let output = builder
-                .flush_collection(&current, 0, None, &mut |_| Ok(()))?
-                .unwrap();
-            for (column, field) in output.columns().iter().zip(output.schema().fields()) {
-                assert_eq!(column.data_type(), field.data_type());
-                column.to_data().validate_full()?;
+        } else {
+            let rows: Vec<_> = (0..ROWS)
+                .map(|row| AbsoluteRow::new((2 * (row % 4)) as u64))
+                .collect();
+            stage_gather_rows(&mut builder, &rows);
+            builder.set_min_buffered_row(Some(0));
+        }
+        let expected_schema = Arc::clone(builder.stream.schema());
+        let output = builder
+            .flush_collection(&current, 0, None, &mut |_| Ok(()))?
+            .unwrap();
+        assert_eq!(output.schema(), expected_schema);
+        for (column, field) in output.columns().iter().zip(output.schema().fields()) {
+            assert_eq!(column.data_type(), field.data_type());
+            column.to_data().validate_full()?;
+        }
+        let runs = output
+            .column(0)
+            .as_any()
+            .downcast_ref::<RunArray<Int32Type>>()
+            .unwrap();
+        let DataType::RunEndEncoded(actual_ends, actual_values) = runs.data_type() else {
+            unreachable!()
+        };
+        let DataType::RunEndEncoded(expected_ends, expected_values) = &run_type else {
+            unreachable!()
+        };
+        assert_eq!(actual_ends, expected_ends);
+        assert_eq!(actual_values.name(), expected_values.name());
+        assert_eq!(actual_values.metadata(), expected_values.metadata());
+        assert_eq!(actual_values.is_nullable(), edges);
+        let values = runs.values().as_primitive::<Int32Type>();
+        for row in 0..ROWS {
+            let physical = runs.get_physical_index(row);
+            if absent && row == ROWS - 1 {
+                assert!(values.is_null(physical));
+            } else {
+                assert_eq!(values.value(physical), (row % 4) as i32);
             }
-            let runs = output
-                .column(0)
+        }
+        let nested = output.column(1).as_struct();
+        assert_eq!(nested.null_count(), usize::from(absent));
+        if !edges {
+            assert_eq!(output.schema().fields(), schema.fields());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn one_row_non_nullable_run_end_navigation_preserves_plan_schema_through_projection()
+-> Result<()> {
+    use datafusion::arrow::array::{Int64Array, RunArray, StructArray};
+    use datafusion::physical_plan::collect;
+
+    let ends = Arc::new(
+        Field::new("ends", DataType::Int32, false)
+            .with_metadata(Metadata::new().with("role", "run boundaries")),
+    );
+    let values = Arc::new(
+        Field::new("payload", DataType::Int32, false)
+            .with_metadata(Metadata::new().with("role", "encoded values")),
+    );
+    let run_type = DataType::RunEndEncoded(ends, values);
+    let nested_fields = vec![Arc::new(Field::new("nested", run_type.clone(), false))];
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("flag", DataType::Int64, false),
+        Field::new("runs", run_type.clone(), true),
+        Field::new(
+            "wrapped",
+            DataType::Struct(nested_fields.clone().into()),
+            true,
+        ),
+    ]));
+    // Row 1: A only (B absent -> virtual NULL). Rows 2-3: A followed by B (B present).
+    let runs = RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![1, 2, 3]),
+        &Int32Array::from(vec![10, 20, 30]),
+    )?;
+    let runs = make_array(
+        runs.to_data()
+            .into_builder()
+            .data_type(run_type.clone())
+            .build()?,
+    );
+    let wrapped = Arc::new(StructArray::try_new(
+        nested_fields.into(),
+        vec![Arc::clone(&runs)],
+        None,
+    )?);
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![0, 0, 1])),
+            runs,
+            wrapped,
+        ],
+    )?;
+
+    let ctx = crate::new_match_recognize_context(
+        datafusion::execution::SessionStateBuilder::new().with_default_features(),
+    )?;
+    ctx.register_batch("ree_events", batch)?;
+
+    // Exercise both DirectCounts fast path and AggregateExec fallback (COUNT DISTINCT),
+    // covering FIRST(B.*), LAST(B.*), and bare B.* on top-level REE and Struct<REE>.
+    for (label, sql) in [
+        (
+            "direct_counts",
+            "SELECT mn, f_run, l_run, b_run, f_wrap
+             FROM ree_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES
+                     MATCH_NUMBER() AS mn,
+                     FIRST(B.runs) AS f_run,
+                     LAST(B.runs) AS l_run,
+                     B.runs AS b_run,
+                     FIRST(B.wrapped) AS f_wrap
+                 ONE ROW PER MATCH
+                 PATTERN (A B?)
+                 DEFINE A AS flag = 0, B AS flag = 1
+             )
+             ORDER BY mn",
+        ),
+        (
+            "aggregate_fallback",
+            "SELECT mn, f_run, l_run, b_run, f_wrap, d_id
+             FROM ree_events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES
+                     MATCH_NUMBER() AS mn,
+                     FIRST(B.runs) AS f_run,
+                     LAST(B.runs) AS l_run,
+                     B.runs AS b_run,
+                     FIRST(B.wrapped) AS f_wrap,
+                     COUNT(DISTINCT id) AS d_id
+                 ONE ROW PER MATCH
+                 PATTERN (A B?)
+                 DEFINE A AS flag = 0, B AS flag = 1
+             )
+             ORDER BY mn",
+        ),
+    ] {
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert!(!batches.is_empty(), "{label}: expected output batches");
+        let combined =
+            datafusion::arrow::compute::concat_batches(&plan.schema(), &batches)?;
+        assert_eq!(combined.schema(), plan.schema(), "{label}: schema mismatch");
+        assert_eq!(combined.num_rows(), 2, "{label}: expected two matches");
+        for col_idx in 1..=3 {
+            let run_col = combined
+                .column(col_idx)
                 .as_any()
                 .downcast_ref::<RunArray<Int32Type>>()
                 .unwrap();
-            let DataType::RunEndEncoded(actual_ends, actual_values) = runs.data_type()
-            else {
-                unreachable!()
-            };
-            let DataType::RunEndEncoded(expected_ends, expected_values) = &run_type
-            else {
-                unreachable!()
-            };
-            assert_eq!(actual_ends, expected_ends);
-            assert_eq!(actual_values.name(), expected_values.name());
-            assert_eq!(actual_values.metadata(), expected_values.metadata());
-            assert_eq!(actual_values.is_nullable(), absent);
-            let values = runs.values().as_primitive::<Int32Type>();
-            for row in 0..ROWS {
-                let physical = runs.get_physical_index(row);
-                if absent && row == ROWS - 1 {
-                    assert!(values.is_null(physical));
-                } else {
-                    assert_eq!(values.value(physical), (row % 4) as i32);
-                }
-            }
-            let nested = output.column(1).as_struct();
-            assert_eq!(nested.null_count(), usize::from(absent));
-            if !absent {
-                if edges {
-                    assert_eq!(
-                        output
-                            .schema()
-                            .fields()
-                            .iter()
-                            .map(|f| (f.data_type(), f.is_nullable(), f.metadata()))
-                            .collect::<Vec<_>>(),
-                        schema
-                            .fields()
-                            .iter()
-                            .map(|f| (f.data_type(), f.is_nullable(), f.metadata()))
-                            .collect::<Vec<_>>(),
-                    );
-                } else {
-                    assert_eq!(output.schema().fields(), schema.fields());
-                }
+            run_col.to_data().validate_full()?;
+            let vals = run_col.values().as_primitive::<Int32Type>();
+            assert!(
+                vals.is_null(run_col.get_physical_index(0)),
+                "{label} col {col_idx} match 1"
+            );
+            assert_eq!(
+                vals.value(run_col.get_physical_index(1)),
+                30,
+                "{label} col {col_idx} match 2"
+            );
+        }
+        let wrapped_col = combined.column(4).as_struct();
+        wrapped_col.to_data().validate_full()?;
+        assert!(
+            wrapped_col.is_null(0),
+            "{label}: wrapped match 1 should be null"
+        );
+        assert!(
+            !wrapped_col.is_null(1),
+            "{label}: wrapped match 2 should be non-null"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn non_nullable_run_end_define_filter_and_all_rows_bare_measure_execute()
+-> Result<()> {
+    use datafusion::arrow::array::{Int64Array, RunArray};
+    use datafusion::physical_plan::collect;
+
+    let ends = Arc::new(Field::new("run_ends", DataType::Int32, false));
+    let values = Arc::new(Field::new("values", DataType::Int32, false));
+    let run_type = DataType::RunEndEncoded(ends, values);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("flag", DataType::Int64, false),
+        Field::new("runs", run_type.clone(), true),
+    ]));
+    let runs = RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![1, 2, 3]),
+        &Int32Array::from(vec![10, 20, 30]),
+    )?;
+    let runs = make_array(runs.to_data().into_builder().data_type(run_type).build()?);
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![0, 1, 0])),
+            runs,
+        ],
+    )?;
+
+    let ctx = crate::new_match_recognize_context(
+        datafusion::execution::SessionStateBuilder::new().with_default_features(),
+    )?;
+    ctx.register_batch("ree_all", batch)?;
+
+    // 1. DEFINE aggregate FILTER over non-nullable REE must not fold to CASE/nullif.
+    let define_filter_plan = ctx
+        .sql(
+            "SELECT id, mn
+             FROM ree_all MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES MATCH_NUMBER() AS mn
+                 ALL ROWS PER MATCH
+                 PATTERN (A+)
+                 DEFINE A AS COUNT(runs) FILTER (WHERE flag = 1) >= 0
+             )
+             ORDER BY id",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    let define_batches = collect(define_filter_plan, ctx.task_ctx()).await?;
+    let total_rows: usize = define_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 3);
+
+    // 2. ALL ROWS PER MATCH bare measure over non-nullable REE on SHOW EMPTY and WITH UNMATCHED.
+    for (label, mode, pattern, expected_rows, expected_nulls) in [
+        (
+            "show_empty",
+            "ALL ROWS PER MATCH SHOW EMPTY MATCHES",
+            "B?",
+            3usize,
+            vec![true, false, true],
+        ),
+        (
+            "with_unmatched",
+            "ALL ROWS PER MATCH WITH UNMATCHED ROWS",
+            "B",
+            3usize,
+            vec![true, false, true],
+        ),
+    ] {
+        let sql = format!(
+            "SELECT id, m
+             FROM ree_all MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES runs AS m
+                 {mode}
+                 PATTERN ({pattern})
+                 DEFINE B AS flag = 1
+             )
+             ORDER BY id"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        let combined =
+            datafusion::arrow::compute::concat_batches(&plan.schema(), &batches)?;
+        assert_eq!(combined.schema(), plan.schema(), "{label}");
+        assert_eq!(combined.num_rows(), expected_rows, "{label}");
+        let m_col = combined
+            .column(1)
+            .as_any()
+            .downcast_ref::<RunArray<Int32Type>>()
+            .unwrap();
+        m_col.to_data().validate_full()?;
+        let vals = m_col.values().as_primitive::<Int32Type>();
+        for (row, expect_null) in expected_nulls.into_iter().enumerate() {
+            let phys = m_col.get_physical_index(row);
+            assert_eq!(vals.is_null(phys), expect_null, "{label} row {row}");
+            if !expect_null {
+                assert_eq!(vals.value(phys), 20, "{label} row {row}");
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn ordered_unmatched_prefix_flushes_at_batch_size_before_expanded_match()
+-> Result<()> {
+    use datafusion::arrow::array::Int64Array;
+    use datafusion::physical_plan::{ExecutionPlan, collect};
+    use datafusion::prelude::SessionConfig;
+
+    let ctx = crate::new_match_recognize_context(
+        datafusion::execution::SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(
+                SessionConfig::new()
+                    .with_batch_size(2)
+                    .with_target_partitions(1),
+            ),
+    )?;
+    ctx.register_batch(
+        "events",
+        RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])) as ArrayRef,
+            ),
+            (
+                "v",
+                Arc::new(Int64Array::from(vec![0, 0, 1, 1, 0])) as ArrayRef,
+            ),
+        ])?,
+    )?;
+    // Two unmatched rows fill batch_size=2 right before a 2-row match that uses
+    // expanded path encoding (PREV(v) sets max_prev_offset=1, max_next_offset=0).
+    let plan = ctx
+        .sql(
+            "SELECT id, mn, prev_v
+             FROM events MATCH_RECOGNIZE (
+                 ORDER BY id
+                 MEASURES MATCH_NUMBER() AS mn, PREV(v) AS prev_v
+                 ALL ROWS PER MATCH WITH UNMATCHED ROWS
+                 AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (A+)
+                 DEFINE A AS v = 1
+             )
+             ORDER BY id",
+        )
+        .await?
+        .create_physical_plan()
+        .await?;
+    fn find_matcher(plan: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+        if crate::execution::physical::is_match_recognize_exec(plan.as_ref()) {
+            return Some(Arc::clone(plan));
+        }
+        plan.children().into_iter().find_map(find_matcher)
+    }
+    let matcher = find_matcher(&plan).expect("MatchRecognizePatternExec in plan");
+    let matcher_batches = collect(matcher, ctx.task_ctx()).await?;
+    for (idx, batch) in matcher_batches.iter().enumerate() {
+        assert!(
+            batch.num_rows() <= 2,
+            "matcher batch {idx} exceeded batch_size=2 with {} rows",
+            batch.num_rows()
+        );
+    }
+    let final_batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let combined =
+        datafusion::arrow::compute::concat_batches(&plan.schema(), &final_batches)?;
+    assert_eq!(combined.num_rows(), 5);
+    assert_eq!(
+        combined.column(0).as_primitive::<Int64Type>().values(),
+        &[1, 2, 3, 4, 5]
+    );
     Ok(())
 }

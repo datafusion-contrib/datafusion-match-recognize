@@ -47,8 +47,7 @@ use crate::execution::matching::row_loop::state::{
 };
 use crate::execution::matching::symbol_columns::MultiBatchBoolColumnsBacking;
 use crate::execution::matching::{
-    ExecutableOutputPlan, OutputPartitionBindings, PartitionKey, PatternMatcher,
-    PreparingPhysicalBoolColumns,
+    ExecutableOutputPlan, PartitionKey, PatternMatcher, PreparingPhysicalBoolColumns,
 };
 use crate::execution::metrics::PatternMetrics;
 use crate::execution::storage::accumulator::MatchAccumulator;
@@ -135,25 +134,19 @@ pub(in crate::execution) struct PartitionScan {
 impl PartitionScan {
     #[cfg(test)]
     pub fn try_new_for_test(
-        input_schema: SchemaRef,
+        _input_schema: SchemaRef,
         resolved_output: Arc<ExecutableOutputPlan>,
         flush_threshold: usize,
         yield_budget: usize,
         automaton: Arc<CompiledAutomaton>,
         base_match_number: u64,
     ) -> Result<Self> {
-        let output_bindings = OutputPartitionBindings::try_new(
-            input_schema.as_ref(),
-            resolved_output.as_ref(),
-            std::iter::empty(),
-        )?;
         Self::try_new(
             resolved_output,
             flush_threshold,
             crate::config::YieldPolicy::from_test_budget(yield_budget),
             automaton,
             base_match_number,
-            output_bindings,
             false,
             None,
             ExecutionPartitionId::new(0),
@@ -171,7 +164,6 @@ impl PartitionScan {
         yield_policy: crate::config::YieldPolicy,
         automaton: Arc<CompiledAutomaton>,
         base_match_number: u64,
-        output_bindings: OutputPartitionBindings,
         has_partition_by: bool,
         candidate_start_core_rows: Option<NonZeroUsize>,
         execution_partition_id: ExecutionPartitionId,
@@ -190,7 +182,6 @@ impl PartitionScan {
             automaton,
             flush_threshold,
             resolved_output,
-            output_bindings,
             presence_memory,
             summary_memory,
         )?;

@@ -141,7 +141,6 @@ ORDER BY part, match_no, seq_no, ord;
 1 7 L NULL 7 1
 1 8 H HIGH 8 1
 1 9 H HIGH 8 2
-1 NULL NULL NULL 9 1
 2 1 L NULL 1 1
 2 2 M NULL 2 1
 2 3 L NULL 3 1
@@ -149,7 +148,6 @@ ORDER BY part, match_no, seq_no, ord;
 2 5 H HIGH 5 1
 2 6 L NULL 6 1
 2 7 H HIGH 7 1
-2 NULL NULL NULL 8 1
 
 # CASE_ID: EXS-RPM-010
 # Extended variant 10: ALL ROWS PER MATCH OMIT EMPTY MATCHES for HIGH*.
@@ -294,7 +292,6 @@ ORDER BY part, match_no, seq_no, ord;
 1 7 5 NULL 7 1
 1 8 14 HIGH 8 1
 1 9 16 HIGH 8 2
-1 NULL NULL NULL 9 1
 2 1 4 NULL 1 1
 2 2 11 NULL 2 1
 2 3 6 NULL 3 1
@@ -302,7 +299,6 @@ ORDER BY part, match_no, seq_no, ord;
 2 5 17 HIGH 5 1
 2 6 5 NULL 6 1
 2 7 19 HIGH 7 1
-2 NULL NULL NULL 8 1
 
 # CASE_ID: EXS-RPM-014
 # Additional variant 14: SHOW EMPTY over HIGH* threshold 15.
@@ -338,7 +334,6 @@ ORDER BY part, match_no, seq_no, ord;
 1 7 5 NULL 7 1
 1 8 14 NULL 8 1
 1 9 16 HIGH 9 1
-1 NULL NULL NULL 10 1
 2 1 4 NULL 1 1
 2 2 11 NULL 2 1
 2 3 6 NULL 3 1
@@ -346,7 +341,6 @@ ORDER BY part, match_no, seq_no, ord;
 2 5 17 HIGH 5 1
 2 6 5 NULL 6 1
 2 7 19 HIGH 7 1
-2 NULL NULL NULL 8 1
 
 # CASE_ID: EXS-RPM-015
 # Additional variant 15: SHOW EMPTY by symbol band on part 1.
@@ -383,4 +377,3 @@ ORDER BY part, match_no, seq_no, ord;
 1 7 5 NULL 7 1
 1 8 14 HIGH 8 1
 1 9 16 HIGH 8 2
-1 NULL NULL NULL 9 1

@@ -306,7 +306,7 @@ MATCH_RECOGNIZE (
 );
 
 # CASE_ID: EXS-PAT-034
-# An empty pattern ending in `$` produces one match after the final input row.
+# An empty pattern ending in `$` produces no match past the final physical row.
 query I
 SELECT
     match_no
@@ -322,10 +322,9 @@ MATCH_RECOGNIZE (
 )
 ORDER BY match_no;
 ----
-1
 
 # CASE_ID: EXS-PAT-035
-# SHOW EMPTY MATCHES emits one row for an empty match after the final input row.
+# SHOW EMPTY MATCHES emits no row when only `$` would match past the final input row.
 query TII
 SELECT
     cls,
@@ -345,7 +344,6 @@ MATCH_RECOGNIZE (
 )
 ORDER BY match_no, seq_no;
 ----
-NULL 1 1
 
 # CASE_ID: EXS-PAT-036
 # A nullable end-anchored repeat starts after a row that fails its symbol.
@@ -361,7 +359,6 @@ FROM t MATCH_RECOGNIZE (
 );
 ----
 1 2 2
-2 0 NULL
 
 # CASE_ID: EXS-PAT-037
 # A broken prefix cannot supply the start of the final qualifying suffix.
@@ -377,7 +374,6 @@ FROM t MATCH_RECOGNIZE (
 );
 ----
 1 3 3
-2 0 NULL
 
 # CASE_ID: EXS-PAT-038
 # A bounded nullable end-anchored repeat keeps its actual suffix start.
@@ -393,7 +389,6 @@ FROM t MATCH_RECOGNIZE (
 );
 ----
 1 2 4
-2 0 NULL
 
 # CASE_ID: EXS-PAT-039
 # Input lookahead does not let a zero-row source consume at a later start.
@@ -410,7 +405,6 @@ FROM t MATCH_RECOGNIZE (
 );
 ----
 1 1 2 A
-2 0 NULL NULL
 
 # CASE_ID: EXS-PAT-040
 # A nullable repeated group starts at the first complete final A B sequence.
@@ -426,7 +420,6 @@ FROM t MATCH_RECOGNIZE (
 );
 ----
 1 4 2
-2 0 NULL
 
 # CASE_ID: EXS-PAT-041
 # Nullable alternation preserves the real full-partition path.
@@ -442,7 +435,6 @@ FROM t MATCH_RECOGNIZE (
 );
 ----
 1 3 1
-2 0 NULL
 
 # CASE_ID: EXS-PAT-042
 # Each logical partition can reject its first start and match a later suffix.
@@ -460,12 +452,10 @@ FROM t MATCH_RECOGNIZE (
 ORDER BY p, mn;
 ----
 p1 1 1 2
-p1 2 0 NULL
 p2 1 1 3
-p2 2 0 NULL
 
 # CASE_ID: EXS-PAT-043
-# All-row output includes the physical suffix followed by its terminal empty match.
+# All-row output includes only the physical suffix without a trailing terminal empty match.
 query ITII
 WITH t(id) AS (VALUES (1), (2), (3))
 SELECT id, cls, mn, seq
@@ -481,10 +471,9 @@ ORDER BY mn, seq;
 ----
 2 A 1 1
 3 A 1 2
-NULL NULL 2 1
 
 # CASE_ID: EXS-PAT-044
-# TO NEXT ROW keeps overlapping suffix matches before the terminal empty match.
+# TO NEXT ROW keeps overlapping suffix matches without a trailing terminal empty match.
 query III
 WITH t(id) AS (VALUES (1), (2), (3))
 SELECT mn, cnt, s
@@ -500,10 +489,9 @@ ORDER BY mn;
 ----
 1 2 2
 2 1 3
-3 0 NULL
 
 # CASE_ID: EXS-PAT-045
-# A terminal zero-width branch follows the earlier physical A matches.
+# Only physical A matches are emitted; the `$` branch produces no terminal empty match.
 query III
 WITH t(id) AS (VALUES (1), (2), (3))
 SELECT mn, cnt, s
@@ -518,10 +506,9 @@ ORDER BY mn;
 ----
 1 1 1
 2 1 3
-3 0 NULL
 
 # CASE_ID: EXS-PAT-046
-# A physical A match and the later terminal empty match are both retained.
+# Only the physical A match is emitted without a trailing terminal empty match.
 query III
 WITH t(id) AS (VALUES (1), (2), (3))
 SELECT mn, cnt, s
@@ -535,10 +522,9 @@ FROM t MATCH_RECOGNIZE (
 ORDER BY mn;
 ----
 1 1 1
-2 0 NULL
 
 # CASE_ID: EXS-PAT-064
-# Unanchored empty matches preserve composite/NULL keys and add one terminal marker.
+# Unanchored empty matches preserve composite/NULL keys at physical rows only.
 query TIIIIIIIIIIIIIIITI
 WITH t(p, q, id) AS (VALUES ('p', 1, 1), ('p', 1, 2), (NULL, 2, 1))
 SELECT p, q, id, mn, n, s, last_id, prev_id, next_id, prev_a, next_a, direct_id, filled_id, non_null, a_rows, total, cls, seq
@@ -557,13 +543,11 @@ FROM t MATCH_RECOGNIZE (
 ORDER BY p NULLS FIRST, q, mn;
 ----
 NULL 2 1 1 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
-NULL 2 NULL 2 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
 p 1 1 1 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
 p 1 2 2 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
-p 1 NULL 3 0 NULL NULL NULL NULL NULL NULL NULL 99 0 0 NULL NULL 1
 
 # CASE_ID: EXS-PAT-065
-# OMIT hides physical and terminal empties while preserving the consuming match's number.
+# OMIT hides physical empties while preserving the consuming match's number.
 query III
 WITH t(id) AS (VALUES (1), (2))
 SELECT id, mn, n
@@ -579,7 +563,7 @@ ORDER BY mn;
 2 2 1
 
 # CASE_ID: EXS-PAT-066
-# An empty input has no partition and therefore no terminal empty match.
+# An empty input has no partition and produces no match.
 query I
 WITH t(id) AS (SELECT 1 WHERE FALSE)
 SELECT COUNT(*)
@@ -594,7 +578,7 @@ FROM t MATCH_RECOGNIZE (
 0
 
 # CASE_ID: EXS-PAT-067
-# Computed keys preserve partition identity without inventing terminal input values.
+# Computed keys preserve partition identity on physical empty matches.
 query IIII
 WITH t(p, id) AS (VALUES (1, 1), (3, 2))
 SELECT p, id, mn, n FROM t MATCH_RECOGNIZE (
@@ -607,7 +591,6 @@ ORDER BY mn;
 ----
 1 1 1 0
 3 2 2 0
-NULL NULL 3 0
 
 # CASE_ID: EXS-PAT-068
 # Generic ONE ROW aggregation preserves the computed key on empty matches.
@@ -623,7 +606,6 @@ ORDER BY mn;
 ----
 1 1 0 0
 1 2 0 0
-1 3 0 0
 
 # CASE_ID: EXS-PAT-069
 # Scalar functions see NULL references; navigation defaults require a nonempty match.
@@ -644,10 +626,8 @@ ORDER BY p, mn;
 ----
 0 1 NULL 99 NULL 99 7 NULL NULL NULL NULL NULL 1 false
 0 2 NULL 99 NULL 99 7 NULL NULL NULL NULL NULL 1 false
-0 3 NULL 99 NULL 99 7 NULL NULL NULL NULL NULL 1 false
 1 1 1 1 1 1 7 99 2 99 2 A 1 false
 1 2 2 2 1 1 7 1 99 1 99 A 1 false
-1 3 NULL 99 NULL 99 7 NULL NULL NULL NULL NULL 1 false
 
 # CASE_ID: EXS-PAT-070
 # An optional end-anchored group can be skipped; the final X must not reject early A.

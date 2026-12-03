@@ -41,7 +41,7 @@ input and prepares packed `DOWN` and `UP` membership. It reads the selected
 | Field | Meaning |
 | --- | --- |
 | `normalized_pattern` | `[never]` proves no match is possible; `[epsilon]` accepts without consuming a row. Ordinary patterns omit it. |
-| `synthetic_filter=[...]` | Suppresses synthetic output rows (`omit_empty`, `omit_unmatched`, `omit_terminal_empty`, or `omit_unmatched, omit_terminal_empty`) when an outer predicate or planner rewrite eliminates them. |
+| `synthetic_filter=[...]` | Suppresses synthetic output rows (`omit_empty` or `omit_unmatched`) when an outer predicate or planner rewrite eliminates them. |
 | `defines=[name: Static, ...]` | Each complete predicate depends only on the input. Only SQL TRUE accepts a symbol. |
 | `static_input=PackedComparisons` | The matcher prepares memberships or leading local guards from supported comparisons after ordering. Boolean bindings cover residual cases. |
 | `static_input=PackedNavigation` | The matcher binds row expressions and eligible PREV/NEXT values over the ordered partition. This also applies to the static symbols of a mixed DEFINE program. |

@@ -112,17 +112,17 @@ async fn filters_preserve_numbering_anchors_and_rows_across_input_heads() -> Tes
         let optimized = context(batch_size, false).await?;
         let ordinary = context(batch_size, true).await?;
         for define in ["opt > 0", "opt > 0 AND SUM(A.ord) < 100"] {
-            for (pattern, mode, predicate, keeps_filter) in [
-                ("A*", SHOW, "ord IS NOT NULL", false),
-                ("A* $", SHOW, "ord IS NOT NULL", false),
-                ("^ A* $", SHOW, "ord IS NOT NULL", false),
-                ("A", UNMATCHED, "mn IS NOT NULL", false),
-                ("A*", SHOW, "cls IS NOT NULL", false),
-                ("A*", UNMATCHED, "cls IS NOT NULL", false),
-                ("A*", SHOW, "opt IS NOT NULL", true),
-                ("A*", SHOW, "ord IS NOT NULL AND opt > 0", true),
-                ("A", UNMATCHED, "mn = 1", true),
-                ("A*", SHOW, "cls = 'A'", true),
+            for (pattern, mode, predicate, keeps_filter, reduces_rows) in [
+                ("A*", SHOW, "ord IS NOT NULL", false, false),
+                ("A* $", SHOW, "ord IS NOT NULL", false, false),
+                ("^ A* $", SHOW, "ord IS NOT NULL", false, false),
+                ("A", UNMATCHED, "mn IS NOT NULL", false, true),
+                ("A*", SHOW, "cls IS NOT NULL", false, true),
+                ("A*", UNMATCHED, "cls IS NOT NULL", false, true),
+                ("A*", SHOW, "opt IS NOT NULL", true, false),
+                ("A*", SHOW, "ord IS NOT NULL AND opt > 0", true, false),
+                ("A", UNMATCHED, "mn = 1", true, true),
+                ("A*", SHOW, "cls = 'A'", true, true),
             ] {
                 let sql = query(pattern, mode, define, predicate);
                 let (expected, reference) =
@@ -135,12 +135,15 @@ async fn filters_preserve_numbering_anchors_and_rows_across_input_heads() -> Tes
                 let (reference_rows, _) = matcher_rows_and_filter(&reference);
                 let (rows, filter) = matcher_rows_and_filter(&plan);
                 assert_eq!(filter, keeps_filter, "{sql}\n{text}");
-                if pattern != "^ A* $" {
+                if reduces_rows {
                     assert!(
                         rows < reference_rows,
                         "{sql}\n{text}\n{rows} vs {reference_rows}"
                     );
                 } else {
+                    assert_eq!(rows, reference_rows, "{sql}\n{text}");
+                }
+                if pattern == "^ A* $" {
                     assert_eq!(actual, ["9 1 1 A", "9 2 1 A"]);
                 }
                 if predicate == "cls IS NOT NULL" {
@@ -168,10 +171,7 @@ async fn partition_keys_and_volatile_or_fallible_conjuncts_keep_their_sql_semant
         let (actual, _) =
             run_query_with_plan(&optimized, &sql, "partition binding").await?;
         assert_eq!(actual, expected, "{sql}");
-        assert_eq!(
-            actual.iter().any(|row| row.starts_with("7 NULL ")),
-            key == "p"
-        );
+        assert!(!actual.iter().any(|row| row.starts_with("7 NULL ")));
     }
     use datafusion::logical_expr::{ColumnarValue, Volatility, create_udf};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -265,7 +265,7 @@ async fn logically_nullable_encoded_columns_keep_their_physical_row_filter()
             assert_eq!(rows, ["1", "3"]);
             let (raw, filter) = matcher_rows_and_filter(&plan);
             assert!(filter);
-            assert_eq!(raw, if disabled { 4 } else { 3 });
+            assert_eq!(raw, 3);
         }
     }
     Ok(())
