@@ -3,7 +3,7 @@
 The repository includes a complete DataFusion application that installs the
 extension, registers nine rows, runs a `MATCH_RECOGNIZE` query, and checks every
 result value. Run this first example directly from a checkout, or add
-`datafusion-match-recognize = "0.56.0"` from crates.io as shown in
+`datafusion-match-recognize = "0.56.1"` from crates.io as shown in
 [Application integration](integration.md).
 
 From the repository root:

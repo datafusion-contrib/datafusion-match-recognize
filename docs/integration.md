@@ -24,7 +24,7 @@ release:
 ```toml
 [dependencies]
 datafusion = { version = "56.0.0", default-features = false }
-datafusion-match-recognize = "0.56.0"
+datafusion-match-recognize = "0.56.1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

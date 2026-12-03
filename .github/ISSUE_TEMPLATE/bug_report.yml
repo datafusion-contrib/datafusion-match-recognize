@@ -17,7 +17,7 @@ body:
     attributes:
       label: Version or commit
       description: Give the package version or full commit SHA that exhibits the problem.
-      placeholder: 0.56.0 or a full commit SHA
+      placeholder: 0.56.1 or a full commit SHA
     validations:
       required: true
 
