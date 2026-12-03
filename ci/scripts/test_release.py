@@ -81,15 +81,20 @@ class ReleaseTest(unittest.TestCase):
                 )
 
     def test_ci_prerequisite_requires_all_jobs_and_rejects_partial_scope(self):
+        self.assertIn("Public API MSRV", release_ci_status.REQUIRED_JOBS)
         jobs = [{"name": n, "run_attempt": 1, "conclusion": "success"} for n in release_ci_status.REQUIRED_JOBS]
         newer = {"name": jobs[1]["name"], "run_attempt": 2, "conclusion": "success"}
         release_ci_status.require_successful_jobs(jobs + [newer], "release-sha", "run-url")
 
         partial = [
-            {**j, "conclusion": "skipped" if j["name"] in {"Clippy and Documentation", "Standalone Adopters (Core)"} else "success"}
+            {**j, "conclusion": "skipped" if j["name"] in {"Clippy and Documentation", "Standalone Adopters (Core)", "Public API MSRV"} else "success"}
             for j in jobs
         ]
-        for incomplete in (jobs[1:], jobs + [{**newer, "conclusion": "skipped"}], jobs + [{**newer, "conclusion": "failure"}], partial):
+        msrv_skipped = [
+            {**j, "conclusion": "skipped" if j["name"] == "Public API MSRV" else "success"}
+            for j in jobs
+        ]
+        for incomplete in (jobs[1:], jobs + [{**newer, "conclusion": "skipped"}], jobs + [{**newer, "conclusion": "failure"}], partial, msrv_skipped):
             with self.subTest(jobs=incomplete), self.assertRaisesRegex(ValueError, "workflow_dispatch.*exact commit"):
                 release_ci_status.require_successful_jobs(incomplete, "release-sha", "run-url")
 
