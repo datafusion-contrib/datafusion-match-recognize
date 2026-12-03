@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 30
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
@@ -34,14 +36,16 @@ jobs:
       run: |
         msrv=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["rust-version"])')
         printf 'version=%s\n' "$msrv" >> "$GITHUB_OUTPUT"
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.msrv.outputs.version }}
         sccache-version: ${{ env.SCCACHE_VERSION }}
         mold-version: ${{ env.MOLD_VERSION }}
         protoc-version: ${{ env.PROTOC_VERSION }}
     - name: Select minimum Rust toolchain for commands
-      run: printf 'RUSTUP_TOOLCHAIN=%s\n' "${{ steps.msrv.outputs.version }}" >> "$GITHUB_ENV"
+      env:
+        MSRV_RUST: ${{ steps.msrv.outputs.version }}
+      run: printf 'RUSTUP_TOOLCHAIN=%s\n' "$MSRV_RUST" >> "$GITHUB_ENV"
     - name: Check minimal and complete facade features
       run: ci/scripts/modules/rust_msrv.sh
     - name: Report sccache statistics
@@ -72,6 +76,8 @@ jobs:
       run: |
         printf 'FUZZ_SEED=%s\n' "$((GITHUB_RUN_NUMBER * 10000))" >> "$GITHUB_ENV"
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
@@ -83,7 +89,7 @@ jobs:
         sudo chmod 600 /mnt/swapfile
         sudo mkswap /mnt/swapfile
         sudo swapon /mnt/swapfile
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         sccache-version: ${{ env.SCCACHE_VERSION }}
@@ -166,12 +172,14 @@ jobs:
     timeout-minutes: 60
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
     - name: Check build disk space
       run: ci/scripts/free_disk_space.sh
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         components: llvm-tools-preview

@@ -47,8 +47,8 @@ cargo test -p datafusion-match-recognize --lib core::
 
 | Change | Check |
 | --- | --- |
-| Markdown text and local links | `python3 ci/scripts/docs_lint.py` |
-| Workspace compilation | `python3 ci/scripts/modules/tracked_file_policy.py && python3 ci/scripts/docs_lint.py && cargo check --workspace --all-targets` |
+| Markdown links | `lychee '**/*.md'` |
+| Workspace compilation | `python3 ci/scripts/modules/tracked_file_policy.py && cargo check --workspace --all-targets` |
 | Broader checks | `./ci/scripts/modules/rust_lint.sh`, `./ci/scripts/modules/rust_clippy.sh`, `./ci/scripts/modules/rust_docs.sh`, `cargo test --workspace --all-targets --all-features`, `cargo test --workspace --doc --all-features`, and `cargo sqltest --substrait execution/synthetic` |
 
 Broaden validation when a failure or an affected dependency points to an

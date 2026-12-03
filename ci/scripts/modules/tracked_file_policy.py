@@ -19,24 +19,21 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import stat
 import subprocess
 import sys
-from pathlib import Path
 
 MAX_BYTES = 1_048_576
-BLOCKED_SUFFIXES = {
+BLOCKED_SUFFIXES = frozenset({
     ".tar", ".tgz", ".gz", ".zip", ".7z", ".xz", ".zst", ".bz2", ".parquet", ".pdf",
-}
+})
 ALLOWLIST: dict[str, str] = {}
 
 
 def validate(entries: list[tuple[str, int]]) -> list[str]:
-    """Validate tracked paths and their largest indexed/worktree size."""
-    errors = []
     paths = {path for path, _ in entries}
-    for path in sorted(ALLOWLIST.keys() - paths):
-        errors.append(f"stale allowlist entry: {path!r} is not tracked")
+    errors = [f"stale allowlist entry: {p!r} is not tracked" for p in sorted(ALLOWLIST.keys() - paths)]
     for path, size in entries:
         if path in ALLOWLIST:
             continue
@@ -49,96 +46,67 @@ def validate(entries: list[tuple[str, int]]) -> list[str]:
 
 def git(repo: Path, *args: str, input: bytes | None = None) -> bytes:
     return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        input=input,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=True,
+        ["git", "-C", str(repo), *args], input=input, capture_output=True, check=True
     ).stdout
 
 
-def tracked_entries(repo: Path) -> list[tuple[str, int]]:
-    """Inspect staged blobs and tracked worktree files without reading contents.
+def worktree_size(repo: Path, path: str) -> int | None:
+    if any((repo / p).is_symlink() for p in Path(path).parents if p != Path(".")):
+        raise RuntimeError(f"tracked worktree parent is not a directory: {path!r}")
+    try:
+        st = (repo / path).lstat()
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError as err:
+        raise RuntimeError(f"tracked worktree parent is not a directory: {path!r}") from err
+    if not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)):
+        raise RuntimeError(f"tracked worktree path is not a file: {path!r}")
+    return st.st_size
 
-    Missing or shrunken worktree files cannot hide an oversized indexed blob.
-    Staged deletions are absent from the index, and untracked files are ignored.
-    Symlinks use their own metadata; targets are never followed. Gitlinks are
-    submodule references rather than files owned by this repository.
-    """
+
+def tracked_entries(repo: Path) -> list[tuple[str, int]]:
+    """Return (path, max(index_size, worktree_size)) without reading blob contents."""
     repo = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel").rstrip(b"\n")))
-    indexed = []
+    indexed: list[tuple[str, bytes]] = []
     for record in git(repo, "ls-files", "--stage", "-z").split(b"\0"):
         if not record:
             continue
-        metadata, path = record.split(b"\t", 1)
-        mode, oid, stage = metadata.split()
+        meta, raw_path = record.split(b"\t", 1)
+        mode, oid, stage = meta.split()
         if stage != b"0":
-            raise RuntimeError(f"unmerged index entry: {os.fsdecode(path)!r}")
-        if mode == b"160000":
-            continue
-        indexed.append((os.fsdecode(path), oid))
+            raise RuntimeError(f"unmerged index entry: {os.fsdecode(raw_path)!r}")
+        if mode != b"160000":
+            indexed.append((os.fsdecode(raw_path), oid))
     if not indexed:
         return []
 
     oids = sorted({oid for _, oid in indexed})
-    metadata = git(
-        repo,
-        "cat-file",
-        "--batch-check=%(objectname) %(objecttype) %(objectsize)",
-        input=b"\n".join(oids) + b"\n",
-    )
-    sizes = {}
-    for record in metadata.splitlines():
-        fields = record.split()
+    batch = git(repo, "cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)", input=b"\n".join(oids) + b"\n")
+    sizes: dict[bytes, int] = {}
+    for line in batch.splitlines():
+        fields = line.split()
         if len(fields) != 3 or fields[1] != b"blob":
             raise RuntimeError("index object is not an available blob")
-        oid, _, size = fields
-        sizes[oid] = int(size)
+        sizes[fields[0]] = int(fields[2])
 
-    entries = []
-    for path, oid in indexed:
-        size = sizes[oid]
-        current = worktree_size(repo, path)
-        if current is not None:
-            size = max(size, current)
-        entries.append((path, size))
-    return entries
-
-
-def worktree_size(repo: Path, path: str) -> int | None:
-    """Read metadata without following a symlink in any path component."""
-    parts = Path(path).parts
-    current = repo
-    try:
-        for part in parts[:-1]:
-            current = current / part
-            if not stat.S_ISDIR(current.lstat().st_mode):
-                raise RuntimeError(f"tracked worktree parent is not a directory: {path!r}")
-        current = (repo / path).lstat()
-    except FileNotFoundError:
-        return None
-    if not (stat.S_ISREG(current.st_mode) or stat.S_ISLNK(current.st_mode)):
-        raise RuntimeError(f"tracked worktree path is not a file: {path!r}")
-    return current.st_size
+    return [
+        (path, max(sizes[oid], wt) if (wt := worktree_size(repo, path)) is not None else sizes[oid])
+        for path, oid in indexed
+    ]
 
 
 def main() -> int:
     if len(sys.argv) > 2:
         print(f"usage: {sys.argv[0]} [repository-root]", file=sys.stderr)
         return 2
-    repo = (
-        Path(sys.argv[1]).resolve()
-        if len(sys.argv) == 2
-        else Path(__file__).resolve().parents[3]
-    )
+    repo = Path(sys.argv[1]).resolve() if len(sys.argv) == 2 else Path(__file__).resolve().parents[3]
     try:
         errors = validate(tracked_entries(repo))
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"tracked-file policy: {error}", file=sys.stderr)
         return 1
     if errors:
-        for error in errors:
-            print(f"tracked-file policy: {error}", file=sys.stderr)
+        print("\n".join(f"tracked-file policy: {e}" for e in errors), file=sys.stderr)
         return 1
     print("tracked-file policy: OK (index and worktree metadata checked)")
     return 0

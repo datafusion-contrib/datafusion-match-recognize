@@ -46,7 +46,9 @@ jobs:
       actions: read
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with: { fetch-depth: 1 }
+      with:
+        fetch-depth: 1
+        persist-credentials: false
 
     - name: Require ordinary CI for the release commit
       id: ci
@@ -58,11 +60,13 @@ jobs:
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
 
-    - name: Verify workflow supply-chain pins
-      run: ./ci/scripts/modules/github_workflow_pins.py
-
-    - name: Run documentation lint
-      run: python3 ci/scripts/docs_lint.py
+    - name: Check documentation links
+      uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+      with:
+        lycheeVersion: ${{ env.LYCHEE_VERSION }}
+        args: "'**/*.md'"
+        output: target/ci/release/lychee.md
+        jobSummary: false
 
     - name: Test release tooling
       run: python3 ci/scripts/test_release.py
@@ -70,13 +74,16 @@ jobs:
     - name: Check build disk space
       run: ./ci/scripts/free_disk_space.sh
 
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         sccache-version: ${{ env.SCCACHE_VERSION }}
         mold-version: ${{ env.MOLD_VERSION }}
         protoc-version: ${{ env.PROTOC_VERSION }}
-        extra-tools: cargo-audit@${{ env.AUDIT_VERSION }},cargo-semver-checks@${{ env.SEMVER_CHECKS_VERSION }}
+        extra-tools: cargo-deny@${{ env.DENY_VERSION }},cargo-semver-checks@${{ env.SEMVER_CHECKS_VERSION }},zizmor@${{ env.ZIZMOR_VERSION }}
+
+    - name: Verify workflow security
+      run: zizmor --offline --no-progress .github
 
     - name: Validate release version
       id: version
@@ -119,13 +126,9 @@ jobs:
       id: semver
       run: ./ci/scripts/modules/workspace_packages.py semver
 
-    - name: Run dependency security audit
-      id: security
-      run: cargo audit
-
-    - name: Run license policy check
-      id: license
-      run: ./ci/scripts/modules/rust_license_policy.py
+    - name: Check advisories and licenses
+      id: deny
+      run: cargo deny --locked check advisories licenses
 
     - name: Verify publishable package contents
       id: contents
@@ -149,7 +152,7 @@ jobs:
       env:
         CI_TITLE: Release candidate
         CI_JOB_STATUS: ${{ job.status }}
-        CI_SCOPE: 'Exact-commit ordinary CI, release version, minimum Rust, docs.rs, SemVer, security/license checks, native Cargo dry run and packaged examples.'
+        CI_SCOPE: 'Exact-commit ordinary CI, release version, minimum Rust, docs.rs, SemVer, cargo-deny advisories/licenses, native Cargo dry run and packaged examples.'
         CI_STEPS_JSON: ${{ toJSON(steps) }}
 
   publish:
@@ -169,13 +172,15 @@ jobs:
       url: https://crates.io/crates/datafusion-match-recognize
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with: { fetch-depth: 1 }
+      with:
+        fetch-depth: 1
+        persist-credentials: false
 
     - name: Load pinned tool versions
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
 
-    - uses: ./.github/actions/rust-build-env
+    - uses: $/.github/actions/rust-build-env
       with:
         toolchain: ${{ steps.tool-versions.outputs.rust }}
         sccache-version: ${{ env.SCCACHE_VERSION }}

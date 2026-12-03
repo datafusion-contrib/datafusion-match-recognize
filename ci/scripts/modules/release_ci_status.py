@@ -26,7 +26,15 @@ import subprocess
 import sys
 
 
-REQUIRED_JOBS = ("Code Quality", "Build and Test")
+REQUIRED_JOBS = (
+    "Code Quality",
+    "Build and Test",
+    "Rust Unit and Integration Tests",
+    "SQL Logic and Snapshot Tests",
+    "Clippy and Documentation",
+    "Standalone Adopters (Core)",
+    "Standalone Adopters (Substrait)",
+)
 
 
 def successful_ci_run(runs: list[dict], sha: str) -> dict:

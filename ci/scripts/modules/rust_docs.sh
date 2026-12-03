@@ -16,7 +16,8 @@
 
 set -e
 
-export RUSTDOCFLAGS="-D warnings"
+: "${RUSTDOCFLAGS:=-D warnings}"
+export RUSTDOCFLAGS
 
 echo "Generating workspace documentation (doc build only; no doc tests)."
 cargo doc --document-private-items --no-deps --workspace --all-features

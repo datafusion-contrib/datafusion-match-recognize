@@ -62,7 +62,7 @@ route tests for planner choices, and controlled Rust tests for state lifetimes.
 | Realistic workloads, skew, memory, concurrency | `cargo test -p match-recognize-testing-e2e --test e2e upstream_count_ordering:: workload_regressions::` |
 | Changes spanning direct predicates and register state | `cargo test -p datafusion-match-recognize --all-features` |
 | Cross-engine compatibility (Trino / DuckDB) | `cargo sqltest --trino compatibility benchmarks` / `cargo sqltest --duckdb compatibility benchmarks` |
-| Markdown and local links | `python3 ci/scripts/docs_lint.py` |
+| Markdown and local links | `lychee '**/*.md'` |
 
 Use `cargo sqltest <path>` on one file or the narrowest directory under
 `match-recognize-testing-e2e/test_files/`. For intentional expectation updates,
