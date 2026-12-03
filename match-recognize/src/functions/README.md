@@ -62,6 +62,6 @@ Run `cargo test -p datafusion-match-recognize --lib functions::` and
 workspace root for package tests and navigation SQL coverage.
 
 [crate-root]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/README.md
-[manual-registration]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/README.md#manual-registration
+[manual-registration]: https://docs.rs/datafusion-match-recognize/latest/datafusion_match_recognize/advanced/fn.register_state.html
 [planning]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/docs/planning/README.md
 [support]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/docs/sql/reference.md#expressions-and-functions

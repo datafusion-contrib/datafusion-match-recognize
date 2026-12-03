@@ -5,158 +5,127 @@
 [![docs.rs][docs-rs-badge]][docs-rs]
 [![License: Apache-2.0][license-badge]][license]
 
-Standalone, upstream-oriented Apache DataFusion physical operator and engine for
-**hash-grouped per-partition ordering** (`PARTITION BY ... ORDER BY ...`) with
-optional single-pass whole-partition bitmask pruning, bounded `MemoryPool`
-execution, radix hash-partitioned spilling, and cooperative yielding.
+Per-partition hash-grouped ordering for [Apache DataFusion](https://datafusion.apache.org/).
 
-Maintained in the [`datafusion-match-recognize`][repo] workspace with **zero
-dependency on `datafusion-match-recognize`** so it can be used independently
-with DataFusion window functions or custom operators and proposed directly
-upstream to Apache DataFusion (`datafusion-physical-plan`).
+Window functions like `OVER (PARTITION BY user_id ORDER BY ts)` only need rows
+ordered *within* each partition, not globally sorted across all keys, yet
+standard DataFusion plans insert a full `SortExec(user_id, ts)`. This crate
+provides [`HashGroupedOrderExec`][exec-docs], which hash-groups by partition
+key and sorts each partition independently, and [`HashGroupedOrderRule`][rule-docs],
+a drop-in physical optimizer rule that rewrites partitioned window sorts
+automatically.
 
-> [!WARNING]
-> **Early preview — not ready for production.**
-> Treat the DataFusion `56` release line as experimental; APIs and internal
-> execution behavior may still change, and production readiness is not expected
-> before DataFusion `57` at the earliest.
+> **Early preview — not ready for production.** APIs and internal execution
+> behavior may change on the DataFusion `56` line. Production readiness is not
+> expected before DataFusion `57`.
 
 ## Quick Start
 
-Register [`HashGroupedOrderRule`][optimizer-source] on your DataFusion session
-to replace `SortExec([partition_by..., order_by...])` beneath partitioned
-`WindowAggExec` and `BoundedWindowAggExec` operators with
-[`HashGroupedOrderExec`][exec-source]:
+Add `datafusion-hash-grouped-order` alongside the matching `datafusion` major version:
+
+```toml
+[dependencies]
+datafusion = "56"
+datafusion-hash-grouped-order = "0.56"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Register [`HashGroupedOrderRule`][rule-docs] on your `SessionStateBuilder`:
 
 ```rust
 use std::sync::Arc;
+
+use datafusion::error::Result;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::SessionContext;
 use datafusion_hash_grouped_order::HashGroupedOrderRule;
 
-let state = SessionStateBuilder::new()
-    .with_default_features()
-    .with_physical_optimizer_rule(Arc::new(HashGroupedOrderRule::default()))
-    .build();
-let ctx = SessionContext::new_with_state(state);
+#[tokio::main]
+async fn main() -> Result<()> {
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_physical_optimizer_rule(Arc::new(HashGroupedOrderRule::default()))
+        .build();
+    let ctx = SessionContext::new_with_state(state);
+
+    ctx.sql(
+        "CREATE TABLE events (user_id VARCHAR, ts BIGINT) AS VALUES
+            ('u1', 20), ('u2', 10), ('u1', 10), ('u2', 30)",
+    )
+    .await?
+    .collect()
+    .await?;
+
+    let query = "
+        SELECT user_id, ts,
+               ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY ts) AS rn
+        FROM events
+    ";
+
+    ctx.sql(&format!("EXPLAIN {query}")).await?.show().await?;
+    Ok(())
+}
 ```
 
-Custom physical operators can also register a [`GroupedOrderConsumer`][optimizer-source]
-via `HashGroupedOrderRule::default().with_consumer(...)` to opt into
-`GroupEmitOrder::Unordered`, `PartitionMaskExtractor` pre-sort pruning, and
-zero-boundary-scan grouped batches (`execute_grouped()`).
+In the physical plan, `SortExec: expr=[user_id@0 ASC NULLS LAST, ts@1 ASC NULLS LAST]`
+beneath `BoundedWindowAggExec` is replaced with:
 
-## Compatibility
+```text
+BoundedWindowAggExec: wdw=[row_number() PARTITION BY [events.user_id] ORDER BY [events.ts ASC NULLS LAST] ...], mode=[Sorted]
+  HashGroupedOrderExec: partition=[user_id@0], order=[ts@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+    DataSourceExec: partitions=1, partition_sizes=[1]
+```
 
-This crate depends on the official Apache DataFusion `56.0.0` release from
-crates.io (using Arrow `60.2.0` via `datafusion::arrow`). Host applications must
-use the matching DataFusion `56` crates.io release line so Rust types agree. See
-the repository [status table][workspace-status] for the current toolchain and
-minimum supported Rust version (`1.95.0`).
+## When It Helps
 
-Read the README and Rustdoc from the revision your application pins. Links to
-the `main` branch describe current development and may cover a later revision.
+- **Many partitions:** replaces a single `O(N log N)` global sort across all
+  keys with `O(N)` hash grouping followed by small, cache-friendly per-partition
+  sorts.
+- **Already-ordered inputs:** detects inputs already ordered by the `ORDER BY`
+  columns and skips per-partition sorting.
+- **Whole-partition pruning (custom operators):** attaches a
+  [`PartitionMaskExtractor`][filter-docs] during hash grouping to drop
+  partitions that cannot match before sorting or gathering output columns.
+- **Bounded memory:** reserves memory through DataFusion's `MemoryPool`, spills
+  hash-partitioned runs to disk under memory pressure, and yields cooperatively.
 
-## Why this exists
-
-Relational operators with `PARTITION BY p ORDER BY seq` (such as
-`MATCH_RECOGNIZE`, `WindowAggExec`, `BoundedWindowAggExec`, and ordered
-aggregates) do not require a global sort across distinct values of `p`. Standard
-plans nevertheless insert a full `O(N log N)` `SortExec(p, seq)` across every
-worker partition.
-
-`HashGroupedOrderExec` replaces that global sort with:
-
-1. **Pass 1 (`O(N)`):** hash-group rows by `p` using DataFusion's native
-   `GroupValues` (inheriting typed primitive/byte/multi-column hash tables and
-   typed key equality and null grouping), optionally ORing a
-   per-partition presence bitmask via a pluggable `PartitionMaskExtractor`.
-2. **Whole-partition pruning (`O(G)`):** drop any logical partition whose
-   accumulated presence mask does not satisfy `required_mask` *before*
-   scattering, sorting, or gathering columns.
-3. **Pass 2 (`O(G + N_surviving)`):** prefix-sum and scatter only surviving row
-   references into a single contiguous CSR buffer. Fixed-width ordering keys up
-   to 384 encoded bits can be extracted sequentially per input batch and stored
-   alongside each `RowRef`. If the wider entries exceed the memory budget,
-   scatter falls back to 8-byte row references without forcing a spill.
-4. **Pass 3 (`O(sum n_g log n_g)` in L1 cache):** sort each surviving partition
-   by `order_by` in a reusable L1 scratch buffer (with an `O(n_g)` already-sorted
-   fast-skip and `InputOrderHint::Linear` zero-sort mode), then coalesce
-   surviving partitions into session-sized `RecordBatch`es alongside explicit
-   `PartitionRange` boundaries.
-
-Output gathers retain compact `RowRef` coordinates and expand them only for
-columns requiring Arrow `interleave`. With at least four retained batches and
-64 output rows, an optional, reusable batch-bucket plan groups reads by source
-batch. Primitive columns and inline/shared byte views scatter into the small
-output buffer, copying values and validity together. Single-batch primitive
-gathers also bypass `interleave`; fragmented byte views retain their sequential
-compaction path. Bucket-plan memory is reserved before emission, and a denied
-reservation uses the normal gather path. Tiny tails skip bucket construction.
-
-Fixed multi-column sorts pack up to 512 encoded bits into 64-bit words,
-including null ranks and sort direction. Wider keys retain the full nullable
-representation; equal keys always break ties by arrival-order `RowRef`.
+When a table has only a few very large partitions, per-partition sorting
+approaches a global sort. Queries with `LIMIT` pushdown (`TopK` sorts) are left
+untouched automatically.
 
 ## Key APIs
 
-- [`HashGroupedOrderExec`][exec-source]: DataFusion `ExecutionPlan` supporting
-  both standard `execute()` (`SendableRecordBatchStream`) and zero-boundary-scan
-  `execute_grouped()` (`SendableGroupedBatchStream` emitting `GroupedBatch` with
-  explicit `PartitionRange` slices).
-- [`GroupEmitOrder`][config-source]:
-  - `Unordered`: emit surviving partitions in hash-group order (zero group-key
-    sorting).
-  - `PartitionKeyOrder`: sort only the `G` surviving distinct group keys in
-    `O(G log G)` so output `EquivalenceProperties` satisfies
-    `[partition_by..., order_by...]` natively for drop-in compatibility with
-    `WindowAggExec` / `BoundedWindowAggExec` / `SortPreservingMergeExec`.
-- [`PartitionMaskExtractor`][filter-source] (`BooleanColumnsMaskFilter`,
-  `PackedMaskColumnFilter`): generic NFA-agnostic whole-partition pruning hook.
-- [`HashGroupedOrderRule`][optimizer-source] + `GroupedOrderConsumer`
-  (`WindowAggConsumer`): standalone `PhysicalOptimizerRule` with a pluggable
-  consumer hook—replacing `SortExec(p, seq)` beneath
-  `WindowAggExec`/`BoundedWindowAggExec` by default and letting external
-  consumers such as `MatchRecognizePatternExec` opt into
-  `GroupEmitOrder::Unordered`, `PartitionMaskExtractor` pre-sort pruning, and
-  grouped-input mode (`execute_grouped()`) while passing DataFusion's
-  `check_plan_tree_sanity` natively.
+- [`HashGroupedOrderRule`][rule-docs]: rewrites `SortExec` beneath
+  `WindowAggExec` and `BoundedWindowAggExec` by default (via
+  [`WindowAggConsumer`][window-consumer-docs]). Call `.with_consumer(...)` to
+  register custom [`GroupedOrderConsumer`][consumer-docs] operators.
+- [`HashGroupedOrderExec`][exec-docs]: `ExecutionPlan` supporting both standard
+  `execute()` and `execute_grouped()` (emitting
+  [`GroupedBatch`][grouped-batch-docs] batches with explicit
+  [`PartitionRange`][partition-range-docs] boundaries).
+- [`GroupEmitOrder`][emit-order-docs]: emit partitions in `PartitionKeyOrder`
+  (preserving `[partition_by..., order_by...]` ordering equivalence for window
+  operators and `SortPreservingMergeExec`) or `Unordered` (skipping group-key
+  sorting for consumers that don't need it).
+- [`PartitionMaskExtractor`][filter-docs] & [`HashGroupedOrderConfig`][config-docs]:
+  optional single-pass partition pruning
+  ([`BooleanColumnsMaskFilter`][bool-filter-docs],
+  [`PackedMaskColumnFilter`][packed-filter-docs]), spill settings, input-order
+  hints, and cooperative yielding.
 
-### Floating partition keys
+## DataFusion Compatibility
 
-The standalone constructors fold signed zero and all NaN payloads into one key
-per class. The normalized expression is also the distribution and spill-sort
-key. Output arrays retain the original floating-point bits. SQL matcher rewrites
-reuse the partition expressions already bound by DataFusion planning. Those
-expressions fold signed zero and preserve distinct NaN payloads. A consumer
-with raw floating keys can keep its original sort when signed zeros are
-distinguishable.
+Pre-1.0 releases track DataFusion's major version (`0.<datafusion-major>.<patch>`):
 
-## Release Benchmark Harness
-
-Compare `HashGroupedOrderExec` against DataFusion's `SortExec(p, seq)` across
-dense `Int64`, 1%-sparse pruned, already-ordered/`Linear`, mixed
-`Utf8View`/`Decimal128`, and `Partitioning::Range` workloads on a quiet host:
-
-```bash
-cargo bench -p datafusion-hash-grouped-order --bench hash_grouped_vs_sort -- \
-  --partitions 200000 --rows-per-partition 50 --workers 8 --warmups 2 --iters 5
-```
-
-`cargo bench` defaults to the 10M-row settings above.
-`cargo test --workspace --all-targets` runs all five scenarios at smoke scale
-(10,000 rows, two workers, one warmup and one retained execution). A direct
-invocation without arguments also runs the smoke suite.
-
-Pass `--smoke` to request smoke scale explicitly. For isolated hardware PMU
-measurements, run the binary with `--scenario <name> --arm <arm>` under
-`perf stat -e instructions:u,cycles:u`. Those benchmark options select the
-full-scale defaults unless you override them.
+| `datafusion-hash-grouped-order` | Apache DataFusion |
+| --- | --- |
+| `0.56.x` | `56.x` |
 
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE][license] and
-[NOTICE][notice].
+[NOTICE][notice]. Maintained as a standalone crate in the
+[`datafusion-match-recognize`][repo] repository.
 
 [ci-badge]: https://github.com/datafusion-contrib/datafusion-match-recognize/actions/workflows/ci.yml/badge.svg
 [ci-workflow]: https://github.com/datafusion-contrib/datafusion-match-recognize/actions/workflows/ci.yml
@@ -165,11 +134,17 @@ Licensed under the Apache License, Version 2.0. See [LICENSE][license] and
 [docs-rs-badge]: https://img.shields.io/docsrs/datafusion-hash-grouped-order
 [docs-rs]: https://docs.rs/datafusion-hash-grouped-order
 [license-badge]: https://img.shields.io/crates/l/datafusion-hash-grouped-order.svg
+[exec-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/exec/struct.HashGroupedOrderExec.html
+[rule-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/optimizer/struct.HashGroupedOrderRule.html
+[consumer-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/optimizer/trait.GroupedOrderConsumer.html
+[window-consumer-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/optimizer/struct.WindowAggConsumer.html
+[grouped-batch-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/engine/struct.GroupedBatch.html
+[partition-range-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/engine/struct.PartitionRange.html
+[emit-order-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/config/enum.GroupEmitOrder.html
+[filter-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/filter/trait.PartitionMaskExtractor.html
+[bool-filter-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/filter/struct.BooleanColumnsMaskFilter.html
+[packed-filter-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped-order/filter/struct.PackedMaskColumnFilter.html
+[config-docs]: https://docs.rs/datafusion-hash-grouped-order/latest/datafusion_hash_grouped_order/config/struct.HashGroupedOrderConfig.html
 [repo]: https://github.com/datafusion-contrib/datafusion-match-recognize
-[workspace-status]: https://github.com/datafusion-contrib/datafusion-match-recognize#status
-[config-source]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/hash-grouped-order/src/config.rs
-[exec-source]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/hash-grouped-order/src/exec.rs
-[filter-source]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/hash-grouped-order/src/filter.rs
-[optimizer-source]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/hash-grouped-order/src/optimizer.rs
 [license]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/hash-grouped-order/LICENSE
 [notice]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/hash-grouped-order/NOTICE

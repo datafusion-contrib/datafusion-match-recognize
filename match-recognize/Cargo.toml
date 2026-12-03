@@ -15,7 +15,7 @@
 
 [package]
 name = "datafusion-match-recognize"
-description = "MATCH_RECOGNIZE extension for DataFusion"
+description.workspace = true
 version.workspace = true
 edition.workspace = true
 license.workspace = true

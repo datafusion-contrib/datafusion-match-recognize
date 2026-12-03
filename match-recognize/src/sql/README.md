@@ -78,8 +78,7 @@ These entry points are internal (`pub(crate)`) to `datafusion-match-recognize`.
 `new_match_recognize_context` is the supported application path. Hosts
 performing manual component registration should call `advanced::register_state`
 (which registers the functions and, when `sql` is enabled, the SQL relation
-planner) as part of the complete [manual registration][manual-registration]
-sequence in the [`datafusion-match-recognize` README][crate-root].
+planner) as part of the complete [manual registration][manual-registration] sequence.
 
 ## Related Documentation
 
@@ -94,7 +93,6 @@ and `cargo sqltest .srt` from the workspace root for the SQL adapter, planning
 module, and source snapshots.
 
 [boundaries]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/docs/query_lifecycle.md#find-the-code
-[crate-root]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/README.md
-[manual-registration]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/README.md#manual-registration
+[manual-registration]: https://docs.rs/datafusion-match-recognize/latest/datafusion_match_recognize/advanced/index.html
 [planning]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/docs/query_lifecycle.md#resolve-names
 [support]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/docs/sql/reference.md

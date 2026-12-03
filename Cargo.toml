@@ -24,7 +24,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-description = "MATCH_RECOGNIZE extension for DataFusion"
+description = "SQL MATCH_RECOGNIZE row-pattern matching for Apache DataFusion"
 version = "0.56.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -32,7 +32,7 @@ repository = "https://github.com/datafusion-contrib/datafusion-match-recognize"
 authors = ["Datadog <info@datadoghq.com>"]
 rust-version = "1.95.0"
 keywords = ["datafusion", "sql", "match-recognize", "cep", "arrow"]
-categories = ["database", "data-structures"]
+categories = ["database-implementations", "algorithms"]
 
 [workspace.dependencies]
 # Workspace members
