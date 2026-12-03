@@ -4,6 +4,13 @@
   <img src="docs/logo/logo.svg" width="440" alt="DataFusion MATCH_RECOGNIZE logo with an atom and a highlighted sequence of rows"/>
 </p>
 
+<p align="center">
+  <a href="https://github.com/datafusion-contrib/datafusion-match-recognize/actions/workflows/ci.yml"><img src="https://github.com/datafusion-contrib/datafusion-match-recognize/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
+  <a href="https://crates.io/crates/datafusion-match-recognize"><img src="https://img.shields.io/crates/v/datafusion-match-recognize.svg" alt="Crates.io"/></a>
+  <a href="https://docs.rs/datafusion-match-recognize"><img src="https://img.shields.io/docsrs/datafusion-match-recognize" alt="docs.rs"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/crates/l/datafusion-match-recognize.svg" alt="License: Apache-2.0"/></a>
+</p>
+
 This project implements SQL `MATCH_RECOGNIZE` for
 [Apache DataFusion](https://datafusion.apache.org/), a query engine for Rust
 applications. It is maintained under
@@ -21,6 +28,7 @@ individual rows in each match.
 [Runtime design and verification](#runtime-design-and-verification) ·
 [Workspace layout](#workspace-layout) ·
 [Status](#status) ·
+[Changelog](CHANGELOG.md) ·
 [Contributing](CONTRIBUTING.md)
 
 > [!WARNING]

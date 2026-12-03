@@ -1,5 +1,10 @@
 # `datafusion-hash-grouped-order`
 
+[![CI][ci-badge]][ci-workflow]
+[![Crates.io][crates-io-badge]][crates-io]
+[![docs.rs][docs-rs-badge]][docs-rs]
+[![License: Apache-2.0][license-badge]][license]
+
 Standalone, upstream-oriented Apache DataFusion physical operator and engine for
 **hash-grouped per-partition ordering** (`PARTITION BY ... ORDER BY ...`) with
 optional single-pass whole-partition bitmask pruning, bounded `MemoryPool`
@@ -153,6 +158,13 @@ full-scale defaults unless you override them.
 Licensed under the Apache License, Version 2.0. See [LICENSE][license] and
 [NOTICE][notice].
 
+[ci-badge]: https://github.com/datafusion-contrib/datafusion-match-recognize/actions/workflows/ci.yml/badge.svg
+[ci-workflow]: https://github.com/datafusion-contrib/datafusion-match-recognize/actions/workflows/ci.yml
+[crates-io-badge]: https://img.shields.io/crates/v/datafusion-hash-grouped-order.svg
+[crates-io]: https://crates.io/crates/datafusion-hash-grouped-order
+[docs-rs-badge]: https://img.shields.io/docsrs/datafusion-hash-grouped-order
+[docs-rs]: https://docs.rs/datafusion-hash-grouped-order
+[license-badge]: https://img.shields.io/crates/l/datafusion-hash-grouped-order.svg
 [repo]: https://github.com/datafusion-contrib/datafusion-match-recognize
 [workspace-status]: https://github.com/datafusion-contrib/datafusion-match-recognize#status
 [config-source]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/hash-grouped-order/src/config.rs
