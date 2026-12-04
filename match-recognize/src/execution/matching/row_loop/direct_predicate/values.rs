@@ -265,6 +265,12 @@ impl<'a> Value<'a> {
                 _ => unreachable!(),
             }));
         }
+        if matches!(op, O::Like | O::ILike) {
+            let (Self::Str(haystack), Self::Str(pattern)) = (self, rhs) else {
+                return Err(VmError::TypeMismatch);
+            };
+            return eval_like(haystack, pattern, op == O::ILike).map(Self::Bool);
+        }
         if matches!(op, O::AddInterval | O::SubInterval) {
             let (Self::I64(a), Self::I64(b)) = (self, rhs) else {
                 return Err(VmError::TypeMismatch);
@@ -483,4 +489,142 @@ fn eval_temporal_interval_cold(
         .ok_or(VmError::Overflow),
         _ => Err(VmError::TypeMismatch),
     }
+}
+
+/// Patterns within this byte bound cannot trigger Arrow's regex size limit and
+/// stay tightly bounded under two-pointer glob matching. Longer patterns (and
+/// non-ASCII `ILIKE`, which requires Unicode case folding) delegate to Arrow's
+/// `like`/`ilike` kernels to preserve exact semantics and errors.
+const MAX_DIRECT_LIKE_PATTERN_BYTES: usize = 256;
+
+#[inline]
+pub(super) fn eval_like(
+    haystack: &str,
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<bool, VmError> {
+    if pattern.len() > MAX_DIRECT_LIKE_PATTERN_BYTES {
+        return eval_like_via_arrow(haystack, pattern, case_insensitive);
+    }
+    if !case_insensitive {
+        return Ok(match_like_pattern::<false>(
+            haystack.as_bytes(),
+            pattern.as_bytes(),
+        ));
+    }
+    if haystack.is_ascii() && pattern.is_ascii() {
+        return Ok(match_like_pattern::<true>(
+            haystack.as_bytes(),
+            pattern.as_bytes(),
+        ));
+    }
+    eval_like_via_arrow(haystack, pattern, true)
+}
+
+#[cold]
+fn eval_like_via_arrow(
+    haystack: &str,
+    pattern: &str,
+    case_insensitive: bool,
+) -> Result<bool, VmError> {
+    // Pass array-vs-array (`op_binary`) so dynamic ILIKE preserves Arrow's
+    // `is_ascii = false` regex compilation semantics (e.g. `CompiledTooBig` on
+    // huge wildcard-free ASCII patterns); admitted literal patterns were
+    // already validated with a non-ASCII probe at compile time.
+    let values = LargeStringArray::from(vec![haystack]);
+    let patterns = LargeStringArray::from(vec![pattern]);
+    let matches = if case_insensitive {
+        datafusion::arrow::compute::ilike(&values, &patterns)
+    } else {
+        datafusion::arrow::compute::like(&values, &patterns)
+    }?;
+    Ok(matches.value(0))
+}
+
+#[inline]
+fn utf8_char_width(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first < 0xE0 {
+        2
+    } else if first < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Two-pointer SQL `LIKE` matcher operating directly on valid UTF-8 byte
+/// slices. ASCII `%`, `_`, and `\` never occur as UTF-8 continuation bytes, and
+/// advancing `_` and `%`-backtracking by full UTF-8 character widths keeps both
+/// cursors on character boundaries whenever a wildcard is visited.
+/// `IGNORE_CASE = true` is only invoked after verifying both slices are ASCII.
+fn match_like_pattern<const IGNORE_CASE: bool>(h: &[u8], p: &[u8]) -> bool {
+    let eq = |a: u8, b: u8| {
+        if IGNORE_CASE {
+            a.eq_ignore_ascii_case(&b)
+        } else {
+            a == b
+        }
+    };
+    let char_step = |b: u8| {
+        if IGNORE_CASE { 1 } else { utf8_char_width(b) }
+    };
+    let (mut hi, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_hi: usize = 0;
+
+    while hi < h.len() {
+        if pi < p.len() {
+            match p[pi] {
+                b'%' => {
+                    while pi < p.len() && p[pi] == b'%' {
+                        pi += 1;
+                    }
+                    if pi == p.len() {
+                        return true;
+                    }
+                    star_pi = Some(pi);
+                    star_hi = hi;
+                    continue;
+                }
+                b'_' => {
+                    hi += char_step(h[hi]);
+                    pi += 1;
+                    continue;
+                }
+                b'\\' => {
+                    // Trailing '\' matches a literal '\', matching arrow-string.
+                    let (expected, advance) = if pi + 1 < p.len() {
+                        (p[pi + 1], 2)
+                    } else {
+                        (b'\\', 1)
+                    };
+                    if eq(h[hi], expected) {
+                        hi += 1;
+                        pi += advance;
+                        continue;
+                    }
+                }
+                expected => {
+                    if eq(h[hi], expected) {
+                        hi += 1;
+                        pi += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_hi += char_step(h[star_hi]);
+            hi = star_hi;
+            pi = sp;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'%' {
+        pi += 1;
+    }
+    pi == p.len()
 }

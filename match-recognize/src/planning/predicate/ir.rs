@@ -187,6 +187,8 @@ pub enum VmBinaryOp {
     Le,
     IsDistinctFrom,
     IsNotDistinctFrom,
+    Like,
+    ILike,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PredicateNode {

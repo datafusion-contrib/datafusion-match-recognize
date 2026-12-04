@@ -429,17 +429,51 @@ fn structured_expression_export_is_rejected() {
             kind: Some(payload::source_expression::Kind::InputField(0))
         }
     );
-    let like = |similar| BoundMatchExpr::Like {
-        negated: false,
-        expr: Box::new(text.clone()),
-        pattern: Box::new(text.clone()),
-        escape_char: None,
-        case_insensitive: false,
-        similar,
-    };
+    let encoded_text =
+        crate::substrait::producer::encode_source_expr(&mut producer, &schema, &text)
+            .unwrap();
+    for (similar, escape_char) in [(false, Some('!')), (true, None)] {
+        let like_expr = BoundMatchExpr::Like {
+            negated: true,
+            expr: Box::new(supported.clone()),
+            pattern: Box::new(text.clone()),
+            escape_char,
+            case_insensitive: !similar,
+            similar,
+        };
+        assert_eq!(
+            crate::substrait::producer::encode_source_expr(
+                &mut producer,
+                &schema,
+                &like_expr
+            )
+            .unwrap(),
+            payload::SourceExpression {
+                kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
+                    negated: true,
+                    expr: Some(Box::new(payload::SourceExpression {
+                        kind: Some(payload::source_expression::Kind::InputField(0)),
+                    })),
+                    pattern: Some(Box::new(encoded_text.clone())),
+                    escape_char: escape_char.map(|ch| ch.to_string()),
+                    case_insensitive: !similar,
+                    similar,
+                }))
+            }
+        );
+    }
     for (expr, expected) in [
-        (like(false), "LIKE source expressions"),
-        (like(true), "LIKE source expressions"),
+        (
+            BoundMatchExpr::Like {
+                negated: false,
+                expr: Box::new(text.clone()),
+                pattern: Box::new(text.clone()),
+                escape_char: None,
+                case_insensitive: true,
+                similar: true,
+            },
+            "case-insensitive SIMILAR TO",
+        ),
         (
             BoundMatchExpr::Binary {
                 left: Box::new(text.clone()),

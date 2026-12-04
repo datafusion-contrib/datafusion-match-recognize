@@ -502,6 +502,87 @@ impl Compiler<'_> {
                     )
                 }
             }
+            Expr::Like(like) => {
+                if like.escape_char.unwrap_or('\\') != '\\' {
+                    return Err(EmissionFailure);
+                }
+                let (left, l, ls, lw, ll) = self.lower(&like.expr)?;
+                let (right, r, rs, rw, rl) = self.lower(&like.pattern)?;
+                if !l.scalar.is_string() || !r.scalar.is_string() {
+                    return Err(unsupported);
+                }
+                // DataFusion evaluates literal-only LIKE patterns via Arrow's
+                // `op_scalar`, which compiles the pattern even when the LHS is
+                // NULL. Verify any literal-only pattern up front so NULL rows
+                // cannot mask a `CompiledTooBig` error.
+                if rl {
+                    let mut pattern_expr = like.pattern.as_ref();
+                    loop {
+                        match pattern_expr {
+                            Expr::Alias(alias) => pattern_expr = alias.expr.as_ref(),
+                            Expr::Cast(cast) => pattern_expr = cast.expr.as_ref(),
+                            _ => break,
+                        }
+                    }
+                    let safe_literal = match pattern_expr {
+                        Expr::Literal(
+                            ScalarValue::Null
+                            | ScalarValue::Utf8(None)
+                            | ScalarValue::LargeUtf8(None)
+                            | ScalarValue::Utf8View(None),
+                            _,
+                        ) => true,
+                        Expr::Literal(
+                            ScalarValue::Utf8(Some(pat))
+                            | ScalarValue::LargeUtf8(Some(pat))
+                            | ScalarValue::Utf8View(Some(pat)),
+                            _,
+                        ) => crate::planning::expr_safety::like_pattern_is_safe(
+                            pat,
+                            like.case_insensitive,
+                        ),
+                        _ => false,
+                    };
+                    if !safe_literal {
+                        return Err(EmissionFailure);
+                    }
+                }
+                let op = if like.case_insensitive {
+                    VmBinaryOp::ILike
+                } else {
+                    VmBinaryOp::Like
+                };
+                let out_ty = VmType {
+                    scalar: T::Bool,
+                    nullable: l.nullable || r.nullable,
+                };
+                let binary = N::Binary {
+                    op,
+                    out_ty,
+                    left,
+                    right,
+                };
+                if like.negated {
+                    if self.nodes.len() >= self.context.limits.max_ir_nodes {
+                        return Err(ExpressionTooLarge);
+                    }
+                    let like_id = self.nodes.len() as u16;
+                    self.nodes.push(binary);
+                    (
+                        N::Unary {
+                            op: VmUnaryOp::Not,
+                            out_ty,
+                            input: like_id,
+                        },
+                        out_ty,
+                        ls.max(rs + 1),
+                        lw + rw + 2,
+                        ll && rl,
+                    )
+                } else {
+                    (binary, out_ty, ls.max(rs + 1), lw + rw + 1, ll && rl)
+                }
+            }
             Expr::TryCast(_) => return Err(UnsupportedCast),
             Expr::ScalarFunction(func)
                 if func.func == datafusion::functions::core::coalesce()
@@ -794,6 +875,7 @@ fn safe_cast(a: VmScalarType, b: VmScalarType) -> bool {
         || unsigned_rank(a)
             .zip(unsigned_rank(b))
             .is_some_and(|(ra, rb)| ra <= rb)
+        || matches!((a, b), (Utf8, LargeUtf8 | Utf8View) | (Utf8View, LargeUtf8))
         || matches!(
             (a, b),
             (

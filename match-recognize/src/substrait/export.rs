@@ -278,9 +278,10 @@ fn is_runtime_placeholder_column(node: &MatchRecognize, name: &str) -> bool {
 /// First apply DataFusion's type coercion to the retained expression. If the
 /// optimized projection still differs, delegate safe, non-fallible subtrees
 /// (bound columns, lossless widening casts, pure literal expressions,
-/// comparisons, Boolean connectives, `BETWEEN`, and `IN` lists) directly to
-/// DataFusion's own [`ExprSimplifier`] so optimizer rewrites stay in lockstep
-/// without simplifying functions, volatile expressions, or fallible casts.
+/// comparisons, Boolean connectives, `BETWEEN`, `IN` lists, and default-escape
+/// `LIKE`) directly to DataFusion's own [`ExprSimplifier`] so optimizer rewrites
+/// stay in lockstep without simplifying functions, volatile expressions, or
+/// fallible casts.
 pub(super) fn same_prepared_expression(
     actual: &Expr,
     expected: &Expr,
@@ -443,6 +444,8 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
                 || matches!(
                     (source_type, cast.field.data_type()),
                     (DataType::Float32, DataType::Float64)
+                        | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
+                        | (DataType::Utf8View, DataType::LargeUtf8)
                 ))
         }
         Expr::Not(inner)
@@ -467,6 +470,10 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
                 }
             }
             Ok(true)
+        }
+        Expr::Like(like) if like.escape_char.unwrap_or('\\') == '\\' => {
+            Ok(is_simplifier_safe_expr(&like.expr, schema)?
+                && is_simplifier_safe_expr(&like.pattern, schema)?)
         }
         Expr::BinaryExpr(binary)
             if matches!(

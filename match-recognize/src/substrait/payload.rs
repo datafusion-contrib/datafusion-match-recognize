@@ -112,7 +112,7 @@ impl Message for SourceExpression {
         ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
         match tag {
-            1 | 3..=16 => {
+            1 | 3..=17 => {
                 let _scope = super::wire::ExpressionScope::enter()?;
                 if matches!(tag, 6 | 8 | 11 | 14)
                     && wire_type == WireType::LengthDelimited
@@ -188,6 +188,8 @@ pub mod source_expression {
         Cast(super::CastExpr),
         #[prost(uint32, tag = "16")]
         InputField(u32),
+        #[prost(message, tag = "17")]
+        Like(super::LikeExpr),
     }
 }
 
@@ -327,6 +329,22 @@ pub struct CastExpr {
     pub expr: Option<Box<SourceExpression>>,
     #[prost(message, optional, tag = "2")]
     pub data_type: Option<substrait::proto::Type>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LikeExpr {
+    #[prost(bool, tag = "1")]
+    pub negated: bool,
+    #[prost(message, optional, tag = "2")]
+    pub expr: Option<Box<SourceExpression>>,
+    #[prost(message, optional, tag = "3")]
+    pub pattern: Option<Box<SourceExpression>>,
+    #[prost(string, optional, tag = "4")]
+    pub escape_char: Option<String>,
+    #[prost(bool, tag = "5")]
+    pub case_insensitive: bool,
+    #[prost(bool, tag = "6")]
+    pub similar: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]

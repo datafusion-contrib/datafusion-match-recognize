@@ -1691,3 +1691,233 @@ async fn temporal_interval_overflow_preserves_physical_error()
     );
     Ok(())
 }
+
+#[test]
+fn direct_sql_like_matches_arrow_kernels_across_ascii_utf8_escapes_and_long_patterns() {
+    use datafusion::arrow::compute::{ilike, like};
+    use datafusion::logical_expr::expr::Like;
+
+    let haystacks = [
+        "",
+        "a",
+        "aa",
+        "abc",
+        "ABC",
+        "a%b",
+        "a_b",
+        "a\\b",
+        "a\\",
+        "a%\\",
+        "ab\\c",
+        "foo\nbar",
+        "foo\0bar",
+        "/department/electronics/product/1234",
+        "/DEPARTMENT/ELECTRONICS/PRODUCT/1234",
+        "café",
+        "CAFÉ",
+        "cafà",
+        "é\\",
+        "Straße",
+        "STRASSE",
+        "Kelvin",
+        "kelvin",
+        "ſtrong",
+        "strong",
+        "αβγ",
+        "ΑΒΓ",
+        "🎉🚀",
+        "🎉🎉🚀",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+    ];
+    let long_pattern = format!("/department/%/{}/%", "a".repeat(260));
+    let patterns = [
+        "",
+        "%",
+        "%%",
+        "_",
+        "__",
+        "a",
+        "abc",
+        "ABC",
+        "a%c",
+        "%b%",
+        "a\\%b",
+        "a\\_b",
+        "a\\\\b",
+        "a\\",
+        "a\\\\",
+        "a\\\\%",
+        "%\\",
+        "foo_bar",
+        "foo%bar",
+        "/department/%/product/%",
+        "%electronics%",
+        "/department/%",
+        "caf_",
+        "caf%",
+        "caf\\é",
+        "%\\é",
+        "é\\",
+        "α_γ",
+        "🎉_",
+        "🎉__",
+        "%🚀",
+        "%\\🚀",
+        "ſ%",
+        "s%",
+        "K%",
+        "k%",
+        "%a%a%a%a%b",
+        "%a%a%a%a%c",
+        long_pattern.as_str(),
+    ];
+
+    for &haystack in &haystacks {
+        let arr = StringArray::from(vec![haystack]);
+        for &pattern in &patterns {
+            let pat_scalar = StringArray::new_scalar(pattern);
+            for case_insensitive in [false, true] {
+                let expected = if case_insensitive {
+                    ilike(&arr, &pat_scalar).unwrap().value(0)
+                } else {
+                    like(&arr, &pat_scalar).unwrap().value(0)
+                };
+                let actual = eval_like(haystack, pattern, case_insensitive).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "haystack={haystack:?} pattern={pattern:?} ilike={case_insensitive}"
+                );
+            }
+        }
+    }
+
+    // Verify DirectPredicate compilation, negation, NULL propagation, ESCAPE '\',
+    // Utf8 -> Utf8View widening casts, and non-backslash escape rejection.
+    let make_like = |negated, expr, pattern, escape_char, case_insensitive| {
+        Expr::Like(Like::new(
+            negated,
+            Box::new(expr),
+            Box::new(pattern),
+            escape_char,
+            case_insensitive,
+        ))
+    };
+    let null_str = lit(ScalarValue::Utf8(None));
+    let eval_lit = |expr: &Expr| {
+        let predicate = bound(expr, &Schema::empty());
+        assert!(!predicate.has_direct_readers());
+        assert!(!predicate.has_total_register_predicate());
+        let mut stats = VmIrEvalStats::default();
+        predicate
+            .evaluate(
+                |s| match s {
+                    Source::Literal(v) => Value::scalar(v),
+                    _ => unreachable!(),
+                },
+                &mut stats,
+            )
+            .unwrap()
+    };
+
+    for (expr, expected) in [
+        (
+            make_like(
+                false,
+                lit("/dept/a/item/1"),
+                lit("/dept/%/item/%"),
+                None,
+                false,
+            ),
+            VmTriBool::True,
+        ),
+        (
+            make_like(
+                true,
+                lit("/dept/a/item/1"),
+                lit("/dept/%/item/%"),
+                None,
+                false,
+            ),
+            VmTriBool::False,
+        ),
+        (
+            make_like(
+                false,
+                lit("/DEPT/ELECTRONICS/1"),
+                lit("%electronics%"),
+                Some('\\'),
+                true,
+            ),
+            VmTriBool::True,
+        ),
+        (
+            make_like(
+                true,
+                lit("/DEPT/ELECTRONICS/1"),
+                lit("%books%"),
+                Some('\\'),
+                true,
+            ),
+            VmTriBool::True,
+        ),
+        (
+            make_like(false, null_str.clone(), lit("%"), None, false),
+            VmTriBool::Unknown,
+        ),
+        (
+            make_like(true, lit("abc"), null_str.clone(), None, false),
+            VmTriBool::Unknown,
+        ),
+        (
+            make_like(
+                false,
+                lit(ScalarValue::Utf8View(Some("hello_world".into()))),
+                Expr::Cast(datafusion::logical_expr::expr::Cast::new(
+                    Box::new(lit("hello\\_w%")),
+                    DataType::Utf8View,
+                )),
+                Some('\\'),
+                false,
+            ),
+            VmTriBool::True,
+        ),
+    ] {
+        assert_eq!(eval_lit(&expr), expected, "{expr}");
+    }
+
+    // Non-backslash escape characters must stay on the PhysicalExpr fallback.
+    let bad_escape = make_like(false, lit("a!%"), lit("a!%"), Some('!'), false);
+    assert!(compile_direct_predicate(&bad_escape, &VmCompileContext::default()).is_err());
+
+    // Unsafe literal-only patterns (including Cast-wrapped and COALESCE-wrapped
+    // patterns) must stay on the PhysicalExpr fallback so NULL haystacks cannot
+    // mask Arrow's `op_scalar` `CompiledTooBig` error, and dynamic ILIKE with
+    // oversized wildcard-free ASCII patterns must preserve `op_binary` errors.
+    let huge_ascii = "a".repeat(300_000);
+    assert!(
+        eval_like("a", &huge_ascii, true).is_err(),
+        "oversized wildcard-free ASCII ILIKE must match Arrow op_binary CompiledTooBig"
+    );
+    let cast_huge = make_like(
+        false,
+        lit(ScalarValue::LargeUtf8(None)),
+        Expr::Cast(datafusion::logical_expr::expr::Cast::new(
+            Box::new(lit(huge_ascii.clone())),
+            DataType::LargeUtf8,
+        )),
+        None,
+        true,
+    );
+    assert!(compile_direct_predicate(&cast_huge, &VmCompileContext::default()).is_err());
+    let coalesce_huge = make_like(
+        false,
+        null_str,
+        datafusion::functions::core::coalesce()
+            .call(vec![lit(ScalarValue::Utf8(None)), lit(huge_ascii)]),
+        None,
+        true,
+    );
+    assert!(
+        compile_direct_predicate(&coalesce_huge, &VmCompileContext::default()).is_err()
+    );
+}

@@ -161,8 +161,6 @@ ORDER BY part, match_no;
 
 # CASE_ID: EXS-DEF-136
 # LIKE supports a pattern-qualified field.
-# Structured source export is unsupported; its error contract has unit coverage.
-skipif substrait
 query II
 SELECT lp, nb
 FROM wp08_names
@@ -178,8 +176,6 @@ MATCH_RECOGNIZE (
 
 # CASE_ID: EXS-DEF-137
 # ILIKE supports a pattern-qualified field.
-# Structured source export is unsupported; its error contract has unit coverage.
-skipif substrait
 query II
 SELECT lp, nb
 FROM wp08_names

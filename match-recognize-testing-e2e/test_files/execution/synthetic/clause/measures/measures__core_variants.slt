@@ -541,8 +541,6 @@ true
 
 # CASE_ID: EXS-MEA-031
 # ONE ROW LIKE applies implicit LAST to each symbol's field.
-# Structured source export is unsupported; its error contract has unit coverage.
-skipif substrait
 query B
 WITH t(id, name, mask) AS (VALUES (1, 'apple', 'z%'), (2, 'banana', 'a%'))
 SELECT matched FROM t MATCH_RECOGNIZE (

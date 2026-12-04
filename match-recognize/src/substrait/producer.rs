@@ -764,11 +764,6 @@ pub(super) fn encode_source_expr(
                             input_schema,
                         )?)
                     }
-                    BoundMatchExpr::Like { .. } => {
-                        return plan_err!(
-                            "MATCH_RECOGNIZE Substrait export does not support LIKE source expressions"
-                        );
-                    }
                     expr => {
                         pending.push(Step::Build(expr, values.len()));
                         let first_child = pending.len();
@@ -858,12 +853,32 @@ fn rebuild_source_expr(
             expr: Some(Box::new(next())),
             data_type: Some(to_substrait_cast_type(producer, data_type)?),
         }),
+        BoundMatchExpr::Like {
+            negated,
+            escape_char,
+            case_insensitive,
+            similar,
+            ..
+        } => {
+            if *similar && *case_insensitive {
+                return plan_err!(
+                    "MATCH_RECOGNIZE Substrait export does not support case-insensitive SIMILAR TO"
+                );
+            }
+            Kind::Like(payload::LikeExpr {
+                negated: *negated,
+                expr: Some(Box::new(next())),
+                pattern: Some(Box::new(next())),
+                escape_char: escape_char.map(|ch| ch.to_string()),
+                case_insensitive: *case_insensitive,
+                similar: *similar,
+            })
+        }
         BoundMatchExpr::InputExpr(_)
         | BoundMatchExpr::InputColumn(_)
         | BoundMatchExpr::PatternField(_)
         | BoundMatchExpr::Metadata(_)
-        | BoundMatchExpr::Literal(_)
-        | BoundMatchExpr::Like { .. } => {
+        | BoundMatchExpr::Literal(_) => {
             unreachable!("source leaves do not need rebuilding")
         }
     };
