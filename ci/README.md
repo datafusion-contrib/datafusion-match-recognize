@@ -23,8 +23,11 @@ download script rejects missing or mismatched files.
 ## Workflow ownership
 
 [`ci.yml`](../.github/workflows/ci.yml) validates pull requests, pushes to `main`
-and `release/**`, and manual dispatches. Its branch/PR concurrency key cancels
-superseded runs and avoids duplicate feature-branch push runs.
+and `release/**` on the upstream repository, branch pushes on forks, and manual
+dispatches. Its branch/PR concurrency key cancels superseded runs, and the root
+`Code Quality` job gate skips non-`main`/non-`release/**` branch pushes on the
+upstream repository so contributors can run CI on their own forks before opening
+or updating a pull request without adding upstream push runs.
 
 The fast `Code Quality` job checks workflow security (`zizmor`), documentation
 links (`lychee`), Python tooling, source headers, and formatting, and selects
