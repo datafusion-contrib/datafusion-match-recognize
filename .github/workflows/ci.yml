@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, 'release/**']
+    branches-ignore:
+    - 'gh-readonly-queue/**'
+    - 'dependabot/**'
   pull_request:
   workflow_dispatch:
 
@@ -23,6 +25,13 @@ env:
 jobs:
   lint:
     name: Code Quality
+    # Upstream push runs stay limited to main and release/**; forks can run CI
+    # on any pushed branch using their own Actions concurrency pool.
+    if: >-
+      github.event_name != 'push' ||
+      github.repository != 'datafusion-contrib/datafusion-match-recognize' ||
+      github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/heads/release/')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
