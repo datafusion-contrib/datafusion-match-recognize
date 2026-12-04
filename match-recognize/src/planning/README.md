@@ -90,7 +90,7 @@ re-exported.
 
 Source-adapter capabilities restrict representable metadata. Complete-plan and node-only planning enforce the same
 admission. Low-level static constructors independently check residual
-candidate-state dependencies and the exact non-null Boolean input bindings.
+candidate-state dependencies and the exact Boolean input bindings.
 Optimizer rebuilding and physical binding preserve that checked boundary.
 
 Node-only helpers omit final output operators and are intended for interchange

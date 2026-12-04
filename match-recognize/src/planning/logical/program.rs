@@ -306,21 +306,24 @@ impl LogicalMatchProgram {
             let Some(field) = exact_internal_field(schema, &name)? else {
                 if symbol.predicate.static_expr().is_some() {
                     return plan_err!(
-                        "MATCH_RECOGNIZE static symbol result '{name}' must bind exactly one non-null Boolean input field"
+                        "MATCH_RECOGNIZE static symbol result '{name}' must bind exactly one Boolean input field"
                     );
                 }
                 // Candidate-evaluated symbols have no input membership column.
                 continue;
             };
-            if field.data_type() != &DataType::Boolean || field.is_nullable() {
+            if field.data_type() != &DataType::Boolean {
                 return plan_err!(
-                    "MATCH_RECOGNIZE symbol result '{name}' must be non-null Boolean"
+                    "MATCH_RECOGNIZE symbol result '{name}' must be Boolean"
                 );
             }
+            // Optimizer rewrites such as CSE splitting a CASE guard can
+            // conservatively widen a symbol column's schema nullability;
+            // matcher execution always evaluates symbol membership with SQL IS TRUE.
             slots.push(InternalSlotRequirement::new(
                 InternalSlotOwner::SymbolResult(symbol.id),
                 DataType::Boolean,
-                false,
+                field.is_nullable(),
             ));
         }
         self.matcher_input_slots = slots;

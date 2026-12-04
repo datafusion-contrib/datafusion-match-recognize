@@ -12,8 +12,8 @@ and `sqltests`.
   `nation`, `region`). All 48 are standard SQL:2016 queries verified against
   DataFusion and native DuckDB (`--tier duckdb-portable`); 47 (`--tier portable`,
   all except `COUNT(DISTINCT)` `C20`) also target Trino.
-- [`diagnostics/`](diagnostics/) (`--suite diagnostic`): **20** targeted
-  optimization diagnostics (`D01`–`D20`) covering packed comparisons/navigation,
+- [`diagnostics/`](diagnostics/) (`--suite diagnostic`): **21** targeted
+  optimization diagnostics (`D01`–`D21`) covering packed comparisons/navigation,
   hash-grouped ordering, pruning, DirectLinear/Registers/Typed/Direct summaries,
   Halo, compound `ONE ROW` and `DEFINE` navigation (`D12`, `D14`), terminal
   repeat, bounded memory, temporal registers, and an anti-overhead canary

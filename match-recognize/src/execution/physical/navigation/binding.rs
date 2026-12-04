@@ -24,10 +24,10 @@ use crate::execution::classification::{
 use crate::execution::physical::classification::{
     comparison_expr, comparison_type, membership, raw_column, typed_literal,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::ScalarValue;
 use datafusion::functions::core::coalesce::CoalesceFunc;
-use datafusion::logical_expr::Operator;
+use datafusion::logical_expr::{ColumnarValue, Operator};
 use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr,
@@ -35,6 +35,7 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr::utils::collect_columns;
+use datafusion::physical_expr_common::datum::apply_cmp;
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::PhysicalExpr;
 use std::{collections::HashSet, sync::Arc};
@@ -58,43 +59,65 @@ pub(super) fn bind_neighbor(
     })
 }
 
-/// Recognize `COALESCE(col, lit)` either directly as `ScalarFunctionExpr` or
-/// after DataFusion simplifies it to `CASE WHEN col IS NOT NULL THEN col ELSE
-/// lit END` (or the swapped `CASE WHEN col IS NULL THEN lit ELSE col END` form).
-pub(super) fn coalesce_column_literal(
+/// Recognize `COALESCE(inner, lit)` either directly as `ScalarFunctionExpr` or
+/// after DataFusion simplifies it to `CASE WHEN inner IS NOT NULL THEN inner
+/// ELSE lit END` (or the swapped `CASE WHEN inner IS NULL THEN lit ELSE inner
+/// END` form).
+fn coalesce_expr_literal(
     expr: &Arc<dyn PhysicalExpr>,
-) -> Option<(&Column, &ScalarValue)> {
+) -> Option<(&Arc<dyn PhysicalExpr>, &ScalarValue)> {
     if let Some(func) = expr.downcast_ref::<ScalarFunctionExpr>()
         && func.fun().inner().is::<CoalesceFunc>()
         && func.args().len() == 2
-        && let Some(col) = func.args()[0].downcast_ref::<Column>()
         && let Some(lit) = func.args()[1].downcast_ref::<Literal>()
     {
-        return Some((col, lit.value()));
+        return Some((&func.args()[0], lit.value()));
     }
     let case = expr.downcast_ref::<CaseExpr>()?;
     if case.expr().is_some() || case.when_then_expr().len() != 1 {
         return None;
     }
     let (when, then) = &case.when_then_expr()[0];
-    let else_expr = case.else_expr()?;
     if let Some(not_null) = when.downcast_ref::<IsNotNullExpr>()
-        && let Some(when_col) = not_null.arg().downcast_ref::<Column>()
-        && let Some(then_col) = then.downcast_ref::<Column>()
-        && when_col.index() == then_col.index()
-        && let Some(lit) = else_expr.downcast_ref::<Literal>()
+        && not_null.arg().eq(then)
     {
-        return Some((when_col, lit.value()));
+        return match case.else_expr() {
+            // `CaseExpr::try_new` strips an explicit `ELSE NULL` to `None`.
+            None => Some((then, &ScalarValue::Null)),
+            Some(else_expr) => else_expr
+                .downcast_ref::<Literal>()
+                .map(|lit| (then, lit.value())),
+        };
     }
+    let else_expr = case.else_expr()?;
     if let Some(is_null) = when.downcast_ref::<IsNullExpr>()
-        && let Some(when_col) = is_null.arg().downcast_ref::<Column>()
+        && is_null.arg().eq(else_expr)
         && let Some(lit) = then.downcast_ref::<Literal>()
-        && let Some(else_col) = else_expr.downcast_ref::<Column>()
-        && when_col.index() == else_col.index()
     {
-        return Some((when_col, lit.value()));
+        return Some((else_expr, lit.value()));
     }
     None
+}
+
+pub(super) fn coalesce_column_literal(
+    expr: &Arc<dyn PhysicalExpr>,
+) -> Option<(&Column, &ScalarValue)> {
+    let (inner, lit) = coalesce_expr_literal(expr)?;
+    Some((inner.downcast_ref::<Column>()?, lit))
+}
+
+/// Validate the fallback literal of a physical `COALESCE`/`CASE` against the
+/// column's exact Arrow type. Only a stripped `ELSE NULL` carries untyped
+/// `DataType::Null`; any other type mismatch errors in DataFusion at runtime.
+fn coalesce_default<'a>(
+    ty: &DataType,
+    lit: &'a ScalarValue,
+) -> Option<Option<&'a ScalarValue>> {
+    if lit.is_null() {
+        (lit.data_type().is_null() || lit.data_type() == *ty).then_some(None)
+    } else {
+        (lit.data_type() == *ty).then_some(Some(lit))
+    }
 }
 
 fn has_unsupported_merge_type(data_type: &DataType) -> bool {
@@ -116,77 +139,235 @@ fn has_unsupported_merge_type(data_type: &DataType) -> bool {
     }
 }
 
-/// Under SQL three-valued logic, `(lhs op COALESCE(col, d)) IS TRUE` for a
-/// strict comparison `op` is equivalent to `lhs op col` when `d` is NULL, and
-/// `(lhs op col) OR (col IS NULL AND lhs op d)` when `d` is non-NULL. This
-/// holds uniformly for nullable inputs, in-partition NULLs, and out-of-partition
-/// `PREV`/`NEXT` edges.
+enum CoalesceOther<'a> {
+    Column(&'a Column),
+    Literal(&'a ScalarValue),
+}
+
+fn coalesce_other(expr: &Arc<dyn PhysicalExpr>) -> Option<CoalesceOther<'_>> {
+    expr.downcast_ref::<Column>()
+        .map(CoalesceOther::Column)
+        .or_else(|| {
+            expr.downcast_ref::<Literal>()
+                .map(|lit| CoalesceOther::Literal(lit.value()))
+        })
+}
+
+fn neighbor_literal_atom(
+    neighbor: &Neighbor,
+    op: Operator,
+    value: ScalarValue,
+) -> StaticAtom {
+    if neighbor.shift == 0 {
+        StaticAtom::Literal(neighbor.column, op, value)
+    } else {
+        StaticAtom::NeighborLiteral(neighbor.clone(), op, value)
+    }
+}
+
+/// Validate that `col` and `default_lit` from `COALESCE(col, default_lit)` can
+/// be lowered without changing physical type or dictionary/container merge errors.
+fn validate_coalesce_column<'a>(
+    col: &Column,
+    default_lit: &'a ScalarValue,
+    shifts: &ShiftMap,
+    width: usize,
+    original: &'a Schema,
+) -> Option<(&'a DataType, Option<&'a ScalarValue>)> {
+    let source = shifts.get(&col.index()).map_or(col, |(src, ..)| src);
+    if source.index() >= width {
+        return None;
+    }
+    let ty = original.fields().get(col.index())?.data_type();
+    if has_unsupported_merge_type(ty)
+        || ty != original.fields().get(source.index())?.data_type()
+    {
+        return None;
+    }
+    Some((ty, coalesce_default(ty, default_lit)?))
+}
+
+fn eval_strict_cmp(lhs: &ScalarValue, op: Operator, rhs: &ScalarValue) -> Option<bool> {
+    match apply_cmp(
+        op,
+        &ColumnarValue::Scalar(lhs.clone()),
+        &ColumnarValue::Scalar(rhs.clone()),
+    )
+    .ok()?
+    {
+        ColumnarValue::Scalar(ScalarValue::Boolean(Some(matched))) => Some(matched),
+        _ => None,
+    }
+}
+
+/// Lower `COALESCE(col, default_lit) <op> v` and factored
+/// `COALESCE(col, default_lit) [NOT] IN (v1, ..., vk)`. Factoring NULL
+/// handling once avoids repeating `OR col IS NULL` per list entry and turns
+/// default-matching `NOT IN` into a pure conjunction.
+fn bind_coalesce_literals(
+    (col, default_lit): (&Column, &ScalarValue),
+    op: Operator,
+    literals: &[&ScalarValue],
+    shifts: &ShiftMap,
+    width: usize,
+    raw: &mut Vec<ProjectionExpr>,
+    original: &Schema,
+) -> Option<StaticFormula> {
+    let (ty, default_value) =
+        validate_coalesce_column(col, default_lit, shifts, width, original)?;
+    comparison_type(ty)?;
+    let mut rhs_values = Vec::with_capacity(literals.len());
+    for lit in literals {
+        let value = typed_literal(ty, lit)?;
+        StaticClassification::supports_comparison(op, &value).then_some(())?;
+        rhs_values.push(value);
+    }
+    let conjunctive = op == Operator::NotEq;
+    let default_matches = match default_value {
+        None => false,
+        Some(default_val) => {
+            let mut matched = conjunctive;
+            for rhs in &rhs_values {
+                let cmp = eval_strict_cmp(default_val, op, rhs)?;
+                if conjunctive {
+                    matched &= cmp;
+                } else {
+                    matched |= cmp;
+                }
+            }
+            matched
+        }
+    };
+    let neighbor = bind_neighbor(col, shifts, width, raw)?;
+    let mut formula = None;
+    for rhs in rhs_values {
+        let leaf = StaticFormula::Atom(neighbor_literal_atom(&neighbor, op, rhs));
+        formula = Some(match formula {
+            None => leaf,
+            Some(acc) if conjunctive => StaticFormula::And(Box::new(acc), Box::new(leaf)),
+            Some(acc) => StaticFormula::Or(Box::new(acc), Box::new(leaf)),
+        });
+    }
+    let formula = formula?;
+    if default_matches {
+        Some(StaticFormula::Or(
+            Box::new(formula),
+            Box::new(StaticFormula::Atom(StaticAtom::IsNull(neighbor, true))),
+        ))
+    } else {
+        Some(formula)
+    }
+}
+
+/// Under SQL three-valued logic, for any strict comparison `P(x)` evaluated in
+/// `IS TRUE` polarity, `(P(COALESCE(col, d))) IS TRUE` is equivalent to
+/// `P(col) IS TRUE` when `d` is NULL, and
+/// `(P(col) IS TRUE) OR (col IS NULL AND (P(d) IS TRUE))` when `d` is non-NULL.
+/// Handles `COALESCE(col, d) <op> column|literal` (and swapped) uniformly across
+/// nullable inputs, in-partition NULLs, and out-of-partition `PREV`/`NEXT` edges
+/// (including 3-arg defaults).
 pub(super) fn bind_coalesce_comparison(
     expr: &Arc<dyn PhysicalExpr>,
     shifts: &ShiftMap,
     width: usize,
     raw: &mut Vec<ProjectionExpr>,
-    original: &datafusion::arrow::datatypes::Schema,
+    original: &Schema,
 ) -> Option<StaticFormula> {
     let binary = expr.downcast_ref::<BinaryExpr>()?;
-    let (current, op, coalesced, default_lit) = if let Some(col) =
-        binary.left().downcast_ref::<Column>()
-        && let Some((c, lit)) = coalesce_column_literal(binary.right())
+    let (coalesced, default_lit, op, other) = if let Some((c, lit)) =
+        coalesce_column_literal(binary.left())
+        && let Some(other) = coalesce_other(binary.right())
     {
-        (col, *binary.op(), c, lit)
-    } else if let Some(col) = binary.right().downcast_ref::<Column>()
-        && let Some((c, lit)) = coalesce_column_literal(binary.left())
+        (c, lit, *binary.op(), other)
+    } else if let Some((c, lit)) = coalesce_column_literal(binary.right())
+        && let Some(other) = coalesce_other(binary.left())
     {
-        (col, binary.op().swap()?, c, lit)
+        (c, lit, binary.op().swap()?, other)
     } else {
         return None;
     };
-    if current.index() >= width || !is_strict_comparison(op) {
+    if !is_strict_comparison(op) {
         return None;
     }
-    let source = shifts
-        .get(&coalesced.index())
-        .map_or(coalesced, |(src, ..)| src);
-    let ty = original.fields().get(current.index())?.data_type();
-    comparison_type(ty)?;
-    // COALESCE and CASE merge backing dictionary values, which can overflow
-    // the key type even when both operands have the same dictionary type.
-    // Keep that evaluation upstream to preserve its errors. comparison_type
-    // already excludes the other merge-unsafe types (nested, Union, run-end).
-    if matches!(ty, DataType::Dictionary(..))
-        || ty != original.fields().get(source.index())?.data_type()
-    {
-        return None;
+    match other {
+        CoalesceOther::Literal(rhs_lit) => bind_coalesce_literals(
+            (coalesced, default_lit),
+            op,
+            &[rhs_lit],
+            shifts,
+            width,
+            raw,
+            original,
+        ),
+        CoalesceOther::Column(other_col) => {
+            let (ty, default_value) = validate_coalesce_column(
+                coalesced,
+                default_lit,
+                shifts,
+                width,
+                original,
+            )?;
+            comparison_type(ty)?;
+            let other_source = shifts
+                .get(&other_col.index())
+                .map_or(other_col, |(src, ..)| src);
+            let coalesced_shift =
+                shifts.get(&coalesced.index()).map_or(0, |(_, s, _)| *s);
+            let other_shift = shifts.get(&other_col.index()).map_or(0, |(_, s, _)| *s);
+            if other_source.index() >= width
+                || (coalesced_shift != 0 && other_shift != 0)
+                || original.fields().get(other_col.index())?.data_type() != ty
+                || original.fields().get(other_source.index())?.data_type() != ty
+            {
+                return None;
+            }
+            let swapped = op.swap()?;
+            let saved = raw.len();
+            let coalesced_neighbor = bind_neighbor(coalesced, shifts, width, raw)?;
+            let Some(other_neighbor) = bind_neighbor(other_col, shifts, width, raw)
+            else {
+                raw.truncate(saved);
+                return None;
+            };
+            let (compare, fallback) = if other_neighbor.shift == 0 {
+                (
+                    StaticAtom::Compare(
+                        other_neighbor.column,
+                        swapped,
+                        coalesced_neighbor.clone(),
+                    ),
+                    default_value.map(|v| {
+                        StaticAtom::Literal(other_neighbor.column, swapped, v.clone())
+                    }),
+                )
+            } else {
+                (
+                    StaticAtom::Compare(
+                        coalesced_neighbor.column,
+                        op,
+                        other_neighbor.clone(),
+                    ),
+                    default_value.map(|v| {
+                        StaticAtom::NeighborLiteral(other_neighbor, swapped, v.clone())
+                    }),
+                )
+            };
+            let compare = StaticFormula::Atom(compare);
+            let Some(fallback) = fallback else {
+                return Some(compare);
+            };
+            Some(StaticFormula::Or(
+                Box::new(compare),
+                Box::new(StaticFormula::And(
+                    Box::new(StaticFormula::Atom(StaticAtom::IsNull(
+                        coalesced_neighbor,
+                        true,
+                    ))),
+                    Box::new(StaticFormula::Atom(fallback)),
+                )),
+            ))
+        }
     }
-    let default_value = if default_lit.is_null() {
-        None
-    } else {
-        let value = typed_literal(ty, default_lit)?;
-        StaticClassification::supports_comparison(op, &value).then_some(())?;
-        Some(value)
-    };
-    let saved = raw.len();
-    let current_col = raw_column(raw, current)?;
-    let Some(neighbor) = bind_neighbor(coalesced, shifts, width, raw) else {
-        raw.truncate(saved);
-        return None;
-    };
-    let compare =
-        StaticFormula::Atom(StaticAtom::Compare(current_col, op, neighbor.clone()));
-    let Some(value) = default_value else {
-        return Some(compare);
-    };
-    Some(StaticFormula::Or(
-        Box::new(compare),
-        Box::new(StaticFormula::And(
-            Box::new(StaticFormula::Atom(StaticAtom::IsNull(neighbor, true))),
-            Box::new(StaticFormula::Atom(StaticAtom::Literal(
-                current_col,
-                op,
-                value,
-            ))),
-        )),
-    ))
 }
 
 /// Reuse an already-projected non-target expression in `raw` (for example a CTE
@@ -215,27 +396,22 @@ fn bind_null_atom(
     shifts: &ShiftMap,
     width: usize,
     raw: &mut Vec<ProjectionExpr>,
-    original: &datafusion::arrow::datatypes::Schema,
+    original: &Schema,
     excluded: &HashSet<usize>,
 ) -> Option<StaticAtom> {
     if let Some(lit) = arg.downcast_ref::<Literal>() {
         return Some(StaticAtom::Constant(lit.value().is_null() == null));
     }
     if let Some((col, lit)) = coalesce_column_literal(arg) {
-        let valid_col = shifts.contains_key(&col.index()) || col.index() < width;
-        let field = original.fields().get(col.index())?;
-        if !valid_col || has_unsupported_merge_type(field.data_type()) {
-            return None;
-        }
-        if !lit.is_null() {
+        let (_, default_value) =
+            validate_coalesce_column(col, lit, shifts, width, original)?;
+        let neighbor = bind_neighbor(col, shifts, width, raw)?;
+        return Some(if default_value.is_some() {
             // Retain upstream evaluation even when the null test is constant.
-            bind_neighbor(col, shifts, width, raw)?;
-            return Some(StaticAtom::Constant(!null));
-        }
-        return Some(StaticAtom::IsNull(
-            bind_neighbor(col, shifts, width, raw)?,
-            null,
-        ));
+            StaticAtom::Constant(!null)
+        } else {
+            StaticAtom::IsNull(neighbor, null)
+        });
     }
     if let Some(col) = arg.downcast_ref::<Column>() {
         return Some(StaticAtom::IsNull(
@@ -264,7 +440,7 @@ fn bind_strict_comparison_null_test(
     shifts: &ShiftMap,
     width: usize,
     raw: &mut Vec<ProjectionExpr>,
-    original: &datafusion::arrow::datatypes::Schema,
+    original: &Schema,
     excluded: &HashSet<usize>,
 ) -> Option<StaticFormula> {
     let binary = arg.downcast_ref::<BinaryExpr>()?;
@@ -313,7 +489,7 @@ pub(super) fn bind_atom(
     shifts: &ShiftMap,
     width: usize,
     raw: &mut Vec<ProjectionExpr>,
-    original: &datafusion::arrow::datatypes::Schema,
+    original: &Schema,
     excluded: &HashSet<usize>,
 ) -> Option<StaticAtom> {
     let expr = membership(expr);
@@ -342,19 +518,11 @@ pub(super) fn bind_atom(
                 return None;
             }
             let neighbor = bind_neighbor(col, shifts, width, raw)?;
-            if neighbor.shift == 0 {
-                StaticAtom::Literal(
-                    neighbor.column,
-                    Operator::Eq,
-                    ScalarValue::Boolean(Some(true)),
-                )
-            } else {
-                StaticAtom::NeighborLiteral(
-                    neighbor,
-                    Operator::Eq,
-                    ScalarValue::Boolean(Some(true)),
-                )
-            }
+            neighbor_literal_atom(
+                &neighbor,
+                Operator::Eq,
+                ScalarValue::Boolean(Some(true)),
+            )
         }
     } else if let Some(null) = expr.downcast_ref::<IsNullExpr>() {
         bind_null_atom(null.arg(), true, shifts, width, raw, original, excluded)?
@@ -374,11 +542,7 @@ pub(super) fn bind_atom(
                 return None;
             }
             let neighbor = bind_neighbor(col, shifts, width, raw)?;
-            if neighbor.shift == 0 {
-                StaticAtom::Literal(neighbor.column, op, value)
-            } else {
-                StaticAtom::NeighborLiteral(neighbor, op, value)
-            }
+            neighbor_literal_atom(&neighbor, op, value)
         }
     } else if let Some((operand, op, lit)) = comparison_expr(expr)
         && let Some(column) = existing_raw_column(raw, operand, width, excluded)
@@ -424,7 +588,7 @@ fn bind_formula(
     shifts: &ShiftMap,
     width: usize,
     raw: &mut Vec<ProjectionExpr>,
-    original: &datafusion::arrow::datatypes::Schema,
+    original: &Schema,
     excluded: &HashSet<usize>,
     budget: &mut usize,
 ) -> Option<StaticFormula> {
@@ -460,12 +624,32 @@ fn bind_formula(
             _ => unreachable!(),
         });
     }
+    if let Some((inner, lit)) = coalesce_expr_literal(expr)
+        && !is_volatile(inner)
+        && inner.data_type(original).ok() == Some(DataType::Boolean)
+    {
+        // Under SQL 3VL in IS TRUE polarity:
+        //   COALESCE(P, false/NULL) IS TRUE <=> P IS TRUE
+        //   COALESCE(P, true) IS TRUE       <=> (P IS TRUE) OR (P IS NULL)
+        let default_true = match lit {
+            ScalarValue::Boolean(Some(value)) => *value,
+            ScalarValue::Boolean(None) | ScalarValue::Null => false,
+            _ => return None,
+        };
+        let truth = bind_formula(inner, shifts, width, raw, original, excluded, budget)?;
+        if !default_true {
+            return Some(truth);
+        }
+        let is_null: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(Arc::clone(inner)));
+        let nulls =
+            bind_formula(&is_null, shifts, width, raw, original, excluded, budget)?;
+        return Some(StaticFormula::Or(Box::new(truth), Box::new(nulls)));
+    }
     if let Some(list) = expr.downcast_ref::<InListExpr>()
-        && !list.negated()
         && !list.list().is_empty()
         && list.list().len() <= *budget
     {
-        let mut formula = None;
+        let mut items = Vec::with_capacity(list.list().len());
         for value in list.list() {
             let literal = if let Some(lit) = value.downcast_ref::<Literal>() {
                 lit.value()
@@ -478,14 +662,40 @@ fn bind_formula(
             } else {
                 return None;
             };
-            // NULL entries cannot make a positive membership formula TRUE.
             if literal.is_null() {
+                if list.negated() {
+                    // `x NOT IN (..., NULL)` is never TRUE; keep the probe
+                    // expression upstream so fallible/volatile inputs stay live.
+                    return None;
+                }
+                // NULL entries cannot make a positive `IN` formula TRUE.
                 continue;
             }
             *budget = budget.checked_sub(1)?;
+            items.push((value, literal));
+        }
+        // Never collapse an all-NULL IN list to `Constant(false)`: doing so
+        // drops the probe column reference and lets upstream ProjectionPushdown
+        // erase fallible or volatile expressions computing that column.
+        if items.is_empty() {
+            return None;
+        }
+        let op = if list.negated() {
+            Operator::NotEq
+        } else {
+            Operator::Eq
+        };
+        if let Some(coalesced) = coalesce_column_literal(list.expr()) {
+            let literals: Vec<&ScalarValue> = items.iter().map(|(_, lit)| *lit).collect();
+            return bind_coalesce_literals(
+                coalesced, op, &literals, shifts, width, raw, original,
+            );
+        }
+        let mut formula = None;
+        for (value, _) in items {
             let comparison: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
                 Arc::clone(list.expr()),
-                Operator::Eq,
+                op,
                 Arc::clone(value),
             ));
             let leaf = StaticFormula::Atom(bind_atom(
@@ -498,12 +708,12 @@ fn bind_formula(
             )?);
             formula = Some(match formula {
                 None => leaf,
+                Some(acc) if list.negated() => {
+                    StaticFormula::And(Box::new(acc), Box::new(leaf))
+                }
                 Some(acc) => StaticFormula::Or(Box::new(acc), Box::new(leaf)),
             });
         }
-        // Never collapse an all-NULL IN list to `Constant(false)`: doing so
-        // drops the probe column reference and lets upstream ProjectionPushdown
-        // erase fallible or volatile expressions computing that column.
         return formula;
     }
     if let Some(null) = expr.downcast_ref::<IsNullExpr>() {
@@ -564,7 +774,7 @@ pub(in crate::execution::physical) fn bind_rule_excluding(
     shifts: &ShiftMap,
     width: usize,
     raw: &mut Vec<ProjectionExpr>,
-    original: &datafusion::arrow::datatypes::Schema,
+    original: &Schema,
     excluded: &HashSet<usize>,
 ) -> Option<StaticRule> {
     let mut atom_raw = raw.clone();
@@ -582,7 +792,8 @@ pub(in crate::execution::physical) fn bind_rule_excluding(
         })
         || unwrapped.is::<InListExpr>()
         || unwrapped.is::<IsNullExpr>()
-        || unwrapped.is::<IsNotNullExpr>();
+        || unwrapped.is::<IsNotNullExpr>()
+        || coalesce_expr_literal(unwrapped).is_some();
     if can_bind_formula {
         let mut formula_raw = raw.clone();
         let mut budget = 32;
@@ -616,7 +827,7 @@ pub(super) fn bind_rule(
     shifts: &ShiftMap,
     width: usize,
     raw: &mut Vec<ProjectionExpr>,
-    original: &datafusion::arrow::datatypes::Schema,
+    original: &Schema,
 ) -> Option<StaticRule> {
     bind_rule_excluding(expr, shifts, width, raw, original, &HashSet::new())
 }

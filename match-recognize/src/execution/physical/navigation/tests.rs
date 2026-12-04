@@ -825,6 +825,33 @@ fn dictionary_coalesce_comparisons_preserve_merge_errors() -> Result<()> {
                     );
                     assert!(raw.is_empty());
                 }
+                for comparison in [
+                    bin_p(Arc::clone(&expr), Operator::Eq, Arc::clone(&default)),
+                    bin_p(Arc::clone(&default), Operator::NotEq, Arc::clone(&expr)),
+                    Arc::new(InListExpr::try_new(
+                        Arc::clone(&expr),
+                        vec![Arc::clone(&default)],
+                        false,
+                        &schema,
+                    )?) as Arc<dyn PhysicalExpr>,
+                ] {
+                    let mut raw = Vec::new();
+                    assert!(
+                        bind_coalesce_comparison(
+                            &comparison,
+                            &shifts,
+                            2,
+                            &mut raw,
+                            &schema
+                        )
+                        .is_none(),
+                        "dictionary literal coalesce must remain upstream: {comparison}, shift={shift:?}"
+                    );
+                    assert!(
+                        bind_rule(&comparison, &shifts, 2, &mut raw, &schema).is_none()
+                    );
+                    assert!(raw.is_empty());
+                }
             }
         }
     }
@@ -1730,5 +1757,769 @@ fn expression_rule_rejects_non_boolean_root_expressions() -> Result<()> {
         &mem,
     )?;
     assert_eq!(masks, [1, 0, 0]);
+    Ok(())
+}
+
+#[test]
+fn coalesce_literal_in_list_and_boolean_bind_exact_3vl() -> Result<()> {
+    use crate::execution::classification::NavigationInput;
+    use crate::execution::common::memory::new_unbounded_state_memory;
+    use crate::execution::storage::history_buffer::SharedHistoryBuffer;
+    use datafusion::arrow::array::{
+        Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, StringArray,
+        StringViewArray,
+    };
+    use datafusion::arrow::record_batch::RecordBatch;
+
+    let ctx = SessionContext::new();
+    let mem = new_unbounded_state_memory();
+
+    let bind_native_sql = |sqls: &[&str],
+                           shifts: &ShiftMap,
+                           width: usize,
+                           schema: &Arc<Schema>|
+     -> Result<Vec<StaticRule>> {
+        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+        let mut raw = Vec::new();
+        let mut rules = Vec::new();
+        for &sql in sqls {
+            let logical = ctx.parse_sql_expr(sql, &df_schema)?;
+            let physical = ctx.create_physical_expr(logical, &df_schema)?;
+            let simplified = PhysicalExprSimplifier::new(schema).simplify(physical)?;
+            let rule = bind_rule(&simplified, shifts, width, &mut raw, schema)
+                .unwrap_or_else(|| {
+                    panic!("expected native rule for {sql}: {simplified}")
+                });
+            assert!(
+                !matches!(rule, StaticRule::Expr(_)),
+                "expected native non-expression rule for {sql}, got {rule:?}"
+            );
+            rules.push(rule);
+        }
+        Ok(rules)
+    };
+
+    let classify = |rules: Vec<StaticRule>,
+                    batch: &RecordBatch,
+                    ranges: &[std::ops::Range<usize>]|
+     -> Result<Vec<u64>> {
+        let cls = StaticClassification::for_predicates(rules).expect("valid rules");
+        let mut history = SharedHistoryBuffer::new(batch.schema(), mem.new_empty());
+        history.append(batch.clone())?;
+        let nav_input = NavigationInput {
+            origin: 0,
+            ranges,
+            first_start: 0,
+            last_end: batch.num_rows(),
+        };
+        let mut masks = Vec::new();
+        cls.append(batch, 0..batch.num_rows(), &mut masks)?;
+        cls.navigation.as_ref().expect("nav").classify(
+            &history,
+            nav_input,
+            (0, batch),
+            0,
+            &mut masks,
+            &mem,
+        )?;
+        Ok(masks)
+    };
+
+    // 1. Utf8 & Utf8View: COALESCE <op> lit, swapped, CASE/CoalesceFunc, IN / NOT IN,
+    //    nested 3-arg defaults, unshifted shift==0, and Boolean COALESCE(cmp, true/false).
+    for text_ty in [DataType::Utf8, DataType::Utf8View] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", text_ty.clone(), true),
+            Field::new("next_s", text_ty.clone(), true),
+            Field::new("next_def_x", text_ty.clone(), true),
+            Field::new("next_def_o", text_ty.clone(), true),
+        ]));
+        let lit_str = |v: &str| match text_ty {
+            DataType::Utf8 => ScalarValue::Utf8(Some(v.into())),
+            DataType::Utf8View => ScalarValue::Utf8View(Some(v.into())),
+            _ => unreachable!(),
+        };
+        let shifts = ShiftMap::from([
+            (1, (Column::new("s", 0), 1, None)),
+            (2, (Column::new("s", 0), 1, Some(Arc::new(lit_str("X"))))),
+            (3, (Column::new("s", 0), 1, Some(Arc::new(lit_str("O"))))),
+        ]);
+        let sql_cases = [
+            "COALESCE(next_s, 'O') = 'O'",
+            "COALESCE(next_s, 'NONE') <> 'RAIL'",
+            "COALESCE(next_s, 'NONE') = 'O'",
+            "'O' = COALESCE(next_s, 'O')",
+            "'RAIL' <> COALESCE(next_s, 'NONE')",
+            "CASE WHEN next_s IS NOT NULL THEN next_s ELSE 'O' END = 'O'",
+            "CASE WHEN next_s IS NULL THEN 'O' ELSE next_s END = 'O'",
+            "COALESCE(next_s, 'NONE') IN ('AIR', 'RAIL')",
+            "COALESCE(next_s, 'NONE') IN ('AIR', 'NONE')",
+            "COALESCE(next_s, 'NONE') IN ('AIR', NULL)",
+            "COALESCE(next_s, 'NONE') IN ('NONE', NULL)",
+            "COALESCE(next_s, 'NONE') NOT IN ('AIR', 'RAIL', 'SHIP', 'FOB')",
+            "COALESCE(next_s, 'RAIL') NOT IN ('AIR', 'RAIL', 'SHIP', 'FOB')",
+            "COALESCE(next_def_x, 'O') = 'O'",
+            "COALESCE(next_def_o, 'X') = 'O'",
+            "COALESCE(s, 'O') = 'O'",
+            "COALESCE(s, 'NONE') = 'O'",
+            "COALESCE(s, 'RAIL') NOT IN ('AIR', 'RAIL', 'SHIP', 'FOB')",
+            "COALESCE(next_s = 'O', true)",
+            "COALESCE(next_s = 'O', false)",
+            "COALESCE(next_s = s, true)",
+        ];
+        let mut rules = bind_native_sql(&sql_cases, &shifts, 1, &schema)?;
+        assert!(matches!(rules[2], StaticRule::NeighborLiteral(..)));
+        assert!(matches!(rules[16], StaticRule::Literal(..)));
+        assert!(matches!(rules[17], StaticRule::ColumnFormula(..)));
+        // Unsimplified ScalarFunctionExpr(CoalesceFunc) directly.
+        let raw_coalesce = bin_p(
+            coalesce_p(col_p("next_s", 1), lit_str("O"), text_ty.clone()),
+            Operator::Eq,
+            lit_p(lit_str("O")),
+        );
+        let raw_rule = bind_rule(&raw_coalesce, &shifts, 1, &mut Vec::new(), &schema)
+            .expect("unsimplified CoalesceFunc must bind natively");
+        assert!(!matches!(raw_rule, StaticRule::Expr(_)));
+        rules.push(raw_rule);
+
+        // Mismatched Utf8 vs Utf8View physical COALESCE default must be rejected.
+        let wrong_default = match text_ty {
+            DataType::Utf8 => ScalarValue::Utf8View(Some("O".into())),
+            DataType::Utf8View => ScalarValue::Utf8(Some("O".into())),
+            _ => unreachable!(),
+        };
+        let bad_coalesce = bin_p(
+            coalesce_p(col_p("next_s", 1), wrong_default, text_ty.clone()),
+            Operator::Eq,
+            lit_p(lit_str("O")),
+        );
+        assert!(
+            bind_coalesce_comparison(&bad_coalesce, &shifts, 1, &mut Vec::new(), &schema)
+                .is_none(),
+            "mismatched physical string fallback type must be rejected"
+        );
+
+        let vals = [Some("O"), None, Some("RAIL"), Some("AIR"), Some("O")];
+        let col_arr: ArrayRef = match text_ty {
+            DataType::Utf8 => Arc::new(StringArray::from(vals.to_vec())),
+            DataType::Utf8View => Arc::new(StringViewArray::from(vals.to_vec())),
+            _ => unreachable!(),
+        };
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("s", text_ty.clone(), true)])),
+            vec![col_arr],
+        )?;
+        let ranges = [0..3, 3..5];
+        let masks = classify(rules, &batch, &ranges)?;
+        for (i, &s) in vals.iter().enumerate() {
+            let p = &ranges[ranges.partition_point(|r| r.end <= i)];
+            let next_s = if i + 1 < p.end { vals[i + 1] } else { None };
+            let next_def_x = if i + 1 < p.end {
+                vals[i + 1]
+            } else {
+                Some("X")
+            };
+            let next_def_o = if i + 1 < p.end {
+                vals[i + 1]
+            } else {
+                Some("O")
+            };
+            let expected = [
+                next_s.unwrap_or("O") == "O",
+                next_s.unwrap_or("NONE") != "RAIL",
+                next_s.unwrap_or("NONE") == "O",
+                "O" == next_s.unwrap_or("O"),
+                "RAIL" != next_s.unwrap_or("NONE"),
+                next_s.unwrap_or("O") == "O",
+                next_s.unwrap_or("O") == "O",
+                matches!(next_s.unwrap_or("NONE"), "AIR" | "RAIL"),
+                matches!(next_s.unwrap_or("NONE"), "AIR" | "NONE"),
+                next_s.unwrap_or("NONE") == "AIR",
+                next_s.unwrap_or("NONE") == "NONE",
+                !matches!(next_s.unwrap_or("NONE"), "AIR" | "RAIL" | "SHIP" | "FOB"),
+                !matches!(next_s.unwrap_or("RAIL"), "AIR" | "RAIL" | "SHIP" | "FOB"),
+                next_def_x.unwrap_or("O") == "O",
+                next_def_o.unwrap_or("X") == "O",
+                s.unwrap_or("O") == "O",
+                s.unwrap_or("NONE") == "O",
+                !matches!(s.unwrap_or("RAIL"), "AIR" | "RAIL" | "SHIP" | "FOB"),
+                next_s.is_none_or(|v| v == "O"),
+                next_s == Some("O"),
+                match (next_s, s) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                },
+                next_s.unwrap_or("O") == "O",
+            ];
+            for (bit, &want) in expected.iter().enumerate() {
+                assert_eq!(
+                    (masks[i] & (1u64 << bit)) != 0,
+                    want,
+                    "{text_ty:?} row {i} bit {bit}"
+                );
+            }
+        }
+    }
+
+    // 2. Int64 swapped order, NULL defaults, current-COALESCE vs shifted, and rejections.
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("prev_x", DataType::Int64, true),
+        ]));
+        let shifts = ShiftMap::from([(1, (Column::new("x", 0), -1, None))]);
+
+        // NULL RHS must not bind via coalesce comparison (never collapsing to Constant);
+        // all-NULL IN, NULL in NOT IN, and mismatched typed-NULL fallback must reject entirely.
+        let prev_c5 = coalesce_p(
+            col_p("prev_x", 1),
+            ScalarValue::Int64(Some(5)),
+            DataType::Int64,
+        );
+        let null_rhs = bin_p(
+            Arc::clone(&prev_c5),
+            Operator::Eq,
+            lit_p(ScalarValue::Int64(None)),
+        );
+        assert!(
+            bind_coalesce_comparison(&null_rhs, &shifts, 1, &mut Vec::new(), &schema)
+                .is_none()
+        );
+        assert!(matches!(
+            bind_rule(&null_rhs, &shifts, 1, &mut Vec::new(), &schema),
+            None | Some(StaticRule::Expr(_))
+        ));
+        for rejected in [
+            Arc::new(InListExpr::try_new(
+                Arc::clone(&prev_c5),
+                vec![lit_p(ScalarValue::Int64(None))],
+                false,
+                &schema,
+            )?) as Arc<dyn PhysicalExpr>,
+            Arc::new(InListExpr::try_new(
+                prev_c5,
+                vec![
+                    lit_p(ScalarValue::Int64(Some(1))),
+                    lit_p(ScalarValue::Int64(None)),
+                ],
+                true,
+                &schema,
+            )?) as Arc<dyn PhysicalExpr>,
+            bin_p(
+                coalesce_p(
+                    col_p("prev_x", 1),
+                    ScalarValue::Boolean(None),
+                    DataType::Int64,
+                ),
+                Operator::Eq,
+                lit_p(ScalarValue::Int64(Some(5))),
+            ),
+        ] {
+            let mut raw = Vec::new();
+            assert!(
+                bind_coalesce_comparison(&rejected, &shifts, 1, &mut raw, &schema)
+                    .is_none()
+                    && bind_rule(&rejected, &shifts, 1, &mut raw, &schema).is_none(),
+                "must reject {rejected}"
+            );
+        }
+
+        let sql_cases = [
+            "100 > COALESCE(prev_x, 0)",
+            "100 > COALESCE(prev_x, 200)",
+            "COALESCE(prev_x, CAST(NULL AS BIGINT)) < 10",
+            "COALESCE(x, 0) < prev_x",
+            "prev_x > COALESCE(x, 0)",
+            "prev_x NOT IN (5, 10, 15, 20)",
+        ];
+        let rules = bind_native_sql(&sql_cases, &shifts, 1, &schema)?;
+        let xs = [Some(5), None, Some(150), Some(-10), Some(50)];
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
+            vec![Arc::new(Int64Array::from(xs.to_vec())) as ArrayRef],
+        )?;
+        let masks = classify(rules, &batch, std::slice::from_ref(&(0..xs.len())))?;
+        for (i, &x) in xs.iter().enumerate() {
+            let prev = if i == 0 { None } else { xs[i - 1] };
+            let expected = [
+                100 > prev.unwrap_or(0),
+                100 > prev.unwrap_or(200),
+                prev.is_some_and(|p| p < 10),
+                prev.is_some_and(|p| x.unwrap_or(0) < p),
+                prev.is_some_and(|p| p > x.unwrap_or(0)),
+                prev.is_some_and(|p| !matches!(p, 5 | 10 | 15 | 20)),
+            ];
+            for (bit, &want) in expected.iter().enumerate() {
+                assert_eq!((masks[i] & (1u64 << bit)) != 0, want, "row {i} bit {bit}");
+            }
+        }
+    }
+
+    // 3. Bare Boolean COALESCE(next_b, true/false/NULL).
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("b", DataType::Boolean, true),
+            Field::new("next_b", DataType::Boolean, true),
+        ]));
+        let shifts = ShiftMap::from([(1, (Column::new("b", 0), 1, None))]);
+        let exprs = [
+            coalesce_p(
+                col_p("next_b", 1),
+                ScalarValue::Boolean(Some(true)),
+                DataType::Boolean,
+            ),
+            coalesce_p(
+                col_p("next_b", 1),
+                ScalarValue::Boolean(Some(false)),
+                DataType::Boolean,
+            ),
+            coalesce_p(
+                col_p("next_b", 1),
+                ScalarValue::Boolean(None),
+                DataType::Boolean,
+            ),
+            Arc::new(CaseExpr::try_new(
+                None,
+                vec![(
+                    Arc::new(IsNotNullExpr::new(col_p("next_b", 1))),
+                    col_p("next_b", 1),
+                )],
+                Some(lit_p(ScalarValue::Boolean(Some(true)))),
+            )?) as Arc<dyn PhysicalExpr>,
+        ];
+        let mut raw = Vec::new();
+        let rules: Vec<_> = exprs
+            .into_iter()
+            .map(|e| {
+                let r = bind_rule(&e, &shifts, 1, &mut raw, &schema)
+                    .unwrap_or_else(|| panic!("expected native rule for {e}"));
+                assert!(!matches!(r, StaticRule::Expr(_)));
+                r
+            })
+            .collect();
+        let bs = [Some(true), None, Some(false), Some(true)];
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)])),
+            vec![Arc::new(BooleanArray::from(bs.to_vec())) as ArrayRef],
+        )?;
+        let masks = classify(rules, &batch, std::slice::from_ref(&(0..bs.len())))?;
+        for (i, &mask) in masks.iter().enumerate() {
+            let next_b = if i + 1 < bs.len() { bs[i + 1] } else { None };
+            let expected = [
+                next_b.unwrap_or(true),
+                next_b.unwrap_or(false),
+                next_b == Some(true),
+                next_b.unwrap_or(true),
+            ];
+            for (bit, &want) in expected.iter().enumerate() {
+                assert_eq!((mask & (1u64 << bit)) != 0, want, "bool row {i} bit {bit}");
+            }
+        }
+    }
+
+    // 4. Float64 NaN / -NaN / -0.0 / +0.0 / Inf parity against DataFusion PhysicalExpr::evaluate.
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Float64, true),
+            Field::new("next_f", DataType::Float64, true),
+        ]));
+        let shifts = ShiftMap::from([(1, (Column::new("f", 0), 1, None))]);
+        let fs = vec![
+            Some(-0.0),
+            Some(0.0),
+            None,
+            Some(f64::INFINITY),
+            Some(f64::NAN),
+            Some(-f64::NAN),
+            Some(f64::NEG_INFINITY),
+            Some(1.0),
+        ];
+        let next_fs: Vec<_> = (0..fs.len())
+            .map(|i| if i + 1 < fs.len() { fs[i + 1] } else { None })
+            .collect();
+        let eval_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Float64Array::from(fs.clone())) as ArrayRef,
+                Arc::new(Float64Array::from(next_fs)) as ArrayRef,
+            ],
+        )?;
+        let base_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)])),
+            vec![Arc::new(Float64Array::from(fs.clone())) as ArrayRef],
+        )?;
+        let ops = [
+            Operator::Eq,
+            Operator::NotEq,
+            Operator::Lt,
+            Operator::LtEq,
+            Operator::Gt,
+            Operator::GtEq,
+        ];
+        let specials = [f64::NAN, -f64::NAN, f64::INFINITY, -0.0, 0.0];
+        for &default_val in &specials {
+            for &rhs_val in &specials {
+                for op in ops {
+                    let expr = bin_p(
+                        coalesce_p(
+                            col_p("next_f", 1),
+                            ScalarValue::Float64(Some(default_val)),
+                            DataType::Float64,
+                        ),
+                        op,
+                        lit_p(ScalarValue::Float64(Some(rhs_val))),
+                    );
+                    let rule = bind_rule(&expr, &shifts, 1, &mut Vec::new(), &schema)
+                        .expect("float coalesce must bind");
+                    assert!(!matches!(rule, StaticRule::Expr(_)));
+                    let masks = classify(
+                        vec![rule],
+                        &base_batch,
+                        std::slice::from_ref(&(0..fs.len())),
+                    )?;
+                    let expected_arr =
+                        expr.evaluate(&eval_batch)?.into_array(fs.len())?;
+                    let expected_bools = expected_arr.as_boolean();
+                    for (i, &mask) in masks.iter().enumerate() {
+                        let got = (mask & 1) != 0;
+                        let want = expected_bools.is_valid(i) && expected_bools.value(i);
+                        assert_eq!(
+                            got, want,
+                            "float mismatch row {i} default={default_val:?} op={op} rhs={rhs_val:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
+    let ctx = SessionContext::new();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Float64, true),
+        Field::new("x", DataType::Int64, true),
+        Field::new("s", DataType::Utf8View, true),
+        Field::new("prev_x", DataType::Int64, true),
+        Field::new("next_x", DataType::Int64, true),
+        Field::new("next_p", DataType::Float64, true),
+        Field::new("next_s", DataType::Utf8View, true),
+    ]));
+    let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    let shifts = ShiftMap::from([
+        (3, (Column::new("x", 1), -1, None)),
+        (4, (Column::new("x", 1), 1, None)),
+        (5, (Column::new("p", 0), 1, None)),
+        (6, (Column::new("s", 2), 1, None)),
+    ]);
+
+    // Infallible primitive CASE / COALESCE compound expressions bind via expression_rule.
+    for sql in [
+        "COALESCE(next_p, 0.0) * 2.0 > p",
+        "COALESCE(prev_x, 0) < COALESCE(next_x, 100)",
+        "CASE WHEN prev_x > 0 THEN prev_x ELSE 1 END < x",
+    ] {
+        let logical = ctx.parse_sql_expr(sql, &df_schema)?;
+        let physical = ctx.create_physical_expr(logical, &df_schema)?;
+        let simplified = PhysicalExprSimplifier::new(&schema).simplify(physical)?;
+        let mut raw = Vec::new();
+        let rule =
+            bind_rule(&simplified, &shifts, 3, &mut raw, &schema).unwrap_or_else(|| {
+                panic!("expected expression_rule for {sql}: {simplified}")
+            });
+        assert!(matches!(rule, StaticRule::Expr(_)), "{sql}: {rule:?}");
+    }
+
+    // Fallible CASE branch must NOT reorder when allow_fallible is false.
+    let fallible = ctx.create_physical_expr(
+        ctx.parse_sql_expr("CASE WHEN x > 0 THEN 10 / x ELSE 0 END > 1", &df_schema)?,
+        &df_schema,
+    )?;
+    assert!(
+        expression_rule(&fallible, &shifts, 3, &mut Vec::new(), &schema, false).is_none()
+    );
+    assert!(
+        expression_rule(&fallible, &shifts, 3, &mut Vec::new(), &schema, true).is_some()
+    );
+
+    // Text intermediate CASE / COALESCE stays out of OffsetExpression (bounded scratch).
+    let text_case = bin_p(
+        coalesce_p(
+            col_p("next_s", 6),
+            ScalarValue::Utf8View(Some("O".into())),
+            DataType::Utf8View,
+        ),
+        Operator::Eq,
+        lit_p(ScalarValue::Utf8View(Some("O".into()))),
+    );
+    assert!(
+        expression_rule(&text_case, &shifts, 3, &mut Vec::new(), &schema, false)
+            .is_none()
+    );
+
+    // Programmatic uncoerced physical CASE and COALESCE branches must be rejected.
+    let bad_case: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(CaseExpr::try_new(
+            None,
+            vec![(
+                bin_p(
+                    col_p("x", 1),
+                    Operator::Gt,
+                    lit_p(ScalarValue::Int64(Some(0))),
+                ),
+                col_p("x", 1),
+            )],
+            Some(lit_p(ScalarValue::Int32(Some(1)))),
+        )?),
+        Operator::Gt,
+        lit_p(ScalarValue::Int64(Some(0))),
+    ));
+    let bad_coalesce = bin_p(
+        coalesce_p(col_p("x", 1), ScalarValue::Int32(Some(1)), DataType::Int64),
+        Operator::Gt,
+        lit_p(ScalarValue::Int64(Some(0))),
+    );
+    for expr in [bad_case, bad_coalesce] {
+        assert!(
+            expression_rule(&expr, &shifts, 3, &mut Vec::new(), &schema, true).is_none(),
+            "uncoerced branch must be rejected: {expr}"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn coalesce_navigation_absorbs_windows_and_preserves_and_guard_3vl() -> Result<()> {
+    use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, StringViewArray};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_plan::displayable;
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new().with_default_features(),
+    )?;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("status", DataType::Utf8View, true),
+            Field::new("p", DataType::Float64, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 1, 1, 1, 2, 2, 2, 3, 3, 3])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 1, 2, 3, 1, 2, 3])) as ArrayRef,
+            Arc::new(StringViewArray::from(vec![
+                Some("F"),
+                Some("O"),
+                None,
+                Some("O"),
+                Some("F"),
+                Some("O"),
+                Some("F"),
+                Some("O"),
+                Some("O"),
+                Some("O"),
+            ])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![
+                Some(10.0),
+                Some(25.0),
+                Some(30.0),
+                Some(60.0),
+                Some(10.0),
+                Some(25.0),
+                Some(5.0),
+                None,
+                Some(10.0),
+                Some(25.0),
+            ])) as ArrayRef,
+        ],
+    )?;
+    ctx.register_batch("events", batch)?;
+
+    // 1. Portable COALESCE(NEXT(...), 'O') = 'O', Boolean COALESCE(NEXT(...) = 'O', true),
+    //    and 4-item COALESCE(...) NOT IN (...) all absorb ALL windows into PackedNavigation.
+    let base_sql = "
+        SELECT k, ts, status
+        FROM events
+        MATCH_RECOGNIZE (
+            PARTITION BY k ORDER BY ts
+            MEASURES FIRST(OUTAGE.ts) AS ts, LAST(OUTAGE.status) AS status
+            ONE ROW PER MATCH
+            PATTERN (SPIKE OUTAGE)
+            DEFINE
+                SPIKE AS p >= 2.0 * PREV(p),
+                OUTAGE AS status = 'O' AND {PRED}
+        )
+        ORDER BY k, ts";
+    for (pred, rewrite) in [
+        (
+            "COALESCE(NEXT(status, 1), 'O') = 'O'",
+            "(NEXT(status, 1) IS NULL OR NEXT(status, 1) = 'O')",
+        ),
+        (
+            "COALESCE(NEXT(status, 1) = 'O', true)",
+            "(NEXT(status, 1) IS NULL OR NEXT(status, 1) = 'O')",
+        ),
+        (
+            "COALESCE(NEXT(status, 1), 'NONE') NOT IN ('F', 'X', 'Y', 'Z')",
+            "(NEXT(status, 1) IS NULL OR NEXT(status, 1) NOT IN ('F', 'X', 'Y', 'Z'))",
+        ),
+        (
+            "COALESCE(NEXT(status, 1), 'NONE') NOT IN ('F', 'X01', 'X02', 'X03', 'X04', 'X05', 'X06', 'X07', 'X08', 'X09', 'X10', 'X11', 'X12', 'X13', 'X14', 'X15', 'X16', 'X17', 'X18', 'X19')",
+            "(NEXT(status, 1) IS NULL OR NEXT(status, 1) NOT IN ('F', 'X01', 'X02', 'X03', 'X04', 'X05', 'X06', 'X07', 'X08', 'X09', 'X10', 'X11', 'X12', 'X13', 'X14', 'X15', 'X16', 'X17', 'X18', 'X19'))",
+        ),
+    ] {
+        let sql = base_sql.replace("{PRED}", pred);
+        let rewrite_sql = base_sql.replace("{PRED}", rewrite);
+        let df = ctx.sql(&sql).await?;
+        let plan = df.clone().create_physical_plan().await?;
+        let rendered = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            rendered.contains("static_input=PackedNavigation")
+                && !rendered.contains("WindowAggExec"),
+            "{pred} must absorb windows into PackedNavigation:\n{rendered}"
+        );
+        let got = df.collect().await?;
+        let want = ctx.sql(&rewrite_sql).await?.collect().await?;
+        assert_eq!(got, want, "result mismatch for {pred}");
+    }
+
+    // 1b. Multi-symbol COALESCE over the same shifted column triggers DataFusion CSE
+    //     hoisting `next IS NOT NULL`, widening `__mr_symbol_*` schema nullability.
+    let multi_cse_sql = "
+        SELECT k, ts
+        FROM events
+        MATCH_RECOGNIZE (
+            PARTITION BY k ORDER BY ts
+            MEASURES FIRST(A.ts) AS ts
+            ONE ROW PER MATCH
+            PATTERN (A B)
+            DEFINE
+                A AS COALESCE(NEXT(status, 1), 'O') = 'O',
+                B AS COALESCE(NEXT(status, 1), 'F') = 'F'
+        )
+        ORDER BY k, ts";
+    let multi_cse_rewrite = "
+        SELECT k, ts
+        FROM events
+        MATCH_RECOGNIZE (
+            PARTITION BY k ORDER BY ts
+            MEASURES FIRST(A.ts) AS ts
+            ONE ROW PER MATCH
+            PATTERN (A B)
+            DEFINE
+                A AS NEXT(status, 1) IS NULL OR NEXT(status, 1) = 'O',
+                B AS NEXT(status, 1) IS NULL OR NEXT(status, 1) = 'F'
+        )
+        ORDER BY k, ts";
+    let df_cse = ctx.sql(multi_cse_sql).await?;
+    let cse_plan = df_cse.clone().create_physical_plan().await?;
+    let cse_rendered = displayable(cse_plan.as_ref()).indent(true).to_string();
+    assert!(
+        cse_rendered.contains("static_input=PackedNavigation")
+            && !cse_rendered.contains("WindowAggExec"),
+        "multi-symbol CSE COALESCE must absorb windows:\n{cse_rendered}"
+    );
+    assert_eq!(
+        df_cse.collect().await?,
+        ctx.sql(multi_cse_rewrite).await?.collect().await?,
+        "multi-symbol CSE COALESCE result mismatch"
+    );
+
+    // 2. Unshifted COALESCE in a nullable AND guard preserves exact 3VL (FALSE vs UNKNOWN)
+    //    short-circuiting: FALSE must short-circuit `1 / z > 0`, whereas UNKNOWN must not.
+    let guard_batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("y", DataType::Int64, true),
+            Field::new("z", DataType::Int64, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![None])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![0])) as ArrayRef,
+        ],
+    )?;
+    ctx.register_batch("guard_events", guard_batch)?;
+
+    // `COALESCE(y, 0) = 10` on `y = NULL` is FALSE (not UNKNOWN), so `AND` short-circuits
+    // before evaluating `1 / z > 0`.
+    let non_null_guard_sql = "
+        SELECT seq
+        FROM guard_events
+        MATCH_RECOGNIZE (
+            ORDER BY seq
+            MEASURES FIRST(A.seq) AS seq
+            ONE ROW PER MATCH
+            PATTERN (A)
+            DEFINE
+                A AS COALESCE(y, 0) = 10 AND (1 / z > 0 OR COUNT(A.y) > 0)
+        )";
+    let non_null_guard_rows: usize = ctx
+        .sql(non_null_guard_sql)
+        .await?
+        .collect()
+        .await?
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(non_null_guard_rows, 0);
+
+    // `COALESCE(y, CAST(NULL AS BIGINT)) = 10` on `y = NULL` is UNKNOWN, so `AND` must
+    // still evaluate the RHS and raise divide-by-zero.
+    let null_guard_sql = "
+        SELECT seq
+        FROM guard_events
+        MATCH_RECOGNIZE (
+            ORDER BY seq
+            MEASURES FIRST(A.seq) AS seq
+            ONE ROW PER MATCH
+            PATTERN (A)
+            DEFINE
+                A AS COALESCE(y, CAST(NULL AS BIGINT)) = 10 AND (1 / z > 0 OR COUNT(A.y) > 0)
+        )";
+    let err = ctx
+        .sql(null_guard_sql)
+        .await?
+        .collect()
+        .await
+        .expect_err("UNKNOWN COALESCE guard must not short-circuit fallible RHS");
+    assert!(
+        err.to_string().to_lowercase().contains("divide by zero"),
+        "unexpected error: {err}"
+    );
+
+    // 3. Primitive COALESCE in arithmetic expression absorbs via expression_rule.
+    let expr_sql = "
+        SELECT k, ts
+        FROM events
+        MATCH_RECOGNIZE (
+            PARTITION BY k ORDER BY ts
+            MEASURES FIRST(A.ts) AS ts
+            ONE ROW PER MATCH
+            PATTERN (A)
+            DEFINE
+                A AS COALESCE(NEXT(p, 1), 0.0) * 2.0 > p
+        )
+        ORDER BY k, ts";
+    let df_expr = ctx.sql(expr_sql).await?;
+    let expr_plan = df_expr.clone().create_physical_plan().await?;
+    let expr_rendered = displayable(expr_plan.as_ref()).indent(true).to_string();
+    assert!(
+        expr_rendered.contains("static_input=PackedNavigation")
+            && !expr_rendered.contains("WindowAggExec"),
+        "primitive COALESCE arithmetic must absorb windows:\n{expr_rendered}"
+    );
+    let rows: usize = df_expr
+        .collect()
+        .await?
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert!(rows > 0);
     Ok(())
 }

@@ -411,45 +411,49 @@ fn bind_projection(
         target.passthrough = matches!(&rule, StaticRule::Literal(column, Operator::Eq, ScalarValue::Boolean(Some(true))) if *column == out);
         let bit = 1 << rules.len();
         let is_true = !Arc::ptr_eq(expr, &projected.expr);
+        // Pure static symbols use SQL IS TRUE membership, so NULL and FALSE are
+        // equivalent even when an optimizer pass widens schema nullability.
         // An unreduced leading AND guard must distinguish UNKNOWN from FALSE,
         // including NULL from a shifted row outside its partition. Only a bare
         // column or strict binary comparison inherits the operand's validity;
         // e.g. `x IN (1, NULL)` collapses to `Literal(x, Eq, 1)` for truth yet
         // evaluates to UNKNOWN on non-matching non-NULL `x`.
         let mut null_rule = None;
-        target.validity = if is_true || !schema.field(out).is_nullable() {
-            PredicateValidity::NonNull
-        } else if let StaticRule::Literal(column, _, lit) = &rule
-            && !matches!(lit.data_type(), DataType::Dictionary(..))
-            && (expr.is::<Column>()
-                || comparison_expr(expr).is_some_and(|(operand, _, _)| {
-                    operand.is::<Column>()
-                        || candidate_raw
-                            .get(*column)
-                            .is_some_and(|slot| slot.expr.eq(operand))
-                })
-                || candidate_raw
-                    .get(*column)
-                    .is_some_and(|slot| slot.expr.eq(expr)))
-        {
-            PredicateValidity::Column(*column)
-        } else if rules.len() < 63 {
-            let is_null: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(expr.clone()));
-            let Some(nulls) = bind_rule_excluding(
-                &is_null,
-                shifts,
-                width,
-                &mut candidate_raw,
-                source_schema,
-                &target_slots,
-            ) else {
+        target.validity =
+            if target.and_guards == 0 || is_true || !schema.field(out).is_nullable() {
+                PredicateValidity::NonNull
+            } else if let StaticRule::Literal(column, _, lit) = &rule
+                && !matches!(lit.data_type(), DataType::Dictionary(..))
+                && (expr.is::<Column>()
+                    || comparison_expr(expr).is_some_and(|(operand, _, _)| {
+                        operand.is::<Column>()
+                            || candidate_raw
+                                .get(*column)
+                                .is_some_and(|slot| slot.expr.eq(operand))
+                    })
+                    || candidate_raw
+                        .get(*column)
+                        .is_some_and(|slot| slot.expr.eq(expr)))
+            {
+                PredicateValidity::Column(*column)
+            } else if rules.len() < 63 {
+                let is_null: Arc<dyn PhysicalExpr> =
+                    Arc::new(IsNullExpr::new(expr.clone()));
+                let Some(nulls) = bind_rule_excluding(
+                    &is_null,
+                    shifts,
+                    width,
+                    &mut candidate_raw,
+                    source_schema,
+                    &target_slots,
+                ) else {
+                    continue;
+                };
+                null_rule = Some(nulls);
+                PredicateValidity::NullBit(bit << 1)
+            } else {
                 continue;
             };
-            null_rule = Some(nulls);
-            PredicateValidity::NullBit(bit << 1)
-        } else {
-            continue;
-        };
         raw = candidate_raw;
         target.bit = bit;
         target.output = out;
@@ -1339,6 +1343,150 @@ mod tests {
         assert!(matches!(
             classification.predicates[0].validity,
             PredicateValidity::NonNull
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn coalesce_and_guard_preserves_exact_null_validity() -> Result<()> {
+        use crate::execution::matching::program::contracts::ResolvedStaticExtraction;
+        use crate::execution::matching::{
+            ResolvedBoolColumn, test_symbol_programs_for_automaton,
+        };
+        use datafusion::physical_expr::expressions::{CaseExpr, IsNotNullExpr};
+
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, true),
+        ]));
+        let source: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::clone(&source_schema)));
+        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
+        let automaton = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
+        let a_id = automaton
+            .symbols_iter()
+            .find(|(_, name)| *name == "A")
+            .unwrap()
+            .0;
+        let protected = HashSet::from([0, 1]);
+
+        let bind_guard = |guard_expr: Arc<dyn PhysicalExpr>,
+                          force_nullable: bool|
+         -> Result<_> {
+            let exprs = vec![
+                ProjectionExpr::new(Arc::new(Column::new("x", 0)), "x"),
+                ProjectionExpr::new(Arc::new(Column::new("y", 1)), "y"),
+                ProjectionExpr::new(guard_expr, "__mr_static_predicate_and_0"),
+            ];
+            let schema = if force_nullable {
+                Arc::new(Schema::new(vec![
+                    Field::new("x", DataType::Int64, false),
+                    Field::new("y", DataType::Int64, true),
+                    Field::new("__mr_static_predicate_and_0", DataType::Boolean, true),
+                ]))
+            } else {
+                ProjectionExec::try_new(exprs.clone(), Arc::clone(&source))?.schema()
+            };
+            let symbol_programs = test_symbol_programs_for_automaton(
+                &automaton,
+                &[(
+                    a_id,
+                    Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+                )],
+                0,
+            );
+            let program = build_test_executable(
+                Arc::clone(&schema),
+                pattern.clone(),
+                Arc::clone(&automaton),
+                |input| {
+                    input.symbols.symbol_programs = symbol_programs;
+                    input.symbols.static_extractions = vec![ResolvedStaticExtraction {
+                        symbol_id: a_id,
+                        column: ResolvedBoolColumn::new_validated(2),
+                        kind: StaticPredicateKind::BooleanAnd,
+                        expr_display: "guard".into(),
+                    }];
+                },
+            )?;
+            bind_projection(
+                ProjectionView {
+                    schema,
+                    exprs: &exprs,
+                    source_schema: Arc::clone(&source_schema),
+                },
+                &program,
+                &[],
+                &protected,
+                &source,
+                &ShiftMap::new(),
+            )
+        };
+
+        let y_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("y", 1));
+        let make_cmp = |fallback: ScalarValue| -> Result<Arc<dyn PhysicalExpr>> {
+            let case: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+                None,
+                vec![(
+                    Arc::new(IsNotNullExpr::new(Arc::clone(&y_col))),
+                    Arc::clone(&y_col),
+                )],
+                Some(Arc::new(Literal::new(fallback))),
+            )?);
+            Ok(Arc::new(BinaryExpr::new(
+                case,
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
+            )))
+        };
+
+        // 1. Non-null fallback with DataFusion's inferred non-nullable schema.
+        let non_null_cmp = make_cmp(ScalarValue::Int64(Some(0)))?;
+        let bound = bind_guard(Arc::clone(&non_null_cmp), false)?
+            .expect("non-null COALESCE comparison guard should bind");
+        assert!(matches!(
+            bound.rules.as_slice(),
+            [StaticRule::Literal(
+                1,
+                Operator::Eq,
+                ScalarValue::Int64(Some(10))
+            )]
+        ));
+        assert!(matches!(
+            bound.classification.expect("classification").predicates[0].validity,
+            PredicateValidity::NonNull
+        ));
+
+        // 2. Conservative nullable schema must NOT inherit `Column(y)` validity;
+        //    it must emit a `Constant(false)` null bit so `y = NULL` stays FALSE.
+        let bound = bind_guard(non_null_cmp, true)?
+            .expect("nullable-schema COALESCE comparison guard should bind");
+        assert!(matches!(
+            bound.rules.as_slice(),
+            [
+                StaticRule::Literal(1, Operator::Eq, ScalarValue::Int64(Some(10))),
+                StaticRule::Constant(false),
+            ]
+        ));
+        assert!(matches!(
+            bound.classification.expect("classification").predicates[0].validity,
+            PredicateValidity::NullBit(2)
+        ));
+
+        // 3. NULL fallback (`else_expr: None` after CaseExpr normalization) keeps
+        //    `IsNull(y, true)` so `y = NULL` stays UNKNOWN.
+        let bound = bind_guard(make_cmp(ScalarValue::Int64(None))?, false)?
+            .expect("NULL-default COALESCE comparison guard should bind");
+        assert!(matches!(
+            bound.rules.as_slice(),
+            [
+                StaticRule::Literal(1, Operator::Eq, ScalarValue::Int64(Some(10))),
+                StaticRule::IsNull(neighbor, true),
+            ] if neighbor.column == 1 && neighbor.shift == 0
+        ));
+        assert!(matches!(
+            bound.classification.expect("classification").predicates[0].validity,
+            PredicateValidity::NullBit(2)
         ));
         Ok(())
     }
