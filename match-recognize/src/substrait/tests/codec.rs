@@ -171,7 +171,7 @@ fn pattern_export_matches_prost_nesting_limit() -> Result<()> {
 }
 
 #[tokio::test]
-async fn reluctant_pattern_requires_feature() -> Result<()> {
+async fn reluctant_pattern_decodes_roundtrip() -> Result<()> {
     let mut payload = base_payload();
     let pattern = Pattern::Concat(vec![
         Pattern::Group(Box::new(Pattern::Repetition(
@@ -181,18 +181,6 @@ async fn reluctant_pattern_requires_feature() -> Result<()> {
         Pattern::Symbol(Symbol::Named("B".into())),
     ]);
     payload.pattern = Some(producer::encode_pattern(&pattern)?);
-    let error = decode_test_detail(&encode_detail(payload.clone()))
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains(MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE),
-        "{error}"
-    );
-    payload
-        .required_features
-        .push(MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE.into());
     let decoded = decode_test_detail(&encode_detail(payload)).await?;
     assert_eq!(decoded.spec.pattern, pattern);
     Ok(())
@@ -496,9 +484,7 @@ async fn source_decode_handles_allowed_depth_on_worker_stack() -> Result<()> {
             }
             let mut producer = MatchRecognizeSubstraitProducer::new(&state);
             let original = payload::MatchRecognizeRel {
-                required_features: vec![
-                    MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE.into(),
-                ],
+                required_features: vec![MATCH_RECOGNIZE_EXTENSION_FEATURE.into()],
                 partition_expressions: vec![producer::encode_source_expr(
                     &mut producer,
                     &schema,
@@ -613,19 +599,6 @@ async fn positional_payloads_require_valid_references() -> Result<()> {
             .unwrap_err();
         assert!(error.to_string().contains(message), "{error}");
     }
-    let mut missing_feature = base_payload();
-    missing_feature
-        .required_features
-        .retain(|feature| feature != MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE);
-    let error = decode_test_detail(&encode_detail(missing_feature))
-        .await
-        .unwrap_err();
-    assert!(
-        error.to_string().contains(
-            "missing required feature match_recognize.positional_field_refs_v2"
-        ),
-        "{error}"
-    );
     // Both semantic boundaries have valid retained/prepared output controls.
     // Their retained-index rejection uses this common validation path.
     for (indices, message) in [
@@ -635,9 +608,6 @@ async fn positional_payloads_require_valid_references() -> Result<()> {
     ] {
         let mut payload = positional_payload();
         payload.semantic_node = true;
-        payload
-            .required_features
-            .push(DATAFUSION_WINDOW_MODIFIERS_FEATURE.into());
         payload.retained_passthrough_input_fields = indices;
         let error = decode_test_detail(&encode_detail(payload))
             .await
@@ -744,10 +714,6 @@ async fn prepared_output_fields_validate_identity_and_positions() -> Result<()> 
     let mut valid = positional_payload();
     valid.semantic_node = true;
     valid.semantic_node_finalizes_one_row = true;
-    valid.required_features.extend([
-        DATAFUSION_WINDOW_MODIFIERS_FEATURE.into(),
-        DATAFUSION_SEMANTIC_ONE_ROW_FEATURE.into(),
-    ]);
     valid.retained_passthrough_input_fields = vec![0];
     valid.prepared_output_fields = vec![payload::PreparedOutputField {
         output_field: 1,
@@ -762,9 +728,6 @@ async fn prepared_output_fields_validate_identity_and_positions() -> Result<()> 
     );
     let mut row_stream = valid.clone();
     row_stream.semantic_node_finalizes_one_row = false;
-    row_stream
-        .required_features
-        .retain(|feature| feature != DATAFUSION_SEMANTIC_ONE_ROW_FEATURE);
     let decoded =
         decode_match_recognize_detail(&consumer, &encode_detail(row_stream), &schema)
             .await?;
@@ -826,10 +789,6 @@ async fn summary_output_fields_validate_identity_and_positions() -> Result<()> {
     let mut valid = positional_payload();
     valid.semantic_node = true;
     valid.semantic_node_finalizes_one_row = true;
-    valid.required_features.extend([
-        DATAFUSION_WINDOW_MODIFIERS_FEATURE.into(),
-        DATAFUSION_SEMANTIC_ONE_ROW_FEATURE.into(),
-    ]);
     valid.retained_passthrough_input_fields = vec![0];
     valid.summary_output_fields = vec![payload::SummaryOutputField {
         output_field: 1,
@@ -880,15 +839,9 @@ async fn summary_output_fields_validate_identity_and_positions() -> Result<()> {
                 payload.semantic_node = false;
                 payload.semantic_node_finalizes_one_row = false;
                 payload.retained_passthrough_input_fields.clear();
-                payload
-                    .required_features
-                    .retain(|feature| feature != DATAFUSION_SEMANTIC_ONE_ROW_FEATURE);
             }
             "row-stream" => {
                 payload.semantic_node_finalizes_one_row = false;
-                payload
-                    .required_features
-                    .retain(|feature| feature != DATAFUSION_SEMANTIC_ONE_ROW_FEATURE);
             }
             "bounds" => payload.summary_output_fields[0].output_field = 2,
             "overlap-prefix" => payload.summary_output_fields[0].output_field = 0,
@@ -1279,41 +1232,15 @@ async fn window_modifiers_reject_malformed_envelopes() -> Result<()> {
 }
 
 #[tokio::test]
-async fn output_boundaries_require_coherent_markers_and_exact_window_support() {
+async fn output_boundaries_validate_semantic_flags() {
     use MatchRecognizeBoundary::{CompletePlan, OneRowNode, RowStreamNode};
-    for (label, semantic, finalizes, window, marker, expected) in [
-        ("complete", false, false, false, false, Ok(CompletePlan)),
-        ("row stream", true, false, true, false, Ok(RowStreamNode)),
-        ("one row", true, true, true, true, Ok(OneRowNode)),
-        (
-            "missing window capability",
-            true,
-            false,
-            false,
-            false,
-            Err(DATAFUSION_WINDOW_MODIFIERS_FEATURE),
-        ),
-        (
-            "missing one-row marker",
-            true,
-            true,
-            true,
-            false,
-            Err(DATAFUSION_SEMANTIC_ONE_ROW_FEATURE),
-        ),
-        (
-            "unexpected one-row marker",
-            true,
-            false,
-            true,
-            true,
-            Err("must agree"),
-        ),
+    for (label, semantic, finalizes, expected) in [
+        ("complete", false, false, Ok(CompletePlan)),
+        ("row stream", true, false, Ok(RowStreamNode)),
+        ("one row", true, true, Ok(OneRowNode)),
         (
             "missing semantic flag",
             false,
-            true,
-            true,
             true,
             Err("requires semantic_node=true"),
         ),
@@ -1321,16 +1248,6 @@ async fn output_boundaries_require_coherent_markers_and_exact_window_support() {
         let mut payload = positional_payload();
         payload.semantic_node = semantic;
         payload.semantic_node_finalizes_one_row = finalizes;
-        if window {
-            payload
-                .required_features
-                .push(DATAFUSION_WINDOW_MODIFIERS_FEATURE.into());
-        }
-        if marker {
-            payload
-                .required_features
-                .push(DATAFUSION_SEMANTIC_ONE_ROW_FEATURE.into());
-        }
         let actual = decode_test_detail(&encode_detail(payload)).await;
         match expected {
             Ok(boundary) => assert_eq!(actual.unwrap().boundary, boundary, "{label}"),
@@ -1669,22 +1586,10 @@ async fn first_and_last_reject_offset_and_default_presence() -> Result<()> {
                 .await?;
         assert_eq!(plan.schema().field(1).data_type(), &DataType::Int64);
 
-        // Logical offsets on FIRST/LAST require the logical_navigation_offset feature.
+        // Logical offsets on FIRST/LAST decode and plan cleanly.
         for offset_val in [0_i64, 1_i64] {
-            let mut payload =
+            let payload =
                 navigation_payload(kind, Some(Box::new(source_i64(offset_val))), None);
-            let error = decode_test_detail(&encode_detail(payload.clone()))
-                .await
-                .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains(MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE),
-                "{kind:?} offset={offset_val}: {error}"
-            );
-            payload
-                .required_features
-                .push(MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE.into());
             let decoded = decode_test_detail(&encode_detail(payload.clone())).await?;
             let expected_offset = Some(Box::new(BoundMatchExpr::Literal(
                 ScalarValue::Int64(Some(offset_val)),
@@ -1784,8 +1689,7 @@ async fn first_and_last_reject_offset_and_default_presence() -> Result<()> {
         }
     }
 
-    // Compound navigation requires MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE, and
-    // also MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE if the inner edge has an offset.
+    // Compound navigation decodes and plans cleanly with or without inner offset.
     let compound_payload =
         |outer: payload::NavigationKind,
          inner: payload::NavigationKind,
@@ -1813,45 +1717,20 @@ async fn first_and_last_reject_offset_and_default_presence() -> Result<()> {
             payload
         };
 
-    let mut plain_compound = compound_payload(
+    let plain_compound = compound_payload(
         payload::NavigationKind::Prev,
         payload::NavigationKind::First,
         None,
     );
-    let err = decode_test_detail(&encode_detail(plain_compound.clone()))
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains(MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE),
-        "{err}"
-    );
-    plain_compound
-        .required_features
-        .push(MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE.into());
     decode_test_detail(&encode_detail(plain_compound.clone())).await?;
     from_substrait_plan_with_match_recognize(&state, &plan_for_payload(plain_compound))
         .await?;
 
-    let mut offset_compound = compound_payload(
+    let offset_compound = compound_payload(
         payload::NavigationKind::Next,
         payload::NavigationKind::Last,
         Some(Box::new(source_i64(1))),
     );
-    offset_compound
-        .required_features
-        .push(MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE.into());
-    let err = decode_test_detail(&encode_detail(offset_compound.clone()))
-        .await
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains(MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE),
-        "{err}"
-    );
-    offset_compound
-        .required_features
-        .push(MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE.into());
     decode_test_detail(&encode_detail(offset_compound.clone())).await?;
     from_substrait_plan_with_match_recognize(&state, &plan_for_payload(offset_compound))
         .await?;
@@ -2089,7 +1968,7 @@ async fn after_match_skip_rejects_unused_symbol_on_past_last_row_and_to_next_row
 }
 
 #[tokio::test]
-async fn distinct_from_requires_feature() -> Result<()> {
+async fn distinct_from_decodes_variants() -> Result<()> {
     for (wire_op, expected_op) in [
         (
             payload::BinaryOperator::IsDistinctFrom,
@@ -2110,18 +1989,6 @@ async fn distinct_from_requires_feature() -> Result<()> {
                 },
             )),
         });
-        let error = decode_test_detail(&encode_detail(payload.clone()))
-            .await
-            .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains(MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE),
-            "{wire_op:?}: {error}"
-        );
-        payload
-            .required_features
-            .push(MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE.into());
         let decoded = decode_test_detail(&encode_detail(payload)).await?;
         assert!(matches!(
             &decoded.spec.definitions[0].predicate,
@@ -2163,15 +2030,6 @@ async fn distinct_from_next_zero_and_shadowed_table_roundtrip() -> Result<()> {
     let expected = pretty_format_batches(&df.clone().collect().await?)?.to_string();
     let exported =
         to_substrait_plan_with_match_recognize(df.logical_plan(), &ctx.state())?;
-    let payload = root_payload(&exported)?;
-    assert!(
-        payload
-            .required_features
-            .iter()
-            .any(|feature| feature == MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE),
-        "expected distinct_from_v1 feature in {:?}",
-        payload.required_features
-    );
     let imported =
         from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
     let actual = pretty_format_batches(
@@ -2300,7 +2158,7 @@ async fn like_decodes_variants_and_preserves_static_define_analysis() -> Result<
     let ctx = context_with_input().await?;
     let input = ctx.table("t").await?.into_unoptimized_plan();
     let mut planning_context = DefaultMatchRecognizePlanningContext::default();
-    let requirements = analyze_match_recognize_requirements(
+    let requirements = crate::planning::analyze_match_recognize_requirements(
         &mut planning_context,
         &input,
         &decoded.spec,

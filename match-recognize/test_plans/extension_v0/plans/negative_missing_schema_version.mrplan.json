@@ -11,7 +11,7 @@
   "extension": {
     "detail": {
       "payload": {
-        "required_features": ["match_recognize.extension_v0", "match_recognize.positional_field_refs_v2"]
+        "required_features": ["match_recognize.extension_v0"]
       }
     }
   }

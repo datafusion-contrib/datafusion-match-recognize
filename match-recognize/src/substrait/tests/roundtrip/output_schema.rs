@@ -414,9 +414,6 @@ async fn output_contract_checks_recursive_wire_properties() -> Result<()> {
                     payload.retained_passthrough_input_fields.clear();
                     payload.prepared_output_fields.clear();
                     payload.summary_output_fields.clear();
-                    payload
-                        .required_features
-                        .retain(|feature| feature != DATAFUSION_SEMANTIC_ONE_ROW_FEATURE);
                     direct.schema()
                 } else {
                     node.schema()

@@ -26,13 +26,6 @@ async fn candidate_define_exports_marker_and_roundtrips() -> Result<()> {
         &plan_for_payload(payload),
     )
     .await?;
-    let exported = to_substrait_plan_with_match_recognize(&source, &ctx.state())?;
-    assert!(
-        root_payload(&exported)?
-            .required_features
-            .iter()
-            .any(|feature| feature == MATCH_RECOGNIZE_MATCH_AWARE_DEFINES_FEATURE)
-    );
 
     roundtrip::assert_roundtrip_output(
         &ctx,
@@ -81,13 +74,6 @@ MATCH_RECOGNIZE (
             .expect("retained source")
             .requirements()
             .requires_match_aware_defines()
-    );
-    let exported = to_substrait_plan_with_match_recognize(&optimized, &ctx.state())?;
-    assert!(
-        root_payload(&exported)?
-            .required_features
-            .iter()
-            .any(|feature| feature == MATCH_RECOGNIZE_MATCH_AWARE_DEFINES_FEATURE)
     );
     roundtrip::assert_roundtrip_output(
         &ctx,

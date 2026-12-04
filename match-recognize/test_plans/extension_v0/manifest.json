@@ -613,14 +613,6 @@
       "expected_error": {"stage": "import", "contains": ["input_field 4 is out of bounds"]}
     },
     {
-      "id": "EXTV0-NEG-019",
-      "title": "zero ordinal without positional feature",
-      "kind": "negative",
-      "plan_path": "plans/negative_positional_missing_feature.mrplan.json",
-      "expected_type_urls": ["type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"],
-      "expected_error": {"stage": "import", "contains": ["missing required feature match_recognize.positional_field_refs_v2"]}
-    },
-    {
       "id": "EXTV0-POS-001S",
       "title": "static basic one-row A B+ match",
       "kind": "positive",
@@ -748,22 +740,6 @@
             10,
             "acme"
           ]
-        ]
-      }
-    },
-    {
-      "id": "EXTV0-NEG-021",
-      "title": "match-aware DEFINEs missing required feature declaration",
-      "kind": "negative",
-      "plan_path": "plans/negative_match_aware_marker_missing.mrplan.json",
-      "expected_type_urls": [
-        "type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel"
-      ],
-      "expected_error": {
-        "stage": "import",
-        "contains": [
-          "match-aware DEFINEs is missing required feature",
-          "match_recognize.match_aware_defines_v1"
         ]
       }
     },

@@ -245,12 +245,7 @@ async fn exported_detail_decodes_and_roundtrips_execution() -> Result<()> {
             .iter()
             .map(String::as_str)
             .collect::<BTreeSet<_>>(),
-        BTreeSet::from([
-            MATCH_RECOGNIZE_EXTENSION_FEATURE,
-            DATAFUSION_WINDOW_MODIFIERS_FEATURE,
-            MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE,
-            DATAFUSION_SEMANTIC_ONE_ROW_FEATURE,
-        ])
+        BTreeSet::from([MATCH_RECOGNIZE_EXTENSION_FEATURE])
     );
     assert_roundtrip_output(
         &ctx,
@@ -268,16 +263,14 @@ async fn exported_detail_decodes_and_roundtrips_execution() -> Result<()> {
 async fn reluctant_quantifiers_roundtrip_sql_execution() -> Result<()> {
     let ctx = context_with_input().await?;
 
-    for (pattern, reluctant, groups) in [
-        ("A+? B", true, vec![(1_i64, 1_i64, "A"), (2, 1, "B")]),
+    for (pattern, groups) in [
+        ("A+? B", vec![(1_i64, 1_i64, "A"), (2, 1, "B")]),
         (
             "(A+?)? B",
-            true,
             vec![(1_i64, 1_i64, "A"), (2, 1, "B"), (3, 2, "B")],
         ),
         (
             "(A+)? B",
-            false,
             vec![(1_i64, 1_i64, "A"), (2, 1, "A"), (3, 1, "B")],
         ),
     ] {
@@ -290,16 +283,6 @@ async fn reluctant_quantifiers_roundtrip_sql_execution() -> Result<()> {
              ORDER BY company, ts, mn"
         );
         let direct = ctx.sql(&sql).await?.logical_plan().clone();
-        let exported = to_substrait_plan_with_match_recognize(&direct, &ctx.state())?;
-        let payload = root_payload(&exported)?;
-        assert_eq!(
-            payload
-                .required_features
-                .iter()
-                .any(|feature| feature == MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE),
-            reluctant,
-            "{pattern}"
-        );
 
         let rows = groups
             .into_iter()

@@ -44,20 +44,11 @@ Separate version markers describe the relation format and its supported features
 | --- | --- |
 | type URL and schema version `0` | The package-specific relation message and field meanings |
 | `match_recognize.extension_v0` | Base capability required by every payload |
-| `match_recognize.positional_field_refs_v2` | Source columns use input ordinals; both semantic-node output boundaries carry source ordinals and prepared window expressions |
-| `match_recognize.match_aware_defines_v1` | Residual stateful DEFINE semantics after shared normalization |
-| `match_recognize.reluctant_quantifiers_v1` | The pattern contains a reluctant repetition quantifier |
-| `match_recognize.logical_navigation_offset_v1` | A `FIRST` or `LAST` navigation expression specifies a logical offset argument |
-| `match_recognize.compound_navigation_v1` | A `PREV` or `NEXT` navigation expression directly wraps `FIRST` or `LAST` |
-| `match_recognize.distinct_from_v1` | A source expression uses `IS DISTINCT FROM` or `IS NOT DISTINCT FROM` with matcher-specific operands |
 | `match_recognize.datafusion_match_sequence_number` | Required when a source expression uses `MATCH_SEQUENCE_NUMBER()` |
 | `match_recognize.datafusion_excluded` | Required when a source expression uses `EXCLUDED()` |
-| `match_recognize.datafusion_semantic_one_row_v2` | Current typed semantic-node summary encoding emitted by this package |
-| `match_recognize.datafusion_window_modifiers_v1` | Required for row-stream and one-row semantic nodes, even when no windows use modifiers |
 | Substrait plan version | The surrounding standard Substrait plan; it does not replace this extension's own markers |
 
-Import checks every declared feature. Changes to a feature's meaning require
-a new marker, so existing V0 identifiers keep their meaning.
+Import checks every declared feature.
 
 Greedy and possessive repetition enum values retain their existing wire numbers.
 The codec can decode possessive values for inspection, but executable import
@@ -67,32 +58,23 @@ and markers nested inside groups or alternatives. Export retains the canonical
 source pattern before optimizer promotion, so ordinary optimized queries still
 round-trip without exporting these markers.
 
-Reluctant variants use values 15–21 and require
-`match_recognize.reluctant_quantifiers_v1`, including fixed-count variants such
-as `{2}?`. Export adds this marker when any nested pattern uses a reluctant
-quantifier. Import rejects reluctant variants without the marker, and older
-consumers reject the unsupported required feature. Each variant preserves its
-lower and upper bounds; unused bound fields must remain zero.
+Reluctant variants use values 15–21, including fixed-count variants such
+as `{2}?`. Each variant preserves its lower and upper bounds; unused bound
+fields must remain zero.
 
 ## DEFINE support and inspection
 
 Substrait supports static and stateful queries, including aggregate and
-navigation MEASURES. The marker
-`match_recognize.match_aware_defines_v1` identifies the normalized DEFINE
-requirements of the serialized source. MEASURES do not trigger that marker.
+navigation MEASURES.
 
 Enabling Substrait does not enable this package's SQL adapter. Its pinned
 upstream adapter does require DataFusion's SQL dependency; see the
 [module dependency boundary](../../match-recognize/src/substrait/README.md).
 
 Executable import recomputes requirements after shared normalization at all
-three boundaries: complete plan, row-stream node, and one-row node. Residual
-stateful DEFINEs must declare the marker. Import also validates the
-normalized source and extension payload.
-
-Low-level detail decoding is inspection: it recognizes the marker and reports
-`declares_match_aware_defines`. Executable planning validates admission.
-External stateful test files live under
+three boundaries: complete plan, row-stream node, and one-row node, and
+validates the normalized source and extension payload. External stateful test
+files live under
 [`match-recognize/test_plans/extension_v0/match_aware/`](../../match-recognize/test_plans/extension_v0/match_aware).
 
 Planning retains normalized source DEFINE requirements with the bound source,
@@ -136,9 +118,8 @@ Utf8 and Utf8View remain compatible representations. The wire format does not
 retain a timezone name, list element or map entry field names, or map sortedness;
 validation does not require those Arrow details to match.
 
-Current exports set `semantic_node_finalizes_one_row` and require
-`match_recognize.datafusion_semantic_one_row_v2` whenever the semantic node
-itself emits one summary row per match. Import preserves the representative
+Current exports set `semantic_node_finalizes_one_row` whenever the semantic
+node itself emits one summary row per match. Import preserves the representative
 input row and stable summary fields at that boundary. A node requesting
 `COUNT(*)` and a supported `SUM(column)` can finalize both values directly.
 For a legacy one-row node requesting an unsupported measure such as a distinct
@@ -226,8 +207,6 @@ omit them.
 
 For repository exports (`semantic_node = true`), the payload therefore:
 
-- declares the required feature
-  `match_recognize.datafusion_window_modifiers_v1`;
 - delegates arguments, partitioning, ordering, frame bounds, and `DISTINCT` to
   DataFusion's standard window codec;
 - wraps only windows with `FILTER` or explicit null treatment in this package's
@@ -238,8 +217,7 @@ For repository exports (`semantic_node = true`), the payload therefore:
 Windows using only `DISTINCT` use the standard codec. A private wrapper requires
 `FILTER` or explicit null treatment; a wrapper without either modifier is rejected.
 
-A consumer that does not support the required feature and wrapper must reject
-the plan.
+A consumer that does not support the wrapper must reject the plan.
 
 The v1 wrapper accepts only the standard fields that the pinned DataFusion codec
 can preserve exactly:

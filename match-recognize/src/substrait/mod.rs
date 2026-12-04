@@ -66,8 +66,7 @@ use crate::planning::{
     BoundMatchNavigation, BoundMatchSpec, MatchAggregateCall, MatchExprSort,
     MatchMetadataFunction, MatchNavigation, MatchPatternFieldRef, MatchPredicateKind,
     MatchRecognizePlanningCapabilities, MatchRecognizePlanningContext,
-    MatchUnaryOperator, analyze_match_recognize_requirements,
-    plan_match_recognize_from_source_with_capabilities,
+    MatchUnaryOperator, plan_match_recognize_from_source_with_capabilities,
     plan_match_recognize_native_one_row_node_from_source_with_capabilities,
     plan_match_recognize_node_from_source_with_capabilities,
 };
@@ -120,116 +119,14 @@ use prost::Message;
 pub const MATCH_RECOGNIZE_TYPE_URL: &str = "type.googleapis.com/io.github.datafusion_contrib.match_recognize.v0.MatchRecognizeRel";
 /// Required-feature marker for the version-zero extension relation.
 pub const MATCH_RECOGNIZE_EXTENSION_FEATURE: &str = "match_recognize.extension_v0";
-/// Required-feature marker for source ordinals and checked positional output
-/// identity at both row-stream and selected-summary semantic boundaries.
-pub const MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE: &str =
-    "match_recognize.positional_field_refs_v2";
-/// Required-feature marker for residual match-aware DEFINE semantics.
-///
-/// Executable import checks the normalized DEFINE requirements independently
-/// of the wire declaration.
-pub const MATCH_RECOGNIZE_MATCH_AWARE_DEFINES_FEATURE: &str =
-    "match_recognize.match_aware_defines_v1";
-/// Required-feature marker for reluctant row-pattern quantifiers.
-pub const MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE: &str =
-    "match_recognize.reluctant_quantifiers_v1";
-/// Required-feature marker for logical navigation offsets in `FIRST`/`LAST`.
-pub const MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE: &str =
-    "match_recognize.logical_navigation_offset_v1";
-/// Required-feature marker for compound navigation (`PREV`/`NEXT` wrapping `FIRST`/`LAST`).
-pub const MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE: &str =
-    "match_recognize.compound_navigation_v1";
-/// Required-feature marker for `IS [NOT] DISTINCT FROM` in source expressions.
-pub const MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE: &str =
-    "match_recognize.distinct_from_v1";
 /// Required-feature marker for `MATCH_SEQUENCE_NUMBER` source expressions.
 pub const DATAFUSION_MATCH_SEQUENCE_NUMBER_FEATURE: &str =
     "match_recognize.datafusion_match_sequence_number";
 /// Required-feature marker for `EXCLUDED` source expressions.
 pub const DATAFUSION_EXCLUDED_FEATURE: &str = "match_recognize.datafusion_excluded";
-/// Required-feature marker for exact window `FILTER` and null treatment.
-pub const DATAFUSION_WINDOW_MODIFIERS_FEATURE: &str =
-    "match_recognize.datafusion_window_modifiers_v1";
-/// Typed selected-match summary finalization contract emitted by this package.
-pub const DATAFUSION_SEMANTIC_ONE_ROW_FEATURE: &str =
-    "match_recognize.datafusion_semantic_one_row_v2";
 
 /// Schema version encoded in the version-zero extension payload.
 pub const MATCH_RECOGNIZE_SCHEMA_VERSION: u32 = 0;
-
-fn has_reluctant_quantifier(pattern: &Pattern) -> bool {
-    match pattern {
-        Pattern::Repetition(inner, quantifier) => {
-            quantifier.is_reluctant() || has_reluctant_quantifier(inner)
-        }
-        Pattern::Group(inner) => has_reluctant_quantifier(inner),
-        Pattern::Concat(patterns) | Pattern::Alternation(patterns) => {
-            patterns.iter().any(has_reluctant_quantifier)
-        }
-        Pattern::Symbol(_) | Pattern::Exclude(_) | Pattern::Permute(_) => false,
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct SpecExprFeatures {
-    has_logical_offset: bool,
-    has_compound_navigation: bool,
-    has_distinct_from: bool,
-}
-
-fn spec_expr_features(spec: &BoundMatchSpec) -> Result<SpecExprFeatures> {
-    let mut features = SpecExprFeatures::default();
-    let mut stack: Vec<&BoundMatchExpr> = Vec::new();
-    stack.extend(spec.partition_by.iter());
-    stack.extend(spec.order_by.iter().map(|sort| &sort.expr));
-    stack.extend(spec.definitions.iter().map(|def| &def.predicate));
-    stack.extend(spec.measures.iter().map(|measure| &measure.expression));
-    if let MatchRecognizeOutputContract::ExplicitNamedExpressions(outputs) = &spec.output
-    {
-        stack.extend(outputs.iter().map(|output| &output.expression));
-    }
-    while let Some(expr) = stack.pop() {
-        match expr {
-            BoundMatchExpr::Navigation(nav) => match nav {
-                MatchNavigation::First { offset, .. }
-                | MatchNavigation::Last { offset, .. } => {
-                    if offset.is_some() {
-                        features.has_logical_offset = true;
-                    }
-                }
-                MatchNavigation::Prev { expr: inner, .. }
-                | MatchNavigation::Next { expr: inner, .. } => {
-                    if matches!(
-                        inner.as_ref(),
-                        BoundMatchExpr::Navigation(
-                            MatchNavigation::First { .. } | MatchNavigation::Last { .. }
-                        )
-                    ) {
-                        features.has_compound_navigation = true;
-                    }
-                }
-            },
-            BoundMatchExpr::Binary {
-                op: Operator::IsDistinctFrom | Operator::IsNotDistinctFrom,
-                ..
-            } => {
-                features.has_distinct_from = true;
-            }
-            _ => {}
-        }
-        if features.has_logical_offset
-            && features.has_compound_navigation
-            && features.has_distinct_from
-        {
-            break;
-        }
-        expr.try_for_each_child(|child| {
-            stack.push(child);
-            Ok(())
-        })?;
-    }
-    Ok(features)
-}
 
 pub use consumer::{
     DecodedMatchRecognizeDetail, DecodedSummaryAggregate, MatchRecognizeBoundary,

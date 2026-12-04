@@ -25,8 +25,7 @@
       "payload": {
         "schema_version": 0,
         "required_features": [
-          "match_recognize.extension_v0",
-          "match_recognize.positional_field_refs_v2"
+          "match_recognize.extension_v0"
         ],
         "partition_expressions": [
           {
