@@ -191,11 +191,11 @@ Without explicit path filters, `--trino` and `--duckdb` default to both
 
 In Substrait mode, synthetic execution test files are the default. Select TPC-H
 explicitly. Matcher source references use positions and survive alias loss.
-Cases that depend on unsupported structured source expressions (such as `LIKE`,
-`ILIKE`, or `IS DISTINCT FROM` over pattern or navigation references) or
-upstream Substrait codec limitations (such as `generate_series`,
-`DurationNanosecond` default literals, or timestamp timezone metadata loss)
-carry an explicit `skipif substrait` condition with the specific reason.
+Cases that depend on unsupported structured source expressions (such as
+`IS DISTINCT FROM` over pattern or navigation references) or upstream Substrait
+codec limitations (such as `generate_series`, `DurationNanosecond` default
+literals, or timestamp timezone metadata loss) carry an explicit
+`skipif substrait` condition with the specific reason.
 
 ## Numeric comparison
 

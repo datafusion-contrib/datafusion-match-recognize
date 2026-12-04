@@ -2222,3 +2222,491 @@ async fn distinct_from_next_zero_and_shadowed_table_roundtrip() -> Result<()> {
 
     Ok(())
 }
+
+fn source_string(value: &str) -> payload::SourceExpression {
+    payload::SourceExpression {
+        kind: Some(payload::source_expression::Kind::InputExpression(
+            Expression {
+                rex_type: Some(RexType::Literal(proto::expression::Literal {
+                    literal_type: Some(proto::expression::literal::LiteralType::String(
+                        value.to_string(),
+                    )),
+                    nullable: true,
+                    type_variation_reference: 0,
+                })),
+            },
+        )),
+    }
+}
+
+#[tokio::test]
+async fn like_decodes_variants_and_preserves_static_define_analysis() -> Result<()> {
+    for (negated, case_insensitive, similar, escape_char) in [
+        (false, false, false, None),
+        (true, true, false, Some("!")),
+        (false, false, false, Some("§")),
+        (false, false, true, None),
+        (true, false, true, Some("!")),
+    ] {
+        let mut payload = base_payload();
+        payload.definitions[0].predicate = Some(payload::SourceExpression {
+            kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
+                negated,
+                expr: Some(Box::new(pattern_field("A", 0))),
+                pattern: Some(Box::new(source_string("a%"))),
+                escape_char: escape_char.map(str::to_string),
+                case_insensitive,
+                similar,
+            })),
+        });
+        let decoded = decode_test_detail(&encode_detail(payload)).await?;
+        assert!(matches!(
+            &decoded.spec.definitions[0].predicate,
+            BoundMatchExpr::Like {
+                negated: got_negated,
+                escape_char: got_escape,
+                case_insensitive: got_ci,
+                similar: got_similar,
+                ..
+            } if *got_negated == negated
+                && *got_escape == escape_char.and_then(|s| s.chars().next())
+                && *got_ci == case_insensitive
+                && *got_similar == similar
+        ));
+    }
+
+    // Pure-input Kind::Like in DEFINE still analyzes as static (no match-aware DEFINE required).
+    let mut payload = base_payload();
+    payload.definitions[0].predicate = Some(payload::SourceExpression {
+        kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
+            negated: false,
+            expr: Some(Box::new(input_field(0))),
+            pattern: Some(Box::new(source_string("a%"))),
+            escape_char: None,
+            case_insensitive: false,
+            similar: false,
+        })),
+    });
+    payload.definitions[1].predicate = Some(payload::SourceExpression {
+        kind: Some(payload::source_expression::Kind::Binary(
+            payload::BinaryExpr {
+                left: Some(Box::new(input_field(2))),
+                op: payload::BinaryOperator::Gt as i32,
+                right: Some(Box::new(source_i64(10))),
+            },
+        )),
+    });
+    let decoded = decode_test_detail(&encode_detail(payload)).await?;
+    let ctx = context_with_input().await?;
+    let input = ctx.table("t").await?.into_unoptimized_plan();
+    let mut planning_context = DefaultMatchRecognizePlanningContext::default();
+    let requirements = analyze_match_recognize_requirements(
+        &mut planning_context,
+        &input,
+        &decoded.spec,
+        decoded.capabilities,
+    )?;
+    assert!(!requirements.requires_match_aware_defines());
+    Ok(())
+}
+
+#[tokio::test]
+async fn like_rejects_malformed_wire_payloads() -> Result<()> {
+    let cases = [
+        (
+            payload::LikeExpr {
+                negated: false,
+                expr: None,
+                pattern: Some(Box::new(source_string("a%"))),
+                escape_char: None,
+                case_insensitive: false,
+                similar: false,
+            },
+            "LIKE expression missing expr",
+        ),
+        (
+            payload::LikeExpr {
+                negated: false,
+                expr: Some(Box::new(pattern_field("A", 0))),
+                pattern: None,
+                escape_char: None,
+                case_insensitive: false,
+                similar: false,
+            },
+            "LIKE pattern expression missing pattern",
+        ),
+        (
+            payload::LikeExpr {
+                negated: false,
+                expr: Some(Box::new(pattern_field("A", 0))),
+                pattern: Some(Box::new(source_string("a%"))),
+                escape_char: Some(String::new()),
+                case_insensitive: false,
+                similar: false,
+            },
+            "escape_char must be a single character",
+        ),
+        (
+            payload::LikeExpr {
+                negated: false,
+                expr: Some(Box::new(pattern_field("A", 0))),
+                pattern: Some(Box::new(source_string("a%"))),
+                escape_char: Some("ab".into()),
+                case_insensitive: false,
+                similar: false,
+            },
+            "escape_char must be a single character",
+        ),
+        (
+            payload::LikeExpr {
+                negated: false,
+                expr: Some(Box::new(pattern_field("A", 0))),
+                pattern: Some(Box::new(source_string("a%"))),
+                escape_char: Some("§§".into()),
+                case_insensitive: false,
+                similar: false,
+            },
+            "escape_char must be a single character",
+        ),
+        (
+            payload::LikeExpr {
+                negated: false,
+                expr: Some(Box::new(pattern_field("A", 0))),
+                pattern: Some(Box::new(source_string("a%"))),
+                escape_char: None,
+                case_insensitive: true,
+                similar: true,
+            },
+            "SIMILAR TO does not support case_insensitive",
+        ),
+    ];
+
+    for (like, expected_fragment) in cases {
+        let mut payload = base_payload();
+        payload.definitions[0].predicate = Some(payload::SourceExpression {
+            kind: Some(payload::source_expression::Kind::Like(like)),
+        });
+        let error = decode_test_detail(&encode_detail(payload))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                datafusion::common::DataFusionError::Plan(message)
+                if message.contains(expected_fragment)
+            ),
+            "expected '{expected_fragment}', got: {error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn like_respects_source_depth_budget() -> Result<()> {
+    let chain = |levels| {
+        let mut expression = pattern_field("B", 0);
+        for _ in 0..levels {
+            expression = payload::SourceExpression {
+                kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
+                    negated: false,
+                    expr: Some(Box::new(expression)),
+                    pattern: Some(Box::new(input_field(0))),
+                    escape_char: None,
+                    case_insensitive: false,
+                    similar: false,
+                })),
+            };
+        }
+        payload::MatchRecognizeRel {
+            partition_expressions: vec![expression],
+            ..Default::default()
+        }
+    };
+    let within_limit = chain(wire::MAX_SOURCE_DEPTH - 1);
+    assert_eq!(
+        wire::decode_detail(&within_limit.encode_to_vec())?,
+        within_limit
+    );
+    let error =
+        wire::decode_detail(&chain(wire::MAX_SOURCE_DEPTH).encode_to_vec()).unwrap_err();
+    assert!(error.to_string().contains("exceeds depth"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn like_ilike_similar_to_escape_roundtrip() -> Result<()> {
+    let ctx = context_with_input().await?;
+    let batch = RecordBatch::try_from_iter(vec![
+        ("ts", Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])) as _),
+        (
+            "name",
+            Arc::new(StringArray::from(vec![
+                Some("apple"),
+                Some("x_one"),
+                Some("X2"),
+                Some("y_end"),
+                None,
+            ])) as _,
+        ),
+        (
+            "mask",
+            Arc::new(StringArray::from(vec![
+                Some("z%"),
+                Some("a%"),
+                Some("a%"),
+                Some("x%"),
+                Some("a%"),
+            ])) as _,
+        ),
+    ])?;
+    ctx.register_batch("t_like", batch)?;
+
+    let structured_queries = [
+        // ONE ROW PER MATCH covering LIKE, NOT LIKE, ILIKE, NOT ILIKE, ESCAPE '\'
+        // in DEFINE, PREV(), LAST(), and dynamic pattern column in MEASURES.
+        "SELECT m_like, m_nlike, m_ilike, m_nilike, m_dyn
+         FROM t_like MATCH_RECOGNIZE (
+             ORDER BY ts
+             MEASURES
+                 LAST(b.name) LIKE 'x%' AS m_like,
+                 LAST(b.name) NOT LIKE 'z%' AS m_nlike,
+                 LAST(b.name) ILIKE 'X%' AS m_ilike,
+                 LAST(b.name) NOT ILIKE 'Z%' AS m_nilike,
+                 a.name LIKE b.mask AS m_dyn
+             ONE ROW PER MATCH
+             PATTERN (a b+)
+             DEFINE
+                 a AS a.name LIKE 'a%' AND a.name NOT LIKE 'z%',
+                 b AS (b.name LIKE 'x\\_%' ESCAPE '\\' OR b.name ILIKE 'X%')
+                     AND b.name NOT ILIKE 'Z%'
+                     AND PREV(name) LIKE '%'
+         )",
+        // ALL ROWS PER MATCH covering SIMILAR TO and NOT SIMILAR TO in DEFINE plus
+        // ILIKE and navigation LIKE in MEASURES.
+        "SELECT ts, cl, is_x, prev_not_z
+         FROM t_like MATCH_RECOGNIZE (
+             ORDER BY ts
+             MEASURES
+                 CLASSIFIER() AS cl,
+                 b.name ILIKE 'X%' AS is_x,
+                 PREV(name) NOT LIKE 'z%' AS prev_not_z
+             ALL ROWS PER MATCH
+             PATTERN (a b+)
+             DEFINE
+                 a AS a.name NOT SIMILAR TO '(x|X)%',
+                 b AS b.name SIMILAR TO '(x|X|y)%'
+         ) ORDER BY ts",
+    ];
+    for sql in structured_queries {
+        let df = ctx.sql(sql).await?;
+        let expected = pretty_format_batches(&df.clone().collect().await?)?.to_string();
+        let exported =
+            to_substrait_plan_with_match_recognize(df.logical_plan(), &ctx.state())?;
+        let imported =
+            from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
+        let actual = pretty_format_batches(
+            &ctx.execute_logical_plan(imported).await?.collect().await?,
+        )?
+        .to_string();
+        assert_eq!(actual, expected, "mismatch for query:\n{sql}");
+    }
+
+    // Pure-input LIKE stays on InputExpression (not structured Kind::Like).
+    let pure_input_sql = "SELECT ts FROM t_like MATCH_RECOGNIZE (
+        ORDER BY ts
+        MEASURES LAST(b.ts) AS ts
+        ONE ROW PER MATCH
+        PATTERN (a b+)
+        DEFINE b AS name LIKE 'x%'
+    )";
+    let df = ctx.sql(pure_input_sql).await?;
+    let expected = pretty_format_batches(&df.clone().collect().await?)?.to_string();
+    let exported =
+        to_substrait_plan_with_match_recognize(df.logical_plan(), &ctx.state())?;
+    let payload = root_payload(&exported)?;
+    let b_def = payload
+        .definitions
+        .iter()
+        .find(|def| def.symbol.eq_ignore_ascii_case("b"))
+        .expect("B definition");
+    assert!(matches!(
+        b_def.predicate.as_ref().and_then(|expr| expr.kind.as_ref()),
+        Some(payload::source_expression::Kind::InputExpression(_))
+    ));
+    let imported =
+        from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
+    let actual = pretty_format_batches(
+        &ctx.execute_logical_plan(imported).await?.collect().await?,
+    )?
+    .to_string();
+    assert_eq!(actual, expected);
+
+    // Non-backslash LIKE ESCAPE (ASCII and non-ASCII) and SIMILAR TO ESCAPE round-trip
+    // cleanly at the logical Substrait layer (DataFusion's physical planner currently
+    // rejects executing custom escape characters other than '\\' on LIKE or any escape
+    // on SIMILAR TO).
+    for (sql, expected_escape, expected_similar) in [
+        (
+            "SELECT ts FROM t_like MATCH_RECOGNIZE (
+                ORDER BY ts
+                MEASURES LAST(b.ts) AS ts
+                ONE ROW PER MATCH
+                PATTERN (a b+)
+                DEFINE b AS b.name LIKE 'x!_%' ESCAPE '!'
+            )",
+            "!",
+            false,
+        ),
+        (
+            "SELECT ts FROM t_like MATCH_RECOGNIZE (
+                ORDER BY ts
+                MEASURES LAST(b.ts) AS ts
+                ONE ROW PER MATCH
+                PATTERN (a b+)
+                DEFINE b AS b.name LIKE 'x§_%' ESCAPE '§'
+            )",
+            "§",
+            false,
+        ),
+        (
+            "SELECT ts FROM t_like MATCH_RECOGNIZE (
+                ORDER BY ts
+                MEASURES LAST(b.ts) AS ts
+                ONE ROW PER MATCH
+                PATTERN (a b+)
+                DEFINE b AS b.name SIMILAR TO '(x|y)%' ESCAPE '!'
+            )",
+            "!",
+            true,
+        ),
+    ] {
+        let df = ctx.sql(sql).await?;
+        let exported =
+            to_substrait_plan_with_match_recognize(df.logical_plan(), &ctx.state())?;
+        let payload = root_payload(&exported)?;
+        let b_def = payload
+            .definitions
+            .iter()
+            .find(|def| def.symbol.eq_ignore_ascii_case("b"))
+            .expect("B definition");
+        assert!(matches!(
+            b_def.predicate.as_ref().and_then(|expr| expr.kind.as_ref()),
+            Some(payload::source_expression::Kind::Like(like))
+                if like.escape_char.as_deref() == Some(expected_escape)
+                    && like.similar == expected_similar
+        ));
+        let imported =
+            from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
+        let reexported = to_substrait_plan_with_match_recognize(&imported, &ctx.state())?;
+        let reparsed = root_payload(&reexported)?;
+        assert_eq!(reparsed.definitions, payload.definitions);
+    }
+
+    // CompletePlan (semantic_node = false) payloads from external producers execute
+    // pure-input Kind::Like in DEFINE as static and SIMILAR TO / ESCAPE '\' in MEASURES.
+    let mut external = base_payload();
+    external.definitions[0].predicate = Some(payload::SourceExpression {
+        kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
+            negated: false,
+            expr: Some(Box::new(input_field(0))),
+            pattern: Some(Box::new(source_string("ac%"))),
+            escape_char: None,
+            case_insensitive: false,
+            similar: false,
+        })),
+    });
+    external.definitions[1].predicate = Some(payload::SourceExpression {
+        kind: Some(payload::source_expression::Kind::Binary(
+            payload::BinaryExpr {
+                left: Some(Box::new(input_field(2))),
+                op: payload::BinaryOperator::Gt as i32,
+                right: Some(Box::new(source_i64(10))),
+            },
+        )),
+    });
+    external.measures = vec![
+        payload::RowPatternMeasure {
+            name: Some("esc_ok".into()),
+            expression: Some(payload::SourceExpression {
+                kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
+                    negated: false,
+                    expr: Some(Box::new(pattern_field("B", 0))),
+                    pattern: Some(Box::new(source_string("a\\c%"))),
+                    escape_char: Some("\\".into()),
+                    case_insensitive: false,
+                    similar: false,
+                })),
+            }),
+        },
+        payload::RowPatternMeasure {
+            name: Some("sim_ok".into()),
+            expression: Some(payload::SourceExpression {
+                kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
+                    negated: false,
+                    expr: Some(Box::new(pattern_field("B", 0))),
+                    pattern: Some(Box::new(source_string("(ac|bd)%"))),
+                    escape_char: None,
+                    case_insensitive: false,
+                    similar: true,
+                })),
+            }),
+        },
+    ];
+    external.output_schema = Some(named_struct(vec![
+        ("company", string_type()),
+        ("esc_ok", bool_type()),
+        ("sim_ok", bool_type()),
+    ]));
+    let imported = from_substrait_plan_with_match_recognize(
+        &ctx.state(),
+        &plan_for_payload(external),
+    )
+    .await?;
+    let batches = ctx.execute_logical_plan(imported).await?.collect().await?;
+    assert_eq!(
+        pretty_format_batches(&batches)?.to_string(),
+        "+---------+--------+--------+\n\
+         | company | esc_ok | sim_ok |\n\
+         +---------+--------+--------+\n\
+         | acme    | true   | true   |\n\
+         +---------+--------+--------+"
+    );
+
+    // Optimized plans whose prepared static projections were simplified or
+    // precomputed for LIKE (constant equality, '%', '%%', ESCAPE '\') and
+    // SIMILAR TO must still peel cleanly on Substrait export.
+    for predicate in [
+        "A.name LIKE 'x1'",
+        "A.name LIKE 'x_1'",
+        "A.name LIKE '%'",
+        "A.name LIKE '%%x%%'",
+        "A.name LIKE 'x\\_%' ESCAPE '\\'",
+        "A.name LIKE arrow_cast('x1', 'Utf8View')",
+        "A.name SIMILAR TO '(x|y)%'",
+    ] {
+        let sql = format!(
+            "SELECT mn FROM t_like
+             MATCH_RECOGNIZE (
+               ORDER BY ts
+               MEASURES MATCH_NUMBER() AS mn
+               ONE ROW PER MATCH
+               PATTERN (A B)
+               DEFINE A AS {predicate}, B AS B.ts > 0
+             )"
+        );
+        let logical = ctx.state().create_logical_plan(&sql).await?;
+        let optimized = ctx.state().optimize(&logical)?;
+        let exported = to_substrait_plan_with_match_recognize(&optimized, &ctx.state())?;
+        let imported =
+            from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
+        let expected = ctx.execute_logical_plan(logical).await?.collect().await?;
+        let actual = ctx.execute_logical_plan(imported).await?.collect().await?;
+        assert_eq!(
+            pretty_format_batches(&actual)?.to_string(),
+            pretty_format_batches(&expected)?.to_string(),
+            "optimized export round-trip mismatch for {predicate}"
+        );
+    }
+
+    Ok(())
+}

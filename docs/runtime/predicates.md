@@ -210,8 +210,11 @@ DataFusion physical evaluation.
 The direct compiler admits Boolean logic, null checks, `IS [NOT] DISTINCT FROM`,
 two-argument `COALESCE` (including `CASE WHEN x IS NOT NULL THEN x ELSE y END`),
 integer and Float32/Float64 comparisons, same-scale Decimal128 comparisons,
-same-type temporal comparisons, and borrowed UTF-8 comparisons across all three
-Arrow string layouts. Signed integers (`Int8`–`Int64`) and unsigned integers
+same-type temporal comparisons, and borrowed UTF-8 comparisons and default-escape
+`[NOT] LIKE` / `[NOT] ILIKE` across all three Arrow string layouts (including
+lossless `Utf8` → `LargeUtf8`/`Utf8View` and `Utf8View` → `LargeUtf8` widening
+casts; long patterns and non-ASCII `ILIKE` delegate to Arrow's kernels). Signed
+integers (`Int8`–`Int64`) and unsigned integers
 (`UInt8`–`UInt64`) support wrapping `+`, `-`, and `*`, widening mixed-width
 operands to the wider operand width and wrapping at that width (matching
 DataFusion `BinaryExpr`); Float64 uses IEEE arithmetic. Decimal128 supports
@@ -275,9 +278,10 @@ back to Physical evaluation.
 `+DirectPredicateExpr` for a selected direct predicate, and
 `vm:fallback:<reason>` when a complete local predicate uses Physical evaluation
 (guard-only `Hybrid` conditions have no VM annotation). For example,
-`MIN(B.txt) LIKE 'x%'` tracks the string minimum in `Registers` and evaluates
-`LIKE` via `Physical`, while `MIN(B.txt) = 'x'` selects `vm:direct-expr` over
-the same register-backed minimum. Conversely, `COUNT(DISTINCT ...)` pairs
+`MIN(B.txt) SIMILAR TO 'x%'` tracks the string minimum in `Registers` and
+evaluates `SIMILAR TO` via `Physical`, while `MIN(B.txt) = 'x'` and
+`MIN(B.txt) LIKE 'x%'` select `vm:direct-expr` over the same register-backed
+minimum. Conversely, `COUNT(DISTINCT ...)` pairs
 `Accumulator` state with `vm:direct-expr` when the surrounding comparison is
 admitted. String correlation always compares exact values rather than
 batch-local dictionary keys.

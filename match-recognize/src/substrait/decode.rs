@@ -132,6 +132,18 @@ fn source_children<'a>(
         Kind::Cast(cast) => {
             push(children, cast.expr.as_deref(), "CAST expression missing")?
         }
+        Kind::Like(like) => {
+            push(
+                children,
+                like.expr.as_deref(),
+                "LIKE expression missing expr",
+            )?;
+            push(
+                children,
+                like.pattern.as_deref(),
+                "LIKE pattern expression missing pattern",
+            )?;
+        }
         Kind::InputExpression(_)
         | Kind::InputField(_)
         | Kind::PatternField(_)
@@ -386,6 +398,36 @@ fn rebuild_source_expr(
                 })?,
             )?,
         },
+        Kind::Like(like) => {
+            if like.similar && like.case_insensitive {
+                return plan_err!(
+                    "MATCH_RECOGNIZE Substrait SIMILAR TO does not support case_insensitive"
+                );
+            }
+            let escape_char = match like.escape_char.as_deref() {
+                Some(value) => {
+                    let mut chars = value.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) => Some(ch),
+                        _ => {
+                            return plan_err!(
+                                "MATCH_RECOGNIZE Substrait LIKE escape_char must be a single character, got {:?}",
+                                value
+                            );
+                        }
+                    }
+                }
+                None => None,
+            };
+            BoundMatchExpr::Like {
+                negated: like.negated,
+                expr: Box::new(next()),
+                pattern: Box::new(next()),
+                escape_char,
+                case_insensitive: like.case_insensitive,
+                similar: like.similar,
+            }
+        }
         Kind::InputExpression(_)
         | Kind::InputField(_)
         | Kind::PatternField(_)

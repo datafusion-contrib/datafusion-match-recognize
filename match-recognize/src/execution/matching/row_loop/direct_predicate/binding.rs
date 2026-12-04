@@ -222,6 +222,7 @@ impl BoundPredicate {
                             | BoundStateSource::RetainedRow { .. }
                     )
             }
+            Op::Binary(VmBinaryOp::Like | VmBinaryOp::ILike, _) => false,
             _ => true,
         });
         let total = register_only
@@ -243,7 +244,9 @@ impl BoundPredicate {
                                 | VmBinaryOp::Sub
                                 | VmBinaryOp::Mul
                                 | VmBinaryOp::AddInterval
-                                | VmBinaryOp::SubInterval,
+                                | VmBinaryOp::SubInterval
+                                | VmBinaryOp::Like
+                                | VmBinaryOp::ILike,
                             _
                         )
                 )

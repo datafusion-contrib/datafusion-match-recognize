@@ -368,7 +368,8 @@ async fn typed_strings_and_physical_ordering_preserve_aggregate_results() -> Tes
     for (comparison, pattern, typed, expected) in [
         ("=", "'x'", true, &["1 1 6"][..]),
         (">=", "'x'", true, &["1 1 6", "2 1 6", "3 1 6"][..]),
-        ("LIKE", "'x%'", false, &["1 1 6", "2 1 6"][..]),
+        ("LIKE", "'x%'", true, &["1 1 6", "2 1 6"][..]),
+        ("SIMILAR TO", "'x%'", false, &["1 1 6", "2 1 6"][..]),
     ] {
         // Admit the first B so the second B makes MIN and the comparison
         // decisive; the NULL-only partition must fail the second predicate.

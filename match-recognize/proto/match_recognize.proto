@@ -82,6 +82,8 @@ message SourceExpression {
     // Zero-based field ordinal in ExtensionSingleRel.input. Requires
     // positional_field_refs_v2.
     uint32 input_field = 16;
+    // SQL LIKE, ILIKE, or SIMILAR TO predicate.
+    LikeExpr like = 17;
   }
 }
 
@@ -171,6 +173,16 @@ message InListExpr {
 message CastExpr {
   SourceExpression expr = 1;
   substrait.Type data_type = 2;
+}
+
+message LikeExpr {
+  bool negated = 1;
+  SourceExpression expr = 2;
+  SourceExpression pattern = 3;
+  // Optional single-character escape; must be exactly one Unicode scalar value when set.
+  optional string escape_char = 4;
+  bool case_insensitive = 5;
+  bool similar = 6;
 }
 
 message RowPattern {

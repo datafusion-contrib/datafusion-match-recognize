@@ -16,7 +16,7 @@
 //! Conservative proof for scalar expressions prepared before candidate selection.
 
 use datafusion::arrow::array::{Array, StringArray};
-use datafusion::arrow::compute::{DatePart, ilike, like};
+use datafusion::arrow::compute::{DatePart, ilike, like, regexp_is_match_scalar};
 use datafusion::arrow::datatypes::{
     DECIMAL32_MAX_PRECISION, DECIMAL64_MAX_PRECISION, DECIMAL128_MAX_PRECISION,
     DECIMAL256_MAX_PRECISION, DataType, Field, FieldRef, TimeUnit,
@@ -26,11 +26,12 @@ use datafusion::common::{DFSchema, Result, ScalarValue, plan_datafusion_err};
 use datafusion::logical_expr::expr::{Between, BinaryExpr, Case, Like, ScalarFunction};
 use datafusion::logical_expr::type_coercion::binary::{
     BinaryTypeCoercer, comparison_coercion_with_session_timezone, like_coercion,
-    string_coercion,
+    regex_coercion, string_coercion,
 };
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::type_coercion::other::get_coerce_type_for_case_expression;
 use datafusion::logical_expr::{Expr, ExprSchemable, Operator, ReturnFieldArgs};
+use datafusion::physical_expr::expressions::sql_similar_to_regex;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -203,6 +204,7 @@ pub(crate) fn can_precompute(expr: &Expr, schema: &DFSchema) -> bool {
             | Expr::Between(_)
             | Expr::InList(_)
             | Expr::Like(_)
+            | Expr::SimilarTo(_)
             | Expr::Case(_)
             | Expr::ScalarFunction(_) => coercions.push(node),
             // Expressions outside the proof retain their candidate evaluation.
@@ -280,6 +282,9 @@ pub(crate) fn can_precompute(expr: &Expr, schema: &DFSchema) -> bool {
             })
         }
         Expr::Like(like_expr) => like_is_safe(like_expr, schema, &proven_types),
+        Expr::SimilarTo(like_expr) => {
+            similar_to_is_safe(like_expr, schema, &proven_types)
+        }
         Expr::Case(case_expr) => {
             let Some(data_type) = case_type(case_expr, schema, &proven_types) else {
                 return false;
@@ -357,56 +362,97 @@ fn scalar_type(
         | Expr::IsNotUnknown(_)
         | Expr::Between(_)
         | Expr::InList(_)
-        | Expr::Like(_) => Ok(DataType::Boolean),
+        | Expr::Like(_)
+        | Expr::SimilarTo(_) => Ok(DataType::Boolean),
         _ => expr.get_type(schema),
     }
 }
 
-fn like_is_safe(like_expr: &Like, schema: &DFSchema, proven_types: &ProvenTypes) -> bool {
-    if like_expr.escape_char.is_some() {
-        return false;
-    }
+fn string_pattern_literal<'a>(
+    like_expr: &'a Like,
+    schema: &DFSchema,
+    proven_types: &ProvenTypes,
+    coercion: fn(&DataType, &DataType) -> Option<DataType>,
+) -> Option<Option<&'a str>> {
     let (Ok(expr_type), Ok(pattern_type)) = (
         scalar_type(&like_expr.expr, schema, proven_types),
         scalar_type(&like_expr.pattern, schema, proven_types),
     ) else {
-        return false;
+        return None;
     };
-    let Some(target) = like_coercion(&expr_type, &pattern_type) else {
-        return false;
-    };
+    let target = coercion(&expr_type, &pattern_type)?;
     if !matches!(
         target,
         DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
     ) || !cast_is_safe(&expr_type, &target)
         || !cast_is_safe(&pattern_type, &target)
     {
-        return false;
+        return None;
     }
     // Only literal patterns can be proven not to fail regex compilation (e.g.
-    // CompiledTooBig) at evaluation time. Probe Arrow's kernel with a non-ASCII
-    // value so both ASCII and Unicode case-folding paths are validated.
+    // CompiledTooBig or invalid SIMILAR TO syntax) at evaluation time.
     let mut pattern = like_expr.pattern.as_ref();
-    while let Expr::Alias(alias) = pattern {
-        pattern = alias.expr.as_ref();
+    loop {
+        match pattern {
+            Expr::Alias(alias) => pattern = alias.expr.as_ref(),
+            Expr::Cast(cast)
+                if matches!(
+                    cast.field.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) =>
+            {
+                pattern = cast.expr.as_ref();
+            }
+            _ => break,
+        }
     }
     let Expr::Literal(value, _) = pattern else {
-        return false;
+        return None;
     };
-    let pat = match value {
+    match value {
         ScalarValue::Null
         | ScalarValue::Utf8(None)
         | ScalarValue::LargeUtf8(None)
-        | ScalarValue::Utf8View(None) => return true,
+        | ScalarValue::Utf8View(None) => Some(None),
         ScalarValue::Utf8(Some(pat))
         | ScalarValue::LargeUtf8(Some(pat))
-        | ScalarValue::Utf8View(Some(pat)) => pat.as_str(),
-        _ => return false,
-    };
-    like_pattern_is_safe(pat, like_expr.case_insensitive)
+        | ScalarValue::Utf8View(Some(pat)) => Some(Some(pat.as_str())),
+        _ => None,
+    }
 }
 
-fn like_pattern_is_safe(pattern: &str, case_insensitive: bool) -> bool {
+fn like_is_safe(like_expr: &Like, schema: &DFSchema, proven_types: &ProvenTypes) -> bool {
+    // DataFusion's physical planner treats `\` as the implicit escape character
+    // and rejects any other escape character at physical planning time.
+    if like_expr.escape_char.unwrap_or('\\') != '\\' {
+        return false;
+    }
+    match string_pattern_literal(like_expr, schema, proven_types, like_coercion) {
+        Some(None) => true,
+        Some(Some(pat)) => like_pattern_is_safe(pat, like_expr.case_insensitive),
+        None => false,
+    }
+}
+
+fn similar_to_is_safe(
+    like_expr: &Like,
+    schema: &DFSchema,
+    proven_types: &ProvenTypes,
+) -> bool {
+    // DataFusion's physical planner rejects any explicit ESCAPE on SIMILAR TO.
+    if like_expr.escape_char.is_some() {
+        return false;
+    }
+    match string_pattern_literal(like_expr, schema, proven_types, regex_coercion) {
+        Some(None) => true,
+        Some(Some(pat)) => similar_to_pattern_is_safe(pat, like_expr.case_insensitive),
+        None => false,
+    }
+}
+
+/// Probe Arrow's LIKE kernel with a non-ASCII value so both ASCII and Unicode
+/// case-folding regex compilation paths are validated.
+pub(crate) fn like_pattern_is_safe(pattern: &str, case_insensitive: bool) -> bool {
     let probe = StringArray::from(vec!["é"]);
     let scalar_pattern = StringArray::new_scalar(pattern);
     if case_insensitive {
@@ -414,6 +460,12 @@ fn like_pattern_is_safe(pattern: &str, case_insensitive: bool) -> bool {
     } else {
         like(&probe, &scalar_pattern).is_ok()
     }
+}
+
+fn similar_to_pattern_is_safe(pattern: &str, case_insensitive: bool) -> bool {
+    let probe = StringArray::from(vec!["é"]);
+    let translated = sql_similar_to_regex(pattern);
+    regexp_is_match_scalar(&probe, &translated, case_insensitive.then_some("i")).is_ok()
 }
 
 fn case_type(

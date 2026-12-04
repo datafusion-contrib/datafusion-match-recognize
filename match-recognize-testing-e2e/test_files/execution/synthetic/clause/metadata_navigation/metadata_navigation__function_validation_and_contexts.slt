@@ -386,8 +386,6 @@ LIMIT 8;
 
 # CASE_ID: EXS-META-029
 # LIKE supports match navigation.
-# Structured source export is unsupported; its error contract has unit coverage.
-skipif substrait
 query ITI
 SELECT ts, cl, mn
 FROM wp08_core2
@@ -407,8 +405,6 @@ ORDER BY ts;
 
 # CASE_ID: EXS-META-030
 # LIKE supports navigation in MEASURES.
-# Structured source export is unsupported; its error contract has unit coverage.
-skipif substrait
 query B
 SELECT is_x
 FROM wp08_names

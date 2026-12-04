@@ -348,7 +348,7 @@ fn string_preparation_rejects_narrower_storage() {
 }
 
 #[test]
-fn like_preparation_requires_safe_string_coercion_literal_pattern_and_no_escape() {
+fn like_preparation_requires_safe_string_coercion_literal_pattern_and_default_escape() {
     let schema = nullable_schema([
         ("instruct", DataType::Utf8View),
         ("pat", DataType::Utf8),
@@ -383,9 +383,85 @@ fn like_preparation_requires_safe_string_coercion_literal_pattern_and_no_escape(
         (make_like(col("instruct"), col("pat"), None, false), false),
         (
             make_like(col("instruct"), lit("%DELIVER%"), Some('\\'), false),
+            true,
+        ),
+        (
+            make_like(
+                col("instruct"),
+                Expr::Cast(Cast::new(Box::new(lit("%DELIVER%")), DataType::Utf8View)),
+                None,
+                false,
+            ),
+            true,
+        ),
+        (
+            make_like(col("instruct"), lit("%DELIVER%"), Some('!'), false),
             false,
         ),
         (make_like(col("raw"), lit("%DELIVER%"), None, false), false),
+    ] {
+        assert_eq!(can_precompute(&expr, &schema), safe, "{expr}");
+    }
+}
+
+#[test]
+fn similar_to_preparation_requires_safe_string_coercion_valid_literal_and_no_escape() {
+    let schema = nullable_schema([
+        ("instruct", DataType::Utf8View),
+        ("large_text", DataType::LargeUtf8),
+        ("pat", DataType::Utf8),
+        ("raw", DataType::Binary),
+    ]);
+    let make_similar = |expr, pattern, escape_char, case_insensitive| {
+        Expr::SimilarTo(Like::new(
+            false,
+            Box::new(expr),
+            Box::new(pattern),
+            escape_char,
+            case_insensitive,
+        ))
+    };
+    for (expr, safe) in [
+        (
+            make_similar(col("instruct"), lit("%(DELIVER|PICKUP)%"), None, false),
+            true,
+        ),
+        (
+            make_similar(col("instruct"), lit("%(deliver|pickup)%"), None, true),
+            true,
+        ),
+        (
+            make_similar(col("large_text"), lit("a[0-9]+"), None, false),
+            true,
+        ),
+        (
+            make_similar(col("instruct"), lit(ScalarValue::Utf8(None)), None, false),
+            true,
+        ),
+        (
+            make_similar(col("instruct"), lit(ScalarValue::Null), None, false),
+            true,
+        ),
+        (
+            make_similar(col("instruct"), col("pat"), None, false),
+            false,
+        ),
+        (
+            make_similar(col("instruct"), lit("%DELIVER%"), Some('\\'), false),
+            false,
+        ),
+        (
+            make_similar(col("instruct"), lit("%DELIVER%"), Some('!'), false),
+            false,
+        ),
+        (
+            make_similar(col("instruct"), lit("[unclosed"), None, false),
+            false,
+        ),
+        (
+            make_similar(col("raw"), lit("%DELIVER%"), None, false),
+            false,
+        ),
     ] {
         assert_eq!(can_precompute(&expr, &schema), safe, "{expr}");
     }
