@@ -12,20 +12,16 @@ may be generated for local debugging, but reviewed test files stay in JSON.
 ## DEFINE support
 
 Stateful DEFINE requests and their execution error cases live under
-`match_aware/plans/`. Positive cases declare
-`match_recognize.match_aware_defines_v1` in the payload. The runner checks
-that marker against the shared schema-aware DEFINE requirement analysis.
+`match_aware/plans/`.
 
 The `S` counterparts use static Boolean input predicates to cover equivalent
 pattern and output contracts.
 
 ## Positional References
 
-Valid payloads declare `match_recognize.positional_field_refs_v2` while keeping
-schema version 0. An `input_field` expression uses a zero-based `index`; a
-`pattern_field` uses `input_field` with its symbol. Ordinal 0 is valid. The
-former name-reference fields are reserved. Missing feature declarations or
-out-of-range ordinals are rejected.
+An `input_field` expression uses a zero-based `index`; a `pattern_field` uses
+`input_field` with its symbol. Ordinal 0 is valid. The former name-reference
+fields are reserved. Out-of-range ordinals are rejected.
 
 ## NULL input coverage
 

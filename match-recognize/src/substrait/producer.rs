@@ -335,30 +335,7 @@ fn encode_payload(
     let spec = source.canonical_spec().as_spec();
     let pattern = encode_pattern(&spec.pattern)?;
     let wire_capabilities = MatchRecognizePlanningCapabilities::required_for_spec(spec)?;
-    let mut required_features = vec![
-        MATCH_RECOGNIZE_EXTENSION_FEATURE.to_string(),
-        DATAFUSION_WINDOW_MODIFIERS_FEATURE.to_string(),
-        MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE.to_string(),
-    ];
-    // The payload contains retained source, whose requirements survive pruning
-    // even when the executable program no longer needs candidate state.
-    if source.requirements().requires_match_aware_defines() {
-        required_features.push(MATCH_RECOGNIZE_MATCH_AWARE_DEFINES_FEATURE.to_string());
-    }
-    if has_reluctant_quantifier(&spec.pattern) {
-        required_features.push(MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE.to_string());
-    }
-    let expr_features = spec_expr_features(spec)?;
-    if expr_features.has_logical_offset {
-        required_features
-            .push(MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE.to_string());
-    }
-    if expr_features.has_compound_navigation {
-        required_features.push(MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE.to_string());
-    }
-    if expr_features.has_distinct_from {
-        required_features.push(MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE.to_string());
-    }
+    let mut required_features = vec![MATCH_RECOGNIZE_EXTENSION_FEATURE.to_string()];
     if wire_capabilities.match_sequence_number() {
         required_features.push(DATAFUSION_MATCH_SEQUENCE_NUMBER_FEATURE.to_string());
     }
@@ -367,9 +344,6 @@ fn encode_payload(
     }
     let semantic_node_finalizes_one_row =
         node.program().output().finalizes_selected_summaries();
-    if semantic_node_finalizes_one_row {
-        required_features.push(DATAFUSION_SEMANTIC_ONE_ROW_FEATURE.to_string());
-    }
 
     let output_schema = to_substrait_named_struct(producer, node.schema())?;
     let partition_expressions = encode_exprs(producer, input_schema, &spec.partition_by)?;

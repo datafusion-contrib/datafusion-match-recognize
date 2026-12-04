@@ -165,10 +165,7 @@ fn source_i64(value: i64) -> payload::SourceExpression {
 fn base_payload() -> payload::MatchRecognizeRel {
     payload::MatchRecognizeRel {
         schema_version: Some(0),
-        required_features: vec![
-            MATCH_RECOGNIZE_EXTENSION_FEATURE.to_string(),
-            MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE.to_string(),
-        ],
+        required_features: vec![MATCH_RECOGNIZE_EXTENSION_FEATURE.to_string()],
         partition_expressions: vec![input_field(0)],
         sorts: vec![payload::SourceSortExpr {
             expr: Some(input_field(1)),

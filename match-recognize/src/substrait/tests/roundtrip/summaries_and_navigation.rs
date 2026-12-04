@@ -237,9 +237,6 @@ async fn aliased_reserved_inputs_and_table_symbol_qualifiers_roundtrip() -> Resu
     complete.retained_passthrough_input_fields.clear();
     complete.prepared_output_fields.clear();
     complete.summary_output_fields.clear();
-    complete
-        .required_features
-        .retain(|feature| feature != DATAFUSION_SEMANTIC_ONE_ROW_FEATURE);
     let mut complete_plan = (*exported).clone();
     complete_plan.relations = plan_for_payload(complete).relations;
     let Some(plan_rel::RelType::Rel(root)) = &mut complete_plan.relations[0].rel_type
@@ -970,102 +967,69 @@ async fn prepared_window_desugared_exprs_roundtrip() -> Result<()> {
 #[tokio::test]
 async fn logical_offset_and_compound_navigation_roundtrip_sql_execution() -> Result<()> {
     let ctx = export_context().await?;
-    for (sql, expect_logical_feature, expect_compound_feature) in [
+    for sql in [
         // ONE ROW PER MATCH with FIRST/LAST logical offsets + compound PREV/NEXT.
-        (
-            "SELECT k, f1, l1, pf1, nl1
-             FROM export_input
-             MATCH_RECOGNIZE (
-                 PARTITION BY k
-                 ORDER BY ts
-                 MEASURES
-                     FIRST(A.price, 1) AS f1,
-                     LAST(A.price, 1) AS l1,
-                     PREV(FIRST(A.price, 1), 1, -1) AS pf1,
-                     NEXT(LAST(A.price, 1), 1, -1) AS nl1
-                 ONE ROW PER MATCH
-                 PATTERN (A+)
-                 DEFINE A AS TRUE
-             )
-             ORDER BY k",
-            true,
-            true,
-        ),
-        // ALL ROWS PER MATCH with logical offset only (no compound feature).
-        (
-            "SELECT k, ts, f1, l1
-             FROM export_input
-             MATCH_RECOGNIZE (
-                 PARTITION BY k
-                 ORDER BY ts
-                 MEASURES
-                     FIRST(price, 1) AS f1,
-                     LAST(price, 1) AS l1
-                 ALL ROWS PER MATCH
-                 PATTERN (A+)
-                 DEFINE A AS TRUE
-             )
-             ORDER BY k, ts",
-            true,
-            false,
-        ),
-        // Compound navigation without explicit inner offset (compound feature only).
-        (
-            "SELECT k, ts, pf
-             FROM export_input
-             MATCH_RECOGNIZE (
-                 PARTITION BY k
-                 ORDER BY ts
-                 MEASURES
-                     PREV(FIRST(A.price), 1, -9) AS pf
-                 ALL ROWS PER MATCH
-                 PATTERN (A+)
-                 DEFINE A AS ts >= 2
-             )
-             ORDER BY k, ts",
-            false,
-            true,
-        ),
+        "SELECT k, f1, l1, pf1, nl1
+         FROM export_input
+         MATCH_RECOGNIZE (
+             PARTITION BY k
+             ORDER BY ts
+             MEASURES
+                 FIRST(A.price, 1) AS f1,
+                 LAST(A.price, 1) AS l1,
+                 PREV(FIRST(A.price, 1), 1, -1) AS pf1,
+                 NEXT(LAST(A.price, 1), 1, -1) AS nl1
+             ONE ROW PER MATCH
+             PATTERN (A+)
+             DEFINE A AS TRUE
+         )
+         ORDER BY k",
+        // ALL ROWS PER MATCH with logical offset only.
+        "SELECT k, ts, f1, l1
+         FROM export_input
+         MATCH_RECOGNIZE (
+             PARTITION BY k
+             ORDER BY ts
+             MEASURES
+                 FIRST(price, 1) AS f1,
+                 LAST(price, 1) AS l1
+             ALL ROWS PER MATCH
+             PATTERN (A+)
+             DEFINE A AS TRUE
+         )
+         ORDER BY k, ts",
+        // Compound navigation without explicit inner offset.
+        "SELECT k, ts, pf
+         FROM export_input
+         MATCH_RECOGNIZE (
+             PARTITION BY k
+             ORDER BY ts
+             MEASURES
+                 PREV(FIRST(A.price), 1, -9) AS pf
+             ALL ROWS PER MATCH
+             PATTERN (A+)
+             DEFINE A AS ts >= 2
+         )
+         ORDER BY k, ts",
         // Match-aware DEFINE with logical offset and compound navigation.
-        (
-            "SELECT k, ts, price
-             FROM export_input
-             MATCH_RECOGNIZE (
-                 PARTITION BY k
-                 ORDER BY ts
-                 ALL ROWS PER MATCH
-                 PATTERN (A B+)
-                 DEFINE
-                     A AS ts = 1,
-                     B AS LAST(price, 1) IS NOT NULL
-                         AND PREV(FIRST(A.price), 1, -1) = -1
-             )
-             ORDER BY k, ts",
-            true,
-            true,
-        ),
+        "SELECT k, ts, price
+         FROM export_input
+         MATCH_RECOGNIZE (
+             PARTITION BY k
+             ORDER BY ts
+             ALL ROWS PER MATCH
+             PATTERN (A B+)
+             DEFINE
+                 A AS ts = 1,
+                 B AS LAST(price, 1) IS NOT NULL
+                     AND PREV(FIRST(A.price), 1, -1) = -1
+         )
+         ORDER BY k, ts",
     ] {
         let direct = sql_plan(&ctx, sql).await?;
         let state = ctx.state();
         for plan in [direct.clone(), state.optimize(&direct)?] {
             let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
-            let payload = root_payload(&exported)?;
-            assert_eq!(
-                payload
-                    .required_features
-                    .iter()
-                    .any(|f| f == MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE),
-                expect_logical_feature,
-                "logical feature mismatch for: {sql}"
-            );
-            assert_eq!(
-                payload
-                    .required_features
-                    .iter()
-                    .any(|f| f == MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE),
-                expect_compound_feature,
-                "compound feature mismatch for: {sql}"
-            );
             let imported =
                 from_substrait_plan_with_match_recognize(&state, &exported).await?;
             assert_eq!(

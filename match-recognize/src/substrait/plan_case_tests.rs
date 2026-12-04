@@ -19,17 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::new_match_recognize_context;
-use crate::planning::{
-    BoundMatchExpr, DefaultMatchRecognizePlanningContext,
-    analyze_match_recognize_requirements,
-};
+use crate::planning::BoundMatchExpr;
 use datafusion::arrow::array::cast::AsArray;
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DFSchema, DataFusionError, Result, ScalarValue, plan_err};
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_substrait::extensions::Extensions;
 use datafusion_substrait::substrait::proto;
 use datafusion_substrait::substrait::proto::expression::RexType;
 use datafusion_substrait::substrait::proto::plan_rel;
@@ -48,8 +44,7 @@ use serde_json::Value;
 
 use crate::substrait::payload;
 use crate::substrait::{
-    MATCH_RECOGNIZE_TYPE_URL, MatchRecognizeSubstraitConsumer,
-    decode_match_recognize_detail, from_substrait_plan_with_match_recognize,
+    MATCH_RECOGNIZE_TYPE_URL, from_substrait_plan_with_match_recognize,
 };
 
 const TEST_PLAN_ROOT: &str =
@@ -508,13 +503,6 @@ async fn extension_v0_manifest_test_cases_import_and_execute() -> Result<()> {
                 expected_schema,
                 expected_rows,
             } => {
-                validate_positive_define_requirement(
-                    case,
-                    &test_case.input.schema,
-                    &ctx,
-                    &plan,
-                )
-                .await?;
                 run_positive_case(case, &ctx, &plan, expected_schema, expected_rows)
                     .await?;
             }
@@ -523,49 +511,6 @@ async fn extension_v0_manifest_test_cases_import_and_execute() -> Result<()> {
             }
         }
     }
-    Ok(())
-}
-
-/// Compare the pinned wire declaration with independent semantic analysis.
-async fn validate_positive_define_requirement(
-    case: &SqlTestCase,
-    input_fields: &[FieldSpec],
-    ctx: &SessionContext,
-    plan: &Plan,
-) -> Result<()> {
-    let extension = extension_single_rel(plan)?;
-    let extensions = Extensions::try_from(&plan.extensions)?;
-    let state = ctx.state();
-    let consumer = MatchRecognizeSubstraitConsumer::new(&extensions, &state);
-    let schema = df_schema_from_fields(input_fields)?;
-    let decoded = decode_match_recognize_detail(
-        &consumer,
-        extension
-            .detail
-            .as_ref()
-            .expect("positive test_case has detail"),
-        &schema,
-    )
-    .await?;
-    let input = datafusion::logical_expr::LogicalPlan::EmptyRelation(
-        datafusion::logical_expr::EmptyRelation {
-            produce_one_row: false,
-            schema: Arc::new(schema),
-        },
-    );
-    let mut context = DefaultMatchRecognizePlanningContext::new();
-    let requirements = analyze_match_recognize_requirements(
-        &mut context,
-        &input,
-        &decoded.spec,
-        decoded.capabilities,
-    )?;
-    assert_eq!(
-        requirements.requires_match_aware_defines(),
-        decoded.declares_match_aware_defines,
-        "test_case {} match-aware DEFINE wire declaration disagrees with semantic analysis",
-        case.id,
-    );
     Ok(())
 }
 
@@ -737,30 +682,6 @@ fn compile_plan_spec(test_case: &PlanSpec, expected_type_urls: &[String]) -> Pla
         expected_type_urls: expected_type_urls.to_vec(),
         ..Default::default()
     }
-}
-
-fn extension_single_rel(plan: &Plan) -> Result<&ExtensionSingleRel> {
-    let rel = plan
-        .relations
-        .first()
-        .and_then(|plan_rel| plan_rel.rel_type.as_ref())
-        .and_then(|rel_type| match rel_type {
-            plan_rel::RelType::Rel(rel) => rel.rel_type.as_ref(),
-            plan_rel::RelType::Root(root) => root.input.as_ref()?.rel_type.as_ref(),
-        })
-        .ok_or_else(|| {
-            DataFusionError::Plan(
-                "test_case plan must contain one ExtensionSingleRel".to_string(),
-            )
-        })?;
-    match rel {
-        RelType::ExtensionSingle(extension) => Ok(extension),
-        other => plan_err!("test_case plan root is not ExtensionSingleRel: {other:?}"),
-    }
-}
-
-fn df_schema_from_fields(fields: &[FieldSpec]) -> Result<DFSchema> {
-    DFSchema::try_from(arrow_schema_from_fields(fields))
 }
 
 fn arrow_schema_from_fields(fields: &[FieldSpec]) -> Schema {

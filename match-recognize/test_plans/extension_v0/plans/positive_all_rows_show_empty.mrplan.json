@@ -14,8 +14,7 @@
         "schema_version": 0,
         "required_features": [
           "match_recognize.extension_v0",
-          "match_recognize.datafusion_match_sequence_number",
-          "match_recognize.positional_field_refs_v2"
+          "match_recognize.datafusion_match_sequence_number"
         ],
         "partition_expressions": [{"kind": "input_field", "index": 0}],
         "sorts": [

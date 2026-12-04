@@ -25,13 +25,13 @@ message MatchRecognizeRel {
   // False selects the row-stream semantic-node boundary.
   bool semantic_node_finalizes_one_row = 14;
   // Current input ordinals for the leading ordinary-source passthrough outputs
-  // of either semantic-node boundary. Requires positional_field_refs_v2.
+  // of either semantic-node boundary.
   repeated uint32 retained_passthrough_input_fields = 15;
-  // Source-based identities for retained prepared window outputs. Requires
-  // positional_field_refs_v2 and a semantic-node boundary.
+  // Source-based identities for retained prepared window outputs on a
+  // semantic-node boundary.
   repeated PreparedOutputField prepared_output_fields = 16;
-  // Canonical identities for retained selected-match summary outputs. Requires
-  // positional_field_refs_v2 and a one-row semantic-node boundary.
+  // Canonical identities for retained selected-match summary outputs on a
+  // one-row semantic-node boundary.
   repeated SummaryOutputField summary_output_fields = 17;
 }
 
@@ -79,8 +79,7 @@ message SourceExpression {
     BetweenExpr between = 13;
     InListExpr in_list = 14;
     CastExpr cast = 15;
-    // Zero-based field ordinal in ExtensionSingleRel.input. Requires
-    // positional_field_refs_v2.
+    // Zero-based field ordinal in ExtensionSingleRel.input.
     uint32 input_field = 16;
     // SQL LIKE, ILIKE, or SIMILAR TO predicate.
     LikeExpr like = 17;

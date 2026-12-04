@@ -221,7 +221,6 @@ impl SubstraitConsumer for MatchRecognizeSubstraitConsumer<'_> {
         .await?;
 
         let mut planning_context = SubstraitPlanningContext { state: self.state };
-        validate_define_declaration(&mut planning_context, &input, &decoded)?;
         let boundary = decoded.boundary;
         let planned = match boundary {
             MatchRecognizeBoundary::CompletePlan => {
@@ -728,10 +727,6 @@ pub struct DecodedMatchRecognizeDetail {
     pub spec: BoundMatchSpec,
     /// Planning capabilities declared by the payload's required features.
     pub capabilities: MatchRecognizePlanningCapabilities,
-    /// Whether the payload declares match-aware DEFINE requirements.
-    ///
-    /// This is wire metadata, not proof that executable admission has succeeded.
-    pub declares_match_aware_defines: bool,
     /// Exact output schema declared at the extension boundary.
     pub output_schema: NamedStruct,
     /// Checked output contract of the decoded extension relation.
@@ -866,21 +861,6 @@ async fn decode_match_recognize_detail_from_payload(
     boundary: MatchRecognizeBoundary,
     input_schema: &DFSchema,
 ) -> Result<DecodedMatchRecognizeDetail> {
-    if boundary != MatchRecognizeBoundary::CompletePlan
-        && !payload
-            .required_features
-            .iter()
-            .any(|feature| feature == DATAFUSION_WINDOW_MODIFIERS_FEATURE)
-    {
-        return plan_err!(
-            "semantic MATCH_RECOGNIZE Substrait payload missing required feature {}",
-            DATAFUSION_WINDOW_MODIFIERS_FEATURE
-        );
-    }
-    let declares_match_aware_defines = payload
-        .required_features
-        .iter()
-        .any(|feature| feature == MATCH_RECOGNIZE_MATCH_AWARE_DEFINES_FEATURE);
     let mut seen = BTreeSet::new();
     let retained_passthrough_input_fields = payload
         .retained_passthrough_input_fields
@@ -919,17 +899,6 @@ async fn decode_match_recognize_detail_from_payload(
     )
     .await?;
     let pattern = decode_pattern(payload.pattern)?;
-    if has_reluctant_quantifier(&pattern)
-        && !payload
-            .required_features
-            .iter()
-            .any(|feature| feature == MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE)
-    {
-        return plan_err!(
-            "MATCH_RECOGNIZE Substrait reluctant quantifier requires feature {}",
-            MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE
-        );
-    }
 
     let pattern_symbols = payload
         .symbols
@@ -979,40 +948,6 @@ async fn decode_match_recognize_detail_from_payload(
     }
     .try_new()
     .map_err(|err| datafusion::common::DataFusionError::Plan(err.to_string()))?;
-    let expr_features = spec_expr_features(&spec)?;
-    if expr_features.has_logical_offset
-        && !payload
-            .required_features
-            .iter()
-            .any(|feature| feature == MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE)
-    {
-        return plan_err!(
-            "MATCH_RECOGNIZE Substrait logical navigation offset requires feature {}",
-            MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE
-        );
-    }
-    if expr_features.has_compound_navigation
-        && !payload
-            .required_features
-            .iter()
-            .any(|feature| feature == MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE)
-    {
-        return plan_err!(
-            "MATCH_RECOGNIZE Substrait compound navigation requires feature {}",
-            MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE
-        );
-    }
-    if expr_features.has_distinct_from
-        && !payload
-            .required_features
-            .iter()
-            .any(|feature| feature == MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE)
-    {
-        return plan_err!(
-            "MATCH_RECOGNIZE Substrait IS [NOT] DISTINCT FROM requires feature {}",
-            MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE
-        );
-    }
     let summary_output_fields = decode_summary_output_fields(
         consumer,
         input_schema,
@@ -1026,36 +961,12 @@ async fn decode_match_recognize_detail_from_payload(
     Ok(DecodedMatchRecognizeDetail {
         spec,
         capabilities,
-        declares_match_aware_defines,
         output_schema,
         boundary,
         retained_passthrough_input_fields,
         prepared_output_fields,
         summary_output_fields,
     })
-}
-
-/// Check the wire declaration against the normalized DEFINE requirements before executable import.
-fn validate_define_declaration(
-    context: &mut impl MatchRecognizePlanningContext,
-    input: &LogicalPlan,
-    decoded: &DecodedMatchRecognizeDetail,
-) -> Result<()> {
-    let requirements = analyze_match_recognize_requirements(
-        context,
-        input,
-        &decoded.spec,
-        decoded.capabilities,
-    )?;
-    if requirements.requires_match_aware_defines()
-        && !decoded.declares_match_aware_defines
-    {
-        return plan_err!(
-            "MATCH_RECOGNIZE Substrait payload with match-aware DEFINEs is missing required feature {}",
-            MATCH_RECOGNIZE_MATCH_AWARE_DEFINES_FEATURE
-        );
-    }
-    Ok(())
 }
 
 async fn decode_prepared_output_fields(
@@ -1826,16 +1737,6 @@ fn decode_boundary(
             "MATCH_RECOGNIZE summary_output_fields requires one-row semantic-node output"
         );
     }
-    let finalizes_one_row = payload
-        .required_features
-        .iter()
-        .any(|feature| feature == DATAFUSION_SEMANTIC_ONE_ROW_FEATURE);
-    if payload.semantic_node_finalizes_one_row != finalizes_one_row {
-        return plan_err!(
-            "MATCH_RECOGNIZE Substrait semantic_node_finalizes_one_row must agree with required feature {}",
-            DATAFUSION_SEMANTIC_ONE_ROW_FEATURE
-        );
-    }
     match (
         payload.semantic_node,
         payload.semantic_node_finalizes_one_row,
@@ -1874,26 +1775,11 @@ pub(super) fn decode_capabilities(
         );
     }
 
-    if !features.contains(MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE) {
-        return plan_err!(
-            "MATCH_RECOGNIZE Substrait payload missing required feature {}",
-            MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE
-        );
-    }
-
     for &feature in &features {
         match feature {
             MATCH_RECOGNIZE_EXTENSION_FEATURE
-            | MATCH_RECOGNIZE_POSITIONAL_FIELD_REFS_FEATURE
-            | MATCH_RECOGNIZE_RELUCTANT_QUANTIFIERS_FEATURE
-            | MATCH_RECOGNIZE_LOGICAL_NAVIGATION_OFFSET_FEATURE
-            | MATCH_RECOGNIZE_COMPOUND_NAVIGATION_FEATURE
-            | MATCH_RECOGNIZE_DISTINCT_FROM_FEATURE
-            | MATCH_RECOGNIZE_MATCH_AWARE_DEFINES_FEATURE
             | DATAFUSION_MATCH_SEQUENCE_NUMBER_FEATURE
-            | DATAFUSION_EXCLUDED_FEATURE
-            | DATAFUSION_WINDOW_MODIFIERS_FEATURE
-            | DATAFUSION_SEMANTIC_ONE_ROW_FEATURE => {}
+            | DATAFUSION_EXCLUDED_FEATURE => {}
             _ => {
                 return plan_err!(
                     "unknown MATCH_RECOGNIZE Substrait required feature {}",
