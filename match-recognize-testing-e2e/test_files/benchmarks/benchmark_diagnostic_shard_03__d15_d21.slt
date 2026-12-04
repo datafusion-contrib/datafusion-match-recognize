@@ -1,5 +1,5 @@
 # CASE_ID: BM-DIAG-SHD-003
-# Suite B (Optimization Diagnostics) shard 3: D15-D20
+# Suite B (Optimization Diagnostics) shard 3: D15-D21
 
 include diagnostics/d15_dense_anti_overhead_canary.slt.part
 include diagnostics/d16_bounded_memory_pool.slt.part
@@ -7,3 +7,4 @@ include diagnostics/d17_timestamp_navigation.slt.part
 include diagnostics/d18_date_extrema.slt.part
 include diagnostics/d19_time_navigation.slt.part
 include diagnostics/d20_duration_numeric.slt.part
+include diagnostics/d21_coalesce_navigation_absorption.slt.part

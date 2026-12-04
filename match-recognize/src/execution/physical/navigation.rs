@@ -35,9 +35,14 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::DFSchema;
 use datafusion::common::plan_err;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::logical_expr::{Expr, Operator, binary_expr, col, lit};
+use datafusion::functions::core::coalesce;
+use datafusion::functions::core::coalesce::CoalesceFunc;
+use datafusion::logical_expr::{
+    Case, Expr, Operator, binary_expr, col, expr::ScalarFunction, lit,
+};
+use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, CastExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
+    BinaryExpr, CaseExpr, CastExpr, Column, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
 };
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr_common::physical_expr::is_volatile;
@@ -59,7 +64,7 @@ pub(super) fn expression_rule(
     // Rebind the actual physical projection, including its coercions. Programmatic
     // callers can supply arbitrary private fields, so a symbol's diagnostic
     // expression alone cannot prove this projection safe to move past the sort.
-    fn logical(expr: &Arc<dyn PhysicalExpr>) -> Option<Expr> {
+    fn logical(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> Option<Expr> {
         if let Some(c) = expr.downcast_ref::<Column>() {
             return Some(col(c.name()));
         }
@@ -90,25 +95,83 @@ pub(super) fn expression_rule(
                 return None;
             }
             return Some(binary_expr(
-                logical(b.left())?,
+                logical(b.left(), schema)?,
                 *b.op(),
-                logical(b.right())?,
+                logical(b.right(), schema)?,
             ));
         }
         if let Some(c) = expr.downcast_ref::<CastExpr>() {
             return Some(datafusion::logical_expr::expr_fn::cast(
-                logical(c.expr())?,
+                logical(c.expr(), schema)?,
                 c.cast_type().clone(),
             ));
         }
         if let Some(n) = expr.downcast_ref::<NotExpr>() {
-            return Some(Expr::Not(Box::new(logical(n.arg())?)));
+            return Some(Expr::Not(Box::new(logical(n.arg(), schema)?)));
         }
         if let Some(n) = expr.downcast_ref::<IsNullExpr>() {
-            return Some(logical(n.arg())?.is_null());
+            return Some(logical(n.arg(), schema)?.is_null());
         }
         if let Some(n) = expr.downcast_ref::<IsNotNullExpr>() {
-            return Some(logical(n.arg())?.is_not_null());
+            return Some(logical(n.arg(), schema)?.is_not_null());
+        }
+        if let Some(c) = expr.downcast_ref::<CaseExpr>() {
+            // Physical CASE does not coerce branches or base/WHEN pairs at
+            // runtime; match physical types before logical safety analysis.
+            let ret_ty = c.data_type(schema).ok()?;
+            let when_ty = match c.expr() {
+                Some(base) => base.data_type(schema).ok()?,
+                None => DataType::Boolean,
+            };
+            let types_ok = c.when_then_expr().iter().all(|(w, t)| {
+                w.data_type(schema).ok().as_ref() == Some(&when_ty)
+                    && t.data_type(schema).ok().as_ref() == Some(&ret_ty)
+            }) && c
+                .else_expr()
+                .is_none_or(|e| e.data_type(schema).ok().as_ref() == Some(&ret_ty));
+            if !types_ok {
+                return None;
+            }
+            let base = match c.expr() {
+                Some(b) => Some(Box::new(logical(b, schema)?)),
+                None => None,
+            };
+            let when_then_expr = c
+                .when_then_expr()
+                .iter()
+                .map(|(w, t)| {
+                    Some((Box::new(logical(w, schema)?), Box::new(logical(t, schema)?)))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let else_expr = match c.else_expr() {
+                Some(e) => Some(Box::new(logical(e, schema)?)),
+                None => None,
+            };
+            return Some(Expr::Case(Case::new(base, when_then_expr, else_expr)));
+        }
+        if let Some(f) = expr.downcast_ref::<ScalarFunctionExpr>()
+            && f.fun().inner().is::<CoalesceFunc>()
+            && !f.args().is_empty()
+        {
+            // Physical COALESCE requires already-coerced arguments matching the
+            // return type; reject uncoerced physical trees that error at runtime.
+            let ret_ty = f.data_type(schema).ok()?;
+            if !f
+                .args()
+                .iter()
+                .all(|a| a.data_type(schema).ok().as_ref() == Some(&ret_ty))
+            {
+                return None;
+            }
+            let args = f
+                .args()
+                .iter()
+                .map(|a| logical(a, schema))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(Expr::ScalarFunction(ScalarFunction::new_udf(
+                coalesce(),
+                args,
+            )));
         }
         None
     }
@@ -160,7 +223,7 @@ pub(super) fn expression_rule(
             return None;
         }
         let logical_schema = DFSchema::try_from(Arc::clone(&schema)).ok()?;
-        let logical = logical(&predicate)?;
+        let logical = logical(&predicate, &schema)?;
         if !allow_fallible
             && !crate::planning::can_reorder_input_scalar(&logical, &logical_schema)
         {
