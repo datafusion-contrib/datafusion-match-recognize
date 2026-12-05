@@ -40,14 +40,16 @@ crate edits skip adopters and MSRV; publishable crates, shared Rust build
 actions, and unrecognized paths conservatively select the full suite. Manual
 dispatch selects every ordinary check.
 
-When build/test checks are in scope, up to five parallel worker jobs run
-workspace Rust tests (`cargo-nextest` + doctests), SQL logic and source snapshot
-tests (`sqltests`), Clippy/Rustdoc/docs.rs builds (sharing unified
-`RUSTDOCFLAGS`), and split standalone adopter smoke checks (`Standalone Adopters
-(Core)` for `programmatic` + `sql` + examples, and `Standalone Adopters
-(Substrait)` for `substrait` + `sql-substrait`). A fan-in `Build and Test`
-aggregator job verifies every worker against its requested scope so branch
-protection stays unchanged. Shared Rust setup lives in
+When build/test checks are in scope, up to six parallel worker jobs run split
+Rust test suites (`Rust Tests (Workspace)` for workspace unit, binary, crate
+integration, and example tests via `cargo-nextest` plus workspace doctests, and
+`Rust Tests (E2E)` for consolidated E2E integration tests via `cargo-nextest`),
+SQL logic and source snapshot tests (`sqltests`), Clippy/Rustdoc/docs.rs builds
+(sharing unified `RUSTDOCFLAGS`), and split standalone adopter smoke checks
+(`Standalone Adopters (Core)` for `programmatic` + `sql` + examples, and
+`Standalone Adopters (Substrait)` for `substrait` + `sql-substrait`). A fan-in
+`Build and Test` aggregator job verifies every worker against its requested
+scope so branch protection stays unchanged. Shared Rust setup lives in
 [`.github/actions/rust-build-env/action.yml`](../.github/actions/rust-build-env/action.yml),
 which uses `sccache` (GitHub Actions Cache v2), `mold`, prebuilt `protoc`, and
 a lean Cargo registry archive cache.
