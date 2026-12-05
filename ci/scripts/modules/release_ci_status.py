@@ -29,7 +29,8 @@ import sys
 REQUIRED_JOBS = (
     "Code Quality",
     "Build and Test",
-    "Rust Unit and Integration Tests",
+    "Rust Tests (Workspace)",
+    "Rust Tests (E2E)",
     "SQL Logic and Snapshot Tests",
     "Clippy and Documentation",
     "Standalone Adopters (Core)",

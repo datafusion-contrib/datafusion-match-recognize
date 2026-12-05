@@ -81,7 +81,13 @@ class ReleaseTest(unittest.TestCase):
                 )
 
     def test_ci_prerequisite_requires_all_jobs_and_rejects_partial_scope(self):
-        self.assertIn("Public API MSRV", release_ci_status.REQUIRED_JOBS)
+        ci_workflow = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+        ci_jobs = {
+            line.split(":", 1)[1].strip()
+            for line in ci_workflow.read_text().splitlines()
+            if line.startswith("    name:")
+        }
+        self.assertEqual(set(release_ci_status.REQUIRED_JOBS), ci_jobs)
         jobs = [{"name": n, "run_attempt": 1, "conclusion": "success"} for n in release_ci_status.REQUIRED_JOBS]
         newer = {"name": jobs[1]["name"], "run_attempt": 2, "conclusion": "success"}
         release_ci_status.require_successful_jobs(jobs + [newer], "release-sha", "run-url")
