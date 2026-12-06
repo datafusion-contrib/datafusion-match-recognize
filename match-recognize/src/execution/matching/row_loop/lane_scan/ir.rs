@@ -15,6 +15,7 @@
 
 use crate::core::AbsoluteRow;
 use crate::execution::matching::graph::ordered_transitions::OrderedTransitionTable;
+use crate::execution::matching::graph::replay_lag::ShadowMasks;
 use crate::nfa::{AnchorEnvironment, AutomatonStateId};
 use std::sync::Arc;
 
@@ -44,6 +45,14 @@ pub(crate) struct LaneScanProgram {
     /// completed in-batch matches on an open head and hand off any unfinished
     /// tail at the last terminating symbol.
     pub(crate) direct_open_head_exit_mask: u64,
+    /// True when every reachable continuing edge implies `greedy_prefix_mask`.
+    pub(crate) greedy_prefix_covers_continuations: bool,
+    /// Bit `p` in `sim_dom[q]` means primary state `p` covers shadow state `q`
+    /// in `PhysicalInterior`.
+    pub(crate) sim_dom: Box<[u64]>,
+    pub(crate) shadow_masks: ShadowMasks,
+    /// Conservative upper bound on replay lag under `SKIP PAST LAST ROW`.
+    pub(crate) bounded_replay_lag: Option<usize>,
     pub(super) initial_registers: [u64; MAX_REGISTERS],
     pub(super) register_words: usize,
     pub(super) navigation_layout: Option<Arc<PackedNavigationLayout>>,
@@ -112,6 +121,7 @@ impl std::fmt::Debug for LaneScanProgram {
             .field("cycles", &self.cycles.len())
             .field("navigation_words", &self.navigation_words)
             .field("capacity", &self.capacity)
+            .field("bounded_replay_lag", &self.bounded_replay_lag)
             .finish()
     }
 }

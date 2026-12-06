@@ -1615,3 +1615,189 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
         }
     }
 }
+
+#[test]
+fn extent_only_cyclic_lane_matches_disable_compact_paths_and_forced_general() {
+    use crate::config::YieldPolicy;
+    use crate::core::MatchSummaryField;
+    use crate::execution::matching::ExecutableOutputPlan;
+    use crate::execution::matching::output_plan::{
+        ExecutableDirectCountSummary, ExecutableReduction, SelectedReductionOp,
+    };
+    use crate::execution::storage::accumulator::MatchAccumulator;
+
+    let ap_z = concat(vec![
+        rep(alt(vec![sym("A"), sym("P")]), OneOrMore),
+        sym("Z"),
+    ]);
+    let cyclic_alt = concat(vec![
+        Pattern::Symbol(Symbol::Start),
+        alt(vec![
+            ap_z.clone(),
+            concat(vec![rep(sym("P"), OneOrMore), sym("C")]),
+            concat(vec![rep(sym("A"), OneOrMore), sym("Q")]),
+            sym("A"),
+        ]),
+    ]);
+    struct RouteCase<'a> {
+        label: &'a str,
+        pattern: Pattern,
+        symbols: &'a [&'a str],
+        rows: &'a [(i64, u8)],
+        expected: &'a [i64],
+    }
+    let cases = [
+        RouteCase {
+            label: "ap_z_repro",
+            pattern: ap_z.clone(),
+            symbols: &["A", "P", "Z"],
+            rows: &[(10, 3), (20, 4)],
+            expected: &[30],
+        },
+        RouteCase {
+            label: "ap_z_multi_row",
+            pattern: ap_z,
+            symbols: &["A", "P", "Z"],
+            rows: &[(10, 3), (5, 1), (7, 2), (20, 4), (3, 2), (4, 3), (11, 4)],
+            expected: &[42, 18],
+        },
+        RouteCase {
+            label: "cyclic_alt_ap_z",
+            pattern: cyclic_alt.clone(),
+            symbols: &["A", "P", "Z", "C", "Q"],
+            rows: &[(10, 3), (20, 2), (30, 3), (40, 4)],
+            expected: &[100],
+        },
+        RouteCase {
+            label: "cyclic_alt_fallback_a",
+            pattern: cyclic_alt,
+            symbols: &["A", "P", "Z", "C", "Q"],
+            rows: &[(10, 3), (20, 2), (30, 1)],
+            expected: &[10],
+        },
+    ];
+
+    for RouteCase {
+        label,
+        pattern,
+        symbols,
+        rows,
+        expected,
+    } in cases
+    {
+        let mut fields = vec![Field::new("v", DataType::Int64, false)];
+        let mut cols: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(
+            rows.iter().map(|&(v, _)| v),
+        ))];
+        for (bit, name) in symbols.iter().enumerate() {
+            fields.push(Field::new(
+                format!("__mr_symbol_{}", name.to_ascii_lowercase()),
+                DataType::Boolean,
+                false,
+            ));
+            cols.push(Arc::new(BooleanArray::from_iter(
+                rows.iter().map(|&(_, mask)| Some(mask & (1u8 << bit) != 0)),
+            )));
+        }
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap();
+        let compiled = compile_test_pattern(pattern.clone(), symbols);
+        let output = ExecutableOutputPlan::try_direct_counts(
+            batch.schema().as_ref(),
+            MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+            Arc::from([]),
+            vec![ExecutableDirectCountSummary::new_reduction(
+                MatchSummaryField::new(
+                    0,
+                    Arc::new(Field::new("total", DataType::Int64, true)),
+                ),
+                None,
+                ExecutableReduction {
+                    op: SelectedReductionOp::Sum,
+                    input_column: 0,
+                    input_type: DataType::Int64,
+                    output_type: DataType::Int64,
+                    managed_aggregate: None,
+                },
+            )],
+            compiled.as_ref(),
+        )
+        .unwrap();
+        let mut input = test_executable_input(
+            batch.schema(),
+            NormalizedPattern::Ast(pattern.clone()),
+            Arc::clone(&compiled),
+            test_symbol_columns(&compiled, &[], batch.schema().as_ref(), &[]).unwrap(),
+            ResolvedAfterMatchSkip::PastLastRow,
+        );
+        input.symbols.symbol_programs = compact_symbol_programs(&compiled);
+        input.output = Arc::clone(&output);
+        let executable = ExecutableMatchProgram::try_new(input).unwrap();
+        assert_eq!(
+            executable
+                .base_variant
+                .lane_scan_program()
+                .expect("extent-only cyclic pattern must admit zero-history Lane")
+                .capacity
+                .path_runs_per_lane,
+            0,
+            "{label}"
+        );
+
+        for (mode, disable_compact, force_generic) in [
+            ("default", false, false),
+            ("disable_compact_paths", true, false),
+            ("forced_general", false, true),
+        ] {
+            let mut config = deterministic_test_config();
+            config.diagnostics.disable_compact_paths = disable_compact;
+            let mut matcher = PatternMatcher::from_executable(&executable, &config);
+            matcher.force_generic_scan_for_test(force_generic);
+            let harness = RowOutputHarness::new(
+                MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+                Arc::from([]),
+                RowsPerMatch::OneRow,
+            );
+            let mut driver = CollectionTestDriver::try_new_with_matcher(
+                batch.clone(),
+                batch.num_rows().max(2),
+                harness,
+                matcher,
+            )
+            .unwrap();
+            driver.enable_matcher_metrics();
+            driver.accumulator = MatchAccumulator::try_new_unbounded(
+                Arc::clone(&compiled),
+                batch.num_rows().max(2),
+                Arc::clone(&output),
+            )
+            .unwrap();
+            assert!(
+                (0..10_000).any(|_| {
+                    driver.step(YieldPolicy::Disabled, None).unwrap()
+                        == MrComputeStep::Complete
+                }),
+                "{label} ({mode}) did not finish"
+            );
+            driver.flush_output(batch.num_rows(), true, None).unwrap();
+            let out = driver.concat_output();
+            let totals: Vec<i64> = (0..out.num_rows())
+                .map(|row| array_at::<Int64Array>(&out, 0).value(row))
+                .collect();
+            assert_eq!(totals, expected, "{label} ({mode})");
+            if !disable_compact && !force_generic {
+                assert_eq!(driver.metrics.route_scan_generic.value(), 0, "{label}");
+                assert!(
+                    driver.metrics.route_scan_specialized.value()
+                        + driver.metrics.route_scan_direct_linear.value()
+                        > 0,
+                    "{label} should run on Lane/direct"
+                );
+            } else {
+                assert!(
+                    driver.metrics.route_scan_generic.value() > 0,
+                    "{label} ({mode}) should fall back to General"
+                );
+            }
+        }
+    }
+}

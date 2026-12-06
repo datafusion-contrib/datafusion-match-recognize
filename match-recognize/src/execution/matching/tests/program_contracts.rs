@@ -680,6 +680,97 @@ fn executable_base_variant_shares_tables_across_runtime_path_settings() {
 }
 
 #[test]
+fn disable_compact_paths_drops_zero_history_lane_program() {
+    use crate::core::MatchSummaryField;
+    use crate::execution::matching::ExecutableOutputPlan;
+    use crate::execution::matching::output_plan::{
+        ExecutableDirectCountSummary, ExecutableReduction, SelectedReductionOp,
+    };
+    use crate::execution::matching::row_loop::lane_scan::LaneRejection;
+
+    let pattern = concat(vec![
+        rep(
+            alt(vec![sym("A"), sym("P")]),
+            RepetitionQuantifier::OneOrMore,
+        ),
+        sym("Z"),
+    ]);
+    let automaton = compile_test_pattern(pattern.clone(), &["A", "P", "Z"]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("v", DataType::Int64, false),
+        Field::new("__mr_symbol_a", DataType::Boolean, false),
+        Field::new("__mr_symbol_p", DataType::Boolean, false),
+        Field::new("__mr_symbol_z", DataType::Boolean, false),
+    ]));
+    let output = ExecutableOutputPlan::try_direct_counts(
+        schema.as_ref(),
+        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+        Arc::from([]),
+        vec![ExecutableDirectCountSummary::new_reduction(
+            MatchSummaryField::new(
+                0,
+                Arc::new(Field::new("total", DataType::Int64, true)),
+            ),
+            None,
+            ExecutableReduction {
+                op: SelectedReductionOp::Sum,
+                input_column: 0,
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+                managed_aggregate: None,
+            },
+        )],
+        automaton.as_ref(),
+    )
+    .unwrap();
+    let mut input = test_executable_input(
+        Arc::clone(&schema),
+        NormalizedPattern::Ast(pattern),
+        Arc::clone(&automaton),
+        test_symbol_columns(&automaton, &[], schema.as_ref(), &[]).unwrap(),
+        ResolvedAfterMatchSkip::PastLastRow,
+    );
+    input.symbols.symbol_programs = compact_symbol_programs(&automaton);
+    input.output = output;
+    let executable = ExecutableMatchProgram::try_new(input).unwrap();
+    let base_lane = executable
+        .base_variant
+        .lane_scan_program()
+        .expect("extent-only cyclic pattern should admit zero-history Lane");
+    assert_eq!(base_lane.capacity.path_runs_per_lane, 0);
+
+    let mut config = MatchRecognizeConfig::default();
+    let default_matcher = PatternMatcher::from_executable(&executable, &config);
+    assert!(Arc::ptr_eq(
+        base_lane,
+        default_matcher
+            .program
+            .base_variant()
+            .lane_scan_program()
+            .unwrap(),
+    ));
+
+    config.diagnostics.disable_compact_paths = true;
+    let disabled_matcher = PatternMatcher::from_executable(&executable, &config);
+    let disabled_base = disabled_matcher.program.base_variant();
+    assert!(disabled_base.lane_scan_program().is_none());
+    assert_eq!(
+        disabled_base.lane_outcome().rejection(),
+        Some(LaneRejection::Path)
+    );
+    // The shared plan-owned variant keeps its zero-history Lane program intact.
+    assert_eq!(
+        executable
+            .base_variant
+            .lane_scan_program()
+            .unwrap()
+            .capacity
+            .path_runs_per_lane,
+        0
+    );
+}
+
+#[test]
 fn qualified_count_accumulator_with_non_primitive_unqualified_accumulator_disables_value_equivalence()
  {
     use crate::core::{AggregateId, managed_aggregate_col_name};
