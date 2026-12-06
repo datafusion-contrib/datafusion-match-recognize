@@ -50,6 +50,10 @@ fn test_program(
         exact_capacity: false,
         greedy_prefix_mask: 0,
         direct_open_head_exit_mask: 0,
+        greedy_prefix_covers_continuations: false,
+        sim_dom: Box::new([]),
+        shadow_masks: Default::default(),
+        bounded_replay_lag: None,
         capacity: LaneCapacity {
             live_lanes: 4,
             path_runs_per_lane: runs,
@@ -590,6 +594,68 @@ fn direct_state_metadata_respects_encoded_capacity_and_partial_row_work() -> Res
 }
 
 #[test]
+fn sim_dom_does_not_displace_direct_metadata_near_capacity_limit() -> Result<()> {
+    use crate::core::RepetitionQuantifier;
+    use crate::execution::matching::graph::replay_lag::analyze_replay_lag;
+    use crate::planning::SymbolRelationships;
+
+    let pat = Pattern::Concat(vec![
+        Pattern::Symbol(Symbol::Named("A".into())),
+        Pattern::Repetition(
+            Box::new(Pattern::Symbol(Symbol::Named("B".into()))),
+            RepetitionQuantifier::OneOrMore,
+        ),
+        Pattern::Symbol(Symbol::Named("C".into())),
+    ]);
+    let compiled = CompiledAutomaton::compile(
+        &NormalizedPattern::Ast(pat),
+        &["A".into(), "B".into(), "C".into()],
+    )?;
+    let lag = analyze_replay_lag(
+        &compiled,
+        &SymbolRelationships::default(),
+        0,
+        true,
+        true,
+        true,
+        None,
+    )?;
+    assert!(!lag.sim_dom.is_empty());
+    assert_eq!(lag.bounded_replay_lag, Some(0));
+
+    let mut program = test_program(&compiled, 4, false);
+    let program = Arc::get_mut(&mut program).unwrap();
+    program.direct_linear = true;
+    // Give enough budget for direct metadata alone, not direct metadata + sim_dom.
+    program.seal_direct_states(&compiled, usize::MAX)?;
+    let direct_only_bytes = program.capacity.encoded_program_bytes;
+    assert!(program.supports_direct_loop());
+
+    program.attach_replay_lag(lag, direct_only_bytes);
+    assert!(program.supports_direct_loop());
+    assert!(program.sim_dom.is_empty());
+    assert_eq!(program.bounded_replay_lag, None);
+    assert_eq!(program.capacity.encoded_program_bytes, direct_only_bytes);
+
+    let lag_fits = analyze_replay_lag(
+        &compiled,
+        &SymbolRelationships::default(),
+        0,
+        true,
+        true,
+        true,
+        None,
+    )?;
+    let expected_with_sim = direct_only_bytes + size_of_val(lag_fits.sim_dom.as_ref());
+    program.attach_replay_lag(lag_fits, expected_with_sim);
+    assert!(program.supports_direct_loop());
+    assert!(!program.sim_dom.is_empty());
+    assert_eq!(program.bounded_replay_lag, Some(0));
+    assert_eq!(program.capacity.encoded_program_bytes, expected_with_sim);
+    Ok(())
+}
+
+#[test]
 fn inline_cursor_preserves_sibling_demand_and_the_winners_register_words() -> Result<()> {
     use super::super::{DirectLinearCursor, DirectLinearStep, DirectScratch};
     use crate::core::RepetitionQuantifier;
@@ -993,5 +1059,39 @@ fn idempotent_last_coalesces_runs_and_unbound_callback_leaves_cursor_unchanged()
     assert_eq!(work, 12 + writes.len());
     let (winner, _) = cursor.winner::<true>(program)?.unwrap();
     assert_eq!(winner.end.as_u64(), 11);
+    Ok(())
+}
+
+#[test]
+fn zero_history_lane_does_not_expose_incumbent_path_cursor() -> Result<()> {
+    let compiled = CompiledAutomaton::compile(
+        &NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into()))),
+        &["A".into()],
+    )?;
+    let program = test_program(&compiled, 0, false);
+    let memory = crate::execution::common::memory::new_unbounded_state_memory();
+    let mut lane = LaneScanState::try_new(Arc::clone(&program), &memory)?;
+    let start = AbsoluteRow::new(5);
+    lane.start_candidate(start);
+    let source = lane.active_state(0).unwrap().state_id;
+    let edge_id = program.transitions.sealed_range(source).start;
+    let edge = program.transitions.sealed_edge(edge_id);
+    lane.prepare_transition(0, false)?;
+    lane.apply_scratch_transition(source, edge_id, start)?;
+    let accepting = program.closure_accepting[edge.next_state_id.index()].unwrap();
+    let publication = lane.plan_publication(
+        LaneSuccessorAction::Discard,
+        Some((accepting, AbsoluteRow::new(6))),
+        start,
+    )?;
+    lane.publish_scratch(publication);
+    lane.finish_row();
+
+    assert!(lane.incumbent().is_some());
+    assert!(lane.selected_runs().is_ok());
+    assert!(
+        lane.incumbent_path().is_none(),
+        "zero-history Lane must not yield an empty path cursor for a nonzero match"
+    );
     Ok(())
 }

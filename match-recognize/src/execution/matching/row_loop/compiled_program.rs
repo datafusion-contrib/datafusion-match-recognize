@@ -772,6 +772,8 @@ impl ExecutablePatternVariant {
         facts.can_retire_ordered_siblings = can_retire_ordered_siblings;
         facts.allow_direct_linear = !compact_paths_disabled;
         facts.greedy_prefix_mask = greedy_prefix_mask(normalized_pattern, &automaton);
+        facts.extent_only_output =
+            !compact_paths_disabled && prepared.is_extent_only_output();
         let (symbol_execution_plan, lane_outcome) =
             SymbolExecutionPlan::try_new_with_relationships(
                 &automaton,
@@ -893,9 +895,17 @@ impl ExecutablePatternVariant {
         self: &Arc<Self>,
         config: &MatcherConfiguration,
     ) -> Arc<Self> {
-        if !config.compact_paths_disabled
-            || !self.path_representation.uses_compact_paths()
-        {
+        let strip_compact = config.compact_paths_disabled
+            && self.path_representation.uses_compact_paths();
+        // Zero-history Lane programs omit per-row symbol runs and rely on
+        // compact extent output. Fall back to General when compact paths are
+        // disabled so expanded path materialization has arena nodes to walk.
+        let drop_extent_only_lane = config.compact_paths_disabled
+            && self
+                .lane_outcome
+                .program()
+                .is_some_and(|program| program.capacity.path_runs_per_lane == 0);
+        if !strip_compact && !drop_extent_only_lane {
             return Arc::clone(self);
         }
         // Clone only shared graph owners, not the compact prefix/suffix
@@ -910,9 +920,19 @@ impl ExecutablePatternVariant {
             final_symbols: self.final_symbols.clone(),
             end_anchored_alphabet_mask: self.end_anchored_alphabet_mask,
             symbol_execution_plan: Arc::clone(&self.symbol_execution_plan),
-            path_representation: PathRepresentation::ArenaForced,
+            path_representation: if strip_compact {
+                PathRepresentation::ArenaForced
+            } else {
+                self.path_representation.clone()
+            },
             aggregate_history: self.aggregate_history.clone(),
-            lane_outcome: self.lane_outcome.clone(),
+            lane_outcome: if drop_extent_only_lane {
+                LaneOutcome::Generic {
+                    rejection: Some(LaneRejection::Path),
+                }
+            } else {
+                self.lane_outcome.clone()
+            },
             can_retire_ordered_siblings: self.can_retire_ordered_siblings,
             runtime_memory: self.runtime_memory.clone(),
         })
@@ -1016,7 +1036,7 @@ fn strip_groups(mut pattern: &Pattern) -> &Pattern {
 /// Leading 1-row static symbol bitmask for greedy-prefix patterns (`P{m,} T`,
 /// `m >= 1`, greedy or redundant-possessive unbounded repetition of single
 /// symbols, with no anchors).
-fn greedy_prefix_mask(
+pub(crate) fn greedy_prefix_mask(
     normalized: &NormalizedPattern,
     automaton: &CompiledAutomaton,
 ) -> u64 {

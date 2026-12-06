@@ -306,18 +306,14 @@ fn wide_flat_sv_batches(
     Ok((batches, names))
 }
 
-fn ctx_with_pool(
-    off: bool,
-    bs: &[RecordBatch],
-    sort: &[&str],
+fn ctx_with_mr_pool(
+    mr: MatchRecognizeConfig,
+    batch_size: usize,
     pool: Option<Arc<dyn MemoryPool>>,
 ) -> Result<SessionContext> {
-    let mut mr = MatchRecognizeConfig::default();
-    mr.diagnostics.disable_replay_free_advance = off;
-    let rows = bs[0].num_rows();
     let mut cfg = SessionConfig::new()
         .with_target_partitions(1)
-        .with_batch_size(if rows == 0 { 256 } else { rows });
+        .with_batch_size(if batch_size == 0 { 256 } else { batch_size });
     cfg.options_mut().extensions.insert(mr);
     let mut st = SessionStateBuilder::new()
         .with_default_features()
@@ -326,7 +322,21 @@ fn ctx_with_pool(
         let rt = RuntimeEnvBuilder::new().with_memory_pool(p).build_arc()?;
         st = st.with_runtime_env(rt);
     }
-    let ctx = new_match_recognize_context(st)?;
+    new_match_recognize_context(st)
+}
+
+fn ctx_with_mr(
+    mr: MatchRecognizeConfig,
+    batch_size: usize,
+    cap: usize,
+) -> Result<(SessionContext, Option<Arc<dyn MemoryPool>>)> {
+    let pool =
+        (cap > 0).then(|| Arc::new(GreedyMemoryPool::new(cap)) as Arc<dyn MemoryPool>);
+    let ctx = ctx_with_mr_pool(mr, batch_size, pool.clone())?;
+    Ok((ctx, pool))
+}
+
+fn register_t(ctx: &SessionContext, bs: &[RecordBatch], sort: &[&str]) -> Result<()> {
     let mut t = MemTable::try_new(bs[0].schema(), vec![bs.to_vec()])?;
     if !sort.is_empty() {
         t = t.with_sort_order(vec![
@@ -334,7 +344,37 @@ fn ctx_with_pool(
         ]);
     }
     ctx.register_table("t", Arc::new(t))?;
+    Ok(())
+}
+
+fn ctx_with_pool(
+    off: bool,
+    bs: &[RecordBatch],
+    sort: &[&str],
+    pool: Option<Arc<dyn MemoryPool>>,
+) -> Result<SessionContext> {
+    let mut mr = MatchRecognizeConfig::default();
+    mr.diagnostics.disable_replay_free_advance = off;
+    let ctx = ctx_with_mr_pool(mr, bs[0].num_rows(), pool)?;
+    register_t(&ctx, bs, sort)?;
     Ok(ctx)
+}
+
+fn ctx_opts(
+    off: bool,
+    bs: &[RecordBatch],
+    sort: &[&str],
+    cap: usize,
+    yield_us: Option<usize>,
+) -> Result<(SessionContext, Option<Arc<dyn MemoryPool>>)> {
+    let mut mr = MatchRecognizeConfig::default();
+    mr.diagnostics.disable_replay_free_advance = off;
+    if let Some(us) = yield_us {
+        mr.limits.yield_slice_micros = us;
+    }
+    let (ctx, pool) = ctx_with_mr(mr, bs[0].num_rows(), cap)?;
+    register_t(&ctx, bs, sort)?;
+    Ok((ctx, pool))
 }
 
 fn ctx_for(
@@ -343,10 +383,7 @@ fn ctx_for(
     sort: &[&str],
     cap: usize,
 ) -> Result<(SessionContext, Option<Arc<dyn MemoryPool>>)> {
-    let pool =
-        (cap > 0).then(|| Arc::new(GreedyMemoryPool::new(cap)) as Arc<dyn MemoryPool>);
-    let ctx = ctx_with_pool(off, bs, sort, pool.clone())?;
-    Ok((ctx, pool))
+    ctx_opts(off, bs, sort, cap, None)
 }
 
 fn fmt_batches(bs: &[RecordBatch]) -> String {
@@ -398,7 +435,18 @@ async fn run_raw(
     cap: usize,
     off: bool,
 ) -> Result<(Vec<RecordBatch>, Replay)> {
-    let (ctx, pool) = ctx_for(off, bs, sort, cap)?;
+    run_raw_opts(bs, sort, sql, cap, off, None).await
+}
+
+async fn run_raw_opts(
+    bs: &[RecordBatch],
+    sort: &[&str],
+    sql: &str,
+    cap: usize,
+    off: bool,
+    yield_us: Option<usize>,
+) -> Result<(Vec<RecordBatch>, Replay)> {
+    let (ctx, pool) = ctx_opts(off, bs, sort, cap, yield_us)?;
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let res = collect(plan.clone(), ctx.task_ctx()).await;
     let m = metrics(&plan);
@@ -1418,6 +1466,267 @@ gate/logical_offset => parity=true path=buffered
 gate/physical_shift => parity=true path=buffered
 pin_gate/List => cnt=4 is_null=false parity=true path=buffered
 pin_gate/Struct->Struct->Null => cnt=4 is_null=true parity=true path=buffered"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shadow_frontier_bounded_memory_compact_disabled_and_witnesses() -> Result<()> {
+    const N: usize = 512 * 256;
+    const POOL: usize = 512 * 1024;
+    let q = |p, d| sql_mr("", "f, cnt", "FIRST(ts) AS f, COUNT(*) AS cnt", p, d);
+
+    let ov_q = q("A B+ C", "A AS v >= 1, B AS v >= 1 AND v <= 2, C AS v = 3");
+    let ov_bs = mk3((0..N).map(|i| (if i + 1 == N { 3 } else { 1 }, 0)), 256)?;
+    let rep_q = q("(A+ B)+", "A AS v = 1, B AS v = 2");
+    let rbs = mk3(
+        (0..N).map(|i| (if i + 1 == N { 0 } else { 1 + (i % 2) as i64 }, 0)),
+        256,
+    )?;
+    let lag_q = q("(A+ B) | (A C)", "A AS v = 1, B AS v = 2, C AS v = 3");
+    let ni_q = q(
+        "A+ B+ C",
+        "A AS v = 1 OR v = 4, B AS v = 2 OR v = 4, C AS v = 3",
+    );
+    let tbs = mk3(
+        (0..N).map(|i| (2 - i64::from(i < N / 2) + i64::from(i + 1 == N), 0)),
+        256,
+    )?;
+
+    let mut tr = Vec::new();
+    for (lbl, sql, bs, max_rep) in [
+        ("ov_abc", &ov_q, &ov_bs, 0usize),
+        ("ab_rep", &rep_q, &rbs, 0),
+        ("lag1", &lag_q, &ov_bs, 512),
+        ("no_imp", &ni_q, &tbs, 0),
+    ] {
+        let (rows, m) = run(bs, &["ts"], sql, POOL, false).await?;
+        let (ref_r, _) = run(bs, &["ts"], sql, 0, true).await?;
+        let oom = err_tag(&run(bs, &["ts"], sql, POOL, true).await);
+        let ok = m.1 <= max_rep && (max_rep > 0 || m.0 == 0) && m.2 > 0;
+        tr.push(format!(
+            "{lbl} => rows={rows:?} parity={} bound_ok={ok} disabled={oom}",
+            rows == ref_r
+        ));
+    }
+
+    // Shadow drop while replay floor has advanced with live memory -> reserved drains to 0.
+    let (ctx, p) = ctx_opts(false, &ov_bs, &["ts"], POOL, Some(1))?;
+    let p = p.unwrap();
+    let plan = ctx.sql(&ov_q).await?.create_physical_plan().await?;
+    let mut st = execute_stream(plan.clone(), ctx.task_ctx())?;
+    let mut floor_advanced_with_live_memory = false;
+    for _ in 0..100_000 {
+        match futures::future::poll_fn(|cx| Poll::Ready(st.poll_next_unpin(cx))).await {
+            Poll::Pending if metrics(&plan).2 > 0 && p.reserved() > 0 => {
+                floor_advanced_with_live_memory = true;
+                break;
+            }
+            Poll::Pending => {}
+            other => {
+                panic!("expected Shadow floor advancement with live memory: {other:?}")
+            }
+        }
+    }
+    drop((st, plan));
+    tr.push(format!(
+        "shadow_cancel => floor_advanced_with_live_memory={floor_advanced_with_live_memory} post_reserved={}",
+        p.reserved()
+    ));
+
+    let mut lag_ch = Vec::new();
+    for ch in [1, 2, 3] {
+        let s = mk3([(1, 0), (1, 0), (3, 0)], ch)?;
+        lag_ch.push(format!(
+            "ch{ch}={:?}",
+            run(&s, &["ts"], &lag_q, 0, false).await?.0
+        ));
+    }
+    tr.push(format!("lag1_chunks => {}", lag_ch.join(" ")));
+
+    // Compact-disabled cyclic / extent-only patterns.
+    let ap_z = |vals: &str, skip: &str| {
+        format!(
+            "WITH src(i, k, v) AS (VALUES {vals}) SELECT total FROM src MATCH_RECOGNIZE (\
+             ORDER BY i MEASURES SUM(v) AS total ONE ROW PER MATCH {skip} PATTERN ((A | P)+ Z) \
+             DEFINE A AS strpos(k, 'A') > 0, P AS strpos(k, 'P') > 0, Z AS k = 'Z')"
+        )
+    };
+    let mv = "(0, 'AP', 10), (1, 'A', 5), (2, 'P', 7), (3, 'Z', 20), (4, 'P', 3), (5, 'AP', 4), (6, 'Z', 11), (7, 'A', 99)";
+    let cyc = "WITH src(i, k, v) AS (VALUES (0, 'A', 1), (1, 'A', 2), (2, 'B', 3), (3, 'A', 4), (4, 'B', 5), (5, 'X', 99)) \
+               SELECT total FROM src MATCH_RECOGNIZE (ORDER BY i MEASURES SUM(v) AS total ONE ROW PER MATCH \
+               PATTERN ((A+ B)+) DEFINE A AS k = 'A', B AS k = 'B')";
+    for (lbl, sql, cap) in [
+        (
+            "compact_off/ap_z_repro",
+            ap_z("(0, 'AP', 10), (1, 'Z', 20)", ""),
+            64 << 20,
+        ),
+        (
+            "compact_off/ap_z_past_last",
+            ap_z(mv, "AFTER MATCH SKIP PAST LAST ROW"),
+            0,
+        ),
+        (
+            "compact_off/ap_z_to_next",
+            ap_z(mv, "AFTER MATCH SKIP TO NEXT ROW"),
+            0,
+        ),
+        ("compact_off/nested_cycle_ab", cyc.to_string(), 0),
+    ] {
+        let mut res = Vec::new();
+        for dis in [false, true] {
+            let mut mr = MatchRecognizeConfig::default();
+            mr.diagnostics.disable_compact_paths = dis;
+            let (ctx, pool) = ctx_with_mr(mr, 2, cap)?;
+            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            let bs = collect(plan.clone(), ctx.task_ctx()).await?;
+            drop(plan);
+            if let Some(p) = &pool {
+                assert_eq!(p.reserved(), 0, "{lbl}: pool leaked");
+            }
+            res.push(rows_i64(&bs));
+        }
+        tr.push(format!(
+            "{lbl} => rows={:?} parity={}",
+            res[0],
+            res[0] == res[1]
+        ));
+    }
+
+    // Adversarial Shadow soundness witnesses (priority cutoff, incumbent replacement, sub-window, CLASSIFIER).
+    let bits = |ns: &[&str]| {
+        ns.iter()
+            .enumerate()
+            .map(|(i, n)| format!("{n} AS (v / {}) % 2 = 1", 1i64 << i))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (a, b, c, d, e, f, abc) = (1, 2, 4, 8, 16, 32, 7);
+    let (d3, d5, d6, dx) = (
+        bits(&["A", "B", "C"]),
+        bits(&["A", "B", "C", "D", "E"]),
+        bits(&["A", "B", "C", "D", "E", "F"]),
+        bits(&["X", "U", "C", "T"]),
+    );
+    let dj = "A AS v=1, B AS v=2, C AS v=3";
+    let (s1x, s1t) = (
+        [a, a | b, a, a | c, a, a, a, a, a, a, 0],
+        [a, a | b, a, a | c, a, a, a, a, a, a, abc],
+    );
+    let (s2x, s2t) = (
+        [a, a, a | b, a, a, a, a, a, a, 0],
+        [a, a, a | b, a, a, a, a, a, a, abc],
+    );
+    for (lbl, pat, def, vs) in [
+        (
+            "witness/cut_e",
+            "A B+ C | D E F",
+            d6.as_str(),
+            &[a, b | d, b | e, f][..],
+        ),
+        (
+            "witness/no_coal",
+            "X U C | X U U C | X U+ T | U C",
+            dx.as_str(),
+            &[1, 2, 2, 2, 4],
+        ),
+        (
+            "witness/cutoff",
+            "(A B+ C) | A | (A B+)",
+            d3.as_str(),
+            &[a, a | b, a | b, 0],
+        ),
+        ("witness/sticky", "A B* C | B", dj, &[1, 2, 2, 2, 0]),
+        ("witness/ap_x", "(A+ B) | (A+ C)", d3.as_str(), &s1x),
+        ("witness/ap_t", "(A+ B) | (A+ C)", d3.as_str(), &s1t),
+        ("witness/ab_x", "(A B) | (A+ C)", d3.as_str(), &s2x),
+        ("witness/ab_t", "(A B) | (A+ C)", d3.as_str(), &s2t),
+    ] {
+        let sql = q(pat, def);
+        let (mut r0, mut ok) = (None, true);
+        for ch in [1, 2, 3, 5] {
+            let bs = mk3(vs.iter().map(|&v| (v, 0)), ch)?;
+            let on =
+                rows_i64(&run_raw_opts(&bs, &["ts"], &sql, 0, false, Some(1)).await?.0);
+            let off =
+                rows_i64(&run_raw_opts(&bs, &["ts"], &sql, 0, true, Some(1)).await?.0);
+            ok &= on == off && r0.as_ref().is_none_or(|r| r == &on);
+            r0 = Some(on);
+        }
+        tr.push(format!(
+            "{lbl} => rows={:?} chunks_1_2_3_5_parity={ok}",
+            r0.unwrap()
+        ));
+    }
+
+    let mut jv = vec![a; 512];
+    (jv[10], jv[11], jv[12]) = (a | b, b | c, e);
+    let jbs = mk3(jv.into_iter().map(|v| (v, 0)), 256)?;
+    let jq = q("(A B C+ D) | (A B E)", &d5);
+    let ((jon, _), (joff, _)) = (
+        run(&jbs, &["ts"], &jq, 0, false).await?,
+        run(&jbs, &["ts"], &jq, 0, true).await?,
+    );
+    tr.push(format!(
+        "witness/sub_window_jump => rows={jon:?} parity={}",
+        jon == joff
+    ));
+
+    let cbs = mk3([1, 2, 1, 1, 2, 0, 1, 2].into_iter().map(|v| (v, 0)), 4)?;
+    let cq = sql_mr(
+        "",
+        "fc, lc, cnt",
+        "FIRST(CLASSIFIER()) AS fc, LAST(CLASSIFIER()) AS lc, COUNT(*) AS cnt",
+        "(A+ B)+",
+        "A AS v=1, B AS v=2",
+    );
+    let ((con, _), (coff, _)) = (
+        run_raw(&cbs, &["ts"], &cq, 0, false).await?,
+        run_raw(&cbs, &["ts"], &cq, 0, true).await?,
+    );
+    let cls: Vec<_> = con
+        .iter()
+        .flat_map(|b| {
+            let (fc, lc, cnt) = (
+                b.column(0).as_string::<i32>(),
+                b.column(1).as_string::<i32>(),
+                b.column(2).as_primitive::<Int64Type>(),
+            );
+            (0..b.num_rows()).map(move |i| {
+                format!("({},{},{})", fc.value(i), lc.value(i), cnt.value(i))
+            })
+        })
+        .collect();
+    tr.push(format!(
+        "witness/unqual_classifier => rows=[{}] parity={}",
+        cls.join(", "),
+        fmt_batches(&con) == fmt_batches(&coff)
+    ));
+
+    assert_eq!(
+        tr.join("\n"),
+        "\
+ov_abc => rows=[[0, 131072]] parity=true bound_ok=true disabled=ResourcesExhausted
+ab_rep => rows=[[0, 131070]] parity=true bound_ok=true disabled=ResourcesExhausted
+lag1 => rows=[[131070, 2]] parity=true bound_ok=true disabled=ResourcesExhausted
+no_imp => rows=[[0, 131072]] parity=true bound_ok=true disabled=ResourcesExhausted
+shadow_cancel => floor_advanced_with_live_memory=true post_reserved=0
+lag1_chunks => ch1=[[1, 2]] ch2=[[1, 2]] ch3=[[1, 2]]
+compact_off/ap_z_repro => rows=[[30]] parity=true
+compact_off/ap_z_past_last => rows=[[42], [18]] parity=true
+compact_off/ap_z_to_next => rows=[[42], [32], [27], [18], [15]] parity=true
+compact_off/nested_cycle_ab => rows=[[15]] parity=true
+witness/cut_e => rows=[[1, 3]] chunks_1_2_3_5_parity=true
+witness/no_coal => rows=[[3, 2]] chunks_1_2_3_5_parity=true
+witness/cutoff => rows=[[0, 1], [1, 1], [2, 1]] chunks_1_2_3_5_parity=true
+witness/sticky => rows=[[1, 1], [2, 1], [3, 1]] chunks_1_2_3_5_parity=true
+witness/ap_x => rows=[[0, 2], [2, 2]] chunks_1_2_3_5_parity=true
+witness/ap_t => rows=[[0, 11]] chunks_1_2_3_5_parity=true
+witness/ab_x => rows=[[1, 2]] chunks_1_2_3_5_parity=true
+witness/ab_t => rows=[[0, 10]] chunks_1_2_3_5_parity=true
+witness/sub_window_jump => rows=[[10, 3]] parity=true
+witness/unqual_classifier => rows=[(A,B,5), (A,B,2)] parity=true"
     );
     Ok(())
 }
