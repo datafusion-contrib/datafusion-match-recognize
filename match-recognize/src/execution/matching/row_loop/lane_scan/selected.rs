@@ -15,7 +15,9 @@
 
 //! Borrowed selected history shared by Lane scanners and output publication.
 
-use super::{LaneScanProgram, SymbolFacts, path::LanePathRun};
+use super::{
+    LaneScanProgram, SymbolFacts, path::LanePathRun, state::PreFoldedReductions,
+};
 use crate::core::{AbsoluteRow, PhysicalRowCount, SymbolId};
 use crate::execution::matching::ResolvedAfterMatchSkip;
 use crate::execution::matching::graph::ordered_transitions::OrderedTransitionEdge;
@@ -36,6 +38,8 @@ pub(crate) struct LaneSelectedRuns<'a> {
 pub(crate) struct CompactSelection<'a> {
     pub(crate) runs: Option<LaneSelectedRuns<'a>>,
     captures: Option<&'a SymbolCaptures>,
+    pub(crate) pre_folded: Option<PreFoldedReductions<'a>>,
+    pub(crate) allow_pruned_start: bool,
     pub(crate) start: AbsoluteRow,
     pub(crate) end: AbsoluteRow,
     pub(crate) acceptance: AbsoluteRow,
@@ -132,6 +136,8 @@ impl<'a> CompactSelection<'a> {
             expected_steps,
             runs: None,
             captures,
+            pre_folded: None,
+            allow_pruned_start: false,
         })
     }
 
@@ -202,46 +208,116 @@ impl<'a> CompactSelection<'a> {
             return Ok((target, 1));
         }
         let selected = self.history()?;
-        let mut checked = 0usize;
-        for run_position in 0..selected.runs.len() {
-            let index = if last {
-                selected.runs.len() - 1 - run_position
+        find_symbol_edge_row(selected.graph, selected.runs, symbol_id, last)
+    }
+}
+
+/// Resumable position inside [`find_symbol_edge_row_chunk`] across compressed
+/// `LanePathRun` entries and their repeating word periods.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct SymbolEdgeSearchCursor {
+    run_position: usize,
+    word_position: u64,
+}
+
+/// Outcome of one bounded symbol-edge lookup chunk.
+pub(super) enum SymbolEdgeSearchStep {
+    /// Search finished (match found or all runs exhausted) after `checked` inspections.
+    Done {
+        row: Option<AbsoluteRow>,
+        checked: usize,
+    },
+    /// Exhausted `max_steps` without finishing; caller should report `checked`
+    /// work units and resume with the updated cursor.
+    BudgetExhausted { checked: usize },
+}
+
+/// Advance a first (`!last`) or last (`last`) symbol search across compressed
+/// `runs` by at most `max_steps` edge inspections (each repeating word is
+/// inspected at most once across its period `period.min(steps)`).
+pub(super) fn find_symbol_edge_row_chunk(
+    program: &LaneScanProgram,
+    runs: &[LanePathRun],
+    symbol_id: SymbolId,
+    last: bool,
+    cursor: &mut SymbolEdgeSearchCursor,
+    max_steps: usize,
+) -> Result<SymbolEdgeSearchStep> {
+    let limit = max_steps.max(1);
+    let mut checked = 0usize;
+    while cursor.run_position < runs.len() {
+        let index = if last {
+            runs.len() - 1 - cursor.run_position
+        } else {
+            cursor.run_position
+        };
+        let run = runs[index];
+        let steps = run.steps().as_u64();
+        if steps == 0 {
+            return Err(DataFusionError::Internal(
+                "MATCH_RECOGNIZE selected lane run is empty".into(),
+            ));
+        }
+        loop {
+            let offset = if last {
+                steps - (cursor.word_position + 1)
             } else {
-                run_position
+                cursor.word_position
             };
-            let run = selected.runs[index];
-            let steps = run.steps().as_u64();
-            let mut word_position = 0u64;
-            loop {
-                let offset = if last {
-                    steps.checked_sub(word_position + 1).ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "MATCH_RECOGNIZE selected lane run is empty".into(),
+            let (edge, period) = run.edge_and_period(program, offset)?;
+            checked += 1;
+            if edge.symbol_id == symbol_id {
+                let row = run
+                    .first_row()
+                    .checked_add(PhysicalRowCount::new(offset))
+                    .ok_or_else(|| {
+                        DataFusionError::ResourcesExhausted(
+                            "MATCH_RECOGNIZE symbol edge row exceeds u64".into(),
                         )
-                    })?
-                } else {
-                    word_position
-                };
-                let (edge, period) = selected.edge_and_period(index, offset)?;
-                checked += 1;
-                if edge.symbol_id == symbol_id {
-                    let row = run
-                        .first_row()
-                        .checked_add(PhysicalRowCount::new(offset))
-                        .ok_or_else(|| {
-                            DataFusionError::ResourcesExhausted(
-                                "MATCH_RECOGNIZE skip target row exceeds u64".into(),
-                            )
-                        })?;
-                    return Ok((Some(row), checked));
-                }
-                word_position += 1;
-                if word_position == period.min(steps) {
-                    break;
-                }
+                    })?;
+                return Ok(SymbolEdgeSearchStep::Done {
+                    row: Some(row),
+                    checked,
+                });
+            }
+            cursor.word_position += 1;
+            if cursor.word_position >= period.min(steps) {
+                cursor.run_position += 1;
+                cursor.word_position = 0;
+                break;
+            }
+            if checked >= limit {
+                return Ok(SymbolEdgeSearchStep::BudgetExhausted { checked });
             }
         }
-        Ok((None, checked))
+        if checked >= limit && cursor.run_position < runs.len() {
+            return Ok(SymbolEdgeSearchStep::BudgetExhausted { checked });
+        }
+    }
+    Ok(SymbolEdgeSearchStep::Done { row: None, checked })
+}
+
+/// Find the first (`!last`) or last (`last`) absolute row matching `symbol_id`
+/// across compressed `runs`, returning `(row, work_units)`.
+pub(super) fn find_symbol_edge_row(
+    program: &LaneScanProgram,
+    runs: &[LanePathRun],
+    symbol_id: SymbolId,
+    last: bool,
+) -> Result<(Option<AbsoluteRow>, usize)> {
+    let mut cursor = SymbolEdgeSearchCursor::default();
+    match find_symbol_edge_row_chunk(
+        program,
+        runs,
+        symbol_id,
+        last,
+        &mut cursor,
+        usize::MAX,
+    )? {
+        SymbolEdgeSearchStep::Done { row, checked } => Ok((row, checked)),
+        SymbolEdgeSearchStep::BudgetExhausted { .. } => {
+            unreachable!("unbounded symbol edge search cannot exhaust usize::MAX steps")
+        }
     }
 }
 

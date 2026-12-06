@@ -896,6 +896,25 @@ impl MatchAccumulator {
         self.zero_history_count_output
     }
 
+    pub(crate) fn direct_summaries(&self) -> &[ExecutableDirectCountSummary] {
+        match &self.finalizer {
+            OutputFinalizerRuntime::DirectCounts { summaries, .. } => summaries,
+            OutputFinalizerRuntime::Rows => &[],
+        }
+    }
+
+    pub(crate) fn pinned_input_columns(&self) -> Vec<usize> {
+        let mut cols = self.output.passthrough_input_indices().to_vec();
+        cols.extend(
+            self.direct_summaries()
+                .iter()
+                .filter_map(|s| s.edge().map(|e| e.input_column)),
+        );
+        cols.sort_unstable();
+        cols.dedup();
+        cols
+    }
+
     /// Returns the minimum absolute row index currently buffered in the accumulator.
     pub fn min_buffered_row(&self) -> Option<usize> {
         self.output.min_buffered_row()
