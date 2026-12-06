@@ -939,3 +939,99 @@ fn cache_eviction_preserves_a_live_graph_lease() {
     drop(live_partition);
     assert_eq!(pool.reserved(), 0);
 }
+
+#[test]
+fn runtime_specialization_omits_optional_probe_remap_on_finite_pool() {
+    use crate::core::vm::{RegisterLayout, VmTier};
+    use crate::execution::matching::test_symbol_programs_with_vm_for_automaton;
+
+    let perm4 =
+        Pattern::Permute(["A", "B", "C", "D"].map(|n| Symbol::Named(n.into())).into());
+    let pattern = Pattern::Concat(vec![
+        Pattern::Symbol(Symbol::Start),
+        Pattern::Alternation(vec![
+            perm4.clone(),
+            Pattern::Concat(vec![named("Z"), named("Q")]),
+        ]),
+    ]);
+    let pruned = NormalizedPattern::Ast(Pattern::Concat(vec![
+        Pattern::Symbol(Symbol::Start),
+        perm4,
+    ]));
+    let symbols: Vec<String> = ["A", "B", "C", "D", "Z", "Q"].map(String::from).into();
+    let build_matcher = |infinite_pool: bool| {
+        let normalized = NormalizedPattern::Ast(pattern.clone());
+        let automaton =
+            Arc::new(CompiledAutomaton::compile(&normalized, &symbols).unwrap());
+        let mut fields = vec![Field::new("id", DataType::UInt32, false)];
+        fields.extend(symbols.iter().map(|s| {
+            Field::new(crate::core::symbol_col_name(s), DataType::Boolean, false)
+        }));
+        let symbol_programs = test_symbol_programs_with_vm_for_automaton(
+            automaton.as_ref(),
+            &[],
+            &[],
+            vec![Vec::new(); symbols.len()],
+            RegisterLayout::builder(0, vec![])
+                .vm_tier(VmTier::Compact)
+                .try_build()
+                .unwrap(),
+        );
+        build_test_matcher(
+            Arc::new(Schema::new(fields)),
+            normalized,
+            automaton,
+            &MatchRecognizeConfig::default(),
+            |input| input.symbols.symbol_programs = symbol_programs,
+        )
+        .unwrap()
+        .with_infinite_memory_pool(infinite_pool)
+    };
+    let measure = |matcher: &PatternMatcher, pool: &Arc<dyn MemoryPool>| {
+        let mem = reservation(pool);
+        let variant = matcher
+            .compile_pruned_variant(&pruned, &mem, &mut |_| Ok(()))
+            .unwrap();
+        let lane = variant.lane_scan_program().unwrap();
+        let stats = (
+            lane.supports_direct_loop(),
+            lane.supports_static_bitset_probe(),
+            lane.static_probe_continuing_count(),
+            pool.reserved(),
+        );
+        drop(variant);
+        assert_eq!(pool.reserved(), 0);
+        stats
+    };
+
+    let finite = build_matcher(false);
+    let unbounded: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let base = measure(&finite, &unbounded);
+    let exact_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(base.3));
+    let exact = measure(&finite, &exact_pool);
+    let inf = measure(&build_matcher(true), &unbounded);
+
+    let transcript = [
+        format!(
+            "finite-pool baseline: direct={} probe={} remap={:?} exact_fit={}",
+            base.0,
+            base.1,
+            base.2,
+            exact == base
+        ),
+        format!(
+            "infinite-pool remap: direct={} probe={} remap={:?} grew={}",
+            inf.0,
+            inf.1,
+            inf.2,
+            inf.3 > base.3
+        ),
+    ]
+    .join("\n");
+    assert_eq!(
+        transcript,
+        "\
+finite-pool baseline: direct=true probe=false remap=None exact_fit=true
+infinite-pool remap: direct=true probe=true remap=Some(41) grew=true"
+    );
+}

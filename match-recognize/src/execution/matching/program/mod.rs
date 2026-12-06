@@ -221,6 +221,7 @@ impl ExecutableMatchProgram {
             Arc::clone(&prepared.automaton),
             Arc::clone(&prepared.symbol_table),
             false,
+            true,
         )?;
 
         let can_skip_candidate_evaluation = aggregate_programs.is_empty()

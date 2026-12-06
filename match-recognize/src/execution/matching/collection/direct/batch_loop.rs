@@ -602,8 +602,7 @@ impl ClosedDirectDriver<'_> {
                     }
                     DirectLinearStep::Ambiguous | DirectLinearStep::Handoff => {
                         if step == DirectLinearStep::Ambiguous
-                            && program.payload_symbols == 0
-                            && variant.automaton().nfa().state_count() <= 64
+                            && program.supports_static_bitset_probe()
                             && self.min_match_rows > 0
                             && self.cursor.has_no_winner()
                         {

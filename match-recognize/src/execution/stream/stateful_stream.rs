@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use datafusion::common::{Result, internal_err};
 use datafusion::execution::TaskContext;
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryReservation,
+};
 
 use crate::execution::common::progress::ComputeStep;
 use crate::execution::common::scheduling::SliceControl;
@@ -80,10 +82,15 @@ pub(crate) fn match_aware_stream(
     } else {
         PatternMetrics::new_stateful(&metrics_set, partition)
     };
+    let infinite_memory_pool = matches!(
+        task_context.runtime_env().memory_pool.memory_limit(),
+        MemoryLimit::Infinite
+    );
     let pattern_matcher = PatternMatcher::from_executable(program, &config)
         .with_metrics(&metrics)
         .with_execution_partition_id(ExecutionPartitionId::new(partition))
-        .with_replay_free_pruning(replay_free_pruning);
+        .with_replay_free_pruning(replay_free_pruning)
+        .with_infinite_memory_pool(infinite_memory_pool);
     let schema = Arc::clone(program.output_schema());
     let state_memory = Arc::new(
         MemoryConsumer::new(format!("MatchRowLoopState[{partition}]"))

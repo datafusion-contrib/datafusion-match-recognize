@@ -36,7 +36,8 @@ impl LaneScanProgram {
         if masked == 0 || masked.is_power_of_two() {
             return masked >> 1;
         }
-        let first = self.direct_edges[reuse.start as usize..][..usize::from(reuse.len)]
+        let first = self.direct_edges[reuse.start as usize..]
+            [..usize::from(reuse.len.get())]
             .iter()
             .find(|edge| masked & (1u64 << edge.symbol) != 0)
             .unwrap();
@@ -45,6 +46,21 @@ impl LaneScanProgram {
 
     pub(crate) fn supports_direct_loop(&self) -> bool {
         !self.state_meta.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn supports_static_bitset_probe(&self) -> bool {
+        self.supports_direct_loop()
+            && self.payload_symbols == 0
+            && !self.requires_partition_end()
+            && (self.state_meta.len() <= 64 || self.static_probe_remap.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn static_probe_continuing_count(&self) -> Option<usize> {
+        self.static_probe_remap
+            .as_deref()
+            .map(super::ir::StaticProbeRemap::continuing_count)
     }
 
     #[inline]
@@ -309,18 +325,65 @@ impl DirectLinearCursor {
         &self,
         program: &LaneScanProgram,
         end: usize,
+        eligible: impl FnMut(usize) -> u64,
+        work: &mut usize,
+        yield_due: impl FnMut(&mut usize, usize) -> Result<bool>,
+    ) -> Result<StaticProbe> {
+        if program.state_meta.len() <= 64 {
+            self.probe_static_bitset_reject_mapped(
+                program,
+                end,
+                self.state.index(),
+                eligible,
+                work,
+                yield_due,
+                |state| state,
+                |state| state as u8,
+            )
+        } else if let Some(remap) = program.static_probe_remap.as_deref() {
+            let Some(start_dense) = remap.dense_id(self.state) else {
+                return Ok(StaticProbe::NeedLane);
+            };
+            self.probe_static_bitset_reject_mapped(
+                program,
+                end,
+                usize::from(start_dense),
+                eligible,
+                work,
+                yield_due,
+                |dense| usize::from(remap.dense_to_raw[dense]),
+                |raw| {
+                    let next_dense = remap.raw_to_dense[usize::from(raw)];
+                    debug_assert!(usize::from(next_dense) < remap.dense_to_raw.len());
+                    next_dense
+                },
+            )
+        } else {
+            Ok(StaticProbe::NeedLane)
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    #[inline]
+    fn probe_static_bitset_reject_mapped(
+        &self,
+        program: &LaneScanProgram,
+        end: usize,
+        start_bit: usize,
         mut eligible: impl FnMut(usize) -> u64,
         work: &mut usize,
         mut yield_due: impl FnMut(&mut usize, usize) -> Result<bool>,
+        dense_to_raw: impl Fn(usize) -> usize,
+        raw_to_dense: impl Fn(u16) -> u8,
     ) -> Result<StaticProbe> {
-        let mut active = 1u64 << self.state.index();
+        let mut active = 1u64 << start_bit;
         for row in self.next_row..end {
             let mask = eligible(row);
-            let mut next_active = 0;
+            let mut next_active = 0u64;
             while active != 0 {
-                let state = active.trailing_zeros() as usize;
+                let bit = active.trailing_zeros() as usize;
                 active &= active - 1;
-                let meta = program.state_meta[state];
+                let meta = program.state_meta[dense_to_raw(bit)];
                 let len = usize::from(meta.len);
                 if mask & meta.symbols != 0 && len >= COARSE_WORK_BATCH_SIZE {
                     return Ok(StaticProbe::NeedLane);
@@ -345,7 +408,7 @@ impl DirectLinearCursor {
                         return Ok(StaticProbe::FoundWinner);
                     }
                     if edge.flags & DirectEdge::CONTINUING != 0 {
-                        next_active |= 1u64 << edge.next_state;
+                        next_active |= 1u64 << raw_to_dense(edge.next_state);
                     }
                 }
             }

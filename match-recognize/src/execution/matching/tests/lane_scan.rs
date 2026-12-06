@@ -1801,3 +1801,196 @@ fn extent_only_cyclic_lane_matches_disable_compact_paths_and_forced_general() {
         }
     }
 }
+
+#[test]
+fn remapped_static_probe_matches_general_on_permute_and_after_accept() {
+    use crate::config::YieldPolicy;
+    use datafusion::arrow::array::UInt64Array;
+
+    let mut transcript = Vec::new();
+    let mut run_scenario = |label: &str,
+                            pattern: Pattern,
+                            syms: &[&str],
+                            batch: RecordBatch,
+                            packed_col: Option<usize>,
+                            skip: ResolvedAfterMatchSkip,
+                            configs: &[(bool, bool, usize)]| {
+        let compiled = compile_test_pattern(pattern.clone(), syms);
+        transcript.push(format!("{label} raw={}", compiled.nfa().state_count()));
+        let run = |generic: bool, disable_compact: bool, budget: usize| {
+            let mut config = MatchRecognizeConfig::default();
+            config.diagnostics.disable_pattern_optimizer = true;
+            config.diagnostics.disable_compact_paths = disable_compact;
+            let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
+            let output = metadata_output(&batch, &compiled, rows_per_match.clone());
+            let programs = compact_symbol_programs(&compiled);
+            let mut matcher = build_test_matcher(
+                batch.schema(),
+                NormalizedPattern::Ast(pattern.clone()),
+                Arc::clone(&compiled),
+                &config,
+                |input| {
+                    input.symbols.symbol_programs = programs;
+                    input.after_match_skip = skip.clone();
+                    input.set_rows_per_match(rows_per_match);
+                },
+            )
+            .unwrap();
+            matcher.program.packed_lane_column = packed_col;
+            matcher.force_generic_scan_for_test(generic);
+            let (probe, remap) = matcher
+                .program
+                .base_variant()
+                .lane_scan_program()
+                .map_or((false, None), |l| {
+                    (
+                        l.supports_static_bitset_probe(),
+                        l.static_probe_continuing_count(),
+                    )
+                });
+            let mut driver = CollectionTestDriver::try_new_with_matcher(
+                batch.clone(),
+                4,
+                output,
+                matcher,
+            )
+            .unwrap();
+            let policy = YieldPolicy::from_test_budget(budget);
+            for _ in 0..10_000 {
+                if driver.step(policy, None).unwrap() == MrComputeStep::Complete {
+                    break;
+                }
+            }
+            driver.flush_output(batch.num_rows(), true, None).unwrap();
+            (driver.concat_output(), probe, remap)
+        };
+
+        let (baseline, _, _) = run(true, false, 0);
+        let ids = u32_values(&baseline, "id");
+        let mns = i64_values(&baseline, MatchMetadataColumn::MatchNumber.as_ref());
+        let seqs =
+            i64_values(&baseline, MatchMetadataColumn::MatchSequenceNumber.as_ref());
+        let cls = output_array::<StringArray>(
+            &baseline,
+            MatchMetadataColumn::Classifier.as_ref(),
+        );
+        let mut i = 0;
+        while i < baseline.num_rows() {
+            let mn = mns[i];
+            let mut rows = Vec::new();
+            let mut seq = 1;
+            while i < baseline.num_rows() && mns[i] == mn {
+                assert_eq!(seqs[i], seq);
+                rows.push(format!("({}, {}, {})", mn, ids[i], cls.value(i)));
+                seq += 1;
+                i += 1;
+            }
+            transcript.push(format!("{label} m{mn}: {}", rows.join(" ")));
+        }
+
+        for &(generic, disable_compact, budget) in configs {
+            let (actual, probe, remap) = run(generic, disable_compact, budget);
+            assert_eq!(
+                actual, baseline,
+                "{label} mismatch for generic={generic} disable_compact={disable_compact} budget={budget}"
+            );
+            let compact = if disable_compact { "off" } else { "on" };
+            let detail = if generic {
+                "forced_generic".to_string()
+            } else if disable_compact {
+                "direct_bypassed".to_string()
+            } else {
+                format!("probe={probe} remap={remap:?}")
+            };
+            transcript.push(format!(
+                "{label} generic={generic} compact={compact} budget={budget}: {detail} parity=ok"
+            ));
+        }
+    };
+
+    // 1. Overlapping PERMUTE(S1..S4) with SKIP TO NEXT ROW (163 raw -> 41 remapped).
+    let masks: [u64; 12] = [
+        0b00110, 0b01100, 0b00110, 0b01010, 0b10000, 0b00110, 0b01100, 0b11000, 0b00010,
+        0b00110, 0b01100, 0b00110,
+    ];
+    let col = |bit: usize| masks.iter().map(|m| (m & (1u64 << bit)) != 0).collect();
+    let base_batch = make_batch(
+        &(1..=12).collect::<Vec<u32>>(),
+        &[
+            ("S1", col(1)),
+            ("S2", col(2)),
+            ("S3", col(3)),
+            ("S4", col(4)),
+        ],
+    );
+    let packed_col = base_batch.num_columns();
+    let mut fields = base_batch.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("packed", DataType::UInt64, false)));
+    let mut columns = base_batch.columns().to_vec();
+    columns.push(Arc::new(UInt64Array::from(masks.to_vec())));
+    let perm_batch =
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    run_scenario(
+        "permute",
+        Pattern::Permute(
+            ["S1", "S2", "S3", "S4"]
+                .map(|s| Symbol::Named(s.into()))
+                .into(),
+        ),
+        &["S1", "S2", "S3", "S4"],
+        perm_batch,
+        Some(packed_col),
+        ResolvedAfterMatchSkip::ToNextRow,
+        &[
+            (false, false, 0),
+            (false, false, 1),
+            (false, true, 0),
+            (true, false, 1),
+        ],
+    );
+
+    // 2. A (B | C? | D) on [A, D] must emit 0..0 (empty C? outranks D).
+    let aa_batch = make_batch(
+        &[10, 20],
+        &[
+            ("A", vec![true, false]),
+            ("B", vec![false, false]),
+            ("C", vec![false, false]),
+            ("D", vec![false, true]),
+        ],
+    );
+    run_scenario(
+        "after_accept",
+        concat(vec![
+            sym("A"),
+            alt(vec![sym("B"), rep(sym("C"), AtMostOne), sym("D")]),
+        ]),
+        &["A", "B", "C", "D"],
+        aa_batch,
+        None,
+        ResolvedAfterMatchSkip::PastLastRow,
+        &[(false, false, 0), (false, false, 1), (false, true, 0)],
+    );
+
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+permute raw=163
+permute m1: (1, 2, S2) (1, 3, S1) (1, 4, S3) (1, 5, S4)
+permute m2: (2, 3, S1) (2, 4, S3) (2, 5, S4) (2, 6, S2)
+permute m3: (3, 4, S1) (3, 5, S4) (3, 6, S2) (3, 7, S3)
+permute m4: (4, 5, S4) (4, 6, S1) (4, 7, S2) (4, 8, S3)
+permute m5: (5, 6, S2) (5, 7, S3) (5, 8, S4) (5, 9, S1)
+permute m6: (6, 7, S3) (6, 8, S4) (6, 9, S1) (6, 10, S2)
+permute m7: (7, 8, S4) (7, 9, S1) (7, 10, S2) (7, 11, S3)
+permute generic=false compact=on budget=0: probe=true remap=Some(41) parity=ok
+permute generic=false compact=on budget=1: probe=true remap=Some(41) parity=ok
+permute generic=false compact=off budget=0: direct_bypassed parity=ok
+permute generic=true compact=on budget=1: forced_generic parity=ok
+after_accept raw=13
+after_accept m1: (1, 10, A)
+after_accept generic=false compact=on budget=0: probe=true remap=None parity=ok
+after_accept generic=false compact=on budget=1: probe=true remap=None parity=ok
+after_accept generic=false compact=off budget=0: direct_bypassed parity=ok"
+    );
+}
