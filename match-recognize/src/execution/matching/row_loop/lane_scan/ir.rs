@@ -17,6 +17,7 @@ use crate::core::AbsoluteRow;
 use crate::execution::matching::graph::ordered_transitions::OrderedTransitionTable;
 use crate::execution::matching::graph::replay_lag::ShadowMasks;
 use crate::nfa::{AnchorEnvironment, AutomatonStateId};
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use crate::core::vm::MAX_REGISTERS;
@@ -63,6 +64,7 @@ pub(crate) struct LaneScanProgram {
     pub(crate) suffix_reuse: Option<DirectSuffixReuse>,
     pub(super) state_meta: Box<[DirectStateMeta]>,
     pub(super) direct_edges: Box<[DirectEdge]>,
+    pub(super) static_probe_remap: Option<Box<StaticProbeRemap>>,
     /// Per-edge native work bound; all-static programs have zero payload work.
     pub(crate) direct_payload_work: u8,
 }
@@ -72,7 +74,27 @@ pub(crate) struct LaneScanProgram {
 pub(crate) struct DirectSuffixReuse {
     pub(crate) body_mask: u64,
     pub(super) start: u32,
-    pub(super) len: u16,
+    pub(super) len: NonZeroU16,
+}
+
+/// Dense bit positions (`0..64`) for reachable continuing states in graphs with
+/// more than 64 raw NFA states, enabling the closed reject-only bitset probe.
+pub(super) struct StaticProbeRemap {
+    pub(super) raw_to_dense: Box<[u8]>,
+    pub(super) dense_to_raw: Box<[u16]>,
+}
+
+impl StaticProbeRemap {
+    #[inline]
+    pub(super) fn dense_id(&self, state: AutomatonStateId) -> Option<u8> {
+        let dense = *self.raw_to_dense.get(state.index())?;
+        (dense != u8::MAX).then_some(dense)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn continuing_count(&self) -> usize {
+        self.dense_to_raw.len()
+    }
 }
 
 /// Both tables use the original sealed edge IDs, including duplicate labels.

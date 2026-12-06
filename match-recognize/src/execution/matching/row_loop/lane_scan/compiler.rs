@@ -15,6 +15,7 @@
 
 use std::alloc::Layout;
 use std::mem::size_of_val;
+use std::num::NonZeroU16;
 use std::sync::Arc;
 
 use crate::core::vm::{MAX_INLINE_REGISTERS, MAX_REGISTERS, NavigationLayout, VmTier};
@@ -35,11 +36,11 @@ use datafusion::common::Result;
 use super::graph::{GraphLayout, analyze_graph};
 use super::ir::{
     DirectEdge, DirectStateMeta, DirectSuffixReuse, LaneCapacity, LaneRejection,
-    LaneScanProgram, LaneState,
+    LaneScanProgram, LaneState, StaticProbeRemap,
 };
 use super::path::LanePathRun;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
-use crate::execution::matching::graph::fallible_vec::reserved;
+use crate::execution::matching::graph::fallible_vec::{filled, reserved};
 use crate::execution::matching::graph::replay_lag::{
     ReplayLagAnalysis, analyze_replay_lag,
 };
@@ -54,6 +55,7 @@ pub(crate) struct LaneSessionFacts {
     pub(in crate::execution::matching::row_loop) allow_direct_linear: bool,
     pub(in crate::execution::matching::row_loop) greedy_prefix_mask: u64,
     pub(in crate::execution::matching::row_loop) extent_only_output: bool,
+    pub(in crate::execution::matching::row_loop) allow_optional_probe_remap: bool,
     has_lookahead_defines: bool,
 }
 
@@ -76,6 +78,7 @@ impl LaneSessionFacts {
             allow_direct_linear: true,
             greedy_prefix_mask: 0,
             extent_only_output: false,
+            allow_optional_probe_remap: true,
             has_lookahead_defines,
         }
     }
@@ -90,6 +93,7 @@ impl LaneSessionFacts {
             allow_direct_linear: true,
             greedy_prefix_mask: 0,
             extent_only_output: false,
+            allow_optional_probe_remap: true,
             state_complete: true,
             has_lookahead_defines: false,
         }
@@ -300,12 +304,7 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
                 }
                 (1, false, runs)
             };
-            let cycle_positions =
-                crate::execution::matching::graph::fallible_vec::filled(
-                    n,
-                    u64::MAX,
-                    "ordered Lane cycle positions",
-                )?;
+            let cycle_positions = filled(n, u64::MAX, "ordered Lane cycle positions")?;
             (
                 GraphLayout {
                     cycle_positions,
@@ -466,6 +465,7 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         suffix_reuse: None,
         state_meta: Box::new([]),
         direct_edges: Box::new([]),
+        static_probe_remap: None,
     };
     // Seal existing direct metadata first so optional simulation tables never
     // displace the direct loop near the source-relative capacity limit.
@@ -491,6 +491,9 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
             None,
         )?;
         lane.attach_replay_lag(replay_lag, source_relative_limit_bytes);
+    }
+    if facts.allow_optional_probe_remap {
+        lane.seal_static_probe_remap(compiled, source_relative_limit_bytes)?;
     }
     Ok(Ok(Arc::new(lane)))
 }
@@ -734,12 +737,95 @@ impl LaneScanProgram {
             self.suffix_reuse = Some(DirectSuffixReuse {
                 body_mask: root.symbols,
                 start: root.start,
-                len: root.len,
+                len: NonZeroU16::new(root.len).expect("non-empty suffix reuse root"),
             });
         }
         self.capacity.encoded_program_bytes = bytes;
         self.state_meta = state_meta.into_boxed_slice();
         self.direct_edges = direct_edges.into_boxed_slice();
+        Ok(())
+    }
+
+    /// Assign dense bit positions (`0..64`) to reachable continuing states when
+    /// raw NFA state count exceeds 64. Runs after baseline Lane and direct
+    /// tables are committed so budget overflow declines only this table.
+    pub(super) fn seal_static_probe_remap(
+        &mut self,
+        compiled: &CompiledAutomaton,
+        limit: usize,
+    ) -> Result<()> {
+        let states = self.state_meta.len();
+        if !self.supports_direct_loop()
+            || self.payload_symbols != 0
+            || self.requires_partition_end()
+            || compiled.min_match_rows() == 0
+            || states <= 64
+        {
+            return Ok(());
+        }
+        let start = compiled.nfa().start_state().index();
+        if self.state_meta[start].len == 0 {
+            return Ok(());
+        }
+        let Some(mut base_bytes) = self
+            .capacity
+            .encoded_program_bytes
+            .checked_add(size_of::<StaticProbeRemap>())
+        else {
+            return Ok(());
+        };
+        if add_layout::<u8>(&mut base_bytes, states).is_none() || base_bytes > limit {
+            return Ok(());
+        }
+        let mut raw_to_dense = filled(states, u8::MAX, "static probe dense state map")?;
+        let mut dense_to_raw = [0u16; 64];
+        raw_to_dense[start] = 0;
+        dense_to_raw[0] = u16::try_from(start).expect("direct state count checked");
+        let mut count = 1usize;
+        let mut cursor = 0usize;
+        while cursor < count {
+            let raw = usize::from(dense_to_raw[cursor]);
+            cursor += 1;
+            let meta = self.state_meta[raw];
+            let len = usize::from(meta.len);
+            if len >= COARSE_WORK_BATCH_SIZE {
+                // Saturated states always hand off to Lane in the reject probe
+                // without inspecting their outgoing edge list.
+                continue;
+            }
+            let edge_start = meta.start as usize;
+            for edge in &self.direct_edges[edge_start..edge_start + len] {
+                if edge.flags & DirectEdge::CONTINUING == 0 {
+                    continue;
+                }
+                let next = usize::from(edge.next_state);
+                if raw_to_dense[next] != u8::MAX {
+                    continue;
+                }
+                if count == 64 {
+                    return Ok(());
+                }
+                raw_to_dense[next] = count as u8;
+                dense_to_raw[count] = edge.next_state;
+                count += 1;
+            }
+        }
+        let mut bytes = base_bytes;
+        if add_layout::<u16>(&mut bytes, count).is_none()
+            || bytes > limit
+            || bytes
+                .checked_add(self.capacity.scan_resource_bytes)
+                .is_none()
+        {
+            return Ok(());
+        }
+        let mut reverse = reserved(count, "static probe reverse state map")?;
+        reverse.extend_from_slice(&dense_to_raw[..count]);
+        self.capacity.encoded_program_bytes = bytes;
+        self.static_probe_remap = Some(Box::new(StaticProbeRemap {
+            raw_to_dense: raw_to_dense.into_boxed_slice(),
+            dense_to_raw: reverse.into_boxed_slice(),
+        }));
         Ok(())
     }
 }

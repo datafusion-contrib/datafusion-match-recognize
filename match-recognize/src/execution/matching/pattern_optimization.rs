@@ -381,6 +381,7 @@ impl PatternMatcher {
             automaton,
             columns,
             self.program.config().compact_paths_disabled,
+            self.infinite_memory_pool,
         )?
         .with_runtime_memory(memory.new_empty())?;
         completed(1)?;

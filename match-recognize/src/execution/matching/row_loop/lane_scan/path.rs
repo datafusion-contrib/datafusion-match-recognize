@@ -312,6 +312,7 @@ pub(crate) mod tests {
             direct_linear: false,
             state_meta: Box::new([]),
             direct_edges: Box::new([]),
+            static_probe_remap: None,
             direct_payload_work: 0,
             transitions,
             closure_accepting: Arc::clone(compiled.unconditional_first_accepting_state()),

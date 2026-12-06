@@ -738,6 +738,7 @@ impl ExecutablePatternVariant {
         automaton: Arc<CompiledAutomaton>,
         active_symbol_columns: Arc<SymbolTable>,
         compact_paths_disabled: bool,
+        allow_optional_probe_remap: bool,
     ) -> Result<Arc<Self>> {
         validate_exact_symbol_identity(
             prepared,
@@ -774,6 +775,7 @@ impl ExecutablePatternVariant {
         facts.greedy_prefix_mask = greedy_prefix_mask(normalized_pattern, &automaton);
         facts.extent_only_output =
             !compact_paths_disabled && prepared.is_extent_only_output();
+        facts.allow_optional_probe_remap = allow_optional_probe_remap;
         let (symbol_execution_plan, lane_outcome) =
             SymbolExecutionPlan::try_new_with_relationships(
                 &automaton,

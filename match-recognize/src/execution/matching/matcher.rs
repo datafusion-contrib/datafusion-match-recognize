@@ -416,6 +416,7 @@ pub struct PatternMatcher {
     pub(crate) program: MatcherProgram,
     pub(crate) services: MatcherServices,
     pub(super) execution_partition_id: ExecutionPartitionId,
+    pub(super) infinite_memory_pool: bool,
     #[cfg(test)]
     force_generic_scan: bool,
 }
@@ -447,6 +448,7 @@ impl PatternMatcher {
             automaton,
             active_symbol_columns,
             self.program.config().compact_paths_disabled,
+            true,
         )
     }
 
@@ -539,9 +541,15 @@ impl PatternMatcher {
                 selected_output_buffer: None,
             },
             execution_partition_id: ExecutionPartitionId::new(0),
+            infinite_memory_pool: false,
             #[cfg(test)]
             force_generic_scan: false,
         }
+    }
+
+    pub(crate) fn with_infinite_memory_pool(mut self, infinite: bool) -> Self {
+        self.infinite_memory_pool = infinite;
+        self
     }
 
     pub(crate) fn with_metrics(mut self, pm: &PatternMetrics) -> Self {

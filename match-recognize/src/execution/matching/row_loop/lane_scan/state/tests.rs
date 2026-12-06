@@ -72,6 +72,7 @@ fn test_program(
         direct_linear: false,
         state_meta: Box::new([]),
         direct_edges: Box::new([]),
+        static_probe_remap: None,
         direct_payload_work: 1,
     })
 }
@@ -1092,6 +1093,244 @@ fn zero_history_lane_does_not_expose_incumbent_path_cursor() -> Result<()> {
     assert!(
         lane.incumbent_path().is_none(),
         "zero-history Lane must not yield an empty path cursor for a nonzero match"
+    );
+    Ok(())
+}
+
+#[test]
+fn static_probe_remap_gates_probes_budget_and_after_accept() -> Result<()> {
+    use super::super::ir::DirectEdge;
+    use super::super::{
+        DirectLinearCursor, DirectLinearStep, DirectScratch, StaticProbe,
+    };
+    use crate::core::RepetitionQuantifier::AtMostOne;
+    use crate::execution::matching::row_loop::lane_scan::{
+        LaneSessionFacts, try_compile,
+    };
+    use crate::execution::matching::test_executable_symbol_programs_for_static;
+
+    let sym = |name: &str| Pattern::Symbol(Symbol::Named(name.into()));
+    let perm = |names: &[&str]| {
+        Pattern::Permute(names.iter().map(|n| Symbol::Named((*n).into())).collect())
+    };
+    let compile = |pattern: Pattern,
+                   names: &[&str]|
+     -> Result<(CompiledAutomaton, Arc<LaneScanProgram>)> {
+        let syms: Vec<String> = names.iter().map(|s| (*s).into()).collect();
+        let compiled =
+            CompiledAutomaton::compile(&NormalizedPattern::Ast(pattern), &syms)?;
+        let programs = test_executable_symbol_programs_for_static(&compiled, &[], false);
+        let encounter = (1..compiled.num_symbols())
+            .map(|id| SymbolId::try_new(id, compiled.num_symbols()).unwrap())
+            .collect::<Vec<_>>();
+        let transitions =
+            Arc::new(OrderedTransitionTable::try_new(&compiled, &encounter).unwrap());
+        let lane = try_compile(
+            &compiled,
+            &programs,
+            transitions,
+            LaneSessionFacts::static_test(),
+        )?
+        .unwrap();
+        Ok((compiled, lane))
+    };
+    let probe = |lane: &LaneScanProgram,
+                 cursor: &DirectLinearCursor,
+                 words: &[u64]|
+     -> Result<(StaticProbe, usize)> {
+        let mut work = 0;
+        let out = cursor.probe_static_bitset_reject(
+            lane,
+            words.len(),
+            |r| words[r],
+            &mut work,
+            |_, _| Ok(false),
+        )?;
+        Ok((out, work))
+    };
+    let step_first_symbol =
+        |lane: &LaneScanProgram, nfa: &CompiledAutomaton| -> Result<DirectLinearCursor> {
+            let mut cursor =
+                DirectLinearCursor::new(lane, nfa.nfa().start_state(), 0).unwrap();
+            assert_eq!(
+                cursor.step::<false>(
+                    lane,
+                    1u64 << 1,
+                    false,
+                    &mut DirectScratch::default(),
+                    &mut 0,
+                    |_, _, _| unreachable!("static edge"),
+                )?,
+                DirectLinearStep::Advanced
+            );
+            Ok(cursor)
+        };
+
+    let s4 = ["S1", "S2", "S3", "S4"];
+    let s5 = ["S1", "S2", "S3", "S4", "S5"];
+    let perm4 = perm(&s4);
+    let mut transcript = Vec::new();
+
+    // 1. Compilation & eligibility gates across pattern shapes.
+    let gate_specs = [
+        ("perm4", perm4.clone(), &s4[..]),
+        (
+            "perm4$",
+            Pattern::Concat(vec![
+                Pattern::Symbol(Symbol::Start),
+                perm4.clone(),
+                Pattern::Symbol(Symbol::End),
+            ]),
+            &s4[..],
+        ),
+        (
+            "perm4?",
+            Pattern::Repetition(Box::new(perm4), AtMostOne),
+            &s4[..],
+        ),
+        ("perm5", perm(&s5), &s5[..]),
+    ];
+    let mut compiled_gates = Vec::with_capacity(gate_specs.len());
+    for (label, pattern, syms) in gate_specs {
+        let (nfa, lane) = compile(pattern, syms)?;
+        transcript.push(format!(
+            "gate {label}: raw={} direct={} probe={} remap={:?}",
+            nfa.nfa().state_count(),
+            lane.supports_direct_loop(),
+            lane.supports_static_bitset_probe(),
+            lane.static_probe_continuing_count(),
+        ));
+        compiled_gates.push((nfa, lane));
+    }
+    let (perm4_nfa, perm4_lane) = &compiled_gates[0];
+    let (perm5_nfa, perm5_lane) = &compiled_gates[3];
+
+    // 2. Remapped probe outcomes (root, yield, non-root after S1, and perm5 fallback).
+    // Bit layout: S1=1<<1, S2=1<<2, S3=1<<3, S4=1<<4.
+    let root =
+        DirectLinearCursor::new(perm4_lane, perm4_nfa.nfa().start_state(), 0).unwrap();
+    for (label, words) in [
+        ("missing S4", &[0b01110, 0b01110, 0b01110, 0b01110][..]),
+        ("dead row", &[0b00110, 0][..]),
+        ("all four", &[0b00110, 0b01100, 0b11000, 0b10010][..]),
+        ("truncated", &[0b00110, 0b01100, 0b11000][..]),
+    ] {
+        let (out, work) = probe(perm4_lane, &root, words)?;
+        assert!(work > 0);
+        transcript.push(format!(
+            "probe root {label}: {out:?} (next_row={}, winner={})",
+            root.next_row(),
+            !root.has_no_winner()
+        ));
+    }
+    let yield_out = root.probe_static_bitset_reject(
+        perm4_lane,
+        4,
+        |_| 0b11110,
+        &mut 0,
+        |work, _| Ok(*work != 0),
+    )?;
+    transcript.push(format!(
+        "probe root yield: {yield_out:?} (next_row={}, winner={})",
+        root.next_row(),
+        !root.has_no_winner()
+    ));
+
+    let stepped = step_first_symbol(perm4_lane, perm4_nfa)?;
+    for (label, words) in [
+        ("missing S4", [0b00010, 0b01100, 0b01100, 0b01100]),
+        ("all four", [0b00010, 0b01100, 0b11000, 0b10000]),
+    ] {
+        let (out, _) = probe(perm4_lane, &stepped, &words)?;
+        transcript.push(format!(
+            "probe after S1 {label}: {out:?} (next_row={}, winner={})",
+            stepped.next_row(),
+            !stepped.has_no_winner()
+        ));
+    }
+    let perm5_cursor =
+        DirectLinearCursor::new(perm5_lane, perm5_nfa.nfa().start_state(), 0).unwrap();
+    let (perm5_out, _) = probe(perm5_lane, &perm5_cursor, &[0b111110; 5])?;
+    transcript.push(format!("probe perm5: {perm5_out:?}"));
+
+    // 3. Budget sealing (tight budget declines only remap) + AFTER_ACCEPT guard.
+    let mut budget_prog = test_program(perm4_nfa, 24, false);
+    let bp = Arc::get_mut(&mut budget_prog).unwrap();
+    bp.direct_linear = true;
+    bp.seal_direct_states(perm4_nfa, usize::MAX)?;
+    let direct_bytes = bp.capacity.encoded_program_bytes;
+    bp.seal_static_probe_remap(perm4_nfa, direct_bytes)?;
+    transcript.push(format!(
+        "budget tight: direct={} probe={} remap={:?} delta_bytes={}",
+        bp.supports_direct_loop(),
+        bp.supports_static_bitset_probe(),
+        bp.static_probe_continuing_count(),
+        bp.capacity.encoded_program_bytes - direct_bytes,
+    ));
+    bp.seal_static_probe_remap(perm4_nfa, usize::MAX)?;
+    let grew = bp.capacity.encoded_program_bytes > direct_bytes;
+    let root_start = bp.state_meta[perm4_nfa.nfa().start_state().index()].start as usize;
+    bp.direct_edges[root_start].flags |= DirectEdge::AFTER_ACCEPT;
+    let bp_cursor =
+        DirectLinearCursor::new(bp, perm4_nfa.nfa().start_state(), 0).unwrap();
+    let (flagged, _) = probe(bp, &bp_cursor, &[0b11110; 4])?;
+    transcript.push(format!(
+        "budget open: probe={} remap={:?} grew={grew} after_accept={flagged:?}",
+        bp.supports_static_bitset_probe(),
+        bp.static_probe_continuing_count(),
+    ));
+
+    // 4. AFTER_ACCEPT preservation on A (B | C? | D).
+    let (aa_nfa, aa_lane) = compile(
+        Pattern::Concat(vec![
+            sym("A"),
+            Pattern::Alternation(vec![
+                sym("B"),
+                Pattern::Repetition(Box::new(sym("C")), AtMostOne),
+                sym("D"),
+            ]),
+        ]),
+        &["A", "B", "C", "D"],
+    )?;
+    let aa_cursor = step_first_symbol(&aa_lane, &aa_nfa)?;
+    let post_a = aa_lane
+        .transitions
+        .sealed_edges_for_state(aa_nfa.nfa().start_state())[0]
+        .next_state_id;
+    let sealed_d = aa_lane
+        .transitions
+        .sealed_edges_for_state(post_a)
+        .iter()
+        .any(|e| e.symbol_id.index() == 4 && e.after_accept);
+    let meta = aa_lane.state_meta[post_a.index()];
+    let direct_d = aa_lane.direct_edges
+        [meta.start as usize..meta.start as usize + usize::from(meta.len)]
+        .iter()
+        .any(|e| e.symbol == 4 && e.flags & DirectEdge::AFTER_ACCEPT != 0);
+    let (aa_probe, _) = probe(&aa_lane, &aa_cursor, &[1u64 << 1, 1u64 << 4])?;
+    transcript.push(format!(
+        "after_accept A(B|C?|D): direct={} sealed_D={sealed_d} direct_D={direct_d} probe={aa_probe:?}",
+        aa_lane.supports_direct_loop(),
+    ));
+
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+gate perm4: raw=163 direct=true probe=true remap=Some(41)
+gate perm4$: raw=167 direct=true probe=false remap=None
+gate perm4?: raw=165 direct=true probe=false remap=None
+gate perm5: raw=823 direct=true probe=false remap=None
+probe root missing S4: NoMatch(3) (next_row=0, winner=false)
+probe root dead row: NoMatch(1) (next_row=0, winner=false)
+probe root all four: FoundWinner (next_row=0, winner=false)
+probe root truncated: Boundary(3) (next_row=0, winner=false)
+probe root yield: Yield (next_row=0, winner=false)
+probe after S1 missing S4: NoMatch(3) (next_row=1, winner=false)
+probe after S1 all four: FoundWinner (next_row=1, winner=false)
+probe perm5: NeedLane
+budget tight: direct=true probe=false remap=None delta_bytes=0
+budget open: probe=true remap=Some(41) grew=true after_accept=NeedLane
+after_accept A(B|C?|D): direct=true sealed_D=true direct_D=true probe=NeedLane"
     );
     Ok(())
 }
