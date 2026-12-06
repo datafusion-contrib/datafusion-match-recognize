@@ -1447,6 +1447,62 @@ async fn raw_float_groups_gates_off_replay_free_pruning_locally_and_in_proto()
     assert!(ok.policy.replay_free_pruning && !halo.policy.replay_free_pruning);
     assert!(!pol_raw.replay_free_pruning);
 
+    {
+        use datafusion::physical_plan::{
+            ExecutionPlanProperties, execution_plan::Boundedness as B,
+            streaming::StreamingTableExec as Ste, test::TestPartitionStream as Tps,
+        };
+        let sc = ok.bound.layout.input.schema();
+        let ps = Arc::new(Tps::new_with_batches(vec![RecordBatch::new_empty(
+            sc.clone(),
+        )]));
+        let leaf: Arc<dyn ExecutionPlan> =
+            Arc::new(Ste::try_new(sc, vec![ps], None, [], true, None)?);
+        let fin = B::Unbounded {
+            requires_infinite_memory: false,
+        };
+        let inf = B::Unbounded {
+            requires_infinite_memory: true,
+        };
+        let u = ok.rebuild_with_child(leaf, ChildrenPropertiesMode::Recompute)?;
+        let f5 = u.with_fetch(Some(5)).unwrap();
+        assert!(u.policy.bounded_streaming_memory() && u.properties().boundedness == fin);
+        assert_eq!(
+            (f5.boundedness(), f5.with_fetch(None).unwrap().boundedness()),
+            (B::Bounded, fin)
+        );
+        let core = NonZeroUsize::new(4).unwrap();
+        let copy = |fetch| {
+            let mut c = MatchRecognizePatternExec::new(u.bound.clone(), u.policy);
+            c.fetch = fetch;
+            super::sync_cache_for_policy_and_fetch(&mut c.bound, c.policy, fetch);
+            c
+        };
+        for m in [
+            copy(None).with_raw_float_groups(true),
+            copy(None).with_candidate_start_core_rows(core),
+        ] {
+            assert!(
+                !m.policy.bounded_streaming_memory() && m.properties().boundedness == inf
+            );
+            assert_eq!(m.with_fetch(Some(5)).unwrap().boundedness(), inf);
+        }
+        assert_eq!(
+            copy(Some(5))
+                .with_raw_float_groups(true)
+                .properties()
+                .boundedness,
+            inf
+        );
+        assert_eq!(
+            copy(Some(5))
+                .with_candidate_start_core_rows(core)
+                .properties()
+                .boundedness,
+            inf
+        );
+    }
+
     let chk = |out: &[RecordBatch], p: &Arc<dyn ExecutionPlan>| {
         let mut got = Vec::new();
         for b in out {

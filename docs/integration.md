@@ -157,6 +157,16 @@ using DataFusion's `ProtoDecoderRegistry`:
   window, and aggregate functions. If workers enforce stricter local
   `limits.*` caps than coordinators, re-apply those caps after restoring
   coordinator headers.
+- **Wire version and worker validation:** `ProtoTableEnvelope` versions 1 and 2
+  reject one another (coordinators and workers must run matching table-envelope
+  versions; there is no cross-version wire compatibility). When a coordinator
+  encodes a `MatchRecognizePatternExec` that qualifies for bounded streaming
+  memory, the v2 payload carries that requirement as a capability flag even when
+  the input is finite or `fetch` is `Some(0)`. On decode, workers apply stricter
+  local switches (`diagnostics.disable_replay_free_advance`,
+  `diagnostics.disable_compact_paths`, or tighter `limits.*` caps) before
+  re-checking that capability, so a worker with stricter switches can reject the
+  decoded plan even for finite inputs or zero fetch.
 - **Custom decoder registration:** callers managing `SessionConfig` directly
   can register only the protobuf decoders via `proto::register_session_proto`
   or `proto::register_proto` in

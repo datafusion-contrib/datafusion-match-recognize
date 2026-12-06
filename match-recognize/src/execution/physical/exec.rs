@@ -39,8 +39,8 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, InputDistributionRequirements,
-    SendableRecordBatchStream, apply_expression_roots,
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    InputDistributionRequirements, SendableRecordBatchStream, apply_expression_roots,
 };
 use datafusion_hash_grouped_order::{
     BoundedPartitionFilter, GroupEmitOrder, GroupedOrderConsumer, GroupedOrderTarget,
@@ -55,7 +55,7 @@ use crate::execution::physical::halo::{
     HALO_CHUNK_ID, HALO_GROUP_ID, HaloChunkExec, HaloFinalizeExec,
 };
 use crate::execution::physical::properties::{
-    calc_requirements, get_partition_by_sort_exprs,
+    calc_requirements, compute_boundedness, get_partition_by_sort_exprs,
 };
 
 use crate::core::{EmptyMatchesMode, RowsPerMatch};
@@ -163,6 +163,7 @@ pub(crate) struct PlannedRuntimePolicy {
     retention: PartitionRetention,
     parallel_qualification: Option<HaloQualification>,
     replay_free_pruning: bool,
+    bounded_streaming_memory: bool,
 }
 
 fn replay_free_pruning_eligible(
@@ -253,6 +254,12 @@ impl PlannedRuntimePolicy {
             replay_free_disabled,
             raw_float_groups,
         );
+        let bounded_streaming_memory = replay_free_pruning
+            && bound
+                .program
+                .base_variant()
+                .lane_scan_program()
+                .is_some_and(|lane| lane.bounded_replay_lag.is_some());
         Self {
             pattern_compile_limits,
             compact_paths_disabled,
@@ -261,11 +268,16 @@ impl PlannedRuntimePolicy {
             retention,
             parallel_qualification: HaloQualification::for_program(program),
             replay_free_pruning,
+            bounded_streaming_memory,
         }
     }
 
     pub(crate) const fn retention(self) -> PartitionRetention {
         self.retention
+    }
+
+    pub(crate) const fn bounded_streaming_memory(self) -> bool {
+        self.bounded_streaming_memory
     }
 
     pub(crate) const fn parallel_qualification(self) -> Option<HaloQualification> {
@@ -282,11 +294,17 @@ impl PlannedRuntimePolicy {
         self.compact_paths_disabled
     }
 
+    #[cfg(feature = "proto")]
+    pub(crate) const fn replay_free_disabled(self) -> bool {
+        self.replay_free_disabled
+    }
+
     pub(in crate::execution) fn apply(
         self,
         mut config: MatchRecognizeConfig,
     ) -> MatchRecognizeConfig {
-        config.diagnostics.disable_compact_paths |= self.compact_paths_disabled;
+        config.diagnostics.disable_compact_paths = !self.replay_free_pruning
+            && (config.diagnostics.disable_compact_paths || self.compact_paths_disabled);
         // Freeze the plan-owned replay-free switch rather than OR-ing with a
         // later session override so execution always matches the planned policy.
         config.diagnostics.disable_replay_free_advance = self.replay_free_disabled;
@@ -314,6 +332,7 @@ impl PlannedRuntimePolicy {
             retention: PartitionRetention::LogicalPartitionBoundaryOnly,
             parallel_qualification: None,
             replay_free_pruning: false,
+            bounded_streaming_memory: false,
             ..self
         }
     }
@@ -474,6 +493,7 @@ impl MatchRecognizePatternExec {
         } else {
             refreshed
         };
+        sync_cache_for_policy_and_fetch(&mut self.bound, self.policy, self.fetch);
     }
 
     fn rebuild_with_child(
@@ -489,7 +509,7 @@ impl MatchRecognizePatternExec {
                 "MATCH_RECOGNIZE replacement child schema must equal the prepared input schema"
             );
         }
-        let mut layout = match properties_mode {
+        let layout = match properties_mode {
             ChildrenPropertiesMode::Keep
                 if self.grouped_input().is_none()
                     && input.downcast_ref::<HashGroupedOrderExec>().is_none() =>
@@ -504,13 +524,14 @@ impl MatchRecognizePatternExec {
                 .layout
                 .rebuild_with_input(input, self.program().as_ref())?,
         };
-        adjust_cache_for_fetch(&mut layout, self.fetch);
+        let mut bound = BoundMatchPlan::from_checked_parts(
+            layout,
+            Arc::clone(self.program()),
+            self.bound.display.clone(),
+        );
+        sync_cache_for_policy_and_fetch(&mut bound, self.policy, self.fetch);
         Ok(Self {
-            bound: BoundMatchPlan::from_checked_parts(
-                layout,
-                Arc::clone(self.program()),
-                self.bound.display.clone(),
-            ),
+            bound,
             policy: self.policy,
             raw_float_groups: self.raw_float_groups,
             candidate_start_core_rows: self.candidate_start_core_rows,
@@ -521,7 +542,8 @@ impl MatchRecognizePatternExec {
     }
 
     /// Construct the operator from records already checked by physical planning.
-    pub(super) fn new(bound: BoundMatchPlan, policy: PlannedRuntimePolicy) -> Self {
+    pub(super) fn new(mut bound: BoundMatchPlan, policy: PlannedRuntimePolicy) -> Self {
+        sync_cache_for_policy_and_fetch(&mut bound, policy, None);
         Self {
             bound,
             policy,
@@ -542,7 +564,7 @@ impl MatchRecognizePatternExec {
         fetch: Option<usize>,
         single_partition_fetch: bool,
     ) -> Self {
-        adjust_cache_for_fetch(&mut bound.layout, fetch);
+        sync_cache_for_policy_and_fetch(&mut bound, policy, fetch);
         let single_partition_fetch = fetch.is_some() && single_partition_fetch;
         Self {
             bound,
@@ -591,6 +613,8 @@ impl MatchRecognizePatternExec {
         }
         if self.policy.raw_float_groups != raw_float_groups {
             self.refresh_policy();
+        } else {
+            sync_cache_for_policy_and_fetch(&mut self.bound, self.policy, self.fetch);
         }
         self
     }
@@ -612,6 +636,7 @@ impl MatchRecognizePatternExec {
                 .rebuild_with_bypass(false, self.program().as_ref())
                 .expect("recomputing layout for halo core rows");
         }
+        sync_cache_for_policy_and_fetch(&mut self.bound, self.policy, self.fetch);
         self
     }
 
@@ -994,17 +1019,7 @@ impl ExecutionPlan for MatchRecognizePatternExec {
 
     fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
         let mut bound = self.bound.clone();
-        if self.fetch.is_some() && (limit.is_none() || self.fetch == Some(0)) {
-            bound.layout = self
-                .bound
-                .layout
-                .rebuild_with_input(
-                    Arc::clone(&self.bound.layout.input),
-                    self.program().as_ref(),
-                )
-                .ok()?;
-        }
-        adjust_cache_for_fetch(&mut bound.layout, limit);
+        sync_cache_for_policy_and_fetch(&mut bound, self.policy, limit);
         let single_partition_fetch = limit.is_some()
             && (self.single_partition_fetch
                 || self.properties().output_partitioning().partition_count() == 1);
@@ -1249,6 +1264,31 @@ impl ExecutionPlan for MatchRecognizePatternExec {
     ) -> Result<Option<datafusion_proto::protobuf::PhysicalPlanNode>> {
         self.encode_to_proto(ctx).map(Some)
     }
+}
+
+fn sync_cache_for_policy_and_fetch(
+    bound: &mut BoundMatchPlan,
+    policy: PlannedRuntimePolicy,
+    fetch: Option<usize>,
+) {
+    let program = bound.program.as_ref();
+    let bounded_storage = program.compiled_automaton().max_match_rows().is_some()
+        || policy.bounded_streaming_memory();
+    // Use program retention rather than `policy.retention()`: Halo sets
+    // `LogicalPartitionBoundaryOnly` only to flush per fixed-size chunk, and
+    // `for_halo()` already clears `bounded_streaming_memory` for unbounded patterns.
+    let boundedness = compute_boundedness(
+        bound.layout.input.boundedness(),
+        PartitionRetention::for_program(program),
+        bounded_storage,
+        program.rows_per_match(),
+    );
+    if bound.layout.cache.boundedness != boundedness {
+        let updated =
+            PlanProperties::clone(&bound.layout.cache).with_boundedness(boundedness);
+        bound.layout.cache = Arc::new(updated);
+    }
+    adjust_cache_for_fetch(&mut bound.layout, fetch);
 }
 
 fn adjust_cache_for_fetch(layout: &mut MatchPlanLayout, fetch: Option<usize>) {

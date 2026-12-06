@@ -218,6 +218,34 @@ impl<'a> OutputProjectionContext<'a> {
     }
 }
 
+/// Derive output boundedness from input boundedness, partition retention,
+/// bounded candidate storage, and row-emission mode.
+pub(super) fn compute_boundedness(
+    input_boundedness: Boundedness,
+    retention: PartitionRetention,
+    bounded_storage: bool,
+    rows_per_match: &RowsPerMatch,
+) -> Boundedness {
+    let boundary_only = retention == PartitionRetention::LogicalPartitionBoundaryOnly;
+    match input_boundedness {
+        Boundedness::Bounded => Boundedness::Bounded,
+        Boundedness::Unbounded {
+            requires_infinite_memory,
+        } => Boundedness::Unbounded {
+            // A key can stay constant forever. Boundary-only processing or
+            // unbounded live-candidate storage can therefore pin all prior rows.
+            // Unmatched-row tracking also retains history until the head closes.
+            requires_infinite_memory: requires_infinite_memory
+                || boundary_only
+                || !bounded_storage
+                || matches!(
+                    rows_per_match,
+                    RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched)
+                ),
+        },
+    }
+}
+
 /// Inputs needed to derive DataFusion properties for one match operator.
 pub(super) struct PhysicalPropertiesInput<'a> {
     pub(super) input: &'a Arc<dyn ExecutionPlan>,
@@ -312,23 +340,12 @@ impl<'a> PropertiesBuilder<'a> {
         } else {
             input.pipeline_behavior()
         };
-        let boundedness = match input.boundedness() {
-            Boundedness::Bounded => Boundedness::Bounded,
-            Boundedness::Unbounded {
-                requires_infinite_memory,
-            } => Boundedness::Unbounded {
-                // A key can stay constant forever. Boundary-only processing or
-                // an unbounded live candidate can therefore pin all prior rows.
-                // Unmatched-row tracking also retains history until the head closes.
-                requires_infinite_memory: requires_infinite_memory
-                    || boundary_only
-                    || !self.bounded_match
-                    || matches!(
-                        self.rows_per_match,
-                        RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched)
-                    ),
-            },
-        };
+        let boundedness = compute_boundedness(
+            input.boundedness(),
+            self.retention,
+            self.bounded_match,
+            self.rows_per_match,
+        );
 
         Ok(PlanProperties::new(
             eq_properties,

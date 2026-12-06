@@ -2633,13 +2633,13 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
     );
 
     // 8. Chained with_fetch(Some(0)).with_fetch(Some(1)) on an unbounded matcher
-    //    with `requires_infinite_memory: true` (PATTERN (A B+)) must NOT retain
-    //    stale Boundedness::Bounded.
+    //    with `requires_infinite_memory: true` (ALL ROWS PER MATCH PATTERN (A B+))
+    //    must NOT retain stale Boundedness::Bounded.
     let bounded_plus_plan = ctx
         .sql(
             "SELECT mn FROM ordered_t MATCH_RECOGNIZE (
                  ORDER BY ts MEASURES MATCH_NUMBER() AS mn
-                 ONE ROW PER MATCH PATTERN (A B+) DEFINE A AS val < 10, B AS val >= 20
+                 ALL ROWS PER MATCH PATTERN (A B+) DEFINE A AS val < 10, B AS val >= 20
              )",
         )
         .await?

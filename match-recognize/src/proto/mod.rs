@@ -93,7 +93,7 @@ use crate::execution::physical::running_window::{
 use crate::optimizer::MatchRecognizeBufferExec;
 
 /// Format version stamped on [`ProtoTableEnvelope`] payloads.
-pub(super) const SPEC_FORMAT_VERSION: u32 = 1;
+pub(super) const SPEC_FORMAT_VERSION: u32 = 2;
 
 /// Register all protobuf decoders owned by `datafusion-match-recognize` and
 /// `datafusion-hash-grouped-order` in `registry`.
@@ -538,18 +538,22 @@ pub(super) struct DecodeTables<'a> {
     env: ProtoTableEnvelope,
 }
 
+fn validate_format_version(version: u32, name: &str) -> Result<()> {
+    if version != SPEC_FORMAT_VERSION {
+        return plan_err!(
+            "Unsupported {name} proto format_version {version} (expected {SPEC_FORMAT_VERSION})"
+        );
+    }
+    Ok(())
+}
+
 impl<'a> DecodeTables<'a> {
     pub(super) fn from_envelope<T: DeserializeOwned>(
         mut env: ProtoTableEnvelope,
         ctx: &'a ExecutionPlanDecodeCtx<'a>,
         name: &str,
     ) -> Result<(T, Self)> {
-        if env.format_version != SPEC_FORMAT_VERSION {
-            return plan_err!(
-                "Unsupported {name} proto format_version {} (expected {SPEC_FORMAT_VERSION})",
-                env.format_version
-            );
-        }
+        validate_format_version(env.format_version, name)?;
         let scope = serde_proto::ScopedValueTables::enter(serde_proto::ValueTables {
             scalars: std::mem::take(&mut env.scalars),
             schemas: std::mem::take(&mut env.schemas),

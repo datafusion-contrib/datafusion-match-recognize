@@ -63,21 +63,31 @@ boundaries. They check retention separately from an upstream sort or window.
 
 ## Unbounded inputs
 
-Ordered unbounded input requires threshold-safe retention, a finite maximum
-match length, and output without `ALL ROWS PER MATCH WITH UNMATCHED ROWS`. For
-eligible programs, the physical matcher propagates its input's emission and
-boundedness properties. The ordinary pipeline—or unpartitioned Halo (keyed Halo
+Ordered unbounded input requires threshold-safe retention, output without
+`ALL ROWS PER MATCH WITH UNMATCHED ROWS`, and bounded candidate storage—either a
+finite maximum match length or an eligible static `ONE ROW PER MATCH` pattern
+with replay-free pruning and bounded replay lag. For eligible programs, the
+physical matcher propagates its input's emission and boundedness properties, and
+a pushed `LIMIT` promotes incremental unbounded output to `Bounded`. The
+ordinary pipeline—or unpartitioned Halo for finite-length patterns (keyed Halo
 requires bounded input)—can then run when the surrounding plan can stream.
+Replay-free streaming requires flat (non-nested) Arrow types for partition keys
+and retained `FIRST`/`LAST` measure values so surviving rows can detach cleanly
+from evicted batches. Unrelated nested columns in the input schema do not block
+eligibility, so adding or removing a nested `PARTITION BY` key or retained
+`FIRST`/`LAST` measure can change whether an unbounded query plans.
 
-Boundary-only programs, patterns without a finite maximum match length, and
-`ALL ROWS PER MATCH WITH UNMATCHED ROWS` report that they require infinite
-memory over an unbounded source. A partition key may stay constant forever, so
-boundary-only retention, unmatched-row tracking, or an endless live candidate
-may retain prior rows indefinitely. DataFusion therefore rejects these plans
-even with `PARTITION BY`. This includes end anchors, deferred history
-operations, and patterns such as `A+`, `A*`, and `A{n,}`. A finite pattern such
-as `A{1,9}` can qualify if it is threshold-safe and does not request unmatched
-rows.
+Boundary-only programs, `ALL ROWS PER MATCH WITH UNMATCHED ROWS`, and unbounded
+patterns that lack bounded streaming storage (such as stateful or
+`ALL ROWS PER MATCH` repeats, or overlapping alternations without a bounded
+replay lag) report that they require infinite memory over an unbounded source. A
+partition key may stay constant forever, so boundary-only retention,
+unmatched-row tracking, or an unprunable live candidate may retain prior rows
+indefinitely. DataFusion therefore rejects these plans even with `PARTITION BY`.
+This includes end anchors, deferred history operations, and general `A+`, `A*`,
+and `A{n,}` queries that cannot drop evicted history. A finite pattern such as
+`A{1,9}`—or an eligible bounded-lag static pattern such as `A+ B` under
+`ONE ROW PER MATCH`—can qualify if it is threshold-safe.
 
 An unpartitioned boundary-only program also reports final emission because it
 needs the end of input. A top-level `ORDER BY` over unbounded output is rejected
@@ -132,11 +142,13 @@ and required lookbehind. Missing context is an error; the matcher never clamps
 a saved coordinate or resumes with less history.
 
 Rows needed by live candidates, history, lookbehind, and unpublished output
-remain retained. On bounded sources, long live matches can retain increasing
-amounts of input until they finish. For example, `A+ B` keeps its candidate's
-earlier rows reachable while it waits for `B`. With an endless source, that
-retention could grow indefinitely, which is why such patterns are rejected.
-Matcher-owned history does not spill; the [resource guide](resources.md)
+remain retained. On bounded sources, long live matches that cannot evict history
+can retain increasing amounts of input until they finish. For example, `A+ B`
+under `ALL ROWS PER MATCH` keeps its candidate's earlier rows reachable while it
+waits for `B`. With an endless source, that retention could grow indefinitely,
+which is why such patterns are rejected (whereas an eligible `ONE ROW PER MATCH`
+static pattern with bounded replay lag can fold and evict completed prefix
+rows). Matcher-owned history does not spill; the [resource guide](resources.md)
 describes memory admission and failures.
 
 ![Arrow batch boundaries differ from SQL partition boundaries. A separate prefix-processing example reads retained rows 6–7 plus head rows 8–11, excludes buffered future rows 12–14, and advances its committed frontier to 12 while its retained-input floor is 6.](../diagrams/streaming-ranges.svg)

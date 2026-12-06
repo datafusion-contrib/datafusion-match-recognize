@@ -174,7 +174,8 @@ streaming continuations, unresolved forks, and cycle scans in bounded lanes.
 scan loops, including `ClosedDirectDriver`, while leaving ordinary Lane scans enabled.
 `disable_replay_free_advance` disables replay-free frontier advancement and
 cross-head input pruning on eligible open Lane scans, retaining the full live
-candidate span instead.
+candidate span instead and preventing bounded streaming memory on unbounded
+patterns.
 
 Physical construction selects a scan strategy before the candidate begins.
 Pauses resume that strategy's saved continuation; an optimistic Lane capacity

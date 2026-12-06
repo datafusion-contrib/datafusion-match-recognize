@@ -59,6 +59,8 @@ struct WireMatchRecognizePatternExec {
     display: WireMatchPlanDisplay,
     pattern_compile_limits: PatternCompileLimits,
     compact_paths_disabled: bool,
+    replay_free_disabled: bool,
+    requires_bounded_streaming_memory: bool,
     raw_float_groups: bool,
     candidate_start_core_rows: Option<NonZeroUsize>,
     fetch: Option<usize>,
@@ -110,6 +112,8 @@ pub(crate) fn encode_pattern_exec(
         },
         pattern_compile_limits: policy.pattern_compile_limits(),
         compact_paths_disabled: policy.compact_paths_disabled(),
+        replay_free_disabled: policy.replay_free_disabled(),
+        requires_bounded_streaming_memory: policy.bounded_streaming_memory(),
         raw_float_groups,
         candidate_start_core_rows,
         fetch,
@@ -186,15 +190,24 @@ impl ExtensionPlanFromProto for MatchRecognizePatternExec {
         );
 
         let bound = BoundMatchPlan::from_checked_parts(layout, program, display);
+        let effective_compact_paths_disabled = wire.compact_paths_disabled
+            || worker_config.diagnostics.disable_compact_paths;
+        let effective_replay_free_disabled = wire.replay_free_disabled
+            || worker_config.diagnostics.disable_replay_free_advance;
         let mut policy = PlannedRuntimePolicy::new(
             &bound,
             limits,
-            wire.compact_paths_disabled,
-            worker_config.diagnostics.disable_replay_free_advance,
+            effective_compact_paths_disabled,
+            effective_replay_free_disabled,
             wire.raw_float_groups,
         );
         if wire.candidate_start_core_rows.is_some() {
             policy = policy.for_halo();
+        }
+        if wire.requires_bounded_streaming_memory && !policy.bounded_streaming_memory() {
+            return datafusion::common::plan_err!(
+                "MatchRecognizePatternExec requires bounded streaming memory, but this worker cannot satisfy it"
+            );
         }
         if wire.single_partition_fetch && wire.fetch.is_none() {
             return datafusion::common::plan_err!(
