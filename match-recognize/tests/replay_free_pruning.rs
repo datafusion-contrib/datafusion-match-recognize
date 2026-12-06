@@ -1730,3 +1730,344 @@ witness/unqual_classifier => rows=[(A,B,5), (A,B,2)] parity=true"
     );
     Ok(())
 }
+
+fn find_mr(plan: &Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    let mut found = None;
+    let _ = plan.apply(|n| {
+        if n.name() == "MatchRecognizePatternExec" {
+            found = Some(n.clone());
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found.expect("MatchRecognizePatternExec")
+}
+
+fn stream_ctx(
+    sc: &SchemaRef,
+    ps: Arc<dyn datafusion::physical_plan::streaming::PartitionStream>,
+    sort: &[&str],
+    cap: usize,
+    off: bool,
+) -> Result<(SessionContext, Option<Arc<dyn MemoryPool>>)> {
+    let mut mr = MatchRecognizeConfig::default();
+    mr.diagnostics.disable_replay_free_advance = off;
+    let (ctx, pool) = ctx_with_mr(mr, 256, cap)?;
+    let ord = sort.iter().map(|c| col(*c).sort(true, false)).collect();
+    let tbl =
+        datafusion::catalog::streaming::StreamingTable::try_new(sc.clone(), vec![ps])?
+            .with_infinite_table(true)
+            .with_sort_order(ord);
+    ctx.register_table("t", Arc::new(tbl))?;
+    Ok((ctx, pool))
+}
+
+fn bound_tag(b: datafusion::physical_plan::execution_plan::Boundedness) -> &'static str {
+    use datafusion::physical_plan::execution_plan::Boundedness as B;
+    match b {
+        B::Bounded => "Bounded",
+        B::Unbounded {
+            requires_infinite_memory: false,
+        } => "Unbounded(finite)",
+        B::Unbounded {
+            requires_infinite_memory: true,
+        } => "Unbounded(infinite)",
+    }
+}
+
+#[tokio::test]
+async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Result<()> {
+    use datafusion::physical_plan::{
+        ExecutionPlanProperties,
+        execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions},
+        stream::RecordBatchStreamAdapter,
+        streaming::{PartitionStream, StreamingTableExec as Ste},
+        test::TestPartitionStream as Tps,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let lv: ArrayRef = Arc::new(ListViewArray::try_new(
+        Arc::new(Field::new("item", DataType::Int64, false)),
+        vec![0].into(),
+        vec![1].into(),
+        i64s([7]),
+        None,
+    )?);
+    let seed = RecordBatch::try_from_iter([
+        ("k", i64s([1])),
+        ("ts", i64s([1])),
+        ("v", i64s([1])),
+        ("flag", i64s([1])),
+        ("lv", lv),
+    ])?;
+    let sc = seed.schema();
+    let ps = |s: &SchemaRef| {
+        Arc::new(Tps::new_with_batches(vec![RecordBatch::new_empty(
+            s.clone(),
+        )]))
+    };
+    let (ab, abc) = (
+        "A AS v = 1, B AS v = 2",
+        "A AS v = 1, B AS v = 2, C AS v = 3",
+    );
+    let imp = "A AS v >= 50, B AS v >= 100 AND v <= 250, C AS v >= 180 AND flag = 1";
+    let ov = "A AS v >= 1, B AS v >= 1 AND v <= 2, C AS v = 3";
+    let ia = "A AS v >= 1, B AS v >= 2 AND v <= 5, C AS v >= 4 AND v <= 6";
+    let o4 = "A AS v >= 1, B AS v >= 2, C AS v >= 3, D AS v >= 4";
+    let nst = "A AS v = 1 OR v = 3, B AS v = 2 OR v = 3, C AS v = 4";
+    let ni = "A AS v = 1 OR v = 4, B AS v = 2 OR v = 4, C AS v = 3";
+    let q = |p, d| sql_mr("", "cnt", "COUNT(*) AS cnt", p, d);
+
+    let ab_part = sql_mr(
+        "PARTITION BY k ",
+        "k,f,l,s,a,mn,mx",
+        "FIRST(ts) AS f, LAST(ts) AS l, SUM(v) AS s, AVG(v) AS a, MIN(v) AS mn, MAX(v) AS mx",
+        "A+ B",
+        ab,
+    );
+    let mut tr = Vec::new();
+    for (lbl, sort, sql) in [
+        ("ab", &["ts"][..], q("A+ B", ab)),
+        ("ab_part", &["k", "ts"], ab_part),
+        ("anc", &["ts"], q("^ A+ B", ab)),
+        ("ov_abc", &["ts"], q("A B+ C", ov)),
+        ("imp_abc", &["ts"], q("A+ B+ C", imp)),
+        ("lag1", &["ts"], q("(A+ B) | (A C)", abc)),
+        ("rep_ab", &["ts"], q("(A+ B)+", ab)),
+    ] {
+        let ctx = stream_ctx(&sc, ps(&sc), sort, 0, false)?.0;
+        let mr = find_mr(&ctx.sql(&sql).await?.create_physical_plan().await?);
+        let lim = find_mr(
+            &ctx.sql(&format!("SELECT COUNT(*) FROM ({sql} LIMIT 5)"))
+                .await?
+                .create_physical_plan()
+                .await?,
+        );
+        tr.push(format!(
+            "finite/{lbl} => base={} fetch5={} limit=({:?},{})",
+            bound_tag(mr.boundedness()),
+            bound_tag(mr.with_fetch(Some(5)).unwrap().boundedness()),
+            lim.fetch(),
+            bound_tag(lim.boundedness())
+        ));
+    }
+
+    let all_r = "SELECT ts, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES MATCH_NUMBER() AS mn \
+                 ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS v = 1, B AS v = 2)";
+    let lv_e = sql_mr("", "fl,cnt", "FIRST(lv) AS fl, COUNT(*) AS cnt", "A+ B", ab);
+    let lv_p = sql_mr("PARTITION BY lv ", "lv,cnt", "COUNT(*) AS cnt", "A+ B", ab);
+    let seeds = [seed];
+    for (lbl, off, sort, sql) in [
+        ("alt1", false, &["ts"][..], q("(A+ B) | (A+ C)", ia)),
+        ("alt2", false, &["ts"], q("(A B) | (A+ C)", ia)),
+        ("perm", false, &["ts"], q("(PERMUTE(A, B))+ C", abc)),
+        ("nest4", false, &["ts"], q("((A B)+ C)+ D", o4)),
+        ("nest3", false, &["ts"], q("A+ ((B B)+ C)", nst)),
+        ("noimp", false, &["ts"], q("A+ B+ C", ni)),
+        ("all_rows", false, &["ts"], all_r.to_string()),
+        ("lv_e", false, &["ts"], lv_e),
+        ("lv_p", false, &["lv", "ts"], lv_p),
+        ("off", true, &["ts"], q("A+ B", ab)),
+    ] {
+        let ic = stream_ctx(&sc, ps(&sc), sort, 0, off)?.0;
+        let lim_err = ic
+            .sql(&format!("{sql} LIMIT 5"))
+            .await?
+            .create_physical_plan()
+            .await
+            .is_err();
+        let bc = ctx_for(off, &seeds, sort, 0)?.0;
+        let mr = find_mr(&bc.sql(&sql).await?.create_physical_plan().await?);
+        let cs = mr.children()[0].schema();
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(Ste::try_new(
+            cs.clone(),
+            vec![ps(&cs)],
+            None,
+            [],
+            true,
+            None,
+        )?);
+        let imr = mr.replace_children(
+            vec![leaf],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        tr.push(format!(
+            "infinite/{lbl} => limit_err={lim_err} base={} fetch5={}",
+            bound_tag(imr.boundedness()),
+            bound_tag(imr.with_fetch(Some(5)).unwrap().boundedness())
+        ));
+    }
+
+    // Halo boundedness & exclusion on 2-partition infinite stream.
+    let mut hcfg = SessionConfig::new().with_target_partitions(2);
+    let mut hmr = MatchRecognizeConfig::default();
+    hmr.scheduler.parallel_no_partition_min_rows_per_task = 4;
+    hcfg.options_mut().extensions.insert(hmr);
+    let hctx = new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(hcfg),
+    )?;
+    let htbl = datafusion::catalog::streaming::StreamingTable::try_new(
+        sc.clone(),
+        vec![ps(&sc)],
+    )?
+    .with_infinite_table(true)
+    .with_sort_order(vec![col("ts").sort(true, false)]);
+    hctx.register_table("t", Arc::new(htbl))?;
+    for (lbl, pat) in [("fixed_ab", "A B"), ("unbounded_ap_b", "A+ B")] {
+        let hp = hctx.sql(&q(pat, ab)).await?.create_physical_plan().await?;
+        tr.push(format!(
+            "halo/{lbl} => halo={} bound={}",
+            hp.exists(|n| Ok(n.name() == "HaloChunkExec"))?,
+            bound_tag(find_mr(&hp).boundedness())
+        ));
+    }
+
+    // Unbounded LIMIT 10 early stop + zero-match pending/cancel under 512 KiB pool.
+    const CH: usize = 256;
+    const MATCH_LEN: usize = 32 * CH;
+    const LIMIT: usize = 10;
+    const BATCHES_B: usize = 512;
+    type Gate = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>;
+    struct Gen(
+        SchemaRef,
+        Option<usize>,
+        Arc<AtomicUsize>,
+        Option<(usize, Gate)>,
+    );
+    impl std::fmt::Debug for Gen {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Gen")
+        }
+    }
+    impl PartitionStream for Gen {
+        fn schema(&self) -> &SchemaRef {
+            &self.0
+        }
+        fn execute(
+            &self,
+            _: Arc<datafusion::execution::TaskContext>,
+        ) -> datafusion::physical_plan::SendableRecordBatchStream {
+            let (sc, me, prod, stop, mut b) =
+                (self.0.clone(), self.1, self.2.clone(), self.3.clone(), 0);
+            let s = futures::stream::poll_fn(move |_| {
+                if let Some((lim, tx)) = &stop
+                    && b >= *lim
+                {
+                    if let Some(d) = tx.lock().unwrap().take() {
+                        let _ = d.send(());
+                    }
+                    return Poll::Pending;
+                }
+                let r = b * CH..(b + 1) * CH;
+                b += 1;
+                prod.fetch_add(1, Ordering::Relaxed);
+                let v = i64s(
+                    r.clone()
+                        .map(|i| 1 + i64::from(me.is_some_and(|m| (i + 1) % m == 0))),
+                );
+                Poll::Ready(Some(Ok(RecordBatch::try_new(
+                    sc.clone(),
+                    vec![i64s(r.map(|i| i as i64)), v],
+                )
+                .unwrap())))
+            });
+            Box::pin(RecordBatchStreamAdapter::new(self.0.clone(), s))
+        }
+    }
+
+    let gsc = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let lsql = format!(
+        "{} LIMIT {LIMIT}",
+        sql_mr(
+            "",
+            "mn, cnt, f, l",
+            "MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(ts) AS f, LAST(ts) AS l",
+            "A+ B",
+            ab
+        )
+    );
+    let pa = Arc::new(AtomicUsize::new(0));
+    let (ca, pool_a) = stream_ctx(
+        &gsc,
+        Arc::new(Gen(gsc.clone(), Some(MATCH_LEN), pa.clone(), None)),
+        &["ts"],
+        512 * 1024,
+        false,
+    )?;
+    let plan_a = ca.sql(&lsql).await?.create_physical_plan().await?;
+    let mr_a = find_mr(&plan_a);
+    let (fa, ba) = (mr_a.fetch(), bound_tag(mr_a.boundedness()));
+    let out_a = rows_i64(&collect(plan_a.clone(), ca.task_ctx()).await?);
+    let m_a = metrics(&plan_a);
+    drop(plan_a);
+    let exp_a: Vec<_> = (0..LIMIT)
+        .map(|k| {
+            let f = (k * MATCH_LEN) as i64;
+            vec![k as i64 + 1, MATCH_LEN as i64, f, f + MATCH_LEN as i64 - 1]
+        })
+        .collect();
+    tr.push(format!(
+        "stream/limit_10 => fetch={fa:?} bound={ba} rows_ok={} prod<=324={} {} post_reserved={}",
+        out_a == exp_a,
+        pa.load(Ordering::Relaxed) <= 324,
+        replay_tag(m_a),
+        pool_a.unwrap().reserved()
+    ));
+
+    let pb = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let stop = Some((BATCHES_B, Arc::new(std::sync::Mutex::new(Some(tx)))));
+    let (cb, pool_b) = stream_ctx(
+        &gsc,
+        Arc::new(Gen(gsc.clone(), None, pb.clone(), stop)),
+        &["ts"],
+        512 * 1024,
+        false,
+    )?;
+    let plan_b = cb.sql(&lsql).await?.create_physical_plan().await?;
+    let mut st_b = execute_stream(plan_b.clone(), cb.task_ctx())?;
+    tokio::select! {
+        item = st_b.next() => panic!("expected 0 matches, got {item:?}"),
+        _ = rx => {}
+    }
+    let m_b = metrics(&plan_b);
+    drop((st_b, plan_b));
+    tr.push(format!(
+        "stream/zero_match_cancel => prod={} {} post_reserved={}",
+        pb.load(Ordering::Relaxed),
+        replay_tag(m_b),
+        pool_b.unwrap().reserved()
+    ));
+
+    assert_eq!(
+        tr.join("\n"),
+        "\
+finite/ab => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/ab_part => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/anc => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/ov_abc => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/imp_abc => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/lag1 => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/rep_ab => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+infinite/alt1 => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/alt2 => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/perm => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/nest4 => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/nest3 => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/noimp => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/all_rows => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/lv_e => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/lv_p => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/off => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+halo/fixed_ab => halo=true bound=Unbounded(finite)
+halo/unbounded_ap_b => halo=false bound=Unbounded(finite)
+stream/limit_10 => fetch=Some(10) bound=Bounded rows_ok=true prod<=324=true replay=0/0 floor=>0 post_reserved=0
+stream/zero_match_cancel => prod=512 replay=0/0 floor=>0 post_reserved=0"
+    );
+    Ok(())
+}

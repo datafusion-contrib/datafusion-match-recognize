@@ -1928,49 +1928,305 @@ async fn parallel_keyed_halo_round_trip() -> Result<()> {
 #[tokio::test]
 async fn replay_free_policy_and_float_partition_round_trip() -> Result<()> {
     use datafusion::arrow::array::ArrayRef;
-    fn i64a(it: impl IntoIterator<Item = i64>) -> ArrayRef {
-        Arc::new(Int64Array::from_iter_values(it))
-    }
-    let mut bs = Vec::with_capacity(3);
-    for b in 0..3usize {
-        let r = b * 8192..(b + 1) * 8192;
-        let f: ArrayRef = Arc::new(Float64Array::from_iter_values(
-            r.clone().map(|i| if i == 0 { -0.0 } else { 0.0 }),
-        ));
-        let t = i64a(r.clone().map(|i| i as i64));
-        let v = i64a(r.map(|i| i64::from(i != 20000) + i64::from(i == 24575)));
-        let c = [("kf", f), ("ts", t), ("v", v)];
-        bs.push(RecordBatch::try_from_iter(c)?);
-    }
-    let coord = build_sql_ctx(MatchRecognizeConfig::default(), 1)?;
-    let ord = vec![vec![col("ts").sort(true, false)]];
-    let tbl = MemTable::try_new(bs[0].schema(), vec![bs])?.with_sort_order(ord);
-    coord.register_table("stream_f", Arc::new(tbl))?;
-    let conv = DefaultPhysicalProtoConverter {};
-    for (lbl, part) in [("unpart", ""), ("float_part", "PARTITION BY kf ")] {
-        let sql = format!(
-            "SELECT cnt FROM stream_f MATCH_RECOGNIZE ({part}ORDER BY ts \
-             MEASURES COUNT(*) AS cnt ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW \
-             PATTERN (A+ B) DEFINE A AS v = 1, B AS v = 2)"
-        );
-        let plan = coord.sql(&sql).await?.create_physical_plan().await?;
-        for off in [false, true] {
-            let mut mr = MatchRecognizeConfig::default();
-            mr.diagnostics.disable_replay_free_advance = off;
-            let w = build_worker_task_ctx(mr, 1)?;
-            let dec = round_trip_with(Arc::clone(&plan), w.as_ref(), &conv)?;
-            assert_tree_property_parity(&plan, &dec, lbl);
-            let out = collect(Arc::clone(&dec), w).await?;
-            assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-            let mut reps = 0;
-            let _ = dec.apply(|n| {
-                if let Some(m) = n.metrics() {
-                    reps += m.sum_by_name("replay_batches").map_or(0, |v| v.as_usize());
-                }
-                Ok(TreeNodeRecursion::Continue)
-            });
-            assert_eq!(reps > 0, off, "{lbl} off={off}");
+    use datafusion::catalog::streaming::StreamingTable;
+    use datafusion::common::DataFusionError;
+    use datafusion::physical_plan::{
+        execution_plan::Boundedness as B, streaming::StreamingTableExec as Ste,
+        test::TestPartitionStream as Tps,
+    };
+    use datafusion_proto::bytes::{
+        physical_plan_from_bytes_with_proto_converter as dec_pb,
+        physical_plan_to_bytes_with_proto_converter as enc_pb,
+    };
+    use datafusion_proto::physical_plan::PhysicalExtensionCodec;
+
+    #[derive(Debug)]
+    struct LeafCodec(Arc<dyn ExecutionPlan>);
+    impl PhysicalExtensionCodec for LeafCodec {
+        fn try_decode(
+            &self,
+            b: &[u8],
+            _: &[Arc<dyn ExecutionPlan>],
+            _: &TaskContext,
+            _: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            (b == b"leaf")
+                .then(|| self.0.clone())
+                .ok_or_else(|| datafusion::common::internal_datafusion_err!("bad leaf"))
+        }
+        fn try_encode(
+            &self,
+            n: Arc<dyn ExecutionPlan>,
+            b: &mut Vec<u8>,
+            _: &dyn PhysicalProtoConverterExtension,
+        ) -> Result<()> {
+            if n.name() != "StreamingTableExec" {
+                return internal_err!("{}", n.name());
+            }
+            b.extend_from_slice(b"leaf");
+            Ok(())
         }
     }
+
+    let find = |p: &Arc<dyn ExecutionPlan>, name: &str| {
+        let mut out = None;
+        let _ = p.apply(|n| {
+            if n.name() == name {
+                out = Some(n.clone());
+                return Ok(TreeNodeRecursion::Stop);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        out.expect(name)
+    };
+    let reps = |p: &Arc<dyn ExecutionPlan>| {
+        let mut r = 0;
+        let _ = p.apply(|n| {
+            r += n
+                .metrics()
+                .and_then(|m| m.sum_by_name("replay_batches"))
+                .map_or(0, |v| v.as_usize());
+            Ok(TreeNodeRecursion::Continue)
+        });
+        r
+    };
+    let btag = |b: B| match b {
+        B::Bounded => "Bounded",
+        B::Unbounded {
+            requires_infinite_memory: false,
+        } => "Unbounded(finite)",
+        B::Unbounded {
+            requires_infinite_memory: true,
+        } => "Unbounded(infinite)",
+    };
+    let etag = |res: Result<Arc<dyn ExecutionPlan>>| match res {
+        Ok(_) => "ok",
+        Err(DataFusionError::Plan(m)) if m.contains("format_version 1 (expected 2)") => {
+            "reject(v1)"
+        }
+        Err(DataFusionError::Plan(m))
+            if m.contains("requires bounded streaming memory") =>
+        {
+            "reject(bounded)"
+        }
+        Err(DataFusionError::Plan(_)) => "reject(plan)",
+        Err(_) => "reject(other)",
+    };
+    let worker = |rf, cp, lim: Option<usize>| {
+        let mut mr = MatchRecognizeConfig::default();
+        mr.diagnostics.disable_replay_free_advance = rf;
+        mr.diagnostics.disable_compact_paths = cp;
+        if let Some(n) = lim {
+            mr.limits.pattern_max_nfa_states = n;
+        }
+        build_worker_task_ctx(mr, 1)
+    };
+
+    let bs: Vec<_> = (0..3usize)
+        .map(|b| {
+            let r = b * 8192..(b + 1) * 8192;
+            let f: ArrayRef = Arc::new(Float64Array::from_iter_values(
+                r.clone().map(|i| if i == 0 { -0.0 } else { 0.0 }),
+            ));
+            let t: ArrayRef =
+                Arc::new(Int64Array::from_iter_values(r.clone().map(|i| i as i64)));
+            let v: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                r.map(|i| i64::from(i != 20000) + i64::from(i == 24575)),
+            ));
+            Ok(RecordBatch::try_from_iter([
+                ("kf", f),
+                ("ts", t),
+                ("v", v),
+            ])?)
+        })
+        .collect::<Result<_>>()?;
+    let sc = bs[0].schema();
+    let ord = vec![col("ts").sort(true, false)];
+    let ps = |s: &Arc<Schema>| {
+        Arc::new(Tps::new_with_batches(vec![RecordBatch::new_empty(
+            s.clone(),
+        )]))
+    };
+    let mk_coord = |rf| -> Result<SessionContext> {
+        let mut mr = MatchRecognizeConfig::default();
+        mr.diagnostics.disable_replay_free_advance = rf;
+        let ctx = build_sql_ctx(mr, 1)?;
+        ctx.register_table(
+            "stream_f",
+            Arc::new(
+                MemTable::try_new(sc.clone(), vec![bs.clone()])?
+                    .with_sort_order(vec![ord.clone()]),
+            ),
+        )?;
+        ctx.register_table(
+            "inf_f",
+            Arc::new(
+                StreamingTable::try_new(sc.clone(), vec![ps(&sc)])?
+                    .with_infinite_table(true)
+                    .with_sort_order(ord.clone()),
+            ),
+        )?;
+        Ok(ctx)
+    };
+
+    let (c_on, c_off) = (mk_coord(false)?, mk_coord(true)?);
+    let (w_on, w_off, w_cp, w_lim) = (
+        worker(false, false, None)?,
+        worker(true, false, None)?,
+        worker(false, true, None)?,
+        worker(false, false, Some(2))?,
+    );
+    let (conv, codec) = (
+        DefaultPhysicalProtoConverter {},
+        DefaultPhysicalExtensionCodec {},
+    );
+    let mut tr = Vec::new();
+
+    for (lbl, part) in [("unpart", ""), ("float_part", "PARTITION BY kf ")] {
+        let sql = format!(
+            "SELECT cnt FROM stream_f MATCH_RECOGNIZE ({part}ORDER BY ts MEASURES COUNT(*) AS cnt \
+             ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS v = 1, B AS v = 2)"
+        );
+        let (p_on, p_off) = (
+            c_on.sql(&sql).await?.create_physical_plan().await?,
+            c_off.sql(&sql).await?.create_physical_plan().await?,
+        );
+        let diff =
+            enc_pb(p_on.clone(), &codec, &conv)? != enc_pb(p_off.clone(), &codec, &conv)?;
+        let mut runs = Vec::new();
+        for (tag, p) in [("on", &p_on), ("off", &p_off)] {
+            let dec = round_trip_with(p.clone(), w_on.as_ref(), &conv)?;
+            assert_tree_property_parity(p, &dec, lbl);
+            let vals: Vec<i64> = collect(dec.clone(), w_on.clone())
+                .await?
+                .iter()
+                .flat_map(|b| {
+                    let c = b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("cnt");
+                    (0..c.len()).map(|i| c.value(i))
+                })
+                .collect();
+            runs.push(format!(
+                "{tag}={vals:?}/{}",
+                if reps(&dec) > 0 { "replay" } else { "zero" }
+            ));
+        }
+        // Mutate a real encoded v2 envelope to format_version = 1 and confirm decode rejects it.
+        let bytes = enc_pb(find(&p_on, "MatchRecognizePatternExec"), &codec, &conv)?;
+        let mut node: datafusion_proto::protobuf::PhysicalPlanNode =
+            prost::Message::decode(bytes.as_ref()).expect("decode");
+        let Some(
+            datafusion_proto::protobuf::physical_plan_node::PhysicalPlanType::Extension(
+                ref mut ext,
+            ),
+        ) = node.physical_plan_type
+        else {
+            panic!("expected Extension node for {lbl}");
+        };
+        assert_eq!(&ext.node[..2], &[0x08, 0x02], "{lbl}: expected v2");
+        ext.node[1] = 0x01;
+        let v1 = etag(dec_pb(
+            &prost::Message::encode_to_vec(&node),
+            w_on.as_ref(),
+            &codec,
+            &conv,
+        ));
+        tr.push(format!(
+            "finite/{lbl} => diff={diff} {} v1={v1} w_off={} w_cp={} w_lim={}",
+            runs.join(" "),
+            etag(round_trip_with(p_on.clone(), w_off.as_ref(), &conv)),
+            etag(round_trip_with(p_on.clone(), w_cp.as_ref(), &conv)),
+            etag(round_trip_with(p_on.clone(), w_lim.as_ref(), &conv)),
+        ));
+    }
+
+    let inf_sql = "SELECT cnt FROM inf_f MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS cnt \
+                   ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS v = 1, B AS v = 2)";
+    let p_nf = c_on
+        .sql(&format!("{inf_sql} WHERE cnt > 0"))
+        .await?
+        .create_physical_plan()
+        .await?;
+    let p_lim = c_on
+        .sql(&format!("SELECT COUNT(*) FROM ({inf_sql} LIMIT 5)"))
+        .await?
+        .create_physical_plan()
+        .await?;
+    let p_f0 = find(&p_nf, "MatchRecognizePatternExec")
+        .with_fetch(Some(0))
+        .expect("fetch=0");
+    for (lbl, plan) in [("no_fetch", p_nf), ("limit_5", p_lim), ("fetch_0", p_f0)] {
+        let lc = LeafCodec(find(&plan, "StreamingTableExec"));
+        let bytes = enc_pb(plan.clone(), &lc, &conv)?;
+        let dec = dec_pb(&bytes, w_on.as_ref(), &lc, &conv)?;
+        assert_tree_property_parity(&plan, &dec, lbl);
+        check_plan_tree_sanity(&dec, &ConfigOptions::default().optimizer)?;
+        let mr = find(&dec, "MatchRecognizePatternExec");
+        tr.push(format!(
+            "inf/{lbl} => fetch={:?} bound={} w_off={} w_cp={}",
+            mr.fetch(),
+            btag(mr.boundedness()),
+            etag(dec_pb(&bytes, w_off.as_ref(), &lc, &conv)),
+            etag(dec_pb(&bytes, w_cp.as_ref(), &lc, &conv)),
+        ));
+    }
+
+    let ab_sql = inf_sql.replace("inf_f", "stream_f");
+    let unb_sql = "SELECT cnt FROM stream_f MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS cnt \
+                   ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN ((A+ B) | (A+ C)) \
+                   DEFINE A AS v >= 1, B AS v >= 2 AND v <= 5, C AS v >= 4 AND v <= 6)";
+    for (lbl, c, w, sql, f0) in [
+        ("coord_off_to_on", &c_off, &w_on, ab_sql.as_str(), false),
+        ("unb_on_to_off", &c_on, &w_off, unb_sql, false),
+        ("unb_off_to_on", &c_off, &w_on, unb_sql, false),
+        ("unb_fetch_0", &c_on, &w_off, unb_sql, true),
+    ] {
+        let mr = find(
+            &c.sql(sql).await?.create_physical_plan().await?,
+            "MatchRecognizePatternExec",
+        );
+        let cs = mr.children()[0].schema();
+        let leaf: Arc<dyn ExecutionPlan> = Arc::new(Ste::try_new(
+            cs.clone(),
+            vec![ps(&cs)],
+            None,
+            [],
+            true,
+            None,
+        )?);
+        let mut imr = mr.replace_children(
+            vec![leaf.clone()],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?;
+        if f0 {
+            imr = imr.with_fetch(Some(0)).expect("fetch=0");
+        }
+        let lc = LeafCodec(leaf);
+        let dec = dec_pb(&enc_pb(imr.clone(), &lc, &conv)?, w.as_ref(), &lc, &conv)?;
+        assert_tree_property_parity(&imr, &dec, lbl);
+        tr.push(format!(
+            "unb/{lbl} => fetch={:?} src={} dec={}",
+            dec.fetch(),
+            btag(imr.boundedness()),
+            btag(dec.boundedness())
+        ));
+    }
+
+    assert_eq!(
+        tr.join("\n"),
+        "\
+finite/unpart => diff=true on=[4575]/zero off=[4575]/replay v1=reject(v1) w_off=reject(bounded) w_cp=reject(bounded) w_lim=reject(plan)
+finite/float_part => diff=true on=[4575]/zero off=[4575]/replay v1=reject(v1) w_off=reject(bounded) w_cp=reject(bounded) w_lim=reject(plan)
+inf/no_fetch => fetch=None bound=Unbounded(finite) w_off=reject(bounded) w_cp=reject(bounded)
+inf/limit_5 => fetch=Some(5) bound=Bounded w_off=reject(bounded) w_cp=reject(bounded)
+inf/fetch_0 => fetch=Some(0) bound=Bounded w_off=reject(bounded) w_cp=reject(bounded)
+unb/coord_off_to_on => fetch=None src=Unbounded(infinite) dec=Unbounded(infinite)
+unb/unb_on_to_off => fetch=None src=Unbounded(infinite) dec=Unbounded(infinite)
+unb/unb_off_to_on => fetch=None src=Unbounded(infinite) dec=Unbounded(infinite)
+unb/unb_fetch_0 => fetch=Some(0) src=Bounded dec=Bounded"
+    );
     Ok(())
 }
