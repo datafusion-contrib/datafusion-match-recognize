@@ -47,6 +47,9 @@ fn test_program(
         cycle_positions: vec![u64::MAX; compiled.nfa().state_count()].into(),
         cycles: Box::new([]),
         optimistic_history,
+        exact_capacity: false,
+        greedy_prefix_mask: 0,
+        direct_open_head_exit_mask: 0,
         capacity: LaneCapacity {
             live_lanes: 4,
             path_runs_per_lane: runs,

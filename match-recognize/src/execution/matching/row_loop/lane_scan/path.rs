@@ -319,6 +319,9 @@ pub(crate) mod tests {
             cycle_positions: layout.cycle_positions.into(),
             cycles: layout.cycle_words.into(),
             optimistic_history: false,
+            exact_capacity: true,
+            greedy_prefix_mask: 0,
+            direct_open_head_exit_mask: 0,
             // Cursor tests do not allocate a scan slab.
             capacity: LaneCapacity {
                 live_lanes: 0,

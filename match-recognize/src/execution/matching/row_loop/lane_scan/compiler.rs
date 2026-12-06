@@ -47,6 +47,7 @@ pub(crate) struct LaneSessionFacts {
     state_complete: bool,
     pub(in crate::execution::matching::row_loop) can_retire_ordered_siblings: bool,
     pub(in crate::execution::matching::row_loop) allow_direct_linear: bool,
+    pub(in crate::execution::matching::row_loop) greedy_prefix_mask: u64,
     has_lookahead_defines: bool,
 }
 
@@ -67,6 +68,7 @@ impl LaneSessionFacts {
                 && !has_labeled_position_tracking,
             can_retire_ordered_siblings: false,
             allow_direct_linear: true,
+            greedy_prefix_mask: 0,
             has_lookahead_defines,
         }
     }
@@ -79,6 +81,7 @@ impl LaneSessionFacts {
             tier: VmTier::Compact,
             can_retire_ordered_siblings: false,
             allow_direct_linear: true,
+            greedy_prefix_mask: 0,
             state_complete: true,
             has_lookahead_defines: false,
         }
@@ -226,6 +229,7 @@ pub(crate) fn try_compile(
         facts,
         None,
         boundary_anchors,
+        &SymbolRelationships::default(),
     )
 }
 
@@ -238,6 +242,7 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
     facts: LaneSessionFacts,
     navigation_layout: Option<&NavigationLayout>,
     boundary_anchors: LaneBoundaryAnchors,
+    relationships: &SymbolRelationships,
 ) -> Result<LaneCompileOutcome> {
     let packed_navigation_layout = navigation_layout
         .filter(|layout| layout.has_navigation())
@@ -355,6 +360,11 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
     {
         return Ok(Err(LaneRejection::Capacity));
     }
+    let exact_capacity = !optimistic_history
+        && (!graph.can_fork
+            || (facts.register_words == 0
+                && navigation_words == 0
+                && live_lanes >= graph.static_live_lanes));
     let capacity = LaneCapacity {
         live_lanes,
         path_runs_per_lane: graph.path_runs_per_lane,
@@ -424,6 +434,9 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         cycles: graph.cycle_words.into_boxed_slice(),
         capacity,
         optimistic_history,
+        exact_capacity,
+        greedy_prefix_mask: facts.greedy_prefix_mask,
+        direct_open_head_exit_mask: 0,
 
         initial_registers: facts.initial_registers,
         register_words: facts.register_words,
@@ -443,7 +456,88 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         source_relative_limit_bytes,
         Some(&symbol_payload_work),
     )?;
+    lane.direct_open_head_exit_mask =
+        compute_direct_open_head_exit_mask(&lane, compiled, relationships);
     Ok(Ok(Arc::new(lane)))
+}
+
+/// Bitmask of terminal accepting symbols for disjoint static `P{m,} T`-shape
+/// programs where the direct loop can resolve completed in-batch matches on an
+/// open head and hand off any unfinished tail at the last terminating symbol.
+fn compute_direct_open_head_exit_mask(
+    lane: &LaneScanProgram,
+    compiled: &CompiledAutomaton,
+    relationships: &SymbolRelationships,
+) -> u64 {
+    if !lane.supports_direct_loop()
+        || !lane.exact_capacity
+        || lane.payload_symbols != 0
+        || lane.requires_partition_start()
+        || lane.requires_partition_end()
+        || lane.greedy_prefix_mask == 0
+        || lane.capacity.live_lanes != 1
+        || compiled.min_match_rows() == 0
+        || compiled.num_symbols() > u64::BITS as usize
+    {
+        return 0;
+    }
+    let mut disjoint = [0u64; 64];
+    let sym_idx = |name: &str| -> Option<usize> {
+        compiled
+            .symbols_iter()
+            .find(|(_, s)| s.eq_ignore_ascii_case(name))
+            .map(|(id, _)| id.index())
+            .filter(|&i| i < u64::BITS as usize)
+    };
+    for (left, right) in &relationships.disjoint {
+        if let (Some(a), Some(b)) = (sym_idx(left), sym_idx(right)) {
+            disjoint[a] |= 1u64 << b;
+            disjoint[b] |= 1u64 << a;
+        }
+    }
+    let mut exit_mask = 0u64;
+    let mut cont_mask = 0u64;
+    for meta in &lane.state_meta {
+        let len = usize::from(meta.len);
+        if len >= COARSE_WORK_BATCH_SIZE {
+            return 0;
+        }
+        let edges = &lane.direct_edges[meta.start as usize..meta.start as usize + len];
+        for (i, edge) in edges.iter().enumerate() {
+            if edge.flags & DirectEdge::AFTER_ACCEPT != 0 {
+                return 0;
+            }
+            let bit = 1u64 << edge.symbol;
+            let accepting = edge.flags & DirectEdge::ACCEPTING != 0;
+            let continuing = edge.flags & DirectEdge::CONTINUING != 0;
+            if accepting {
+                if continuing {
+                    return 0;
+                }
+                exit_mask |= bit;
+            }
+            if continuing {
+                cont_mask |= bit;
+            }
+            for other in &edges[i + 1..] {
+                if disjoint[usize::from(edge.symbol)] & (1u64 << other.symbol) == 0 {
+                    return 0;
+                }
+            }
+        }
+    }
+    if exit_mask == 0 || cont_mask == 0 {
+        return 0;
+    }
+    let mut rem = exit_mask;
+    while rem != 0 {
+        let sym = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        if cont_mask & !disjoint[sym] != 0 {
+            return 0;
+        }
+    }
+    exit_mask
 }
 
 impl LaneScanProgram {

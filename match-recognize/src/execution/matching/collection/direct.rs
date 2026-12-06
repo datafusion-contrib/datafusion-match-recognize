@@ -96,6 +96,10 @@ struct DirectSpan {
     final_flush: bool,
     max_next_offset: usize,
     yield_mid_as_handoff: bool,
+    /// Non-zero on open replay-free heads for disjoint static `P{m,} T`-shape
+    /// programs: Direct runs only through the last row matching this mask and
+    /// hands off any unfinished tail to `LaneRunner` without double-scanning.
+    open_direct_exit_mask: u64,
 }
 
 impl DirectSpan {
@@ -370,6 +374,7 @@ impl<'a> ClosedDirectDriver<'a> {
                 final_flush: true,
                 max_next_offset: 0,
                 yield_mid_as_handoff: false,
+                open_direct_exit_mask: 0,
             },
             match_number,
             accumulator,
@@ -595,6 +600,12 @@ impl MatchAwareCandidates<'_, '_> {
         }
         let mut match_number = self.scan_ctx.partition.next_match_number;
         let mut work = 0usize;
+        let open_direct_exit_mask =
+            if !self.setup.final_flush && self.replay_free_pruning_active() {
+                driver.program.direct_open_head_exit_mask
+            } else {
+                0
+            };
         let span = DirectSpan {
             partition_start: self.scan_ctx.partition.absolute_partition_start,
             start_row: self.row_idx,
@@ -603,6 +614,7 @@ impl MatchAwareCandidates<'_, '_> {
             final_flush: self.setup.final_flush,
             max_next_offset: self.out.max_next_offset().as_usize(),
             yield_mid_as_handoff: true,
+            open_direct_exit_mask,
         };
         let resources = self.scan_ctx.resources_mut();
         if let Some((program, cursor)) = resources.direct_suffix.take()

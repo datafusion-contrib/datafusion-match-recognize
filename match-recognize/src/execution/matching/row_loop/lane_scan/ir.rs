@@ -31,6 +31,19 @@ pub(crate) struct LaneScanProgram {
     pub(crate) capacity: LaneCapacity,
     /// A soft capacity miss restarts the unpublished candidate through General.
     pub(crate) optimistic_history: bool,
+    /// True when Lane cannot hit a capacity miss requiring a General restart at
+    /// `candidate_start` (`!optimistic_history` and full static lane capacity).
+    pub(crate) exact_capacity: bool,
+    /// Non-zero bitmask of 1-row leading symbol(s) `P` for greedy-prefix
+    /// patterns (`P{m,} T`, `m >= 1`, greedy or redundant-possessive unbounded
+    /// prefix, no anchors), enabling local and post-accept replay-floor
+    /// advancement. Runtime still gates activation on `is_purely_static_skippable()`.
+    pub(crate) greedy_prefix_mask: u64,
+    /// Non-zero bitmask of terminal accepting symbols for disjoint static
+    /// `P{m,} T`-shape programs where `DirectLinear` can safely resolve all
+    /// completed in-batch matches on an open head and hand off any unfinished
+    /// tail at the last terminating symbol.
+    pub(crate) direct_open_head_exit_mask: u64,
     pub(super) initial_registers: [u64; MAX_REGISTERS],
     pub(super) register_words: usize,
     pub(super) navigation_layout: Option<Arc<PackedNavigationLayout>>,
