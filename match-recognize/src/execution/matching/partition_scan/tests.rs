@@ -2704,3 +2704,270 @@ fn single_batch_complete_partition_precheck_skips_match_free_and_preserves_multi
 
     Ok(())
 }
+
+struct OpenKeyFixture {
+    schema: SchemaRef,
+    compiled: Arc<CompiledAutomaton>,
+    output: Arc<ExecutableOutputPlan>,
+    matcher: PatternMatcher,
+    metrics: PatternMetrics,
+    batch: RecordBatch,
+    keys: Vec<ArrayRef>,
+}
+
+enum OpenKeyStop {
+    Complete(usize),
+    PlanYield,
+    CopyYield(usize),
+    MidValue(usize),
+}
+
+impl OpenKeyFixture {
+    fn new(keys: Vec<ArrayRef>, with_key_col: bool) -> Result<Self> {
+        use crate::core::vm::RegisterLayout;
+        use crate::execution::matching::{
+            ExecutableMatchProgram, ResolvedAfterMatchSkip, test_executable_input,
+            test_symbol_programs_with_vm_for_automaton,
+        };
+        use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+
+        let mut fields = vec![Field::new("id", DataType::UInt32, false)];
+        let mut cols: Vec<ArrayRef> = vec![Arc::new(UInt32Array::from(vec![0u32, 1]))];
+        if with_key_col {
+            fields.push(Field::new("k", keys[0].data_type().clone(), false));
+            cols.push(Arc::clone(&keys[0]));
+        }
+        for (n, v) in [("__mr_symbol_a", true), ("__mr_symbol_b", false)] {
+            fields.push(Field::new(n, DataType::Boolean, false));
+            cols.push(Arc::new(BooleanArray::from(vec![v, v])));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), cols)?;
+        let pat = NormalizedPattern::Ast(Pattern::Concat(vec![
+            Pattern::Repetition(
+                Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+                RepetitionQuantifier::OneOrMore,
+            ),
+            Pattern::Symbol(Symbol::Named("B".into())),
+        ]));
+        let compiled =
+            Arc::new(CompiledAutomaton::compile(&pat, &["A".into(), "B".into()])?);
+        let output = ExecutableOutputPlan::try_rows(
+            &schema,
+            MatchRecognizeOutputSpec::new(vec![0], vec![], vec![]),
+            Arc::from([]),
+            RowsPerMatch::OneRow,
+            &compiled,
+        )?;
+        let mut input = test_executable_input(
+            Arc::clone(&schema),
+            pat,
+            Arc::clone(&compiled),
+            vec![],
+            ResolvedAfterMatchSkip::PastLastRow,
+        );
+        input.symbols.symbol_programs = test_symbol_programs_with_vm_for_automaton(
+            &compiled,
+            &[],
+            &[],
+            vec![vec![], vec![]],
+            RegisterLayout::empty_compact(0),
+        );
+        input.output = Arc::clone(&output);
+        let program = ExecutableMatchProgram::try_new(input)?;
+        let matcher =
+            PatternMatcher::from_executable(&program, &MatchRecognizeConfig::default())
+                .with_replay_free_pruning(true);
+        let metrics = PatternMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+        Ok(Self {
+            schema,
+            compiled,
+            output,
+            matcher,
+            metrics,
+            batch,
+            keys,
+        })
+    }
+
+    fn run_line(&mut self, lbl: &str, cap: usize, stop: OpenKeyStop) -> Result<String> {
+        use crate::config::YieldPolicy;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
+        let state = Arc::new(MemoryConsumer::new("open-key").register(&pool));
+        let head = MemoryConsumer::new("head").register(&pool);
+        let mut scan = PartitionScan::try_new(
+            Arc::clone(&self.output),
+            1024,
+            YieldPolicy::from_test_budget(1),
+            Arc::clone(&self.compiled),
+            1,
+            true,
+            None,
+            ExecutionPartitionId::new(0),
+            Arc::clone(&state),
+        )?;
+        scan.enable_replay_free_pruning();
+        let col =
+            BatchCollection::try_new(vec![self.batch.clone()], Arc::clone(&self.schema))?;
+        let parts = scan.prepare_partitions(
+            &head,
+            std::slice::from_ref(&(0..2)),
+            &self.keys,
+            PhysicalHeadEnd::OpenTail,
+            &col,
+            &self.matcher,
+        )?;
+        let mut pending = PendingOutput::default();
+        let mut bound = BoundHead {
+            stop_on_output: false,
+            scan: &mut scan,
+            partitions: parts,
+            collection: &col,
+            origin: 0,
+        };
+        let (mut plan_y, mut copy_y, mut mid, mut stopped, mut live_ok) =
+            (0, 0, false, false, false);
+        while bound.advance(ComputeRuntime {
+            pattern_matcher: &mut self.matcher,
+            history_buffer: None,
+            metrics: &self.metrics,
+            pending_output: &mut pending,
+        })? == ComputeStep::Yield
+        {
+            if let Some(p) = bound.partitions.pending_open_key.as_ref() {
+                if p.compaction.is_copying() {
+                    copy_y += 1;
+                    mid |= p.compaction.is_mid_value();
+                } else {
+                    plan_y += 1;
+                }
+                let hit = match stop {
+                    OpenKeyStop::Complete(_) => false,
+                    OpenKeyStop::PlanYield => {
+                        assert!(!p.compaction.is_copying());
+                        live_ok = pool.reserved() > 0;
+                        true
+                    }
+                    OpenKeyStop::CopyYield(n) if copy_y >= n => {
+                        live_ok = pool.reserved() > 0;
+                        true
+                    }
+                    OpenKeyStop::MidValue(min) if p.compaction.is_mid_value() => {
+                        live_ok = pool.reserved() >= min;
+                        true
+                    }
+                    _ => false,
+                };
+                if hit {
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        let summary = if stopped {
+            drop(bound);
+            drop((col, head, scan, state));
+            format!(
+                "{lbl} => stopped=true live_ok={live_ok} post_drop={}",
+                pool.reserved()
+            )
+        } else {
+            let OpenKeyStop::Complete(min_copy) = stop else {
+                unreachable!()
+            };
+            assert!(bound.partitions.pending_open_key.is_none());
+            drop(bound);
+            drop((col, head));
+            let key = scan.open_tail_key()?.expect("compacted open key");
+            let eq = self
+                .keys
+                .iter()
+                .enumerate()
+                .all(|(i, e)| key.column(i).as_ref() == e.slice(0, 1).as_ref());
+            let (live, ret) = (pool.reserved() > 0, scan.min_retained_input_row(0)?);
+            drop((key, scan, state));
+            format!(
+                "{lbl} => plan_y>=5={} copy_y>={min_copy}={} mid={mid} eq={eq} live={live} ret={ret:?} post_drop={}",
+                plan_y >= 5,
+                copy_y >= min_copy,
+                pool.reserved()
+            )
+        };
+        Ok(summary)
+    }
+}
+
+#[test]
+fn open_key_compaction_lifecycle_and_decoupled_frontiers() -> Result<()> {
+    use crate::core::{AbsoluteRow, PhysicalRowCount};
+    use crate::execution::matching::row_loop::continuation::ScanFrontiers;
+    use datafusion::arrow::array::StringViewArray;
+
+    let mut tr = Vec::new();
+
+    // 1. Wide multi-column Utf8View open key: Plan->Fill yields + mid-plan/mid-copy drops.
+    let wide_cols: Vec<ArrayRef> = (0..COARSE_WORK_BATCH_SIZE * 3 + 3)
+        .map(|i| {
+            let v = format!("non-inline-open-key-col-{i:06}");
+            Arc::new(StringViewArray::from(vec![v.as_str(), v.as_str()])) as ArrayRef
+        })
+        .collect();
+    let mut w = OpenKeyFixture::new(wide_cols, false)?;
+    tr.push(w.run_line("wide_cols/complete", 4 << 20, OpenKeyStop::Complete(5))?);
+    tr.push(w.run_line("wide_cols/drop_plan", 4 << 20, OpenKeyStop::PlanYield)?);
+    tr.push(w.run_line("wide_cols/drop_copy", 4 << 20, OpenKeyStop::CopyYield(3))?);
+
+    // 2. Wide 2 MiB single-column key: 64 KiB chunked copy + mid-value drop.
+    let big = "W".repeat(2 << 20);
+    let view: ArrayRef =
+        Arc::new(StringViewArray::from(vec![big.as_str(), big.as_str()]));
+    let mut fix = OpenKeyFixture::new(vec![view], true)?;
+    let min_y = ((2usize << 20) / (64 * 1024)) - 1;
+    tr.push(fix.run_line(
+        "utf8view_2mib/complete",
+        16 << 20,
+        OpenKeyStop::Complete(min_y),
+    )?);
+    tr.push(fix.run_line(
+        "utf8view_2mib/drop_mid",
+        16 << 20,
+        OpenKeyStop::MidValue(2 << 20),
+    )?);
+
+    // 3. Decoupled ScanFrontiers: initial install clamp, advanced floor, and legacy lookbehind.
+    let r = AbsoluteRow::new;
+    for (lbl, u, rep, ret, lb) in [
+        ("frontiers/initial_clamp", 20, 25, Some(25), 0),
+        ("frontiers/decoupled_floor", 120, 120, Some(120), 3),
+        ("frontiers/no_floor", 120, 120, None, 2),
+    ] {
+        let f = ScanFrontiers::try_new_with_replay_floor(
+            r(10),
+            r(20),
+            r(u),
+            r(rep),
+            ret.map(r),
+            PhysicalRowCount::new(lb),
+        )?;
+        tr.push(format!(
+            "{lbl} => replay={} retained={}",
+            f.replay_start_abs().as_u64(),
+            f.min_retained_input_abs().as_u64()
+        ));
+    }
+
+    assert_eq!(
+        tr.join("\n"),
+        "\
+wide_cols/complete => plan_y>=5=true copy_y>=5=true mid=false eq=true live=true ret=Some(1) post_drop=0
+wide_cols/drop_plan => stopped=true live_ok=true post_drop=0
+wide_cols/drop_copy => stopped=true live_ok=true post_drop=0
+utf8view_2mib/complete => plan_y>=5=false copy_y>=31=true mid=true eq=true live=true ret=Some(1) post_drop=0
+utf8view_2mib/drop_mid => stopped=true live_ok=true post_drop=0
+frontiers/initial_clamp => replay=25 retained=20
+frontiers/decoupled_floor => replay=120 retained=117
+frontiers/no_floor => replay=120 retained=18"
+    );
+    Ok(())
+}

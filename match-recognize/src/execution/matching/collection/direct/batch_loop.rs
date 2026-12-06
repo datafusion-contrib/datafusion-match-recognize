@@ -214,6 +214,67 @@ impl ClosedDirectDriver<'_> {
         let can_retire = variant.can_retire_ordered_siblings || suffix_reuse.is_some();
         let symbol_programs = variant.symbol_programs();
         let mut start_limit = span.end_row.min(batch_span_end);
+        let mut open_tail_handoff = false;
+        if !is_eof && span.open_direct_exit_mask != 0 {
+            let local_start = *row_idx - batch_origin;
+            let local_end = batch_span_end - batch_origin;
+            let mut probe = local_end;
+            let mut last_exit = None;
+            while probe > local_start {
+                let chunk_len =
+                    (probe - local_start).min(quantum.saturating_sub(*work).max(1));
+                let chunk_start = probe - chunk_len;
+                if let Some(words) = packed {
+                    for i in (chunk_start..probe).rev() {
+                        *work += 1;
+                        if words[i] & span.open_direct_exit_mask != 0 {
+                            last_exit = Some(i);
+                            break;
+                        }
+                    }
+                } else {
+                    for i in (chunk_start..probe).rev() {
+                        *work += 1;
+                        if row_masks(i, None, bool_slice, eager_bitmap).eligible
+                            & span.open_direct_exit_mask
+                            != 0
+                        {
+                            last_exit = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if last_exit.is_some() {
+                    break;
+                }
+                probe = chunk_start;
+                if *work >= quantum {
+                    governor.record_completed(std::mem::take(work), || {
+                        matcher.is_aborted()
+                    })?;
+                    if probe > local_start && governor.take_yield_if_due_hot(yield_policy)
+                    {
+                        return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
+                            *row_idx,
+                        )));
+                    }
+                }
+            }
+            match last_exit {
+                Some(i) => {
+                    let exit_end = batch_origin + i + 1;
+                    if exit_end < start_limit {
+                        start_limit = exit_end;
+                        open_tail_handoff = true;
+                    }
+                }
+                None => {
+                    return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
+                        *row_idx,
+                    )));
+                }
+            }
+        }
         if let Some(words) = packed
             && self.cursor.suffix_run.is_none()
             && is_eof
@@ -580,7 +641,8 @@ impl ClosedDirectDriver<'_> {
                                     ));
                                 }
                                 StaticProbe::NoMatch(r) | StaticProbe::Boundary(r) => {
-                                    if matcher.program.can_skip_candidate_evaluation()
+                                    if !start_anchored
+                                        && matcher.program.can_skip_candidate_evaluation()
                                         && lane_scan::start_search::graph_work_threshold(
                                             program,
                                         )
@@ -727,7 +789,8 @@ impl ClosedDirectDriver<'_> {
                         }
                         // Share expensive static failures in the retained candidate
                         // driver, whose search survives work-budget suspension.
-                        if program.payload_symbols == 0
+                        if !start_anchored
+                            && program.payload_symbols == 0
                             && matcher.program.can_skip_candidate_evaluation()
                             && self.cursor.has_no_winner()
                             && lane_scan::start_search::graph_work_threshold(program)
@@ -814,6 +877,11 @@ impl ClosedDirectDriver<'_> {
             {
                 return Ok(BatchOutcome::Done(ClosedSegmentOutcome::Yield(*row_idx)));
             }
+        }
+        if open_tail_handoff && *row_idx < span.end_row {
+            return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
+                *row_idx,
+            )));
         }
         Ok(if is_eof {
             BatchOutcome::Done(ClosedSegmentOutcome::Complete(*row_idx))

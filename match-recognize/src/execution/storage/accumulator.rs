@@ -158,6 +158,7 @@ enum OutputFinalizerRuntime {
 pub struct MatchAccumulator {
     encoder: MatchRowsEncoder,
     supports_compact_selected: bool,
+    zero_history_count_output: bool,
     row_presence: RowPresence,
     output: OutputBatchBuilder,
     finalizer: OutputFinalizerRuntime,
@@ -319,9 +320,23 @@ impl MatchAccumulator {
             }
         };
         let supports_compact_selected = encoder.supports_compact_output();
+        let zero_history_count_output = supports_compact_selected
+            && !output.needs_input_gather()
+            && !output.needs_compact_classifier()
+            && encoder.max_next_offset().is_zero()
+            && matches!(
+                &finalizer,
+                OutputFinalizerRuntime::DirectCounts {
+                    summaries,
+                    has_reductions: false,
+                    needs_edge_finalization: false,
+                    ..
+                } if summaries.iter().all(|s| s.edge().is_none())
+            );
         Ok(Self {
             encoder,
             supports_compact_selected,
+            zero_history_count_output,
             row_presence,
             output,
             finalizer,
@@ -872,6 +887,13 @@ impl MatchAccumulator {
         let m = self.matches_emitted;
         self.matches_emitted = 0;
         m
+    }
+
+    /// True when `ONE ROW PER MATCH` count/metadata summaries emit with no
+    /// input columns, no edges, and no `HistoryBuffer`/`FlushSource` reads.
+    #[inline]
+    pub(crate) const fn supports_zero_history_count_output(&self) -> bool {
+        self.zero_history_count_output
     }
 
     /// Returns the minimum absolute row index currently buffered in the accumulator.

@@ -65,13 +65,37 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             .take_yield_if_due_hot(self.yield_policy)
     }
 
+    pub(super) fn replay_free_pruning_active(&self) -> bool {
+        if !self.matcher.program.config().replay_free_pruning {
+            return false;
+        }
+        let variant = self.variant();
+        variant.automaton().min_match_rows() > 0
+            && variant
+                .lane_scan_program()
+                .is_some_and(|program| program.exact_capacity)
+    }
+
     fn promote_local_lane(&mut self) -> Result<()> {
-        self.scan_ctx.promote_local_lane_continuation(
+        let replay_free_pruning = self.replay_free_pruning_active();
+        if self.scan_ctx.promote_local_lane_continuation(
             absolute_row_from_usize(self.setup.provider_origin, "lane provider origin")?,
             absolute_row_from_usize(self.read_end_row, "lane provider end")?,
             self.matcher.program.config().max_prev_offset,
             self.setup.final_flush,
-        )
+            replay_free_pruning,
+        )? {
+            self.metrics.replay_floor_advances.add(1);
+        }
+        Ok(())
+    }
+
+    fn checkpoint_live_continuation(&mut self) -> Result<()> {
+        let replay_free_pruning = self.replay_free_pruning_active();
+        if self.scan_ctx.checkpoint_continuation(replay_free_pruning)? {
+            self.metrics.replay_floor_advances.add(1);
+        }
+        Ok(())
     }
 
     /// Terminate candidate ownership without replacing the primary error.
@@ -94,21 +118,36 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
     pub(super) fn finish_candidate_and_advance(&mut self, next_row: usize) -> Result<()> {
         // Share failed starts inside the candidate window, while allowing their
         // continuations to read the Halo or anchor-trimmed tail.
+        let scan_end = self
+            .setup
+            .provider_origin
+            .saturating_add(self.scan_ctx.scan_state.current_row);
+        let static_failure_handoff = matches!(
+            self.skip_direct,
+            SkipDirect::StaticFailure(row) if row == self.row_idx
+        );
+        // Seed `StaticStartSearch` from `next_row` (never a hardcoded
+        // `self.row_idx + 1` that would undo a replay-floor jump), and skip
+        // creating a search when the safe next-start floor already reached or
+        // passed the scanned extent or a mandatory `^` ends further starts.
         if next_row < self.end_row
             && self.scan_ctx.static_start_search.is_none()
             && self.min_match_rows > 0
             && self.matcher.program.can_skip_candidate_evaluation()
+            && !self
+                .variant()
+                .automaton()
+                .has_mandatory_start_anchor_prefix()
             && let Some(program) = self.variant().lane_scan_program()
             && program.payload_symbols == 0
             && let Some(threshold) = graph_work_threshold(program)
-            && (matches!(self.skip_direct, SkipDirect::StaticFailure(row) if row == self.row_idx)
-                || (self.setup.provider_origin + self.scan_ctx.scan_state.current_row)
-                    .saturating_sub(self.row_idx)
-                    >= threshold)
+            && (static_failure_handoff
+                || (next_row < scan_end
+                    && scan_end.saturating_sub(self.row_idx) >= threshold))
         {
             self.scan_ctx.static_start_search = StaticStartSearch::try_new(
                 self.variant(),
-                self.row_idx + 1,
+                next_row,
                 self.end_row,
                 self.read_end_row,
                 self.setup.final_flush,
@@ -264,8 +303,17 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
     pub(super) fn drive_window(&mut self) -> Result<ComputeStep> {
         let variant = self.variant();
         let lane_program = variant.enabled_lane_scan_program(self.matcher);
+        // Keep closed heads and non-replay-free heads on `DirectLinear`. On open
+        // replay-free heads, also keep disjoint static `P{m,} T`-shape programs
+        // on `DirectLinear` so completed in-batch matches stay on the fast loop
+        // while unfinished tails hand off cleanly to `LaneRunner`.
         let supports_direct = lane_program.is_some_and(|program| {
-            program.supports_direct_loop() && !program.requires_partition_end()
+            program.supports_direct_loop()
+                && !program.requires_partition_end()
+                && (self.setup.final_flush
+                    || !self.replay_free_pruning_active()
+                    || (program.direct_open_head_exit_mask != 0
+                        && self.matcher.program.is_purely_static_skippable()))
         });
         self.inline_only &= !self.matcher.program.config().compact_paths_disabled
             && self.min_match_rows != 0
@@ -464,19 +512,26 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         let local_lane = self.scan_ctx.lane_candidate_is_live()
             && !self.scan_ctx.has_live_continuation();
         if local_lane && !self.scan_ctx.selection_is_open() {
-            match self
-                .scan_ctx
-                .lane_scan_state()
-                .and_then(|state| state.incumbent())
-            {
+            let lane_state = self.scan_ctx.lane_scan_state();
+            match lane_state.and_then(|state| state.incumbent()) {
                 None => {
-                    return Ok(Step::Failed(self.row_idx.checked_add(1).ok_or_else(
-                        || {
-                            DataFusionError::ResourcesExhausted(
-                                "MATCH_RECOGNIZE candidate start exceeds usize".into(),
-                            )
-                        },
-                    )?));
+                    let min_next = self.row_idx.checked_add(1).ok_or_else(|| {
+                        DataFusionError::ResourcesExhausted(
+                            "MATCH_RECOGNIZE candidate start exceeds usize".into(),
+                        )
+                    })?;
+                    let next = match lane_state.and_then(|state| state.replay_floor()) {
+                        Some(floor) => {
+                            let floor =
+                                absolute_row_to_usize(floor, "lane replay floor")?;
+                            if floor > min_next {
+                                self.metrics.replay_floor_advances.add(1);
+                            }
+                            floor.max(min_next)
+                        }
+                        None => min_next,
+                    };
+                    return Ok(Step::Failed(next));
                 }
                 Some(candidate) if self.out.max_next_offset().is_zero() => {
                     return Ok(Step::Selected(ScanWinner::Lane(candidate)));
@@ -487,7 +542,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         if local_lane {
             self.promote_local_lane()?;
         } else {
-            self.scan_ctx.checkpoint_continuation()?;
+            self.checkpoint_live_continuation()?;
         }
         self.resolve_completed_candidate()
     }
@@ -572,6 +627,19 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         true
     }
 
+    fn can_seed_short_open_tail_into_lane(&self) -> bool {
+        !self.setup.final_flush
+            && self.replay_free_pruning_active()
+            && !self.matcher.program.config().replay_free_advance_disabled
+            && self.row_idx < self.end_row
+            && self.row_idx < self.read_end_row
+            && !self.scan_ctx.partition.lane_disabled
+            && self
+                .variant()
+                .enabled_lane_scan_program(self.matcher)
+                .is_some_and(|p| !p.requires_partition_end())
+    }
+
     fn stop_if_insufficient_remaining_rows(&mut self) -> bool {
         let min_rows = self.min_match_rows;
         if min_rows == 0 || self.read_end_row.saturating_sub(self.row_idx) >= min_rows {
@@ -579,6 +647,12 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         }
 
         if self.has_active_start() {
+            return false;
+        }
+
+        // Seed an eligible short open tail into LaneRunner so its replay floor
+        // advances past the head instead of parking these rows for replay.
+        if self.can_seed_short_open_tail_into_lane() {
             return false;
         }
 
@@ -852,7 +926,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         {
             self.promote_local_lane()?;
         } else if self.scan_ctx.has_live_continuation() {
-            self.scan_ctx.checkpoint_continuation()?;
+            self.checkpoint_live_continuation()?;
         } else {
             let row = checked_provider_row(
                 self.row_idx,
@@ -896,6 +970,31 @@ mod tests {
         )
     }
 
+    fn ab_batch(
+        a: Vec<bool>,
+        b: Vec<bool>,
+    ) -> Result<datafusion::arrow::record_batch::RecordBatch> {
+        use datafusion::arrow::array::{
+            ArrayRef, BooleanArray, UInt32Array, UInt64Array,
+        };
+        use datafusion::arrow::record_batch::RecordBatch;
+        let rows = a.len();
+        let packed = UInt64Array::from_iter_values(
+            a.iter()
+                .zip(&b)
+                .map(|(&a, &b)| (u64::from(a) << 1) | (u64::from(b) << 2)),
+        );
+        Ok(RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(UInt32Array::from_iter_values(0..rows as u32)) as ArrayRef,
+            ),
+            ("__mr_symbol_a", Arc::new(BooleanArray::from(a)) as ArrayRef),
+            ("__mr_symbol_b", Arc::new(BooleanArray::from(b)) as ArrayRef),
+            ("packed", Arc::new(packed) as ArrayRef),
+        ])?)
+    }
+
     fn ab_pattern_fixture(
         a: Vec<bool>,
         b: Vec<bool>,
@@ -907,25 +1006,8 @@ mod tests {
             CollectionTestDriver, test_output_program,
             test_symbol_programs_with_vm_for_automaton,
         };
-        use datafusion::arrow::array::{
-            ArrayRef, BooleanArray, UInt32Array, UInt64Array,
-        };
-        use datafusion::arrow::record_batch::RecordBatch;
         let rows = a.len();
-        let packed = UInt64Array::from_iter_values(
-            a.iter()
-                .zip(&b)
-                .map(|(&a, &b)| (u64::from(a) << 1) | (u64::from(b) << 2)),
-        );
-        let batch = RecordBatch::try_from_iter([
-            (
-                "id",
-                Arc::new(UInt32Array::from_iter_values(0..rows as u32)) as ArrayRef,
-            ),
-            ("__mr_symbol_a", Arc::new(BooleanArray::from(a)) as ArrayRef),
-            ("__mr_symbol_b", Arc::new(BooleanArray::from(b)) as ArrayRef),
-            ("packed", Arc::new(packed) as ArrayRef),
-        ])?;
+        let batch = ab_batch(a, b)?;
         let pattern = NormalizedPattern::Ast(pattern);
         let compiled = Arc::new(crate::nfa::CompiledAutomaton::compile(
             &pattern,
@@ -1288,83 +1370,94 @@ mod tests {
     fn anchor_trimmed_failed_run_shares_starts_with_linear_work() -> Result<()> {
         // B occurs after a hole, so the long A+ prefix cannot reach it. A later
         // short A B is the only match. The last B trims eligible starts.
-        for rows in [2048, 8192] {
-            let mut a = vec![true; rows];
-            a[rows - 4] = false;
-            a[rows - 2..].fill(false);
-            let mut b = vec![false; rows];
-            b[rows - 2] = true;
-            let mut driver = ab_fixture(a, b)?;
-            let plan = PackedAnchors {
-                column: 3,
-                clauses: driver
-                    .matcher
-                    .program
-                    .base_variant()
-                    .automaton()
-                    .required_anchors()
-                    .iter()
-                    .map(|c| crate::nfa::RequiredAnchor {
-                        mask: c.mask << 1,
-                        ..*c
-                    })
-                    .collect(),
-                start_mask: 2,
-                bounded_jump: false,
-            };
-            driver.matcher.program.packed_anchors = Some(Arc::new(plan));
-            let mut searched = false;
-            let mut completed = false;
-            for _ in 0..rows * 32 {
-                let step = driver.step(YieldPolicy::from_test_budget(7), None)?;
-                let scan = candidates(&mut driver);
-                if let Some(mut search) = scan.scan_ctx.static_start_search.take() {
-                    // The search must be bound to the cutoff's smaller start
-                    // window, not the restored outer end_row.
-                    let error = search
-                        .advance(
-                            &scan.setup.provider,
-                            0,
-                            rows,
-                            None,
-                            &mut scan.scan_ctx.scan_state.governor,
-                            YieldPolicy::Disabled,
-                            || false,
-                        )
-                        .unwrap_err();
-                    assert!(
-                        error
-                            .to_string()
-                            .contains("input window changed across suspension")
-                    );
-                    scan.scan_ctx.static_start_search = Some(search);
-                    searched = true;
+        // With replay-free advance disabled, StaticStartSearch binds to the
+        // cutoff's smaller start window; with it enabled, GreedyPrefix jumps
+        // past the failed A+ run without allocating StaticStartSearch.
+        for disable_replay_free in [true, false] {
+            for rows in [2048, 8192] {
+                let mut a = vec![true; rows];
+                a[rows - 4] = false;
+                a[rows - 2..].fill(false);
+                let mut b = vec![false; rows];
+                b[rows - 2] = true;
+                let mut driver = ab_fixture(a, b)?;
+                driver.matcher.program.config.replay_free_advance_disabled =
+                    disable_replay_free;
+                let plan = PackedAnchors {
+                    column: 3,
+                    clauses: driver
+                        .matcher
+                        .program
+                        .base_variant()
+                        .automaton()
+                        .required_anchors()
+                        .iter()
+                        .map(|c| crate::nfa::RequiredAnchor {
+                            mask: c.mask << 1,
+                            ..*c
+                        })
+                        .collect(),
+                    start_mask: 2,
+                    bounded_jump: false,
+                };
+                driver.matcher.program.packed_anchors = Some(Arc::new(plan));
+                let mut searched = false;
+                let mut completed = false;
+                for _ in 0..rows * 32 {
+                    let step = driver.step(YieldPolicy::from_test_budget(7), None)?;
+                    let scan = candidates(&mut driver);
+                    if let Some(mut search) = scan.scan_ctx.static_start_search.take() {
+                        // The search must be bound to the cutoff's smaller start
+                        // window, not the restored outer end_row.
+                        let error = search
+                            .advance(
+                                &scan.setup.provider,
+                                0,
+                                rows,
+                                None,
+                                &mut scan.scan_ctx.scan_state.governor,
+                                YieldPolicy::Disabled,
+                                || false,
+                            )
+                            .unwrap_err();
+                        assert!(
+                            error
+                                .to_string()
+                                .contains("input window changed across suspension")
+                        );
+                        scan.scan_ctx.static_start_search = Some(search);
+                        searched = true;
+                    }
+                    if step == ComputeStep::Complete {
+                        completed = true;
+                        break;
+                    }
                 }
-                if step == ComputeStep::Complete {
-                    completed = true;
-                    break;
+                assert!(completed);
+                assert_eq!(searched, disable_replay_free);
+                if !disable_replay_free {
+                    assert!(driver.metrics.replay_floor_advances.value() > 0);
                 }
+                let scan = driver.scratch.as_ref().unwrap();
+                assert_eq!(scan.partition.next_match_number, 2);
+                assert!(
+                    scan.scan_state.governor.progress_epoch_for_observation()
+                        < (rows * 128) as u64,
+                    "failed starts must share the long prefix"
+                );
+                driver.flush_output(rows, true, None)?;
+                let output = driver.concat_output();
+                use datafusion::arrow::array::AsArray;
+                use datafusion::arrow::datatypes::UInt32Type;
+                assert_eq!(
+                    output
+                        .column(0)
+                        .as_primitive::<UInt32Type>()
+                        .values()
+                        .as_ref(),
+                    &[rows as u32 - 3, rows as u32 - 2]
+                );
             }
-            assert!(completed && searched);
-            let scan = driver.scratch.as_ref().unwrap();
-            assert_eq!(scan.partition.next_match_number, 2);
-            assert!(
-                scan.scan_state.governor.progress_epoch_for_observation()
-                    < (rows * 128) as u64,
-                "failed starts must share the long prefix"
-            );
-            driver.flush_output(rows, true, None)?;
-            let output = driver.concat_output();
-            use datafusion::arrow::array::AsArray;
-            use datafusion::arrow::datatypes::UInt32Type;
-            assert_eq!(
-                output
-                    .column(0)
-                    .as_primitive::<UInt32Type>()
-                    .values()
-                    .as_ref(),
-                &[rows as u32 - 3, rows as u32 - 2]
-            );
         }
         Ok(())
     }
@@ -1513,6 +1606,193 @@ mod tests {
             }
             resume_work = Some(work);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_free_open_head_keeps_disjoint_in_batch_matches_on_direct_linear()
+    -> Result<()> {
+        use crate::core::vm::RegisterLayout;
+        use crate::core::{
+            MatchRecognizeOutputSpec, MatchSummaryField, NormalizedPattern, Pattern,
+            RepetitionQuantifier, RowsPerMatch, Symbol,
+        };
+        use crate::execution::matching::{
+            CollectionTestDriver, ExecutableDirectCountSummary, ExecutableOutputPlan,
+            ResolvedAfterMatchSkip, RowOutputHarness,
+            test_symbol_programs_with_vm_for_automaton,
+        };
+        use crate::planning::SymbolRelationships;
+        use datafusion::arrow::datatypes::{DataType, Field};
+
+        let build = |a: Vec<bool>,
+                     b: Vec<bool>,
+                     disjoint: bool|
+         -> Result<CollectionTestDriver> {
+            let batch = ab_batch(a, b)?;
+            let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
+                Pattern::Repetition(
+                    Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+                    RepetitionQuantifier::OneOrMore,
+                ),
+                Pattern::Symbol(Symbol::Named("B".into())),
+            ]));
+            let compiled = Arc::new(crate::nfa::CompiledAutomaton::compile(
+                &pattern,
+                &["A".into(), "B".into()],
+            )?);
+            let spec = MatchRecognizeOutputSpec::new(vec![], vec![], vec![]);
+            let output = ExecutableOutputPlan::try_direct_counts(
+                &batch.schema(),
+                spec.clone(),
+                Arc::from([]),
+                vec![ExecutableDirectCountSummary::new(
+                    MatchSummaryField::new(
+                        0,
+                        Arc::new(Field::new("cnt", DataType::Int64, false)),
+                    ),
+                    None,
+                )],
+                &compiled,
+            )?;
+            let programs = test_symbol_programs_with_vm_for_automaton(
+                &compiled,
+                &[],
+                &[],
+                vec![vec![], vec![]],
+                RegisterLayout::empty_compact(0),
+            );
+            let mut config = crate::config::MatchRecognizeConfig::default();
+            config.diagnostics.disable_pattern_optimizer = true;
+            let matcher_output = Arc::clone(&output);
+            let mut driver = CollectionTestDriver::try_new(
+                batch,
+                pattern,
+                Arc::clone(&compiled),
+                &config,
+                1024,
+                RowOutputHarness::new(spec, Arc::from([]), RowsPerMatch::OneRow),
+                move |input| {
+                    input.symbols.symbol_programs = programs;
+                    if disjoint {
+                        input.symbols.relationships = SymbolRelationships {
+                            disjoint: vec![("A".into(), "B".into())],
+                            implies: vec![],
+                        };
+                    }
+                    input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
+                    input.output = matcher_output;
+                },
+            )?;
+            driver.accumulator =
+                MatchAccumulator::try_new_unbounded(compiled, 1024, output)?;
+            driver.matcher.program.packed_lane_column = Some(3);
+            driver.matcher.program.config.replay_free_pruning = true;
+            driver.matcher.services.metrics = Some(Box::new(driver.metrics.clone()));
+            let slots = driver.matcher.bound_input_slots();
+            let memory = crate::execution::common::memory::new_unbounded_state_memory();
+            while !driver
+                .collection
+                .bind_input_chunk(0, &slots, &memory, &mut |_| Ok(()))?
+            {}
+            Ok(driver)
+        };
+
+        let run_open_head = |driver: &mut CollectionTestDriver| -> Result<()> {
+            driver.scratch.as_mut().unwrap().install_active_variant(
+                ActiveVariant::base(driver.matcher.program.base_variant()),
+            )?;
+            let mut scan = candidates(driver);
+            scan.setup.final_flush = false;
+            scan.setup.total_rows = scan.end_row;
+            scan.min_match_rows = 2;
+            scan.yield_policy = YieldPolicy::Disabled;
+            let (step, _) = scan.run()?;
+            assert_eq!(step, ComputeStep::Complete);
+            Ok(())
+        };
+
+        // 1. Disjoint in-batch matches ending cleanly at batch boundary (B8-shape):
+        //    all 16 four-row matches execute on DirectLinear with zero Lane starts.
+        let a: Vec<bool> = (0..64).map(|i| i % 4 != 3).collect();
+        let b: Vec<bool> = (0..64).map(|i| i % 4 == 3).collect();
+        let mut d_b8 = build(a, b, true)?;
+        assert_ne!(
+            d_b8.matcher
+                .program
+                .base_variant()
+                .lane_scan_program()
+                .unwrap()
+                .direct_open_head_exit_mask,
+            0
+        );
+        run_open_head(&mut d_b8)?;
+        assert_eq!(d_b8.metrics.route_scan_continuous.value(), 16);
+        assert_eq!(d_b8.metrics.candidate_starts.value(), 0);
+        assert!(!d_b8.scratch.as_ref().unwrap().has_live_continuation());
+        assert_eq!(d_b8.scratch.as_ref().unwrap().cursor.row_idx, 64);
+
+        // 2. Disjoint in-batch matches + unfinished trailing A+ (B7a-shape):
+        //    8 matches run on DirectLinear, then the unfinished tail hands off
+        //    once to LaneRunner and retains a live continuation with advanced floor.
+        let a: Vec<bool> = (0..80).map(|i| i >= 64 || i % 8 != 7).collect();
+        let b: Vec<bool> = (0..80).map(|i| i < 64 && i % 8 == 7).collect();
+        let mut d_b7 = build(a, b, true)?;
+        run_open_head(&mut d_b7)?;
+        assert_eq!(d_b7.metrics.route_scan_continuous.value(), 8);
+        assert_eq!(d_b7.metrics.candidate_starts.value(), 1);
+        assert!(d_b7.scratch.as_ref().unwrap().has_live_continuation());
+        assert_eq!(
+            d_b7.scratch.as_ref().unwrap().min_retained_input_row(0)?,
+            80
+        );
+
+        // 3. All-A open head (B1a-shape): skips DirectLinear forward loop and
+        //    hands off immediately to LaneRunner with zero replay.
+        let mut d_b1 = build(vec![true; 64], vec![false; 64], true)?;
+        run_open_head(&mut d_b1)?;
+        assert_eq!(d_b1.metrics.route_scan_continuous.value(), 0);
+        assert_eq!(d_b1.metrics.candidate_starts.value(), 1);
+        assert!(d_b1.scratch.as_ref().unwrap().has_live_continuation());
+        assert!(d_b1.metrics.replay_floor_advances.value() > 0);
+
+        // 4. Non-disjoint / ambiguous A+ B goes straight to LaneRunner on open heads.
+        let a: Vec<bool> = vec![true; 64];
+        let b: Vec<bool> = (0..64).map(|i| i % 4 == 3).collect();
+        let mut d_amb = build(a, b, false)?;
+        assert_eq!(
+            d_amb
+                .matcher
+                .program
+                .base_variant()
+                .lane_scan_program()
+                .unwrap()
+                .direct_open_head_exit_mask,
+            0
+        );
+        run_open_head(&mut d_amb)?;
+        assert_eq!(d_amb.metrics.route_scan_continuous.value(), 0);
+        assert!(d_amb.metrics.candidate_starts.value() > 0);
+
+        // 5. Short 1-row A tail (< min_match_rows = 2) on a disjoint open head
+        //    seeds into LaneRunner and advances min_retained_input_row past batch end.
+        let mut a: Vec<bool> = (0..65).map(|i| i % 4 != 3).collect();
+        let mut b: Vec<bool> = (0..65).map(|i| i % 4 == 3).collect();
+        a[64] = true;
+        b[64] = false;
+        let mut d_short = build(a, b, true)?;
+        run_open_head(&mut d_short)?;
+        assert_eq!(d_short.metrics.route_scan_continuous.value(), 16);
+        assert_eq!(d_short.metrics.candidate_starts.value(), 1);
+        assert!(d_short.scratch.as_ref().unwrap().has_live_continuation());
+        assert_eq!(
+            d_short
+                .scratch
+                .as_ref()
+                .unwrap()
+                .min_retained_input_row(0)?,
+            65
+        );
         Ok(())
     }
 }
