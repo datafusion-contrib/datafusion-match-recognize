@@ -79,6 +79,20 @@ pub(crate) fn flat_batch_memory_bytes(batch: &RecordBatch) -> Result<usize> {
         .try_fold(0usize, |acc, col| add(acc, col.get_array_memory_size()))
 }
 
+/// Returns `true` when `dt` uses signed 32-bit byte offsets (`Utf8` / `Binary`).
+pub(crate) fn is_i32_offset_type(dt: &DataType) -> bool {
+    matches!(dt, DataType::Utf8 | DataType::Binary)
+}
+
+/// Non-null payload byte length of `row` in a `Utf8` or `Binary` array.
+pub(crate) fn i32_offset_value_len(arr: &dyn Array, dt: &DataType, row: usize) -> usize {
+    if arr.is_null(row) {
+        0
+    } else {
+        byte_slice(arr, dt, row).len()
+    }
+}
+
 fn fixed_width(dt: &DataType) -> Option<usize> {
     match dt {
         DataType::FixedSizeBinary(w) => usize::try_from(*w).ok(),

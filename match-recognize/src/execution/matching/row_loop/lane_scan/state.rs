@@ -21,11 +21,15 @@ use super::path::LanePathCursor;
 use super::path::LanePathRun;
 use crate::core::AbsoluteRow;
 use crate::core::PhysicalRowCount;
+use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
+use crate::execution::matching::ExecutableDirectCountSummary;
 use crate::execution::matching::graph::fallible_vec::filled;
 use crate::execution::matching::path::compact_path_node;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
 use crate::execution::matching::selection::AcceptingCandidate;
 use crate::execution::matching::selection::BestMatch;
+use crate::execution::storage::ReductionCarry;
+use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use crate::nfa::AutomatonStateId;
 use datafusion::common::DataFusionError;
 use datafusion::common::Result;
@@ -77,6 +81,111 @@ fn capacity_error(detail: &'static str) -> DataFusionError {
     DataFusionError::External(Box::new(LaneCapacityMiss { detail }))
 }
 
+/// Borrowed pre-folded reduction carries for the elected incumbent lane.
+#[derive(Clone, Copy)]
+pub(crate) struct PreFoldedReductions<'a>(AbsoluteRow, &'a [usize], &'a [ReductionCarry]);
+
+impl PreFoldedReductions<'_> {
+    pub(crate) fn get(&self, idx: usize) -> Option<(AbsoluteRow, ReductionCarry)> {
+        self.1.binary_search(&idx).ok().map(|p| (self.0, self.2[p]))
+    }
+}
+
+/// Lazily allocated per-lane reduction carries populated only on batch eviction.
+struct LaneReductionCarries {
+    summary_indices: Box<[usize]>,
+    folded_through: Box<[AbsoluteRow]>,
+    carries: Box<[ReductionCarry]>,
+    // Declared last so boxed slices drop before releasing the reservation.
+    memory: MemoryReservation,
+}
+
+impl LaneReductionCarries {
+    fn try_new(
+        slots: usize,
+        start: AbsoluteRow,
+        summaries: &[ExecutableDirectCountSummary],
+        mem: &MemoryReservation,
+    ) -> Result<Option<Self>> {
+        let (mut indices, mut init) = (Vec::new(), Vec::new());
+        for (i, s) in summaries.iter().enumerate() {
+            if let Some(spec) = s.reduction().filter(|r| r.managed_aggregate.is_none()) {
+                indices.push(i);
+                init.push(ReductionCarry::initial(spec)?);
+            }
+        }
+        let w = indices.len();
+        if w == 0 {
+            return Ok(None);
+        }
+        let total = slots.checked_mul(w).ok_or_else(|| exhausted("carries"))?;
+        let bytes = w
+            .checked_mul(size_of::<usize>())
+            .and_then(|b| b.checked_add(slots.checked_mul(size_of::<AbsoluteRow>())?))
+            .and_then(|b| b.checked_add(total.checked_mul(size_of::<ReductionCarry>())?))
+            .ok_or_else(|| exhausted("carry bytes"))?;
+        let memory = mem.new_empty();
+        memory.try_resize(bytes)?;
+        let folded_through = filled(slots, start, "carry cursors")?.into_boxed_slice();
+        let mut carries = filled(total, init[0], "carries")?;
+        for c in carries.chunks_exact_mut(w) {
+            c.copy_from_slice(&init);
+        }
+        Ok(Some(Self {
+            summary_indices: indices.into_boxed_slice(),
+            folded_through,
+            carries: carries.into_boxed_slice(),
+            memory,
+        }))
+    }
+
+    fn copy_slot(&mut self, src: usize, dst: usize) {
+        let w = self.summary_indices.len();
+        self.folded_through[dst] = self.folded_through[src];
+        self.carries.copy_within(src * w..(src + 1) * w, dst * w);
+    }
+
+    fn slot_view(&self, slot: usize) -> PreFoldedReductions<'_> {
+        let w = self.summary_indices.len();
+        let cs = &self.carries[slot * w..(slot + 1) * w];
+        PreFoldedReductions(self.folded_through[slot], &self.summary_indices, cs)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvictionSlotPhase {
+    Fold,
+    GatherPins,
+}
+
+/// Resumable cursor for folding expiring lane reductions and gathering pinned
+/// edge coordinates `< evict_end` in bounded work chunks.
+pub(crate) struct LaneEvictionPrep {
+    start: AbsoluteRow,
+    evict_end: usize,
+    need_pinned: bool,
+    slot_pos: usize,
+    phase: EvictionSlotPhase,
+    run_idx: usize,
+    fold_row: Option<usize>,
+    chunk_end: Option<usize>,
+    summary_idx: usize,
+    gather_idx: usize,
+    pin_search: super::selected::SymbolEdgeSearchCursor,
+    pinned_rows: Vec<usize>,
+}
+
+impl LaneEvictionPrep {
+    pub(crate) fn into_pinned_rows(self) -> Vec<usize> {
+        self.pinned_rows
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_gathering_pins(&self) -> bool {
+        matches!(self.phase, EvictionSlotPhase::GatherPins)
+    }
+}
+
 /// Pool-accounted state for one candidate scan.
 ///
 /// Successors are staged in the inactive bank and cannot become active until
@@ -90,7 +199,8 @@ pub(crate) struct LaneScanState {
     navigation_words: usize,
     pub(crate) lanes: Box<[LaneState]>,
     pub(crate) histories: Box<[LanePathRun]>,
-    _memory: MemoryReservation,
+    reduction_carries: Option<LaneReductionCarries>,
+    memory: MemoryReservation,
     // An idle lane still owns encoded tables after active_variant/cache eviction.
     runtime_memory: Option<Arc<MemoryReservation>>,
     pub(crate) candidate_start: Option<AbsoluteRow>,
@@ -155,6 +265,7 @@ impl LaneScanState {
         self.active_len = 0;
         self.next_len = 0;
         self.incumbent = None;
+        self.reduction_carries = None;
         self.replay_floor_mode = LaneReplayFloorMode::Disabled;
         self.replay_floor = None;
     }
@@ -288,7 +399,8 @@ impl LaneScanState {
             registers,
             navigation,
             histories,
-            _memory: memory,
+            reduction_carries: None,
+            memory,
             runtime_memory: None,
             candidate_start: None,
             active_bank: 0,
@@ -309,6 +421,7 @@ impl LaneScanState {
         self.next_len = 0;
         self.incumbent = None;
         self.incumbent_slot = self.lanes.len() - 1;
+        self.reduction_carries = None;
         self.replay_floor_mode = LaneReplayFloorMode::Disabled;
         self.replay_floor = None;
     }
@@ -388,13 +501,275 @@ impl LaneScanState {
                 "selected Lane lost its incumbent"
             )
         })?;
-        super::CompactSelection::try_new(
+        let mut sel = super::CompactSelection::try_new(
             &self.program,
             self.view(self.incumbent_slot).history,
             winner.best_match.match_start_row,
             winner.end_row,
             winner.best_match.row,
-        )
+        )?;
+        sel.pre_folded = self
+            .reduction_carries
+            .as_ref()
+            .map(|c| c.slot_view(self.incumbent_slot));
+        Ok(sel)
+    }
+
+    fn live_eviction_slot(&self, slot_pos: usize) -> Option<usize> {
+        if slot_pos < self.active_len {
+            Some(self.active_bank * self.program.capacity.live_lanes + slot_pos)
+        } else if slot_pos == self.active_len && self.incumbent.is_some() {
+            Some(self.incumbent_slot)
+        } else {
+            None
+        }
+    }
+
+    /// Initialize a resumable eviction preparation cursor over live active
+    /// slots and any retained incumbent for expiring rows `< evict_end`.
+    pub(crate) fn begin_eviction_prep(
+        &mut self,
+        summaries: &[ExecutableDirectCountSummary],
+        evict_end: usize,
+        need_pinned: bool,
+    ) -> Result<Option<LaneEvictionPrep>> {
+        let Some(start) = self.candidate_start else {
+            return Ok(None);
+        };
+        if self.reduction_carries.is_none() {
+            let n = self.lanes.len();
+            self.reduction_carries =
+                LaneReductionCarries::try_new(n, start, summaries, &self.memory)?;
+        }
+        if self.reduction_carries.is_none() && !need_pinned {
+            return Ok(None);
+        }
+        let evict_u64 = evict_end as u64;
+        let mut pinned_rows = Vec::new();
+        if need_pinned {
+            for r in [Some(start), self.incumbent.map(|i| i.end_row)]
+                .into_iter()
+                .flatten()
+            {
+                if r.as_u64() < evict_u64 {
+                    pinned_rows.push(r.as_u64() as usize);
+                }
+            }
+        }
+        Ok(Some(LaneEvictionPrep {
+            start,
+            evict_end,
+            need_pinned,
+            slot_pos: 0,
+            phase: EvictionSlotPhase::Fold,
+            run_idx: 0,
+            fold_row: None,
+            chunk_end: None,
+            summary_idx: 0,
+            gather_idx: 0,
+            pin_search: Default::default(),
+            pinned_rows,
+        }))
+    }
+
+    /// Advance eviction preparation by at most one bounded work chunk, saving
+    /// exact `(slot, run, row, summary)` progress so every row is folded once.
+    /// Returns `Ok(true)` once all live slots are folded and pinned rows sorted.
+    pub(crate) fn advance_eviction_chunk(
+        &mut self,
+        prep: &mut LaneEvictionPrep,
+        summaries: &[ExecutableDirectCountSummary],
+        history: &SharedHistoryBuffer,
+        work: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<bool> {
+        let stride = self.program.capacity.path_runs_per_lane;
+        let evict_u64 = prep.evict_end as u64;
+        let evict_abs = AbsoluteRow::new(evict_u64);
+        let mut budget_spent = 0usize;
+
+        while let Some(slot) = self.live_eviction_slot(prep.slot_pos) {
+            let len = self.lanes[slot].history_runs as usize;
+            let runs = &self.histories[slot * stride..slot * stride + len];
+            match prep.phase {
+                EvictionSlotPhase::Fold => {
+                    if let Some(c) = self.reduction_carries.as_mut() {
+                        let target_end = runs
+                            .last()
+                            .map_or(prep.start, |l| {
+                                AbsoluteRow::new(
+                                    l.first_row().as_u64() + l.steps().as_u64(),
+                                )
+                            })
+                            .min(evict_abs);
+                        let from = c.folded_through[slot].as_u64();
+                        let target = target_end.as_u64();
+                        if from < target {
+                            debug_assert!(target <= usize::MAX as u64);
+                            let w = c.summary_indices.len();
+                            while prep.run_idx < runs.len() {
+                                let run = runs[prep.run_idx];
+                                let rs = run.first_row().as_u64();
+                                let re = rs + run.steps().as_u64();
+                                if re <= from || rs >= target {
+                                    prep.run_idx += 1;
+                                    budget_spent += 1;
+                                    if budget_spent >= COARSE_WORK_BATCH_SIZE {
+                                        work(budget_spent)?;
+                                        return Ok(false);
+                                    }
+                                    continue;
+                                }
+                                let lo = from.max(rs) as usize;
+                                let hi = target.min(re) as usize;
+                                let at = prep.fold_row.unwrap_or(lo);
+                                if at >= hi {
+                                    prep.run_idx += 1;
+                                    prep.fold_row = None;
+                                    prep.chunk_end = None;
+                                    prep.summary_idx = 0;
+                                    continue;
+                                }
+                                let (b, loc) = history.locate(at)?;
+                                let batch = history.batch(b);
+                                let (edge0, period) =
+                                    run.edge_and_period(&self.program, at as u64 - rs)?;
+                                let ce = match prep.chunk_end {
+                                    Some(ce) => ce,
+                                    None => {
+                                        let batch_avail =
+                                            (hi - at).min(batch.num_rows() - loc);
+                                        let step =
+                                            batch_avail.min(COARSE_WORK_BATCH_SIZE);
+                                        let ce = at + step;
+                                        prep.fold_row = Some(at);
+                                        prep.chunk_end = Some(ce);
+                                        ce
+                                    }
+                                };
+                                let n = ce - at;
+                                let k = prep.summary_idx;
+                                let s = &summaries[c.summary_indices[k]];
+                                let carry = &mut c.carries[slot * w + k];
+                                if period == 1 {
+                                    if s.symbol_id()
+                                        .is_none_or(|id| id == edge0.symbol_id)
+                                    {
+                                        let col = batch
+                                            .column(s.input_column().expect("reduction"));
+                                        carry.update(s, col, loc, n, &c.memory)?;
+                                        budget_spent += n.max(1);
+                                    } else {
+                                        budget_spent += 1;
+                                    }
+                                } else if let Some(sym) = s.symbol_id() {
+                                    let col = batch
+                                        .column(s.input_column().expect("reduction"));
+                                    for o in 0..n {
+                                        let rel = (at + o) as u64 - rs;
+                                        if run
+                                            .edge_and_period(&self.program, rel)?
+                                            .0
+                                            .symbol_id
+                                            == sym
+                                        {
+                                            carry.update(
+                                                s,
+                                                col,
+                                                loc + o,
+                                                1,
+                                                &c.memory,
+                                            )?;
+                                        }
+                                    }
+                                    budget_spent += n.max(1);
+                                } else {
+                                    let col = batch
+                                        .column(s.input_column().expect("reduction"));
+                                    carry.update(s, col, loc, n, &c.memory)?;
+                                    budget_spent += n.max(1);
+                                }
+                                prep.summary_idx += 1;
+                                if prep.summary_idx == w {
+                                    prep.fold_row = Some(ce);
+                                    prep.chunk_end = None;
+                                    prep.summary_idx = 0;
+                                }
+                                if budget_spent >= COARSE_WORK_BATCH_SIZE {
+                                    work(budget_spent)?;
+                                    return Ok(false);
+                                }
+                            }
+                            c.folded_through[slot] = target_end;
+                        }
+                    }
+                    prep.phase = EvictionSlotPhase::GatherPins;
+                    prep.gather_idx = 0;
+                    prep.pin_search = Default::default();
+                }
+                EvictionSlotPhase::GatherPins => {
+                    if prep.need_pinned {
+                        while prep.gather_idx < summaries.len() {
+                            let s = &summaries[prep.gather_idx];
+                            if let (Some(e), Some(sym)) = (s.edge(), s.symbol_id()) {
+                                let remaining = COARSE_WORK_BATCH_SIZE
+                                    .saturating_sub(budget_spent)
+                                    .max(1);
+                                match super::selected::find_symbol_edge_row_chunk(
+                                    &self.program,
+                                    runs,
+                                    sym,
+                                    e.last,
+                                    &mut prep.pin_search,
+                                    remaining,
+                                )? {
+                                    super::selected::SymbolEdgeSearchStep::Done {
+                                        row,
+                                        checked,
+                                    } => {
+                                        budget_spent += checked.max(1);
+                                        if let Some(r) = row
+                                            && r.as_u64() < evict_u64
+                                        {
+                                            prep.pinned_rows.push(r.as_u64() as usize);
+                                        }
+                                        prep.gather_idx += 1;
+                                        prep.pin_search = Default::default();
+                                    }
+                                    super::selected::SymbolEdgeSearchStep::BudgetExhausted {
+                                        checked,
+                                    } => {
+                                        budget_spent += checked.max(1);
+                                        work(budget_spent)?;
+                                        return Ok(false);
+                                    }
+                                }
+                            } else {
+                                prep.gather_idx += 1;
+                                budget_spent += 1;
+                            }
+                            if budget_spent >= COARSE_WORK_BATCH_SIZE {
+                                work(budget_spent)?;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    prep.slot_pos += 1;
+                    prep.phase = EvictionSlotPhase::Fold;
+                    prep.run_idx = 0;
+                    prep.fold_row = None;
+                    prep.chunk_end = None;
+                    prep.summary_idx = 0;
+                    prep.gather_idx = 0;
+                    prep.pin_search = Default::default();
+                }
+            }
+        }
+        prep.pinned_rows.sort_unstable();
+        prep.pinned_rows.dedup();
+        if budget_spent != 0 {
+            work(budget_spent)?;
+        }
+        Ok(true)
     }
 
     pub(crate) fn incumbent_path(
@@ -565,6 +940,9 @@ impl LaneScanState {
                 self.histories
                     .copy_within(from + first..from + end, to + first);
                 self.copy_payload(active, reserve);
+                if let Some(carries) = &mut self.reduction_carries {
+                    carries.copy_slot(active, reserve);
+                }
                 self.lanes[reserve] = lane;
             }
             self.incumbent = Some(receipt);
@@ -794,6 +1172,9 @@ impl LaneScanState {
         let history = self.history_range(source);
         let runs = lane.history_runs as usize;
         self.copy_payload(source, destination);
+        if let Some(carries) = &mut self.reduction_carries {
+            carries.copy_slot(source, destination);
+        }
         if runs != 0 {
             self.histories.copy_within(
                 history.start..history.start + runs,

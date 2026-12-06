@@ -485,6 +485,16 @@ impl AwareEngine {
             .await?;
         drop(retired);
         self.input.slice.yield_if_expired().await;
+        if self.scan.replay_free_pruning {
+            let scan_floor = self
+                .scan
+                .min_scan_retained_input_row(prev)?
+                .map_or(end, |r| r.min(end));
+            let scan_floor = self
+                .offset_retention_floor(scan_floor, end, head_end.ends_partition())?
+                .min(self.input.selected_end);
+            self.prepare_history_eviction(scan_floor, end).await?;
+        }
         let floor = self
             .scan
             .min_retained_input_row(prev)?
@@ -496,10 +506,117 @@ impl AwareEngine {
         self.finished = head_end == PhysicalHeadEnd::InputEnd;
         Ok(())
     }
+
+    /// Flush buffered matches referencing expiring batches, fold live lane
+    /// reductions and gather pinned coordinates in bounded cooperative chunks,
+    /// and sync detached pins before `SharedHistoryBuffer::prune` runs.
+    async fn prepare_history_eviction(
+        &mut self,
+        scan_floor: usize,
+        end: usize,
+    ) -> Result<()> {
+        if self.scan.selection_is_open() {
+            return Ok(());
+        }
+        let Some(evict_end) = self.input.ordered.history.evict_end(scan_floor) else {
+            if self.scan.min_buffered_row().is_none()
+                && !self.scan.has_live_lane_candidate()
+            {
+                self.input.ordered.history.sync_pinned_rows(&[], &[])?;
+            }
+            return Ok(());
+        };
+        if self.scan.min_buffered_row().is_some_and(|r| r < evict_end) {
+            self.scan.flush_evicting_output(
+                &self.input.ordered.history,
+                end,
+                &self.matcher,
+                &self.metrics,
+                &mut self.output,
+            )?;
+            self.input.slice.yield_if_expired().await;
+        }
+        if !self.scan.has_live_lane_candidate() {
+            self.input.ordered.history.sync_pinned_rows(&[], &[])?;
+            return Ok(());
+        }
+        let cols = self.scan.pinned_input_columns();
+        let Some(mut prep) = self
+            .scan
+            .begin_lane_eviction_prep(evict_end, !cols.is_empty())?
+        else {
+            self.input.ordered.history.sync_pinned_rows(&[], &[])?;
+            return Ok(());
+        };
+        let scan = &mut self.scan;
+        #[cfg(test)]
+        let fold_chunks = &self.metrics.eviction_fold_chunks;
+        #[cfg(test)]
+        let pin_lookup_chunks = &self.metrics.eviction_pin_lookup_chunks;
+        self.input
+            .chunks(|ordered, work| {
+                #[cfg(test)]
+                let was_gathering = prep.is_gathering_pins();
+                let done =
+                    scan.advance_lane_eviction_chunk(&mut prep, &ordered.history, work)?;
+                #[cfg(test)]
+                {
+                    fold_chunks.add(1);
+                    if was_gathering || prep.is_gathering_pins() {
+                        pin_lookup_chunks.add(1);
+                    }
+                }
+                Ok(done.then_some(()))
+            })
+            .await?;
+        let rows = prep.into_pinned_rows();
+        self.input.slice.yield_if_expired().await;
+        if let Some(mut pin_prep) = self
+            .input
+            .ordered
+            .history
+            .begin_sync_pinned_rows(&rows, &cols)?
+        {
+            #[cfg(test)]
+            let pin_sizing_chunks = &self.metrics.eviction_pin_sizing_chunks;
+            #[cfg(test)]
+            let pin_copy_chunks = &self.metrics.eviction_pin_copy_chunks;
+            self.input
+                .chunks(|ordered, work| {
+                    #[cfg(test)]
+                    let was_copying = pin_prep.is_copying();
+                    let done = ordered
+                        .history
+                        .advance_sync_pinned_chunk(&mut pin_prep, work)?;
+                    #[cfg(test)]
+                    if was_copying {
+                        pin_copy_chunks.add(1);
+                    } else {
+                        pin_sizing_chunks.add(1);
+                    }
+                    Ok(done.then_some(()))
+                })
+                .await?;
+            self.input.slice.yield_if_expired().await;
+            self.input
+                .ordered
+                .history
+                .finish_sync_pinned_rows(pin_prep)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 impl AwareEngine {
+    #[cfg(feature = "sql")]
+    pub(crate) fn set_max_pinned_i32_offset_bytes(&mut self, limit: usize) {
+        self.input
+            .ordered
+            .history
+            .set_max_pinned_i32_offset_bytes(limit);
+    }
+
     fn observe_head(
         &self,
         phase: Phase,

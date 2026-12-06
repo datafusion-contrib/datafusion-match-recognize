@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use datafusion::arrow::buffer::{Buffer, NullBuffer, OffsetBuffer};
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::arrow::{array::*, datatypes::*};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result};
@@ -346,6 +347,10 @@ fn ctx_for(
         (cap > 0).then(|| Arc::new(GreedyMemoryPool::new(cap)) as Arc<dyn MemoryPool>);
     let ctx = ctx_with_pool(off, bs, sort, pool.clone())?;
     Ok((ctx, pool))
+}
+
+fn fmt_batches(bs: &[RecordBatch]) -> String {
+    pretty_format_batches(bs).unwrap().to_string()
 }
 
 fn metrics(plan: &Arc<dyn ExecutionPlan>) -> Replay {
@@ -884,6 +889,535 @@ in_batch_boundary => matches=256 route=DirectLinear parity=true replay=0/0 floor
 split_limit_10 => matches=10 parity=true replay=0/0 floor=>0
 ambiguous_ab => rows=[[1, 701]] parity=true replay=0/0 floor=>0
 short_tail_128x1 => matches=64 off_re_prepared=64 parity=true replay=0/0 floor=>0"
+    );
+    Ok(())
+}
+
+async fn bounded_parity_line(
+    lbl: &str,
+    bs: &[RecordBatch],
+    sort: &[&str],
+    sql: &str,
+    cap: usize,
+    oom: bool,
+) -> Result<(Vec<RecordBatch>, String)> {
+    let (got, m) = run_raw(bs, sort, sql, cap, false).await?;
+    let (exp, _) = run_raw(bs, sort, sql, 0, true).await?;
+    let par = fmt_batches(&got) == fmt_batches(&exp);
+    let dis = if oom {
+        format!(
+            " disabled={}",
+            err_tag(&run_raw(bs, sort, sql, cap, true).await)
+        )
+    } else {
+        String::new()
+    };
+    Ok((got, format!("{lbl} => parity={par} {}{dis}", replay_tag(m))))
+}
+
+#[tokio::test]
+async fn pinned_rows_passthrough_edges_defaults_and_incumbent_gc() -> Result<()> {
+    // 64 batches x 256 KiB flat Utf8View buffers (>16 MiB) fit in 2 MiB; disabled OOMs.
+    let (pad, key) = ("Z".repeat(256 * 1024), "projected-flat-key-28-bytes!");
+    let sc = Arc::new(Schema::new(vec![
+        Field::new("ks", DataType::Utf8View, false),
+        Field::new("ps", DataType::Utf8View, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("tag", DataType::Int64, false),
+        Field::new("val", DataType::Int64, true),
+    ]));
+    let mk = |f: &dyn Fn(usize) -> (&'static str, i64, Option<i64>)| -> Result<Vec<RecordBatch>> {
+        (0..64usize)
+            .map(|b| {
+                let r: Vec<_> = (b * 32..(b + 1) * 32).map(|i| (i, f(i))).collect();
+                let ps: Vec<_> = r.iter().map(|x| x.1.0).collect();
+                let val: ArrayRef = Arc::new(Int64Array::from_iter(r.iter().map(|x| x.1.2)));
+                Ok(RecordBatch::try_new(
+                    sc.clone(),
+                    vec![
+                        flat_sv(&[key; 32], Some(&pad)),
+                        flat_sv(&ps, Some(&pad)),
+                        i64s(r.iter().map(|x| x.0 as i64)),
+                        i64s(r.iter().map(|x| x.1.1)),
+                        val,
+                    ],
+                )?)
+            })
+            .collect()
+    };
+
+    // 3 matches across evicted batches: B absent (-7), B=NULL (NULL), B=-7 (-7).
+    let bs = mk(&|i| match i {
+        0 => ("m1-start-payload-inline-24!!", 1, Some(10)),
+        638 => ("m1-a-last", 1, None),
+        639 => ("m1-end-payload-long-24-byte!", 3, Some(30)),
+        640 => ("m2-start-payload-inline-24!!", 1, Some(20)),
+        1278 => ("m2-b-null", 2, None),
+        1279 => ("m2-end", 3, Some(40)),
+        1280 => ("m3-start-payload-inline-24!!", 1, Some(30)),
+        2046 => ("m3-b-neg7", 2, Some(-7)),
+        2047 => ("m3-end-payload-long-24-byte!", 3, Some(50)),
+        _ => ("mid", 1, Some(i as i64)),
+    })?;
+    let msr = "FIRST(A.val) AS fa, LAST(A.val) AS la, FIRST(val) AS f0, LAST(val) AS l0, \
+               PREV(FIRST(B.val), 0, -7) AS fd, FIRST(ps) AS fp, LAST(ps) AS lp, \
+               MATCH_NUMBER() AS mn, COUNT(*) AS cnt";
+    let sql = sql_mr(
+        "PARTITION BY ks ",
+        "ks,fa,la,f0,l0,fd,fp,lp,mn,cnt",
+        msr,
+        "A+ B? C",
+        "A AS tag=1, B AS tag=2, C AS tag=3",
+    );
+    let mut tr = Vec::new();
+    let (got, line) = bounded_parity_line(
+        "edges_and_defaults",
+        &bs,
+        &["ks", "ts"],
+        &sql,
+        2 << 20,
+        true,
+    )
+    .await?;
+    let fd: Vec<_> = got
+        .iter()
+        .flat_map(|b| b.column(5).as_primitive::<Int64Type>().iter())
+        .map(|v| v.map_or_else(|| "NULL".into(), |n| n.to_string()))
+        .collect();
+    tr.push(format!("{line} fd=[{}]", fd.join(", ")));
+    let cancel_res = poll_once_and_cancel(&bs, &["ks", "ts"], &sql, 2 << 20).await?;
+    tr.push(format!("edges_cancel => post_reserved={cancel_res}"));
+
+    let im = "FIRST(val) AS f0, LAST(val) AS l0, FIRST(ps) AS fp, LAST(ps) AS lp, COUNT(*) AS cnt";
+    let isql = sql_mr(
+        "PARTITION BY ks ",
+        "ks,f0,l0,fp,lp,cnt",
+        im,
+        "^ (A+ C | A)",
+        "A AS tag=1, C AS tag=3",
+    );
+    for (lbl, has_c) in [("incumbent_wins", false), ("incumbent_gc", true)] {
+        let ibs = mk(&|i| {
+            let p = if i == 0 {
+                "inc-start-long-payload-24!!"
+            } else {
+                "later-payload-long-24-byte!"
+            };
+            (p, if has_c && i == 2047 { 3 } else { 1 }, Some(i as i64))
+        })?;
+        tr.push(
+            bounded_parity_line(lbl, &ibs, &["ks", "ts"], &isql, 2 << 20, false)
+                .await?
+                .1,
+        );
+    }
+
+    let tail_bs = mk(&|i| {
+        (
+            "tail",
+            if i < 16 && i % 4 == 3 { 3 } else { 1 },
+            Some(i as i64),
+        )
+    })?;
+    let tail_sql = sql_mr(
+        "PARTITION BY ks ",
+        "ks,f0,l0,cnt",
+        "FIRST(ts) AS f0, LAST(ts) AS l0, COUNT(*) AS cnt",
+        "A+ C",
+        "A AS tag=1, C AS tag=3",
+    );
+    tr.push(
+        bounded_parity_line(
+            "early_flush_tail",
+            &tail_bs,
+            &["ks", "ts"],
+            &tail_sql,
+            2 << 20,
+            true,
+        )
+        .await?
+        .1,
+    );
+
+    assert_eq!(
+        tr.join("\n"),
+        "\
+edges_and_defaults => parity=true replay=0/0 floor=>0 disabled=ResourcesExhausted fd=[-7, NULL, -7]
+edges_cancel => post_reserved=0
+incumbent_wins => parity=true replay=0/0 floor=>0
+incumbent_gc => parity=true replay=0/0 floor=>0
+early_flush_tail => parity=true replay=0/0 floor=>0 disabled=ResourcesExhausted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_slice_agg_folding_and_error_timing() -> Result<()> {
+    const N: usize = 256 * 256;
+    const BIG_DEC: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000;
+    let bs: Vec<_> = (0..256usize)
+        .map(|b| {
+            let r = b * 256..(b + 1) * 256;
+            let i32c = Int32Array::from_iter(
+                r.clone()
+                    .map(|i| (i % 5 != 0).then_some((i % 97) as i32 - 40)),
+            );
+            let i64c = Int64Array::from_iter(
+                r.clone()
+                    .map(|i| (i % 7 != 0).then_some((i as i64 % 1000) - 500)),
+            );
+            let f64c = Float64Array::from_iter(
+                r.clone()
+                    .map(|i| (i % 3 != 0).then_some((i % 41) as f64 * 0.25)),
+            );
+            let dec = Decimal128Array::from_iter(r.clone().map(|i| match i {
+                0 | 20000 => Some(BIG_DEC),
+                65534 => Some(-BIG_DEC),
+                _ => None,
+            }))
+            .with_precision_and_scale(38, 0)?;
+            Ok(RecordBatch::try_from_iter([
+                ("ts", i64s(r.clone().map(|i| i as i64))),
+                ("v", i64s(r.map(|i| 1 + i64::from(i + 1 == N)))),
+                ("i32c", Arc::new(i32c) as ArrayRef),
+                ("i64c", Arc::new(i64c)),
+                ("f64c", Arc::new(f64c)),
+                ("dec", Arc::new(dec)),
+            ])?)
+        })
+        .collect::<Result<_>>()?;
+    let msr = "SUM(A.i32c) AS s32, AVG(A.i32c) AS a32, MIN(A.i32c) AS mn32, MAX(A.i32c) AS mx32, \
+               COUNT(A.i32c) AS c32, SUM(i64c) AS s64, AVG(i64c) AS a64, MIN(i64c) AS mn64, \
+               MAX(i64c) AS mx64, COUNT(i64c) AS c64, SUM(A.f64c) AS sf, AVG(A.f64c) AS af, \
+               MIN(A.f64c) AS mnf, MAX(A.f64c) AS mxf, COUNT(A.f64c) AS cf, \
+               SUM(A.dec) AS sd, MIN(A.dec) AS mnd, MAX(A.dec) AS mxd, COUNT(A.dec) AS cd";
+    let sql = sql_mr(
+        "",
+        "s32,a32,mn32,mx32,c32,s64,a64,mn64,mx64,c64,sf,af,mnf,mxf,cf,sd,mnd,mxd,cd",
+        msr,
+        "A+ B",
+        "A AS v = 1, B AS v = 2",
+    );
+    let mut tr = Vec::new();
+    let (got, line) = bounded_parity_line(
+        "slice_aggs_and_dec128",
+        &bs,
+        &["ts"],
+        &sql,
+        768 * 1024,
+        true,
+    )
+    .await?;
+    let sd_ok = got[0].column(15).as_primitive::<Decimal128Type>().value(0) == BIG_DEC;
+    tr.push(format!("{line} dec_wrap_ok={sd_ok}"));
+
+    // Float64 NaN/+Inf/-Inf + `^ (A B)+ C` folding across physically evicted 4 MiB payload (1 MiB pool).
+    let fv = [
+        Some(1.5),
+        Some(f64::INFINITY),
+        None,
+        Some(f64::NEG_INFINITY),
+        Some(f64::NAN),
+        Some(2.0),
+    ];
+    let pad_b = vec![0xABu8; 256 * 1024];
+    let cyc_bs: Vec<_> = (0..16usize)
+        .map(|b| {
+            let r = b * 4..(b + 1) * 4;
+            let xs: ArrayRef =
+                Arc::new(Float64Array::from_iter(r.clone().map(|i| fv[i % fv.len()])));
+            let pad: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+                (0..4).map(|i| if i == 2 { pad_b.as_slice() } else { b"" }),
+            ));
+            Ok(RecordBatch::try_from_iter([
+                ("ts", i64s(r.clone().map(|i| i as i64))),
+                (
+                    "v",
+                    i64s(
+                        r.clone()
+                            .map(|i| if i == 62 { 3 } else { 1 + (i as i64 % 2) }),
+                    ),
+                ),
+                ("x", xs),
+                ("n", i64s(r.map(|i| i as i64))),
+                ("pad", pad),
+            ])?)
+        })
+        .collect::<Result<_>>()?;
+    let cyc_sql = sql_mr(
+        "",
+        "sx,ax,mnx,mxx,sa,sb,pl",
+        "SUM(x) AS sx, AVG(x) AS ax, MIN(x) AS mnx, MAX(x) AS mxx, SUM(A.n) AS sa, SUM(B.n) AS sb, OCTET_LENGTH(LAST(C.pad)) AS pl",
+        "^ (A B)+ C",
+        "A AS v=1, B AS v=2, C AS v=3",
+    );
+    let (cg, cm) = run_raw(&cyc_bs, &["ts"], &cyc_sql, 1 << 20, false).await?;
+    let cyc_oom = err_tag(&run_raw(&cyc_bs, &["ts"], &cyc_sql, 1 << 20, true).await);
+    let (ce, _) = run_raw(&cyc_bs, &["ts"], &cyc_sql, 0, true).await?;
+    let f64_at = |b: &[RecordBatch], c: usize| {
+        b[0].column(c).as_primitive::<Float64Type>().value(0)
+    };
+    let i64_at =
+        |b: &[RecordBatch], c: usize| b[0].column(c).as_primitive::<Int64Type>().value(0);
+    let ftag = |v: f64| {
+        if v.is_nan() {
+            "NaN"
+        } else if v.to_bits() == f64::NEG_INFINITY.to_bits() {
+            "-inf"
+        } else {
+            "other"
+        }
+    };
+    let bits_eq = (0..4).all(|c| f64_at(&cg, c).to_bits() == f64_at(&ce, c).to_bits());
+    let (nw_g, nw_e) = (
+        cg.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        ce.iter().map(RecordBatch::num_rows).sum::<usize>(),
+    );
+    let pl = cg[0].column(6).as_primitive::<Int32Type>().value(0);
+    tr.push(format!(
+        "f64_nan_inf_evict => winners={nw_g}/{nw_e} {} disabled={cyc_oom} sa={}/{} sb={}/{} pl={pl} f64=({},{},{},{}) bits_eq={bits_eq}",
+        replay_tag(cm), i64_at(&cg, 4), i64_at(&ce, 4), i64_at(&cg, 5), i64_at(&ce, 5),
+        ftag(f64_at(&cg, 0)), ftag(f64_at(&cg, 1)), ftag(f64_at(&cg, 2)), ftag(f64_at(&cg, 3)),
+    ));
+
+    // Deferred Decimal128 AVG finalization error timing: 13-digit payload in Decimal128(10,0).
+    let dsql = sql_mr("", "ad", "AVG(A.d) AS ad", "A+ B", "A AS v = 1, B AS v = 2");
+    for (lbl, matches) in [("dec_avg_rejected", false), ("dec_avg_winner", true)] {
+        let dbs: Vec<_> = (0..16usize)
+            .map(|b| {
+                let r = b * 16..(b + 1) * 16;
+                let d: ArrayRef = Arc::new(
+                    Decimal128Array::from(vec![Some(2_000_000_000_000_i128); 16])
+                        .with_precision_and_scale(10, 0)?,
+                );
+                Ok(RecordBatch::try_from_iter([
+                    ("ts", i64s(r.clone().map(|i| i as i64))),
+                    ("v", i64s(r.map(|i| 1 + i64::from(matches && i == 255)))),
+                    ("d", d),
+                ])?)
+            })
+            .collect::<Result<_>>()?;
+        let (en, di) = (
+            run_raw(&dbs, &["ts"], &dsql, 0, false).await,
+            run_raw(&dbs, &["ts"], &dsql, 0, true).await,
+        );
+        if matches {
+            let needle = "Arithmetic Overflow in AvgAccumulator";
+            tr.push(format!(
+                "{lbl} => on_overflow={} off_overflow={}",
+                en.unwrap_err().to_string().contains(needle),
+                di.unwrap_err().to_string().contains(needle)
+            ));
+        } else {
+            let ((re, dm), (rd, _)) = (en?, di?);
+            let (ne, nd) = (
+                re.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                rd.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            );
+            tr.push(format!("{lbl} => rows={ne}/{nd} {}", replay_tag(dm)));
+        }
+    }
+
+    assert_eq!(
+        tr.join("\n"),
+        "\
+slice_aggs_and_dec128 => parity=true replay=0/0 floor=>0 disabled=ResourcesExhausted dec_wrap_ok=true
+f64_nan_inf_evict => winners=1/1 replay=0/0 floor=>0 disabled=ResourcesExhausted sa=930/930 sb=961/961 pl=262144 f64=(NaN,NaN,-inf,NaN) bits_eq=true
+dec_avg_rejected => rows=0/0 replay=0/0 floor=>0
+dec_avg_winner => on_overflow=true off_overflow=true"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pinned_admission_wide_measures_and_negative_gates() -> Result<()> {
+    let pin_sql = sql_mr(
+        "",
+        "fs, cnt",
+        "FIRST(s) AS fs, COUNT(*) AS cnt",
+        "^ A+ C",
+        "A AS v = 1, C AS v = 2",
+    );
+    let mut tr = Vec::new();
+
+    // 1. Pinned 4 MiB payload (10 MiB deny / 14 MiB pass) and NULL Utf8View (6 MiB).
+    let big = "P".repeat(4 << 20);
+    let pin_4m: Vec<_> = (0..12usize)
+        .map(|b| {
+            let r = b * 4..(b + 1) * 4;
+            let s: ArrayRef = Arc::new(StringArray::from_iter_values(
+                r.clone().map(|i| if i == 0 { big.as_str() } else { "x" }),
+            ));
+            Ok(RecordBatch::try_from_iter([
+                ("s", s),
+                ("ts", i64s(r.clone().map(|i| i as i64))),
+                ("v", i64s(r.map(|i| if i == 47 { 2 } else { 1 }))),
+            ])?)
+        })
+        .collect::<Result<_>>()?;
+    let (den, _, la, res) = run_guarded(&pin_4m, &["ts"], &pin_sql, 10 << 20).await?;
+    tr.push(format!(
+        "pin_4mib@10mib => err={} large_allocs={la} post_reserved={res}",
+        err_tag(&den)
+    ));
+    let (got, m) = run_raw(&pin_4m, &["ts"], &pin_sql, 14 << 20, false).await?;
+    let nr: usize = got.iter().map(RecordBatch::num_rows).sum();
+    let len = got[0].column(0).as_string::<i32>().value(0).len();
+    let cnt = got[0].column(1).as_primitive::<Int64Type>().value(0);
+    tr.push(format!(
+        "pin_4mib@14mib => rows={nr} len={len} cnt={cnt} {}",
+        replay_tag(m)
+    ));
+
+    let null_bs = mk_1row("s", 8, &null_view_4mib('P')?)?;
+    let (out, m, la, res) = run_guarded(&null_bs, &["ts"], &pin_sql, 6 << 20).await?;
+    let out = out?;
+    let cnt = out[0].column(1).as_primitive::<Int64Type>().value(0);
+    tr.push(format!(
+        "pin_null_view@6mib => rows={} null={} cnt={cnt} {} large_allocs={la} post_reserved={res}",
+        out.len(),
+        out[0].column(0).is_null(0),
+        replay_tag(m)
+    ));
+
+    // 2. 2,048 flat FIRST(A.k) measures under 770,000 B pool deny before fill
+    //    (low live heap delta, reserved == 0) and succeed at 12 MiB within fill grant.
+    let (wide_pin_bs, wide_pin_names) = wide_flat_sv_batches(2048, 8)?;
+    let sel_cols = (0..wide_pin_names.len())
+        .map(|i| format!("f{i}"))
+        .chain(std::iter::once("cnt".to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let msr_cols = wide_pin_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("FIRST(A.{n}) AS f{i}"))
+        .chain(std::iter::once("COUNT(*) AS cnt".to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let wide_pin_sql =
+        sql_mr("", &sel_cols, &msr_cols, "^ A+ C", "A AS v = 1, C AS v = 2");
+    let (wp_den, _, wp_peak_deny, _, _, wp_denied_req, wp_res) =
+        run_spied(&wide_pin_bs, &["ts"], &wide_pin_sql, 770_000, 1_000_000).await?;
+    let (wp_ok, wp_m, wp_peak_ok, wp_fill_delta, wp_grant, _, wp_ok_res) =
+        run_spied(&wide_pin_bs, &["ts"], &wide_pin_sql, 12 << 20, 1_000_000).await?;
+    let wp_out = wp_ok?;
+    let wp_cnt = wp_out[0]
+        .column(wide_pin_names.len())
+        .as_primitive::<Int64Type>()
+        .value(0);
+    assert!(
+        wp_denied_req >= 1_000_000 && wp_peak_deny + 500_000 < wp_peak_ok,
+        "2048 flat FIRST measures should deny before fill: denied_req={wp_denied_req} deny_peak={wp_peak_deny} ok_peak={wp_peak_ok}"
+    );
+    assert!(
+        wp_grant >= 1_000_000 && wp_fill_delta <= wp_grant,
+        "2048 flat FIRST fill heap delta must stay within fill grant: fill_delta={wp_fill_delta} fill_grant={wp_grant}"
+    );
+    tr.push(format!(
+        "wide_pin_2048@770k => err={} pre_fill_denied={} post_reserved={wp_res}",
+        err_tag(&wp_den),
+        wp_denied_req >= 1_000_000 && wp_peak_deny + 500_000 < wp_peak_ok
+    ));
+    tr.push(format!(
+        "wide_pin_2048@12mib => cnt={wp_cnt} fill_within_grant={} {} post_reserved={wp_ok_res}",
+        wp_fill_delta <= wp_grant,
+        replay_tag(wp_m)
+    ));
+
+    // 3. Unsupported query gates + nested/non-flat pinned FIRST(A.s) negative controls.
+    let it = Arc::new(Field::new("item", DataType::Int64, false));
+    let lv_bs: Vec<_> = (0..8i64)
+        .map(|b| {
+            let lv: ArrayRef = Arc::new(ListViewArray::try_new(
+                it.clone(),
+                vec![0; 8].into(),
+                vec![1; 8].into(),
+                i64s([7]),
+                None,
+            )?);
+            Ok(RecordBatch::try_from_iter([
+                ("lv", lv),
+                ("ts", i64s(b * 8..b * 8 + 8)),
+                ("v", i64s((0..8).map(|j| 1 + i64::from(b == 7 && j == 7)))),
+            ])?)
+        })
+        .collect::<Result<_>>()?;
+    let all_rows = "SELECT ts, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES MATCH_NUMBER() AS mn \
+                    ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS v = 1, B AS v = 2)";
+    let mk_q = |p, s, m| sql_mr(p, s, m, "A+ B", "A AS v = 1, B AS v = 2");
+    for (lbl, sort, sql) in [
+        ("gate/all_rows", &["ts"][..], all_rows.to_string()),
+        (
+            "gate/lv_edge",
+            &["ts"],
+            mk_q("", "fl,cnt", "FIRST(lv) AS fl, COUNT(*) AS cnt"),
+        ),
+        (
+            "gate/lv_pass",
+            &["lv", "ts"],
+            mk_q("PARTITION BY lv ", "lv,cnt", "COUNT(*) AS cnt"),
+        ),
+        (
+            "gate/logical_offset",
+            &["ts"],
+            mk_q("", "fa,cnt", "FIRST(A.v, 1) AS fa, COUNT(*) AS cnt"),
+        ),
+        (
+            "gate/physical_shift",
+            &["ts"],
+            mk_q("", "pa,cnt", "PREV(LAST(A.v), 1) AS pa, COUNT(*) AS cnt"),
+        ),
+    ] {
+        let ((g, m), (e, _)) = (
+            run_raw(&lv_bs, sort, &sql, 0, false).await?,
+            run_raw(&lv_bs, sort, &sql, 0, true).await?,
+        );
+        let path = if m.0 > 0 { "buffered" } else { "pruned" };
+        tr.push(format!(
+            "{lbl} => parity={} path={path}",
+            fmt_batches(&g) == fmt_batches(&e)
+        ));
+    }
+    let edge_sql = sql_mr(
+        "",
+        "cnt, x IS NULL AS is_null",
+        "COUNT(*) AS cnt, FIRST(A.s) AS x",
+        "^ A+ C",
+        "A AS v = 1, C AS v = 2",
+    );
+    for (lbl, arr) in non_flat_arrays()? {
+        let bs = mk_1row("s", 4, &arr)?;
+        let ((g, m), (e, _)) = (
+            run_raw(&bs, &["ts"], &edge_sql, 0, false).await?,
+            run_raw(&bs, &["ts"], &edge_sql, 0, true).await?,
+        );
+        let (cnt, nu, path) = (
+            g[0].column(0).as_primitive::<Int64Type>().value(0),
+            g[0].column(1).as_boolean().value(0),
+            if m.0 > 0 { "buffered" } else { "pruned" },
+        );
+        tr.push(format!(
+            "pin_gate/{lbl} => cnt={cnt} is_null={nu} parity={} path={path}",
+            fmt_batches(&g) == fmt_batches(&e)
+        ));
+    }
+
+    assert_eq!(
+        tr.join("\n"),
+        "\
+pin_4mib@10mib => err=ResourcesExhausted large_allocs=0 post_reserved=0
+pin_4mib@14mib => rows=1 len=4194304 cnt=48 replay=0/0 floor=>0
+pin_null_view@6mib => rows=1 null=true cnt=8 replay=0/0 floor=>0 large_allocs=0 post_reserved=0
+wide_pin_2048@770k => err=ResourcesExhausted pre_fill_denied=true post_reserved=0
+wide_pin_2048@12mib => cnt=8 fill_within_grant=true replay=0/0 floor=>0 post_reserved=0
+gate/all_rows => parity=true path=buffered
+gate/lv_edge => parity=true path=buffered
+gate/lv_pass => parity=true path=buffered
+gate/logical_offset => parity=true path=buffered
+gate/physical_shift => parity=true path=buffered
+pin_gate/List => cnt=4 is_null=false parity=true path=buffered
+pin_gate/Struct->Struct->Null => cnt=4 is_null=true parity=true path=buffered"
     );
     Ok(())
 }

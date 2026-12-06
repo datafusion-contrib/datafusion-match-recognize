@@ -50,16 +50,14 @@ pub(in crate::execution) fn gather_size_overflow() -> DataFusionError {
     )
 }
 
-pub(crate) fn gathered_schema_bytes(schema: &Schema) -> Result<usize> {
+pub(crate) fn projected_schema_bytes(schema: &Schema, num_cols: usize) -> Result<usize> {
     // The projected Schema and Fields slice own their Arc allocations and
     // field handles. Field contents and schema metadata remain shared with
     // the source schema; account for referenced metadata conservatively.
     size_of::<Schema>()
         .checked_add(4 * size_of::<usize>())
         .and_then(|bytes| {
-            schema
-                .fields()
-                .len()
+            num_cols
                 .checked_mul(size_of::<FieldRef>())
                 .and_then(|handles| bytes.checked_add(handles))
         })
@@ -67,6 +65,10 @@ pub(crate) fn gathered_schema_bytes(schema: &Schema) -> Result<usize> {
             bytes.checked_add(schema.metadata().heap_size(&mut DFHeapSizeCtx::default()))
         })
         .ok_or_else(gather_size_overflow)
+}
+
+pub(crate) fn gathered_schema_bytes(schema: &Schema) -> Result<usize> {
+    projected_schema_bytes(schema, schema.fields().len())
 }
 
 /// Exact history replay assembled while its source remains unchanged.

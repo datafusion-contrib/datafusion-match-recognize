@@ -59,7 +59,7 @@ pub(crate) use executor::{
 };
 pub(crate) use ir::LaneScanProgram;
 pub(crate) use ir::{LaneBoundaryAnchors, LaneRejection, LaneState, SymbolFacts};
-pub(crate) use state::{LaneScanState, is_lane_capacity_miss};
+pub(crate) use state::{LaneEvictionPrep, LaneScanState, is_lane_capacity_miss};
 
 #[cfg(test)]
 pub(crate) use ir::LaneCapacity;

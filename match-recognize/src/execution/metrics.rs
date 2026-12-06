@@ -84,6 +84,14 @@ pub struct PatternMetrics {
     pub(crate) candidate_starts: Count,
     #[cfg(test)]
     pub(crate) accepted_edges: Count,
+    #[cfg(test)]
+    pub(crate) eviction_fold_chunks: Count,
+    #[cfg(test)]
+    pub(crate) eviction_pin_lookup_chunks: Count,
+    #[cfg(test)]
+    pub(crate) eviction_pin_sizing_chunks: Count,
+    #[cfg(test)]
+    pub(crate) eviction_pin_copy_chunks: Count,
     poll_time_max: Arc<PollTimeMax>,
     pub route_scan_specialized: Count,
     pub route_scan_generic: Count,
@@ -185,6 +193,14 @@ impl PatternMetrics {
             candidate_starts: Count::default(),
             #[cfg(test)]
             accepted_edges: Count::default(),
+            #[cfg(test)]
+            eviction_fold_chunks: Count::default(),
+            #[cfg(test)]
+            eviction_pin_lookup_chunks: Count::default(),
+            #[cfg(test)]
+            eviction_pin_sizing_chunks: Count::default(),
+            #[cfg(test)]
+            eviction_pin_copy_chunks: Count::default(),
             route_scan_specialized: count("route.scan.specialized"),
             route_scan_generic: count("route.scan.generic"),
             route_evaluator_static: count("route.evaluator.static"),

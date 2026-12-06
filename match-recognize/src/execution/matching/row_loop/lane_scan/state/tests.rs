@@ -583,7 +583,7 @@ fn direct_state_metadata_respects_encoded_capacity_and_partial_row_work() -> Res
         )?,
         DirectLinearStep::Finished
     );
-    assert!(work <= crate::execution::common::progress::COARSE_WORK_BATCH_SIZE);
+    assert!(work <= COARSE_WORK_BATCH_SIZE);
     let (winner, _) = cursor.winner::<false>(program)?.unwrap();
     assert_eq!(winner.acceptance.as_u64(), usize::MAX as u64);
     Ok(())
