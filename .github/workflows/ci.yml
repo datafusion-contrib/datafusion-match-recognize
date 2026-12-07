@@ -105,8 +105,8 @@ jobs:
         CI_STEPS_JSON: ${{ toJSON(steps) }}
         CI_LOG_DIR: target/ci/quality
 
-  rust-tests-workspace:
-    name: Rust Tests (Workspace)
+  rust-tests-core:
+    name: Rust Tests (Core)
     needs: lint
     if: needs.lint.outputs.rust_tests == 'true'
     runs-on: ubuntu-24.04
@@ -128,19 +128,16 @@ jobs:
         mold-version: ${{ env.MOLD_VERSION }}
         protoc-version: ${{ env.PROTOC_VERSION }}
         extra-tools: cargo-nextest@${{ env.NEXTEST_VERSION }}
-    - name: Execute workspace Rust tests
-      id: workspace
+    - name: Execute core Rust tests
+      id: core
       run: |
-        mkdir -p target/ci/rust-tests-workspace
-        cargo nextest run --workspace --exclude match-recognize-testing-e2e --all-features --lib --bins --tests --examples --locked --no-fail-fast 2>&1 | tee target/ci/rust-tests-workspace/nextest-workspace.log
-    - name: Execute documentation tests
+        mkdir -p target/ci/rust-tests-core
+        cargo nextest run -p datafusion-hash-grouped-order -p datafusion-match-recognize --all-features --lib --bins --tests --examples --locked --no-fail-fast 2>&1 | tee target/ci/rust-tests-core/nextest-core.log
+    - name: Execute core documentation tests
       id: doctests
-      # Exclude match-recognize-testing-e2e (integration-test-only crate with no [lib] target)
-      # so Cargo reuses the exact workspace feature unification from the nextest step above
-      # instead of recompiling workspace crates for E2E dev-dependency features.
       run: |
-        mkdir -p target/ci/rust-tests-workspace
-        cargo test --workspace --exclude match-recognize-testing-e2e --all-features --doc --locked 2>&1 | tee target/ci/rust-tests-workspace/doctests.log
+        mkdir -p target/ci/rust-tests-core
+        cargo test -p datafusion-hash-grouped-order -p datafusion-match-recognize --all-features --doc --locked 2>&1 | tee target/ci/rust-tests-core/doctests.log
     - name: Report sccache statistics
       if: always()
       run: sccache --show-stats || true
@@ -148,21 +145,77 @@ jobs:
       if: failure()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
-        name: rust-tests-workspace-diagnostics
+        name: rust-tests-core-diagnostics
         path: |
-          target/ci/rust-tests-workspace/
+          target/ci/rust-tests-core/
         if-no-files-found: ignore
         retention-days: 7
     - name: Summarize checks
       if: always()
       run: python3 ci/scripts/job_summary.py
       env:
-        CI_TITLE: Rust tests (workspace)
+        CI_TITLE: Rust tests (core)
         CI_JOB_STATUS: ${{ job.status }}
-        CI_SCOPE: 'Workspace unit, binary, crate integration (including proto round-trip), example tests (cargo-nextest), and doctests.'
+        CI_SCOPE: 'Publishable crate (datafusion-hash-grouped-order, datafusion-match-recognize) unit, crate integration (including proto round-trip), example tests (cargo-nextest), and doctests.'
         CI_STEPS_JSON: ${{ toJSON(steps) }}
-        CI_LOG_DIR: target/ci/rust-tests-workspace
-        CI_ARTIFACT: rust-tests-workspace-diagnostics (on failure)
+        CI_LOG_DIR: target/ci/rust-tests-core
+        CI_ARTIFACT: rust-tests-core-diagnostics (on failure)
+
+  rust-tests-tools:
+    name: Rust Tests (Tools)
+    needs: lint
+    if: needs.lint.outputs.rust_tests == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 1
+        persist-credentials: false
+    - name: Load pinned tool versions
+      id: tool-versions
+      run: sh ci/scripts/modules/export_tool_versions.sh
+    - name: Check build disk space
+      run: ./ci/scripts/free_disk_space.sh
+    - uses: $/.github/actions/rust-build-env
+      with:
+        toolchain: ${{ steps.tool-versions.outputs.rust }}
+        sccache-version: ${{ env.SCCACHE_VERSION }}
+        mold-version: ${{ env.MOLD_VERSION }}
+        protoc-version: ${{ env.PROTOC_VERSION }}
+        extra-tools: cargo-nextest@${{ env.NEXTEST_VERSION }}
+    - name: Execute tooling Rust tests
+      id: tools
+      run: |
+        mkdir -p target/ci/rust-tests-tools
+        cargo nextest run -p match-recognize-test-utils -p match-recognize-devtools --all-features --lib --bins --tests --examples --locked --no-fail-fast 2>&1 | tee target/ci/rust-tests-tools/nextest-tools.log
+    - name: Execute tooling documentation tests
+      id: doctests
+      run: |
+        mkdir -p target/ci/rust-tests-tools
+        cargo test -p match-recognize-test-utils -p match-recognize-devtools --all-features --doc --locked 2>&1 | tee target/ci/rust-tests-tools/doctests.log
+    - name: Report sccache statistics
+      if: always()
+      run: sccache --show-stats || true
+    - name: Preserve failure diagnostics
+      if: failure()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: rust-tests-tools-diagnostics
+        path: |
+          target/ci/rust-tests-tools/
+        if-no-files-found: ignore
+        retention-days: 7
+    - name: Summarize checks
+      if: always()
+      run: python3 ci/scripts/job_summary.py
+      env:
+        CI_TITLE: Rust tests (tools)
+        CI_JOB_STATUS: ${{ job.status }}
+        CI_SCOPE: 'Internal tooling crate (match-recognize-test-utils, match-recognize-devtools) unit, binary, integration, example tests (cargo-nextest), and doctests.'
+        CI_STEPS_JSON: ${{ toJSON(steps) }}
+        CI_LOG_DIR: target/ci/rust-tests-tools
+        CI_ARTIFACT: rust-tests-tools-diagnostics (on failure)
 
   rust-tests-e2e:
     name: Rust Tests (E2E)
@@ -430,7 +483,7 @@ jobs:
 
   test:
     name: Build and Test
-    needs: [lint, rust-tests-workspace, rust-tests-e2e, sql-tests, clippy-docs, adopters-core, adopters-substrait]
+    needs: [lint, rust-tests-core, rust-tests-tools, rust-tests-e2e, sql-tests, clippy-docs, adopters-core, adopters-substrait]
     # Keep always() so a failed worker fails this required check instead of skipping it;
     # still skip cleanly when Code Quality fails or when all build/test workers are out of scope.
     if: always() && needs.lint.result == 'success' && needs.lint.outputs.build_and_test == 'true'
@@ -443,7 +496,8 @@ jobs:
         REQ_SQL_TESTS: ${{ needs.lint.outputs.sql_tests }}
         REQ_CLIPPY_DOCS: ${{ needs.lint.outputs.clippy_docs }}
         REQ_ADOPTERS: ${{ needs.lint.outputs.adopters }}
-        RUST_TESTS_WORKSPACE: ${{ needs.rust-tests-workspace.result }}
+        RUST_TESTS_CORE: ${{ needs.rust-tests-core.result }}
+        RUST_TESTS_TOOLS: ${{ needs.rust-tests-tools.result }}
         RUST_TESTS_E2E: ${{ needs.rust-tests-e2e.result }}
         SQL_TESTS: ${{ needs.sql-tests.result }}
         CLIPPY_DOCS: ${{ needs.clippy-docs.result }}
@@ -452,7 +506,8 @@ jobs:
       run: |
         status=0
         for check in \
-          "Rust Tests (Workspace):$REQ_RUST_TESTS:$RUST_TESTS_WORKSPACE" \
+          "Rust Tests (Core):$REQ_RUST_TESTS:$RUST_TESTS_CORE" \
+          "Rust Tests (Tools):$REQ_RUST_TESTS:$RUST_TESTS_TOOLS" \
           "Rust Tests (E2E):$REQ_RUST_TESTS:$RUST_TESTS_E2E" \
           "SQL Logic and Snapshot Tests:$REQ_SQL_TESTS:$SQL_TESTS" \
           "Clippy and Documentation:$REQ_CLIPPY_DOCS:$CLIPPY_DOCS" \

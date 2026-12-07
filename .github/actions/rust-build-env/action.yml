@@ -76,6 +76,10 @@ runs:
           echo "RUSTC_WRAPPER=sccache"
           echo "SCCACHE_GHA_ENABLED=true"
           echo "SCCACHE_SKIP_CACHE_CHECK=1"
+          echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1"
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ]; then
+            echo "SCCACHE_GHA_RW_MODE=READ_ONLY"
+          fi
         } >> "$GITHUB_ENV"
       fi
 

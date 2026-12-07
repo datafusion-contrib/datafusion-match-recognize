@@ -40,9 +40,12 @@ crate edits skip adopters and MSRV; publishable crates, shared Rust build
 actions, and unrecognized paths conservatively select the full suite. Manual
 dispatch selects every ordinary check.
 
-When build/test checks are in scope, up to six parallel worker jobs run split
-Rust test suites (`Rust Tests (Workspace)` for workspace unit, binary, crate
-integration, and example tests via `cargo-nextest` plus workspace doctests, and
+When build/test checks are in scope, up to seven parallel worker jobs run split
+Rust test suites (`Rust Tests (Core)` for `datafusion-hash-grouped-order` and
+`datafusion-match-recognize` unit, crate integration, and example tests via
+`cargo-nextest` plus doctests, `Rust Tests (Tools)` for
+`match-recognize-test-utils` and `match-recognize-devtools` unit, binary,
+integration, and example tests via `cargo-nextest` plus doctests, and
 `Rust Tests (E2E)` for consolidated E2E integration tests via `cargo-nextest`),
 SQL logic and source snapshot tests (`sqltests`), Clippy/Rustdoc/docs.rs builds
 (sharing unified `RUSTDOCFLAGS`), and split standalone adopter smoke checks
@@ -51,8 +54,8 @@ SQL logic and source snapshot tests (`sqltests`), Clippy/Rustdoc/docs.rs builds
 `Build and Test` aggregator job verifies every worker against its requested
 scope so branch protection stays unchanged. Shared Rust setup lives in
 [`.github/actions/rust-build-env/action.yml`](../.github/actions/rust-build-env/action.yml),
-which uses `sccache` (GitHub Actions Cache v2), `mold`, prebuilt `protoc`, and
-a lean Cargo registry archive cache.
+which uses `sccache` (GitHub Actions Cache v2, read-only on `pull_request`
+runs), `mold`, prebuilt `protoc`, and a lean Cargo registry archive cache.
 
 [`extended.yml`](../.github/workflows/extended.yml) runs weekly on Monday at
 03:17 UTC and on manual dispatch. It selects synthetic Substrait round trips,
