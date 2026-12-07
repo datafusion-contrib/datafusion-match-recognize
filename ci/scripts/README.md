@@ -43,7 +43,7 @@ ordinary and extended CI invoke these checks.
 
 | Path | Contract |
 | --- | --- |
-| [`modules/release_ci_status.py`](modules/release_ci_status.py) | Reads GitHub Actions results and requires successful `Code Quality`, `Build and Test`, `Public API MSRV`, and all six ordinary build/test worker jobs for the exact release commit |
+| [`modules/release_ci_status.py`](modules/release_ci_status.py) | Reads GitHub Actions results and requires successful `Code Quality`, `Build and Test`, `Public API MSRV`, and all seven ordinary build/test worker jobs for the exact release commit |
 | [`modules/export_tool_versions.sh`](modules/export_tool_versions.sh) | Exports repository tool pins to the `GITHUB_ENV` and `GITHUB_OUTPUT` files supplied by GitHub Actions |
 | [`modules/workspace_packages.py`](modules/workspace_packages.py) | Derives workspace inventories and version; checks SemVer for published crates and runs the packaged `quickstart` and `running_count` examples with default features after Cargo's dry run |
 | [`modules/rust_package_contents.py`](modules/rust_package_contents.py) | Checks that every publishable package contains `LICENSE`, `NOTICE`, all Rust source files, and registered example sources |
