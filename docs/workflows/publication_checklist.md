@@ -222,3 +222,25 @@ FROM (
 3. Re-benchmark those five queries without `StreamingMatchWindowExec` on each
    DataFusion major upgrade and retire `running_window.rs` once native
    `BoundedWindowAggExec` / `WindowAggExec` stays within parity.
+
+### `arrow-rs` `GenericByteViewArray::gc()` retains payloads behind NULL or masked views
+
+In Arrow 60.2.0, `GenericByteViewArray::gc()` walks raw view descriptors without
+checking the array's `NullBuffer`, so a NULL `Utf8View` or `BinaryView` row
+whose descriptor still points into a backing buffer has its unreachable payload
+copied into the compacted buffer. Likewise, compacting a nested container
+(`Struct`, `FixedSizeList`, `List`, `LargeList`, or `Map`) via child `.gc()`
+calls cannot drop out-of-line child payloads hidden behind a NULL parent row
+unless the caller propagates ancestor validity masks manually.
+
+- **Local impact:** `running_window::compact_array` (also used by
+  `HaloFinalizeExec` for nested boundary keys) delegates to `.gc()`, so
+  manually constructed Arrow inputs that attach a parent or leaf `NullBuffer`
+  without zeroing underlying descriptors can retain hidden payload bytes.
+  Normal SQL / DataFusion / Parquet execution produces empty (`0u128`) child
+  views for NULLs, so we avoid carrying custom recursive validity-mask
+  compaction plumbing locally.
+- **Action:** File an upstream `arrow-rs` issue/PR so
+  `GenericByteViewArray::gc()` skips NULL rows (canonicalizing their views to
+  `0u128`), and consider an upstream mask-aware compaction helper if nested
+  NULL masking is also needed there.
