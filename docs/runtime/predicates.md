@@ -103,6 +103,19 @@ and can classify eligible static comparisons after ordering—including over
 [hash-grouped ordered input](../explain.md#ordering-the-matcher-input)—reading
 the raw input once per batch.
 
+For eligible `ThresholdSafe` compact layouts that do not use replay-free one-row
+pruning and have no offset columns, demanded expressions, or neighbor lookups,
+that post-order classification runs once at matcher admission while the upstream
+sort or hash-grouped order transport stays narrow. The matcher widens retained
+history and the partition buffer to the working schema, trading extra memory
+residency while a match remains open (including under shared finite-pool
+concurrency) to avoid re-classifying buffered rows during replay. Other layouts
+keep their existing placement: compact inputs with virtual computed fields
+expand the selected head after lookahead and replay, scratch-only fields are
+supplied during fallback evaluation, and Halo retains its planned transport
+schema. In all multi-batch cases, head batch reconstruction and any Boolean
+bitmap concatenation remain separate from static classification.
+
 The matcher uses packed classification for eligible complete `Static` conditions
 and leading `AND` guards, which reject on `FALSE`. Leading `OR` guards
 (`BooleanOr`) instead short-circuit on `TRUE` through projected Boolean columns

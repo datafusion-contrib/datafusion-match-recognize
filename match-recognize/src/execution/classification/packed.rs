@@ -36,6 +36,33 @@ use datafusion::logical_expr::Operator;
 use std::ops::Range;
 use std::{cmp::Ordering, collections::BTreeMap};
 
+#[cfg(test)]
+thread_local! {
+    static CLASSIFIED_ROWS_PROBE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scoped test-only probe counting row positions passed to `StaticClassification::classify`.
+#[cfg(test)]
+pub(crate) struct ClassifiedRowsProbe(Option<usize>);
+
+#[cfg(test)]
+impl ClassifiedRowsProbe {
+    pub(crate) fn start() -> Self {
+        Self(CLASSIFIED_ROWS_PROBE.with(|p| p.replace(Some(0))))
+    }
+    pub(crate) fn count(&self) -> usize {
+        CLASSIFIED_ROWS_PROBE.with(|p| p.get().unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ClassifiedRowsProbe {
+    fn drop(&mut self) {
+        CLASSIFIED_ROWS_PROBE.with(|p| p.set(self.0));
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StaticClassification {
     columns: Vec<ColumnThresholds>,
@@ -794,6 +821,12 @@ impl StaticClassification {
         start: usize,
         out: &mut [u64],
     ) -> Result<()> {
+        #[cfg(test)]
+        CLASSIFIED_ROWS_PROBE.with(|probe| {
+            if let Some(count) = probe.get() {
+                probe.set(Some(count + out.len()));
+            }
+        });
         for column in &self.columns {
             column.classify(batch, start, out)?;
         }

@@ -270,12 +270,22 @@ impl SharedHistoryBuffer {
         &self.reservation
     }
 
+    #[cfg(test)]
     pub(crate) fn admit_input(
         &self,
         batch: &RecordBatch,
         shared: bool,
     ) -> Result<MemoryReservation> {
-        Self::validate_batch_schema(&self.schema, batch.schema_ref())?;
+        self.admit_input_with_schema(batch, &self.schema, shared)
+    }
+
+    pub(crate) fn admit_input_with_schema(
+        &self,
+        batch: &RecordBatch,
+        expected_schema: &SchemaRef,
+        shared: bool,
+    ) -> Result<MemoryReservation> {
+        Self::validate_batch_schema(expected_schema, batch.schema_ref())?;
 
         self.total_rows_appended
             .checked_add(batch.num_rows())
@@ -423,6 +433,12 @@ impl SharedHistoryBuffer {
 
     pub(crate) fn batch(&self, index: usize) -> &RecordBatch {
         &self.batches[index].batch
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::used_underscore_binding)]
+    pub(crate) fn batch_reserved_bytes(&self, index: usize) -> usize {
+        self.batches[index]._reservation.size()
     }
 
     pub(crate) fn contains_row(&self, row: usize) -> bool {
