@@ -565,3 +565,222 @@ async fn shared_slice_objects_are_charged_before_group_validation_yields() -> Re
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn two_schema_widening_validation_fail_closed_and_accounting() -> Result<()> {
+    use crate::execution::classification::{
+        ClassifiedPredicate, ClassifiedRowsProbe, MatchAwareClassification,
+        PredicateValidity, StaticClassification, StaticRule,
+    };
+    use datafusion::arrow::array::{ArrayRef, BooleanArray, Int32Array, Int64Array};
+    use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
+    use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+    use datafusion::common::{DataFusionError, ScalarValue};
+    use datafusion::logical_expr::Operator;
+
+    let f = Field::new;
+    let i32s = |v: Vec<Option<i32>>| Arc::new(Int32Array::from(v)) as ArrayRef;
+    let bs = |v: Vec<Option<bool>>| Arc::new(BooleanArray::from(v)) as ArrayRef;
+    let rb = |s: &SchemaRef, c| RecordBatch::try_new(Arc::clone(s), c);
+    let raw_sc = Arc::new(Schema::new(vec![
+        f("v", DataType::Int32, true),
+        f("a", DataType::Boolean, true),
+    ]));
+    let wide = Arc::new(Schema::new(vec![
+        f("v", DataType::Int32, true),
+        f("a", DataType::Boolean, true),
+        f("p", DataType::Boolean, true),
+        f("l", DataType::UInt64, false),
+    ]));
+    let grp = |batch: RecordBatch, is_complete, bk, rm| {
+        let r = PartitionRange {
+            start: 0,
+            end: batch.num_rows(),
+            is_complete,
+        };
+        InputBatch::Grouped(
+            GroupedBatch {
+                batch,
+                partition_ranges: vec![r],
+            },
+            bk,
+            rm,
+        )
+    };
+    let mk = |drop_p: bool, keyed: bool| {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let mem = MemoryConsumer::new("w").register(&pool);
+        let keys = keyed
+            .then(|| PhysicalSortExpr::new_default(Arc::new(Column::new("v", 0))))
+            .into_iter()
+            .collect();
+        let mut inp = PhysicalInput::new(
+            OrderedInput {
+                buffer: PartitionedBuffer::new(Arc::clone(&wide), keys, 128),
+                history: SharedHistoryBuffer::new(Arc::clone(&wide), mem.new_empty()),
+            },
+            WorkGovernor::default(),
+            SliceControl::default(),
+            mem,
+            None,
+        );
+        inp.input_schema = Arc::clone(&raw_sc);
+        // Rule 0 overwrites in-prefix `a` (col 1 < raw_len=2); rule 1 appends `p` (col 2), lane 3.
+        let mut preds = vec![ClassifiedPredicate {
+            bit: 1,
+            output: 1,
+            symbols: 2,
+            ..Default::default()
+        }];
+        if !drop_p {
+            preds.push(ClassifiedPredicate {
+                bit: 2,
+                output: 2,
+                validity: PredicateValidity::Column(0),
+                symbols: 4,
+                ..Default::default()
+            });
+        }
+        let rules = vec![
+            StaticRule::Literal(1, Operator::Eq, ScalarValue::Boolean(Some(true))),
+            StaticRule::Literal(0, Operator::Gt, ScalarValue::Int32(Some(0))),
+        ];
+        inp.classification = Some(Arc::new(MatchAwareClassification {
+            demanded: vec![],
+            offsets_only_demanded: false,
+            classifier: Arc::new(StaticClassification::for_predicates(rules).unwrap()),
+            predicates: preds,
+            eager: 0,
+            lane_column: Some(3),
+            required: 0,
+        }));
+        (
+            pool,
+            inp,
+            PatternMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+        )
+    };
+
+    let (mut tr, (pool, mut inp, m)) = (Vec::new(), mk(false, false));
+
+    // 1. Malformed raw transport fails with Internal before classification starts.
+    let bad = RecordBatch::try_from_iter([
+        ("v", Arc::new(Int64Array::from(vec![Some(1)])) as ArrayRef),
+        ("a", bs(vec![None])),
+    ])?;
+    let p = ClassifiedRowsProbe::start();
+    let ok = matches!(
+        inp.admit(Some(InputBatch::Ordered(bad, None)), &m).await,
+        Err(DataFusionError::Internal(_))
+    );
+    tr.push(format!(
+        "bad_transport => internal={ok} cls={} rows={} pool={}",
+        p.count(),
+        inp.ordered.history.end_index(),
+        pool.reserved()
+    ));
+    drop(p);
+
+    // 2. Narrowed non-null `v` + in-prefix Boolean overwrite with true bit under NULL.
+    let raw_tn: ArrayRef = Arc::new(BooleanArray::new(
+        BooleanBuffer::from(vec![true, true]),
+        Some(NullBuffer::from(vec![false, true])),
+    ));
+    let batch = RecordBatch::try_from_iter([
+        ("v", Arc::new(Int32Array::from(vec![1, 0])) as ArrayRef),
+        ("a", raw_tn),
+    ])?;
+    let p = ClassifiedRowsProbe::start();
+    inp.admit(Some(InputBatch::Ordered(batch, None)), &m)
+        .await?;
+    let h = inp.ordered.history.batch(0);
+    let alias = h.column(1).as_ref() == bs(vec![Some(false), Some(true)]).as_ref()
+        && h.column(2).as_ref() == bs(vec![Some(true), Some(false)]).as_ref();
+    let (w, r, c) = (
+        h.schema() == wide,
+        inp.ordered.history.end_index(),
+        p.count(),
+    );
+    drop((p, inp));
+    let pl = pool.reserved();
+    tr.push(format!(
+        "narrowed_and_alias => wide={w} alias={alias} cls={c} rows={r} post={pl}"
+    ));
+
+    // 3. Incomplete widening replacements fail closed without publishing or leaking leases.
+    let (pool, mut inp, m) = mk(true, false);
+    let b = rb(&raw_sc, vec![i32s(vec![Some(1), None]), bs(vec![None; 2])])?;
+    let err = inp
+        .admit(Some(InputBatch::Ordered(b, None)), &m)
+        .await
+        .is_err();
+    let (r, bf, pl) = (
+        inp.ordered.history.end_index(),
+        inp.ordered.buffer.buffered_rows(),
+        pool.reserved(),
+    );
+    tr.push(format!(
+        "fail_closed => err={err} rows={r} buf={bf} pool={pl}"
+    ));
+
+    // 4. Unshared closed-group: small vs 8 KiB overwritten raw col 1 resize identically.
+    let vs = i32s((0..256).map(|i| (i % 5 != 0).then_some(i % 3)).collect());
+    let big_a: ArrayRef =
+        Arc::new(BooleanArray::from(vec![Some(false); 65_536]).slice(0, 256));
+    let mut un = Vec::new();
+    for a in [bs(vec![None; 256]), big_a] {
+        let (pool, mut inp, m) = mk(false, false);
+        inp.admit(
+            Some(grp(rb(&raw_sc, vec![vs.clone(), a])?, true, None, None)),
+            &m,
+        )
+        .await?;
+        let ex = RecordBatchMemoryCounter::new()
+            .count_batch_with_array_overhead(inp.ordered.history.batch(0))
+            + 4 * size_of::<ArrayRef>();
+        let (hr, pr) = (inp.ordered.history.batch_reserved_bytes(0), pool.reserved());
+        drop(inp);
+        assert_eq!(pool.reserved(), 0);
+        un.push((hr == ex, hr, pr));
+    }
+    let same = un[0].1 == un[1].1 && un[0].2 == un[1].2;
+    tr.push(format!(
+        "unshared_closed => exact={}/{} same_pool={same}",
+        un[0].0, un[1].0
+    ));
+
+    // 5. Shared-backing keyed open-grouped slice through PhysicalInput::admit.
+    let orig = rb(&raw_sc, vec![vs, bs(vec![None; 256])])?;
+    let raw = orig.slice(0, 128);
+    let bk_bytes = RecordBatchMemoryCounter::new().count_batch_with_array_overhead(&orig);
+    let (pool, mut inp, m) = mk(false, true);
+    let (bk, rm) = (inp.memory.new_empty(), inp.memory.new_empty());
+    bk.try_grow(bk_bytes)?;
+    rm.try_grow(size_of::<PartitionRange>())?;
+    inp.admit(
+        Some(grp(raw.clone(), false, Some(Arc::new(bk)), Some(rm))),
+        &m,
+    )
+    .await?;
+    let mut cnt = RecordBatchMemoryCounter::new();
+    cnt.count_batch(&raw);
+    let wide_own = cnt.count_batch_with_array_overhead(inp.ordered.history.batch(0));
+    let exact = inp.ordered.history.batch_reserved_bytes(0)
+        == wide_own + 4 * size_of::<ArrayRef>();
+    let total = pool.reserved() - bk_bytes >= wide_own + 5 * size_of::<ArrayRef>();
+    drop(inp);
+    let pl = pool.reserved();
+    tr.push(format!(
+        "shared_open_grouped => exact={exact} total={total} post={pl}"
+    ));
+
+    assert_eq!(
+        tr.join("\n"),
+        "bad_transport => internal=true cls=0 rows=0 pool=0\n\
+         narrowed_and_alias => wide=true alias=true cls=2 rows=2 post=0\n\
+         fail_closed => err=true rows=0 buf=0 pool=0\n\
+         unshared_closed => exact=true/true same_pool=true\n\
+         shared_open_grouped => exact=true total=true post=0"
+    );
+    Ok(())
+}

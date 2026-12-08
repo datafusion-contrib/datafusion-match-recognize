@@ -981,4 +981,159 @@ split_utf8_over => got=(9, 0, 5) parity=true replay=0/0 floor>0=true post_drop=0
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn retained_static_memberships_sql_transcript() -> Result<()> {
+        use crate::execution::classification::ClassifiedRowsProbe;
+        use datafusion::arrow::compute::concat_batches;
+
+        fn find_exec(p: &Arc<dyn ExecutionPlan>) -> &MatchRecognizePatternExec {
+            p.downcast_ref::<MatchRecognizePatternExec>()
+                .unwrap_or_else(|| find_exec(p.children()[0]))
+        }
+        let gate_tag = |e: &MatchRecognizePatternExec| {
+            let (sc, p, pol) = (e.children()[0].schema(), e.program(), e.policy());
+            let r =
+                retained_input_schema(&sc, p, pol.retention(), pol.replay_free_pruning());
+            let (cw, rw) = (sc.fields().len(), r.fields().len());
+            let m = match &p.virtual_input {
+                Some(v) if rw == v.working_schema.fields().len() && rw > cw => "wide",
+                _ if rw == cw => "narrow",
+                _ => "bad",
+            };
+            format!("{m}({cw}->{rw})")
+        };
+        let chunks = |b: &RecordBatch, n: usize| -> Vec<RecordBatch> {
+            (0..b.num_rows())
+                .step_by(n)
+                .map(|s| b.slice(s, (b.num_rows() - s).min(n)))
+                .collect()
+        };
+        let nrows =
+            |b: &[RecordBatch]| b.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let run = |bs: Vec<RecordBatch>, sz: usize, sql: String| async move {
+            let ctx = sql_ctx(false, bs[0].schema(), bs, sz)?;
+            let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+            let e = find_exec(&plan);
+            let gate = gate_tag(e);
+            let probe = ClassifiedRowsProbe::start();
+            let out = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+            let rep = e.metrics().unwrap().sum_by_name("replay_prepared_rows");
+            Ok::<_, datafusion::error::DataFusionError>((
+                gate,
+                probe.count(),
+                rep.unwrap().as_usize() > 0,
+                out,
+            ))
+        };
+
+        let mut tr = Vec::new();
+        let full = RecordBatch::try_from_iter([
+            ("ts", i64a(0..256)),
+            (
+                "flag",
+                Arc::new(Int32Array::from_iter_values(
+                    (0..256).map(|i| i32::from(i == 255)),
+                )) as ArrayRef,
+            ),
+            (
+                "val",
+                Arc::new(Int64Array::from_iter(
+                    (0..256).map(|i| (i > 0).then_some(1)),
+                )),
+            ),
+        ])?;
+        let eof_bs = chunks(&full.slice(0, 255), 64);
+        let mut bs = eof_bs.clone();
+        bs.push(full.slice(255, 1));
+
+        // 1. Eligible 4-head ALL ROWS: classifies once per input row across replay.
+        let all_sql = "SELECT s, ct, ts, c, m FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES SUM(A.val) AS s, COUNT(A.val) AS ct, CLASSIFIER() AS c, MATCH_NUMBER() AS m ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS flag = 1)";
+        let (g, cls, rep, out) = run(bs.clone(), 64, all_sql.into()).await?;
+        let got = concat_batches(&out[0].schema(), &out)?;
+        let es: ArrayRef = Arc::new(Int64Array::from_iter(
+            [None]
+                .into_iter()
+                .chain((1..=254).map(Some))
+                .chain([Some(254)]),
+        ));
+        let ce: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..256).map(|i| if i < 255 { "A" } else { "B" }),
+        ));
+        let ec = i64a((0..=254).chain([254]));
+        assert_eq!(
+            got.columns(),
+            &[es, ec, i64a(0..256), ce, i64a(vec![1; 256])]
+        );
+        tr.push(format!(
+            "all_rows => {g} cls={cls} rep>0={rep} n={}",
+            got.num_rows()
+        ));
+
+        // 2. Eligible buffered ONE ROW + EOF without terminator.
+        let one_sql = "SELECT f1, s, ct FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FIRST(A.val, 1) AS f1, SUM(A.val) AS s, COUNT(A.val) AS ct ONE ROW PER MATCH PATTERN (A+ B) DEFINE A AS flag = 0, B AS flag = 1)";
+        let (g, cls, rep, out) = run(bs.clone(), 64, one_sql.into()).await?;
+        assert_eq!(nrows(&out), 1);
+        let eq = first_i64_row(out.iter().find(|b| b.num_rows() > 0).unwrap())
+            == [1, 254, 254];
+        tr.push(format!("one_row => {g} cls={cls} rep>0={rep} eq={eq}"));
+
+        let (g, cls, rep, out) = run(eof_bs, 64, all_sql.into()).await?;
+        let (w, n) = (g.starts_with("wide"), nrows(&out));
+        tr.push(format!("eof => wide={w} cls={cls} rep>0={rep} n={n}"));
+
+        // 3. Five negative gate controls stay narrow.
+        for (lbl, sql) in [
+            (
+                "ctrl_replay_free",
+                "SELECT s, ct FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES SUM(A.val) AS s, COUNT(A.val) AS ct ONE ROW PER MATCH PATTERN (A+ B) DEFINE A AS flag = 0, B AS flag = 1)",
+            ),
+            (
+                "ctrl_end_anchor",
+                "SELECT ts, c FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES CLASSIFIER() AS c ALL ROWS PER MATCH PATTERN (A+ B $) DEFINE A AS flag = 0, B AS flag = 1)",
+            ),
+            (
+                "ctrl_neighbor",
+                "SELECT ts, c FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES CLASSIFIER() AS c ALL ROWS PER MATCH PATTERN (A+ B) DEFINE A AS flag = 0 AND PREV(flag) = 0, B AS flag = 1)",
+            ),
+            (
+                "ctrl_demanded",
+                "SELECT ts, c FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES CLASSIFIER() AS c ALL ROWS PER MATCH PATTERN (A+ B) DEFINE A AS flag = 0, B AS 1 / flag = 1)",
+            ),
+            (
+                "ctrl_scratch",
+                "SELECT ts, m FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES MATCH_NUMBER() AS m ALL ROWS PER MATCH PATTERN (A+ B) DEFINE A AS SUM(A.val) IS NULL OR SUM(A.val) > -1000000, B AS COUNT(A.ts) = 255)",
+            ),
+        ] {
+            let ctx = sql_ctx(false, bs[0].schema(), bs.clone(), 64)?;
+            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+            let e = find_exec(&plan);
+            let extra = match lbl {
+                "ctrl_replay_free" => format!(" rf={}", e.policy().replay_free_pruning()),
+                "ctrl_end_anchor" => format!(" ret={:?}", e.policy().retention()),
+                "ctrl_scratch" => {
+                    let cw = e.children()[0].schema().fields().len();
+                    let v = e.program().virtual_input.as_ref().unwrap();
+                    let ok = v.working_schema.fields().len() == cw
+                        && v.fallback_schema.fields().len() > cw;
+                    format!(" scratch={ok}")
+                }
+                _ => String::new(),
+            };
+            tr.push(format!("{lbl} => {}{extra}", gate_tag(e)));
+        }
+
+        assert_eq!(
+            tr.join("\n"),
+            "all_rows => wide(3->6) cls=256 rep>0=true n=256\n\
+             one_row => wide(3->6) cls=256 rep>0=true eq=true\n\
+             eof => wide=true cls=255 rep>0=true n=0\n\
+             ctrl_replay_free => narrow(3->3) rf=true\n\
+             ctrl_end_anchor => narrow(2->2) ret=LogicalPartitionBoundaryOnly\n\
+             ctrl_neighbor => narrow(2->2)\n\
+             ctrl_demanded => narrow(5->5)\n\
+             ctrl_scratch => narrow(2->2) scratch=true"
+        );
+        Ok(())
+    }
 }

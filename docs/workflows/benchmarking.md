@@ -106,7 +106,7 @@ ordered `COUNT`, memory exhaustion and recovery, and shared-pool concurrency
 without flaky timing thresholds.
 
 Plain `cargo mt bench` runs Core (`C01`–`C48`). Use `--suite diagnostic`
-for feature-specific measurements (`D01`–`D21`). Use
+for feature-specific measurements (`D01`–`D23`). Use
 `cargo mtd bench --list` to list the suites, groups, and tiers. Compare
 latency and correctness within each suite. See the
 [benchmark corpus](../../match-recognize-testing-e2e/test_files/benchmarks/README.md).

@@ -24,6 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 use super::InputBatch;
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_hash_grouped_order::GroupedBatch;
@@ -33,6 +34,7 @@ use crate::execution::metrics::PatternMetrics;
 use crate::execution::storage::buffer::{
     GroupedRanges, PartitionedBuffer, RawPhysicalHead,
 };
+use crate::execution::storage::collection::BatchCollection;
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 
 pub(crate) struct OrderedInput {
@@ -45,9 +47,14 @@ pub(crate) struct OrderedInput {
 pub(crate) struct PhysicalInput {
     pub(crate) classification:
         Option<Arc<crate::execution::classification::MatchAwareClassification>>,
-    /// For a compact child, keep ordered history raw and attach derived arrays to
-    /// the selected head only after lookahead and replay have finished.
-    pub(crate) working_schema: Option<datafusion::arrow::datatypes::SchemaRef>,
+    /// Declared transport schema validated on raw admission before widening.
+    pub(crate) input_schema: SchemaRef,
+    /// Working schema for compact layouts whose retained history stays at the raw
+    /// transport width (for example, replay-free one-row pruning, complete-partition
+    /// retention, or neighbor/offset classification) and attaches derived arrays to
+    /// the selected head after lookahead and replay. `None` when retained history
+    /// already stores the post-order working schema.
+    pub(crate) working_schema: Option<SchemaRef>,
     pub(crate) ordered: OrderedInput,
     pub(crate) governor: WorkGovernor,
     pub(crate) slice: SliceControl,
@@ -75,8 +82,10 @@ impl PhysicalInput {
         memory: MemoryReservation,
         abort: Option<Arc<AtomicBool>>,
     ) -> Self {
+        let input_schema = Arc::clone(ordered.history.schema());
         Self {
             classification: None,
+            input_schema,
             working_schema: None,
             ordered,
             governor,
@@ -129,10 +138,11 @@ impl PhysicalInput {
             metrics.input_rows.add(batch.num_rows());
             // Charge slice Array objects before classification or grouped validation
             // can suspend; shared_backing covers only the original arrays/buffers.
-            let memory = self
-                .ordered
-                .history
-                .admit_input(&batch, shared_backing.is_some())?;
+            let memory = self.ordered.history.admit_input_with_schema(
+                &batch,
+                &self.input_schema,
+                shared_backing.is_some(),
+            )?;
             // Move the batch into this scope so it drops before its admission lease.
             let batch = batch;
             // Retain the raw view across classification so final accounting can
@@ -150,14 +160,20 @@ impl PhysicalInput {
                 .clone()
                 .filter(|c| self.working_schema.is_none() && !c.needs_neighbors())
             {
-                let replacements =
+                let mut replacements =
                     classifier.prepare(&batch, self, &memory, None).await?;
-                let (schema, mut columns, _) = batch.into_parts();
-                for (index, array) in replacements {
-                    columns[index] = array;
-                }
-                let batch = datafusion::arrow::record_batch::RecordBatch::try_new(
-                    schema, columns,
+                let target_schema = if self.ordered.history.schema().fields().len()
+                    > batch.num_columns()
+                {
+                    Arc::clone(self.ordered.history.schema())
+                } else {
+                    batch.schema()
+                };
+                let batch = BatchCollection::replace_input_columns(
+                    batch,
+                    &target_schema,
+                    &mut replacements,
+                    &memory,
                 )?;
                 if shared_backing.is_none() {
                     SharedHistoryBuffer::resize_input_admission(&batch, &memory, false)?;
@@ -392,20 +408,39 @@ mod admission_drop_tests {
 
     #[tokio::test]
     async fn admission_error_and_cancellation_drop_arrays_before_leases() -> Result<()> {
-        // Deny input admission, the shared-source clone, or the finished lane array;
-        // otherwise cancel while classification is suspended before publication.
-        for fail_at in [1, 2, 3, usize::MAX] {
+        use crate::execution::classification::{ClassifiedPredicate, PredicateValidity};
+        use datafusion::arrow::array::{BooleanArray, UInt64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+
+        // Deny input admission, shared-source clone, or each finished predicate/lane/handle
+        // reservation (same-width 1..=3, widening 1..=6); MAX=mid-classify, 0=after 6th grow.
+        let cases = [1, 2, 3, usize::MAX].into_iter().map(|f| (false, f)).chain(
+            [1, 2, 3, 4, 5, 6, usize::MAX, 0]
+                .into_iter()
+                .map(|f| (true, f)),
+        );
+        for (widen, fail_at) in cases {
+            let col1: (&str, ArrayRef) = if widen {
+                ("alias", Arc::new(BooleanArray::from(vec![None; 1024])))
+            } else {
+                ("lane", Arc::new(UInt64Array::from(vec![0; 1024])))
+            };
             let batch = RecordBatch::try_from_iter([
                 (
                     "value",
                     Arc::new(Int32Array::from(vec![7; 1024])) as ArrayRef,
                 ),
-                (
-                    "lane",
-                    Arc::new(datafusion::arrow::array::UInt64Array::from(vec![0; 1024]))
-                        as ArrayRef,
-                ),
+                col1,
             ])?;
+            let raw_schema = batch.schema();
+            let schema = if widen {
+                let mut fs = raw_schema.fields().to_vec();
+                fs.push(Arc::new(Field::new("pred", DataType::Boolean, true)));
+                fs.push(Arc::new(Field::new("lane", DataType::UInt64, false)));
+                Arc::new(Schema::new(fs))
+            } else {
+                Arc::clone(&raw_schema)
+            };
             let source = Arc::downgrade(batch.column(0));
             let pool = Arc::new(ObservedPool {
                 inner: GreedyMemoryPool::new(1 << 20),
@@ -419,7 +454,6 @@ mod admission_drop_tests {
             let native_pool: Arc<dyn MemoryPool> = pool.clone();
             let memory =
                 MemoryConsumer::new("ordered-input-drop-test").register(&native_pool);
-            let schema = batch.schema();
             let mut input = PhysicalInput::new(
                 OrderedInput {
                     buffer: PartitionedBuffer::new(Arc::clone(&schema), vec![], 1),
@@ -430,20 +464,41 @@ mod admission_drop_tests {
                 memory,
                 None,
             );
+            input.input_schema = raw_schema;
+            let p = |bit, output, symbols, validity| ClassifiedPredicate {
+                bit,
+                output,
+                symbols,
+                validity,
+                ..Default::default()
+            };
+            let mut rules = vec![StaticRule::Literal(
+                0,
+                Operator::Eq,
+                ScalarValue::Int32(Some(7)),
+            )];
+            let predicates = if widen {
+                rules.push(StaticRule::Literal(
+                    0,
+                    Operator::Gt,
+                    ScalarValue::Int32(Some(0)),
+                ));
+                vec![
+                    p(1, 1, 2, PredicateValidity::NonNull),
+                    p(2, 2, 4, PredicateValidity::Column(0)),
+                ]
+            } else {
+                vec![]
+            };
             input.classification = Some(Arc::new(MatchAwareClassification {
                 demanded: vec![],
                 offsets_only_demanded: false,
                 classifier: Arc::new(
-                    StaticClassification::for_predicates(vec![StaticRule::Literal(
-                        0,
-                        Operator::Eq,
-                        ScalarValue::Int32(Some(7)),
-                    )])
-                    .unwrap(),
+                    StaticClassification::for_predicates(rules).unwrap(),
                 ),
-                predicates: vec![],
+                predicates,
                 eager: 0,
-                lane_column: Some(1),
+                lane_column: Some(if widen { 3 } else { 1 }),
                 required: 0,
             }));
             let baseline = pool.reserved();
@@ -465,14 +520,23 @@ mod admission_drop_tests {
                 Some(range_memory),
             );
             pool.grows.store(0, Ordering::Relaxed);
-            pool.fail_at.store(fail_at, Ordering::Relaxed);
-            pool.armed.store(true, Ordering::Relaxed);
+            pool.fail_at.store(
+                if fail_at == 0 { usize::MAX } else { fail_at },
+                Ordering::Relaxed,
+            );
+            pool.armed.store(fail_at != 0, Ordering::Relaxed);
             let metrics = PatternMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
             let mut admitting = Box::pin(input.admit(Some(batch), &metrics));
             if fail_at == usize::MAX {
                 assert!(futures::poll!(admitting.as_mut()).is_pending());
                 assert!(source.strong_count() > 0);
                 assert_eq!(pool.releases.load(Ordering::Relaxed), 0);
+            } else if fail_at == 0 {
+                while pool.grows.load(Ordering::Relaxed) < 6 {
+                    assert!(futures::poll!(admitting.as_mut()).is_pending());
+                }
+                assert!(source.strong_count() > 0 && pool.reserved() > baseline);
+                pool.armed.store(true, Ordering::Relaxed);
             } else {
                 assert!(matches!(
                     admitting.as_mut().await,
@@ -485,7 +549,7 @@ mod admission_drop_tests {
             assert!(pool.releases.load(Ordering::Relaxed) > 0);
             assert!(
                 !pool.premature_release.load(Ordering::Relaxed),
-                "failure point {fail_at}"
+                "widen={widen} fail_at={fail_at}"
             );
             assert!(source.upgrade().is_none());
             assert_eq!(pool.reserved(), baseline);

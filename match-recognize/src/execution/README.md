@@ -36,7 +36,18 @@ and execute through [`stream/stateful_stream.rs`](stream/stateful_stream.rs).
 The physical [`classification.rs`](physical/classification.rs) binder prepares
 ordered input for the shared [`classification/`](classification/) adapter, which
 supplies vectorized `PackedComparisons` / `PackedNavigation` membership for
-input-only predicates.
+input-only predicates. For eligible `ThresholdSafe`, non-pruning compact layouts
+without offsets, demanded expressions, or neighbor lookups, ordered input stays
+narrow through sorting and hash-grouped ordering and widens to the working
+schema once at matcher admission, retaining the derived membership columns in
+`PartitionedBuffer` and `SharedHistoryBuffer` while a match stays open so replay
+skips repeated classification. Other layouts keep their existing placement:
+compact inputs with virtual computed fields expand the selected head after
+lookahead and replay, scratch-only fields are supplied during fallback
+evaluation, and Halo retains its planned transport schema (head reconstruction
+and any Boolean bitmap concatenation in
+[`matching/collection_batch.rs`](matching/collection_batch.rs) remain separate
+from classification).
 Demanded expressions and candidate state use the same direct, Lane, and General
 pipeline, including retained input, output, memory accounting, and scheduling.
 

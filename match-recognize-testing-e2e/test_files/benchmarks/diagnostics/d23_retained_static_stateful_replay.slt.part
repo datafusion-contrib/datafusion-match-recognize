@@ -1,0 +1,56 @@
+# D23: Multi-head threshold replay over stateful ONE ROW PER MATCH with retained static memberships
+# CASE_ID: BM-DIAG-D23
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: static-classification
+# BENCHMARK_TIER: portable
+# DIAGNOSTIC_TARGET: retained-static-stateful-replay
+# DIAGNOSTIC_CONTROL: without-static-extraction
+# No standalone flag disables post-sort static membership retention alone.
+# Compare `default` across revisions to isolate retained static memberships on multi-head replay;
+# `without-static-extraction` disables static predicate extraction on `BREAK_OUT` for same-binary `--auto-control`.
+# BENCHMARK_PRESORT: l_linestatus; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query TIIIIIR
+SELECT
+    l_linestatus,
+    match_no,
+    first_ok,
+    last_ok,
+    run_rows,
+    steady_rows,
+    peak_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_linestatus
+    ORDER BY l_shipdate, l_orderkey, l_linenumber
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        FIRST(l_orderkey) AS first_ok,
+        LAST(l_orderkey) AS last_ok,
+        COUNT(*) AS run_rows,
+        COUNT(STEADY.l_orderkey) AS steady_rows,
+        LAST(BREAK_OUT.l_extendedprice) AS peak_price
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (OPEN_MARK STEADY+ BREAK_OUT)
+    DEFINE
+        OPEN_MARK AS l_quantity <= 2
+            AND l_discount = 0.00
+            AND l_tax = 0.00
+            AND l_shipmode IN ('AIR', 'RAIL', 'SHIP'),
+        STEADY AS l_quantity < 50
+            OR l_discount > 0.00
+            OR l_tax > 0.00
+            OR l_shipinstruct <> 'DELIVER IN PERSON'
+            OR l_shipmode <> 'RAIL',
+        BREAK_OUT AS l_quantity = 50
+            AND l_discount = 0.00
+            AND l_tax = 0.00
+            AND l_shipinstruct = 'DELIVER IN PERSON'
+            AND l_shipmode = 'RAIL'
+            AND l_extendedprice > AVG(STEADY.l_extendedprice)
+)
+ORDER BY l_linestatus, match_no
+----
+F 1 48102 48263 9075 9073 59564.5
+O 1 35524 38112 5452 5450 63868.5

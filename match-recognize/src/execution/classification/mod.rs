@@ -24,6 +24,8 @@ pub(crate) use navigation::{
 };
 #[cfg(feature = "proto")]
 pub(crate) use packed::ClassifiedPartitionFilter;
+#[cfg(test)]
+pub(crate) use packed::ClassifiedRowsProbe;
 pub(crate) use packed::{ColumnPredicate, StaticClassification};
 /// Maximum rows per packed classification pass.
 pub(crate) const PACKED_CLASSIFY_CHUNK_ROWS: usize = 512;

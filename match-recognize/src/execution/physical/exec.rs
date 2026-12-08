@@ -276,6 +276,11 @@ impl PlannedRuntimePolicy {
         self.retention
     }
 
+    #[cfg(all(test, feature = "sql"))]
+    pub(in crate::execution) const fn replay_free_pruning(self) -> bool {
+        self.replay_free_pruning
+    }
+
     pub(crate) const fn bounded_streaming_memory(self) -> bool {
         self.bounded_streaming_memory
     }

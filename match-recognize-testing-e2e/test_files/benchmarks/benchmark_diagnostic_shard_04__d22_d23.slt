@@ -1,0 +1,5 @@
+# CASE_ID: BM-DIAG-SHD-004
+# Suite B (Optimization Diagnostics) shard 4: D22-D23
+
+include diagnostics/d22_retained_static_all_rows_replay.slt.part
+include diagnostics/d23_retained_static_stateful_replay.slt.part

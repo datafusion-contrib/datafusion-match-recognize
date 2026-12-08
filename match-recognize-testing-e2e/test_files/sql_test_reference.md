@@ -37,7 +37,7 @@ comparison benchmark suites (`execution/`, `explain/`, and `benchmarks/`).
 
 Top-level `benchmarks/` contains the multi-engine benchmark suites:
 - `benchmarks/core/` (`C01`–`C48`) for Suite A cross-engine Core workloads
-- `benchmarks/diagnostics/` (`D01`–`D21`) for Suite B optimization diagnostics
+- `benchmarks/diagnostics/` (`D01`–`D23`) for Suite B optimization diagnostics
 - `benchmarks/tpcds/queries/` (`Q01`–`Q16`) for scalable TPC-DS companion queries
 The discoverable wrappers are the sibling Core, Diagnostic, and TPC-DS `.slt`
 shards.
@@ -255,7 +255,7 @@ Built-in benchmark queries are include-only parts below `benchmarks/`:
 | Dataset & Suite | Filenames | Stable case IDs |
 | --- | --- | --- |
 | TPC-H Core (`--suite core`) | `core/c01*.slt.part` through `c48*.slt.part` | `BM-CORE-C01` through `BM-CORE-C48` |
-| TPC-H Diagnostic (`--suite diagnostic`) | `diagnostics/d01*.slt.part` through `d21*.slt.part` | `BM-DIAG-D01` through `BM-DIAG-D21` |
+| TPC-H Diagnostic (`--suite diagnostic`) | `diagnostics/d01*.slt.part` through `d23*.slt.part` | `BM-DIAG-D01` through `BM-DIAG-D23` |
 | TPC-DS (`--dataset tpcds`) | `tpcds/queries/q01*.slt.part` through `q16*.slt.part` | `BM-TPCDS-Q01` through `BM-TPCDS-Q16` |
 
 Each part declares structured metadata (`# BENCHMARK_SUITE:`, `# BENCHMARK_GROUP:`,

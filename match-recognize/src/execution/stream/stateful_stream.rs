@@ -48,6 +48,28 @@ use crate::nfa_executor::ExecutePatternInput;
 #[cfg(test)]
 use crate::execution::tests::engine_lifecycle::{Observer, Phase};
 
+fn retained_input_schema(
+    transport: &datafusion::arrow::datatypes::SchemaRef,
+    program: &ExecutableMatchProgram,
+    retention: PartitionRetention,
+    replay_free_pruning: bool,
+) -> datafusion::arrow::datatypes::SchemaRef {
+    let eligible = !replay_free_pruning
+        && retention == PartitionRetention::ThresholdSafe
+        && program.offset_columns.is_none()
+        && program
+            .classification
+            .as_ref()
+            .is_some_and(|c| c.demanded.is_empty() && !c.needs_neighbors());
+    program
+        .virtual_input
+        .as_ref()
+        .filter(|m| {
+            eligible && m.working_schema.fields().len() > transport.fields().len()
+        })
+        .map_or_else(|| Arc::clone(transport), |m| Arc::clone(&m.working_schema))
+}
+
 pub(crate) fn match_aware_stream(
     input: ExecutePatternInput,
     slice: SliceControl,
@@ -97,13 +119,20 @@ pub(crate) fn match_aware_stream(
             .register(&task_context.runtime_env().memory_pool),
     );
 
+    let transport_schema = input.schema();
+    let retained_schema = retained_input_schema(
+        &transport_schema,
+        program,
+        partition_retention,
+        replay_free_pruning,
+    );
     let buffer = match partition_retention {
         PartitionRetention::ThresholdSafe => {
-            PartitionedBuffer::new(input.schema(), sort_keys, flush_threshold)
+            PartitionedBuffer::new(retained_schema, sort_keys, flush_threshold)
         }
         PartitionRetention::LogicalPartitionBoundaryOnly => {
             PartitionedBuffer::new_at_logical_partition_boundaries(
-                input.schema(),
+                retained_schema,
                 sort_keys,
             )
         }
@@ -124,6 +153,7 @@ pub(crate) fn match_aware_stream(
         candidate_start_core_rows,
         state_memory,
     )?;
+    driver.input.input_schema = transport_schema;
     if replay_free_pruning {
         driver.enable_replay_free_pruning();
     }
