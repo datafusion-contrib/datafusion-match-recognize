@@ -67,7 +67,7 @@ pub enum BenchmarkSuite {
     /// Honest cross-engine core suite (`C01`..`C48`).
     #[default]
     Core,
-    /// Optimization diagnostic suite (`D01`..`D21`).
+    /// Optimization diagnostic suite (`D01`..`D23`).
     Diagnostic,
 }
 
@@ -1632,15 +1632,15 @@ mod tests {
 
         assert_eq!(
             diag_queries.len(),
-            21,
-            "Suite B must contain exactly 21 Diagnostic queries (D01-D21)"
+            23,
+            "Suite B must contain exactly 23 Diagnostic queries (D01-D23)"
         );
         for (index, query) in diag_queries.iter().enumerate() {
             let expected_id = format!("D{:02}", index + 1);
             assert_eq!(
                 query.id.as_deref(),
                 Some(expected_id.as_str()),
-                "Diagnostic query order must be contiguous D01..D21"
+                "Diagnostic query order must be contiguous D01..D23"
             );
             let QuerySource::BenchmarkFile(path) = &query.source else {
                 panic!("built-in source");

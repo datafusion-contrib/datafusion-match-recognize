@@ -1,0 +1,54 @@
+# D22: Multi-head threshold replay over ALL ROWS PER MATCH with retained static memberships
+# CASE_ID: BM-DIAG-D22
+# BENCHMARK_SUITE: diagnostic
+# BENCHMARK_GROUP: static-classification
+# BENCHMARK_TIER: portable
+# DIAGNOSTIC_TARGET: retained-static-all-rows-replay
+# DIAGNOSTIC_CONTROL: without-compact-paths
+# No standalone flag disables post-sort static membership retention alone.
+# Compare `default` across revisions to isolate retained static memberships on multi-head replay;
+# `without-compact-paths` forces full match-path materialization for same-binary `--auto-control`.
+# BENCHMARK_PRESORT: l_linestatus; l_shipdate ASC, l_orderkey ASC, l_linenumber ASC
+
+query TIIIR
+WITH matches AS (
+    SELECT l_linestatus, match_no, sym, l_orderkey, l_extendedprice
+    FROM lineitem
+    MATCH_RECOGNIZE (
+        PARTITION BY l_linestatus
+        ORDER BY l_shipdate, l_orderkey, l_linenumber
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            CLASSIFIER() AS sym
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (OPEN_MARK STEADY+ RARE_SPIKE)
+        DEFINE
+            OPEN_MARK AS l_quantity <= 2
+                AND l_discount = 0.00
+                AND l_tax = 0.00
+                AND l_shipmode IN ('AIR', 'RAIL', 'SHIP'),
+            STEADY AS l_quantity < 50
+                OR l_discount > 0.00
+                OR l_tax > 0.00
+                OR l_shipinstruct <> 'DELIVER IN PERSON'
+                OR l_shipmode <> 'RAIL',
+            RARE_SPIKE AS l_quantity = 50
+                AND l_discount = 0.00
+                AND l_tax = 0.00
+                AND l_shipinstruct = 'DELIVER IN PERSON'
+                AND l_shipmode = 'RAIL'
+    )
+)
+SELECT
+    l_linestatus,
+    COUNT(*) AS matched_rows,
+    MAX(match_no) AS match_cnt,
+    SUM(CASE WHEN sym = 'STEADY' THEN 1 ELSE 0 END) AS steady_cnt,
+    ROUND(SUM(l_extendedprice), 2) AS total_price
+FROM matches
+GROUP BY l_linestatus
+ORDER BY l_linestatus
+----
+F 9075 1 9073 323029796.36
+O 5452 1 5450 193225746.52
