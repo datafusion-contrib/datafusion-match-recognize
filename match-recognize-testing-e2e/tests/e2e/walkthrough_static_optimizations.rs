@@ -297,12 +297,12 @@ async fn fallible_static_navigation_caches_clean_batches_and_keeps_lazy_errors()
         let ctx = ConfidenceContextBuilder::new(batch_size, 1, config)
             .build()
             .await?;
-        run_statement(&ctx, "CREATE TABLE ticks AS SELECT value AS id, value * 2 AS ts FROM generate_series(0, 129)", "ticks").await?;
+        run_statement(&ctx, "CREATE TABLE ticks AS SELECT value AS id, CAST(value * 2 AS DECIMAL(38, 0)) AS ts FROM generate_series(0, 129)", "ticks").await?;
         let (rows, plan) = run_query_with_plan(
             &ctx,
             "SELECT n FROM ticks MATCH_RECOGNIZE (
         ORDER BY id MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (A B*)
-        DEFINE B AS B.ts - PREV(B.ts) <= 100
+        DEFINE B AS B.ts - PREV(B.ts) <= CAST(100 AS DECIMAL(38, 0))
     )",
             &format!("checked navigation batch={batch_size} slice={slice}"),
         )

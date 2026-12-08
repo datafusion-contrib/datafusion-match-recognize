@@ -299,11 +299,11 @@ async fn safe_anchor_bounds_prepare_once_and_preserve_complete_results() -> Test
 async fn declined_anchor_shapes_retain_original_evaluation_scope() -> TestResult<()> {
     for (label, input, value, probe, predicate, backend, evaluator) in [
         (
-            "integer addition",
-            "(1,1,0,'10','11'),(1,2,1,'11','11'),(1,3,9,'9223372036854775807','0')",
-            "CAST(raw_value AS BIGINT)",
-            "CAST(raw_probe AS BIGINT)",
-            "probe <= FIRST(A.value) + CAST(1 AS BIGINT)",
+            "Decimal128 addition",
+            "(1,1,0,'10','11'),(1,2,1,'11','11'),(1,3,9,'999999999999999999999999999999999999.99','0')",
+            "CAST(raw_value AS DECIMAL(38,2))",
+            "CAST(raw_probe AS DECIMAL(38,2))",
+            "probe <= FIRST(A.value) + CAST(1.00 AS DECIMAL(38,2))",
             "@A:Registers",
             "vm:direct-expr",
         ),

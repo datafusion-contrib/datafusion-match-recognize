@@ -88,8 +88,7 @@ async fn walkthrough_s6_retains_the_documented_typed_sources_and_operations()
             let (guard_and_count, comparison) = operands(plan.root(), VmBinaryOp::And);
             let (guard, count_limit) = operands(guard_and_count, VmBinaryOp::And);
             let (count, three) = operands(count_limit, VmBinaryOp::Le);
-            let (temperature, threshold) = operands(comparison, VmBinaryOp::Ge);
-            let (first, five) = operands(threshold, VmBinaryOp::Add);
+            let (temperature, first) = operands(comparison, VmBinaryOp::Ge);
             assert!(matches!(
                 source(guard),
                 VmSourceRef::StaticPredicate { bool_idx: 0 }
@@ -110,12 +109,8 @@ async fn walkthrough_s6_retains_the_documented_typed_sources_and_operations()
                 source(three),
                 VmSourceRef::Literal(VmLiteral::Int64(Some(3)))
             ));
-            assert!(matches!(
-                source(five),
-                VmSourceRef::Literal(VmLiteral::Int64(Some(5)))
-            ));
             assert_eq!(plan.row_columns(), ["temperature"]);
-            assert_eq!(plan.value_slots(), 4);
+            assert_eq!(plan.value_slots(), 3);
             found = true;
         }
         Ok(TreeNodeRecursion::Continue)
@@ -128,7 +123,7 @@ async fn walkthrough_s6_retains_the_documented_typed_sources_and_operations()
         &[
             "WARM: Incremental{vm:direct-expr}",
             "count(Int64(1))@WARM:Registers",
-            "first_value(readings.temperature)@COLD:Registers",
+            "first_value(__mr_expr_0)@COLD:Registers",
         ],
     );
     Ok(())
