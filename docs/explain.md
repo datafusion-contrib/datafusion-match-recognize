@@ -93,7 +93,7 @@ MatchRecognizePatternExec: pattern=[COLD++ WARM+], input_mode=HashGrouped,
   defines=[COLD: Static, WARM: Incremental{vm:direct-expr} [...] +DirectPredicateExpr +static_predicate:and(...)],
   static_input=PackedComparisons,
   aggregates=[__mr_managed_agg_0=count(Int64(1))@WARM:Registers[Compact],
-              __mr_managed_agg_1=first_value(readings.temperature)@COLD:Registers[Compact]],
+              __mr_managed_agg_1=first_value(__mr_expr_0)@COLD:Registers[Compact]],
   register_writers=[WARM[Inc r0]]
 ```
 

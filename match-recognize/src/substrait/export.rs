@@ -277,7 +277,7 @@ fn is_runtime_placeholder_column(node: &MatchRecognize, name: &str) -> bool {
 ///
 /// First apply DataFusion's type coercion to the retained expression. If the
 /// optimized projection still differs, delegate safe, non-fallible subtrees
-/// (bound columns, lossless widening casts, pure literal expressions,
+/// (bound columns, lossless widening casts, pure literals, wrapping integer +,-,*,
 /// comparisons, Boolean connectives, `BETWEEN`, `IN` lists, and default-escape
 /// `LIKE`) directly to DataFusion's own [`ExprSimplifier`] so optimizer rewrites
 /// stay in lockstep without simplifying functions, volatile expressions, or
@@ -491,6 +491,22 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
             ) =>
         {
             Ok(is_simplifier_safe_expr(&binary.left, schema)?
+                && is_simplifier_safe_expr(&binary.right, schema)?)
+        }
+        Expr::BinaryExpr(binary)
+            if matches!(
+                binary.op,
+                Operator::Plus | Operator::Minus | Operator::Multiply
+            ) =>
+        {
+            let (lt, rt) = (
+                binary.left.get_type(schema)?,
+                binary.right.get_type(schema)?,
+            );
+            let same_int = (lt.is_integer() && (rt == lt || rt.is_null()))
+                || (rt.is_integer() && lt.is_null());
+            Ok(same_int
+                && is_simplifier_safe_expr(&binary.left, schema)?
                 && is_simplifier_safe_expr(&binary.right, schema)?)
         }
         _ => Ok(false),

@@ -259,7 +259,7 @@ fn families() -> &'static [TierFamily; 12] {
                 (2, AGGREGATE_PAIR_ROWS),
             ],
             "B: Incremental",
-            "@B:Accumulator",
+            "@B:Registers",
         ),
         family(
             "decimal_average_terminal",

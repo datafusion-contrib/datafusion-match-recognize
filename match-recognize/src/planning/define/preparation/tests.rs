@@ -1496,8 +1496,12 @@ mod input_tests {
             Operator::Modulo,
         ] {
             for (column, value, safe) in [
-                ("qty", ScalarValue::Int64(Some(2)), op == Operator::Modulo),
-                ("qty", ScalarValue::Int64(Some(0)), false),
+                ("qty", ScalarValue::Int64(Some(2)), op != Operator::Divide),
+                (
+                    "qty",
+                    ScalarValue::Int64(Some(0)),
+                    !matches!(op, Operator::Divide | Operator::Modulo),
+                ),
                 ("price", ScalarValue::Float64(Some(2.0)), true),
                 ("price", ScalarValue::Float64(Some(0.0)), true),
                 (
@@ -1537,7 +1541,15 @@ mod input_tests {
                     let projections = planner.into_named_exprs();
                     assert_eq!(projections.len(), usize::from(safe), "{expr}");
                     if safe {
-                        assert_eq!(projections[0].expr, expr);
+                        let expected = if name == "avg" && column == "qty" {
+                            Expr::Cast(Cast::new(
+                                Box::new(expr.clone()),
+                                DataType::Float64,
+                            ))
+                        } else {
+                            expr.clone()
+                        };
+                        assert_eq!(projections[0].expr, expected);
                         assert_eq!(
                             aggregates[0].func.params.args,
                             [col(&projections[0].name)]
@@ -2652,7 +2664,7 @@ mod anchor_tests {
         let decimal =
             |precision, value| lit(ScalarValue::Decimal128(Some(value), precision, 2));
         for expr in [
-            anchor(lit(i64::MAX), false) + lit(1_i64),
+            anchor(lit(i64::MAX), false) + lit(1_u64),
             anchor(decimal(38, 1), false) + decimal(38, 1),
             anchor(decimal(20, 1), false) * decimal(19, 1),
             anchor(lit(1_f64), false) / lit(0_f64),

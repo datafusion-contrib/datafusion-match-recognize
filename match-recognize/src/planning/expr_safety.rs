@@ -1151,14 +1151,23 @@ fn arithmetic_type(
             return None;
         }
     }
-    if !matches!(left, DataType::Decimal128(..))
-        && !matches!(right, DataType::Decimal128(..))
-    {
-        return None;
-    }
     let (coerced_left, coerced_right) = coercer.get_input_types().ok()?;
     if !cast_is_safe(&left, &coerced_left) || !cast_is_safe(&right, &coerced_right) {
         return None;
+    }
+    if !matches!(left, DataType::Decimal128(..))
+        && !matches!(right, DataType::Decimal128(..))
+    {
+        // Pinned DataFusion `BinaryExpr` plans integer `+`/`-`/`*` with Arrow's `*_wrapping` kernels.
+        let result = coercer.get_result_type().ok()?;
+        return (matches!(
+            binary.op,
+            Operator::Plus | Operator::Minus | Operator::Multiply
+        ) && (left.is_integer() || right.is_integer())
+            && coerced_left.is_integer()
+            && coerced_left == coerced_right
+            && result == coerced_left)
+            .then_some(result);
     }
     let (lp, ls) = decimal128_parts(&coerced_left)?;
     let (rp, rs) = decimal128_parts(&coerced_right)?;

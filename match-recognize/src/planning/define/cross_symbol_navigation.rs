@@ -1161,7 +1161,8 @@ mod tests {
             (col("d") + col("e"), vec![col("d") + col("e")]),
             (col("d") - col("e"), vec![col("d") - col("e")]),
             (col("d") / col("e"), vec![col("d"), col("e"), lit(1_i64)]),
-            (col("v") + col("v"), vec![col("v"), lit(1_i64)]),
+            (col("v") + col("v"), vec![col("v") + col("v")]),
+            (col("v") / col("v"), vec![col("v"), lit(1_i64)]),
             (cast.clone(), vec![cast]),
         ] {
             let prepared = prepare_scoped_prev(1, value.clone(), &[], &[], false);

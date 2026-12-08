@@ -175,14 +175,14 @@ function with a built-in name does not inherit the built-in route.
 **Shared input-safety proof:** Eager argument preparation (for `FIRST`/`LAST`,
 `physical_offsets`, and single-argument `SUM`, `AVG`, `MIN`, `MAX`, and `COUNT`
 including supported `FILTER` `CASE` inputs) admits nested `+`, `-`, `*`, `/`, and
-`%` on matching `Float32`/`Float64` widths, integer `%` with a nonzero literal
-divisor and lossless coercion of both safe operands to the same integer type,
+`%` on matching `Float32`/`Float64` widths, wrapping integer `+`/`-`/`*` and integer `%` (nonzero literal
+divisor) with lossless coercion of both safe operands to the same integer type,
 and `Decimal128` operations/casts whose declared types prove every intermediate
 and final result fits within precision 38 with nonnegative scale (accommodating scale alignment, carry digits, and full
 multiplication products without losing scale). `SUM`/`AVG` widening resolves
 before preparation without changing scalar widths, and backend admission stays
 separate (e.g., `Decimal128` `AVG` above precision 25 still uses `Accumulator`).
-Integer and decimal division, unproved modulo, checked integer `+`/`-`/`*`,
+Integer and decimal division, unproved modulo, lossy integer coercions,
 fallible casts, and general temporal arithmetic stay inside matching so skipped
 rows never introduce errors.
 

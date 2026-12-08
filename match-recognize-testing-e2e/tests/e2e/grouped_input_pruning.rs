@@ -300,7 +300,8 @@ async fn grouped_mixed_thresholds_preserve_safe_pruning_and_fallible_funnels()
         .build()
         .await?;
     for (middle, guard, pruned) in [
-        ("ev <> 2", "b.ts - FIRST(a.ts) <= 150", 0),
+        ("ev <> 2", "10 / (b.ts - FIRST(a.ts)) <= 150", 0),
+        ("ev <> 2", "b.ts - FIRST(a.ts) <= 150", 1),
         ("TRUE", "b.ts >= FIRST(a.ts)", 1),
     ] {
         let sql = format!(

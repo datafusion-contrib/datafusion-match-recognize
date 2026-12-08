@@ -239,7 +239,8 @@ fn decimal_preparation_requires_bounded_arithmetic_and_safe_children() {
         (decimal(15, -1) + decimal(15, -1), false),
         (decimal(15, i8::MIN) + decimal(15, i8::MIN), false),
         (decimal(15, i8::MIN) * decimal(15, 2), false),
-        (lit(1_i64) + lit(2_i64), false),
+        (lit(1_i64) + lit(2_i64), true),
+        (lit(1_u64) + lit(1_i64), false),
         (decimal(15, 2) / decimal(15, 2), false),
         (decimal(15, 2) % decimal(15, 2), false),
         (
@@ -259,6 +260,28 @@ fn decimal_preparation_requires_bounded_arithmetic_and_safe_children() {
             "comparison containing {value}"
         );
     }
+}
+
+#[test]
+fn wrapping_integer_arithmetic_requires_lossless_coercion() {
+    let schema = DFSchema::empty();
+    for op in [Operator::Plus, Operator::Minus, Operator::Multiply] {
+        let bin = |l, r| Expr::BinaryExpr(BinaryExpr::new(Box::new(l), op, Box::new(r)));
+        for (expr, safe) in [
+            (bin(lit(i64::MAX), lit(1_i64)), true),
+            (bin(lit(1_i32), lit(2_i64)), true),
+            (bin(lit(1_i8), lit(2_u8)), true),
+            (bin(lit(1_u32), lit(2_i64)), true),
+            (bin(lit(1_i64), lit(ScalarValue::Null)), true),
+            (bin(lit(ScalarValue::Null), lit(1_u32)), true),
+            (bin(lit(1_u64), lit(1_i64)), false),
+            (bin(lit(1_i64), lit(1_u64)), false),
+            (bin(lit(ScalarValue::Null), lit(ScalarValue::Null)), false),
+        ] {
+            assert_eq!(can_precompute(&expr, &schema), safe, "{expr}");
+        }
+    }
+    assert!(!can_precompute(&(lit(4_i64) / lit(2_i64)), &schema));
 }
 
 #[test]
