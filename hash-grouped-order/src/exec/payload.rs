@@ -486,4 +486,88 @@ mod tests {
         assert!(scalar_value_type_is_safe(&DataType::FixedSizeBinary(32)));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn payload_shifted_partition_key_matches_ordinary_and_grouped_execution()
+    -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, StringViewArray, UInt32Array};
+        use datafusion::arrow::compute::{concat_batches, take_record_batch};
+        use datafusion::physical_expr::PhysicalSortExpr;
+
+        // Six rows (two 3-row groups at batch size 2) exercise ordinal shift 1->0,
+        // open-group chunks, and closed output through both execution APIs.
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "const_flag",
+                Arc::new(BooleanArray::from(vec![true; 6])) as ArrayRef,
+            ),
+            (
+                "key",
+                Arc::new(StringViewArray::from(vec!["F", "O", "F", "O", "F", "O"])),
+            ),
+            ("ord", Arc::new(Int32Array::from(vec![6, 5, 4, 3, 2, 1]))),
+        ])?;
+        let schema = batch.schema();
+        let source = DataSourceExec::from_data_source(MemorySourceConfig::try_new(
+            &[vec![batch.slice(0, 3), batch.slice(3, 3)]],
+            Arc::clone(&schema),
+            None,
+        )?);
+        let lit_true: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
+        let col = |n, i| Arc::new(Column::new(n, i)) as Arc<dyn PhysicalExpr>;
+        let input: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![
+                (Arc::clone(&lit_true), "const_flag".into()),
+                (col("key", 1), "key".into()),
+                (col("ord", 2), "ord".into()),
+            ],
+            source,
+        )?);
+        let narrowed: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![(col("key", 1), "key".into()), (col("ord", 2), "ord".into())],
+            Arc::clone(&input),
+        )?);
+        let exec = HashGroupedOrderExec::try_new(
+            input,
+            vec![col("key", 1)],
+            vec![PhysicalSortExpr::new_default(col("ord", 2))],
+            HashGroupedOrderConfig {
+                target_batch_size: Some(2),
+                emit_order: crate::GroupEmitOrder::PartitionKeyOrder,
+                ..Default::default()
+            },
+        )?
+        .try_narrow_payload(
+            narrowed,
+            &[1, 2],
+            &ProjectionExprs::new([
+                ProjectionExpr::new(lit_true, "const_flag"),
+                ProjectionExpr::new(col("key", 0), "key"),
+                ProjectionExpr::new(col("ord", 1), "ord"),
+            ]),
+        )?
+        .expect("narrowing shifts key ordinal 1 -> 0");
+
+        let task_ctx = Arc::new(TaskContext::default());
+        let ordinary: Vec<RecordBatch> = exec
+            .execute(0, Arc::clone(&task_ctx))?
+            .try_collect()
+            .await?;
+        let grouped_batches: Vec<GroupedBatch> =
+            exec.execute_grouped(0, task_ctx)?.try_collect().await?;
+        assert!(
+            grouped_batches
+                .iter()
+                .any(|gb| gb.partition_ranges.iter().any(|r| !r.is_complete)),
+            "3-row groups at batch size 2 must emit an open-group chunk"
+        );
+        let grouped: Vec<RecordBatch> =
+            grouped_batches.into_iter().map(|gb| gb.batch).collect();
+        let expected =
+            take_record_batch(&batch, &UInt32Array::from(vec![4, 2, 0, 5, 3, 1]))?;
+        assert_eq!(concat_batches(&schema, &ordinary)?, expected);
+        assert_eq!(concat_batches(&schema, &grouped)?, expected);
+        Ok(())
+    }
 }

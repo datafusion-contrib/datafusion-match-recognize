@@ -1788,3 +1788,90 @@ async fn planned_bounded_byte_view_gather_compacts_at_and_above_64kib() -> Resul
     assert_eq!(plan_pool.reserved(), 0);
     Ok(())
 }
+
+#[test]
+fn gather_boolean_bucketed_and_single_match_arrow_with_independent_slice_offsets()
+-> Result<()> {
+    use datafusion::arrow::array::BooleanArray;
+    use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
+    use datafusion::arrow::compute::interleave;
+
+    // Independent non-byte-aligned value/null slice offsets with set value bits under NULLs.
+    let arr0 = BooleanArray::new(
+        BooleanBuffer::from(vec![
+            true, false, true, true, true, false, true, false, true, true, false, true,
+            false, true, true, false, true, false, true, true,
+        ])
+        .slice(3, 12),
+        Some(NullBuffer::new(
+            BooleanBuffer::from(vec![
+                true, true, false, true, false, true, true, false, true, true, true,
+                false, true, false, true, true, true, true, false, true,
+            ])
+            .slice(5, 12),
+        )),
+    );
+    let arr1 = BooleanArray::new(
+        BooleanBuffer::from(vec![
+            false, true, false, true, true, false, false, true, true, false, true, true,
+            false, true, false,
+        ])
+        .slice(2, 12),
+        None,
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)]));
+    let b0 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr0)])?;
+    let b1 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(arr1)])?;
+    let batches = [b0.clone(), b1];
+
+    let check = |src: &[RecordBatch],
+                 rows: &[RowRef],
+                 bucket: Option<&BatchBucketPlan>,
+                 expect_no_nulls: bool|
+     -> Result<()> {
+        let out = columns_from_rows(src, rows, |_| None, false, None, bucket, None)?;
+        let got = out[0].as_any().downcast_ref::<BooleanArray>().unwrap();
+        got.to_data().validate_full()?;
+        if expect_no_nulls {
+            assert!(got.nulls().is_none());
+        }
+        let cols: Vec<&dyn Array> = src.iter().map(|b| b.column(0).as_ref()).collect();
+        let coords: Vec<_> = rows
+            .iter()
+            .map(|r| (r.batch_idx as usize, r.row_idx as usize))
+            .collect();
+        let exp = interleave(&cols, &coords)?;
+        assert_eq!(got, exp.as_any().downcast_ref::<BooleanArray>().unwrap());
+        Ok(())
+    };
+
+    let valid_b0: Vec<u32> = (0..12u32)
+        .filter(|&i| !b0.column(0).is_null(i as usize))
+        .collect();
+    for len in [0usize, 7, 8, 9, 65] {
+        for all_valid in [false, true] {
+            let rows: Vec<_> = (0..len)
+                .map(|i| {
+                    if all_valid {
+                        // Mix valid rows from nullable `b0` with non-nullable `b1`.
+                        if i % 2 == 0 {
+                            RowRef::new(0, valid_b0[i % valid_b0.len()])
+                        } else {
+                            RowRef::new(1, ((i * 5 + 1) % 12) as u32)
+                        }
+                    } else {
+                        RowRef::new((i % 2) as u32, ((i * 3 + 2) % 12) as u32)
+                    }
+                })
+                .collect();
+            let mut bucket = BatchBucketPlan::new(2, rows.len());
+            bucket.build(2, &rows);
+            check(&batches, &rows, Some(&bucket), all_valid || len == 0)?;
+        }
+        let single_rows: Vec<_> = (0..len)
+            .map(|i| RowRef::new(0, ((i * 7 + 1) % 12) as u32))
+            .collect();
+        check(std::slice::from_ref(&b0), &single_rows, None, len == 0)?;
+    }
+    Ok(())
+}

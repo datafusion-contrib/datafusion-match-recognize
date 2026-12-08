@@ -145,6 +145,7 @@ impl InMemoryGroupedEngine {
             }
 
             let has_open_group = active_large_group.is_some();
+            let single_range = partition_ranges.len() == 1;
             let bucket = if num_rows >= 64 && self.batches.len() <= num_rows {
                 if let Some(plan) = self.bucket_plan.as_mut() {
                     plan.build(self.batches.len(), &self.gather_rows);
@@ -156,6 +157,7 @@ impl InMemoryGroupedEngine {
             let columns = match self.gather_output_columns(
                 num_rows,
                 has_open_group,
+                single_range,
                 bucket,
             ) {
                 Ok(columns) => columns,
@@ -221,6 +223,7 @@ impl InMemoryGroupedEngine {
         &self,
         num_rows: usize,
         has_open_group: bool,
+        single_range: bool,
         zero_buf: Option<&Buffer>,
         bucket: Option<&BatchBucketPlan>,
     ) -> Result<Vec<ArrayRef>> {
@@ -230,14 +233,26 @@ impl InMemoryGroupedEngine {
             |column| {
                 let skip = self.skip_gather.as_ref().is_some_and(|flags| flags[column])
                     && !(has_open_group && self.partition_col_indices[column]);
-                if !skip {
-                    return None;
+                if skip {
+                    return crate::gather::placeholder_array(
+                        zero_buf,
+                        self.input_schema.field(column),
+                        num_rows,
+                    );
                 }
-                crate::gather::placeholder_array(
-                    zero_buf,
-                    self.input_schema.field(column),
-                    num_rows,
-                )
+                if single_range && self.exact_partition_cols[column] {
+                    return crate::gather::constant_fill_column(
+                        &self.batches,
+                        column,
+                        self.gather_rows[0],
+                        num_rows,
+                    )
+                    .map(|array| crate::gather::PlaceholderArray {
+                        array,
+                        reused_shared_buffer: false,
+                    });
+                }
+                None
             },
             self.share_byte_views,
             self.byte_view_plans.as_deref(),
@@ -250,6 +265,7 @@ impl InMemoryGroupedEngine {
         &self,
         num_rows: usize,
         has_open_group: bool,
+        single_range: bool,
         bucket: Option<&BatchBucketPlan>,
     ) -> Result<Vec<ArrayRef>> {
         // Avoid pinning a full-batch shared zero buffer onto tiny tail batches
@@ -271,6 +287,7 @@ impl InMemoryGroupedEngine {
                         self.gather_batch_columns(
                             num_rows,
                             has_open_group,
+                            single_range,
                             Some(&tail_buf),
                             bucket,
                         )
@@ -285,6 +302,7 @@ impl InMemoryGroupedEngine {
         self.gather_batch_columns(
             num_rows,
             has_open_group,
+            single_range,
             self.zero_buf.as_ref(),
             bucket,
         )

@@ -1577,3 +1577,283 @@ async fn prepare_emission_sorts_small_row_format_before_optional_zero_buf() -> R
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn exact_partition_key_constant_fill_handles_types_nulls_and_exclusions()
+-> Result<()> {
+    use datafusion::arrow::array::{
+        ArrayRef, Decimal32Array, Decimal128Array, StringViewArray,
+        TimestampMicrosecondArray, UInt32Array,
+    };
+    use datafusion::arrow::compute::{concat_batches, take_record_batch};
+
+    // Bare floats are excluded so raw -0.0 / NaN payload bits are never collapsed.
+    for dt in [DataType::Float16, DataType::Float32, DataType::Float64] {
+        assert!(!crate::gather::supports_exact_constant_fill(&dt));
+    }
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
+    // 1. Multi-chunk exact keys: inline Utf8View, NULLs, out-of-line Utf8View (>12B),
+    //    Decimal32 (negative scale), Decimal128(15, 2), and Timestamp(Microsecond, UTC).
+    let long_key = "out_of_line_partition_key_value_exceeding_12_bytes";
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "k_inline",
+            Arc::new(StringViewArray::from_iter(
+                (0..200).map(|i| (i % 2 == 0).then_some("F")),
+            )) as ArrayRef,
+        ),
+        (
+            "k_long",
+            Arc::new(StringViewArray::from(vec![long_key; 200])),
+        ),
+        (
+            "k_d32",
+            Arc::new(
+                Decimal32Array::from_iter((0..200).map(|i| (i % 2 == 0).then_some(42)))
+                    .with_precision_and_scale(9, -2)?,
+            ),
+        ),
+        (
+            "k_d128",
+            Arc::new(
+                Decimal128Array::from_iter(
+                    (0..200).map(|i| (i % 2 == 0).then_some(12345_i128)),
+                )
+                .with_precision_and_scale(15, 2)?,
+            ),
+        ),
+        (
+            "k_ts",
+            Arc::new(
+                TimestampMicrosecondArray::from_iter(
+                    (0..200).map(|i| (i % 2 == 0).then_some(1_700_000_000_000_000_i64)),
+                )
+                .with_timezone("UTC"),
+            ),
+        ),
+        (
+            "ord",
+            Arc::new(Int32Array::from_iter_values((1..=200).rev())),
+        ),
+    ])?;
+    let schema = batch.schema();
+    let asc_nulls_last = SortOptions {
+        descending: false,
+        nulls_first: false,
+    };
+    let mut eng = InMemoryGroupedEngine::try_new(
+        Arc::clone(&schema),
+        (0..5)
+            .map(|i| {
+                Arc::new(Column::new(schema.field(i).name(), i)) as Arc<dyn PhysicalExpr>
+            })
+            .collect(),
+        vec![asc_nulls_last; 5],
+        vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
+            "ord", 5,
+        )))],
+        GroupEmitOrder::PartitionKeyOrder,
+        InputOrderHint::Unsorted,
+        None,
+        None,
+        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+        MemoryConsumer::new("test_const_fill").register(&pool),
+    )?;
+    assert_eq!(
+        eng.exact_partition_cols,
+        vec![true, true, true, true, true, false]
+    );
+    assert!(matches!(
+        eng.ingest_batch(batch.slice(0, 100))?,
+        IngestOutcome::Accepted
+    ));
+    assert!(matches!(
+        eng.ingest_batch(batch.slice(100, 100))?,
+        IngestOutcome::Accepted
+    ));
+    assert!(
+        eng.prepare_emission(32, CooperativeBudget::default(), &mut Instant::now())
+            .await?
+    );
+    let mut out_batches = Vec::new();
+    while let Some(gb) = eng.next_grouped_batch(32, 8192)? {
+        for c in gb.batch.columns() {
+            c.to_data().validate_full()?;
+        }
+        out_batches.push(gb.batch);
+    }
+    let got = concat_batches(&schema, &out_batches)?;
+    let expected_idx = UInt32Array::from_iter_values(
+        (0..200u32)
+            .rev()
+            .filter(|i| i % 2 == 0)
+            .chain((0..200u32).rev().filter(|i| i % 2 == 1)),
+    );
+    assert_eq!(got, take_record_batch(&batch, &expected_idx)?);
+    assert_eq!(pool.reserved(), 0);
+
+    // 2. Computed key (`lower(k)`) is excluded so distinct raw spellings survive.
+    let ebatch = RecordBatch::try_from_iter(vec![
+        (
+            "k",
+            Arc::new(StringViewArray::from(vec!["Abc", "ABC", "abc", "aBc"])) as ArrayRef,
+        ),
+        ("ord", Arc::new(Int32Array::from(vec![4, 3, 2, 1]))),
+    ])?;
+    let lower = datafusion::physical_expr::ScalarFunctionExpr::try_new(
+        datafusion::functions::string::lower(),
+        vec![Arc::new(Column::new("k", 0))],
+        ebatch.schema().as_ref(),
+        Arc::new(datafusion::config::ConfigOptions::default()),
+    )?;
+    let mut eeng = InMemoryGroupedEngine::try_new(
+        ebatch.schema(),
+        vec![Arc::new(lower)],
+        vec![SortOptions::default()],
+        vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
+            "ord", 1,
+        )))],
+        GroupEmitOrder::Unordered,
+        InputOrderHint::Unsorted,
+        None,
+        None,
+        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+        MemoryConsumer::new("test_expr_key").register(&pool),
+    )?;
+    assert_eq!(eeng.exact_partition_cols, vec![false, false]);
+    assert!(matches!(
+        eeng.ingest_batch(ebatch)?,
+        IngestOutcome::Accepted
+    ));
+    assert!(
+        eeng.prepare_emission(4, CooperativeBudget::default(), &mut Instant::now())
+            .await?
+    );
+    let egb = eeng.next_grouped_batch(4, 8192)?.unwrap();
+    let ek = egb
+        .batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    assert_eq!(
+        (0..4).map(|i| ek.value(i)).collect::<Vec<_>>(),
+        ["aBc", "abc", "ABC", "Abc"]
+    );
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn non_column_partition_key_protects_all_columns_on_open_batches() -> Result<()> {
+    use datafusion::arrow::array::{ArrayRef, Int64Array, StringViewArray};
+    use datafusion::physical_expr::PhysicalExpr;
+
+    #[derive(Debug, Hash, Eq, PartialEq)]
+    struct OpaqueColumn(Column);
+    impl std::fmt::Display for OpaqueColumn {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+    impl PhysicalExpr for OpaqueColumn {
+        fn data_type(&self, s: &Schema) -> Result<DataType> {
+            self.0.data_type(s)
+        }
+        fn nullable(&self, s: &Schema) -> Result<bool> {
+            self.0.nullable(s)
+        }
+        fn evaluate(
+            &self,
+            b: &RecordBatch,
+        ) -> Result<datafusion::logical_expr::ColumnarValue> {
+            self.0.evaluate(b)
+        }
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![]
+        }
+        fn with_new_children(
+            self: Arc<Self>,
+            c: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            assert!(c.is_empty());
+            Ok(self)
+        }
+        fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt_sql(f)
+        }
+    }
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "raw",
+            Arc::new(StringViewArray::from(vec!["7", "7", "7"])) as ArrayRef,
+        ),
+        ("ord", Arc::new(Int64Array::from(vec![3, 1, 2]))),
+        ("val", Arc::new(Int64Array::from(vec![30, 10, 20]))),
+    ])?;
+    let mut eng = InMemoryGroupedEngine::try_new(
+        batch.schema(),
+        vec![Arc::new(OpaqueColumn(Column::new("raw", 0)))],
+        vec![SortOptions::default()],
+        vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
+            "ord", 1,
+        )))],
+        GroupEmitOrder::Unordered,
+        InputOrderHint::Unsorted,
+        None,
+        Some(vec![false, true, false]),
+        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+        MemoryConsumer::new("test_opaque_key").register(&pool),
+    )?;
+    assert_eq!(
+        (&eng.partition_col_indices, &eng.exact_partition_cols),
+        (&vec![true; 3], &vec![false; 3])
+    );
+    assert!(matches!(
+        eng.ingest_batch(batch.slice(0, 2))?,
+        IngestOutcome::Accepted
+    ));
+    assert!(matches!(
+        eng.ingest_batch(batch.slice(2, 1))?,
+        IngestOutcome::Accepted
+    ));
+    assert!(
+        eng.prepare_emission(2, CooperativeBudget::default(), &mut Instant::now())
+            .await?
+    );
+
+    // Open batch gathers all columns; closing batch still allows placeholders for omitted cols.
+    let first = eng.next_grouped_batch(2, 8192)?.unwrap();
+    assert!(!first.partition_ranges[0].is_complete);
+    assert_eq!(
+        first.batch,
+        RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                Arc::new(StringViewArray::from(vec!["7", "7"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+            ],
+        )?
+    );
+
+    let second = eng.next_grouped_batch(2, 8192)?.unwrap();
+    assert!(second.partition_ranges[0].is_complete);
+    assert_eq!(
+        second.batch,
+        RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                Arc::new(StringViewArray::from(vec![""])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![3])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )?
+    );
+    assert!(eng.next_grouped_batch(2, 8192)?.is_none());
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}

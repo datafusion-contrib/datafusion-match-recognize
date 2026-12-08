@@ -625,7 +625,12 @@ async fn signed_zero_and_nan_group_together_while_preserving_raw_payload_bits()
         source,
         vec![col_expr("pk", 0)],
         vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
-        HashGroupedOrderConfig::default(),
+        // Emit one 2-row group per batch (`single_range = true`) so exact
+        // constant fill must stay disabled for canonicalized float keys.
+        HashGroupedOrderConfig {
+            target_batch_size: Some(2),
+            ..Default::default()
+        },
     )?;
 
     let grouped = collect_grouped(&exec, 0, Arc::new(TaskContext::default())).await?;

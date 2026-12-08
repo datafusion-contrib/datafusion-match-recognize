@@ -42,7 +42,6 @@ use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_plan::aggregates::group_values::{
     GroupValues, new_group_values,
@@ -113,6 +112,9 @@ pub(crate) struct InMemoryGroupedEngine {
     skip_gather: Option<Vec<bool>>,
     /// Per-column flag: true iff this input column is referenced by `partition_by`.
     partition_col_indices: Vec<bool>,
+    /// Per-column flag: true iff this input column is a bare `Column` in
+    /// `partition_by` whose type supports bit-exact single-range constant fill.
+    exact_partition_cols: Vec<bool>,
     /// When running under `MemoryLimit::Infinite`, share referenced
     /// `Utf8View`/`BinaryView` backing buffers zero-copy during Pass 3 gather
     /// instead of deep-copying out-of-line string payloads.
@@ -226,11 +228,24 @@ impl InMemoryGroupedEngine {
 
         let width = input_schema.fields().len();
         let mut partition_col_indices = vec![false; width];
+        let mut exact_partition_cols = vec![false; width];
         for expr in &partition_by {
-            for col in collect_columns(expr) {
+            if let Some(col) = expr.downcast_ref::<Column>() {
                 if let Some(slot) = partition_col_indices.get_mut(col.index()) {
                     *slot = true;
                 }
+                if let Some(field) = input_schema.fields().get(col.index())
+                    && crate::gather::supports_exact_constant_fill(field.data_type())
+                {
+                    exact_partition_cols[col.index()] = true;
+                }
+            } else {
+                // Non-bare-column partition keys (including host-provided
+                // custom `PhysicalExpr` nodes invisible to `collect_columns`)
+                // may read arbitrary input columns when a consumer re-evaluates
+                // the partition key on an open batch. Protect all columns on
+                // open batches while retaining `skip_gather` on closed batches.
+                partition_col_indices.fill(true);
             }
         }
         let skip_gather = needed_columns
@@ -255,6 +270,7 @@ impl InMemoryGroupedEngine {
             filter,
             skip_gather,
             partition_col_indices,
+            exact_partition_cols,
             share_byte_views: false,
             zero_buf: None,
             zero_buf_rows: 0,
