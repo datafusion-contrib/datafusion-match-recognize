@@ -37,6 +37,48 @@ use std::sync::Arc;
 
 type ProvenTypes = HashMap<*const Expr, DataType>;
 
+/// Conservative lower bound on Arrow transport value bits per row for a type.
+fn min_transport_bits(dt: &DataType) -> Option<usize> {
+    if let Some(bytes) = dt.primitive_width() {
+        return bytes.checked_mul(8);
+    }
+    match dt {
+        DataType::Boolean => Some(1),
+        DataType::Utf8 | DataType::Binary => Some(32),
+        DataType::LargeUtf8 | DataType::LargeBinary => Some(64),
+        DataType::Utf8View | DataType::BinaryView => Some(128),
+        DataType::FixedSizeBinary(n) if *n > 0 => {
+            usize::try_from(*n).ok()?.checked_mul(8)
+        }
+        DataType::Dictionary(k, _) => k.primitive_width()?.checked_mul(8),
+        _ => None,
+    }
+}
+
+/// Whether replacing `retired` source column types with `added_flags` Boolean
+/// columns strictly narrows exchange/window transport without widening column
+/// count (`retired.len() >= added_flags`, charging a conservative 34 bits per
+/// new flag and requiring >= 64 net saved bits).
+pub(crate) fn boolean_transport_narrows(
+    retired: &[&DataType],
+    added_flags: usize,
+) -> bool {
+    const PER_BOOL_COST_BITS: usize = 34;
+    const MIN_NET_SAVING_BITS: usize = 64;
+    if added_flags == 0 || retired.len() < added_flags {
+        return false;
+    }
+    let Some(saved_bits) = retired.iter().try_fold(0usize, |acc, dt| {
+        Some(acc.saturating_add(min_transport_bits(dt)?))
+    }) else {
+        return false;
+    };
+    saved_bits
+        >= added_flags
+            .saturating_mul(PER_BOOL_COST_BITS)
+            .saturating_add(MIN_NET_SAVING_BITS)
+}
+
 /// Whether a scalar type supports total ordering without nested or dictionary
 /// comparison scratch/errors in DataFusion built-in aggregates.
 pub(crate) fn scalar_ordering_type_is_safe(data_type: &DataType) -> bool {

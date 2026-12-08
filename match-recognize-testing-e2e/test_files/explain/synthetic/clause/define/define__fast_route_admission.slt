@@ -128,4 +128,5 @@ physical_plan
 01)ProjectionExec: expr=[id@0 as id, __mr_match_number@2 as mn, __mr_classifier@1 as cls]
 02)--MatchRecognizePatternExec: pattern=[A+], defines=[A: Static], static_input=PackedComparisons output={passthrough_columns=[id], metadata=[__mr_classifier,__mr_match_number]}
 03)----SortExec: expr=[id@0 ASC NULLS LAST], preserve_partitioning=[false]
-04)------DataSourceExec: partitions=1, partition_sizes=[1]
+04)------ProjectionExec: expr=[id@0 as id, (k@1 = a) IS NOT DISTINCT FROM true as __mr_symbol_a]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]

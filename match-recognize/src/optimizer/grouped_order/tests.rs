@@ -314,12 +314,14 @@ async fn packed_nullable_guard_preserves_reached_candidate_errors() -> Result<()
             ("temperature", Arc::new(Float64Array::from(vec![-0.0, 0.0]))),
         ])?,
     )?;
-    let sql = "SELECT ord FROM readings MATCH_RECOGNIZE (
+    // When operands stay live in output, raw packed classification binds them
+    // post-order and preserves nullable-guard UNKNOWN -> reached candidate error.
+    let sql_packed = "SELECT ord, level, temperature FROM readings MATCH_RECOGNIZE (
         PARTITION BY p ORDER BY ord ALL ROWS PER MATCH PATTERN (A? B)
         DEFINE A AS temperature > CAST(0 AS DOUBLE),
                B AS level > CAST(0 AS DECIMAL(6,2)) AND 10 / FIRST(B.x) > 0)";
     let plan = optimize(
-        ctx.sql(sql).await?.create_physical_plan().await?,
+        ctx.sql(sql_packed).await?.create_physical_plan().await?,
         &ConfigOptions::default(),
     )?;
     let explain = displayable(plan.as_ref()).indent(false).to_string();
@@ -335,6 +337,29 @@ async fn packed_nullable_guard_preserves_reached_candidate_errors() -> Result<()
             .to_ascii_lowercase()
             .contains("divide by zero"),
         "{error}"
+    );
+
+    // When `level` and `temperature` are predicate-only, narrow pre-exchange
+    // Boolean projection drops them before HGO while preserving the nullable
+    // 3VL guard so `level = NULL` still reaches the fallible candidate.
+    let sql_narrow = "SELECT ord FROM readings MATCH_RECOGNIZE (
+        PARTITION BY p ORDER BY ord ALL ROWS PER MATCH PATTERN (A? B)
+        DEFINE A AS temperature > CAST(0 AS DOUBLE),
+               B AS level > CAST(0 AS DECIMAL(6,2)) AND 10 / FIRST(B.x) > 0)";
+    let narrow_plan = optimize(
+        ctx.sql(sql_narrow).await?.create_physical_plan().await?,
+        &ConfigOptions::default(),
+    )?;
+    let narrow_group = group(&narrow_plan).expect("HashGroupedOrderExec");
+    assert_eq!(narrow_group.schema().fields().len(), 5);
+    assert!(narrow_group.partition_filter().is_none());
+    let narrow_err = collect(narrow_plan, ctx.task_ctx()).await.unwrap_err();
+    assert!(
+        narrow_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("divide by zero"),
+        "{narrow_err}"
     );
     Ok(())
 }
@@ -1115,6 +1140,523 @@ async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_o
         assert_eq!(
             concat_batches(&result.schema(), &actual)?,
             concat_batches(&result.schema(), &expected)?
+        );
+    }
+    Ok(())
+}
+
+fn find_exec<T: ExecutionPlan + 'static>(plan: &Plan) -> Option<&T> {
+    plan.downcast_ref::<T>()
+        .or_else(|| plan.children().into_iter().find_map(find_exec::<T>))
+}
+
+async fn opt_plan(ctx: &datafusion::prelude::SessionContext, sql: &str) -> Result<Plan> {
+    optimize(
+        ctx.sql(sql).await?.create_physical_plan().await?,
+        &ConfigOptions::default(),
+    )
+}
+
+fn sorted_rows(
+    batches: &[datafusion::arrow::record_batch::RecordBatch],
+) -> Result<Vec<String>> {
+    let table =
+        datafusion::arrow::util::pretty::pretty_format_batches(batches)?.to_string();
+    let mut rows: Vec<String> = table
+        .lines()
+        .filter(|l| l.starts_with('|'))
+        .skip(1)
+        .map(str::to_owned)
+        .collect();
+    rows.sort();
+    Ok(rows)
+}
+
+/// Build one SQL physical plan (`SortExec`) and its HGO rewrite, assert both
+/// operators exist as expected, execute both, and verify sorted row parity.
+async fn assert_hgo_parity(
+    ctx: &datafusion::prelude::SessionContext,
+    sql: &str,
+) -> Result<(Plan, Plan, datafusion::arrow::record_batch::RecordBatch)> {
+    let orig = ctx.sql(sql).await?.create_physical_plan().await?;
+    assert!(
+        find_exec::<SortExec>(&orig).is_some()
+            && find_exec::<HashGroupedOrderExec>(&orig).is_none()
+    );
+    let hgo = optimize(Arc::clone(&orig), &ConfigOptions::default())?;
+    assert!(find_exec::<HashGroupedOrderExec>(&hgo).is_some());
+    let orig_batches =
+        collect(reset_plan_states(Arc::clone(&orig))?, ctx.task_ctx()).await?;
+    let hgo_batches =
+        collect(reset_plan_states(Arc::clone(&hgo))?, ctx.task_ctx()).await?;
+    assert_eq!(sorted_rows(&hgo_batches)?, sorted_rows(&orig_batches)?);
+    let cat = concat_batches(&hgo.schema(), &hgo_batches)?;
+    Ok((orig, hgo, cat))
+}
+
+#[tokio::test]
+async fn narrow_boolean_transport_d22_d23_and_controls() -> Result<()> {
+    use datafusion::arrow::array::{
+        ArrayRef, Decimal128Array, Int32Array, Int64Array, StringViewArray,
+    };
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::datasource::MemTable;
+    use datafusion::logical_expr::{SortExpr, col};
+    use datafusion::physical_plan::displayable;
+
+    let make_batch = |prices: Vec<i128>, sorted: bool| -> Result<RecordBatch> {
+        let n = prices.len();
+        let dec = |v: Vec<i128>| -> Result<ArrayRef> {
+            Ok(Arc::new(
+                Decimal128Array::from(v).with_precision_and_scale(15, 2)?,
+            ))
+        };
+        let shipdates: Vec<i32> = if sorted {
+            (0..n as i32).collect()
+        } else {
+            (0..n as i32).rev().collect()
+        };
+        let qtys: Vec<i128> = (0..n)
+            .map(|i| match if sorted { i % 4 } else { 3 - (i % 4) } {
+                0 => 100,
+                3 => 5000,
+                _ => 1000,
+            })
+            .collect();
+        Ok(RecordBatch::try_from_iter(vec![
+            (
+                "l_orderkey",
+                Arc::new(Int64Array::from_iter_values(1..=n as i64)) as ArrayRef,
+            ),
+            (
+                "l_linenumber",
+                Arc::new(Int32Array::from_iter_values(1..=n as i32)),
+            ),
+            ("l_extendedprice", dec(prices)?),
+            (
+                "l_linestatus",
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..n).map(|i| if i < 4 { "F" } else { "O" }),
+                )),
+            ),
+            ("l_shipdate", Arc::new(Int32Array::from(shipdates))),
+            ("l_quantity", dec(qtys)?),
+            ("l_discount", dec(vec![0; n])?),
+            ("l_tax", dec(vec![0; n])?),
+            (
+                "l_shipinstruct",
+                Arc::new(StringViewArray::from(vec!["DELIVER IN PERSON"; n])),
+            ),
+            (
+                "l_shipmode",
+                Arc::new(StringViewArray::from(vec!["RAIL"; n])),
+            ),
+        ])?)
+    };
+
+    let ctx = context()?;
+    let li_prices = vec![9900, 1400, 1200, 1000, 500, 1200, 1100, 1000];
+    ctx.register_batch("li", make_batch(li_prices, false)?)?;
+
+    // 1. D22: 8-field narrow Boolean transport + BooleanColumnsMaskFilter + Lane + HGO/Sort parity.
+    let d22_sql = "SELECT l_linestatus, match_no, sym, l_orderkey, l_extendedprice
+        FROM li MATCH_RECOGNIZE (
+            PARTITION BY l_linestatus ORDER BY l_shipdate, l_orderkey, l_linenumber
+            MEASURES MATCH_NUMBER() AS match_no, CLASSIFIER() AS sym
+            ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+            PATTERN (OPEN_MARK STEADY+ RARE_SPIKE)
+            DEFINE
+                OPEN_MARK AS l_quantity <= 2 AND l_discount = 0.00 AND l_tax = 0.00 AND l_shipmode IN ('AIR', 'RAIL', 'SHIP'),
+                STEADY AS l_quantity < 50 OR l_discount > 0.00 OR l_tax > 0.00 OR l_shipinstruct <> 'DELIVER IN PERSON' OR l_shipmode <> 'RAIL',
+                RARE_SPIKE AS l_quantity = 50 AND l_discount = 0.00 AND l_tax = 0.00 AND l_shipinstruct = 'DELIVER IN PERSON' AND l_shipmode = 'RAIL'
+        )";
+    let (d22_orig, d22_hgo_plan, d22_cat) = assert_hgo_parity(&ctx, d22_sql).await?;
+    let d22_explain = displayable(d22_hgo_plan.as_ref()).indent(false).to_string();
+    let d22_hgo = group(&d22_hgo_plan).expect("D22 HGO");
+    let d22_sort = find_exec::<SortExec>(&d22_orig).expect("D22 Sort");
+    assert_eq!(d22_cat.num_rows(), 8, "D22 result rows");
+    assert_eq!(d22_hgo.schema().fields().len(), 8, "D22 HGO width");
+    assert_eq!(d22_sort.schema().fields().len(), 8, "D22 Sort width");
+    assert!(
+        d22_hgo
+            .partition_filter()
+            .unwrap()
+            .display_summary()
+            .contains("required_bool_cols=[")
+    );
+    let d22_matcher =
+        find_exec::<crate::execution::physical::MatchRecognizePatternExec>(&d22_hgo_plan)
+            .expect("D22 MatchRecognizePatternExec");
+    assert!(
+        d22_matcher
+            .program()
+            .classification
+            .as_ref()
+            .and_then(|c| c.lane_column)
+            .is_some(),
+        "D22 matcher should bind a packed Lane column:\n{d22_explain}"
+    );
+
+    // 2. D23: 8-field narrow Boolean transport (no __mr_managed_agg_0), Direct + Registers[Compact], HGO/Sort parity.
+    let d23_sql = "SELECT l_linestatus, match_no, first_ok, peak_price
+        FROM li MATCH_RECOGNIZE (
+            PARTITION BY l_linestatus ORDER BY l_shipdate, l_orderkey, l_linenumber
+            MEASURES MATCH_NUMBER() AS match_no, FIRST(l_orderkey) AS first_ok, LAST(BREAK_OUT.l_extendedprice) AS peak_price
+            ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+            PATTERN (OPEN_MARK STEADY+ BREAK_OUT)
+            DEFINE
+                OPEN_MARK AS l_quantity <= 2 AND l_discount = 0.00 AND l_tax = 0.00 AND l_shipmode IN ('AIR', 'RAIL', 'SHIP'),
+                STEADY AS l_quantity < 50 OR l_discount > 0.00 OR l_tax > 0.00 OR l_shipinstruct <> 'DELIVER IN PERSON' OR l_shipmode <> 'RAIL',
+                BREAK_OUT AS l_quantity = 50 AND l_discount = 0.00 AND l_tax = 0.00 AND l_shipinstruct = 'DELIVER IN PERSON' AND l_shipmode = 'RAIL'
+                    AND l_extendedprice > AVG(STEADY.l_extendedprice)
+        )";
+    let (d23_orig, d23_hgo_plan, d23_cat) = assert_hgo_parity(&ctx, d23_sql).await?;
+    let d23_explain = displayable(d23_hgo_plan.as_ref()).indent(false).to_string();
+    let d23_schema = group(&d23_hgo_plan).expect("D23 HGO").schema();
+    let d23_sort = find_exec::<SortExec>(&d23_orig).expect("D23 Sort");
+    assert_eq!(d23_cat.num_rows(), 1, "D23 result rows");
+    assert_eq!(d23_schema.fields().len(), 8, "D23 HGO width");
+    assert_eq!(d23_sort.schema().fields().len(), 8, "D23 Sort width");
+    assert!(
+        !d23_schema
+            .fields()
+            .iter()
+            .any(|f| f.name().contains("__mr_managed_agg_"))
+    );
+    assert!(
+        d23_explain.contains("vm:direct-expr")
+            && d23_explain.contains("Registers[Compact]")
+    );
+
+    // 3. Control: live raw operands stay on PackedComparisons.
+    let live_plan = opt_plan(
+        &ctx,
+        "SELECT l_linestatus, l_quantity, l_discount, l_tax, l_shipmode FROM li MATCH_RECOGNIZE (
+            PARTITION BY l_linestatus ORDER BY l_shipdate, l_orderkey
+            ALL ROWS PER MATCH PATTERN (A B)
+            DEFINE A AS l_quantity <= 2 AND l_discount = 0.00 AND l_tax = 0.00 AND l_shipmode = 'RAIL',
+                   B AS l_quantity < 50
+        )",
+    )
+    .await?;
+    assert!(
+        group(&live_plan)
+            .unwrap()
+            .partition_filter()
+            .unwrap()
+            .display_summary()
+            .contains("packed_comparisons=")
+    );
+
+    // 4. Duplicate Boolean alias across two symbols (`(A B)` -> [("F", 1), ("O", 1)] on both HGO and Sort).
+    let (_, _, alias_cat) = assert_hgo_parity(
+        &ctx,
+        "SELECT l_linestatus, COUNT(*) AS c FROM li MATCH_RECOGNIZE (
+            PARTITION BY l_linestatus ORDER BY l_shipdate, l_orderkey
+            ONE ROW PER MATCH PATTERN (A B)
+            DEFINE A AS l_quantity <= 10 AND l_discount = 0.00 AND l_tax = 0.00 AND l_shipmode = 'RAIL',
+                   B AS l_quantity <= 10 AND l_discount = 0.00 AND l_tax = 0.00 AND l_shipmode = 'RAIL'
+        ) GROUP BY l_linestatus ORDER BY l_linestatus",
+    )
+    .await?;
+    let ks = alias_cat
+        .column(0)
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    let cs = alias_cat
+        .column(1)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(
+        (0..alias_cat.num_rows())
+            .map(|r| (ks.value(r), cs.value(r)))
+            .collect::<Vec<_>>(),
+        vec![("F", 1), ("O", 1)]
+    );
+
+    // 5. Control: presorted input keeps raw PackedComparisons (no pre-exchange Boolean projection).
+    let ordered = make_batch(vec![1000, 1200, 1400, 9900], true)?;
+    let sort_order = vec![vec![
+        SortExpr::new(col("l_linestatus"), true, false),
+        SortExpr::new(col("l_shipdate"), true, false),
+        SortExpr::new(col("l_orderkey"), true, false),
+        SortExpr::new(col("l_linenumber"), true, false),
+    ]];
+    let pre_ctx = context()?;
+    pre_ctx.register_table(
+        "li_sorted",
+        Arc::new(
+            MemTable::try_new(ordered.schema(), vec![vec![ordered]])?
+                .with_sort_order(sort_order),
+        ),
+    )?;
+    let pre_explain = displayable(
+        pre_ctx
+            .sql(&d22_sql.replace("FROM li ", "FROM li_sorted "))
+            .await?
+            .create_physical_plan()
+            .await?
+            .as_ref(),
+    )
+    .indent(false)
+    .to_string();
+    assert!(
+        pre_explain.contains("static_input=PackedComparisons")
+            && !pre_explain.contains("__mr_symbol_open_mark")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_window_factoring_c28_drops_wide_strings_and_preserves_prev_semantics()
+-> Result<()> {
+    use datafusion::arrow::array::{
+        ArrayRef, DictionaryArray, Float64Array, Int32Array, Int64Array, StringArray,
+        StringViewArray,
+    };
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::physical_plan::windows::BoundedWindowAggExec;
+
+    const C28_DEFINE: &str = "PATTERN (URGENT_LOW HIGH_VAL+)
+        DEFINE
+            URGENT_LOW AS o_orderpriority IN ('1-URGENT', '2-HIGH')
+                AND (o_orderstatus = 'O' OR o_clerk LIKE '%000001%') AND p < 120000.0,
+            HIGH_VAL AS o_orderpriority IN ('3-MEDIUM', '4-NOT SPECIFIED', '5-LOW')
+                AND p > 180000.0 AND ABS(p - PREV(p)) > 50000.0";
+
+    // Out-of-order 8-row partition; unmatched row d=7 (p=309k) shifts PREV(p) for d=8 (p=320k).
+    let ctx = context()?;
+    ctx.register_batch(
+        "ord",
+        RecordBatch::try_from_iter(vec![
+            (
+                "n_name",
+                Arc::new(StringViewArray::from(vec!["FRANCE"; 8])) as ArrayRef,
+            ),
+            (
+                "c_mktsegment",
+                Arc::new(StringViewArray::from(vec!["BUILDING"; 8])),
+            ),
+            (
+                "o_orderdate",
+                Arc::new(Int32Array::from(vec![8, 4, 1, 6, 3, 7, 2, 5])),
+            ),
+            (
+                "o_orderkey",
+                Arc::new(Int64Array::from(vec![8, 4, 1, 6, 3, 7, 2, 5])),
+            ),
+            (
+                "o_orderpriority",
+                Arc::new(StringViewArray::from(vec![
+                    "3-MEDIUM",
+                    "5-LOW",
+                    "3-MEDIUM",
+                    "4-NOT SPECIFIED",
+                    "3-MEDIUM",
+                    "1-URGENT",
+                    "1-URGENT",
+                    "2-HIGH",
+                ])),
+            ),
+            (
+                "o_orderstatus",
+                Arc::new(StringViewArray::from(vec![
+                    "F", "F", "F", "F", "F", "F", "O", "F",
+                ])),
+            ),
+            (
+                "o_clerk",
+                Arc::new(StringViewArray::from(vec![
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000001000",
+                    "Clerk#000001999",
+                ])),
+            ),
+            (
+                "p",
+                Arc::new(Float64Array::from(vec![
+                    320_000.0, 190_000.0, 250_000.0, 260_000.0, 200_000.0, 309_000.0,
+                    100_000.0, 100_000.0,
+                ])),
+            ),
+        ])?,
+    )?;
+    let hgo_names = |plan: &Plan| -> Vec<String> {
+        find_exec::<HashGroupedOrderExec>(plan)
+            .expect("HGO")
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect()
+    };
+
+    // 1. Canonical C28: drops all 3 wide strings (7 fields), preserves disjointness, PREV(p), & HGO/Sort parity.
+    let c28_sql = format!(
+        "WITH m AS (SELECT c_mktsegment, high_cnt, sum_p FROM ord MATCH_RECOGNIZE (
+            PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+            MEASURES COUNT(HIGH_VAL.p) AS high_cnt, SUM(HIGH_VAL.p) AS sum_p
+            ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW {C28_DEFINE}
+        )) SELECT c_mktsegment, COUNT(*), SUM(high_cnt), SUM(sum_p) FROM m GROUP BY c_mktsegment"
+    );
+    let (_, c28_hgo, c28_cat) = assert_hgo_parity(&ctx, &c28_sql).await?;
+    let names = hgo_names(&c28_hgo);
+    assert_eq!(names.len(), 7, "{names:?}");
+    assert!(
+        ["o_orderpriority", "o_orderstatus", "o_clerk"]
+            .iter()
+            .all(|c| !names.iter().any(|n| n == c))
+    );
+    assert!(
+        ["n_name", "c_mktsegment", "o_orderdate", "o_orderkey", "p"]
+            .iter()
+            .all(|c| names.iter().any(|n| n == c))
+    );
+    assert_eq!(
+        c28_cat,
+        RecordBatch::try_new(
+            c28_cat.schema(),
+            vec![
+                Arc::new(StringViewArray::from(vec!["BUILDING"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Float64Array::from(vec![460_000.0])),
+            ],
+        )?
+    );
+    let mut found_disjoint = false;
+    ctx.sql(&c28_sql)
+        .await?
+        .into_unoptimized_plan()
+        .apply(|node| {
+            if let datafusion::logical_expr::LogicalPlan::Extension(ext) = node
+                && let Some(mr) =
+                    ext.node
+                        .as_any()
+                        .downcast_ref::<crate::planning::logical::MatchRecognize>()
+            {
+                found_disjoint =
+                    mr.program()
+                        .symbol_relationships()
+                        .disjoint
+                        .iter()
+                        .any(|(a, b)| {
+                            (a == "HIGH_VAL" && b == "URGENT_LOW")
+                                || (a == "URGENT_LOW" && b == "HIGH_VAL")
+                        });
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    assert!(found_disjoint);
+
+    // 2. Live measure (`o_clerk`) stays while `o_orderpriority`/`o_orderstatus` drop, with real HGO/Sort parity.
+    let live_sql = format!(
+        "SELECT c_mktsegment, first_clerk, high_cnt FROM ord MATCH_RECOGNIZE (
+            PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+            MEASURES FIRST(URGENT_LOW.o_clerk) AS first_clerk, COUNT(HIGH_VAL.p) AS high_cnt
+            ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW {C28_DEFINE}
+        ) ORDER BY first_clerk"
+    );
+    let (_, live_hgo, _) = assert_hgo_parity(&ctx, &live_sql).await?;
+    let live_names = hgo_names(&live_hgo);
+    assert!(live_names.iter().any(|n| n == "o_clerk"));
+    assert!(
+        !live_names
+            .iter()
+            .any(|n| n == "o_orderpriority" || n == "o_orderstatus")
+    );
+
+    // 3. Volatile predicate in URGENT_LOW blocks hoisting its operands.
+    let vol_names = hgo_names(
+        &opt_plan(
+            &ctx,
+            "SELECT c_mktsegment, high_cnt FROM ord MATCH_RECOGNIZE (
+                PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+                MEASURES COUNT(HIGH_VAL.p) AS high_cnt ONE ROW PER MATCH PATTERN (URGENT_LOW HIGH_VAL+)
+                DEFINE
+                    URGENT_LOW AS (o_orderstatus = 'O' OR o_clerk LIKE '%000001%') AND random() >= 0.0 AND p < 120000.0,
+                    HIGH_VAL AS o_orderpriority IN ('3-MEDIUM', '4-NOT SPECIFIED', '5-LOW') AND p > 180000.0 AND ABS(p - PREV(p)) > 50000.0
+            )",
+        )
+        .await?,
+    );
+    assert!(
+        vol_names.iter().any(|n| n == "o_clerk")
+            && vol_names.iter().any(|n| n == "o_orderstatus")
+    );
+
+    // 4. Controls: ALL ROWS and ONE ROW reading all 3 strings must NOT widen window HGO past 8 fields.
+    for sql in [
+        format!(
+            "SELECT n_name, c_mktsegment, o_orderdate, o_orderkey, o_orderpriority, o_orderstatus, o_clerk, p
+             FROM ord MATCH_RECOGNIZE (PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+                 ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW {C28_DEFINE})"
+        ),
+        format!(
+            "SELECT c_mktsegment, p0, s0, c0 FROM ord MATCH_RECOGNIZE (PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+                 MEASURES FIRST(o_orderpriority) AS p0, FIRST(o_orderstatus) AS s0, FIRST(o_clerk) AS c0
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW {C28_DEFINE})"
+        ),
+    ] {
+        let plan = opt_plan(&ctx, &sql).await?;
+        let win = find_exec::<BoundedWindowAggExec>(&plan).expect("window");
+        let window_hgo =
+            find_exec::<HashGroupedOrderExec>(win.children()[0]).expect("window HGO");
+        assert_eq!(
+            window_hgo.schema().fields().len(),
+            8,
+            "control must not widen window HGO"
+        );
+    }
+
+    // 5. Non-nullable Dictionary<Int64, Utf8> with NULL values in partial AND prefix (ONE ROW + ALL ROWS).
+    let d1 = DictionaryArray::<Int64Type>::try_new(
+        Int64Array::from(vec![0_i64, 1, 2]),
+        Arc::new(StringArray::from(vec![Some("a"), None, Some("b")])),
+    )?;
+    let d2 = DictionaryArray::<Int64Type>::try_new(
+        Int64Array::from(vec![0_i64, 0, 1]),
+        Arc::new(StringArray::from(vec![Some("a"), Some("b")])),
+    )?;
+    let dict_dt =
+        DataType::Dictionary(Box::new(DataType::Int64), Box::new(DataType::Utf8));
+    ctx.register_batch(
+        "dict_null_vals",
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("ord", DataType::Int64, false),
+                Field::new("d1", dict_dt.clone(), false),
+                Field::new("d2", dict_dt, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3])),
+                Arc::new(d1),
+                Arc::new(d2),
+            ],
+        )?,
+    )?;
+    for sql in [
+        "SELECT m_ord FROM dict_null_vals MATCH_RECOGNIZE (ORDER BY ord MEASURES LAST(ord) AS m_ord ONE ROW PER MATCH PATTERN (A) DEFINE A AS d1 = d2 AND ord > PREV(ord))",
+        "SELECT ord FROM dict_null_vals MATCH_RECOGNIZE (ORDER BY ord ALL ROWS PER MATCH PATTERN (A) DEFINE A AS d1 = d2 AND ord > PREV(ord))",
+    ] {
+        let batches = ctx.sql(sql).await?.collect().await?;
+        let cat = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(
+            cat.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+            &[3]
         );
     }
     Ok(())

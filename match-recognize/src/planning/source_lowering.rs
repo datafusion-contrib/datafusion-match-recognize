@@ -22,7 +22,7 @@ use crate::core::{
 use crate::planning::NamedExpr;
 use crate::planning::bound_expr_lowering::LoweredSourceMatch;
 use crate::planning::logical::{BoundMatchSource, LoweredMatchSpec};
-use datafusion::common::{DFSchema, Result};
+use datafusion::common::{Column, DFSchema, Result};
 use datafusion::logical_expr::{Expr, Extension, LogicalPlan, SortExpr};
 
 use crate::planning::MatchRecognizePlanningContext;
@@ -256,6 +256,19 @@ fn assemble_match_recognize_from_source(
             expr: measure.expression,
         })
         .collect::<Vec<_>>();
+    // Capture source columns read by MEASURES before `simplify_one_row_measures`
+    // rewrites them, so pre-window factoring never credits measure operands as retired.
+    let measure_source_columns: Vec<Column> = if !requirements
+        .requires_match_aware_defines()
+        && matches!(table_rows_per_match, RowsPerMatch::OneRow)
+    {
+        measures_exprs
+            .iter()
+            .flat_map(|measure| measure.expr.column_refs().into_iter().cloned())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let native_summaries = if native_one_row_policy.allows_native()
         && matches!(table_rows_per_match, RowsPerMatch::OneRow)
     {
@@ -305,6 +318,9 @@ fn assemble_match_recognize_from_source(
         requirements,
         !volatile_key_exprs.is_empty(),
     )?;
+    if let Some(live) = &mut prepared.live_source_columns {
+        live.extend(measure_source_columns);
+    }
     prepared.prepared_exprs.append(&mut volatile_key_exprs);
     prepared.prepared_exprs.extend(key_exprs);
     let matcher_output = match native_summaries {

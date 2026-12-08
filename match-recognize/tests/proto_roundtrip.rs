@@ -2230,3 +2230,76 @@ unb/unb_fetch_0 => fetch=Some(0) src=Bounded dec=Bounded"
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn narrow_boolean_all_of_and_any_of_filters_round_trip() -> Result<()> {
+    use datafusion::arrow::array::{
+        ArrayRef, Decimal128Array, Int32Array, StringViewArray,
+    };
+
+    let ctx = build_sql_ctx(MatchRecognizeConfig::default(), 4)?;
+    let worker_ctx = build_worker_task_ctx(MatchRecognizeConfig::default(), 4)?;
+    let dec = |v: Vec<i128>| -> Result<ArrayRef> {
+        Ok(Arc::new(
+            Decimal128Array::from(v).with_precision_and_scale(15, 2)?,
+        ))
+    };
+    ctx.register_batch(
+        "narrow_li",
+        RecordBatch::try_from_iter(vec![
+            (
+                "k",
+                Arc::new(StringViewArray::from(vec!["F", "F", "F", "O", "O", "O"]))
+                    as ArrayRef,
+            ),
+            ("seq", Arc::new(Int32Array::from(vec![3, 1, 2, 3, 1, 2]))),
+            ("q", dec(vec![5000, 100, 1000, 5000, 100, 1000])?),
+            ("d", dec(vec![0; 6])?),
+            ("t", dec(vec![0; 6])?),
+            ("m", Arc::new(StringViewArray::from(vec!["RAIL"; 6]))),
+        ])?,
+    )?;
+
+    for (pattern, extra_def, expected_filter, expected_rows) in [
+        (
+            "A B C",
+            "C AS q = 50 AND d = 0.00 AND t = 0.00 AND m = 'RAIL'",
+            "required_bool_cols=[",
+            6usize,
+        ),
+        (
+            "(A | D) B",
+            "D AS q = 999 AND d = 0.00 AND t = 0.00 AND m = 'NONE'",
+            "any_of=",
+            4usize,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT k, seq FROM narrow_li MATCH_RECOGNIZE (
+                PARTITION BY k ORDER BY seq ALL ROWS PER MATCH PATTERN ({pattern})
+                DEFINE
+                    A AS q <= 2 AND d = 0.00 AND t = 0.00 AND m = 'RAIL',
+                    B AS q < 50 AND d = 0.00 AND t = 0.00 AND m = 'RAIL',
+                    {extra_def}
+            )"
+        );
+        let rows: usize = ctx
+            .sql(&sql)
+            .await?
+            .collect()
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, expected_rows, "{pattern}");
+        assert_sql_round_trip(
+            &ctx,
+            &worker_ctx,
+            &sql,
+            &["HashGroupedOrderExec", expected_filter],
+            true,
+        )
+        .await?;
+    }
+    Ok(())
+}

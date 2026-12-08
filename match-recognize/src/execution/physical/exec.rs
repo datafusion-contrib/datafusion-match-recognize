@@ -406,6 +406,32 @@ pub struct MatchRecognizePatternExec {
 }
 
 impl MatchRecognizePatternExec {
+    fn input_needs_exchange_or_ordering(&self) -> Result<bool> {
+        let input = &self.bound.layout.input;
+        if input.boundedness() != Boundedness::Bounded {
+            return Ok(false);
+        }
+        let dist_ok = self
+            .input_distribution_requirements()
+            .child_satisfaction(
+                0,
+                input.as_ref(),
+                datafusion::physical_plan::ChildSatisfactionOptions::new()
+                    .with_allow_subset(true),
+            )?
+            .is_satisfied();
+        if !dist_ok {
+            return Ok(true);
+        }
+        let Some(req) = self.required_input_ordering().into_iter().next().flatten()
+        else {
+            return Ok(false);
+        };
+        Ok(!input
+            .equivalence_properties()
+            .ordering_satisfy_requirement(req.into_single())?)
+    }
+
     pub(super) fn with_match_aware_input(
         mut self,
         mr: &crate::planning::logical::MatchRecognize,
@@ -413,6 +439,8 @@ impl MatchRecognizePatternExec {
         binder: &mut crate::execution::physical::planner::bind::PhysicalMatchBinder<'_>,
     ) -> Result<Self> {
         use crate::execution::physical::{classification, virtual_input};
+        let prefer_narrow_booleans =
+            allow_windows && self.input_needs_exchange_or_ordering()?;
         let aware = self.bound.program.as_ref();
         let layout = &self.bound.layout;
         let order = layout.order_by.as_deref().unwrap_or_default();
@@ -423,6 +451,7 @@ impl MatchRecognizePatternExec {
             &layout.partition_by,
             order,
             allow_windows,
+            prefer_narrow_booleans,
         )?;
         let had_classification = bound.is_some();
         let mut bound = bound.unwrap_or_else(|| classification::BoundInput {
@@ -460,9 +489,14 @@ impl MatchRecognizePatternExec {
         let program = Arc::make_mut(&mut self.bound.program);
         let aware = &mut *program;
         aware.virtual_input = mapping;
-        // Absorbed Boolean fields are placeholders after this point. Rebuild
-        // the filter from raw classifier inputs instead of retaining stale slots.
-        aware.pre_sort_filter = None;
+        // Absorbed Boolean fields or offset columns become placeholders after
+        // this point. Rebuild the filter from classifier inputs instead of
+        // retaining stale slots. When neither classification nor offsets ran
+        // (e.g. compaction only stripped fallback scratch), keep the filter
+        // bound against the real transport Boolean columns.
+        if bound.classification.is_some() || bound.offsets.is_some() {
+            aware.pre_sort_filter = None;
+        }
         if let Some(classification) = bound.classification {
             if aware.can_skip_candidate_evaluation {
                 if bound.offsets.is_none() {

@@ -25,8 +25,10 @@ use super::navigation::{
 #[cfg(test)]
 use crate::execution::matching::SymbolColumn;
 use datafusion::arrow::array::{
-    Array, ArrayAccessor, ArrayRef, AsArray, PrimitiveArray, make_comparator,
+    Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, PrimitiveArray,
+    make_comparator,
 };
+use datafusion::arrow::buffer::{BooleanBuffer, NullBuffer};
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, DataType, Decimal128Type};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::float_semantics::normalize_float;
@@ -99,6 +101,34 @@ impl StaticClassification {
             nav.mark_referenced_input_columns(needed);
         }
     }
+
+    /// If every bit in `required` is satisfied exclusively when a plain
+    /// `Boolean` column evaluates to `TRUE` (never `FALSE` or `NULL`, and
+    /// without formulas), return those column indices.
+    pub(super) fn boolean_true_columns(&self, required: u64) -> Option<Vec<usize>> {
+        if required == 0 || (required & !self.literal_bits) != 0 {
+            return None;
+        }
+        let mut covered = 0_u64;
+        let mut cols = Vec::new();
+        for col in &self.columns {
+            if let ThresholdSearch::Boolean {
+                false_mask,
+                true_mask,
+            } = col.search
+            {
+                if (false_mask & required) != 0 {
+                    return None;
+                }
+                let bits = true_mask & required;
+                if bits != 0 {
+                    covered |= bits;
+                    cols.push(col.input);
+                }
+            }
+        }
+        (covered == required).then_some(cols)
+    }
 }
 
 #[derive(Debug)]
@@ -107,6 +137,11 @@ enum ThresholdSearch {
     Primitive(Vec<(i64, u64)>),
     // The first key is i128::MIN, so every key indexes an interval.
     Decimal128(Vec<(i128, u64)>),
+    // Plain Arrow Boolean columns have only two non-null values.
+    Boolean {
+        false_mask: u64,
+        true_mask: u64,
+    },
     Arrow {
         literals: ArrayRef,
         ordered: OrderedMasks,
@@ -313,6 +348,52 @@ fn classify_strings<'a, A: ArrayAccessor<Item = &'a str>>(
             }
         };
         *mask |= bits;
+    }
+}
+
+/// Plain Arrow Boolean arrays have only two non-null values (`false` and `true`).
+/// Scan bitmasks word-at-a-time via `set_indices()` instead of Arrow's dynamic
+/// row comparator, respecting independent value and validity slice offsets.
+fn classify_boolean(
+    values: &BooleanArray,
+    start: usize,
+    out: &mut [u64],
+    false_mask: u64,
+    true_mask: u64,
+) {
+    if (false_mask | true_mask) == 0 || out.is_empty() {
+        return;
+    }
+    let slice = values.slice(start, out.len());
+    let nulls = slice.nulls().map(NullBuffer::inner);
+    let apply = |buf: &BooleanBuffer, mask: u64, out: &mut [u64]| match nulls {
+        Some(valid) => {
+            for idx in (buf & valid).set_indices() {
+                out[idx] |= mask;
+            }
+        }
+        None => {
+            for idx in buf.set_indices() {
+                out[idx] |= mask;
+            }
+        }
+    };
+    if true_mask != 0 && true_mask == false_mask {
+        match nulls {
+            Some(valid) => {
+                for idx in valid.set_indices() {
+                    out[idx] |= true_mask;
+                }
+            }
+            None => out.iter_mut().for_each(|m| *m |= true_mask),
+        }
+        return;
+    }
+    if true_mask != 0 && slice.has_true() {
+        apply(slice.values(), true_mask, out);
+    }
+    if false_mask != 0 && slice.has_false() {
+        apply(&!slice.values(), false_mask, out);
     }
 }
 
@@ -603,6 +684,15 @@ impl ColumnThresholds {
                     |i| values.value(i),
                 ))
             },
+            DataType::Boolean => {
+                let values = literals.as_boolean();
+                let false_mask = ordered.lookup(|pivot| false.cmp(&values.value(pivot)));
+                let true_mask = ordered.lookup(|pivot| true.cmp(&values.value(pivot)));
+                ThresholdSearch::Boolean {
+                    false_mask,
+                    true_mask,
+                }
+            },
             _ => ThresholdSearch::Arrow { literals, ordered },
         );
         Some(Self { input, search })
@@ -651,6 +741,13 @@ impl ColumnThresholds {
                     intervals,
                     |x| x,
                 );
+                return Ok(());
+            }
+            ThresholdSearch::Boolean {
+                false_mask,
+                true_mask,
+            } => {
+                classify_boolean(input.as_boolean(), start, out, *false_mask, *true_mask);
                 return Ok(());
             }
             ThresholdSearch::Arrow { literals, ordered } => (literals, ordered),
@@ -1600,6 +1697,86 @@ mod tests {
         let mut check_masks = Vec::new();
         mixed_cls.append(&check_batch, 0..4, &mut check_masks)?;
         assert_eq!(check_masks, [2, 2, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn boolean_threshold_search_and_all_of_vs_any_of_partition_filters() -> Result<()> {
+        use crate::nfa::RequiredAnchor;
+
+        // Independent value (bit offset 3) and validity (bit offset 5) slices with set bits under NULLs.
+        let col0 = Arc::new(BooleanArray::new(
+            BooleanBuffer::from(vec![
+                false, true, false, true, false, true, false, true, true, false, true,
+                false,
+            ])
+            .slice(3, 9),
+            Some(NullBuffer::new(
+                BooleanBuffer::from(vec![
+                    true, false, true, true, false, true, true, false, true, false, true,
+                    false, true, true,
+                ])
+                .slice(5, 9),
+            )),
+        )) as ArrayRef;
+        let col1 = Arc::new(BooleanArray::from(vec![
+            Some(false),
+            Some(true),
+            Some(false),
+            None,
+            Some(true),
+            Some(false),
+            Some(false),
+            Some(true),
+            Some(false),
+        ])) as ArrayRef;
+        let batch = RecordBatch::try_from_iter([("b0", col0), ("b1", col1)])?;
+
+        let cls = Arc::new(
+            StaticClassification::for_predicates(vec![
+                StaticRule::Literal(0, Operator::Eq, ScalarValue::Boolean(Some(true))),
+                StaticRule::Literal(0, Operator::Eq, ScalarValue::Boolean(Some(false))),
+                StaticRule::Literal(1, Operator::Eq, ScalarValue::Boolean(Some(true))),
+            ])
+            .unwrap(),
+        );
+        let mut masks = Vec::new();
+        cls.append(&batch, 1..8, &mut masks)?;
+        assert_eq!(masks, [0b110, 0, 0b010, 0b100, 0b001, 0, 0b101]);
+
+        let all_of = cls.partition_filter(0b101, &[]).expect("all-of");
+        assert!(all_of.display_summary().starts_with("required_bool_cols=["));
+        assert_eq!(all_of.referenced_columns(), vec![0, 1]);
+
+        // Requiring `b0 == false` or disjunctive `any_of` stays on ClassifiedPartitionFilter.
+        let needs_false = cls.partition_filter(0b010, &[]).expect("false filter");
+        assert!(
+            needs_false
+                .display_summary()
+                .starts_with("packed_comparisons=")
+        );
+
+        let any_of = cls
+            .partition_filter(
+                0,
+                &[RequiredAnchor {
+                    mask: 0b101,
+                    min_before: 0,
+                    max_before: Some(0),
+                }],
+            )
+            .expect("any-of");
+        assert!(any_of.display_summary().contains("any_of=0x5"));
+        let b0_only = RecordBatch::try_from_iter([
+            ("b0", Arc::new(BooleanArray::from(vec![true])) as ArrayRef),
+            ("b1", Arc::new(BooleanArray::from(vec![false])) as ArrayRef),
+        ])?;
+        let mut group_masks = [0_u64];
+        any_of.accumulate_batch(&b0_only, &[0], &mut group_masks)?;
+        assert_eq!(
+            group_masks[0] & any_of.required_mask(),
+            any_of.required_mask()
+        );
         Ok(())
     }
 }

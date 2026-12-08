@@ -1408,3 +1408,148 @@ async fn compound_non_null_literal_defaults_roundtrip_prepared_windows_and_one_r
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pre_window_factored_whole_and_partial_predicates_preserve_caller_window_substrait()
+-> Result<()> {
+    use crate::core::{
+        AfterMatchSkip, MatchRecognizeMeasure, MatchRecognizeNullOrdering,
+        MatchRecognizeOutputContract, MatchRecognizeSortDirection,
+        MatchRecognizeSortExpr, Pattern, RowsPerMatch, Symbol,
+    };
+    use crate::planning::{
+        BoundMatchExpr, DefaultMatchRecognizePlanningContext, MatchNavigation,
+        MatchRecognizeDefinition, plan_match_recognize_from_source,
+    };
+    use datafusion::arrow::array::{ArrayRef, Int64Array};
+    use datafusion::common::Column;
+    use datafusion::functions_window::row_number::row_number_udwf;
+    use datafusion::logical_expr::{
+        ExprFunctionExt, LogicalPlan, LogicalPlanBuilder, Operator, SortExpr, col,
+        expr::WindowFunction, lit,
+    };
+
+    let ctx = context_with_input().await?;
+    ctx.register_batch(
+        "win_src",
+        RecordBatch::try_from_iter(vec![
+            (
+                "ord",
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4])) as ArrayRef,
+            ),
+            ("a", Arc::new(Int64Array::from(vec![10, 20, 30, 40]))),
+            ("b", Arc::new(Int64Array::from(vec![100, 200, 300, 400]))),
+            ("c", Arc::new(Int64Array::from(vec![10, 300, 20, 400]))),
+        ])?,
+    )?;
+    // Caller-owned `ROW_NUMBER()` window feeding a matcher with BOTH a whole
+    // row-local symbol (`A`) and a partial row-local + `PREV(ord)` symbol (`B`).
+    let scan = ctx.table("win_src").await?.into_unoptimized_plan();
+    let rn = Expr::WindowFunction(Box::new(WindowFunction::new(
+        datafusion::logical_expr::WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        vec![],
+    )))
+    .order_by(vec![SortExpr::new(col("ord"), true, false)])
+    .build()?
+    .alias("rn");
+    let caller_window = LogicalPlanBuilder::from(scan).window(vec![rn])?.build()?;
+    let spec = BoundMatchSpec {
+        partition_by: vec![],
+        order_by: vec![MatchRecognizeSortExpr {
+            expr: BoundMatchExpr::InputColumn(Column::from_name("ord")),
+            direction: MatchRecognizeSortDirection::Asc,
+            null_ordering: MatchRecognizeNullOrdering::Last,
+        }],
+        source_rows_per_match: RowsPerMatch::OneRow,
+        after_match_skip: AfterMatchSkip::PastLastRow,
+        pattern: Pattern::Concat(vec![
+            Pattern::Symbol(Symbol::Named("A".into())),
+            Pattern::Symbol(Symbol::Named("B".into())),
+        ]),
+        symbols: vec!["A".into(), "B".into()],
+        definitions: vec![
+            MatchRecognizeDefinition {
+                symbol: "A".into(),
+                predicate: BoundMatchExpr::InputExpr(
+                    col("a")
+                        .gt_eq(lit(20_i64))
+                        .and(col("b").gt_eq(lit(200_i64))),
+                ),
+            },
+            MatchRecognizeDefinition {
+                symbol: "B".into(),
+                predicate: BoundMatchExpr::Binary {
+                    left: Box::new(BoundMatchExpr::InputExpr(
+                        col("c").gt_eq(lit(300_i64)),
+                    )),
+                    op: Operator::And,
+                    right: Box::new(BoundMatchExpr::Binary {
+                        left: Box::new(BoundMatchExpr::InputColumn(Column::from_name(
+                            "ord",
+                        ))),
+                        op: Operator::Gt,
+                        right: Box::new(BoundMatchExpr::Navigation(
+                            MatchNavigation::Prev {
+                                expr: Box::new(BoundMatchExpr::InputColumn(
+                                    Column::from_name("ord"),
+                                )),
+                                offset: None,
+                                default: None,
+                            },
+                        )),
+                    }),
+                },
+            },
+        ],
+        measures: vec![MatchRecognizeMeasure {
+            expression: BoundMatchExpr::InputColumn(Column::from_name("rn")),
+            name: Some("out_rn".into()),
+        }],
+        output: MatchRecognizeOutputContract::Derived,
+    };
+    let mut planning_ctx = DefaultMatchRecognizePlanningContext::new();
+    let direct =
+        plan_match_recognize_from_source(&mut planning_ctx, caller_window, spec)?;
+
+    // Verify the pre-window Boolean projection sits strictly between the
+    // matcher's LAG Window and the caller's ROW_NUMBER Window, forwarding all
+    // caller fields and appending two factored Boolean expressions (A and B).
+    let mut found_between_windows = false;
+    direct.apply(|node| {
+        if let LogicalPlan::Window(matcher_win) = node
+            && let LogicalPlan::Projection(proj) = matcher_win.input.as_ref()
+            && let LogicalPlan::Window(caller_win) = proj.input.as_ref()
+        {
+            let caller_len = caller_win.schema.fields().len();
+            assert_eq!(proj.expr.len(), caller_len + 2);
+            assert!(
+                proj.expr[..caller_len]
+                    .iter()
+                    .all(|e| matches!(e, Expr::Column(_)))
+            );
+            assert!(proj.expr[caller_len..].iter().enumerate().all(|(i, e)| {
+                !matches!(e, Expr::Column(_))
+                    && proj.schema.field(caller_len + i).data_type() == &DataType::Boolean
+            }));
+            found_between_windows = true;
+        }
+        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+    })?;
+    assert!(
+        found_between_windows,
+        "expected factored Projection between matcher and caller Window:\n{}",
+        direct.display_indent()
+    );
+
+    let state = ctx.state();
+    for plan in [direct.clone(), state.optimize(&direct)?] {
+        assert_roundtrip_output(
+            &ctx,
+            plan,
+            &[("out_rn", DataType::UInt64, true)],
+            &[vec![4_u64.into()]],
+        )
+        .await?;
+    }
+    Ok(())
+}

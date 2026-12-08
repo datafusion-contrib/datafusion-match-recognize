@@ -20,11 +20,14 @@ use std::sync::Arc;
 
 use crate::sort_partition::RowRef;
 use datafusion::arrow::array::{
-    Array, ArrayRef, ByteView, GenericByteViewArray, NullBufferBuilder, PrimitiveArray,
+    Array, ArrayRef, AsArray, BooleanArray, ByteView, GenericByteViewArray,
+    NullBufferBuilder, PrimitiveArray, new_null_array,
 };
 use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, ByteViewType, DataType};
 use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::util::bit_util::{get_bit, set_bit, unset_bit};
+use datafusion::common::ScalarValue;
 
 use super::byte_view::ByteViewColumnPlan;
 
@@ -282,4 +285,134 @@ pub(super) fn gather_views_bucketed<T: ByteViewType>(
     };
     debug_assert!(out.to_data().validate_full().is_ok());
     Arc::new(out)
+}
+
+#[inline]
+fn copy_boolean_bits(
+    arr: &BooleanArray,
+    pairs: impl Iterator<Item = (usize, usize)>,
+    values: &mut [u8],
+    validity: Option<&mut [u8]>,
+) -> bool {
+    let val_buf = arr.values();
+    let (val_bytes, val_off) = (val_buf.values(), val_buf.offset());
+    if let (Some(validity), Some(nulls)) =
+        (validity, arr.nulls().filter(|n| n.null_count() > 0))
+    {
+        let (null_bytes, null_off) = (nulls.inner().values(), nulls.inner().offset());
+        let mut any_null = false;
+        for (dst, row) in pairs {
+            if !get_bit(null_bytes, null_off + row) {
+                unset_bit(validity, dst);
+                any_null = true;
+            } else if get_bit(val_bytes, val_off + row) {
+                set_bit(values, dst);
+            }
+        }
+        any_null
+    } else {
+        for (dst, row) in pairs {
+            if get_bit(val_bytes, val_off + row) {
+                set_bit(values, dst);
+            }
+        }
+        false
+    }
+}
+
+pub(super) fn gather_boolean_bucketed(
+    batches: &[RecordBatch],
+    column: usize,
+    plan: &BatchBucketPlan,
+) -> ArrayRef {
+    let len = plan.entries.len();
+    let has_nulls = plan
+        .non_empty()
+        .iter()
+        .any(|&b| batches[b as usize].column(column).null_count() > 0);
+    let num_bytes = len.div_ceil(8);
+    let mut values = vec![0u8; num_bytes];
+    let mut validity = has_nulls.then(|| vec![0xff; num_bytes]);
+    let mut any_null = false;
+    for &b in plan.non_empty() {
+        let arr = batches[b as usize]
+            .column(column)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("boolean schema");
+        let pairs = plan
+            .entries_for(b)
+            .iter()
+            .map(|e| (e.dst_pos as usize, e.src_row as usize));
+        any_null |= copy_boolean_bits(arr, pairs, &mut values, validity.as_deref_mut());
+    }
+    let nulls = validity.and_then(|v| gathered_nulls(v, len, any_null));
+    let out =
+        BooleanArray::new(BooleanBuffer::new(Buffer::from_vec(values), 0, len), nulls);
+    debug_assert!(out.to_data().validate_full().is_ok());
+    Arc::new(out)
+}
+
+pub(super) fn gather_boolean_single(source: &dyn Array, rows: &[RowRef]) -> ArrayRef {
+    let arr = source
+        .as_any()
+        .downcast_ref::<BooleanArray>()
+        .expect("boolean schema");
+    let len = rows.len();
+    let num_bytes = len.div_ceil(8);
+    let mut values = vec![0u8; num_bytes];
+    let mut validity = (arr.null_count() > 0).then(|| vec![0xff; num_bytes]);
+    let pairs = rows.iter().enumerate().map(|(dst, row)| {
+        debug_assert_eq!(row.batch_idx, 0);
+        (dst, row.row_idx as usize)
+    });
+    let any_null = copy_boolean_bits(arr, pairs, &mut values, validity.as_deref_mut());
+    let nulls = validity.and_then(|v| gathered_nulls(v, len, any_null));
+    let out =
+        BooleanArray::new(BooleanBuffer::new(Buffer::from_vec(values), 0, len), nulls);
+    debug_assert!(out.to_data().validate_full().is_ok());
+    Arc::new(out)
+}
+
+/// Whether a bare `PARTITION BY` column type has bit-exact grouping equality
+/// and supports dense single-value fill for single-group output chunks.
+///
+/// Floats are excluded because canonicalized grouping folds `-0.0` and distinct
+/// `NaN` bit payloads while output preserves raw source bits.
+pub(crate) fn supports_exact_constant_fill(dt: &DataType) -> bool {
+    (dt.is_primitive() && !dt.is_floating())
+        || matches!(
+            dt,
+            DataType::Boolean | DataType::Utf8View | DataType::BinaryView
+        )
+}
+
+/// Materialize `len` copies of a single representative row from an exact-equality
+/// `PARTITION BY` column. Returns `None` for out-of-line byte views so the
+/// caller falls through to the existing view sharing/compaction path.
+pub(crate) fn constant_fill_column(
+    batches: &[RecordBatch],
+    column: usize,
+    rep: RowRef,
+    len: usize,
+) -> Option<ArrayRef> {
+    let source = batches[rep.batch_idx as usize].column(column);
+    let row = rep.row_idx as usize;
+    let dt = source.data_type();
+    debug_assert!(supports_exact_constant_fill(dt));
+    if source.is_null(row) {
+        return Some(new_null_array(dt, len));
+    }
+    let is_long_view = match dt {
+        DataType::Utf8View => (source.as_string_view().views()[row] as u32) > 12,
+        DataType::BinaryView => (source.as_binary_view().views()[row] as u32) > 12,
+        _ => false,
+    };
+    if is_long_view {
+        return None;
+    }
+    ScalarValue::try_from_array(source.as_ref(), row)
+        .ok()?
+        .to_array_of_size(len)
+        .ok()
 }

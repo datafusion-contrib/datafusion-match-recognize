@@ -38,7 +38,9 @@ pub use complex::{
     interleave_compact, interleave_compact_with_memory, retype_gather_data,
 };
 
-pub(crate) use bucket::BatchBucketPlan;
+pub(crate) use bucket::{
+    BatchBucketPlan, constant_fill_column, supports_exact_constant_fill,
+};
 pub(crate) use byte_view::{
     ByteViewColumnPlan, build_byte_view_plans, byte_view_plans_allocated_bytes,
 };
@@ -47,7 +49,10 @@ pub(crate) use placeholder::{
     PlaceholderArray, can_omit_column, non_null_placeholder_bytes, placeholder_array,
 };
 
-use bucket::{gather_primitive_bucketed, gather_primitive_single, gather_views_bucketed};
+use bucket::{
+    gather_boolean_bucketed, gather_boolean_single, gather_primitive_bucketed,
+    gather_primitive_single, gather_views_bucketed,
+};
 #[cfg(test)]
 use byte_view::build_byte_view_plan_typed;
 use byte_view::{gather_byte_views_tracked, gather_byte_views_with_plan};
@@ -237,6 +242,15 @@ pub(crate) fn columns_from_rows(
                 _ => None
             };
             if let Some(array) = primitive {
+                push_column(array, ColumnCharge::Full)?;
+                continue;
+            }
+            if matches!(field.data_type(), DataType::Boolean) {
+                let array = if let Some(plan) = bucket {
+                    gather_boolean_bucketed(batches, column, plan)
+                } else {
+                    gather_boolean_single(batches[0].column(column).as_ref(), rows)
+                };
                 push_column(array, ColumnCharge::Full)?;
                 continue;
             }
