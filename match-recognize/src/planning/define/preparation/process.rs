@@ -18,8 +18,11 @@
 
 use super::{CandidatePredicate, passthrough_projection_exprs, replace_managed_columns};
 use crate::core::{classifier_bits_col_name, symbol_col_name};
+use crate::planning::expr_safety::{
+    boolean_transport_narrows, can_discard_scalar, can_precompute,
+};
 use crate::planning::hybrid_guard::is_deferred_dependent_expr;
-use crate::planning::logical::utils::prepare_windows;
+use crate::planning::logical::utils::{ExprBindings, prepare_windows};
 use crate::planning::phases::{
     PreparedInput, ProcessedDefines, SymbolPlan, SymbolPlanPredicate,
 };
@@ -32,6 +35,7 @@ use crate::planning::{
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Column, DFSchema, Result, ScalarValue};
+use datafusion::logical_expr::utils::{conjunction, iter_conjunction};
 use datafusion::logical_expr::{
     BinaryExpr, Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, Operator, lit,
 };
@@ -381,6 +385,7 @@ pub fn process_defines(
         mut prepared_exprs,
         mut symbol_plans,
         mut symbol_relationships,
+        live_source_columns,
         ..
     } = prepared;
 
@@ -412,6 +417,7 @@ pub fn process_defines(
             extract_static_extractions(static_analysis, input.schema(), &mut symbol_plans)
         }
     } else {
+        let base_width = input.schema().fields().len();
         let (prepared, window_exprs) = prepare_windows(
             input,
             symbol_plans
@@ -421,6 +427,7 @@ pub fn process_defines(
             |_| true,
         )?;
         input = prepared;
+        let has_added_windows = !window_exprs.is_empty();
         prepared_exprs.extend(window_exprs);
 
         // Analyze after deterministic windows share columns. Volatile window
@@ -442,9 +449,18 @@ pub fn process_defines(
                 input.schema(),
                 context.options(),
             );
+        if has_added_windows && let Some(live) = &live_source_columns {
+            input = factor_pre_window_static_predicates(
+                input,
+                base_width,
+                &mut symbol_plans,
+                &mut prepared_exprs,
+                live,
+            )?;
+        }
         for plan in &mut symbol_plans {
             let expr = plan.predicate.static_expr().expect("static planning");
-            if !crate::planning::expr_safety::can_precompute(expr, input.schema()) {
+            if !can_precompute(expr, input.schema()) {
                 // All-static programs must retain demanded_expr(): physical planning
                 // uses it to select PackedNavigation. Mixed programs instead use
                 // CandidatePredicate::Local, chosen during aggregate extraction.
@@ -463,4 +479,151 @@ pub fn process_defines(
         prepared_exprs,
         symbol_relationships,
     })
+}
+
+fn is_pre_window_row_local_expr(expr: &Expr, base_schema: &DFSchema) -> bool {
+    if matches!(expr, Expr::Column(_) | Expr::Literal(..))
+        || !can_discard_scalar(expr, Some(base_schema))
+        || expr.get_type(base_schema).ok() != Some(DataType::Boolean)
+    {
+        return false;
+    }
+    let refs = expr.column_refs();
+    !refs.is_empty()
+        && refs.into_iter().all(|col| {
+            !col.name.starts_with("__mr_")
+                && base_schema.qualified_field_from_column(col).is_ok()
+        })
+}
+
+/// Hoist row-local, discard-safe static DEFINE predicates (or their row-local
+/// `AND` conjuncts) below matcher-owned input `Window` layers when jointly
+/// retiring wide source columns across the window and its upstream exchange.
+///
+/// Unwinds only leading `Window` layers that added fields beyond `base_width`
+/// so caller-owned `LogicalPlan::Window` nodes remain intact, and runs after
+/// `analyze_all_symbol_relationships`.
+fn factor_pre_window_static_predicates(
+    input: LogicalPlan,
+    base_width: usize,
+    symbol_plans: &mut [SymbolPlan],
+    prepared_exprs: &mut Vec<NamedExpr>,
+    live_source_columns: &BTreeSet<Column>,
+) -> Result<LogicalPlan> {
+    let mut window_layers = Vec::new();
+    let mut cursor = &input;
+    while cursor.schema().fields().len() > base_width {
+        let LogicalPlan::Window(window) = cursor else {
+            return Ok(input);
+        };
+        window_layers.push(window.window_expr.clone());
+        cursor = window.input.as_ref();
+    }
+    if window_layers.is_empty() {
+        return Ok(input);
+    }
+    let base_plan = cursor;
+    let base_schema = base_plan.schema();
+    let collect_base_cols = |expr: &Expr, out: &mut BTreeSet<usize>| {
+        out.extend(
+            expr.column_refs()
+                .into_iter()
+                .filter_map(|c| base_schema.index_of_column(c).ok()),
+        );
+    };
+
+    let mut kept: BTreeSet<usize> = live_source_columns
+        .iter()
+        .filter_map(|c| base_schema.index_of_column(c).ok())
+        .collect();
+    for expr in window_layers.iter().flatten() {
+        collect_base_cols(expr, &mut kept);
+    }
+
+    struct PreWindowCandidate {
+        symbol_idx: usize,
+        hoisted: Expr,
+        residual: Option<Expr>,
+        hoisted_cols: BTreeSet<usize>,
+    }
+
+    let mut candidates = Vec::new();
+    for (symbol_idx, plan) in symbol_plans.iter().enumerate() {
+        let Some(expr) = plan.predicate.static_expr() else {
+            continue;
+        };
+        if !can_precompute(expr, input.schema()) {
+            collect_base_cols(expr, &mut kept);
+            continue;
+        }
+        let (hoistable, residual): (Vec<_>, Vec<_>) = iter_conjunction(expr)
+            .cloned()
+            .partition(|c| is_pre_window_row_local_expr(c, base_schema));
+        if hoistable.is_empty() {
+            collect_base_cols(expr, &mut kept);
+            continue;
+        }
+        let mut hoisted_cols = BTreeSet::new();
+        let (hoisted, residual) = if residual.is_empty() {
+            let coerced = static_define_predicate_expr(expr, base_schema)?;
+            collect_base_cols(&coerced, &mut hoisted_cols);
+            (coerced, None)
+        } else {
+            let prefix = conjunction(hoistable).expect("non-empty hoistable");
+            // Non-nullable Dictionary/encoded operands can still yield NULLs;
+            // keep partial 3VL prefixes in place so no undeclared NULL leaks.
+            if expr_can_produce_undeclared_nulls(&prefix, base_schema) {
+                collect_base_cols(expr, &mut kept);
+                continue;
+            }
+            let rem = conjunction(residual).expect("non-empty residual");
+            collect_base_cols(&prefix, &mut hoisted_cols);
+            collect_base_cols(&rem, &mut kept);
+            (prefix, Some(rem))
+        };
+        candidates.push(PreWindowCandidate {
+            symbol_idx,
+            hoisted,
+            residual,
+            hoisted_cols,
+        });
+    }
+
+    candidates.retain(|c| c.hoisted_cols.iter().any(|col| !kept.contains(col)));
+    if candidates.is_empty() {
+        return Ok(input);
+    }
+    let retired_cols: BTreeSet<usize> = candidates
+        .iter()
+        .flat_map(|c| c.hoisted_cols.iter().copied())
+        .filter(|c| !kept.contains(c))
+        .collect();
+    let retired_types: Vec<_> = retired_cols
+        .iter()
+        .map(|&c| base_schema.field(c).data_type())
+        .collect();
+    if !boolean_transport_narrows(&retired_types, candidates.len()) {
+        return Ok(input);
+    }
+
+    let mut bindings = ExprBindings::new(input.schema(), []);
+    for candidate in candidates {
+        let col = bindings.register(candidate.hoisted);
+        let new_expr = match candidate.residual {
+            None => Expr::Column(col),
+            Some(rem) => Expr::Column(col).and(rem),
+        };
+        symbol_plans[candidate.symbol_idx].predicate =
+            SymbolPlanPredicate::Static(new_expr);
+    }
+    let mut pre_window_exprs = passthrough_projection_exprs(base_plan);
+    pre_window_exprs.extend(bindings.aliased_expressions_from(0));
+    let mut rebuilt = LogicalPlanBuilder::from(base_plan.clone())
+        .project(pre_window_exprs)?
+        .build()?;
+    for layer in window_layers.into_iter().rev() {
+        rebuilt = LogicalPlanBuilder::from(rebuilt).window(layer)?.build()?;
+    }
+    prepared_exprs.extend(bindings.into_named_exprs());
+    Ok(rebuilt)
 }

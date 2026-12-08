@@ -281,6 +281,17 @@ pub(super) fn prepare_input_from_planned_symbols(
         RowsPerMatch::OneRow => RowsPerMatch::AllRows(EmptyMatchesMode::Show),
         other => other.clone(),
     };
+    // Only static ONE ROW queries can retire unused source columns ahead of
+    // input windows (ALL ROWS exposes every source column unless pruned later).
+    let live_source_columns = (!requires_match_aware
+        && matches!(rows_per_match, RowsPerMatch::OneRow))
+    .then(|| {
+        partition_by
+            .iter()
+            .chain(order_by.iter().map(|sort| &sort.expr))
+            .flat_map(|expr| expr.column_refs().into_iter().cloned())
+            .collect()
+    });
     if !requires_match_aware {
         let mut symbol_plans = planned_symbols
             .into_iter()
@@ -301,6 +312,7 @@ pub(super) fn prepare_input_from_planned_symbols(
             // Static relationships are analyzed after deterministic input windows
             // have been lowered onto shared columns in process_defines.
             symbol_relationships: Default::default(),
+            live_source_columns,
         });
     }
 
@@ -421,6 +433,7 @@ pub(super) fn prepare_input_from_planned_symbols(
         prepared_exprs,
         symbol_plans,
         symbol_relationships,
+        live_source_columns,
     })
 }
 

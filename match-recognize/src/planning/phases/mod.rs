@@ -84,6 +84,11 @@ pub struct PreparedInput {
     pub symbol_plans: Vec<SymbolPlan>,
     /// Disjointness and implication facts from the original `DEFINE` conditions.
     pub symbol_relationships: crate::planning::symbol_relationships::SymbolRelationships,
+    /// Source columns already known to stay live above any input window
+    /// (`PARTITION BY`, `ORDER BY`, `MEASURES`) for static `ONE ROW` queries,
+    /// or `None` when pre-window factoring does not apply (`ALL ROWS` / mixed).
+    pub(crate) live_source_columns:
+        Option<std::collections::BTreeSet<datafusion::common::Column>>,
 }
 
 /// Finished `DEFINE` expressions and the plan that calculates their row-level

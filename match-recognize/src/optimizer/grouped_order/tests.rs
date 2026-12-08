@@ -1408,3 +1408,256 @@ async fn narrow_boolean_transport_d22_d23_and_controls() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn pre_window_factoring_c28_drops_wide_strings_and_preserves_prev_semantics()
+-> Result<()> {
+    use datafusion::arrow::array::{
+        ArrayRef, DictionaryArray, Float64Array, Int32Array, Int64Array, StringArray,
+        StringViewArray,
+    };
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::physical_plan::windows::BoundedWindowAggExec;
+
+    const C28_DEFINE: &str = "PATTERN (URGENT_LOW HIGH_VAL+)
+        DEFINE
+            URGENT_LOW AS o_orderpriority IN ('1-URGENT', '2-HIGH')
+                AND (o_orderstatus = 'O' OR o_clerk LIKE '%000001%') AND p < 120000.0,
+            HIGH_VAL AS o_orderpriority IN ('3-MEDIUM', '4-NOT SPECIFIED', '5-LOW')
+                AND p > 180000.0 AND ABS(p - PREV(p)) > 50000.0";
+
+    // Out-of-order 8-row partition; unmatched row d=7 (p=309k) shifts PREV(p) for d=8 (p=320k).
+    let ctx = context()?;
+    ctx.register_batch(
+        "ord",
+        RecordBatch::try_from_iter(vec![
+            (
+                "n_name",
+                Arc::new(StringViewArray::from(vec!["FRANCE"; 8])) as ArrayRef,
+            ),
+            (
+                "c_mktsegment",
+                Arc::new(StringViewArray::from(vec!["BUILDING"; 8])),
+            ),
+            (
+                "o_orderdate",
+                Arc::new(Int32Array::from(vec![8, 4, 1, 6, 3, 7, 2, 5])),
+            ),
+            (
+                "o_orderkey",
+                Arc::new(Int64Array::from(vec![8, 4, 1, 6, 3, 7, 2, 5])),
+            ),
+            (
+                "o_orderpriority",
+                Arc::new(StringViewArray::from(vec![
+                    "3-MEDIUM",
+                    "5-LOW",
+                    "3-MEDIUM",
+                    "4-NOT SPECIFIED",
+                    "3-MEDIUM",
+                    "1-URGENT",
+                    "1-URGENT",
+                    "2-HIGH",
+                ])),
+            ),
+            (
+                "o_orderstatus",
+                Arc::new(StringViewArray::from(vec![
+                    "F", "F", "F", "F", "F", "F", "O", "F",
+                ])),
+            ),
+            (
+                "o_clerk",
+                Arc::new(StringViewArray::from(vec![
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000009999",
+                    "Clerk#000001000",
+                    "Clerk#000001999",
+                ])),
+            ),
+            (
+                "p",
+                Arc::new(Float64Array::from(vec![
+                    320_000.0, 190_000.0, 250_000.0, 260_000.0, 200_000.0, 309_000.0,
+                    100_000.0, 100_000.0,
+                ])),
+            ),
+        ])?,
+    )?;
+    let hgo_names = |plan: &Plan| -> Vec<String> {
+        find_exec::<HashGroupedOrderExec>(plan)
+            .expect("HGO")
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect()
+    };
+
+    // 1. Canonical C28: drops all 3 wide strings (7 fields), preserves disjointness, PREV(p), & HGO/Sort parity.
+    let c28_sql = format!(
+        "WITH m AS (SELECT c_mktsegment, high_cnt, sum_p FROM ord MATCH_RECOGNIZE (
+            PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+            MEASURES COUNT(HIGH_VAL.p) AS high_cnt, SUM(HIGH_VAL.p) AS sum_p
+            ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW {C28_DEFINE}
+        )) SELECT c_mktsegment, COUNT(*), SUM(high_cnt), SUM(sum_p) FROM m GROUP BY c_mktsegment"
+    );
+    let (_, c28_hgo, c28_cat) = assert_hgo_parity(&ctx, &c28_sql).await?;
+    let names = hgo_names(&c28_hgo);
+    assert_eq!(names.len(), 7, "{names:?}");
+    assert!(
+        ["o_orderpriority", "o_orderstatus", "o_clerk"]
+            .iter()
+            .all(|c| !names.iter().any(|n| n == c))
+    );
+    assert!(
+        ["n_name", "c_mktsegment", "o_orderdate", "o_orderkey", "p"]
+            .iter()
+            .all(|c| names.iter().any(|n| n == c))
+    );
+    assert_eq!(
+        c28_cat,
+        RecordBatch::try_new(
+            c28_cat.schema(),
+            vec![
+                Arc::new(StringViewArray::from(vec!["BUILDING"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Float64Array::from(vec![460_000.0])),
+            ],
+        )?
+    );
+    let mut found_disjoint = false;
+    ctx.sql(&c28_sql)
+        .await?
+        .into_unoptimized_plan()
+        .apply(|node| {
+            if let datafusion::logical_expr::LogicalPlan::Extension(ext) = node
+                && let Some(mr) =
+                    ext.node
+                        .as_any()
+                        .downcast_ref::<crate::planning::logical::MatchRecognize>()
+            {
+                found_disjoint =
+                    mr.program()
+                        .symbol_relationships()
+                        .disjoint
+                        .iter()
+                        .any(|(a, b)| {
+                            (a == "HIGH_VAL" && b == "URGENT_LOW")
+                                || (a == "URGENT_LOW" && b == "HIGH_VAL")
+                        });
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+    assert!(found_disjoint);
+
+    // 2. Live measure (`o_clerk`) stays while `o_orderpriority`/`o_orderstatus` drop, with real HGO/Sort parity.
+    let live_sql = format!(
+        "SELECT c_mktsegment, first_clerk, high_cnt FROM ord MATCH_RECOGNIZE (
+            PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+            MEASURES FIRST(URGENT_LOW.o_clerk) AS first_clerk, COUNT(HIGH_VAL.p) AS high_cnt
+            ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW {C28_DEFINE}
+        ) ORDER BY first_clerk"
+    );
+    let (_, live_hgo, _) = assert_hgo_parity(&ctx, &live_sql).await?;
+    let live_names = hgo_names(&live_hgo);
+    assert!(live_names.iter().any(|n| n == "o_clerk"));
+    assert!(
+        !live_names
+            .iter()
+            .any(|n| n == "o_orderpriority" || n == "o_orderstatus")
+    );
+
+    // 3. Volatile predicate in URGENT_LOW blocks hoisting its operands.
+    let vol_names = hgo_names(
+        &opt_plan(
+            &ctx,
+            "SELECT c_mktsegment, high_cnt FROM ord MATCH_RECOGNIZE (
+                PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+                MEASURES COUNT(HIGH_VAL.p) AS high_cnt ONE ROW PER MATCH PATTERN (URGENT_LOW HIGH_VAL+)
+                DEFINE
+                    URGENT_LOW AS (o_orderstatus = 'O' OR o_clerk LIKE '%000001%') AND random() >= 0.0 AND p < 120000.0,
+                    HIGH_VAL AS o_orderpriority IN ('3-MEDIUM', '4-NOT SPECIFIED', '5-LOW') AND p > 180000.0 AND ABS(p - PREV(p)) > 50000.0
+            )",
+        )
+        .await?,
+    );
+    assert!(
+        vol_names.iter().any(|n| n == "o_clerk")
+            && vol_names.iter().any(|n| n == "o_orderstatus")
+    );
+
+    // 4. Controls: ALL ROWS and ONE ROW reading all 3 strings must NOT widen window HGO past 8 fields.
+    for sql in [
+        format!(
+            "SELECT n_name, c_mktsegment, o_orderdate, o_orderkey, o_orderpriority, o_orderstatus, o_clerk, p
+             FROM ord MATCH_RECOGNIZE (PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+                 ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW {C28_DEFINE})"
+        ),
+        format!(
+            "SELECT c_mktsegment, p0, s0, c0 FROM ord MATCH_RECOGNIZE (PARTITION BY n_name, c_mktsegment ORDER BY o_orderdate, o_orderkey
+                 MEASURES FIRST(o_orderpriority) AS p0, FIRST(o_orderstatus) AS s0, FIRST(o_clerk) AS c0
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW {C28_DEFINE})"
+        ),
+    ] {
+        let plan = opt_plan(&ctx, &sql).await?;
+        let win = find_exec::<BoundedWindowAggExec>(&plan).expect("window");
+        let window_hgo =
+            find_exec::<HashGroupedOrderExec>(win.children()[0]).expect("window HGO");
+        assert_eq!(
+            window_hgo.schema().fields().len(),
+            8,
+            "control must not widen window HGO"
+        );
+    }
+
+    // 5. Non-nullable Dictionary<Int64, Utf8> with NULL values in partial AND prefix (ONE ROW + ALL ROWS).
+    let d1 = DictionaryArray::<Int64Type>::try_new(
+        Int64Array::from(vec![0_i64, 1, 2]),
+        Arc::new(StringArray::from(vec![Some("a"), None, Some("b")])),
+    )?;
+    let d2 = DictionaryArray::<Int64Type>::try_new(
+        Int64Array::from(vec![0_i64, 0, 1]),
+        Arc::new(StringArray::from(vec![Some("a"), Some("b")])),
+    )?;
+    let dict_dt =
+        DataType::Dictionary(Box::new(DataType::Int64), Box::new(DataType::Utf8));
+    ctx.register_batch(
+        "dict_null_vals",
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("ord", DataType::Int64, false),
+                Field::new("d1", dict_dt.clone(), false),
+                Field::new("d2", dict_dt, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3])),
+                Arc::new(d1),
+                Arc::new(d2),
+            ],
+        )?,
+    )?;
+    for sql in [
+        "SELECT m_ord FROM dict_null_vals MATCH_RECOGNIZE (ORDER BY ord MEASURES LAST(ord) AS m_ord ONE ROW PER MATCH PATTERN (A) DEFINE A AS d1 = d2 AND ord > PREV(ord))",
+        "SELECT ord FROM dict_null_vals MATCH_RECOGNIZE (ORDER BY ord ALL ROWS PER MATCH PATTERN (A) DEFINE A AS d1 = d2 AND ord > PREV(ord))",
+    ] {
+        let batches = ctx.sql(sql).await?.collect().await?;
+        let cat = concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(
+            cat.column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+            &[3]
+        );
+    }
+    Ok(())
+}
