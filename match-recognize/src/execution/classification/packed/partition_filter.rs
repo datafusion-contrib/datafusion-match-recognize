@@ -19,7 +19,7 @@ use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::nfa::RequiredAnchor;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
-use datafusion_hash_grouped_order::PartitionMaskExtractor;
+use datafusion_hash_grouped_order::{BooleanColumnsMaskFilter, PartitionMaskExtractor};
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -86,13 +86,23 @@ impl StaticClassification {
                 alternatives,
             }));
         }
-        (required != 0).then(|| {
-            Arc::new(ClassifiedPartitionFilter::<false> {
-                classifier: Arc::clone(self),
-                required,
-                alternatives: 0,
-            }) as Arc<dyn PartitionMaskExtractor>
-        })
+        if required == 0 {
+            return None;
+        }
+        // Pure all-of presence over precomputed plain Boolean columns can use
+        // `BooleanColumnsMaskFilter`'s direct `set_indices()` scan without a
+        // per-block scratch mask buffer. Both physical planning and proto
+        // `FromClassification` decode share this constructor.
+        if let Some(cols) = self.boolean_true_columns(required)
+            && let Ok(filter) = BooleanColumnsMaskFilter::try_new(cols)
+        {
+            return Some(Arc::new(filter));
+        }
+        Some(Arc::new(ClassifiedPartitionFilter::<false> {
+            classifier: Arc::clone(self),
+            required,
+            alternatives: 0,
+        }))
     }
 }
 

@@ -24,7 +24,7 @@ mod windows;
 pub(super) use binding::bind_rule_excluding;
 #[cfg(test)]
 use binding::{bind_atom, bind_coalesce_comparison, bind_rule, coalesce_column_literal};
-pub(super) use projection::flatten_projections;
+pub(super) use projection::{flatten_projections, is_infallible_physical_expr};
 #[cfg(test)]
 use windows::literal_default_shift;
 pub(super) use windows::{ShiftMap, checked_windows_on};

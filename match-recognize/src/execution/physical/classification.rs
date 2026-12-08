@@ -27,7 +27,9 @@ use crate::execution::matching::ExecutableMatchProgram;
 use crate::execution::matching::ExecutableOutputFinalizer;
 use crate::execution::physical::navigation::{
     ShiftMap, bind_rule_excluding, checked_windows_on, flatten_projections,
+    is_infallible_physical_expr,
 };
+use crate::planning::boolean_transport_narrows;
 use crate::planning::logical::MatchRecognize;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::common::{Result, ScalarValue};
@@ -37,6 +39,7 @@ use datafusion::physical_expr::{
     projection::ProjectionExpr,
     utils::collect_columns,
 };
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_plan::{
     ExecutionPlan, PhysicalExpr,
@@ -169,31 +172,125 @@ pub(in crate::execution) fn bind_post_order_input(
     partition: &[Arc<dyn PhysicalExpr>],
     order: &[PhysicalSortExpr],
     allow_windows: bool,
+    prefer_narrow_booleans: bool,
 ) -> Result<Option<BoundInput>> {
-    if let Some(bound) =
-        bind_raw_input(input, program, mr, partition, order, allow_windows)?
-    {
-        return Ok(Some(bound));
-    }
     let protected =
         protected_columns(program, mr, program.output_plan().spec(), partition, order);
-    // Composition can expose a cast or function outside the raw adapter's
-    // domain. Keep that computation upstream and bind its projected operands.
-    if let Some(projection) = input.downcast_ref::<ProjectionExec>()
-        && let Some(bound) = bind_projection(
+    if let Some(projection) = input.downcast_ref::<ProjectionExec>() {
+        // Compose projection expressions without pushing them into a scan. The
+        // classifier must see raw comparisons before Parquet projection pushdown
+        // or a CSE projection hides them behind Boolean columns.
+        let output_schema = projection.schema();
+        let (base, flat) = flatten_projections(projection);
+        if allow_windows
+            && !program.has_deferred_evaluator_factory()
+            && let Some((source, shifts)) =
+                checked_windows_on(base, &flat, mr, partition, order)
+            && let Some(bound) = bind_projection(
+                ProjectionView {
+                    schema: Arc::clone(&output_schema),
+                    exprs: &flat,
+                    source_schema: base.schema(),
+                },
+                program,
+                mr.program().symbols(),
+                &protected,
+                source,
+                &shifts,
+            )?
+        {
+            return Ok(Some(bound));
+        }
+        // Ordered window absorption above always takes precedence over retaining
+        // a pre-exchange Boolean projection.
+        if prefer_narrow_booleans
+            && should_keep_narrow_boolean_projection(
+                projection, base, &flat, program, mr, &protected,
+            )
+        {
+            if program.base_variant().lane_scan_program().is_some() {
+                if let Some(bound) = bind_identity_lane(input, program, mr, &protected)? {
+                    return Ok(Some(bound));
+                }
+            } else if !program.can_skip_candidate_evaluation
+                || program
+                    .base_variant()
+                    .automaton()
+                    .required_anchors()
+                    .is_empty()
+            {
+                return Ok(None);
+            }
+        }
+        if let Some(bound) = bind_projection(
+            ProjectionView {
+                schema: output_schema,
+                exprs: &flat,
+                source_schema: base.schema(),
+            },
+            program,
+            mr.program().symbols(),
+            &protected,
+            base,
+            &ShiftMap::new(),
+        )? {
+            return Ok(Some(bound));
+        }
+        // Composition can expose a cast or function outside the raw adapter's
+        // domain. Keep that computation upstream and bind its projected operands.
+        if let Some(bound) = bind_projection(
             ProjectionView::from_exec(projection),
             program,
             mr.program().symbols(),
             &protected,
             projection.input(),
             &ShiftMap::new(),
-        )?
+        )? {
+            return Ok(Some(bound));
+        }
+    } else if allow_windows
+        && !program.has_deferred_evaluator_factory()
+        && (input.is::<BoundedWindowAggExec>() || input.is::<WindowAggExec>())
     {
-        return Ok(Some(bound));
+        let schema = input.schema();
+        let identity: Vec<_> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name())
+            })
+            .collect();
+        if let Some((source, shifts)) =
+            checked_windows_on(input, &identity, mr, partition, order)
+            && let Some(bound) = bind_projection(
+                ProjectionView {
+                    schema: Arc::clone(&schema),
+                    exprs: &identity,
+                    source_schema: schema,
+                },
+                program,
+                mr.program().symbols(),
+                &protected,
+                source,
+                &shifts,
+            )?
+        {
+            return Ok(Some(bound));
+        }
     }
-    // Arbitrary static expressions still produce Arrow Boolean columns. Pack
-    // those columns once per batch so Lane can consume the same u64 input as
-    // raw comparisons, without moving or reevaluating their expressions.
+    bind_identity_lane(input, program, mr, &protected)
+}
+
+/// Bind precomputed Arrow Boolean columns in-place so Lane can consume a
+/// packed `u64` eligibility column without moving or re-evaluating their
+/// expressions across an upstream exchange.
+fn bind_identity_lane(
+    input: &Arc<dyn ExecutionPlan>,
+    program: &ExecutableMatchProgram,
+    mr: &MatchRecognize,
+    protected: &HashSet<usize>,
+) -> Result<Option<BoundInput>> {
     if program.base_variant().lane_scan_program().is_none() {
         return Ok(None);
     }
@@ -212,100 +309,88 @@ pub(in crate::execution) fn bind_post_order_input(
         },
         program,
         mr.program().symbols(),
-        &protected,
+        protected,
         input,
         &ShiftMap::new(),
     )
 }
 
-fn bind_raw_input(
-    input: &Arc<dyn ExecutionPlan>,
+/// Decide whether keeping a pre-exchange `ProjectionExec` that materializes
+/// infallible static Boolean predicates strictly narrows exchange/sort
+/// transport compared to flattening those predicates into raw operands.
+fn should_keep_narrow_boolean_projection(
+    projection: &ProjectionExec,
+    base: &Arc<dyn ExecutionPlan>,
+    flat: &[ProjectionExpr],
     program: &ExecutableMatchProgram,
     mr: &MatchRecognize,
-    partition: &[Arc<dyn PhysicalExpr>],
-    order: &[PhysicalSortExpr],
-    allow_windows: bool,
-) -> Result<Option<BoundInput>> {
-    let Some(projection) = input.downcast_ref::<ProjectionExec>() else {
-        if !allow_windows
-            || program.has_deferred_evaluator_factory()
-            || (!input.is::<BoundedWindowAggExec>() && !input.is::<WindowAggExec>())
-        {
-            return Ok(None);
-        }
-        let schema = input.schema();
-        let identity: Vec<ProjectionExpr> = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name())
-            })
-            .collect();
-        let Some((source, shifts)) =
-            checked_windows_on(input, &identity, mr, partition, order)
-        else {
-            return Ok(None);
-        };
-        let protected = protected_columns(
-            program,
-            mr,
-            program.output_plan().spec(),
-            partition,
-            order,
-        );
-        return bind_projection(
-            ProjectionView {
-                schema: Arc::clone(&schema),
-                exprs: &identity,
-                source_schema: schema,
-            },
-            program,
-            mr.program().symbols(),
-            &protected,
-            source,
-            &shifts,
-        );
-    };
-    // Compose projection expressions without pushing them into a scan. The
-    // classifier must see raw comparisons before Parquet projection pushdown
-    // or a CSE projection hides them behind Boolean columns.
-    let protected =
-        protected_columns(program, mr, program.output_plan().spec(), partition, order);
-    // Retained history predicates read the original batch.
-    let output_schema = projection.schema();
-    let (base, flat) = flatten_projections(projection);
-    if allow_windows
-        && !program.has_deferred_evaluator_factory()
-        && let Some((source, shifts)) =
-            checked_windows_on(base, &flat, mr, partition, order)
-        && let Some(bound) = bind_projection(
-            ProjectionView {
-                schema: Arc::clone(&output_schema),
-                exprs: &flat,
-                source_schema: base.schema(),
-            },
-            program,
-            mr.program().symbols(),
-            &protected,
-            source,
-            &shifts,
-        )?
+    protected: &HashSet<usize>,
+) -> bool {
+    if mr
+        .program()
+        .symbols()
+        .iter()
+        .any(|s| s.demanded_expr().is_some())
+        || flat.iter().any(|p| is_volatile(&p.expr))
     {
-        return Ok(Some(bound));
+        return false;
     }
-    bind_projection(
-        ProjectionView {
-            schema: output_schema,
-            exprs: &flat,
-            source_schema: base.schema(),
-        },
-        program,
-        mr.program().symbols(),
-        &protected,
-        base,
-        &ShiftMap::new(),
-    )
+    let schema = projection.schema();
+    let base_schema = base.schema();
+    let mut computed = HashSet::new();
+    for out in program
+        .base_variant()
+        .active_symbol_columns()
+        .columns()
+        .iter()
+        .map(|s| s.column.index())
+        .chain(
+            program
+                .static_extractions()
+                .iter()
+                .filter(|g| g.kind == StaticPredicateKind::BooleanAnd)
+                .map(|g| g.column.index()),
+        )
+        .filter(|i| !protected.contains(i))
+    {
+        let Some(projected) = flat.get(out) else {
+            return false;
+        };
+        if schema.field(out).data_type() != &DataType::Boolean
+            || !is_infallible_physical_expr(&projected.expr)
+        {
+            return false;
+        }
+        if !projected.expr.is::<Column>() {
+            computed.insert(out);
+        }
+    }
+    if computed.is_empty() {
+        return false;
+    }
+    let kept: HashSet<usize> = flat
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !computed.contains(i))
+        .flat_map(|(_, p)| collect_columns(&p.expr).into_iter().map(|c| c.index()))
+        .collect();
+    let retired_indices: HashSet<usize> = computed
+        .iter()
+        .flat_map(|&out| {
+            collect_columns(&flat[out].expr)
+                .into_iter()
+                .map(|c| c.index())
+        })
+        .filter(|col| !kept.contains(col))
+        .collect();
+    let Some(retired_types): Option<Vec<_>> = retired_indices
+        .into_iter()
+        .map(|col| base_schema.fields().get(col).map(|f| f.data_type()))
+        .collect()
+    else {
+        return false;
+    };
+    boolean_transport_narrows(&retired_types, computed.len())
 }
 
 pub(super) fn protected_columns(
@@ -912,8 +997,7 @@ mod tests {
                 symbol_relationships: SymbolRelationships::default(),
             },
         )?;
-        assert!(bind_raw_input(&input, &program, &mr, &[], &[], false)?.is_none());
-        let bound = bind_post_order_input(&input, &program, &mr, &[], &[], false)?
+        let bound = bind_post_order_input(&input, &program, &mr, &[], &[], false, false)?
             .expect("post-order Boolean columns must remain available for Lane packing");
         let projection = bound.input.downcast_ref::<ProjectionExec>().unwrap();
         assert!(Arc::ptr_eq(projection.input(), &input));
@@ -1131,6 +1215,7 @@ mod tests {
                 &partition,
                 &order,
                 false,
+                false,
             )?
             .is_none(),
             "General keeps prepared Boolean columns unchanged"
@@ -1142,6 +1227,7 @@ mod tests {
             &partition,
             &order,
             true,
+            false,
         )?
         .expect("direct BoundedWindowAggExec input must be absorbed");
         assert!(

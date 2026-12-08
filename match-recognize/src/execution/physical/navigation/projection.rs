@@ -28,7 +28,9 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use std::sync::Arc;
 
-fn is_infallible_physical_expr(expr: &Arc<dyn PhysicalExpr>) -> bool {
+pub(in crate::execution::physical) fn is_infallible_physical_expr(
+    expr: &Arc<dyn PhysicalExpr>,
+) -> bool {
     if is_volatile(expr) {
         return false;
     }
