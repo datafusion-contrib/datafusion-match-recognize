@@ -26,7 +26,7 @@ use crate::core::vm::{
 };
 use crate::core::{MatchMetadataColumn, Pattern, Symbol, classifier_bits_col_name};
 use datafusion::arrow::array::types::{
-    Decimal256Type, validate_decimal_precision_and_scale,
+    Decimal128Type, Decimal256Type, validate_decimal_precision_and_scale,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue};
@@ -551,11 +551,13 @@ fn float_state_column_arg(expr: &Expr) -> Option<(String, bool)> {
 }
 
 fn is_vm_numeric_accumulator_type(data_type: &DataType) -> bool {
-    data_type.is_integer()
-        || matches!(
-            data_type,
-            DataType::Float32 | DataType::Float64 | DataType::Decimal128(..)
-        )
+    match data_type {
+        DataType::Float32 | DataType::Float64 => true,
+        DataType::Decimal128(p, s) => {
+            validate_decimal_precision_and_scale::<Decimal128Type>(*p, *s).is_ok()
+        }
+        _ => data_type.is_integer(),
+    }
 }
 
 fn is_predictable_count(
@@ -600,7 +602,11 @@ pub(crate) fn value_domain_for_type(
         | DataType::UInt64
         | DataType::Float32
         | DataType::Float64 => Some(NavigationValueDomain::Primitive),
-        DataType::Decimal128(_, _) => Some(NavigationValueDomain::Decimal128),
+        DataType::Decimal128(p, s) => {
+            validate_decimal_precision_and_scale::<Decimal128Type>(*p, *s)
+                .is_ok()
+                .then_some(NavigationValueDomain::Decimal128)
+        }
         data_type if crate::core::vm::is_temporal_word_type(data_type) => {
             Some(NavigationValueDomain::Primitive)
         }
