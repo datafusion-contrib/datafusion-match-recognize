@@ -132,10 +132,12 @@ fn mixed_history_columns_move_in_order_through_cancel_and_resume()
         &source,
         &encoder,
         &arena,
+        0..0,
         &[0],
         1..2,
         0,
         3,
+        0,
         0,
         2,
         &memory,
@@ -223,10 +225,12 @@ fn candidate_history_rejects_path_nodes_outside_retained_partition()
             &collection,
             &encoder,
             &arena,
+            0..0,
             &[0],
             0..0,
             0,
             1,
+            10,
             10,
             11,
             &memory,
@@ -577,6 +581,163 @@ fn history_gathers_selected_narrow_view_dictionaries() -> datafusion::common::Re
         );
         drop(preparing);
         drop(prepared);
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
+-> datafusion::common::Result<()> {
+    use super::{HistoryPreparation, MetadataEncoder};
+    use crate::core::{AbsoluteRow, SymbolId, classifier_bits_col_name};
+    use crate::execution::matching::path::{PathNode, PathStep, Sym};
+    use crate::execution::storage::collection::BatchCollection;
+    use datafusion::arrow::array::{
+        ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray,
+    };
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool,
+    };
+
+    let source_schema =
+        Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
+    let source = BatchCollection::try_new(
+        vec![RecordBatch::try_new(
+            Arc::clone(&source_schema),
+            vec![Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60]))],
+        )?],
+        source_schema,
+    )?;
+    let sym_a = SymbolId::try_new(1, 2).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Arc::new(Field::new("v", DataType::Int32, false)),
+        MatchMetadataColumn::PathId.arrow_field(),
+        MatchMetadataColumn::MatchNumber.arrow_field(),
+        MatchMetadataColumn::MatchSequenceNumber.arrow_field(),
+        MatchMetadataColumn::Classifier.arrow_field(),
+        MatchMetadataColumn::Excluded.arrow_field(),
+        Arc::new(Field::new(
+            classifier_bits_col_name("A"),
+            DataType::Boolean,
+            true,
+        )),
+    ]));
+    let plan = DeferredSchemaColumnPlan::try_new_history(
+        Arc::clone(&schema),
+        vec![
+            HistorySource::Input(0),
+            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
+                MatchMetadataColumn::PathId,
+            )),
+            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
+                MatchMetadataColumn::MatchNumber,
+            )),
+            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
+                MatchMetadataColumn::MatchSequenceNumber,
+            )),
+            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
+                MatchMetadataColumn::Classifier,
+            )),
+            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
+                MatchMetadataColumn::Excluded,
+            )),
+            HistorySource::Encoded(DeferredMetadataColumnOwner::Classifier(sym_a)),
+        ],
+    )?;
+    let encoder = MetadataEncoder::try_new(&plan, &[None, Some("A".into())])?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let memory = MemoryConsumer::new("leading-halo-chunk").register(&pool);
+    // Collection head = 10, partition starts at 11 (row 10 belongs to an earlier
+    // partition), match occupies rows 13..15, trailing halo is row 15.
+    let arena = [
+        PathNode {
+            step: PathStep {
+                row: AbsoluteRow::new(13),
+                sym: Sym::from_index(1),
+                excluded: true,
+            },
+            prev: None,
+            depth: 0,
+        },
+        PathNode {
+            step: PathStep {
+                row: AbsoluteRow::new(14),
+                sym: Sym::from_index(1),
+                excluded: false,
+            },
+            prev: Some(0),
+            depth: 1,
+        },
+    ];
+    let mut preparing = HistoryPreparation::candidate_chunk(
+        &plan,
+        &source,
+        &encoder,
+        &arena,
+        11..13,
+        &[1, 0],
+        15..16,
+        1,
+        7,
+        10,
+        11,
+        16,
+        &memory,
+        &mut |_| Ok(()),
+    )?;
+    let prepared = loop {
+        if let Some(batch) = preparing.advance(&plan, &source, &mut |_| Ok(()))? {
+            break batch;
+        }
+    };
+    assert_eq!(prepared.predicate_row, Some(3));
+    let expected = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![20, 30, 40, 50, 60])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![2, 2, 2, 2, 2])),
+            Arc::new(Int64Array::from(vec![7, 7, 7, 7, 7])),
+            Arc::new(Int64Array::from(vec![-1, -1, 1, 2, -1])),
+            Arc::new(StringArray::from(vec![
+                None,
+                None,
+                Some("A"),
+                Some("A"),
+                None,
+            ])),
+            Arc::new(BooleanArray::from(vec![false, false, true, false, false])),
+            Arc::new(BooleanArray::from(vec![false, false, true, true, false])),
+        ],
+    )?;
+    assert_eq!(prepared.batch, expected);
+    drop(preparing);
+    drop(prepared);
+    assert_eq!(pool.reserved(), 0);
+
+    for bad_preceding in [10..12, 12..14] {
+        let error = HistoryPreparation::candidate_chunk(
+            &plan,
+            &source,
+            &encoder,
+            &arena,
+            bad_preceding,
+            &[1, 0],
+            0..0,
+            1,
+            7,
+            10,
+            11,
+            16,
+            &memory,
+            &mut |_| Ok(()),
+        )
+        .expect_err("preceding halo outside partition or overlapping path must fail");
+        assert!(
+            error.to_string().contains("outside logical partition"),
+            "{error}"
+        );
         assert_eq!(pool.reserved(), 0);
     }
     Ok(())

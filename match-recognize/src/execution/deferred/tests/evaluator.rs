@@ -58,6 +58,15 @@ impl TestHarness {
         }
         self
     }
+
+    fn with_lookbehind(mut self, rows: usize) -> Self {
+        let program =
+            Arc::get_mut(&mut self.factory.program).expect("unshared test program");
+        for predicate in program.predicates.iter_mut().flatten() {
+            predicate.max_lookbehind_rows = NavigationOffset::try_new(rows).unwrap();
+        }
+        self
+    }
 }
 
 fn test_case(
@@ -196,14 +205,32 @@ fn verdict(
     node: u32,
     end: usize,
 ) -> Result<bool> {
+    verdict_in_partition(history, test_case, arena, node, 0, end)
+}
+
+fn verdict_in_partition(
+    history: &mut CandidateHistory,
+    test_case: &TestHarness,
+    arena: &[PathNode],
+    node: u32,
+    partition_start: usize,
+    end: usize,
+) -> Result<bool> {
     history.begin(node, SymbolId::try_new(1, 2).unwrap(), 1)?;
     let mut checkpoints = 0;
     loop {
         let mut work = 0;
-        let answer = history.advance(&test_case.collection, arena, 0, end, &mut |n| {
-            work += n;
-            Ok(())
-        })?;
+        let answer = history.advance(
+            &test_case.collection,
+            arena,
+            0,
+            partition_start,
+            end,
+            &mut |n| {
+                work += n;
+                Ok(())
+            },
+        )?;
         assert!(work > 0);
         checkpoints += 1;
         if let Some(accepted) = answer {
@@ -293,7 +320,7 @@ fn candidate_history_denies_unadmitted_state_and_cancels_private_work() -> Resul
     let nodes = [path(0, None, 0)];
     while pool.reserved() <= resident {
         assert_eq!(
-            h.advance(&f.collection, &nodes, 0, 2, &mut |_| Ok(()))?,
+            h.advance(&f.collection, &nodes, 0, 0, 2, &mut |_| Ok(()))?,
             None
         );
     }
@@ -593,6 +620,43 @@ fn deferred_preparation_checks_filters_and_argument_types() -> Result<()> {
             verdict(&mut candidate, &test_case, &[path(0, None, 0)], 0, 1).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
         drop(candidate);
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_history_bounds_lookbehind_chunks_clamps_partition_and_skips_boundaries()
+-> Result<()> {
+    let prices = (1..=140).collect::<Vec<i64>>();
+    let mut expected = vec![0; prices.len()];
+    // Partition spans 10..140; match spans 85..=90 (6 rows); lookbehind=80
+    // clamps to partition_start=10 (75 preceding rows); lookahead=10 adds
+    // 91..101 (10 following rows). Total rows = 10..101 -> values 11..=101.
+    expected[90] = prices[10..101].iter().sum();
+    for volatile in [false, true] {
+        let f = test_case(prices.clone(), expected.clone(), volatile)?
+            .with_lookbehind(80)
+            .with_lookahead(10);
+        let (pool, memory) = memory(16 << 20);
+        let mut h = f.factory.candidate_history(&memory)?;
+        let nodes = (0..6)
+            .map(|i| path(85 + i, (i as u32).checked_sub(1), i as u32))
+            .collect::<Vec<_>>();
+        assert!(verdict_in_partition(&mut h, &f, &nodes, 5, 10, 140)?);
+        assert_eq!(h.gathered_rows(), 91);
+        assert_eq!(h.boundary_storage(), (0, 0));
+        let calls = f.inputs.lock().unwrap();
+        assert_eq!(
+            calls.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![64, 11, 6, 10]
+        );
+        assert_eq!(
+            calls.iter().flatten().copied().collect::<Vec<_>>(),
+            (11..=101).collect::<Vec<_>>()
+        );
+        drop(calls);
+        drop(h);
         assert_eq!(pool.reserved(), 0);
     }
     Ok(())

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::config::MatchRecognizeConfig;
-use crate::core::{NormalizedPattern, RowsPerMatch, SymbolId};
+use crate::core::{NavigationOffset, NormalizedPattern, RowsPerMatch, SymbolId};
 use crate::execution::classification::PackedAnchors;
 use crate::execution::deferred::DeferredEvaluatorFactory;
 use crate::execution::deferred::DeferredHistoryProjection;
@@ -521,14 +521,16 @@ impl PatternMatcher {
         executable: &ExecutableMatchProgram,
         config: &MatchRecognizeConfig,
     ) -> Self {
-        let matcher_config = Self::build_matcher_config(
-            config,
-            executable
-                .output_spec()
-                .navigation_offsets()
-                .previous()
-                .as_usize(),
-        );
+        let max_prev_offset = executable
+            .output_spec()
+            .navigation_offsets()
+            .previous()
+            .max(executable.deferred_evaluator_factory.as_deref().map_or(
+                NavigationOffset::ZERO,
+                DeferredEvaluatorFactory::max_lookbehind_rows,
+            ))
+            .as_usize();
+        let matcher_config = Self::build_matcher_config(config, max_prev_offset);
         let program = MatcherProgram::new(executable, matcher_config);
         Self {
             program,

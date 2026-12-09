@@ -19,13 +19,16 @@ use super::functions::*;
 use super::*;
 use crate::functions::navigation_common::nullable_navigation_data_type;
 use crate::planning::define::{StaticAnalysis, is_static};
+use crate::planning::expr_safety::scalar_value_type_is_safe;
 use crate::planning::logical::utils::causal_window_frame;
 use crate::planning::logical::{
     is_matched_expr, sequence_sort_expr, valid_match_row_expr,
 };
+use datafusion::common::ExprSchema;
 use datafusion::common::tree_node::{Transformed, TransformedResult};
 use datafusion::functions::core::expr_fn::coalesce;
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+use datafusion_hash_grouped_order::gather::contains_dictionary;
 
 /// Wrap `arg` in `CASE WHEN filter THEN arg END`, preserving Arrow field
 /// metadata when `arg` carries any (DataFusion's `Expr::Case` drops metadata).
@@ -761,29 +764,48 @@ impl BoundExprLowerer<'_> {
             && !can_precompute(&value.expr, self.input_schema)
             && find_window_exprs(std::iter::once(&value.expr)).is_empty()
             && find_aggregate_exprs(std::iter::once(&value.expr)).is_empty();
-        // Probe coercions only to choose the default type and detect Arrow
-        // field metadata. Preserve the original value for session-aware
-        // TypeCoercion after lowering, so timestamp casts do not bake in UTC.
-        let deferred_value_field = if defer_fallible_value {
-            let (_, field) = value
+        // Probe coercions only to check type safety, choose the default type,
+        // and detect Arrow field metadata. Preserve the original value for
+        // session-aware TypeCoercion after lowering, so timestamp casts do not
+        // bake in UTC.
+        let probed_value_field = if is_static_partition_navigation {
+            value
                 .expr
                 .clone()
-                .rewrite(&mut TypeCoercionRewriter::new(self.input_schema))?
-                .data
-                .to_field(self.input_schema)?;
-            Some(field)
+                .rewrite(&mut TypeCoercionRewriter::new(self.input_schema))
+                .and_then(|rewritten| rewritten.data.to_field(self.input_schema))
+                .ok()
+                .map(|(_, field)| field)
         } else {
             None
         };
-        // `defer_fallible_value` wraps the shifted expression in `Expr::Case`,
-        // which strips Arrow field metadata in DataFusion. Fall through to
-        // Deferred `mr_prev`/`mr_next` when the fallible value carries metadata.
-        let input_only = is_static_partition_navigation
-            && deferred_value_field
-                .as_ref()
-                .is_none_or(|field| field.metadata().is_empty());
+        let default_type_is_safe = matches!(
+            &default,
+            Expr::Literal(default_value, _)
+                if scalar_value_type_is_safe(&default_value.data_type())
+                    && !contains_dictionary(&default_value.data_type())
+        );
+        // Native LAG/LEAD rebuilds dictionaries without deduplicating values, so
+        // repeated values can overflow narrow key types; unsafe scalar types
+        // (such as REE) cannot synthesize typed NULLs or defaults in CASE/LAG.
+        // Fallible demand-evaluated values also shift each referenced input
+        // column individually and wrap the result in `Expr::Case`, which strips
+        // Arrow field metadata in DataFusion.
+        let input_value_field = probed_value_field.filter(|field| {
+            default_type_is_safe
+                && scalar_value_type_is_safe(field.data_type())
+                && !contains_dictionary(field.data_type())
+                && (!defer_fallible_value
+                    || (field.metadata().is_empty()
+                        && value.expr.column_refs().into_iter().all(|column| {
+                            self.input_schema.data_type(column).is_ok_and(|data_type| {
+                                scalar_value_type_is_safe(data_type)
+                                    && !contains_dictionary(data_type)
+                            })
+                        })))
+        });
 
-        out.expr = if input_only {
+        out.expr = if let Some(value_field) = input_value_field {
             let partition_shift = |arg: Expr, shift_default: Expr| {
                 window_expr(
                     WindowFunctionDefinition::WindowUDF(standard_navigation_udwf(name)),
@@ -798,7 +820,7 @@ impl BoundExprLowerer<'_> {
                     },
                 )
             };
-            if let Some(value_field) = deferred_value_field {
+            if defer_fallible_value {
                 let value_type = value_field.data_type().clone();
                 let shifted_value = value
                     .expr
@@ -844,13 +866,7 @@ impl BoundExprLowerer<'_> {
                 // value must still take its type from the original default.
                 let default = if matches!(&default, Expr::Literal(value, _)
                     if value.is_null() && !value.data_type().is_null())
-                    && !value
-                        .expr
-                        .clone()
-                        .rewrite(&mut TypeCoercionRewriter::new(self.input_schema))?
-                        .data
-                        .get_type(self.input_schema)?
-                        .is_null()
+                    && !value_field.data_type().is_null()
                 {
                     lit(ScalarValue::Null)
                 } else {
@@ -880,10 +896,9 @@ impl BoundExprLowerer<'_> {
                 args.extend([lit(is_first), lit(logical_offset.as_u64())]);
             }
             if matches!(clause, SourceClause::Define { .. }) {
-                // A zero physical offset reads the logical anchor row itself, so
+                // A zero physical offset reads the anchor row itself, so
                 // NEXT(..., 0, default) needs no lookahead rows on Deferred.
-                let (udaf, frame) = if compound_anchor.is_some() && offset_value.is_zero()
-                {
+                let (udaf, frame) = if offset_value.is_zero() {
                     (navigation_udaf("prev"), causal_window_frame())
                 } else {
                     (

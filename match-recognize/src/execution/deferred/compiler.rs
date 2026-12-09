@@ -218,6 +218,7 @@ pub(crate) struct DeferredSymbolPredicateProgram {
     pub(crate) extra_ordinals: Vec<usize>,
     pub(crate) predicate_schema: SchemaRef,
     pub(crate) max_lookahead_rows: NavigationOffset,
+    pub(crate) max_lookbehind_rows: NavigationOffset,
     pub(crate) save_history_inputs: bool,
     pub(crate) predicate: Option<Arc<dyn PhysicalExpr>>,
 }
@@ -244,6 +245,7 @@ impl DeferredEvaluatorFactory {
                     extra_ordinals: predicates.extra_columns.clone(),
                     predicate_schema: Arc::clone(&predicates.schema),
                     max_lookahead_rows: NavigationOffset::ZERO,
+                    max_lookbehind_rows: NavigationOffset::ZERO,
                     save_history_inputs: false,
                     predicate,
                 })
@@ -261,6 +263,15 @@ impl DeferredEvaluatorFactory {
 
     pub(crate) fn input_ordinals(&self) -> &[usize] {
         &self.program.history.input_ordinals
+    }
+
+    pub(crate) fn max_lookbehind_rows(&self) -> NavigationOffset {
+        self.program
+            .predicates
+            .iter()
+            .flatten()
+            .map(|predicate| predicate.max_lookbehind_rows)
+            .fold(NavigationOffset::ZERO, NavigationOffset::max)
     }
 
     #[cfg(feature = "proto")]
@@ -678,6 +689,7 @@ fn plan_predicates(
                 extra_ordinals: predicate.extra_ordinals().to_vec(),
                 predicate_schema: schema,
                 max_lookahead_rows: predicate.max_lookahead_rows(),
+                max_lookbehind_rows: predicate.max_lookbehind_rows(),
                 save_history_inputs: false,
                 predicate: Some(physical),
             });

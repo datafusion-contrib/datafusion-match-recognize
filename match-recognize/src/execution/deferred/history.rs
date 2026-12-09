@@ -112,6 +112,7 @@ fn ignore_history_work(_units: usize) -> Result<()> {
 /// Provider for live path metadata values.
 struct PathMetadataProvider<'a> {
     steps: &'a [PathStep],
+    leading_halo: usize,
     num_rows: usize,
     sequence_start: i64,
 }
@@ -129,8 +130,10 @@ impl PathMetadataProvider<'_> {
                 .saturating_add(COARSE_WORK_BATCH_SIZE)
                 .min(self.num_rows);
             for index in start..end {
-                let value = if index < self.steps.len() {
-                    let offset = i64::try_from(index).map_err(|_| {
+                let value = if let Some(step_index) = index.checked_sub(self.leading_halo)
+                    && step_index < self.steps.len()
+                {
+                    let offset = i64::try_from(step_index).map_err(|_| {
                         DataFusionError::ResourcesExhausted(
                             "MATCH_RECOGNIZE match-sequence offset cannot be represented as Int64"
                                 .to_string(),
@@ -167,7 +170,11 @@ impl PathMetadataProvider<'_> {
                 .saturating_add(COARSE_WORK_BATCH_SIZE)
                 .min(self.num_rows);
             for index in start..end {
-                match self.steps.get(index).map(|step| step.sym) {
+                match index
+                    .checked_sub(self.leading_halo)
+                    .and_then(|step_index| self.steps.get(step_index))
+                    .map(|step| step.sym)
+                {
                     None | Some(Sym::Empty) => builder.append_null(),
                     Some(symbol @ Sym::User(_)) => builder.append_value(
                         symbol_names.get(symbol.to_index()).ok_or_else(|| {
@@ -197,7 +204,7 @@ impl PathMetadataProvider<'_> {
         bits.resize(bytes, 0);
         for (chunk, steps) in self.steps.chunks(COARSE_WORK_BATCH_SIZE).enumerate() {
             for (offset, step) in steps.iter().enumerate() {
-                let row = chunk * COARSE_WORK_BATCH_SIZE + offset;
+                let row = self.leading_halo + chunk * COARSE_WORK_BATCH_SIZE + offset;
                 if selected(step) {
                     bits[row / 8] |= 1 << (row % 8);
                 }
@@ -246,9 +253,10 @@ impl MetadataEncoder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_metadata(
+    fn encode_metadata_with_leading_halo(
         &self,
         steps: &[PathStep],
+        leading_halo: usize,
         match_number: u64,
         path_id: i64,
         num_rows: usize,
@@ -256,8 +264,14 @@ impl MetadataEncoder {
         memory: &MemoryReservation,
         completed: &mut HistoryWorkReporter<'_>,
     ) -> Result<Vec<ArrayRef>> {
+        debug_assert!(
+            leading_halo
+                .checked_add(steps.len())
+                .is_some_and(|end| end <= num_rows)
+        );
         let provider = PathMetadataProvider {
             steps,
+            leading_halo,
             num_rows,
             sequence_start,
         };
@@ -299,6 +313,30 @@ impl MetadataEncoder {
 
         completed(self.columns.len().max(1))?;
         Ok(columns)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn encode_metadata(
+        &self,
+        steps: &[PathStep],
+        match_number: u64,
+        path_id: i64,
+        num_rows: usize,
+        sequence_start: i64,
+        memory: &MemoryReservation,
+        completed: &mut HistoryWorkReporter<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        self.encode_metadata_with_leading_halo(
+            steps,
+            0,
+            match_number,
+            path_id,
+            num_rows,
+            sequence_start,
+            memory,
+            completed,
+        )
     }
 
     #[cfg(test)]
@@ -354,19 +392,22 @@ pub(super) struct HistoryPreparation {
 
 impl HistoryPreparation {
     /// Admit one bounded part of a proposed path in chronological order.
-    /// The scanner records ancestry newest-first. Following rows carry no
-    /// match label, sequence number or exclusion, even when they share a batch.
+    /// The scanner records ancestry newest-first. Preceding and following halo
+    /// rows carry no match label, sequence number or exclusion, even when they
+    /// share a batch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn candidate_chunk(
         plan: &DeferredSchemaColumnPlan,
         collection: &BatchCollection,
         encoder: &MetadataEncoder,
         arena: &[PathNode],
+        preceding: Range<usize>,
         reversed: &[u32],
         following: Range<usize>,
         candidate: u32,
         match_number: u64,
         head: usize,
+        partition_start: usize,
         partition_end: usize,
         memory: &MemoryReservation,
         completed: &mut HistoryWorkReporter<'_>,
@@ -374,23 +415,29 @@ impl HistoryPreparation {
         let end = head
             .checked_add(collection.num_rows())
             .ok_or_else(capacity_error)?;
-        if partition_end < head
+        if partition_start < head
+            || partition_start > partition_end
             || partition_end > end
+            || (!preceding.is_empty()
+                && (preceding.start < partition_start || preceding.end > partition_end))
             || (!following.is_empty()
-                && (following.start < head || following.end > partition_end))
+                && (following.start < partition_start || following.end > partition_end))
         {
             return datafusion::common::internal_err!(
                 "candidate history outside logical partition"
             );
         }
         let memory = memory.new_empty();
-        let count = reversed
+        let count = preceding
             .len()
-            .checked_add(following.len())
+            .checked_add(reversed.len())
+            .and_then(|n| n.checked_add(following.len()))
             .ok_or_else(capacity_error)?;
         debug_assert!(count <= COARSE_WORK_BATCH_SIZE);
+        let leading_halo = preceding.len();
         let mut steps = Vec::with_capacity(reversed.len());
         let mut indices = Vec::with_capacity(count);
+        indices.extend(preceding);
         let mut sequence = 1;
         let mut predicate_row = None;
         for &index in reversed.iter().rev() {
@@ -400,14 +447,17 @@ impl HistoryPreparation {
                 )
             })?;
             let row = absolute_row_to_usize(node.step.row, "history path row")?;
-            if !(head..partition_end).contains(&row) {
+            if !(partition_start..partition_end).contains(&row) {
                 return internal_err!("candidate history outside logical partition");
             }
             if steps.is_empty() {
+                if leading_halo > 0 && indices.last().is_some_and(|&prev| prev >= row) {
+                    return internal_err!("candidate history outside logical partition");
+                }
                 sequence = i64::from(node.depth) + 1;
             }
             if index == candidate {
-                predicate_row = Some(steps.len());
+                predicate_row = Some(leading_halo + steps.len());
             }
             steps.push(node.step);
             indices.push(row);
@@ -415,8 +465,9 @@ impl HistoryPreparation {
         indices.extend(following);
         completed(count.max(1))?;
         let rows = indices.len();
-        let metadata_columns = encoder.encode_metadata(
+        let metadata_columns = encoder.encode_metadata_with_leading_halo(
             &steps,
+            leading_halo,
             match_number,
             i64::from(candidate) + 1,
             rows,
