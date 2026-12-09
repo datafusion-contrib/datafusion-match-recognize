@@ -15,6 +15,8 @@
 
 //! Recover the current source input without moving row-changing boundaries.
 
+use std::borrow::Cow;
+
 use super::*;
 use crate::core::{MatchMetadataColumn, classifier_bits_col_name, symbol_col_name};
 use datafusion::common::ScalarValue;
@@ -91,11 +93,12 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
         }
         let child = match input {
             LogicalPlan::Projection(projection) => {
-                let Some(peeled) = try_peel_projection(
+                let Some((_, peeled)) = try_peel_projection(
                     projection,
                     &required,
                     node,
                     source.input().schema(),
+                    false,
                 )?
                 else {
                     break;
@@ -103,15 +106,43 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                 peeled
             }
             LogicalPlan::Window(window) => {
+                let source_schema = source.input().schema();
+                let (window_exprs, window_input) = match window.input.as_ref() {
+                    LogicalPlan::Projection(cse_proj)
+                        if is_cse_projection(cse_proj, source_schema) =>
+                    {
+                        let Some((cse_exprs, child_plan)) = try_peel_projection(
+                            cse_proj,
+                            &required,
+                            node,
+                            source_schema,
+                            true,
+                        )?
+                        else {
+                            return plan_err!(
+                                "MATCH_RECOGNIZE Substrait export cannot preserve rewritten CSE projection below prepared window"
+                            );
+                        };
+                        (
+                            Cow::Owned(inline_projection_exprs(
+                                window.window_expr.clone(),
+                                &cse_proj.schema,
+                                &cse_exprs,
+                            )?),
+                            child_plan,
+                        )
+                    }
+                    _ => (Cow::Borrowed(window.window_expr.as_slice()), &window.input),
+                };
                 // Source windows remain above the boundary checked earlier.
                 // Every expression in a peeled window must be reproducible from preparation.
-                for expr in &window.window_expr {
+                for expr in window_exprs.as_ref() {
                     let (_, name) = expr.qualified_name();
                     let unchanged = match node.prepared_expr(&name) {
                         Some(expected) => same_prepared_expression(
                             &expr.clone().unalias(),
                             expected,
-                            window.input.schema(),
+                            window_input.schema(),
                         )?,
                         None => false,
                     };
@@ -121,7 +152,7 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                         );
                     }
                 }
-                &window.input
+                window_input
             }
             _ => break,
         };
@@ -185,6 +216,41 @@ fn source_fields_only(schema: &DFSchema, source: &DFSchema) -> bool {
     })
 }
 
+fn is_cse_projection(projection: &Projection, source: &DFSchema) -> bool {
+    projection.schema.iter().any(|(q, f)| {
+        q.is_none()
+            && f.name().starts_with("__common_expr_")
+            && source
+                .qualified_field_from_column(&Column::new(
+                    None::<TableReference>,
+                    f.name(),
+                ))
+                .is_err()
+    })
+}
+
+fn inline_projection_exprs(
+    exprs: Vec<Expr>,
+    schema: &DFSchema,
+    projection_exprs: &[Expr],
+) -> Result<Vec<Expr>> {
+    exprs
+        .into_iter()
+        .map(|expr| {
+            expr.transform_up(|sub| match sub {
+                Expr::Column(col) => match schema.index_of_column(&col) {
+                    Ok(idx) => {
+                        Ok(Transformed::yes(projection_exprs[idx].clone().unalias()))
+                    }
+                    Err(_) => Ok(Transformed::no(Expr::Column(col))),
+                },
+                other => Ok(Transformed::no(other)),
+            })
+            .data()
+        })
+        .collect()
+}
+
 /// Inline DataFusion's `__common_expr_*` CSE helper projections into `projection`
 /// so rewritten prepared predicates validate against the underlying schema.
 fn compose_cse_projections<'a>(
@@ -194,34 +260,10 @@ fn compose_cse_projections<'a>(
     let mut exprs = projection.expr.clone();
     let mut child = &projection.input;
     while let LogicalPlan::Projection(inner) = child.as_ref() {
-        let is_cse = inner.schema.iter().any(|(q, f)| {
-            q.is_none()
-                && f.name().starts_with("__common_expr_")
-                && source
-                    .qualified_field_from_column(&Column::new(
-                        None::<TableReference>,
-                        f.name(),
-                    ))
-                    .is_err()
-        });
-        if !is_cse {
+        if !is_cse_projection(inner, source) {
             break;
         }
-        exprs = exprs
-            .into_iter()
-            .map(|expr| {
-                expr.transform_up(|sub| match sub {
-                    Expr::Column(col) => match inner.schema.index_of_column(&col) {
-                        Ok(idx) => {
-                            Ok(Transformed::yes(inner.expr[idx].clone().unalias()))
-                        }
-                        Err(_) => Ok(Transformed::no(Expr::Column(col))),
-                    },
-                    other => Ok(Transformed::no(other)),
-                })
-                .data()
-            })
-            .collect::<Result<Vec<_>>>()?;
+        exprs = inline_projection_exprs(exprs, &inner.schema, &inner.expr)?;
         child = &inner.input;
     }
     Ok((exprs, child))
@@ -232,12 +274,20 @@ fn try_peel_projection<'a>(
     required: &BTreeSet<Column>,
     node: &MatchRecognize,
     source: &DFSchema,
-) -> Result<Option<&'a Arc<LogicalPlan>>> {
+    allow_cse: bool,
+) -> Result<Option<(Vec<Expr>, &'a Arc<LogicalPlan>)>> {
     let (exprs, child_plan) = compose_cse_projections(projection, source)?;
     let child = child_plan.schema();
     // Required source columns can be pruned across several preparation layers.
     // Validate each layer, then require those columns at the recovered boundary.
-    validate_prepared_projection(&projection.schema, &exprs, child, node, source)?;
+    validate_prepared_projection(
+        &projection.schema,
+        &exprs,
+        child,
+        node,
+        source,
+        allow_cse,
+    )?;
     for column in required {
         // Optimizer pruning can remove a DEFINE input here while its child still
         // supplies it to a static predicate. Recover it by peeling this layer.
@@ -257,7 +307,7 @@ fn try_peel_projection<'a>(
             return Ok(None);
         }
     }
-    Ok(Some(child_plan))
+    Ok(Some((exprs, child_plan)))
 }
 
 fn validate_prepared_projection(
@@ -266,10 +316,15 @@ fn validate_prepared_projection(
     child: &DFSchema,
     node: &MatchRecognize,
     source: &DFSchema,
+    allow_cse: bool,
 ) -> Result<()> {
     for (index, (qualifier, field)) in schema.iter().enumerate() {
         let column = Column::new(qualifier.cloned(), field.name());
-        if source.qualified_field_from_column(&column).is_ok() {
+        if source.qualified_field_from_column(&column).is_ok()
+            || (allow_cse
+                && qualifier.is_none()
+                && field.name().starts_with("__common_expr_"))
+        {
             continue;
         }
         let actual = exprs[index].clone().unalias();
