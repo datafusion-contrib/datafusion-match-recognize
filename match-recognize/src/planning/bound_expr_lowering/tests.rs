@@ -132,19 +132,136 @@ fn timestamp_casts_use_seconds_for_int64_match_values() -> Result<()> {
     Ok(())
 }
 
-fn lower_define_window(expr: BoundMatchExpr) -> Result<WindowFunction> {
+fn lower_test_expr(
+    clause: SourceClause<'_>,
+    all_rows: bool,
+    expr: BoundMatchExpr,
+) -> Result<LoweredExpr> {
     let mut context = datafusion::common::config::ConfigOptions::default();
     let input_schema = test_input_schema();
-    let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-        SourceClause::Define { symbol: "A" },
-        ExprRole::Scalar,
-        expr,
-    )?;
+    let mut normalizer = define_normalizer(&mut context, &input_schema);
+    if all_rows {
+        normalizer.rows_per_match =
+            RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
+    }
+    normalizer.lower_expr(clause, ExprRole::Scalar, expr)
+}
 
-    let Expr::WindowFunction(window) = lowered.expr else {
+fn lower_define_window(expr: BoundMatchExpr) -> Result<WindowFunction> {
+    let Expr::WindowFunction(window) =
+        lower_test_expr(SourceClause::Define { symbol: "A" }, false, expr)?.expr
+    else {
         panic!("expected DEFINE aggregate to lower to a window expression");
     };
     Ok(*window)
+}
+
+fn nav_logical(
+    first: bool,
+    expr: BoundMatchExpr,
+    offset: Option<ScalarValue>,
+) -> BoundMatchExpr {
+    let expr = Box::new(expr);
+    let offset = offset.map(|value| Box::new(BoundMatchExpr::Literal(value)));
+    BoundMatchExpr::Navigation(if first {
+        MatchNavigation::First { expr, offset }
+    } else {
+        MatchNavigation::Last { expr, offset }
+    })
+}
+
+fn nav_physical(
+    prev: bool,
+    expr: BoundMatchExpr,
+    offset: Option<ScalarValue>,
+    default: Option<ScalarValue>,
+) -> BoundMatchExpr {
+    let expr = Box::new(expr);
+    let offset = offset.map(|value| Box::new(BoundMatchExpr::Literal(value)));
+    let default = default.map(|value| Box::new(BoundMatchExpr::Literal(value)));
+    BoundMatchExpr::Navigation(if prev {
+        MatchNavigation::Prev {
+            expr,
+            offset,
+            default,
+        }
+    } else {
+        MatchNavigation::Next {
+            expr,
+            offset,
+            default,
+        }
+    })
+}
+
+fn empty_plan(schema: DFSchema) -> LogicalPlan {
+    LogicalPlan::EmptyRelation(EmptyRelation {
+        produce_one_row: false,
+        schema: Arc::new(schema),
+    })
+}
+
+fn test_match_spec(
+    define: Option<BoundMatchExpr>,
+    measures: Vec<(&str, BoundMatchExpr)>,
+) -> BoundMatchSpec {
+    BoundMatchSpec {
+        partition_by: vec![],
+        order_by: vec![MatchRecognizeSortExpr {
+            expr: BoundMatchExpr::InputColumn(Column::new(Some("t"), "ts")),
+            direction: MatchRecognizeSortDirection::Asc,
+            null_ordering: MatchRecognizeNullOrdering::Last,
+        }],
+        source_rows_per_match: RowsPerMatch::OneRow,
+        after_match_skip: AfterMatchSkip::PastLastRow,
+        pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
+        symbols: vec!["A".to_string()],
+        definitions: define
+            .into_iter()
+            .map(|predicate| MatchRecognizeDefinition {
+                symbol: "A".to_string(),
+                predicate,
+            })
+            .collect(),
+        measures: measures
+            .into_iter()
+            .map(|(name, expression)| MatchRecognizeMeasure {
+                name: Some(name.to_string()),
+                expression,
+            })
+            .collect(),
+        output: MatchRecognizeOutputContract::Derived,
+    }
+}
+
+fn lower_spec(schema: DFSchema, spec: BoundMatchSpec) -> Result<LoweredSourceMatch> {
+    let mut context = datafusion::common::config::ConfigOptions::default();
+    let source = crate::planning::logical::BoundMatchSource::try_new(
+        &mut context,
+        empty_plan(schema),
+        spec,
+        MatchRecognizePlanningCapabilities::default(),
+    )?;
+    lower_bound_match_spec(&mut context, source.input(), source.canonical_spec())
+}
+
+fn test_window(
+    fun: WindowFunctionDefinition,
+    partition_by: Expr,
+    order_by: Expr,
+) -> Expr {
+    functions::window_expr(
+        fun,
+        WindowFunctionParams {
+            args: vec![price_column()],
+            partition_by: vec![partition_by],
+            order_by: vec![SortExpr::new(order_by, true, false)],
+            window_frame: crate::planning::logical::utils::causal_window_frame(),
+            filter: None,
+            distinct: false,
+            null_treatment: None,
+        },
+    )
 }
 
 fn plain_aggregate(name: &str, args: Vec<BoundMatchExpr>) -> BoundMatchAggregateCall {
@@ -183,26 +300,12 @@ enum NavigationDirection {
 use NavigationDirection::{Next, Previous};
 
 fn source_navigation(direction: NavigationDirection, offset: i64) -> BoundMatchExpr {
-    let expr = Box::new(source_price_column());
-    let int_literal = |value| {
-        Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(Some(
-            value,
-        )))))
-    };
-    let offset = int_literal(offset);
-    let default = int_literal(0);
-    BoundMatchExpr::Navigation(match direction {
-        Previous => MatchNavigation::Prev {
-            expr,
-            offset,
-            default,
-        },
-        Next => MatchNavigation::Next {
-            expr,
-            offset,
-            default,
-        },
-    })
+    nav_physical(
+        direction == Previous,
+        source_price_column(),
+        Some(offset.into()),
+        Some(0_i64.into()),
+    )
 }
 
 fn positive(expr: BoundMatchExpr) -> BoundMatchExpr {
@@ -840,51 +943,19 @@ fn one_row_edge_carriers_restore_non_null_values_as_nullable() -> Result<()> {
 
 #[test]
 fn output_navigation_offsets_ignore_define_navigation() -> Result<()> {
-    let input = LogicalPlan::EmptyRelation(EmptyRelation {
-        produce_one_row: false,
-        schema: Arc::new(test_input_schema()),
-    });
     let define = bound_binary(
         positive(source_navigation(Previous, 9)),
         Operator::And,
         positive(source_navigation(Next, 7)),
     );
-    let spec = BoundMatchSpec {
-        partition_by: vec![],
-        order_by: vec![MatchRecognizeSortExpr {
-            expr: BoundMatchExpr::InputColumn(Column::new(Some("t"), "ts")),
-            direction: MatchRecognizeSortDirection::Asc,
-            null_ordering: MatchRecognizeNullOrdering::Last,
-        }],
-        source_rows_per_match: RowsPerMatch::OneRow,
-        after_match_skip: AfterMatchSkip::PastLastRow,
-        pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-        symbols: vec!["A".to_string()],
-        definitions: vec![MatchRecognizeDefinition {
-            symbol: "A".to_string(),
-            predicate: define,
-        }],
-        measures: vec![
-            MatchRecognizeMeasure {
-                name: Some("previous".to_string()),
-                expression: source_navigation(Previous, 4),
-            },
-            MatchRecognizeMeasure {
-                name: Some("following".to_string()),
-                expression: source_navigation(Next, 5),
-            },
+    let spec = test_match_spec(
+        Some(define),
+        vec![
+            ("previous", source_navigation(Previous, 4)),
+            ("following", source_navigation(Next, 5)),
         ],
-        output: MatchRecognizeOutputContract::Derived,
-    };
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let source = crate::planning::logical::BoundMatchSource::try_new(
-        &mut context,
-        input,
-        spec,
-        MatchRecognizePlanningCapabilities::default(),
-    )?;
-    let lowered =
-        lower_bound_match_spec(&mut context, source.input(), source.canonical_spec())?;
+    );
+    let lowered = lower_spec(test_input_schema(), spec)?;
 
     assert_eq!(lowered.navigation_offsets.previous().as_usize(), 4);
     assert_eq!(lowered.navigation_offsets.next().as_usize(), 5);
@@ -1484,212 +1555,125 @@ fn define_aggregate_order_by_is_allowed() -> Result<()> {
 #[test]
 fn define_aggregate_filter_guards_observable_order_by_keys_and_preserves_volatile_filters()
 -> Result<()> {
-    let input_schema = test_input_schema();
     let price_filter = bound_binary(
-        BoundMatchExpr::InputColumn(Column::from_name("price")),
+        "price".into(),
         Operator::Gt,
-        BoundMatchExpr::Literal(ScalarValue::Int64(Some(1))),
+        BoundMatchExpr::Literal(1_i64.into()),
     );
-    let expected_filter = col("price").gt(lit(1_i64));
-    let fallible_key = bound_binary(
-        BoundMatchExpr::Literal(ScalarValue::Int64(Some(12))),
+    let exp_filter = col("price").gt(lit(1_i64));
+    let fallible = bound_binary(
+        BoundMatchExpr::Literal(12_i64.into()),
         Operator::Divide,
         bound_binary(
-            BoundMatchExpr::InputColumn(Column::from_name("price")),
+            "price".into(),
             Operator::Minus,
-            BoundMatchExpr::Literal(ScalarValue::Int64(Some(1))),
+            BoundMatchExpr::Literal(1_i64.into()),
         ),
     );
-    let expected_fallible_key = lit(12_i64) / (col("price") - lit(1_i64));
-    let guarded = |filter: Expr, expr: Expr| {
-        Expr::Case(Case::new(
-            None,
-            vec![(Box::new(filter), Box::new(expr))],
-            None,
-        ))
+    let exp_fallible = lit(12_i64) / (col("price") - lit(1_i64));
+    let rand = datafusion::functions::math::random().call(vec![]);
+    let vol_filter: BoundMatchExpr = rand.clone().gt(lit(0.5_f64)).into();
+    let exp_vol = rand.clone().gt(lit(0.5_f64));
+    let guard =
+        |f, e| Expr::Case(Case::new(None, vec![(Box::new(f), Box::new(e))], None));
+    let bsort = |expr, asc, nulls_first| BoundMatchExprSort {
+        expr: Box::new(expr),
+        asc,
+        nulls_first,
     };
+    let g_price = guard(exp_filter.clone(), col("price"));
+    let g_fallible = guard(exp_filter.clone(), exp_fallible.clone());
+    let ts_sort = SortExpr::new(col("ts"), true, false);
+    let b_ts = bsort("ts".into(), true, false);
 
-    // 1) Non-volatile FILTER with mixed discardable and fallible ORDER BY keys:
-    // discardable keys stay bare; fallible keys are guarded alongside args.
-    let mixed = lower_define_window(BoundMatchExpr::Aggregate(MatchAggregateCall {
-        filter: Some(Box::new(price_filter.clone())),
-        order_by: vec![
-            BoundMatchExprSort {
-                expr: Box::new(BoundMatchExpr::InputColumn(Column::from_name("ts"))),
-                asc: true,
-                nulls_first: false,
-            },
-            BoundMatchExprSort {
-                expr: Box::new(fallible_key.clone()),
-                asc: false,
-                nulls_first: true,
-            },
-        ],
-        ..plain_aggregate(
+    // 1) Mixed discardable + fallible ORDER BY under non-volatile FILTER
+    // 2) Multi-arg COVAR_POP guards every arg and observable sort key
+    // 3) Volatile ORDER BY key under non-volatile FILTER is guarded
+    // 4) Volatile FILTER + observable ORDER BY retains FILTER (no resampling)
+    // 5) Volatile FILTER + single arg + discardable ORDER BY folds once
+    // 6) Non-null-ignoring aggregate (ARRAY_AGG) always retains FILTER
+    let cases = [
+        (
+            "mixed",
             "sum",
-            vec![BoundMatchExpr::PatternField(MatchPatternFieldRef {
-                symbol: "A".to_string(),
-                column: Column::from_name("price"),
-            })],
-        )
-    }))?;
-    assert_eq!(
-        mixed.params.args,
-        vec![guarded(expected_filter.clone(), col("price"))]
-    );
-    assert_eq!(
-        mixed.params.order_by,
-        vec![
-            SortExpr::new(col("ts"), true, false),
-            SortExpr::new(
-                guarded(expected_filter.clone(), expected_fallible_key.clone()),
-                false,
-                true,
-            ),
-        ]
-    );
-    assert_eq!(
-        mixed.params.filter.as_deref(),
-        Some(&col("__mr_classifier_a"))
-    );
-
-    // 2) Multi-arg COVAR_POP with non-volatile FILTER and fallible ORDER BY
-    // guards every argument and observable sort key so managed execution stays safe.
-    let covar = lower_define_window(BoundMatchExpr::Aggregate(MatchAggregateCall {
-        filter: Some(Box::new(price_filter.clone())),
-        order_by: vec![BoundMatchExprSort {
-            expr: Box::new(fallible_key.clone()),
-            asc: false,
-            nulls_first: false,
-        }],
-        ..plain_aggregate(
-            "covar_pop",
+            vec![field("price")],
+            price_filter.clone(),
+            vec![b_ts.clone(), bsort(fallible.clone(), false, true)],
+            vec![g_price.clone()],
             vec![
-                BoundMatchExpr::InputColumn(Column::from_name("price")),
-                BoundMatchExpr::InputColumn(Column::from_name("ts")),
+                ts_sort.clone(),
+                SortExpr::new(g_fallible.clone(), false, true),
             ],
-        )
-    }))?;
-    assert_eq!(
-        covar.params.args,
-        vec![
-            guarded(expected_filter.clone(), col("price")),
-            guarded(expected_filter.clone(), col("ts")),
-        ]
-    );
-    assert_eq!(
-        covar.params.order_by,
-        vec![SortExpr::new(
-            guarded(expected_filter.clone(), expected_fallible_key.clone()),
-            false,
-            false,
-        )]
-    );
-    assert_eq!(covar.params.filter, None);
-
-    // 3) Volatile ORDER BY key under non-volatile FILTER is guarded.
-    let random_expr = datafusion::functions::math::random().call(vec![]);
-    let volatile_key =
-        lower_define_window(BoundMatchExpr::Aggregate(MatchAggregateCall {
-            filter: Some(Box::new(price_filter.clone())),
-            order_by: vec![BoundMatchExprSort {
-                expr: Box::new(BoundMatchExpr::InputExpr(random_expr.clone())),
-                asc: true,
-                nulls_first: false,
-            }],
-            ..plain_aggregate(
-                "sum",
-                vec![BoundMatchExpr::InputColumn(Column::from_name("price"))],
-            )
-        }))?;
-    assert_eq!(
-        volatile_key.params.order_by,
-        vec![SortExpr::new(
-            guarded(expected_filter.clone(), random_expr.clone()),
-            true,
-            false,
-        )]
-    );
-    assert_eq!(volatile_key.params.filter, None);
-
-    // 4) Volatile FILTER with a non-discardable ORDER BY key must NOT fold,
-    // because copying the volatile filter into arg + sort key would resample it.
-    let volatile_filter = BoundMatchExpr::InputExpr(random_expr.clone().gt(lit(0.5_f64)));
-    let expected_volatile_filter = random_expr.gt(lit(0.5_f64));
-    let retained_volatile =
-        lower_define_window(BoundMatchExpr::Aggregate(MatchAggregateCall {
-            filter: Some(Box::new(volatile_filter.clone())),
-            order_by: vec![BoundMatchExprSort {
-                expr: Box::new(fallible_key.clone()),
-                asc: true,
-                nulls_first: false,
-            }],
-            ..plain_aggregate(
-                "sum",
-                vec![BoundMatchExpr::InputColumn(Column::from_name("price"))],
-            )
-        }))?;
-    assert_eq!(retained_volatile.params.args, vec![col("price")]);
-    assert_eq!(
-        retained_volatile.params.order_by,
-        vec![SortExpr::new(expected_fallible_key.clone(), true, false)]
-    );
-    assert_eq!(
-        retained_volatile.params.filter.as_deref(),
-        Some(&expected_volatile_filter)
-    );
-
-    // 5) Volatile FILTER with a single arg and only discardable ORDER BY keys
-    // still folds once into the sole argument and leaves the sort key bare.
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-        SourceClause::Define { symbol: "A" },
-        ExprRole::Scalar,
-        BoundMatchExpr::Aggregate(MatchAggregateCall {
-            filter: Some(Box::new(volatile_filter)),
-            order_by: vec![BoundMatchExprSort {
-                expr: Box::new(BoundMatchExpr::InputColumn(Column::from_name("ts"))),
-                asc: true,
-                nulls_first: false,
-            }],
-            ..plain_aggregate(
-                "sum",
-                vec![BoundMatchExpr::InputColumn(Column::from_name("price"))],
-            )
-        }),
-    )?;
-    let Expr::WindowFunction(folded_volatile) = lowered.expr else {
-        panic!("expected DEFINE aggregate to lower to a window expression");
-    };
-    assert_eq!(
-        folded_volatile.params.args,
-        vec![guarded(expected_volatile_filter, col("price"))]
-    );
-    assert_eq!(
-        folded_volatile.params.order_by,
-        vec![SortExpr::new(col("ts"), true, false)]
-    );
-    assert_eq!(folded_volatile.params.filter, None);
-
-    // 6) Non-null-ignoring aggregates (e.g. ARRAY_AGG) always retain FILTER.
-    let array_agg = lower_define_window(BoundMatchExpr::Aggregate(MatchAggregateCall {
-        filter: Some(Box::new(price_filter)),
-        order_by: vec![BoundMatchExprSort {
-            expr: Box::new(fallible_key),
-            asc: true,
-            nulls_first: false,
-        }],
-        ..plain_aggregate(
+            Some(col("__mr_classifier_a")),
+        ),
+        (
+            "covar_pop",
+            "covar_pop",
+            vec!["price".into(), "ts".into()],
+            price_filter.clone(),
+            vec![bsort(fallible.clone(), false, false)],
+            vec![g_price.clone(), guard(exp_filter.clone(), col("ts"))],
+            vec![SortExpr::new(g_fallible, false, false)],
+            None,
+        ),
+        (
+            "volatile_key",
+            "sum",
+            vec!["price".into()],
+            price_filter.clone(),
+            vec![bsort(rand.clone().into(), true, false)],
+            vec![g_price],
+            vec![SortExpr::new(guard(exp_filter.clone(), rand), true, false)],
+            None,
+        ),
+        (
+            "retained_volatile",
+            "sum",
+            vec!["price".into()],
+            vol_filter.clone(),
+            vec![bsort(fallible.clone(), true, false)],
+            vec![col("price")],
+            vec![SortExpr::new(exp_fallible.clone(), true, false)],
+            Some(exp_vol.clone()),
+        ),
+        (
+            "folded_volatile",
+            "sum",
+            vec!["price".into()],
+            vol_filter,
+            vec![b_ts],
+            vec![guard(exp_vol, col("price"))],
+            vec![ts_sort],
+            None,
+        ),
+        (
             "array_agg",
-            vec![BoundMatchExpr::InputColumn(Column::from_name("price"))],
-        )
-    }))?;
-    assert_eq!(array_agg.params.args, vec![col("price")]);
-    assert_eq!(
-        array_agg.params.order_by,
-        vec![SortExpr::new(expected_fallible_key, true, false)]
-    );
-    assert_eq!(array_agg.params.filter.as_deref(), Some(&expected_filter));
+            "array_agg",
+            vec!["price".into()],
+            price_filter,
+            vec![bsort(fallible, true, false)],
+            vec![col("price")],
+            vec![SortExpr::new(exp_fallible, true, false)],
+            Some(exp_filter),
+        ),
+    ];
+
+    for (label, name, args, filter, order_by, want_args, want_order, want_filter) in cases
+    {
+        let call = BoundMatchExpr::Aggregate(MatchAggregateCall {
+            filter: Some(Box::new(filter)),
+            order_by,
+            ..plain_aggregate(name, args)
+        });
+        let window = lower_define_window(call)?;
+        assert_eq!(window.params.args, want_args, "{label}");
+        assert_eq!(window.params.order_by, want_order, "{label}");
+        assert_eq!(
+            window.params.filter.as_deref(),
+            want_filter.as_ref(),
+            "{label}"
+        );
+    }
     Ok(())
 }
 
@@ -1749,10 +1733,6 @@ fn all_rows_aggregate_order_by_is_rejected() {
 
 #[test]
 fn define_aggregate_conditions_retain_metadata_and_null_sum() -> Result<()> {
-    let input = LogicalPlan::EmptyRelation(EmptyRelation {
-        produce_one_row: false,
-        schema: Arc::new(test_input_schema()),
-    });
     let match_num_positive = bound_binary(
         BoundMatchExpr::Metadata(MatchMetadataFunction::MatchNumber),
         Operator::Gt,
@@ -1766,40 +1746,15 @@ fn define_aggregate_conditions_retain_metadata_and_null_sum() -> Result<()> {
             vec![],
         )),
     };
-    let spec = BoundMatchSpec {
-        partition_by: vec![],
-        order_by: vec![MatchRecognizeSortExpr {
-            expr: BoundMatchExpr::InputColumn(Column::new(Some("t"), "ts")),
-            direction: MatchRecognizeSortDirection::Asc,
-            null_ordering: MatchRecognizeNullOrdering::Last,
-        }],
-        source_rows_per_match: RowsPerMatch::OneRow,
-        after_match_skip: AfterMatchSkip::PastLastRow,
-        pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-        symbols: vec!["A".to_string()],
-        definitions: vec![MatchRecognizeDefinition {
-            symbol: "A".to_string(),
-            predicate: bound_binary(
-                match_num_positive,
-                Operator::And,
-                null_sum_is_not_null,
-            ),
-        }],
-        measures: vec![MatchRecognizeMeasure {
-            name: Some("p".to_string()),
-            expression: source_price_column(),
-        }],
-        output: MatchRecognizeOutputContract::Derived,
-    };
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let source = crate::planning::logical::BoundMatchSource::try_new(
-        &mut context,
-        input,
-        spec,
-        MatchRecognizePlanningCapabilities::default(),
-    )?;
-    let lowered =
-        lower_bound_match_spec(&mut context, source.input(), source.canonical_spec())?;
+    let spec = test_match_spec(
+        Some(bound_binary(
+            match_num_positive,
+            Operator::And,
+            null_sum_is_not_null,
+        )),
+        vec![("p", source_price_column())],
+    );
+    let lowered = lower_spec(test_input_schema(), spec)?;
 
     let Expr::BinaryExpr(predicate) = &lowered.spec.definitions[0].predicate else {
         panic!("metadata and aggregate conditions must remain explicit");
@@ -1822,98 +1777,35 @@ fn define_input_windows_bind_to_normalized_float_and_materialized_volatile_keys(
             Field::new("price", DataType::Int64, true),
         ]),
     )?;
-    let input = LogicalPlan::EmptyRelation(EmptyRelation {
-        produce_one_row: false,
-        schema: Arc::new(float_schema),
-    });
-    let default_frame = WindowFrame::new_bounds(
-        WindowFrameUnits::Rows,
-        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
-        WindowFrameBound::CurrentRow,
-    );
+    let t_col = |name: &str| Expr::Column(Column::new(Some("t"), name));
+    let sum_fn = || {
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion::functions_aggregate::sum::sum_udaf(),
+        )
+    };
 
     // 1) Float PARTITION BY key: inherited DEFINE window adopts normalized key,
     // while an explicit different PARTITION BY stays untouched.
-    let inherited_float_window = Expr::WindowFunction(Box::new(WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(
-            datafusion::functions_aggregate::sum::sum_udaf(),
-        ),
-        params: WindowFunctionParams {
-            args: vec![Expr::Column(Column::new(Some("t"), "price"))],
-            partition_by: vec![Expr::Column(Column::new(Some("t"), "f"))],
-            order_by: vec![SortExpr::new(
-                Expr::Column(Column::new(Some("t"), "ts")),
-                true,
-                false,
-            )],
-            window_frame: default_frame.clone(),
-            filter: None,
-            distinct: false,
-            null_treatment: None,
-        },
-    }));
-    let explicit_other_window = Expr::WindowFunction(Box::new(WindowFunction {
-        fun: WindowFunctionDefinition::AggregateUDF(
-            datafusion::functions_aggregate::sum::sum_udaf(),
-        ),
-        params: WindowFunctionParams {
-            args: vec![Expr::Column(Column::new(Some("t"), "price"))],
-            partition_by: vec![Expr::Column(Column::new(Some("t"), "ts"))],
-            order_by: vec![SortExpr::new(
-                Expr::Column(Column::new(Some("t"), "ts")),
-                true,
-                false,
-            )],
-            window_frame: default_frame.clone(),
-            filter: None,
-            distinct: false,
-            null_treatment: None,
-        },
-    }));
-    let float_spec = BoundMatchSpec {
-        partition_by: vec![BoundMatchExpr::InputColumn(Column::new(Some("t"), "f"))],
-        order_by: vec![MatchRecognizeSortExpr {
-            expr: BoundMatchExpr::InputColumn(Column::new(Some("t"), "ts")),
-            direction: MatchRecognizeSortDirection::Asc,
-            null_ordering: MatchRecognizeNullOrdering::Last,
-        }],
-        source_rows_per_match: RowsPerMatch::OneRow,
-        after_match_skip: AfterMatchSkip::PastLastRow,
-        pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-        symbols: vec!["A".to_string()],
-        definitions: vec![MatchRecognizeDefinition {
-            symbol: "A".to_string(),
-            predicate: BoundMatchExpr::InputExpr(
-                inherited_float_window
-                    .gt(lit(0_i64))
-                    .and(explicit_other_window.gt(lit(0_i64))),
-            ),
-        }],
-        measures: vec![MatchRecognizeMeasure {
-            name: Some("p".to_string()),
-            expression: source_price_column(),
-        }],
-        output: MatchRecognizeOutputContract::Derived,
-    };
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let float_source = crate::planning::logical::BoundMatchSource::try_new(
-        &mut context,
-        input.clone(),
-        float_spec,
-        MatchRecognizePlanningCapabilities::default(),
-    )?;
-    let float_lowered = lower_bound_match_spec(
-        &mut context,
-        float_source.input(),
-        float_source.canonical_spec(),
-    )?;
+    let inherited_float = test_window(sum_fn(), t_col("f"), t_col("ts"));
+    let explicit_other = test_window(sum_fn(), t_col("ts"), t_col("ts"));
+    let mut float_spec = test_match_spec(
+        Some(BoundMatchExpr::InputExpr(
+            inherited_float
+                .gt(lit(0_i64))
+                .and(explicit_other.gt(lit(0_i64))),
+        )),
+        vec![("p", source_price_column())],
+    );
+    float_spec.partition_by =
+        vec![BoundMatchExpr::InputColumn(Column::new(Some("t"), "f"))];
+    let float_lowered = lower_spec(float_schema.clone(), float_spec)?;
     let windows = find_window_exprs([&float_lowered.spec.definitions[0].predicate]);
-    assert_eq!(windows.len(), 2);
-    let Expr::WindowFunction(first_wf) = &windows[0] else {
-        unreachable!()
-    };
-    let Expr::WindowFunction(second_wf) = &windows[1] else {
-        unreachable!()
+    let [
+        Expr::WindowFunction(first_wf),
+        Expr::WindowFunction(second_wf),
+    ] = windows.as_slice()
+    else {
+        panic!("expected 2 windows, got {}", windows.len());
     };
     assert_eq!(
         first_wf.params.partition_by,
@@ -1923,64 +1815,28 @@ fn define_input_windows_bind_to_normalized_float_and_materialized_volatile_keys(
         first_wf.params.partition_by,
         float_lowered.source_partition_by
     );
-    assert_eq!(
-        second_wf.params.partition_by,
-        vec![Expr::Column(Column::new(Some("t"), "ts"))]
-    );
+    assert_eq!(second_wf.params.partition_by, vec![t_col("ts")]);
 
     // 2) Volatile PARTITION BY and ORDER BY keys: inherited DEFINE window binds
     // to the materialized __mr_expr_N columns instead of re-evaluating RANDOM().
     let random = datafusion::functions::math::random().call(vec![]);
-    let volatile_window = Expr::WindowFunction(Box::new(WindowFunction {
-        fun: WindowFunctionDefinition::WindowUDF(
+    let volatile_window = test_window(
+        WindowFunctionDefinition::WindowUDF(
             datafusion::functions_window::lead_lag::lag_udwf(),
         ),
-        params: WindowFunctionParams {
-            args: vec![Expr::Column(Column::new(Some("t"), "price"))],
-            partition_by: vec![random.clone()],
-            order_by: vec![SortExpr::new(random.clone(), true, false)],
-            window_frame: default_frame,
-            filter: None,
-            distinct: false,
-            null_treatment: None,
-        },
-    }));
-    let volatile_spec = BoundMatchSpec {
-        partition_by: vec![BoundMatchExpr::InputExpr(random.clone())],
-        order_by: vec![MatchRecognizeSortExpr {
-            expr: BoundMatchExpr::InputExpr(random),
-            direction: MatchRecognizeSortDirection::Asc,
-            null_ordering: MatchRecognizeNullOrdering::Last,
-        }],
-        source_rows_per_match: RowsPerMatch::OneRow,
-        after_match_skip: AfterMatchSkip::PastLastRow,
-        pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-        symbols: vec!["A".to_string()],
-        definitions: vec![MatchRecognizeDefinition {
-            symbol: "A".to_string(),
-            predicate: BoundMatchExpr::InputExpr(volatile_window.gt(lit(0_i64))),
-        }],
-        measures: vec![MatchRecognizeMeasure {
-            name: Some("p".to_string()),
-            expression: source_price_column(),
-        }],
-        output: MatchRecognizeOutputContract::Derived,
-    };
-    let volatile_source = crate::planning::logical::BoundMatchSource::try_new(
-        &mut context,
-        input,
-        volatile_spec,
-        MatchRecognizePlanningCapabilities::default(),
-    )?;
-    let volatile_lowered = lower_bound_match_spec(
-        &mut context,
-        volatile_source.input(),
-        volatile_source.canonical_spec(),
-    )?;
+        random.clone(),
+        random.clone(),
+    );
+    let mut volatile_spec = test_match_spec(
+        Some(BoundMatchExpr::InputExpr(volatile_window.gt(lit(0_i64)))),
+        vec![("p", source_price_column())],
+    );
+    volatile_spec.partition_by = vec![BoundMatchExpr::InputExpr(random.clone())];
+    volatile_spec.order_by[0].expr = BoundMatchExpr::InputExpr(random);
+    let volatile_lowered = lower_spec(float_schema, volatile_spec)?;
     let windows = find_window_exprs([&volatile_lowered.spec.definitions[0].predicate]);
-    assert_eq!(windows.len(), 1);
-    let Expr::WindowFunction(wf) = &windows[0] else {
-        unreachable!()
+    let [Expr::WindowFunction(wf)] = windows.as_slice() else {
+        panic!("expected 1 window, got {}", windows.len());
     };
     assert!(!windows[0].is_volatile());
     assert_eq!(wf.params.partition_by, volatile_lowered.spec.partition_by);
@@ -2015,27 +1871,15 @@ fn noncanonical_and_navigation_aggregate_names_require_exact_context_registratio
         }
     }
 
-    let input = LogicalPlan::EmptyRelation(EmptyRelation {
-        produce_one_row: false,
-        schema: Arc::new(test_input_schema()),
-    });
-    let measure_spec = |name: &str| BoundMatchSpec {
-        partition_by: vec![],
-        order_by: vec![MatchRecognizeSortExpr {
-            expr: BoundMatchExpr::InputColumn(Column::new(Some("t"), "ts")),
-            direction: MatchRecognizeSortDirection::Asc,
-            null_ordering: MatchRecognizeNullOrdering::Last,
-        }],
-        source_rows_per_match: RowsPerMatch::OneRow,
-        after_match_skip: AfterMatchSkip::PastLastRow,
-        pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-        symbols: vec!["A".to_string()],
-        definitions: vec![],
-        measures: vec![MatchRecognizeMeasure {
-            name: Some("m".to_string()),
-            expression: aggregate_call(name, vec![source_price_column()], vec![]),
-        }],
-        output: MatchRecognizeOutputContract::Derived,
+    let input = empty_plan(test_input_schema());
+    let measure_spec = |name: &str| {
+        test_match_spec(
+            None,
+            vec![(
+                "m",
+                aggregate_call(name, vec![source_price_column()], vec![]),
+            )],
+        )
     };
 
     let mut default_context =
@@ -2155,141 +1999,81 @@ fn noncanonical_and_navigation_aggregate_names_require_exact_context_registratio
 #[test]
 fn first_last_logical_offset_lowering_preserves_zero_fast_paths_and_routes_positive_offsets()
 -> Result<()> {
-    let input_schema = test_input_schema();
-    let a_price = || {
-        BoundMatchExpr::PatternField(MatchPatternFieldRef {
-            symbol: "A".to_string(),
-            column: Column::from_name("price"),
-        })
-    };
-    let lit_u64 = |v: u64| {
-        Some(Box::new(BoundMatchExpr::Literal(ScalarValue::UInt64(
-            Some(v),
-        ))))
+    use crate::functions::udaf::{mr_first_offset_udaf, mr_last_offset_udaf};
+    use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
+    use datafusion::functions_aggregate::first_last::{
+        first_value_udaf, last_value_udaf,
     };
 
+    let def_a = SourceClause::Define { symbol: "A" };
     // 1) DEFINE A: LAST(A.price, 0) collapses to current row; LAST(A.price, 1) does NOT.
-    {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let lowered_zero = define_normalizer(&mut context, &input_schema).lower_expr(
-            SourceClause::Define { symbol: "A" },
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(MatchNavigation::Last {
-                expr: Box::new(a_price()),
-                offset: lit_u64(0),
-            }),
-        )?;
-        assert_eq!(lowered_zero.expr, col("price"));
+    let zero = lower_test_expr(
+        def_a,
+        false,
+        nav_logical(false, field("price"), Some(0_u64.into())),
+    )?;
+    assert_eq!(zero.expr, col("price"));
 
-        let lowered_one = define_normalizer(&mut context, &input_schema).lower_expr(
-            SourceClause::Define { symbol: "A" },
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(MatchNavigation::Last {
-                expr: Box::new(a_price()),
-                offset: lit_u64(1),
-            }),
-        )?;
-        let Expr::WindowFunction(window) = lowered_one.expr else {
-            panic!(
-                "LAST(A.price, 1) in DEFINE A must remain a window, not collapse to current row"
-            );
-        };
-        assert_eq!(
-            window.fun,
-            WindowFunctionDefinition::WindowUDF(crate::functions::udwf::mr_last_udwf())
+    let one = lower_test_expr(
+        def_a,
+        false,
+        nav_logical(false, field("price"), Some(1_u64.into())),
+    )?;
+    let Expr::WindowFunction(win) = one.expr else {
+        panic!(
+            "LAST(A.price, 1) in DEFINE A must remain a window, not collapse to current row"
         );
-        assert_eq!(
-            window.params.args,
-            vec![col("price"), lit(1_u64), classifier_mask_expr("A")]
-        );
-    }
+    };
+    assert_eq!(win.fun, WindowFunctionDefinition::WindowUDF(mr_last_udwf()));
+    assert_eq!(
+        win.params.args,
+        vec![col("price"), lit(1_u64), classifier_mask_expr("A")]
+    );
 
     // 2) ONE ROW MEASURES: offset 0 uses first_value/last_value; offset > 0 uses offset UDAFs.
-    for (is_first, offset, expected_udaf, expected_arg_count) in [
-        (
-            true,
-            0_u64,
-            datafusion::functions_aggregate::first_last::first_value_udaf(),
-            1,
-        ),
-        (
-            false,
-            0_u64,
-            datafusion::functions_aggregate::first_last::last_value_udaf(),
-            1,
-        ),
-        (
-            true,
-            2_u64,
-            crate::functions::udaf::mr_first_offset_udaf(),
-            2,
-        ),
-        (
-            false,
-            2_u64,
-            crate::functions::udaf::mr_last_offset_udaf(),
-            2,
-        ),
+    for (first, off, expected_udaf, expected_args) in [
+        (true, 0_u64, first_value_udaf(), 1),
+        (false, 0_u64, last_value_udaf(), 1),
+        (true, 2_u64, mr_first_offset_udaf(), 2),
+        (false, 2_u64, mr_last_offset_udaf(), 2),
     ] {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let nav = if is_first {
-            MatchNavigation::First {
-                expr: Box::new(a_price()),
-                offset: lit_u64(offset),
-            }
-        } else {
-            MatchNavigation::Last {
-                expr: Box::new(a_price()),
-                offset: lit_u64(offset),
-            }
-        };
-        let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
+        let lowered = lower_test_expr(
             SourceClause::Measures,
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(nav),
+            false,
+            nav_logical(first, field("price"), Some(off.into())),
         )?;
         let Expr::AggregateFunction(agg) = lowered.expr else {
             panic!("ONE ROW FIRST/LAST must lower to an aggregate");
         };
         assert_eq!(agg.func.as_ref(), expected_udaf.as_ref());
-        assert_eq!(agg.params.args.len(), expected_arg_count);
-        if expected_arg_count == 2 {
-            assert_eq!(agg.params.args[1], lit(offset));
+        assert_eq!(agg.params.args.len(), expected_args);
+        if expected_args == 2 {
+            assert_eq!(agg.params.args[1], lit(off));
         }
         assert!(agg.params.filter.is_some());
     }
 
     // 3) ALL ROWS MEASURES: offset 0 uses 2-arg UDWF; offset > 0 uses 3-arg UDWF with mask last.
-    {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let mut normalizer = define_normalizer(&mut context, &input_schema);
-        normalizer.rows_per_match =
-            RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
-        let lowered = normalizer.lower_expr(
-            SourceClause::Measures,
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(MatchNavigation::First {
-                expr: Box::new(source_price_column()),
-                offset: lit_u64(3),
-            }),
-        )?;
-        let Expr::WindowFunction(window) = lowered.expr else {
-            panic!("ALL ROWS FIRST(price, 3) must lower to a window");
-        };
-        assert_eq!(
-            window.fun,
-            WindowFunctionDefinition::WindowUDF(crate::functions::udwf::mr_first_udwf())
-        );
-        assert_eq!(
-            window.params.args,
-            vec![
-                price_column(),
-                lit(3_u64),
-                crate::planning::logical::selected_row_filter_expr(),
-            ]
-        );
-    }
-
+    let all_rows = lower_test_expr(
+        SourceClause::Measures,
+        true,
+        nav_logical(true, source_price_column(), Some(3_u64.into())),
+    )?;
+    let Expr::WindowFunction(win) = all_rows.expr else {
+        panic!("ALL ROWS FIRST(price, 3) must lower to a window");
+    };
+    assert_eq!(
+        win.fun,
+        WindowFunctionDefinition::WindowUDF(mr_first_udwf())
+    );
+    assert_eq!(
+        win.params.args,
+        vec![
+            price_column(),
+            lit(3_u64),
+            crate::planning::logical::selected_row_filter_expr(),
+        ]
+    );
     Ok(())
 }
 
@@ -2409,192 +2193,115 @@ fn next_zero_offset_uses_current_row_upper_bound() -> Result<()> {
 
 #[test]
 fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Result<()> {
-    let input_schema = test_input_schema();
-    let a_price = || {
-        BoundMatchExpr::PatternField(MatchPatternFieldRef {
-            symbol: "A".to_string(),
-            column: Column::from_name("price"),
-        })
-    };
-    let lit_i64 = |v: i64| {
-        Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(Some(
-            v,
-        )))))
-    };
+    use crate::functions::udaf::{mr_first_offset_udaf, mr_prev_udaf};
+    use crate::functions::udwf::mr_prev_udwf;
+    use datafusion::functions_window::lead_lag::lag_udwf;
+
+    let first_a_1 = || nav_logical(true, field("price"), Some(1_i64.into()));
 
     // 1) PREV(LAST(A.price, 0), 2) in DEFINE A canonicalizes to standard LAG (non-compound).
-    {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-            SourceClause::Define { symbol: "A" },
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(MatchNavigation::Prev {
-                expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::Last {
-                    expr: Box::new(a_price()),
-                    offset: lit_i64(0),
-                })),
-                offset: lit_i64(2),
-                default: None,
-            }),
-        )?;
-        let Expr::WindowFunction(window) = lowered.expr else {
-            panic!("PREV(LAST(A.price, 0), 2) in DEFINE A should lower to LAG window");
-        };
-        assert_eq!(
-            window.fun,
-            WindowFunctionDefinition::WindowUDF(
-                datafusion::functions_window::lead_lag::lag_udwf()
-            )
-        );
-    }
+    let prev_last = lower_test_expr(
+        SourceClause::Define { symbol: "A" },
+        false,
+        nav_physical(
+            true,
+            nav_logical(false, field("price"), Some(0_i64.into())),
+            Some(2_i64.into()),
+            None,
+        ),
+    )?;
+    let Expr::WindowFunction(win) = prev_last.expr else {
+        panic!("PREV(LAST(A.price, 0), 2) in DEFINE A should lower to LAG window");
+    };
+    assert_eq!(win.fun, WindowFunctionDefinition::WindowUDF(lag_udwf()));
 
     // 2) PREV(FIRST(A.price, 1), 0) with no non-null default canonicalizes to FIRST(A.price, 1)
     //    with zero halo offset.
-    {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-            SourceClause::Measures,
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(MatchNavigation::Prev {
-                expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::First {
-                    expr: Box::new(a_price()),
-                    offset: lit_i64(1),
-                })),
-                offset: lit_i64(0),
-                default: None,
-            }),
-        )?;
-        assert_eq!(lowered.max_prev_offset.as_u64(), 0);
-        let Expr::AggregateFunction(agg) = lowered.expr else {
-            panic!(
-                "PREV(FIRST(A.price, 1), 0) in ONE ROW should lower to __mr_first_agg"
-            );
-        };
-        assert_eq!(
-            agg.func.as_ref(),
-            crate::functions::udaf::mr_first_offset_udaf().as_ref()
-        );
-    }
+    let prev_first = lower_test_expr(
+        SourceClause::Measures,
+        false,
+        nav_physical(true, first_a_1(), Some(0_i64.into()), None),
+    )?;
+    assert_eq!(prev_first.max_prev_offset.as_u64(), 0);
+    let Expr::AggregateFunction(agg) = prev_first.expr else {
+        panic!("PREV(FIRST(A.price, 1), 0) in ONE ROW should lower to __mr_first_agg");
+    };
+    assert_eq!(agg.func.as_ref(), mr_first_offset_udaf().as_ref());
 
     // 3) NEXT(FIRST(A.price, 1), 0, -1) in DEFINE lowers to causal 7-arg __mr_prev_agg.
-    {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-            SourceClause::Define { symbol: "B" },
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(MatchNavigation::Next {
-                expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::First {
-                    expr: Box::new(a_price()),
-                    offset: lit_i64(1),
-                })),
-                offset: lit_i64(0),
-                default: lit_i64(-1),
-            }),
-        )?;
-        let Expr::WindowFunction(window) = lowered.expr else {
-            panic!("NEXT(FIRST(A.price, 1), 0, -1) in DEFINE must lower to a window");
-        };
-        assert_eq!(
-            window.fun,
-            WindowFunctionDefinition::AggregateUDF(crate::functions::udaf::mr_prev_udaf())
-        );
-        assert_eq!(window.params.args.len(), 7);
-        assert_eq!(window.params.args[1], lit(0_u64));
-        assert_eq!(window.params.args[5], lit(true));
-        assert_eq!(window.params.args[6], lit(1_u64));
-    }
+    let next_first = lower_test_expr(
+        SourceClause::Define { symbol: "B" },
+        false,
+        nav_physical(
+            false,
+            first_a_1(),
+            Some(0_i64.into()),
+            Some((-1_i64).into()),
+        ),
+    )?;
+    let Expr::WindowFunction(win) = next_first.expr else {
+        panic!("NEXT(FIRST(A.price, 1), 0, -1) in DEFINE must lower to a window");
+    };
+    assert_eq!(
+        win.fun,
+        WindowFunctionDefinition::AggregateUDF(mr_prev_udaf())
+    );
+    assert_eq!(win.params.args.len(), 7);
+    assert_eq!(win.params.args[1], lit(0_u64));
+    assert_eq!(win.params.args[5], lit(true));
+    assert_eq!(win.params.args[6], lit(1_u64));
 
     // 4) ALL ROWS compound PREV(FIRST(A.price, 1), 2, -1) emits 6-arg mr_prev_udwf (mask last).
-    {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let mut normalizer = define_normalizer(&mut context, &input_schema);
-        normalizer.rows_per_match =
-            RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
-        let lowered = normalizer.lower_expr(
-            SourceClause::Measures,
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(MatchNavigation::Prev {
-                expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::First {
-                    expr: Box::new(a_price()),
-                    offset: lit_i64(1),
-                })),
-                offset: lit_i64(2),
-                default: lit_i64(-1),
-            }),
-        )?;
-        assert_eq!(lowered.max_prev_offset.as_u64(), 2);
-        let windows = find_window_exprs([&lowered.expr]);
-        assert_eq!(windows.len(), 1);
-        let Expr::WindowFunction(window) = &windows[0] else {
-            unreachable!()
-        };
-        assert_eq!(
-            window.fun,
-            WindowFunctionDefinition::WindowUDF(crate::functions::udwf::mr_prev_udwf())
-        );
-        assert_eq!(
-            window.params.args,
-            vec![
-                col("price"),
-                lit(2_u64),
-                lit(-1_i64),
-                lit(true),
-                lit(1_u64),
-                classifier_mask_expr("A"),
-            ]
-        );
-    }
+    let all_rows = lower_test_expr(
+        SourceClause::Measures,
+        true,
+        nav_physical(true, first_a_1(), Some(2_i64.into()), Some((-1_i64).into())),
+    )?;
+    assert_eq!(all_rows.max_prev_offset.as_u64(), 2);
+    let windows = find_window_exprs([&all_rows.expr]);
+    let [Expr::WindowFunction(win)] = windows.as_slice() else {
+        panic!("expected 1 window, got {}", windows.len());
+    };
+    assert_eq!(win.fun, WindowFunctionDefinition::WindowUDF(mr_prev_udwf()));
+    assert_eq!(
+        win.params.args,
+        vec![
+            col("price"),
+            lit(2_u64),
+            lit(-1_i64),
+            lit(true),
+            lit(1_u64),
+            classifier_mask_expr("A"),
+        ]
+    );
 
     // 5) Single-RPV rule rejects mixing unqualified references with symbol-qualified references.
-    let mixed_input_and_symbol =
-        bound_binary(source_price_column(), Operator::Plus, a_price());
-    let mixed_classifier_and_symbol = bound_binary(
+    let mixed_input = bound_binary(source_price_column(), Operator::Plus, field("price"));
+    let mixed_classifier = bound_binary(
         BoundMatchExpr::Metadata(MatchMetadataFunction::Classifier),
         Operator::Eq,
-        BoundMatchExpr::PatternField(MatchPatternFieldRef {
-            symbol: "A".to_string(),
-            column: Column::from_name("company"),
-        }),
+        field("company"),
     );
-    for bad_nav in [
-        MatchNavigation::First {
-            expr: Box::new(mixed_input_and_symbol.clone()),
-            offset: None,
-        },
-        MatchNavigation::Last {
-            expr: Box::new(mixed_classifier_and_symbol),
-            offset: lit_i64(1),
-        },
-        MatchNavigation::Prev {
-            expr: Box::new(mixed_input_and_symbol.clone()),
-            offset: lit_i64(1),
-            default: None,
-        },
-        MatchNavigation::Next {
-            expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::First {
-                expr: Box::new(mixed_input_and_symbol),
-                offset: lit_i64(1),
-            })),
-            offset: lit_i64(1),
-            default: None,
-        },
+    for bad in [
+        nav_logical(true, mixed_input.clone(), None),
+        nav_logical(false, mixed_classifier, Some(1_i64.into())),
+        nav_physical(true, mixed_input.clone(), Some(1_i64.into()), None),
+        nav_physical(
+            false,
+            nav_logical(true, mixed_input, Some(1_i64.into())),
+            Some(1_i64.into()),
+            None,
+        ),
     ] {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let error = define_normalizer(&mut context, &input_schema)
-            .lower_expr(
-                SourceClause::Measures,
-                ExprRole::Scalar,
-                BoundMatchExpr::Navigation(bad_nav),
-            )
-            .expect_err("mixing unqualified and symbol-qualified refs inside navigation must fail");
+        let err = lower_test_expr(SourceClause::Measures, false, bad).expect_err(
+            "mixing unqualified and symbol-qualified refs inside navigation must fail",
+        );
         assert!(
-            error
-                .to_string()
+            err.to_string()
                 .contains("cannot mix unqualified and symbol-qualified references"),
-            "{error}"
+            "{err}"
         );
     }
-
     Ok(())
 }
 
@@ -2909,28 +2616,11 @@ fn lower_nav(
     expr: BoundMatchExpr,
     def: Option<ScalarValue>,
 ) -> Result<WindowFunction> {
-    let expr = Box::new(expr);
-    let offset = Some(Box::new(BoundMatchExpr::Literal(off.into())));
-    let default = def.map(|s| Box::new(BoundMatchExpr::Literal(s)));
-    let nav = if prev {
-        MatchNavigation::Prev {
-            expr,
-            offset,
-            default,
-        }
-    } else {
-        MatchNavigation::Next {
-            expr,
-            offset,
-            default,
-        }
-    };
-    let res = norm.lower_expr(
-        SourceClause::Define { symbol },
-        ExprRole::Scalar,
-        BoundMatchExpr::Navigation(nav),
-    )?;
-    match res.expr {
+    let nav = nav_physical(prev, expr, Some(off.into()), def);
+    match norm
+        .lower_expr(SourceClause::Define { symbol }, ExprRole::Scalar, nav)?
+        .expr
+    {
         Expr::WindowFunction(w) => Ok(*w),
         e => panic!("expected navigation window, got {e}"),
     }

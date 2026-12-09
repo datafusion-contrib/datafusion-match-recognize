@@ -14,24 +14,104 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use super::*;
+use crate::core::{
+    AfterMatchSkip, MatchRecognizeDefinition, MatchRecognizeOutputContract,
+    MatchRecognizeSpec, Pattern, Symbol,
+};
+use crate::planning::DefaultMatchRecognizePlanningContext;
+use crate::planning::bound_expr_lowering::lower_bound_match_spec;
+use crate::planning::define::requirements_for_lowered;
 use crate::planning::extract;
+use crate::planning::logical::BoundMatchSource;
 use crate::planning::logical::utils::ExprBindings;
 use crate::planning::phases::ProcessedDefines;
+use crate::planning::source::{BoundMatchSpec, MatchRecognizePlanningCapabilities};
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::expr::BinaryExpr;
 use datafusion::logical_expr::{Operator, WindowFunctionDefinition};
 
+fn sym(name: &str) -> Pattern {
+    Pattern::Symbol(Symbol::Named(name.to_owned()))
+}
+
+fn derived_spec<'a, E>(
+    pattern: Pattern,
+    symbols: &[&str],
+    definitions: impl IntoIterator<Item = (&'a str, E)>,
+) -> MatchRecognizeSpec<E> {
+    MatchRecognizeSpec {
+        partition_by: vec![],
+        order_by: vec![],
+        source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
+        after_match_skip: AfterMatchSkip::PastLastRow,
+        pattern,
+        symbols: symbols.iter().copied().map(str::to_owned).collect(),
+        definitions: definitions
+            .into_iter()
+            .map(|(symbol, predicate)| MatchRecognizeDefinition {
+                symbol: symbol.to_owned(),
+                predicate,
+            })
+            .collect(),
+        measures: vec![],
+        output: MatchRecognizeOutputContract::Derived,
+    }
+}
+
+fn symbol_names(plans: &[SymbolPlan]) -> Vec<&str> {
+    plans.iter().map(|plan| plan.name.as_str()).collect()
+}
+
+fn prepare_bound_spec(
+    context: &mut dyn MatchRecognizePlanningContext,
+    input: &LogicalPlan,
+    spec: BoundMatchSpec,
+    expect_match_aware: bool,
+) -> Result<PreparedInput> {
+    let source = BoundMatchSource::try_new(
+        context,
+        input.clone(),
+        spec,
+        MatchRecognizePlanningCapabilities::default(),
+    )?;
+    assert_eq!(
+        source.requirements().requires_match_aware_defines(),
+        expect_match_aware
+    );
+    let lowered = lower_bound_match_spec(context, input, source.canonical_spec())?;
+    prepare_input_from_logical_spec(
+        context,
+        lowered.input,
+        &lowered.spec,
+        &[],
+        source.requirements(),
+        false,
+    )
+}
+
+fn process_bound_spec(
+    context: &mut dyn MatchRecognizePlanningContext,
+    input: &LogicalPlan,
+    spec: BoundMatchSpec,
+    expect_match_aware: bool,
+) -> Result<ProcessedDefines> {
+    let prepared = prepare_bound_spec(context, input, spec, expect_match_aware)?;
+    process_defines(context, prepared)
+}
+
+fn prepare_lowered_spec(
+    context: &mut dyn MatchRecognizePlanningContext,
+    input: LogicalPlan,
+    spec: &LoweredMatchSpec,
+) -> Result<PreparedInput> {
+    let requirements = requirements_for_lowered(spec);
+    prepare_input_from_logical_spec(context, input, spec, &[], &requirements, false)
+}
+
 #[cfg(test)]
 mod static_tests {
     use super::*;
-    use crate::core::{
-        AfterMatchSkip, MatchRecognizeDefinition, MatchRecognizeOutputContract, Pattern,
-        Symbol,
-    };
-    use crate::planning::bound_expr_lowering::lower_bound_match_spec;
-    use crate::planning::logical::BoundMatchSource;
-    use crate::planning::source::{BoundMatchSpec, MatchRecognizePlanningCapabilities};
-    use crate::planning::{BoundMatchExpr, DefaultMatchRecognizePlanningContext};
+    use crate::planning::BoundMatchExpr;
     use datafusion::logical_expr::col;
 
     #[test]
@@ -43,55 +123,17 @@ mod static_tests {
             [(["B", "a"], ["a", "B"]), (["UP", "down"], ["down", "UP"])]
         {
             let [first, second] = pattern_symbols;
-            let spec = BoundMatchSpec {
-                partition_by: vec![],
-                order_by: vec![],
-                source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                after_match_skip: AfterMatchSkip::PastLastRow,
-                pattern: Pattern::Concat(vec![
-                    Pattern::Symbol(Symbol::Named(first.to_owned())),
-                    Pattern::Symbol(Symbol::Named(second.to_owned())),
-                ]),
-                symbols: vec![first.to_owned(), second.to_owned()],
-                definitions: vec![MatchRecognizeDefinition {
-                    symbol: first.to_owned(),
-                    predicate: BoundMatchExpr::InputExpr(col("v").gt(lit(0_i64))),
-                }],
-                measures: vec![],
-                output: MatchRecognizeOutputContract::Derived,
-            };
+            let spec = derived_spec(
+                Pattern::Concat(vec![sym(first), sym(second)]),
+                &[first, second],
+                [(first, BoundMatchExpr::InputExpr(col("v").gt(lit(0_i64))))],
+            );
             let mut context = DefaultMatchRecognizePlanningContext::new();
-            let source = BoundMatchSource::try_new(
-                &mut context,
-                input.clone(),
-                spec.clone(),
-                MatchRecognizePlanningCapabilities::default(),
-            )?;
-            assert!(!source.requirements().requires_match_aware_defines());
-            let lowered =
-                lower_bound_match_spec(&mut context, &input, source.canonical_spec())?;
-            let prepared = prepare_input_from_logical_spec(
-                &mut context,
-                lowered.input,
-                &lowered.spec,
-                &[],
-                source.requirements(),
-                false,
-            )?;
-            let prepared_names = prepared
-                .symbol_plans
-                .iter()
-                .map(|plan| plan.name.as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(prepared_names, expected);
+            let prepared = prepare_bound_spec(&mut context, &input, spec.clone(), false)?;
+            assert_eq!(symbol_names(&prepared.symbol_plans), expected);
 
             let processed = process_defines(&mut context, prepared)?;
-            let processed_names = processed
-                .symbol_plans
-                .iter()
-                .map(|plan| plan.name.as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(processed_names, expected);
+            assert_eq!(symbol_names(&processed.symbol_plans), expected);
 
             crate::planning::plan_match_recognize_from_source(
                 &mut context,
@@ -117,19 +159,8 @@ mod static_tests {
                 Field::new("null_col", DataType::Null, true),
             ]))?),
         });
-        let make_spec = |predicate: BoundMatchExpr| BoundMatchSpec {
-            partition_by: vec![],
-            order_by: vec![],
-            source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-            after_match_skip: AfterMatchSkip::PastLastRow,
-            pattern: Pattern::Symbol(Symbol::Named("A".to_owned())),
-            symbols: vec!["A".to_owned()],
-            definitions: vec![MatchRecognizeDefinition {
-                symbol: "A".to_owned(),
-                predicate,
-            }],
-            measures: vec![],
-            output: MatchRecognizeOutputContract::Derived,
+        let make_spec = |predicate: BoundMatchExpr| {
+            derived_spec(sym("A"), &["A"], [("A", predicate)])
         };
 
         let infallible_case = BoundMatchExpr::Case {
@@ -153,23 +184,7 @@ mod static_tests {
         ] {
             let mut context = DefaultMatchRecognizePlanningContext::new();
             let spec = make_spec(predicate);
-            let source = BoundMatchSource::try_new(
-                &mut context,
-                input.clone(),
-                spec.clone(),
-                MatchRecognizePlanningCapabilities::default(),
-            )?;
-            assert!(!source.requirements().requires_match_aware_defines());
-            let lowered =
-                lower_bound_match_spec(&mut context, &input, source.canonical_spec())?;
-            let prepared = prepare_input_from_logical_spec(
-                &mut context,
-                lowered.input,
-                &lowered.spec,
-                &[],
-                source.requirements(),
-                false,
-            )?;
+            let prepared = prepare_bound_spec(&mut context, &input, spec.clone(), false)?;
             assert!(matches!(
                 prepared.symbol_plans[0].predicate.static_expr(),
                 Some(Expr::Cast(cast)) if cast.field.data_type() == &DataType::Boolean
@@ -197,24 +212,8 @@ mod static_tests {
         };
         let mut context = DefaultMatchRecognizePlanningContext::new();
         let fallible_spec = make_spec(fallible_case);
-        let source = BoundMatchSource::try_new(
-            &mut context,
-            input.clone(),
-            fallible_spec.clone(),
-            MatchRecognizePlanningCapabilities::default(),
-        )?;
-        assert!(!source.requirements().requires_match_aware_defines());
-        let lowered =
-            lower_bound_match_spec(&mut context, &input, source.canonical_spec())?;
-        let prepared = prepare_input_from_logical_spec(
-            &mut context,
-            lowered.input,
-            &lowered.spec,
-            &[],
-            source.requirements(),
-            false,
-        )?;
-        let processed = process_defines(&mut context, prepared)?;
+        let processed =
+            process_bound_spec(&mut context, &input, fallible_spec.clone(), false)?;
         assert!(matches!(
             &processed.symbol_plans[0].predicate,
             SymbolPlanPredicate::Demanded(Expr::Cast(cast))
@@ -264,42 +263,21 @@ mod static_tests {
             ]))?),
         });
 
-        let make_spec =
-            |down_rhs: BoundMatchExpr, up_rhs: BoundMatchExpr| BoundMatchSpec {
-                partition_by: vec![],
-                order_by: vec![],
-                source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                after_match_skip: AfterMatchSkip::PastLastRow,
-                pattern: Pattern::Concat(vec![
-                    Pattern::Symbol(Symbol::Named("DOWN".to_owned())),
-                    Pattern::Symbol(Symbol::Named("UP".to_owned())),
-                ]),
-                symbols: vec!["DOWN".to_owned(), "UP".to_owned()],
-                definitions: vec![
-                    MatchRecognizeDefinition {
-                        symbol: "DOWN".to_owned(),
-                        predicate: BoundMatchExpr::Binary {
-                            left: Box::new(BoundMatchExpr::InputColumn(
-                                Column::from_name("price"),
-                            )),
-                            op: Operator::Lt,
-                            right: Box::new(down_rhs),
-                        },
-                    },
-                    MatchRecognizeDefinition {
-                        symbol: "UP".to_owned(),
-                        predicate: BoundMatchExpr::Binary {
-                            left: Box::new(BoundMatchExpr::InputColumn(
-                                Column::from_name("price"),
-                            )),
-                            op: Operator::Gt,
-                            right: Box::new(up_rhs),
-                        },
-                    },
-                ],
-                measures: vec![],
-                output: MatchRecognizeOutputContract::Derived,
+        let make_spec = |down_rhs: BoundMatchExpr, up_rhs: BoundMatchExpr| {
+            let cmp = |op, rhs| BoundMatchExpr::Binary {
+                left: Box::new(BoundMatchExpr::InputColumn(Column::from_name("price"))),
+                op,
+                right: Box::new(rhs),
             };
+            derived_spec(
+                Pattern::Concat(vec![sym("DOWN"), sym("UP")]),
+                &["DOWN", "UP"],
+                [
+                    ("DOWN", cmp(Operator::Lt, down_rhs)),
+                    ("UP", cmp(Operator::Gt, up_rhs)),
+                ],
+            )
+        };
 
         // Deterministic PREV(price) lowers onto one shared column, so DOWN and UP are disjoint.
         let prev_price = || {
@@ -310,25 +288,12 @@ mod static_tests {
             })
         };
         let mut context = DefaultMatchRecognizePlanningContext::new();
-        let det_spec = make_spec(prev_price(), prev_price());
-        let source = BoundMatchSource::try_new(
+        let processed = process_bound_spec(
             &mut context,
-            input.clone(),
-            det_spec,
-            MatchRecognizePlanningCapabilities::default(),
-        )?;
-        assert!(!source.requirements().requires_match_aware_defines());
-        let lowered =
-            lower_bound_match_spec(&mut context, &input, source.canonical_spec())?;
-        let prepared = prepare_input_from_logical_spec(
-            &mut context,
-            lowered.input,
-            &lowered.spec,
-            &[],
-            source.requirements(),
+            &input,
+            make_spec(prev_price(), prev_price()),
             false,
         )?;
-        let processed = process_defines(&mut context, prepared)?;
         assert_eq!(
             processed.symbol_relationships.disjoint,
             vec![("DOWN".to_owned(), "UP".to_owned())]
@@ -344,26 +309,12 @@ mod static_tests {
                 default: None,
             })
         };
-        let mut context = DefaultMatchRecognizePlanningContext::new();
-        let vol_spec = make_spec(prev_random(), prev_random());
-        let source = BoundMatchSource::try_new(
+        let processed = process_bound_spec(
             &mut context,
-            input.clone(),
-            vol_spec,
-            MatchRecognizePlanningCapabilities::default(),
-        )?;
-        assert!(!source.requirements().requires_match_aware_defines());
-        let lowered =
-            lower_bound_match_spec(&mut context, &input, source.canonical_spec())?;
-        let prepared = prepare_input_from_logical_spec(
-            &mut context,
-            lowered.input,
-            &lowered.spec,
-            &[],
-            source.requirements(),
+            &input,
+            make_spec(prev_random(), prev_random()),
             false,
         )?;
-        let processed = process_defines(&mut context, prepared)?;
         assert!(processed.symbol_relationships.disjoint.is_empty());
         assert!(processed.symbol_relationships.implies.is_empty());
         Ok(())
@@ -390,7 +341,6 @@ mod input_tests {
     };
 
     use crate::planning::expressions::test_support::SameNameCustomAggregate;
-    use crate::planning::{DefaultMatchRecognizePlanningContext, ManagedAggregate};
 
     fn prepared_aggregates(prepared: &PreparedInput) -> &[ManagedAggregate] {
         &prepared.managed_aggregates
@@ -463,6 +413,77 @@ mod input_tests {
         }
     }
 
+    struct TestSymbolPlanner<'a> {
+        schema: &'a DFSchema,
+        masks: BTreeMap<String, String>,
+        mask_names: BTreeSet<String>,
+        planner: SymbolPlanner<'static>,
+    }
+
+    impl<'a> TestSymbolPlanner<'a> {
+        fn new(schema: &'a DFSchema, vars: &[&str]) -> Self {
+            let masks = vars
+                .iter()
+                .map(|&symbol| (classifier_bits_col_name(symbol), symbol.to_owned()))
+                .collect::<BTreeMap<_, _>>();
+            let mask_names = masks.keys().cloned().collect();
+            Self {
+                schema,
+                masks,
+                mask_names,
+                planner: SymbolPlanner::new(schema, &[]),
+            }
+        }
+
+        fn plan(&mut self, symbol: &str, expr: Expr) -> Result<SymbolPlan> {
+            self.planner.plan_symbol(
+                planned_symbol(symbol, expr),
+                self.schema,
+                &self.masks,
+                StaticAnalysis::new(&self.mask_names),
+                false,
+                &ConfigOptions::default(),
+            )
+        }
+
+        fn plan_and_assert(
+            &mut self,
+            symbol: &str,
+            predicate: Expr,
+            expect_deferred: bool,
+            label: impl std::fmt::Display,
+        ) -> Result<()> {
+            let plan = self.plan(symbol, predicate.clone())?;
+            if expect_deferred {
+                assert!(
+                    matches!(
+                        plan.predicate.match_aware(),
+                        Some(CandidatePredicate::History { expr, local: None })
+                            if expr == &predicate
+                    ),
+                    "{label}: expected Deferred"
+                );
+                assert!(self.planner.managed_aggregates.is_empty(), "{label}");
+            } else {
+                assert_eq!(self.planner.managed_aggregates.len(), 1, "{label}");
+            }
+            Ok(())
+        }
+    }
+
+    fn plan_symbol_and_assert(
+        schema: &DFSchema,
+        vars: &[&str],
+        symbol: &str,
+        predicate: Expr,
+        expect_deferred: bool,
+        label: impl std::fmt::Display,
+    ) -> Result<SymbolPlanner<'static>> {
+        let mut harness = TestSymbolPlanner::new(schema, vars);
+        harness.plan_and_assert(symbol, predicate, expect_deferred, label)?;
+        Ok(harness.planner)
+    }
+
     #[test]
     fn unsafe_managed_return_types_stay_deferred_without_placeholders() -> Result<()> {
         use datafusion::functions_aggregate::first_last::first_value;
@@ -475,25 +496,13 @@ mod input_tests {
             let schema = DFSchema::try_from(Schema::new(vec![Field::new(
                 "qty", data_type, true,
             )]))?;
-            let masks = BTreeMap::from([(classifier_bits_col_name("A"), "A".into())]);
-            let mask_names = masks.keys().cloned().collect();
             let expr = match_window(
                 first_value(col("qty"), vec![]),
                 Some(col(classifier_bits_col_name("A"))),
             )
             .is_not_null();
-            let mut planner = SymbolPlanner::new(&schema, &[]);
-            let plan = planner.plan_symbol(
-                planned_symbol("A", expr.clone()),
-                &schema,
-                &masks,
-                StaticAnalysis::new(&mask_names),
-                false,
-                &ConfigOptions::default(),
-            )?;
-            assert!(matches!(plan.predicate.match_aware(),
-                Some(CandidatePredicate::History { expr: actual, local: None }) if actual == &expr));
-            assert!(planner.managed_aggregates.is_empty());
+            let planner =
+                plan_symbol_and_assert(&schema, &["A"], "A", expr, true, "REE return")?;
             assert!(planner.bindings.into_named_exprs().is_empty());
         }
         Ok(())
@@ -657,12 +666,6 @@ mod input_tests {
             false,
         )]))
         .unwrap();
-        let vars = pattern_vars(&["A", "B"]);
-        let masks = vars
-            .iter()
-            .map(|s| (classifier_bits_col_name(s), s.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let mask_names = masks.keys().cloned().collect();
         for scope in [None, Some("A"), Some("B")] {
             for arg in [
                 lit(1_i64) / col("qty"),
@@ -673,39 +676,22 @@ mod input_tests {
                     scope.map(|symbol| col(classifier_bits_col_name(symbol))),
                 )
                 .gt(lit(0_i64));
-                let mut planner = SymbolPlanner::new(&schema, &[]);
-                let plan = planner
-                    .plan_symbol(
-                        planned_symbol("B", predicate.clone()),
-                        &schema,
-                        &masks,
-                        StaticAnalysis::new(&mask_names),
-                        false,
-                        &ConfigOptions::default(),
-                    )
+                let mut harness = TestSymbolPlanner::new(&schema, &["A", "B"]);
+                let expect_deferred = scope != Some("B");
+                harness
+                    .plan_and_assert("B", predicate, expect_deferred, "observable input")
                     .unwrap();
-                if scope == Some("B") {
-                    assert_eq!(planner.managed_aggregates.len(), 1);
-                } else {
-                    assert!(planner.managed_aggregates.is_empty());
-                    assert!(matches!(plan.predicate.match_aware(),
-                        Some(CandidatePredicate::History { expr, local: None }) if expr == &predicate));
+                if expect_deferred {
                     // A declined attempt cannot leave holes in canonical IDs.
-                    planner
-                        .plan_symbol(
-                            planned_symbol(
-                                "B",
-                                match_window(count(lit(1_i64)), None).gt(lit(0_i64)),
-                            ),
-                            &schema,
-                            &masks,
-                            StaticAnalysis::new(&mask_names),
+                    harness
+                        .plan_and_assert(
+                            "B",
+                            match_window(count(lit(1_i64)), None).gt(lit(0_i64)),
                             false,
-                            &ConfigOptions::default(),
+                            "follow-up managed aggregate",
                         )
                         .unwrap();
-                    assert_eq!(planner.managed_aggregates.len(), 1);
-                    assert_eq!(planner.managed_aggregates[0].id, 0);
+                    assert_eq!(harness.planner.managed_aggregates[0].id, 0);
                 }
             }
         }
@@ -751,12 +737,6 @@ mod input_tests {
             DataType::Int32,
             true,
         )]))?;
-        let vars = pattern_vars(&["A", "B"]);
-        let masks = vars
-            .iter()
-            .map(|s| (classifier_bits_col_name(s), s.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let mask_names = masks.keys().cloned().collect();
         for call in [
             sum(lit(0_i64)),
             sum(Expr::Cast(Cast::new(Box::new(col("qty")), DataType::Int64))),
@@ -773,21 +753,12 @@ mod input_tests {
                 col(classifier_bits_col_name("A")),
             ]),
         ] {
-            let mut planner = SymbolPlanner::new(&schema, &[]);
-            planner.bindings.register(lit(0_i64));
-            planner.plan_symbol(
-                planned_symbol(
-                    "B",
-                    match_window(call.clone(), Some(col(classifier_bits_col_name("A"))))
-                        .is_not_null(),
-                ),
-                &schema,
-                &masks,
-                StaticAnalysis::new(&mask_names),
-                false,
-                &ConfigOptions::default(),
-            )?;
-            assert_eq!(planner.managed_aggregates.len(), 1, "{call}");
+            let mut harness = TestSymbolPlanner::new(&schema, &["A", "B"]);
+            harness.planner.bindings.register(lit(0_i64));
+            let predicate =
+                match_window(call.clone(), Some(col(classifier_bits_col_name("A"))))
+                    .is_not_null();
+            harness.plan_and_assert("B", predicate, false, call)?;
         }
         // A generated-looking name without an input binding is not trusted.
         let aggregate = managed_aggregate(0, sum(col("__mr_expr_missing")), "A");
@@ -884,11 +855,6 @@ mod input_tests {
             Field::new("union_col", union_type, true),
         ]))?;
         let vars = pattern_vars(&["A", "B"]);
-        let masks = vars
-            .iter()
-            .map(|symbol| (classifier_bits_col_name(symbol), symbol.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let mask_names = masks.keys().cloned().collect();
         let demand_schema = build_match_aware_schema(&Arc::new(schema.clone()), &vars)?;
         let agg = |udaf, args, distinct| {
             Expr::AggregateFunction(AggregateFunction::new_udf(
@@ -1000,28 +966,14 @@ mod input_tests {
             let predicate =
                 match_window(call, Some(col(classifier_bits_col_name(filter_symbol))))
                     .is_not_null();
-            let mut planner = SymbolPlanner::new(&schema, &[]);
-            let plan = planner.plan_symbol(
-                planned_symbol("B", predicate.clone()),
+            plan_symbol_and_assert(
                 &schema,
-                &masks,
-                StaticAnalysis::new(&mask_names),
-                false,
-                &ConfigOptions::default(),
+                &["A", "B"],
+                "B",
+                predicate,
+                expected_demanded,
+                label,
             )?;
-            if expected_demanded {
-                assert!(
-                    matches!(
-                        plan.predicate.match_aware(),
-                        Some(CandidatePredicate::History { expr, local: None })
-                            if expr == &predicate
-                    ),
-                    "{label}: expected Deferred"
-                );
-                assert!(planner.managed_aggregates.is_empty(), "{label}");
-            } else {
-                assert_eq!(planner.managed_aggregates.len(), 1, "{label}");
-            }
         }
 
         // Cross-symbol and unscoped MIN/MAX require a non-null orderable scalar type,
@@ -1049,28 +1001,14 @@ mod input_tests {
 
             let predicate =
                 match_window(call, Some(col(classifier_bits_col_name("A")))).is_null();
-            let mut planner = SymbolPlanner::new(&schema, &[]);
-            let plan = planner.plan_symbol(
-                planned_symbol("B", predicate.clone()),
+            plan_symbol_and_assert(
                 &schema,
-                &masks,
-                StaticAnalysis::new(&mask_names),
-                false,
-                &ConfigOptions::default(),
+                &["A", "B"],
+                "B",
+                predicate,
+                expected_cross_demanded,
+                label,
             )?;
-            if expected_cross_demanded {
-                assert!(
-                    matches!(
-                        plan.predicate.match_aware(),
-                        Some(CandidatePredicate::History { expr, local: None })
-                            if expr == &predicate
-                    ),
-                    "{label}: expected Deferred"
-                );
-                assert!(planner.managed_aggregates.is_empty(), "{label}");
-            } else {
-                assert_eq!(planner.managed_aggregates.len(), 1, "{label}");
-            }
         }
         Ok(())
     }
@@ -1127,45 +1065,30 @@ mod input_tests {
             true,
         )]))
         .unwrap();
-        let vars = pattern_vars(&["A", "B"]);
-        let masks = vars
-            .iter()
-            .map(|s| (classifier_bits_col_name(s), s.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let mask_names = masks.keys().cloned().collect();
         let last = match_window(
             last_value(col("qty"), vec![]),
             Some(col(classifier_bits_col_name("B"))),
         );
         let predicate = last.clone().gt(lit(0_i64));
-        let mut planner = SymbolPlanner::new(&schema, &[]);
-        let mut plan = |symbol: &str, expr| {
-            planner
-                .plan_symbol(
-                    planned_symbol(symbol, expr),
-                    &schema,
-                    &masks,
-                    StaticAnalysis::new(&mask_names),
-                    false,
-                    &ConfigOptions::default(),
-                )
-                .unwrap()
-        };
-        let cross = plan("A", predicate.clone());
+        let mut harness = TestSymbolPlanner::new(&schema, &["A", "B"]);
+        let cross = harness.plan("A", predicate.clone()).unwrap();
         assert!(
             matches!(cross.predicate.match_aware(), Some(CandidatePredicate::History { expr, local: Some(local) }) if local.expr == col("__mr_managed_agg_0").gt(lit(0_i64)) && expr == &predicate && local.history_columns.contains("__mr_managed_agg_0"))
         );
-        let local = plan("B", predicate);
+        let local = harness.plan("B", predicate).unwrap();
         assert!(
             matches!(local.predicate.match_aware(), Some(CandidatePredicate::Local(expr)) if expr == &col("qty").gt(lit(0_i64)))
         );
         let nested = match_window(sum(last), None).gt(lit(0_i64));
-        let history = plan("B", nested.clone());
+        let history = harness.plan("B", nested.clone()).unwrap();
         assert!(
             matches!(history.predicate.match_aware(), Some(CandidatePredicate::History { expr, local: None }) if expr == &nested)
         );
-        assert_eq!(planner.managed_aggregates.len(), 1);
-        assert_eq!(planner.managed_aggregates[0].symbol.as_deref(), Some("B"));
+        assert_eq!(harness.planner.managed_aggregates.len(), 1);
+        assert_eq!(
+            harness.planner.managed_aggregates[0].symbol.as_deref(),
+            Some("B")
+        );
     }
 
     #[test]
@@ -1176,12 +1099,6 @@ mod input_tests {
             false,
         )]))
         .unwrap();
-        let vars = pattern_vars(&["A", "B"]);
-        let classifiers = vars
-            .iter()
-            .map(|symbol| (classifier_bits_col_name(symbol), symbol.clone()))
-            .collect::<BTreeMap<_, _>>();
-        let classifier_columns = classifiers.keys().cloned().collect();
         let mut deferred = count_qty_window(vec![col("__mr_match_number")], None);
         let Expr::WindowFunction(window) = &mut deferred else {
             unreachable!()
@@ -1196,41 +1113,27 @@ mod input_tests {
             sum(accepted_arg.clone()),
             Some(col(classifier_bits_col_name("B"))),
         );
-        let plan_symbol = |planner: &mut SymbolPlanner, name: &str, expr| {
-            planner
-                .plan_symbol(
-                    planned_symbol(name, expr),
-                    &schema,
-                    &classifiers,
-                    StaticAnalysis::new(&classifier_columns),
-                    false,
-                    &ConfigOptions::default(),
-                )
-                .unwrap()
-        };
-        let mut planner = SymbolPlanner::new(&schema, &[]);
+        let mut harness = TestSymbolPlanner::new(&schema, &["A", "B"]);
 
-        let declined_plan = plan_symbol(&mut planner, "A", declined.clone());
-        assert!(
-            matches!(declined_plan.predicate.match_aware(), Some(CandidatePredicate::History { expr, local: None }) if expr == &declined)
-        );
-        assert!(planner.managed_aggregates.is_empty());
-        assert!(planner.bindings.column(&declined_arg).is_err());
-        assert!(planner.bindings.column(&accepted_arg).is_err());
+        harness
+            .plan_and_assert("A", declined, true, "declined")
+            .unwrap();
+        assert!(harness.planner.bindings.column(&declined_arg).is_err());
+        assert!(harness.planner.bindings.column(&accepted_arg).is_err());
 
-        let accepted_plan = plan_symbol(&mut planner, "B", accepted.gt(lit(0_i64)));
+        let accepted_plan = harness.plan("B", accepted.gt(lit(0_i64))).unwrap();
         assert!(
             matches!(accepted_plan.predicate.match_aware(), Some(CandidatePredicate::Local(expr))
             if expr == &col("__mr_managed_agg_0").gt(lit(0_i64)))
         );
-        let [aggregate] = planner.managed_aggregates.as_slice() else {
+        let [aggregate] = harness.planner.managed_aggregates.as_slice() else {
             panic!("only the accepted symbol may publish an aggregate")
         };
         assert_eq!(aggregate.id, 0);
         assert_eq!(aggregate.symbol.as_deref(), Some("B"));
         assert_eq!(aggregate.func.params.args, [col("__mr_expr_0")]);
         assert_eq!(
-            planner.bindings.into_named_exprs(),
+            harness.planner.bindings.into_named_exprs(),
             [NamedExpr {
                 name: "__mr_expr_0".into(),
                 expr: accepted_arg
@@ -1844,21 +1747,8 @@ mod input_tests {
         window.params.order_by =
             vec![col(MatchMetadataColumn::PathId.as_ref()).sort(true, false)];
         let predicate = Expr::WindowFunction(window).gt(lit(0_i64));
-        let plan = SymbolPlanner::new(&schema, &[])
-            .plan_symbol(
-                planned_symbol("A", predicate.clone()),
-                &schema,
-                &BTreeMap::new(),
-                StaticAnalysis::new(&BTreeSet::new()),
-                false,
-                &ConfigOptions::default(),
-            )
+        plan_symbol_and_assert(&schema, &[], "A", predicate, true, "path_id order_by")
             .unwrap();
-
-        assert!(matches!(
-            plan.predicate.match_aware(),
-            Some(CandidatePredicate::History { expr, local: None }) if expr == &predicate
-        ));
     }
 
     #[test]
@@ -1980,18 +1870,9 @@ mod input_tests {
                 distinct: false,
             },
         }));
-        let masks = BTreeMap::from([(classifier_bits_col_name("A"), "A".into())]);
-        let mask_names = masks.keys().cloned().collect();
         let tautology = sum_zero.clone().is_null().or(sum_zero.gt_eq(lit(0_i64)));
-        let aggregate_plan = SymbolPlanner::new(&schema, &[])
-            .plan_symbol(
-                planned_symbol("A", tautology.clone()),
-                &schema,
-                &masks,
-                StaticAnalysis::new(&mask_names),
-                false,
-                &ConfigOptions::default(),
-            )
+        let aggregate_plan = TestSymbolPlanner::new(&schema, &["A"])
+            .plan("A", tautology.clone())
             .unwrap();
         let aggregate_column = col("__mr_managed_agg_0");
         let expected = aggregate_column
@@ -2004,15 +1885,8 @@ mod input_tests {
         ));
 
         let fallible = (col("qty") / lit(1_i64)).gt(lit(0_i64));
-        let local_plan = SymbolPlanner::new(&schema, &[])
-            .plan_symbol(
-                planned_symbol("A", tautology.and(fallible.clone())),
-                &schema,
-                &masks,
-                StaticAnalysis::new(&mask_names),
-                false,
-                &ConfigOptions::default(),
-            )
+        let local_plan = TestSymbolPlanner::new(&schema, &["A"])
+            .plan("A", tautology.and(fallible.clone()))
             .unwrap();
         assert!(matches!(
             local_plan.predicate.match_aware(),
@@ -2161,9 +2035,6 @@ mod input_tests {
         }
 
         // Uncoercible CASE branches or non-Boolean WHEN must decline managed extraction.
-        let masks = BTreeMap::from([(classifier_bits_col_name("A"), "A".into())]);
-        let names = masks.keys().cloned().collect();
-        let (sa, opts) = (StaticAnalysis::new(&names), ConfigOptions::default());
         for call in [
             first_value(case(i_pos.clone(), col("i"), col("arr")), vec![]),
             sum(case(col("arr"), col("i"), col("f"))),
@@ -2171,14 +2042,7 @@ mod input_tests {
             let agg = managed_aggregate(0, call.clone(), "A");
             assert!(aggregate_requires_define_demand(&agg, "A", true, &schema));
             let expr = match_window(call, mask("A")).is_not_null();
-            let mut pl = SymbolPlanner::new(&schema, &[]);
-            let def = planned_symbol("A", expr.clone());
-            let plan = pl.plan_symbol(def, &schema, &masks, sa, false, &opts)?;
-            assert!(matches!(
-                plan.predicate.match_aware(),
-                Some(CandidatePredicate::History { expr: e, local: None }) if e == &expr
-            ));
-            assert!(pl.managed_aggregates.is_empty());
+            plan_symbol_and_assert(&schema, &["A"], "A", expr, true, "uncoercible CASE")?;
         }
 
         // `coerce_define_predicate` probes coerced CASE types without mutating valid predicates.
@@ -2198,21 +2062,12 @@ mod input_tests {
 #[cfg(test)]
 mod processing_tests {
     use super::*;
-    use crate::core::{
-        AfterMatchSkip, EmptyMatchesMode, MatchRecognizeDefinition,
-        MatchRecognizeOutputContract, Pattern, RepetitionQuantifier, RowsPerMatch,
-        Symbol,
-    };
-    use crate::planning::bound_expr_lowering::lower_bound_match_spec;
+    use crate::core::RepetitionQuantifier;
     use crate::planning::expressions::test_support::bound_binary;
-    use crate::planning::logical::BoundMatchSource;
-    use crate::planning::source::{BoundMatchSpec, MatchRecognizePlanningCapabilities};
     use crate::planning::{
-        BoundMatchAggregateCall, BoundMatchExpr, DefaultMatchRecognizePlanningContext,
-        MatchPatternFieldRef,
+        BoundMatchAggregateCall, BoundMatchExpr, MatchPatternFieldRef,
     };
-    use datafusion::common::{Column, ScalarValue};
-    use datafusion::logical_expr::{Operator, col};
+    use datafusion::logical_expr::col;
 
     #[test]
     fn add_default_defines_sorts_mixed_case_symbols_in_canonical_order() {
@@ -2225,11 +2080,7 @@ mod processing_tests {
                 predicate: SymbolPlanPredicate::Static(lit(true)),
             }];
             add_default_defines(&pattern_vars, &mut symbol_plans);
-            let names = symbol_plans
-                .iter()
-                .map(|plan| plan.name.as_str())
-                .collect::<Vec<_>>();
-            assert_eq!(names, expected);
+            assert_eq!(symbol_names(&symbol_plans), expected);
         }
     }
 
@@ -2238,22 +2089,15 @@ mod processing_tests {
         let input = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]])?
             .project(vec![col("column1").alias("v")])?
             .build()?;
-        let spec = BoundMatchSpec {
-            partition_by: vec![],
-            order_by: vec![],
-            source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-            after_match_skip: AfterMatchSkip::PastLastRow,
-            pattern: Pattern::Concat(vec![
-                Pattern::Repetition(
-                    Box::new(Pattern::Symbol(Symbol::Named("B".to_owned()))),
-                    RepetitionQuantifier::OneOrMore,
-                ),
-                Pattern::Symbol(Symbol::Named("a".to_owned())),
+        let spec = derived_spec(
+            Pattern::Concat(vec![
+                Pattern::Repetition(Box::new(sym("B")), RepetitionQuantifier::OneOrMore),
+                sym("a"),
             ]),
-            symbols: vec!["B".to_owned(), "a".to_owned()],
-            definitions: vec![MatchRecognizeDefinition {
-                symbol: "B".to_owned(),
-                predicate: bound_binary(
+            &["B", "a"],
+            [(
+                "B",
+                bound_binary(
                     BoundMatchExpr::Aggregate(BoundMatchAggregateCall {
                         name: "sum".into(),
                         args: vec![BoundMatchExpr::PatternField(MatchPatternFieldRef {
@@ -2269,35 +2113,11 @@ mod processing_tests {
                     Operator::Gt,
                     BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
                 ),
-            }],
-            measures: vec![],
-            output: MatchRecognizeOutputContract::Derived,
-        };
+            )],
+        );
         let mut context = DefaultMatchRecognizePlanningContext::new();
-        let source = BoundMatchSource::try_new(
-            &mut context,
-            input.clone(),
-            spec.clone(),
-            MatchRecognizePlanningCapabilities::default(),
-        )?;
-        assert!(source.requirements().requires_match_aware_defines());
-        let lowered =
-            lower_bound_match_spec(&mut context, &input, source.canonical_spec())?;
-        let prepared = prepare_input_from_logical_spec(
-            &mut context,
-            lowered.input,
-            &lowered.spec,
-            &[],
-            &crate::planning::define::requirements_for_lowered(&lowered.spec),
-            false,
-        )?;
-        let processed = process_defines(&mut context, prepared)?;
-        let names = processed
-            .symbol_plans
-            .iter()
-            .map(|plan| plan.name.as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["a", "B"]);
+        let processed = process_bound_spec(&mut context, &input, spec.clone(), true)?;
+        assert_eq!(symbol_names(&processed.symbol_plans), ["a", "B"]);
 
         crate::planning::plan_match_recognize_from_source(&mut context, input, spec)?;
         Ok(())
@@ -2310,31 +2130,29 @@ mod processing_tests {
         let input = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]])?
             .project(vec![col("column1").alias("v")])?
             .build()?;
-        let make_spec = |order_by: Vec<BoundMatchExprSort>| BoundMatchSpec {
-            partition_by: vec![],
-            order_by: vec![],
-            source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-            after_match_skip: AfterMatchSkip::PastLastRow,
-            pattern: Pattern::Symbol(Symbol::Named("A".to_owned())),
-            symbols: vec!["A".to_owned()],
-            definitions: vec![MatchRecognizeDefinition {
-                symbol: "A".to_owned(),
-                predicate: bound_binary(
-                    BoundMatchExpr::Aggregate(BoundMatchAggregateCall {
-                        name: "sum".into(),
-                        args: vec![BoundMatchExpr::InputColumn(Column::from_name("v"))],
-                        wildcard_symbol: None,
-                        distinct: false,
-                        filter: None,
-                        order_by,
-                        null_treatment: None,
-                    }),
-                    Operator::Gt,
-                    BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
-                ),
-            }],
-            measures: vec![],
-            output: MatchRecognizeOutputContract::Derived,
+        let make_spec = |order_by: Vec<BoundMatchExprSort>| {
+            derived_spec(
+                sym("A"),
+                &["A"],
+                [(
+                    "A",
+                    bound_binary(
+                        BoundMatchExpr::Aggregate(BoundMatchAggregateCall {
+                            name: "sum".into(),
+                            args: vec![BoundMatchExpr::InputColumn(Column::from_name(
+                                "v",
+                            ))],
+                            wildcard_symbol: None,
+                            distinct: false,
+                            filter: None,
+                            order_by,
+                            null_treatment: None,
+                        }),
+                        Operator::Gt,
+                        BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
+                    ),
+                )],
+            )
         };
 
         let lag_window = datafusion::functions_window::lead_lag::lag_udwf().call(vec![
@@ -2402,7 +2220,6 @@ mod processing_tests {
     -> Result<()> {
         use crate::core::SymbolEvalMode;
         use crate::planning::expressions::test_support::classifier_window;
-        use crate::planning::logical::LoweredMatchSpec;
         use datafusion::functions_aggregate::count::count;
 
         let input = LogicalPlanBuilder::values(vec![vec![lit(1_i64), lit(12.0_f64)]])?
@@ -2412,11 +2229,8 @@ mod processing_tests {
             ])?
             .build()?;
         let pattern = Pattern::Concat(vec![
-            Pattern::Repetition(
-                Box::new(Pattern::Symbol(Symbol::Named("A".to_owned()))),
-                RepetitionQuantifier::ZeroOrMore,
-            ),
-            Pattern::Symbol(Symbol::Named("B".to_owned())),
+            Pattern::Repetition(Box::new(sym("A")), RepetitionQuantifier::ZeroOrMore),
+            sym("B"),
         ]);
         let assert_single_live_extraction =
             |processed: &ProcessedDefines, expected_expr: &Expr| {
@@ -2454,57 +2268,34 @@ mod processing_tests {
         let mut context = DefaultMatchRecognizePlanningContext::new();
         let price_gt_10 = col("price").gt(lit(10.0_f64));
         let count_a = classifier_window(count(lit(1_i64)), "A");
-        let lowered_spec = LoweredMatchSpec {
-            partition_by: vec![],
-            order_by: vec![],
-            source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-            after_match_skip: AfterMatchSkip::PastLastRow,
-            pattern: pattern.clone(),
-            symbols: vec!["A".to_owned(), "B".to_owned()],
-            definitions: vec![
-                MatchRecognizeDefinition {
-                    symbol: "A".to_owned(),
-                    predicate: col("v").gt(lit(0_i64)),
-                },
-                MatchRecognizeDefinition {
-                    symbol: "B".to_owned(),
-                    predicate: price_gt_10
+        let lowered_spec = derived_spec(
+            pattern.clone(),
+            &["A", "B"],
+            [
+                ("A", col("v").gt(lit(0_i64))),
+                (
+                    "B",
+                    price_gt_10
                         .clone()
                         .and(price_gt_10.clone())
                         .and(count_a.gt(lit(0_i64))),
-                },
+                ),
             ],
-            measures: vec![],
-            output: MatchRecognizeOutputContract::Derived,
-        };
-        let prepared = prepare_input_from_logical_spec(
-            &mut context,
-            input.clone(),
-            &lowered_spec,
-            &[],
-            &crate::planning::define::requirements_for_lowered(&lowered_spec),
-            false,
-        )?;
+        );
+        let prepared = prepare_lowered_spec(&mut context, input.clone(), &lowered_spec)?;
         let processed = process_defines(&mut context, prepared)?;
         assert_single_live_extraction(&processed, &price_gt_10.clone().and(price_gt_10));
 
         // 2) Full source lowering where current-row LAST_VALUE(B.price) exposes a
         //    wider static prefix in local.expr than in History.expr before promotion.
-        let bound_spec = BoundMatchSpec {
-            partition_by: vec![],
-            order_by: vec![],
-            source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-            after_match_skip: AfterMatchSkip::PastLastRow,
+        let bound_spec = derived_spec(
             pattern,
-            symbols: vec!["A".to_owned(), "B".to_owned()],
-            definitions: vec![
-                MatchRecognizeDefinition {
-                    symbol: "A".to_owned(),
-                    predicate: BoundMatchExpr::InputExpr(col("v").gt(lit(0_i64))),
-                },
-                MatchRecognizeDefinition {
-                    symbol: "B".to_owned(),
-                    predicate: bound_binary(
+            &["A", "B"],
+            [
+                ("A", BoundMatchExpr::InputExpr(col("v").gt(lit(0_i64)))),
+                (
+                    "B",
+                    bound_binary(
                         bound_binary(
                             BoundMatchExpr::InputExpr(col("price").gt(lit(5.0_f64))),
                             Operator::And,
@@ -2542,28 +2333,11 @@ mod processing_tests {
                             BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
                         ),
                     ),
-                },
+                ),
             ],
-            measures: vec![],
-            output: MatchRecognizeOutputContract::Derived,
-        };
-        let source = BoundMatchSource::try_new(
-            &mut context,
-            input.clone(),
-            bound_spec.clone(),
-            MatchRecognizePlanningCapabilities::default(),
-        )?;
-        let lowered =
-            lower_bound_match_spec(&mut context, &input, source.canonical_spec())?;
-        let prepared = prepare_input_from_logical_spec(
-            &mut context,
-            lowered.input,
-            &lowered.spec,
-            &[],
-            &crate::planning::define::requirements_for_lowered(&lowered.spec),
-            false,
-        )?;
-        let processed = process_defines(&mut context, prepared)?;
+        );
+        let processed =
+            process_bound_spec(&mut context, &input, bound_spec.clone(), true)?;
         let expected_combined = col("price")
             .gt(lit(5.0_f64))
             .and(col("price").gt(lit(10.0_f64)));
@@ -2812,47 +2586,15 @@ mod anchor_tests {
 
 #[cfg(test)]
 mod payload_tests {
-    use crate::core::{
-        AfterMatchSkip, EmptyMatchesMode, MatchRecognizeDefinition,
-        MatchRecognizeOutputContract, Pattern, RowsPerMatch, Symbol,
-    };
-    use crate::planning::DefaultMatchRecognizePlanningContext;
-    use crate::planning::define::preparation::{
-        prepare_input_from_logical_spec, process_defines,
-    };
-    use crate::planning::define::requirements_for_lowered;
-    use crate::planning::logical::LoweredMatchSpec;
-    use crate::planning::phases::SymbolPlanPredicate;
-    use datafusion::common::Result;
-    use datafusion::logical_expr::{LogicalPlanBuilder, col, lit};
+    use super::*;
+    use datafusion::logical_expr::col;
 
     #[test]
     fn static_phases_have_no_match_aware_payload() -> Result<()> {
         let input = LogicalPlanBuilder::values(vec![vec![lit(1_i64)]])?.build()?;
-        let spec = LoweredMatchSpec {
-            partition_by: vec![],
-            order_by: vec![],
-            source_rows_per_match: RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-            after_match_skip: AfterMatchSkip::PastLastRow,
-            pattern: Pattern::Symbol(Symbol::Named("A".into())),
-            symbols: vec!["A".into()],
-            definitions: vec![MatchRecognizeDefinition {
-                symbol: "A".into(),
-                predicate: col("column1").gt(lit(0_i64)),
-            }],
-            measures: vec![],
-            output: MatchRecognizeOutputContract::Derived,
-        };
+        let spec = derived_spec(sym("A"), &["A"], [("A", col("column1").gt(lit(0_i64)))]);
         let mut context = DefaultMatchRecognizePlanningContext::new();
-        let requirements = requirements_for_lowered(&spec);
-        let prepared = prepare_input_from_logical_spec(
-            &mut context,
-            input,
-            &spec,
-            &[],
-            &requirements,
-            false,
-        )?;
+        let prepared = prepare_lowered_spec(&mut context, input, &spec)?;
         assert!(prepared.managed_aggregates.is_empty());
         let processed = process_defines(&mut context, prepared)?;
         assert!(processed.managed_aggregates.is_empty());

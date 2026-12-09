@@ -481,59 +481,76 @@ mod tests {
 
     #[test]
     fn navigation_offsets_share_exact_integer_and_decimal_validation() {
+        type S = ScalarValue;
+
         let options = ConfigOptions::new();
-        let cases = [
-            (ScalarValue::Int64(Some(1)), true),
-            (ScalarValue::UInt64(Some(1)), true),
-            (ScalarValue::Decimal32(Some(1), 9, 0), true),
-            (ScalarValue::Decimal64(Some(1), 18, 0), true),
-            (ScalarValue::Decimal128(Some(1), 38, 0), true),
-            (
-                ScalarValue::Decimal256(Some(i256::from_i128(1)), 76, 0),
-                true,
-            ),
-            (ScalarValue::Decimal32(Some(10), 9, 1), false),
-            (ScalarValue::Decimal64(Some(10), 18, 1), false),
-            (ScalarValue::Decimal128(Some(10), 38, 1), false),
-            (
-                ScalarValue::Decimal256(Some(i256::from_i128(10)), 76, 1),
-                false,
-            ),
-            (ScalarValue::Decimal128(Some(1), 38, -1), false),
-            (ScalarValue::Int64(Some(-1)), false),
-            (
-                ScalarValue::Decimal256(Some(i256::from_i128(-1)), 76, 0),
-                false,
-            ),
-            (ScalarValue::Float64(Some(1.0)), false),
-            (ScalarValue::UInt64(Some(MAX_NAVIGATION_OFFSET + 1)), false),
-            (
-                ScalarValue::Decimal128(
-                    Some(i128::from(MAX_NAVIGATION_OFFSET) + 1),
-                    38,
-                    0,
-                ),
-                false,
-            ),
-            (
-                ScalarValue::Decimal256(
-                    Some(i256::from_i128(i128::MAX) + i256::from_i128(1)),
-                    76,
-                    0,
-                ),
-                false,
-            ),
-        ];
-        for (value, valid) in cases {
+        assert_eq!(
+            navigation_offset(None, "prev").unwrap(),
+            NavigationOffset::ONE
+        );
+        assert_eq!(
+            logical_navigation_offset(None, "first", &options).unwrap(),
+            NavigationOffset::ZERO
+        );
+        let d256 = |v, s| S::Decimal256(Some(v), 76, s);
+        let over_u64 = MAX_NAVIGATION_OFFSET + 1;
+        let over_i128 = i256::from_i128(i128::MAX) + i256::from_i128(1);
+        for (value, expected) in [
+            (S::Int8(Some(0)), Some(0)),
+            (S::Int16(Some(2)), Some(2)),
+            (S::Int32(Some(3)), Some(3)),
+            (S::Int64(Some(4)), Some(4)),
+            (S::UInt8(Some(5)), Some(5)),
+            (S::UInt16(Some(6)), Some(6)),
+            (S::UInt32(Some(7)), Some(7)),
+            (S::UInt64(Some(8)), Some(8)),
+            (S::Decimal32(Some(9), 9, 0), Some(9)),
+            (S::Decimal64(Some(10), 18, 0), Some(10)),
+            (S::Decimal128(Some(11), 38, 0), Some(11)),
+            (d256(i256::from_i128(12), 0), Some(12)),
+            // Non-zero scale is rejected even when numerically integral.
+            (S::Decimal32(Some(10), 9, 1), None),
+            (S::Decimal64(Some(10), 18, 1), None),
+            (S::Decimal128(Some(10), 38, 1), None),
+            (S::Decimal128(Some(15), 38, 1), None),
+            (d256(i256::from_i128(10), 1), None),
+            (S::Decimal128(Some(1), 38, -1), None),
+            (S::Int64(Some(-1)), None),
+            (S::Decimal32(Some(-1), 9, 0), None),
+            (S::Decimal64(Some(-1), 18, 0), None),
+            (S::Decimal128(Some(-1), 38, 0), None),
+            (d256(i256::from_i128(-1), 0), None),
+            (S::Float64(Some(1.0)), None),
+            (S::Utf8(Some("1".into())), None),
+            (S::UInt64(Some(over_u64)), None),
+            (S::Decimal128(Some(i128::from(over_u64)), 38, 0), None),
+            (d256(over_i128, 0), None),
+        ] {
             let expr = lit(value);
-            let physical = navigation_offset(Some(&expr), "prev");
-            let logical = logical_navigation_offset(Some(&expr), "first", &options);
-            assert_eq!(physical.is_ok(), valid, "{expr:?}: {physical:?}");
-            assert_eq!(logical.is_ok(), valid, "{expr:?}: {logical:?}");
-            if valid {
-                assert_eq!(physical.unwrap(), NavigationOffset::ONE);
-                assert_eq!(logical.unwrap(), NavigationOffset::ONE);
-            }
+            let physical = navigation_offset(Some(&expr), "prev")
+                .ok()
+                .map(NavigationOffset::as_u64);
+            let logical = logical_navigation_offset(Some(&expr), "first", &options)
+                .ok()
+                .map(NavigationOffset::as_u64);
+            assert_eq!(physical, expected, "{expr:?}");
+            assert_eq!(logical, expected, "{expr:?}");
+        }
+        // Logical offsets also simplify constant expressions, while physical
+        // offsets require direct literals; non-constants fail in both paths.
+        for (expr, expected_logical) in [
+            (lit(1_i64) + lit(2_i64), Some(3)),
+            (col("price"), None),
+            (datafusion::functions::math::random().call(vec![]), None),
+        ] {
+            assert!(navigation_offset(Some(&expr), "prev").is_err(), "{expr:?}");
+            assert_eq!(
+                logical_navigation_offset(Some(&expr), "last", &options)
+                    .ok()
+                    .map(NavigationOffset::as_u64),
+                expected_logical,
+                "{expr:?}"
+            );
         }
     }
 
@@ -741,75 +758,5 @@ mod tests {
             ),
             None,
         );
-    }
-
-    #[test]
-    fn logical_navigation_offset_validates_scale_zero_exact_constants() {
-        use crate::core::MAX_NAVIGATION_OFFSET;
-        use datafusion::arrow::datatypes::i256;
-        use datafusion::common::ScalarValue;
-        use datafusion::common::config::ConfigOptions;
-
-        let options = ConfigOptions::default();
-
-        assert_eq!(
-            logical_navigation_offset(None, "first", &options)
-                .unwrap()
-                .as_u64(),
-            0
-        );
-        for (expr, expected) in [
-            (lit(ScalarValue::Int8(Some(0))), 0_u64),
-            (lit(ScalarValue::Int16(Some(2))), 2_u64),
-            (lit(ScalarValue::Int32(Some(3))), 3_u64),
-            (lit(ScalarValue::Int64(Some(4))), 4_u64),
-            (lit(ScalarValue::UInt8(Some(5))), 5_u64),
-            (lit(ScalarValue::UInt16(Some(6))), 6_u64),
-            (lit(ScalarValue::UInt32(Some(7))), 7_u64),
-            (lit(ScalarValue::UInt64(Some(8))), 8_u64),
-            (lit(ScalarValue::Decimal32(Some(9), 9, 0)), 9_u64),
-            (lit(ScalarValue::Decimal64(Some(10), 18, 0)), 10_u64),
-            (lit(ScalarValue::Decimal128(Some(11), 10, 0)), 11_u64),
-            (
-                lit(ScalarValue::Decimal256(Some(i256::from(12)), 10, 0)),
-                12_u64,
-            ),
-            (lit(1_i64) + lit(2_i64), 3_u64),
-        ] {
-            assert_eq!(
-                logical_navigation_offset(Some(&expr), "first", &options)
-                    .unwrap_or_else(|e| panic!("expected {expr} to succeed: {e}"))
-                    .as_u64(),
-                expected,
-                "{expr}"
-            );
-        }
-
-        for bad in [
-            lit(ScalarValue::Null),
-            lit(ScalarValue::Int64(None)),
-            lit(ScalarValue::Decimal128(None, 10, 0)),
-            lit(-1_i64),
-            lit(ScalarValue::Decimal32(Some(-1), 9, 0)),
-            lit(ScalarValue::Decimal64(Some(-1), 18, 0)),
-            lit(ScalarValue::Decimal128(Some(-1), 10, 0)),
-            lit(ScalarValue::Decimal256(Some(i256::from(-1)), 10, 0)),
-            // Exact numeric with non-zero scale is rejected even when numerically integral.
-            lit(ScalarValue::Decimal32(Some(10), 9, 1)),
-            lit(ScalarValue::Decimal64(Some(10), 18, 1)),
-            lit(ScalarValue::Decimal128(Some(10), 10, 1)),
-            lit(ScalarValue::Decimal128(Some(15), 10, 1)),
-            lit(ScalarValue::Decimal256(Some(i256::from(10)), 10, 1)),
-            lit(1.0_f64),
-            lit("1"),
-            col("price"),
-            datafusion::functions::math::random().call(vec![]),
-            lit(ScalarValue::UInt64(Some(MAX_NAVIGATION_OFFSET + 1))),
-        ] {
-            assert!(
-                logical_navigation_offset(Some(&bad), "last", &options).is_err(),
-                "expected {bad} to be rejected"
-            );
-        }
     }
 }

@@ -1282,15 +1282,119 @@ mod logical_node_udf_core_tests {
 #[cfg(test)]
 mod grouped_output_tests {
     use super::*;
-    use crate::core::{AfterMatchSkip, MatchSummaryField, Pattern, Symbol};
+    use crate::core::{AfterMatchSkip, NavigationOffsets, Pattern, Symbol};
+    use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
     use crate::planning::expressions::test_support::prepare_symbol_fields;
-    use crate::planning::logical::{
-        LogicalMatchProgramInput, LogicalSelectedMatchSummary, LogicalSymbolInput,
-    };
+    use crate::planning::logical::{LogicalSelectedMatchSummary, is_matched_expr};
     use crate::planning::symbol_relationships::SymbolRelationships;
+    use datafusion::common::ScalarValue;
     use datafusion::functions_aggregate::sum::sum;
-    use datafusion::logical_expr::{LogicalPlanBuilder, lit};
-    use std::collections::HashSet;
+    use datafusion::logical_expr::expr::AggregateFunction;
+    use datafusion::logical_expr::{Aggregate, AggregateUDF, LogicalPlanBuilder};
+
+    fn single_summary_node(
+        input: LogicalPlan,
+        partition_by: Vec<Expr>,
+        visible: MatchRecognizeOutputSpec,
+        input_spec: MatchRecognizeOutputSpec,
+        aggregate: AggregateFunction,
+    ) -> Result<MatchRecognize> {
+        let private = input_spec.build_df_schema(input.schema())?;
+        let (_, field) =
+            Expr::AggregateFunction(aggregate.clone()).to_field(private.as_ref())?;
+        MatchRecognize::try_new(
+            input,
+            LogicalMatchProgramInput {
+                partition_by,
+                order_by: vec![],
+                after_skip: AfterMatchSkip::PastLastRow,
+                pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
+                symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
+                match_aware: None,
+                output: LogicalMatchOutput::selected_summaries(
+                    visible,
+                    input_spec,
+                    vec![LogicalSelectedMatchSummary::new(
+                        MatchSummaryField::new(0, field),
+                        aggregate,
+                    )],
+                ),
+                symbol_relationships: SymbolRelationships::default(),
+            },
+        )
+    }
+
+    fn shift_summary_fixture(
+        func: Arc<AggregateUDF>,
+        col_name: &str,
+        nav: (usize, usize),
+    ) -> Result<(
+        LogicalPlan,
+        MatchRecognizeOutputSpec,
+        AggregateFunction,
+        MatchRecognize,
+    )> {
+        let input = prepare_symbol_fields(
+            LogicalPlanBuilder::empty(false)
+                .project([
+                    lit(ScalarValue::Null).alias("null_col"),
+                    lit(10_i64).alias("int_col"),
+                ])?
+                .alias("t")?
+                .build()?,
+            ["A".to_string()],
+        )?;
+        let nav = NavigationOffsets::try_from_raw(nav.0, nav.1)
+            .expect("valid navigation offsets");
+        let input_spec = MatchRecognizeOutputSpec::new(
+            vec![0, 1],
+            vec![
+                MatchMetadataColumn::Classifier,
+                MatchMetadataColumn::MatchSequenceNumber,
+            ],
+            vec![],
+        )
+        .with_navigation_offsets(nav);
+        let visible = MatchRecognizeOutputSpec::new(vec![], vec![], vec![])
+            .with_navigation_offsets(nav);
+        let aggregate = AggregateFunction::new_udf(
+            func,
+            vec![
+                col(col_name),
+                lit(1_u64),
+                lit(42_i64),
+                is_matched_expr(),
+                is_matched_expr(),
+            ],
+            false,
+            None,
+            vec![sequence_sort_expr()],
+            None,
+        );
+        let node = single_summary_node(
+            input.clone(),
+            vec![],
+            visible,
+            input_spec.clone(),
+            aggregate.clone(),
+        )?;
+        Ok((input, input_spec, aggregate, node))
+    }
+
+    fn expect_grouped_aggregate(
+        node: &MatchRecognize,
+        message: &str,
+    ) -> Result<Aggregate> {
+        let grouped = node.grouped_output_plan()?.expect(message);
+        assert_eq!(grouped.schema(), node.schema());
+        let LogicalPlan::Projection(projection) = grouped else {
+            panic!("expected outer projection, got {grouped:?}");
+        };
+        let LogicalPlan::Aggregate(aggregate) = projection.input.as_ref() else {
+            panic!("expected grouped aggregate, got {:?}", projection.input);
+        };
+        Ok(aggregate.clone())
+    }
 
     #[test]
     fn grouped_output_qualifies_summary_columns_when_widening_row_schema() -> Result<()> {
@@ -1306,42 +1410,20 @@ mod grouped_output_tests {
             LogicalPlanBuilder::from(left).cross_join(right)?.build()?,
             ["A".to_string()],
         )?;
-        let input_spec = MatchRecognizeOutputSpec::new(vec![0], vec![], vec![]);
-        let visible_spec = MatchRecognizeOutputSpec::new(vec![1], vec![], vec![]);
-        let private = input_spec.build_df_schema(input.schema())?;
         let Expr::AggregateFunction(aggregate) = sum(col("v")) else {
             unreachable!()
         };
-        let (_, field) =
-            Expr::AggregateFunction(aggregate.clone()).to_field(private.as_ref())?;
-        let program = LogicalMatchProgramInput {
-            partition_by: vec![col("right.v")],
-            order_by: vec![],
-            after_skip: AfterMatchSkip::PastLastRow,
-            pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-            symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
-            match_aware: None,
-            output: LogicalMatchOutput::selected_summaries(
-                visible_spec,
-                input_spec,
-                vec![LogicalSelectedMatchSummary::new(
-                    MatchSummaryField::new(0, field),
-                    aggregate,
-                )],
-            ),
-            symbol_relationships: SymbolRelationships::default(),
-        };
-        let node = MatchRecognize::try_new(input, program)?;
-        let grouped = node
-            .grouped_output_plan()?
-            .expect("plain sum requires DataFusion grouped output");
-        assert_eq!(grouped.schema(), node.schema());
-        let LogicalPlan::Projection(projection) = &grouped else {
-            panic!("expected outer projection, got {grouped:?}");
-        };
-        let LogicalPlan::Aggregate(aggregate) = projection.input.as_ref() else {
-            panic!("expected grouped aggregate, got {:?}", projection.input);
-        };
+        let node = single_summary_node(
+            input,
+            vec![col("right.v")],
+            MatchRecognizeOutputSpec::new(vec![1], vec![], vec![]),
+            MatchRecognizeOutputSpec::new(vec![0], vec![], vec![]),
+            aggregate,
+        )?;
+        let aggregate = expect_grouped_aggregate(
+            &node,
+            "plain sum requires DataFusion grouped output",
+        )?;
         let summary_expr = aggregate
             .aggr_expr
             .last()
@@ -1360,47 +1442,25 @@ mod grouped_output_tests {
                 .build()?,
             ["A".to_string()],
         )?;
-        let input_spec = MatchRecognizeOutputSpec::new(vec![1], vec![], vec![]);
-        let visible_spec = MatchRecognizeOutputSpec::new(vec![0], vec![], vec![]);
-        let private = input_spec.build_df_schema(input.schema())?;
         let Expr::AggregateFunction(aggregate) = sum(col("t.value")) else {
             unreachable!()
         };
-        let (_, field) =
-            Expr::AggregateFunction(aggregate.clone()).to_field(private.as_ref())?;
-        let program = LogicalMatchProgramInput {
-            partition_by: vec![
+        let node = single_summary_node(
+            input,
+            vec![
                 col("t.p"),
                 col("p"),
                 col("t.p") + lit(1_i64),
                 col("p") + lit(1_i64),
             ],
-            order_by: vec![],
-            after_skip: AfterMatchSkip::PastLastRow,
-            pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-            symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
-            match_aware: None,
-            output: LogicalMatchOutput::selected_summaries(
-                visible_spec,
-                input_spec,
-                vec![LogicalSelectedMatchSummary::new(
-                    MatchSummaryField::new(0, field),
-                    aggregate,
-                )],
-            ),
-            symbol_relationships: SymbolRelationships::default(),
-        };
-        let node = MatchRecognize::try_new(input, program)?;
-        let grouped = node
-            .grouped_output_plan()?
-            .expect("plain sum requires DataFusion grouped output");
-        assert_eq!(grouped.schema(), node.schema());
-        let LogicalPlan::Projection(projection) = &grouped else {
-            panic!("expected outer projection, got {grouped:?}");
-        };
-        let LogicalPlan::Aggregate(aggregate) = projection.input.as_ref() else {
-            panic!("expected grouped aggregate, got {:?}", projection.input);
-        };
+            MatchRecognizeOutputSpec::new(vec![0], vec![], vec![]),
+            MatchRecognizeOutputSpec::new(vec![1], vec![], vec![]),
+            aggregate,
+        )?;
+        let aggregate = expect_grouped_aggregate(
+            &node,
+            "plain sum requires DataFusion grouped output",
+        )?;
         assert_eq!(aggregate.group_expr.len(), 3);
         Ok(())
     }
@@ -1408,125 +1468,22 @@ mod grouped_output_tests {
     #[test]
     fn grouped_output_expands_uncoerced_null_shift_summary_with_non_null_default()
     -> Result<()> {
-        use crate::core::NavigationOffsets;
-        use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
-        use crate::planning::logical::is_matched_expr;
-        use datafusion::common::ScalarValue;
-        use datafusion::logical_expr::expr::AggregateFunction;
-
-        let input = prepare_symbol_fields(
-            LogicalPlanBuilder::empty(false)
-                .project([
-                    lit(ScalarValue::Null).alias("null_col"),
-                    lit(10_i64).alias("int_col"),
-                ])?
-                .alias("t")?
-                .build()?,
-            ["A".to_string()],
-        )?;
-        let nav =
-            NavigationOffsets::try_from_raw(1, 1).expect("valid navigation offsets");
-        let input_spec = MatchRecognizeOutputSpec::new(
-            vec![0, 1],
-            vec![
-                MatchMetadataColumn::Classifier,
-                MatchMetadataColumn::MatchSequenceNumber,
-            ],
-            vec![],
-        )
-        .with_navigation_offsets(nav);
-        let visible_spec = MatchRecognizeOutputSpec::new(vec![], vec![], vec![])
-            .with_navigation_offsets(nav);
-        let private = input_spec.build_df_schema(input.schema())?;
-
         for func in [mr_prev_udaf(), mr_next_udaf()] {
             // Uncoerced DataType::Null column with non-null Int64 default:
             // NavigationAgg infers Int64, so direct edge gathering cannot read
             // the Null input column and grouped_output_plan must expand.
-            let uncoerced = AggregateFunction::new_udf(
-                Arc::clone(&func),
-                vec![
-                    col("t.null_col"),
-                    lit(1_u64),
-                    lit(42_i64),
-                    is_matched_expr(),
-                    is_matched_expr(),
-                ],
-                false,
-                None,
-                vec![sequence_sort_expr()],
-                None,
-            );
-            let (_, inferred) =
-                Expr::AggregateFunction(uncoerced.clone()).to_field(private.as_ref())?;
-            assert_eq!(inferred.data_type(), &DataType::Int64);
-            let summary = LogicalSelectedMatchSummary::new(
-                MatchSummaryField::new(0, inferred),
-                uncoerced,
-            );
+            let (_, _, _, node) =
+                shift_summary_fixture(Arc::clone(&func), "t.null_col", (1, 1))?;
+            let summary = &node.program().selected_match_summaries()[0];
+            assert_eq!(summary.field().arrow_field().data_type(), &DataType::Int64);
             assert!(summary.selected_path_summary().is_some());
-            let program = LogicalMatchProgramInput {
-                partition_by: vec![],
-                order_by: vec![],
-                after_skip: AfterMatchSkip::PastLastRow,
-                pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-                symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
-                match_aware: None,
-                output: LogicalMatchOutput::selected_summaries(
-                    visible_spec.clone(),
-                    input_spec.clone(),
-                    vec![summary],
-                ),
-                symbol_relationships: SymbolRelationships::default(),
-            };
-            let node = MatchRecognize::try_new(input.clone(), program)?;
-            let grouped = node.grouped_output_plan()?.expect(
+            expect_grouped_aggregate(
+                &node,
                 "uncoerced Null column with Int64 default must expand to grouped output",
-            );
-            assert_eq!(grouped.schema(), node.schema());
-            let LogicalPlan::Projection(projection) = &grouped else {
-                panic!("expected outer projection, got {grouped:?}");
-            };
-            assert!(matches!(
-                projection.input.as_ref(),
-                LogicalPlan::Aggregate(_)
-            ));
+            )?;
 
             // Matching Int64 column with Int64 default remains on the direct path.
-            let compatible = AggregateFunction::new_udf(
-                func,
-                vec![
-                    col("t.int_col"),
-                    lit(1_u64),
-                    lit(42_i64),
-                    is_matched_expr(),
-                    is_matched_expr(),
-                ],
-                false,
-                None,
-                vec![sequence_sort_expr()],
-                None,
-            );
-            let (_, field) =
-                Expr::AggregateFunction(compatible.clone()).to_field(private.as_ref())?;
-            let program = LogicalMatchProgramInput {
-                partition_by: vec![],
-                order_by: vec![],
-                after_skip: AfterMatchSkip::PastLastRow,
-                pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-                symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
-                match_aware: None,
-                output: LogicalMatchOutput::selected_summaries(
-                    visible_spec.clone(),
-                    input_spec.clone(),
-                    vec![LogicalSelectedMatchSummary::new(
-                        MatchSummaryField::new(0, field),
-                        compatible,
-                    )],
-                ),
-                symbol_relationships: SymbolRelationships::default(),
-            };
-            let node = MatchRecognize::try_new(input.clone(), program)?;
+            let (_, _, _, node) = shift_summary_fixture(func, "t.int_col", (1, 1))?;
             assert!(
                 node.grouped_output_plan()?.is_none(),
                 "matching Int64 shift summary should stay on the direct path"
@@ -1537,70 +1494,12 @@ mod grouped_output_tests {
 
     #[test]
     fn qualifies_for_direct_checks_edge_field_metadata_and_nullability() -> Result<()> {
-        use crate::core::NavigationOffsets;
-        use crate::functions::udaf::mr_prev_udaf;
-        use crate::planning::logical::is_matched_expr;
         use datafusion::arrow::datatypes::Field;
-        use datafusion::logical_expr::expr::AggregateFunction;
         use std::collections::HashMap;
 
-        let input = prepare_symbol_fields(
-            LogicalPlanBuilder::empty(false)
-                .project([lit(10_i64).alias("int_col")])?
-                .alias("t")?
-                .build()?,
-            ["A".to_string()],
-        )?;
-        let nav =
-            NavigationOffsets::try_from_raw(1, 0).expect("valid navigation offsets");
-        let input_spec = MatchRecognizeOutputSpec::new(
-            vec![0],
-            vec![
-                MatchMetadataColumn::Classifier,
-                MatchMetadataColumn::MatchSequenceNumber,
-            ],
-            vec![],
-        )
-        .with_navigation_offsets(nav);
-        let visible_spec = MatchRecognizeOutputSpec::new(vec![], vec![], vec![])
-            .with_navigation_offsets(nav);
+        let (input, input_spec, aggregate, node) =
+            shift_summary_fixture(mr_prev_udaf(), "t.int_col", (1, 0))?;
         let private = input_spec.build_df_schema(input.schema())?;
-        let aggregate = AggregateFunction::new_udf(
-            mr_prev_udaf(),
-            vec![
-                col("t.int_col"),
-                lit(1_u64),
-                lit(42_i64),
-                is_matched_expr(),
-                is_matched_expr(),
-            ],
-            false,
-            None,
-            vec![sequence_sort_expr()],
-            None,
-        );
-        let (_, inferred) =
-            Expr::AggregateFunction(aggregate.clone()).to_field(private.as_ref())?;
-        let node = MatchRecognize::try_new(
-            input.clone(),
-            LogicalMatchProgramInput {
-                partition_by: vec![],
-                order_by: vec![],
-                after_skip: AfterMatchSkip::PastLastRow,
-                pattern: Pattern::Symbol(Symbol::Named("A".to_string())),
-                symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
-                match_aware: None,
-                output: LogicalMatchOutput::selected_summaries(
-                    visible_spec,
-                    input_spec.clone(),
-                    vec![LogicalSelectedMatchSummary::new(
-                        MatchSummaryField::new(0, inferred),
-                        aggregate.clone(),
-                    )],
-                ),
-                symbol_relationships: SymbolRelationships::default(),
-            },
-        )?;
 
         let mismatched_metadata = LogicalSelectedMatchSummary::new(
             MatchSummaryField::new(

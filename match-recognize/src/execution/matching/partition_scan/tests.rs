@@ -19,6 +19,7 @@ use crate::core::{
     EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeOutputSpec, NormalizedPattern,
     Pattern, RepetitionQuantifier, RowsPerMatch, Symbol, SymbolId,
 };
+use crate::execution::common::memory::new_unbounded_state_memory;
 use crate::execution::identity::{
     CollectionHeadGeneration, ExecutionPartitionId, MatchPartitionId,
 };
@@ -29,10 +30,13 @@ use crate::execution::matching::{
     ExecutableOutputPlan, PartitionKey, PartitionKeyRows, owned_partition_key,
     shared_empty_partition_key,
 };
-use crate::execution::storage::buffer::{HeadPartitions, PartitionedBuffer};
+use crate::execution::storage::buffer::{
+    HeadPartitions, PartitionedBuffer, PhysicalHeadEnd,
+};
 use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, UInt32Array};
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 use std::ops::Range;
@@ -67,6 +71,26 @@ fn create_test_matcher(
 }
 
 impl PartitionScan {
+    fn try_new_for_test(
+        resolved_output: Arc<ExecutableOutputPlan>,
+        flush_threshold: usize,
+        yield_budget: usize,
+        automaton: Arc<CompiledAutomaton>,
+        base_match_number: u64,
+    ) -> Result<Self> {
+        Self::try_new(
+            resolved_output,
+            flush_threshold,
+            crate::config::YieldPolicy::from_test_budget(yield_budget),
+            automaton,
+            base_match_number,
+            false,
+            None,
+            ExecutionPartitionId::new(0),
+            new_unbounded_state_memory(),
+        )
+    }
+
     fn prepare_partitions(
         &mut self,
         metadata_reservation: &MemoryReservation,
@@ -106,6 +130,93 @@ impl PartitionScan {
             self.yield_policy,
         )? {}
         self.finish_preparation(preparation)
+    }
+
+    fn bind_test_head<'a>(
+        &'a mut self,
+        ranges: &[Range<usize>],
+        partition_columns: &[ArrayRef],
+        end: PhysicalHeadEnd,
+        collection: &'a BatchCollection,
+        matcher: &PatternMatcher,
+    ) -> Result<BoundHead<'a>> {
+        let memory = new_unbounded_state_memory();
+        let partitions = self.prepare_partitions(
+            &memory,
+            ranges,
+            partition_columns,
+            end,
+            collection,
+            matcher,
+        )?;
+        Ok(BoundHead::for_test(self, partitions, collection, false))
+    }
+}
+
+fn stateful_metrics() -> PatternMetrics {
+    PatternMetrics::new_stateful(
+        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+        0,
+    )
+}
+
+impl<'a> BoundHead<'a> {
+    fn for_test(
+        scan: &'a mut PartitionScan,
+        partitions: PreparedPartitions,
+        collection: &'a BatchCollection,
+        stop_on_output: bool,
+    ) -> Self {
+        Self {
+            stop_on_output,
+            scan,
+            partitions,
+            collection,
+            origin: 0,
+        }
+    }
+
+    fn step(
+        &mut self,
+        matcher: &mut PatternMatcher,
+        metrics: &PatternMetrics,
+        pending: &mut PendingOutput,
+    ) -> Result<ComputeStep> {
+        self.advance(ComputeRuntime {
+            pattern_matcher: matcher,
+            history_buffer: None,
+            metrics,
+            pending_output: pending,
+        })
+    }
+
+    fn drive(
+        &mut self,
+        matcher: &mut PatternMatcher,
+        metrics: &PatternMetrics,
+        pending: &mut PendingOutput,
+        max_steps: usize,
+        mut on_step: impl FnMut(&Self, &mut PendingOutput, ComputeStep),
+    ) -> Result<usize> {
+        for yields in 0..max_steps {
+            let step = self.step(matcher, metrics, pending)?;
+            let complete = step == ComputeStep::Complete;
+            on_step(self, pending, step);
+            if complete {
+                return Ok(yields);
+            }
+        }
+        internal_err!("BoundHead did not complete within {max_steps} steps")
+    }
+
+    fn finish(
+        &mut self,
+        matcher: &mut PatternMatcher,
+        metrics: &PatternMetrics,
+        pending: &mut PendingOutput,
+        max_steps: usize,
+    ) -> Result<usize> {
+        self.drive(matcher, metrics, pending, max_steps, |_, _, _| {})
     }
 }
 
@@ -162,7 +273,7 @@ fn discover_partitions(
     rows: usize,
     end: PhysicalHeadEnd,
 ) -> Result<Vec<PartitionDescriptor>> {
-    let memory = crate::execution::common::memory::new_unbounded_state_memory();
+    let memory = new_unbounded_state_memory();
     let collection = preparation_collection(rows);
     let matcher = create_test_matcher(collection.schema(), create_test_pattern());
     let prepared = context.prepare_partitions(
@@ -233,7 +344,7 @@ fn create_test_context() -> PartitionScan {
     let resolved_output =
         resolve_test_output(&schema, compiled.as_ref(), RowsPerMatch::OneRow);
 
-    PartitionScan::try_new_for_test(schema, resolved_output, 1000, 100, compiled, 1)
+    PartitionScan::try_new_for_test(resolved_output, 1000, 100, compiled, 1)
         .expect("test context should build")
 }
 
@@ -329,53 +440,25 @@ fn yielded_runtime_compilation_resumes_through_scheduler_before_binding() -> Res
         RowsPerMatch::OneRow,
         compiled.as_ref(),
     )?;
-    let mut context = PartitionScan::try_new_for_test(
-        Arc::clone(&schema),
-        output,
-        128,
-        1,
-        Arc::clone(&compiled),
-        1,
-    )?;
+    let mut context =
+        PartitionScan::try_new_for_test(output, 128, 1, Arc::clone(&compiled), 1)?;
     let mut matcher = create_test_matcher_with_rows(
         &schema,
         pattern,
         Arc::clone(&compiled),
         RowsPerMatch::OneRow,
     );
-    let memory = crate::execution::common::memory::new_unbounded_state_memory();
-    let partitions = context.prepare_partitions(
-        &memory,
+    let metrics = stateful_metrics();
+    let mut pending_output = PendingOutput::default();
+    let mut bound = context.bind_test_head(
         std::slice::from_ref(&(0..1)),
         &[],
         PhysicalHeadEnd::InputEnd,
         &collection,
         &matcher,
     )?;
-    let metrics = PatternMetrics::new_stateful(
-        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
-        0,
-    );
-    let mut pending_output = PendingOutput::default();
-    let mut bound = BoundHead {
-        stop_on_output: false,
-        scan: &mut context,
-        partitions,
-        collection: &collection,
-        origin: 0,
-    };
-    let drive = |bound: &mut BoundHead<'_>,
-                 matcher: &mut PatternMatcher,
-                 pending_output: &mut PendingOutput| {
-        bound.advance(ComputeRuntime {
-            pattern_matcher: matcher,
-            history_buffer: None,
-            metrics: &metrics,
-            pending_output,
-        })
-    };
     assert_eq!(
-        drive(&mut bound, &mut matcher, &mut pending_output)?,
+        bound.step(&mut matcher, &metrics, &mut pending_output)?,
         ComputeStep::Yield
     );
     let scan = bound
@@ -409,27 +492,23 @@ fn yielded_runtime_compilation_resumes_through_scheduler_before_binding() -> Res
     assert_eq!(pending.partition.partition_end_row, 1);
     assert!(pending_output.is_empty());
 
-    let mut completed = false;
-    for _ in 0..256 {
-        let progress = drive(&mut bound, &mut matcher, &mut pending_output)?;
-        if progress == ComputeStep::Complete {
-            completed = true;
-            break;
-        }
-        assert_eq!(progress, ComputeStep::Yield);
-        if let Some(scan) = bound.scan.scratch.as_ref()
-            && scan.collection.is_preparing()
-        {
-            assert_eq!(scan.collection.bound_partition_id(), Some(partition_id));
-            assert!(scan.active_variant.is_none());
-            assert!(scan.collection.provider_backing().is_none());
-        }
-    }
+    bound.drive(
+        &mut matcher,
+        &metrics,
+        &mut pending_output,
+        256,
+        |bound, _, progress| {
+            if progress == ComputeStep::Yield
+                && let Some(scan) = bound.scan.scratch.as_ref()
+                && scan.collection.is_preparing()
+            {
+                assert_eq!(scan.collection.bound_partition_id(), Some(partition_id));
+                assert!(scan.active_variant.is_none());
+                assert!(scan.collection.provider_backing().is_none());
+            }
+        },
+    )?;
     drop(bound);
-    assert!(
-        completed,
-        "runtime compilation and its one-row match must complete"
-    );
     assert_eq!(
         context.next_partition_id, issued_after_yield,
         "compiler resumes must not issue another collection continuation"
@@ -461,7 +540,7 @@ fn yielded_runtime_compilation_resumes_through_scheduler_before_binding() -> Res
 #[test]
 fn collection_head_generation_exhaustion_is_atomic() {
     let mut context = create_test_context();
-    let memory = crate::execution::common::memory::new_unbounded_state_memory();
+    let memory = new_unbounded_state_memory();
     let before = scheduler_fact(&context);
     let collection = preparation_collection(0);
     let matcher = create_test_matcher(collection.schema(), create_test_pattern());
@@ -649,8 +728,7 @@ async fn replay_suspends_before_a_late_key_mismatch_and_closes_the_old_tail() ->
 
     let mut columns = vec![Arc::new(UInt32Array::from(vec![0])) as ArrayRef; 257];
     columns[256] = Arc::new(UInt32Array::from(vec![1]));
-    let memory =
-        crate::execution::common::memory::new_unbounded_state_memory().new_empty();
+    let memory = new_unbounded_state_memory().new_empty();
     let key_rows = test_case_key_rows(&columns, &memory)?;
     memory.try_grow(key_rows.capacity() * size_of::<PartitionKeyRows>())?;
     let mut governor = WorkGovernor::default();
@@ -840,7 +918,6 @@ fn final_flush_uses_owner_governor_atomically() -> Result<()> {
     let resolved_output =
         resolve_test_output(&schema, compiled.as_ref(), rows_per_match.clone());
     let mut context = PartitionScan::try_new_for_test(
-        Arc::clone(&schema),
         resolved_output,
         ROWS + 1,
         0,
@@ -863,34 +940,19 @@ fn final_flush_uses_owner_governor_atomically() -> Result<()> {
         .governor
         .bind_cancellation_policy(CancellationPolicy::try_from_configured(64, 0)?)?;
     context.scratch = Some(Box::new(owner));
-    let memory = crate::execution::common::memory::new_unbounded_state_memory();
-    let partitions = context.prepare_partitions(
-        &memory,
+    let metrics = stateful_metrics();
+    let mut pending_output = PendingOutput::default();
+    let mut bound = context.bind_test_head(
         &[],
         &[],
         PhysicalHeadEnd::InputEnd,
         &collection,
         &matcher,
     )?;
-    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-    let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
-    let mut pending_output = PendingOutput::default();
-    let mut bound = BoundHead {
-        stop_on_output: false,
-        scan: &mut context,
-        partitions,
-        collection: &collection,
-        origin: 0,
-    };
 
     for cancelled in [true, false, false] {
         abort.store(cancelled, std::sync::atomic::Ordering::Relaxed);
-        let result = bound.advance(ComputeRuntime {
-            pattern_matcher: &mut matcher,
-            history_buffer: None,
-            metrics: &metrics,
-            pending_output: &mut pending_output,
-        });
+        let result = bound.step(&mut matcher, &metrics, &mut pending_output);
         if cancelled {
             let error = result.unwrap_err();
             assert!(error.to_string().contains("cancelled"), "{error}");
@@ -967,7 +1029,6 @@ fn summary_batches_yield_without_repeating_matches() -> Result<()> {
     )?;
     for budget in [0, 1] {
         let mut context = PartitionScan::try_new_for_test(
-            Arc::clone(&schema),
             Arc::clone(&output),
             4,
             budget,
@@ -975,8 +1036,7 @@ fn summary_batches_yield_without_repeating_matches() -> Result<()> {
             1,
         )?;
         let mut matcher = create_test_matcher(&schema, Arc::clone(&compiled));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
-        let memory = MemoryConsumer::new("final-summary-flush").register(&pool);
+        let memory = new_unbounded_state_memory();
         let partitions = context.prepare_partitions(
             &memory,
             std::slice::from_ref(&(0..ROWS)),
@@ -996,53 +1056,40 @@ fn summary_batches_yield_without_repeating_matches() -> Result<()> {
         let original_other_cursor = other.cursor;
         assert_eq!(partitions.generation, other.generation);
         assert!(!Arc::ptr_eq(&partitions.bool_columns, &other.bool_columns));
-        let metrics_set =
-            datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-        let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
+        let metrics = stateful_metrics();
         let mut pending = PendingOutput::default();
         let backing = Arc::downgrade(&partitions.bool_columns);
-        let mut bound = BoundHead {
-            stop_on_output: true,
-            scan: &mut context,
-            partitions,
-            collection: &collection,
-            origin: 0,
-        };
         let mut yielded_batch = false;
         let mut checked_head = false;
-        let mut complete = false;
         let mut batches = Vec::new();
-        for _ in 0..1000 {
-            let progress = bound.advance(ComputeRuntime {
-                pattern_matcher: &mut matcher,
-                history_buffer: None,
-                metrics: &metrics,
-                pending_output: &mut pending,
-            })?;
-            yielded_batch |= progress == ComputeStep::Yield && !pending.is_empty();
-            while let Some(batch) = pending.pop_front() {
-                assert!(batch.num_rows() <= 4);
-                batches.push(batch);
-            }
-            if progress == ComputeStep::Complete {
-                complete = true;
-                break;
-            }
-            assert!(std::ptr::eq(bound.collection, &collection));
-            assert_eq!(bound.origin, 0);
-            assert!(Arc::ptr_eq(
-                &bound.partitions.bool_columns,
-                &backing.upgrade().unwrap()
-            ));
-            assert!(!Arc::ptr_eq(
-                &bound.partitions.bool_columns,
-                &other.bool_columns
-            ));
-            assert_eq!(other.cursor, original_other_cursor);
-            assert!(other.suspended_partition.is_none());
-            checked_head = true;
-        }
-        assert!(complete, "final flush must make progress");
+        BoundHead::for_test(&mut context, partitions, &collection, true).drive(
+            &mut matcher,
+            &metrics,
+            &mut pending,
+            1000,
+            |bound, pending, progress| {
+                yielded_batch |= progress == ComputeStep::Yield && !pending.is_empty();
+                while let Some(batch) = pending.pop_front() {
+                    assert!(batch.num_rows() <= 4);
+                    batches.push(batch);
+                }
+                if progress == ComputeStep::Yield {
+                    assert!(std::ptr::eq(bound.collection, &collection));
+                    assert_eq!(bound.origin, 0);
+                    assert!(Arc::ptr_eq(
+                        &bound.partitions.bool_columns,
+                        &backing.upgrade().unwrap()
+                    ));
+                    assert!(!Arc::ptr_eq(
+                        &bound.partitions.bool_columns,
+                        &other.bool_columns
+                    ));
+                    assert_eq!(other.cursor, original_other_cursor);
+                    assert!(other.suspended_partition.is_none());
+                    checked_head = true;
+                }
+            },
+        )?;
         if budget == 1 {
             assert!(
                 checked_head && yielded_batch,
@@ -1166,9 +1213,7 @@ struct PartitionActivationHarness {
 
 impl PartitionActivationHarness {
     fn new() -> Self {
-        Self::new_with_state_memory(
-            crate::execution::common::memory::new_unbounded_state_memory(),
-        )
+        Self::new_with_state_memory(new_unbounded_state_memory())
     }
 
     fn new_with_state_memory(state_memory: Arc<MemoryReservation>) -> Self {
@@ -1458,8 +1503,7 @@ fn post_partition_yield_publishes_committed_match_telemetry_once() -> Result<()>
     ctx.yield_policy = crate::config::YieldPolicy::from_test_budget(1);
     ctx.accumulator.set_matches_total_for_test(3);
 
-    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-    let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
+    let metrics = stateful_metrics();
 
     assert!(PartitionScan::take_post_partition_yield_if_due(
         ctx.scratch.as_deref_mut(),
@@ -1487,8 +1531,7 @@ fn short_partition_clock_probe_keeps_bounded_and_eager_checks() -> Result<()> {
     let compiled = create_test_pattern();
     ctx.scratch = Some(Box::new(scan_context(compiled.as_ref(), 1)));
     let policy = crate::config::YieldPolicy::Deadline(std::time::Instant::now());
-    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-    let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
+    let metrics = stateful_metrics();
 
     for (work, sample_clock, should_yield) in [
         (1, true, false),
@@ -1655,7 +1698,6 @@ fn run_direct_driver_case(case: DirectDriverCase) -> Result<DirectDriverRun> {
     let output = direct_count_first_id_output(schema.as_ref(), compiled.as_ref(), None)?;
 
     let mut context = PartitionScan::try_new_for_test(
-        Arc::clone(&schema),
         Arc::clone(&output),
         case.flush_threshold,
         case.budget,
@@ -1667,8 +1709,7 @@ fn run_direct_driver_case(case: DirectDriverCase) -> Result<DirectDriverRun> {
         context.accumulator.can_append_direct_winner(),
         "test output spec must admit ClosedDirectDriver"
     );
-    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-    let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
+    let metrics = stateful_metrics();
     let programs = test_symbol_programs_with_vm_for_automaton(
         &compiled,
         &[],
@@ -1705,44 +1746,16 @@ fn run_direct_driver_case(case: DirectDriverCase) -> Result<DirectDriverRun> {
             variant.lane_scan_program().is_some(),
         );
     }
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
-    let memory = MemoryConsumer::new("closed-direct-driver").register(&pool);
-    let partitions = context.prepare_partitions(
-        &memory,
-        &case.ranges,
-        std::slice::from_ref(&part_col),
-        case.end,
-        &collection,
-        &matcher,
-    )?;
     let mut pending = PendingOutput::default();
-    let mut bound = BoundHead {
-        stop_on_output: false,
-        scan: &mut context,
-        partitions,
-        collection: &collection,
-        origin: 0,
-    };
-    let mut complete = false;
-    let mut yields = 0usize;
-    for _ in 0..1000 {
-        if bound.advance(ComputeRuntime {
-            pattern_matcher: &mut matcher,
-            history_buffer: None,
-            metrics: &metrics,
-            pending_output: &mut pending,
-        })? == ComputeStep::Complete
-        {
-            complete = true;
-            break;
-        }
-        yields += 1;
-    }
-    assert!(
-        complete,
-        "closed direct driver must complete without livelock for budget={}",
-        case.budget
-    );
+    let yields = context
+        .bind_test_head(
+            &case.ranges,
+            std::slice::from_ref(&part_col),
+            case.end,
+            &collection,
+            &matcher,
+        )?
+        .finish(&mut matcher, &metrics, &mut pending, 1000)?;
 
     let (batch_row_counts, counts, first_ids) =
         drain_direct_count_first_id_output(&mut pending);
@@ -1913,39 +1926,20 @@ fn closed_suffix_reuse_does_not_cross_partitions_on_start_skip_yield() -> Result
             .suffix_reuse
             .is_some()
     );
-    let collection = BatchCollection::try_new(vec![batch], Arc::clone(&schema))?;
-    let mut context =
-        PartitionScan::try_new_for_test(schema, output, 1024, 256, compiled, 1)?;
+    let collection = BatchCollection::try_new(vec![batch], schema)?;
+    let mut context = PartitionScan::try_new_for_test(output, 1024, 256, compiled, 1)?;
     context.has_partition_by = true;
-    let metrics = PatternMetrics::new_stateful(
-        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
-        0,
-    );
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
-    let memory = MemoryConsumer::new("closed-suffix-boundary").register(&pool);
-    let partitions = context.prepare_partitions(
-        &memory,
+    let metrics = stateful_metrics();
+    let mut pending = PendingOutput::default();
+    let mut bound = context.bind_test_head(
         &[0..100, 100..200],
         &[part_col],
         PhysicalHeadEnd::InputEnd,
         &collection,
         &matcher,
     )?;
-    let mut pending = PendingOutput::default();
-    let mut bound = BoundHead {
-        stop_on_output: false,
-        scan: &mut context,
-        partitions,
-        collection: &collection,
-        origin: 0,
-    };
     assert_eq!(
-        bound.advance(ComputeRuntime {
-            pattern_matcher: &mut matcher,
-            history_buffer: None,
-            metrics: &metrics,
-            pending_output: &mut pending,
-        })?,
+        bound.step(&mut matcher, &metrics, &mut pending)?,
         ComputeStep::Yield
     );
     let scratch = bound
@@ -1966,20 +1960,8 @@ fn closed_suffix_reuse_does_not_cross_partitions_on_start_skip_yield() -> Result
         scratch.direct_suffix.is_none(),
         "completed partition's suffix must be discarded"
     );
-    let mut complete = false;
-    for _ in 0..100 {
-        if bound.advance(ComputeRuntime {
-            pattern_matcher: &mut matcher,
-            history_buffer: None,
-            metrics: &metrics,
-            pending_output: &mut pending,
-        })? == ComputeStep::Complete
-        {
-            complete = true;
-            break;
-        }
-    }
-    assert!(complete, "partition resume must complete without error");
+    bound.finish(&mut matcher, &metrics, &mut pending, 100)?;
+    drop(bound);
     let (_, counts, first_ids) = drain_direct_count_first_id_output(&mut pending);
     let actual: Vec<_> = first_ids.into_iter().zip(counts).collect();
     let expected: Vec<_> = (90..100)
@@ -2031,11 +2013,112 @@ fn closed_direct_driver_yields_mid_candidate_at_part_start_and_across_completed_
     Ok(())
 }
 
+fn assert_unmatched_rows(batch: &RecordBatch, start_id: u32) {
+    use datafusion::arrow::array::{Array, Int64Array, StringArray};
+
+    fn col<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> &'a T {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<T>()
+            .unwrap()
+    }
+
+    let ids = col::<UInt32Array>(batch, "id");
+    let classifiers = col::<StringArray>(batch, MatchMetadataColumn::Classifier.as_ref());
+    let match_nums = col::<Int64Array>(batch, MatchMetadataColumn::MatchNumber.as_ref());
+    let seq_nums =
+        col::<Int64Array>(batch, MatchMetadataColumn::MatchSequenceNumber.as_ref());
+    for row in 0..batch.num_rows() {
+        assert_eq!(ids.value(row), start_id + row as u32);
+        assert!(classifiers.is_null(row));
+        assert!(match_nums.is_null(row));
+        assert!(seq_nums.is_null(row));
+    }
+}
+
+fn run_unmatched_finalization(
+    pattern: NormalizedPattern,
+    batch_rows: usize,
+    num_batches: usize,
+    flush_threshold: usize,
+    yield_budget: usize,
+    state_memory: Arc<MemoryReservation>,
+) -> Result<(usize, usize, Option<usize>)> {
+    let total_rows = batch_rows * num_batches;
+    let schema = make_test_schema();
+    let batches = (0..num_batches)
+        .map(|b| {
+            let start = (b * batch_rows) as u32;
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(UInt32Array::from_iter_values(
+                        start..start + batch_rows as u32,
+                    )),
+                    Arc::new(BooleanArray::from(vec![false; batch_rows])),
+                ],
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let collection = BatchCollection::try_new(batches, Arc::clone(&schema))?;
+    let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
+    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched);
+    let resolved_output =
+        resolve_test_output(&schema, compiled.as_ref(), rows_per_match.clone());
+    let mut context = PartitionScan::try_new(
+        resolved_output,
+        flush_threshold,
+        crate::config::YieldPolicy::from_test_budget(yield_budget),
+        Arc::clone(&compiled),
+        1,
+        false,
+        None,
+        ExecutionPartitionId::new(0),
+        Arc::clone(&state_memory),
+    )?;
+    let mut matcher =
+        create_test_matcher_with_rows(&schema, pattern, compiled, rows_per_match);
+    let metrics = stateful_metrics();
+    let mut pending_output = PendingOutput::new(state_memory.new_empty());
+    let mut emitted_batches = 0usize;
+    let mut next_id = 0u32;
+    let yields = context
+        .bind_test_head(
+            std::slice::from_ref(&(0..total_rows)),
+            &[],
+            PhysicalHeadEnd::InputEnd,
+            &collection,
+            &matcher,
+        )?
+        .drive(
+            &mut matcher,
+            &metrics,
+            &mut pending_output,
+            50_000,
+            |_, pending, _| {
+                while let Some(batch) = pending.pop_front() {
+                    emitted_batches += 1;
+                    assert!(
+                        batch.num_rows() <= flush_threshold,
+                        "emitted batch had {} rows, exceeding flush_threshold {flush_threshold}",
+                        batch.num_rows()
+                    );
+                    assert_unmatched_rows(&batch, next_id);
+                    next_id += batch.num_rows() as u32;
+                }
+            },
+        )?;
+    assert_eq!(next_id as usize, total_rows);
+    let min_row = context.accumulator.min_unfinalized_presence_row()?;
+    context.accumulator.validate_no_pending_builder_tail()?;
+    Ok((emitted_batches, yields, min_row))
+}
+
 #[test]
 fn unmatched_finalization_bounds_batch_size_and_pool_memory_on_large_sole_partition()
 -> Result<()> {
-    use datafusion::arrow::array::{Array, Int64Array, StringArray};
-
     const FLUSH_THRESHOLD: usize = 64;
     const NUM_BATCHES: usize = 128;
     const TOTAL_ROWS: usize = NUM_BATCHES * FLUSH_THRESHOLD;
@@ -2044,135 +2127,20 @@ fn unmatched_finalization_bounds_batch_size_and_pool_memory_on_large_sole_partit
     // keep flushing at 64 rows, independently of the logical partition length.
     const POOL_LIMIT: usize = 128 * 1024;
 
-    let schema = make_test_schema();
-    let batches = (0..NUM_BATCHES)
-        .map(|b| {
-            let start = (b * FLUSH_THRESHOLD) as u32;
-            let end = start + FLUSH_THRESHOLD as u32;
-            RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(UInt32Array::from_iter_values(start..end)) as ArrayRef,
-                    Arc::new(BooleanArray::from(vec![false; FLUSH_THRESHOLD])),
-                ],
-            )
-        })
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let collection = BatchCollection::try_new(batches, Arc::clone(&schema))?;
-
-    let pattern = test_normalized_pattern();
-    let compiled = create_test_pattern();
-    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched);
-    let resolved_output =
-        resolve_test_output(&schema, compiled.as_ref(), rows_per_match.clone());
-
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(POOL_LIMIT));
     let state_memory =
         Arc::new(MemoryConsumer::new("partition-scan-bounded-unmatched").register(&pool));
-    let mut context = PartitionScan::try_new(
-        resolved_output,
+    let (emitted_batches, yields, min_row) = run_unmatched_finalization(
+        test_normalized_pattern(),
         FLUSH_THRESHOLD,
-        crate::config::YieldPolicy::from_test_budget(64),
-        Arc::clone(&compiled),
-        1,
-        false,
-        None,
-        ExecutionPartitionId::new(0),
-        Arc::clone(&state_memory),
+        NUM_BATCHES,
+        FLUSH_THRESHOLD,
+        64,
+        state_memory,
     )?;
-    let mut matcher = create_test_matcher_with_rows(
-        &schema,
-        pattern,
-        Arc::clone(&compiled),
-        rows_per_match,
-    );
-    let prep_memory = crate::execution::common::memory::new_unbounded_state_memory();
-    let partitions = context.prepare_partitions(
-        &prep_memory,
-        std::slice::from_ref(&(0..TOTAL_ROWS)),
-        &[],
-        PhysicalHeadEnd::InputEnd,
-        &collection,
-        &matcher,
-    )?;
-    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-    let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
-    let mut pending_output = PendingOutput::new(state_memory.new_empty());
-    let mut bound = BoundHead {
-        stop_on_output: false,
-        scan: &mut context,
-        partitions,
-        collection: &collection,
-        origin: 0,
-    };
-
-    let mut emitted_batches = 0usize;
-    let mut next_id = 0u32;
-    let mut yields = 0usize;
-    let mut complete = false;
-    for _ in 0..50_000 {
-        let step = bound.advance(ComputeRuntime {
-            pattern_matcher: &mut matcher,
-            history_buffer: None,
-            metrics: &metrics,
-            pending_output: &mut pending_output,
-        })?;
-        while let Some(batch) = pending_output.pop_front() {
-            emitted_batches += 1;
-            assert!(
-                batch.num_rows() <= FLUSH_THRESHOLD,
-                "emitted batch had {} rows, exceeding flush_threshold {FLUSH_THRESHOLD}",
-                batch.num_rows()
-            );
-            let ids = batch
-                .column_by_name("id")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<UInt32Array>()
-                .unwrap();
-            let classifiers = batch
-                .column_by_name(MatchMetadataColumn::Classifier.as_ref())
-                .unwrap()
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let match_nums = batch
-                .column_by_name(MatchMetadataColumn::MatchNumber.as_ref())
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let seq_nums = batch
-                .column_by_name(MatchMetadataColumn::MatchSequenceNumber.as_ref())
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            for row in 0..batch.num_rows() {
-                assert_eq!(ids.value(row), next_id);
-                assert!(classifiers.is_null(row));
-                assert!(match_nums.is_null(row));
-                assert!(seq_nums.is_null(row));
-                next_id += 1;
-            }
-        }
-        if step == ComputeStep::Complete {
-            complete = true;
-            break;
-        }
-        yields += 1;
-    }
-    assert!(complete, "bounded unmatched finalization must complete");
     assert!(yields > 0, "bounded unmatched finalization must yield");
-    assert_eq!(next_id as usize, TOTAL_ROWS);
     assert_eq!(emitted_batches, NUM_BATCHES);
-    assert_eq!(
-        bound.scan.accumulator.min_unfinalized_presence_row()?,
-        Some(TOTAL_ROWS)
-    );
-    drop(bound);
-    context.accumulator.validate_no_pending_builder_tail()?;
-    drop((context, matcher, pending_output, state_memory));
+    assert_eq!(min_row, Some(TOTAL_ROWS));
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
@@ -2180,20 +2148,6 @@ fn unmatched_finalization_bounds_batch_size_and_pool_memory_on_large_sole_partit
 #[test]
 fn unmatched_finalization_preserves_virtual_eof_match_order_with_bounded_batches()
 -> Result<()> {
-    use datafusion::arrow::array::{Array, Int64Array, StringArray};
-
-    const ROWS: usize = 130;
-    const FLUSH_THRESHOLD: usize = 32;
-
-    let schema = make_test_schema();
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(UInt32Array::from_iter_values(0..ROWS as u32)) as ArrayRef,
-            Arc::new(BooleanArray::from(vec![false; ROWS])),
-        ],
-    )?;
-    let collection = BatchCollection::try_new(vec![batch], Arc::clone(&schema))?;
     let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
         Pattern::Repetition(
             Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
@@ -2201,138 +2155,44 @@ fn unmatched_finalization_preserves_virtual_eof_match_order_with_bounded_batches
         ),
         Pattern::Symbol(Symbol::End),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched);
-    let resolved_output =
-        resolve_test_output(&schema, compiled.as_ref(), rows_per_match.clone());
-    let mut context = PartitionScan::try_new_for_test(
-        Arc::clone(&schema),
-        resolved_output,
-        FLUSH_THRESHOLD,
-        16,
-        Arc::clone(&compiled),
-        1,
-    )?;
-    let mut matcher = create_test_matcher_with_rows(
-        &schema,
+    let (emitted_batches, _, _) = run_unmatched_finalization(
         pattern,
-        Arc::clone(&compiled),
-        rows_per_match,
-    );
-    let memory = crate::execution::common::memory::new_unbounded_state_memory();
-    let partitions = context.prepare_partitions(
-        &memory,
-        std::slice::from_ref(&(0..ROWS)),
-        &[],
-        PhysicalHeadEnd::InputEnd,
-        &collection,
-        &matcher,
+        130,
+        1,
+        32,
+        16,
+        new_unbounded_state_memory(),
     )?;
-    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-    let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
-    let mut pending_output = PendingOutput::default();
-    let mut bound = BoundHead {
-        stop_on_output: false,
-        scan: &mut context,
-        partitions,
-        collection: &collection,
-        origin: 0,
-    };
-
-    let mut emitted = Vec::new();
-    let mut complete = false;
-    for _ in 0..10_000 {
-        let step = bound.advance(ComputeRuntime {
-            pattern_matcher: &mut matcher,
-            history_buffer: None,
-            metrics: &metrics,
-            pending_output: &mut pending_output,
-        })?;
-        while let Some(batch) = pending_output.pop_front() {
-            assert!(
-                batch.num_rows() <= FLUSH_THRESHOLD,
-                "batch exceeded flush_threshold: {}",
-                batch.num_rows()
-            );
-            emitted.push(batch);
-        }
-        if step == ComputeStep::Complete {
-            complete = true;
-            break;
-        }
-    }
-    assert!(complete);
-    assert!(emitted.len() >= 5);
-    let combined =
-        datafusion::arrow::compute::concat_batches(&emitted[0].schema(), &emitted)?;
-    assert_eq!(combined.num_rows(), ROWS);
-    let ids = combined
-        .column_by_name("id")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<UInt32Array>()
-        .unwrap();
-    let classifiers = combined
-        .column_by_name(MatchMetadataColumn::Classifier.as_ref())
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    let match_nums = combined
-        .column_by_name(MatchMetadataColumn::MatchNumber.as_ref())
-        .unwrap()
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    let seq_nums = combined
-        .column_by_name(MatchMetadataColumn::MatchSequenceNumber.as_ref())
-        .unwrap()
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    for row in 0..ROWS {
-        assert_eq!(ids.value(row), row as u32);
-        assert!(classifiers.is_null(row));
-        assert!(match_nums.is_null(row));
-        assert!(seq_nums.is_null(row));
-    }
-    drop(bound);
-    context.accumulator.validate_no_pending_builder_tail()?;
+    assert!(emitted_batches >= 5);
     Ok(())
 }
 
-#[test]
-fn single_batch_complete_partition_precheck_skips_match_free_and_preserves_multi_batch_and_guards()
--> Result<()> {
-    use datafusion::arrow::array::UInt64Array;
+struct PrecheckFixture {
+    schema: SchemaRef,
+    scan: PartitionScan,
+    matcher: PatternMatcher,
+    metrics: PatternMetrics,
+    pending: PendingOutput,
+    bits: (u64, u64),
+}
 
-    // Pattern `A B` requires both static symbol A (id 1) and static symbol B (id 2).
-    let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
-        Pattern::Symbol(Symbol::Named("A".into())),
-        Pattern::Symbol(Symbol::Named("B".into())),
-    ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into()],
-    )?);
-    let sym_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let sym_b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-    let bit_a = 1u64 << sym_a.index();
-    let bit_b = 1u64 << sym_b.index();
+impl PrecheckFixture {
+    fn new(use_packed: bool, can_skip: bool) -> Result<Self> {
+        use crate::execution::matching::{
+            ResolvedBoolColumn, SymbolColumn, build_test_matcher,
+        };
 
-    let run_case = |a_flags: Vec<bool>,
-                    b_flags: Vec<bool>,
-                    use_packed: bool,
-                    can_skip: bool,
-                    ranges: Vec<Range<usize>>,
-                    end: PhysicalHeadEnd|
-     -> Result<(usize, usize, usize)> {
-        let rows = a_flags.len();
-        let packed: Vec<u64> = a_flags
-            .iter()
-            .zip(&b_flags)
-            .map(|(&a, &b)| (if a { bit_a } else { 0 }) | (if b { bit_b } else { 0 }))
-            .collect();
+        // Pattern `A B` requires both static symbol A (id 1) and static symbol B (id 2).
+        let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
+            Pattern::Symbol(Symbol::Named("A".into())),
+            Pattern::Symbol(Symbol::Named("B".into())),
+        ]));
+        let compiled = Arc::new(CompiledAutomaton::compile(
+            &pattern,
+            &["A".into(), "B".into()],
+        )?);
+        let sym_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
+        let sym_b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::UInt32, false),
             Field::new("part", DataType::UInt32, false),
@@ -2340,63 +2200,32 @@ fn single_batch_complete_partition_precheck_skips_match_free_and_preserves_multi
             Field::new("__mr_symbol_b", DataType::Boolean, false),
             Field::new("__mr_packed", DataType::UInt64, false),
         ]));
-        let mut part_vals = vec![0u32; rows];
-        for (p_idx, range) in ranges.iter().enumerate() {
-            for r in range.clone() {
-                part_vals[r] = p_idx as u32;
-            }
-        }
-        let part_col: ArrayRef = Arc::new(UInt32Array::from(part_vals));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(UInt32Array::from_iter_values(0..rows as u32)),
-                Arc::clone(&part_col),
-                Arc::new(BooleanArray::from(a_flags)),
-                Arc::new(BooleanArray::from(b_flags)),
-                Arc::new(UInt64Array::from(packed)),
-            ],
-        )?;
-        let collection = BatchCollection::try_new(vec![batch], Arc::clone(&schema))?;
-        let output =
-            resolve_test_output(&schema, compiled.as_ref(), RowsPerMatch::OneRow);
-        let mut context = PartitionScan::try_new_for_test(
-            Arc::clone(&schema),
+        let output = resolve_test_output(&schema, &compiled, RowsPerMatch::OneRow);
+        let mut scan = PartitionScan::try_new_for_test(
             Arc::clone(&output),
             1024,
             0,
             Arc::clone(&compiled),
             1,
         )?;
-        context.has_partition_by = true;
-        let metrics_set =
-            datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-        let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
+        scan.has_partition_by = true;
+        let metrics = stateful_metrics();
         let mut config = MatchRecognizeConfig::default();
         config.diagnostics.disable_compact_paths = !can_skip;
         config.diagnostics.disable_pattern_optimizer = !can_skip;
-        let mut matcher = crate::execution::matching::build_test_matcher(
+        let mut matcher = build_test_matcher(
             Arc::clone(&schema),
-            pattern.clone(),
-            Arc::clone(&compiled),
+            pattern,
+            compiled,
             &config,
             move |input| {
-                input.symbols.symbol_columns = vec![
-                    crate::execution::matching::SymbolColumn {
-                        id: sym_a,
-                        column:
-                            crate::execution::matching::ResolvedBoolColumn::new_validated(
-                                2,
-                            ),
-                    },
-                    crate::execution::matching::SymbolColumn {
-                        id: sym_b,
-                        column:
-                            crate::execution::matching::ResolvedBoolColumn::new_validated(
-                                3,
-                            ),
-                    },
-                ];
+                input.symbols.symbol_columns = [(sym_a, 2), (sym_b, 3)]
+                    .into_iter()
+                    .map(|(id, col)| SymbolColumn {
+                        id,
+                        column: ResolvedBoolColumn::new_validated(col),
+                    })
+                    .collect();
                 input.output = output;
             },
         )?
@@ -2404,302 +2233,189 @@ fn single_batch_complete_partition_precheck_skips_match_free_and_preserves_multi
         if use_packed {
             matcher.program.packed_lane_column = Some(4);
         }
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
-        let memory = MemoryConsumer::new("single-batch-precheck").register(&pool);
-        let partitions = context.prepare_partitions(
-            &memory,
-            &ranges,
-            std::slice::from_ref(&part_col),
+        Ok(Self {
+            schema,
+            scan,
+            matcher,
+            metrics,
+            pending: PendingOutput::default(),
+            bits: (1u64 << sym_a.index(), 1u64 << sym_b.index()),
+        })
+    }
+
+    fn batch(
+        &self,
+        id_start: u32,
+        part_col: ArrayRef,
+        a_flags: &[bool],
+        b_flags: &[bool],
+    ) -> Result<RecordBatch> {
+        let (bit_a, bit_b) = self.bits;
+        let packed: Vec<u64> = a_flags
+            .iter()
+            .zip(b_flags)
+            .map(|(&a, &b)| (if a { bit_a } else { 0 }) | (if b { bit_b } else { 0 }))
+            .collect();
+        RecordBatch::try_new(
+            Arc::clone(&self.schema),
+            vec![
+                Arc::new(UInt32Array::from_iter_values(
+                    id_start..id_start + a_flags.len() as u32,
+                )),
+                part_col,
+                Arc::new(BooleanArray::from(a_flags.to_vec())),
+                Arc::new(BooleanArray::from(b_flags.to_vec())),
+                Arc::new(UInt64Array::from(packed)),
+            ],
+        )
+        .map_err(Into::into)
+    }
+
+    fn drive(
+        &mut self,
+        batches: Vec<RecordBatch>,
+        ranges: &[Range<usize>],
+        part_col: &ArrayRef,
+        end: PhysicalHeadEnd,
+    ) -> Result<(usize, usize, usize)> {
+        let collection = BatchCollection::try_new(batches, Arc::clone(&self.schema))?;
+        let mut bound = self.scan.bind_test_head(
+            ranges,
+            std::slice::from_ref(part_col),
             end,
             &collection,
-            &matcher,
+            &self.matcher,
         )?;
-        let mut pending = PendingOutput::default();
-        let mut bound = BoundHead {
-            stop_on_output: false,
-            scan: &mut context,
-            partitions,
-            collection: &collection,
-            origin: 0,
-        };
-        while bound.advance(ComputeRuntime {
-            pattern_matcher: &mut matcher,
-            history_buffer: None,
-            metrics: &metrics,
-            pending_output: &mut pending,
-        })? == ComputeStep::Yield
-        {}
-        let emitted_rows: usize = pending.iter().map(RecordBatch::num_rows).sum();
+        bound.finish(&mut self.matcher, &self.metrics, &mut self.pending, 1000)?;
         Ok((
-            emitted_rows,
-            metrics.static_absence_pruned_partitions.value(),
-            metrics.candidate_starts.value(),
+            self.pending.iter().map(RecordBatch::num_rows).sum(),
+            self.metrics.static_absence_pruned_partitions.value(),
+            self.metrics.candidate_starts.value(),
         ))
-    };
-
-    // 1. Sole large partition (> 1024 rows) with all A=true, B=false: skipped with 0 candidate_starts
-    //    in BOTH packed and bool_columns fallback modes!
-    let n = 1500;
-    for use_packed in [true, false] {
-        let (rows, pruned, starts) = run_case(
-            vec![true; n],
-            vec![false; n],
-            use_packed,
-            true,
-            std::iter::once(0..n).collect(),
-            PhysicalHeadEnd::InputEnd,
-        )?;
-        assert_eq!(rows, 0, "use_packed={use_packed}");
-        assert_eq!(
-            pruned, 1,
-            "expected 1 pruned partition (use_packed={use_packed})"
-        );
-        assert_eq!(
-            starts, 0,
-            "expected 0 candidate_starts when skipped (use_packed={use_packed})"
-        );
     }
+}
 
-    // 2. Multi-partition batch: partition 0 match-free (A only, 20 rows), partition 1 matches (A then B),
-    //    partition 2 match-free (B only, 20 rows).
-    let mut a = vec![true; 20];
-    let mut b = vec![false; 20];
-    a.extend_from_slice(&[true, false]);
-    b.extend_from_slice(&[false, true]);
-    a.extend(std::iter::repeat_n(false, 20));
-    b.extend(std::iter::repeat_n(true, 20));
-    for use_packed in [true, false] {
-        let (rows, pruned, starts) = run_case(
-            a.clone(),
-            b.clone(),
-            use_packed,
+#[test]
+fn single_batch_complete_partition_precheck_skips_match_free_and_preserves_multi_batch_and_guards()
+-> Result<()> {
+    const BOTH_MODES: &[bool] = &[true, false];
+    const PACKED_ONLY: &[bool] = &[true];
+
+    // 1. Sole large partition (> 1024 rows) with all A=true, B=false: skipped with
+    //    0 candidate_starts in both packed and bool_columns fallback modes.
+    // 2. Multi-partition batch: partitions 0 (A-only) and 2 (B-only) pruned while
+    //    partition 1 (A B) still matches.
+    // 3. When runtime pruning is disabled, precheck does not fire.
+    let mixed_a = [vec![true; 20], vec![true, false], vec![false; 20]].concat();
+    let mixed_b = [vec![false; 20], vec![false, true], vec![true; 20]].concat();
+    for (name, a, b, modes, can_skip, ranges, exp_rows, exp_pruned, max_starts) in [
+        (
+            "sole-large-match-free",
+            vec![true; 1500],
+            vec![false; 1500],
+            BOTH_MODES,
+            true,
+            std::iter::once(0..1500).collect::<Vec<_>>(),
+            0,
+            1,
+            Some(0),
+        ),
+        (
+            "multi-partition-mixed",
+            mixed_a,
+            mixed_b,
+            BOTH_MODES,
             true,
             vec![0..20, 20..22, 22..42],
-            PhysicalHeadEnd::InputEnd,
-        )?;
-        assert_eq!(
-            rows, 2,
-            "partition 1 must still emit both rows of A B (use_packed={use_packed})"
-        );
-        assert_eq!(
-            pruned, 2,
-            "partitions 0 and 2 must be pruned by single-batch precheck (use_packed={use_packed})"
-        );
-        assert!(
-            starts <= 2,
-            "match-free partitions 0 and 2 must be skipped without candidate starts (starts={starts}, use_packed={use_packed})"
-        );
+            2,
+            2,
+            Some(2),
+        ),
+        (
+            "pruning-disabled",
+            vec![true; 16],
+            vec![false; 16],
+            PACKED_ONLY,
+            false,
+            std::iter::once(0..16).collect(),
+            0,
+            0,
+            None,
+        ),
+    ] {
+        let mut part_vals = vec![0u32; a.len()];
+        for (p_idx, range) in ranges.iter().enumerate() {
+            part_vals[range.clone()].fill(p_idx as u32);
+        }
+        let part_col: ArrayRef = Arc::new(UInt32Array::from(part_vals));
+        for &use_packed in modes {
+            let mut fix = PrecheckFixture::new(use_packed, can_skip)?;
+            let batch = fix.batch(0, Arc::clone(&part_col), &a, &b)?;
+            let (rows, pruned, starts) =
+                fix.drive(vec![batch], &ranges, &part_col, PhysicalHeadEnd::InputEnd)?;
+            assert_eq!(
+                (rows, pruned),
+                (exp_rows, exp_pruned),
+                "{name} (packed={use_packed})"
+            );
+            if let Some(limit) = max_starts {
+                assert!(
+                    starts <= limit,
+                    "{name}: expected candidate_starts <= {limit}, got {starts} (packed={use_packed})"
+                );
+            }
+        }
     }
-
-    // 3. When runtime pruning is disabled, precheck does not fire.
-    let (rows, pruned, _starts) = run_case(
-        vec![true; 16],
-        vec![false; 16],
-        true,
-        false,
-        std::iter::once(0..16).collect(),
-        PhysicalHeadEnd::InputEnd,
-    )?;
-    assert_eq!(rows, 0);
-    assert_eq!(
-        pruned, 0,
-        "expected 0 pruned partitions when pruning is disabled"
-    );
 
     // 4. Multi-batch partition with `>= 8`-row batches so `part.len() >= 8` does
     //    not short-circuit before the open-tail and continuing-partition guards:
     //    batch 0 opens with 8 A-only rows (`OpenTail`), batch 1 closes with 8
-    //    B-only rows (`InputEnd`). Precheck must NEVER skip either head.
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::UInt32, false),
-        Field::new("part", DataType::UInt32, false),
-        Field::new("__mr_symbol_a", DataType::Boolean, false),
-        Field::new("__mr_symbol_b", DataType::Boolean, false),
-        Field::new("__mr_packed", DataType::UInt64, false),
-    ]));
-    let output = resolve_test_output(&schema, compiled.as_ref(), RowsPerMatch::OneRow);
-    let mut context = PartitionScan::try_new_for_test(
-        Arc::clone(&schema),
-        Arc::clone(&output),
-        1024,
-        0,
-        Arc::clone(&compiled),
-        1,
-    )?;
-    context.has_partition_by = true;
-    let metrics_set = datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new();
-    let metrics = PatternMetrics::new_stateful(&metrics_set, 0);
-    let matcher_output = Arc::clone(&output);
-    let mut matcher = crate::execution::matching::build_test_matcher(
-        Arc::clone(&schema),
-        pattern,
-        Arc::clone(&compiled),
-        &MatchRecognizeConfig::default(),
-        move |input| {
-            input.symbols.symbol_columns = vec![
-                crate::execution::matching::SymbolColumn {
-                    id: sym_a,
-                    column: crate::execution::matching::ResolvedBoolColumn::new_validated(
-                        2,
-                    ),
-                },
-                crate::execution::matching::SymbolColumn {
-                    id: sym_b,
-                    column: crate::execution::matching::ResolvedBoolColumn::new_validated(
-                        3,
-                    ),
-                },
-            ];
-            input.output = matcher_output;
-        },
-    )?
-    .with_metrics(&metrics);
-    matcher.program.packed_lane_column = Some(4);
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(usize::MAX));
-    let memory = MemoryConsumer::new("multi-batch-precheck").register(&pool);
-    let mut pending = PendingOutput::default();
-
-    // Head 0: open tail with 8 rows of A=true, B=false (rows 0..8).
+    //    B-only rows (`InputEnd`). Precheck must never skip either head.
+    let mut continuing = PrecheckFixture::new(true, true)?;
     let part0: ArrayRef = Arc::new(UInt32Array::from(vec![7u32; 8]));
-    let batch0 = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(UInt32Array::from_iter_values(0..8u32)),
-            Arc::clone(&part0),
-            Arc::new(BooleanArray::from(vec![true; 8])),
-            Arc::new(BooleanArray::from(vec![false; 8])),
-            Arc::new(UInt64Array::from(vec![bit_a; 8])),
-        ],
-    )?;
-    let col0 = BatchCollection::try_new(vec![batch0.clone()], Arc::clone(&schema))?;
-    let p0 = context.prepare_partitions(
-        &memory,
+    let part1: ArrayRef = Arc::new(UInt32Array::from(vec![7u32; 16]));
+    let batch0 = continuing.batch(0, Arc::clone(&part0), &[true; 8], &[false; 8])?;
+    let batch1 = continuing.batch(8, Arc::clone(&part0), &[false; 8], &[true; 8])?;
+
+    let (_, pruned, _) = continuing.drive(
+        vec![batch0.clone()],
         std::slice::from_ref(&(0..8)),
-        std::slice::from_ref(&part0),
+        &part0,
         PhysicalHeadEnd::OpenTail,
-        &col0,
-        &matcher,
     )?;
-    let mut bound0 = BoundHead {
-        stop_on_output: false,
-        scan: &mut context,
-        partitions: p0,
-        collection: &col0,
-        origin: 0,
-    };
-    while bound0.advance(ComputeRuntime {
-        pattern_matcher: &mut matcher,
-        history_buffer: None,
-        metrics: &metrics,
-        pending_output: &mut pending,
-    })? == ComputeStep::Yield
-    {}
-    drop(bound0);
     assert_eq!(
-        metrics.static_absence_pruned_partitions.value(),
-        0,
-        "open-tail head must not be pruned by single-batch precheck"
-    );
-    assert!(
-        context.current_scan().is_some(),
-        "open-tail head must retain an active partition scan"
+        (pruned, continuing.scan.current_scan().is_some()),
+        (0, true),
+        "open-tail head must retain active scan without precheck pruning"
     );
 
-    // Head 1: continuing partition closes with 8 rows of A=false, B=true (rows 8..16).
-    let part1: ArrayRef = Arc::new(UInt32Array::from(vec![7u32; 16]));
-    let batch1 = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(UInt32Array::from_iter_values(8..16u32)),
-            Arc::new(UInt32Array::from(vec![7u32; 8])),
-            Arc::new(BooleanArray::from(vec![false; 8])),
-            Arc::new(BooleanArray::from(vec![true; 8])),
-            Arc::new(UInt64Array::from(vec![bit_b; 8])),
-        ],
-    )?;
-    let col1 = BatchCollection::try_new(vec![batch0, batch1], Arc::clone(&schema))?;
-    let p1 = context.prepare_partitions(
-        &memory,
+    let (rows, pruned, _) = continuing.drive(
+        vec![batch0.clone(), batch1.clone()],
         std::slice::from_ref(&(0..16)),
-        std::slice::from_ref(&part1),
+        &part1,
         PhysicalHeadEnd::InputEnd,
-        &col1,
-        &matcher,
     )?;
-    let mut bound1 = BoundHead {
-        stop_on_output: false,
-        scan: &mut context,
-        partitions: p1,
-        collection: &col1,
-        origin: 0,
-    };
-    while bound1.advance(ComputeRuntime {
-        pattern_matcher: &mut matcher,
-        history_buffer: None,
-        metrics: &metrics,
-        pending_output: &mut pending,
-    })? == ComputeStep::Yield
-    {}
-    drop(bound1);
-    let emitted_rows: usize = pending.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(
-        emitted_rows, 2,
-        "multi-batch continuing partition must emit both rows of A B"
-    );
-    assert_eq!(
-        metrics.static_absence_pruned_partitions.value(),
-        0,
-        "continuing multi-batch partition must not be pruned by single-batch precheck"
-    );
-    assert!(
-        context.current_scan().is_none(),
-        "closing continuing partition must finish its active scan"
+        (rows, pruned, continuing.scan.current_scan().is_some()),
+        (2, 0, false),
+        "continuing multi-batch partition must emit A B and finish without pruning"
     );
 
     // 5. Fresh InputEnd partition spanning two 8-row batches (batch 0 A-only,
     //    batch 1 B-only): all outer guards pass so the precheck enters
     //    `single_batch_complete_partition_is_match_free` and must bail on
     //    `start_batch != end_batch` instead of falsely pruning from batch 0 alone.
-    let mut fresh_context =
-        PartitionScan::try_new_for_test(schema, output, 1024, 0, compiled, 1)?;
-    fresh_context.has_partition_by = true;
-    let p_fresh = fresh_context.prepare_partitions(
-        &memory,
+    let mut fresh = PrecheckFixture::new(true, true)?;
+    let (rows, pruned, _) = fresh.drive(
+        vec![batch0, batch1],
         std::slice::from_ref(&(0..16)),
-        std::slice::from_ref(&part1),
+        &part1,
         PhysicalHeadEnd::InputEnd,
-        &col1,
-        &matcher,
     )?;
-    let mut fresh_pending = PendingOutput::default();
-    let mut bound_fresh = BoundHead {
-        stop_on_output: false,
-        scan: &mut fresh_context,
-        partitions: p_fresh,
-        collection: &col1,
-        origin: 0,
-    };
-    while bound_fresh.advance(ComputeRuntime {
-        pattern_matcher: &mut matcher,
-        history_buffer: None,
-        metrics: &metrics,
-        pending_output: &mut fresh_pending,
-    })? == ComputeStep::Yield
-    {}
-    drop(bound_fresh);
-    let fresh_emitted_rows: usize = fresh_pending.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(
-        fresh_emitted_rows, 2,
-        "fresh multi-batch InputEnd partition must emit both rows of A B"
-    );
-    assert_eq!(
-        metrics.static_absence_pruned_partitions.value(),
-        0,
-        "fresh multi-batch InputEnd partition must not be pruned by single-batch precheck"
-    );
-    assert!(
-        fresh_context.current_scan().is_none(),
-        "fresh multi-batch InputEnd partition must finish its active scan"
+        (rows, pruned, fresh.scan.current_scan().is_some()),
+        (2, 0, false),
+        "fresh multi-batch InputEnd partition must emit A B and finish without pruning"
     );
 
     Ok(())
@@ -2819,21 +2535,10 @@ impl OpenKeyFixture {
             &self.matcher,
         )?;
         let mut pending = PendingOutput::default();
-        let mut bound = BoundHead {
-            stop_on_output: false,
-            scan: &mut scan,
-            partitions: parts,
-            collection: &col,
-            origin: 0,
-        };
+        let mut bound = BoundHead::for_test(&mut scan, parts, &col, false);
         let mut yields = 0usize;
         loop {
-            match bound.advance(ComputeRuntime {
-                pattern_matcher: &mut self.matcher,
-                history_buffer: None,
-                metrics: &self.metrics,
-                pending_output: &mut pending,
-            }) {
+            match bound.step(&mut self.matcher, &self.metrics, &mut pending) {
                 Ok(ComputeStep::Yield) => {
                     yields += 1;
                     if matches!(mode, OpenKeyMode::DropOnYield) {

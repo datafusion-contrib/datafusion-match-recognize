@@ -83,6 +83,7 @@ macro_rules! nested_extension_options {
     ) => {
         $(#[doc = $struct_d])*
         #[derive(Debug, Clone)]
+        #[cfg_attr(test, derive(PartialEq, Eq))]
         #[non_exhaustive]
         $vis struct $struct_name {
             $(
@@ -404,67 +405,61 @@ mod tests {
     use datafusion::common::config::{ConfigOptions, ExtensionOptions};
 
     #[test]
-    fn public_defaults_bound_scheduling_and_compilation() {
-        let config = MatchRecognizeConfig::default();
+    fn config_defaults_entries_and_invalid_keys() {
+        let mut default = MatchRecognizeConfig::default();
+        let entries = default.entries();
+        let transcript = entries
+            .iter()
+            .map(|e| format!("{}={}", e.key, e.value.as_deref().unwrap_or("<none>")))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert_eq!(
-            (
-                config.diagnostics.disable_pattern_optimizer,
-                config.diagnostics.disable_statistics_absence_pruning,
-                config.diagnostics.disable_parallel_no_partition
-            ),
-            (false, false, false)
+            transcript,
+            "\
+limits.yield_slice_micros=1000
+limits.cancellation_poll_interval=256
+limits.execution_deadline_millis=0
+limits.pattern_max_permute_branches=5040
+limits.pattern_max_nfa_states=250000
+limits.pattern_max_epsilon_closure_entries=3000000
+limits.pattern_max_dense_transition_cells=4000000
+limits.single_row_array_cache_max_entries=256
+limits.single_row_array_cache_max_bytes=1048576
+scheduler.parallel_no_partition_min_rows_per_task=65536
+diagnostics.disable_pattern_optimizer=false
+diagnostics.disable_hash_grouped_ordering=false
+diagnostics.disable_pre_sort_partition_pruning=false
+diagnostics.disable_statistics_absence_pruning=false
+diagnostics.disable_compact_paths=false
+diagnostics.disable_parallel_no_partition=false
+diagnostics.disable_managed_aggregates=false
+diagnostics.disable_register_aggregate_backend=false
+diagnostics.disable_static_extraction=false
+diagnostics.disable_replay_free_advance=false"
         );
-        assert_eq!(
-            config.scheduler.parallel_no_partition_min_rows_per_task,
-            65_536
-        );
-        assert_eq!(config.limits.yield_slice_micros, 1000);
-        assert_eq!(config.limits.cancellation_poll_interval, 256);
-        assert_eq!(config.limits.execution_deadline_millis, 0);
-        assert_eq!(
-            (
-                config.limits.pattern_max_permute_branches,
-                config.limits.pattern_max_nfa_states,
-                config.limits.pattern_max_epsilon_closure_entries,
-                config.limits.pattern_max_dense_transition_cells,
-                config.limits.single_row_array_cache_max_entries,
-                config.limits.single_row_array_cache_max_bytes
-            ),
-            (5_040, 250_000, 3_000_000, 4_000_000, 256, 1_048_576)
-        );
-        assert_eq!(
-            (
-                config.diagnostics.disable_managed_aggregates,
-                config.diagnostics.disable_register_aggregate_backend,
-                config.diagnostics.disable_static_extraction,
-                config.diagnostics.disable_replay_free_advance
-            ),
-            (false, false, false, false)
-        );
-    }
 
-    #[test]
-    fn config_advertises_limits_and_diagnostics_controls() {
         let mut options = ConfigOptions::default();
-        options.extensions.insert(MatchRecognizeConfig::default());
-        let entries = options.entries();
-        for key in [
-            "limits.cancellation_poll_interval",
-            "limits.single_row_array_cache_max_entries",
-            "limits.single_row_array_cache_max_bytes",
-            "scheduler.parallel_no_partition_min_rows_per_task",
-            "diagnostics.disable_compact_paths",
-            "diagnostics.disable_managed_aggregates",
-            "diagnostics.disable_register_aggregate_backend",
-            "diagnostics.disable_static_extraction",
-            "diagnostics.disable_replay_free_advance",
-        ] {
-            assert!(entries.iter().any(|entry| entry.key == key), "{key}");
+        options.extensions.insert(default.clone());
+        let advertised = options.entries();
+        for e in &entries {
+            assert!(advertised.iter().any(|a| a.key == e.key), "{}", e.key);
+        }
+
+        let prefixed = collect_config_entries(&default, "match_recognize");
+        let has_prefixed = prefixed
+            .iter()
+            .any(|e| e.key == "match_recognize.limits.yield_slice_micros");
+        assert!(has_prefixed, "{prefixed:?}");
+
+        let limit_entries = MatchRecognizeLimits::default().entries();
+        assert!(limit_entries.iter().all(|e| !e.key.starts_with('.')));
+        for bad in ["", "unknown", "limits", "limits.unknown"] {
+            assert!(default.set(bad, "1").is_err(), "invalid key '{bad}'");
         }
     }
 
     #[test]
-    fn entries_round_trip_through_extension_set_and_config_options() {
+    fn config_keys_round_trip_and_bind_independently() {
         let mut source = MatchRecognizeConfig::default();
         source.limits.yield_slice_micros = 2_500;
         source.limits.cancellation_poll_interval = 64;
@@ -487,143 +482,61 @@ mod tests {
         source.diagnostics.disable_static_extraction = true;
         source.diagnostics.disable_replay_free_advance = true;
 
+        let defaults = MatchRecognizeConfig::default().entries();
+        let entries = source.entries();
+        assert_eq!(entries.len(), 20);
+        assert!(
+            defaults
+                .iter()
+                .zip(&entries)
+                .all(|(d, s)| d.value != s.value)
+        );
+
         let mut via_extension = MatchRecognizeConfig::default();
         let mut via_options = ConfigOptions::default();
         via_options
             .extensions
             .insert(MatchRecognizeConfig::default());
-
-        let entries = source.entries();
-        assert!(!entries.is_empty());
         for entry in &entries {
             let value = entry.value.as_deref().expect("all entries have values");
-            via_extension.set(&entry.key, value).unwrap_or_else(|e| {
-                panic!("extension set failed for {}: {e}", entry.key)
-            });
+            via_extension.set(&entry.key, value).unwrap();
             via_options
                 .set(&format!("match_recognize.{}", entry.key), value)
-                .unwrap_or_else(|e| {
-                    panic!("ConfigOptions set failed for {}: {e}", entry.key)
-                });
+                .unwrap();
         }
 
         let via_options = via_options
             .extensions
             .get::<MatchRecognizeConfig>()
             .unwrap();
-        for target in [&via_extension, via_options] {
-            assert_eq!(target.entries(), entries);
-        }
+        assert_eq!(via_extension, source);
+        assert_eq!(*via_options, source);
+        assert_eq!(via_extension.entries(), entries);
+        assert_eq!(via_options.entries(), entries);
 
-        // Verify ConfigField::visit honors a non-empty key_prefix on MatchRecognizeConfig.
-        let prefixed = collect_config_entries(&source, "match_recognize");
-        assert!(
-            prefixed
+        let diag_keys: Vec<_> = defaults
+            .iter()
+            .filter(|e| e.key.starts_with("diagnostics."))
+            .map(|e| e.key.as_str())
+            .collect();
+        assert_eq!(diag_keys.len(), 10);
+        for key in diag_keys {
+            let mut opts = ConfigOptions::default();
+            opts.extensions.insert(MatchRecognizeConfig::default());
+            opts.set(&format!("match_recognize.{key}"), "true").unwrap();
+            let after = opts
+                .extensions
+                .get::<MatchRecognizeConfig>()
+                .unwrap()
+                .entries();
+            let changed: Vec<_> = after
                 .iter()
-                .any(|e| e.key == "match_recognize.limits.yield_slice_micros"),
-            "{prefixed:?}"
-        );
-
-        // Nested sub-structs emit unprefixed leaf keys and reject invalid paths.
-        let limit_entries = MatchRecognizeLimits::default().entries();
-        assert!(
-            limit_entries.iter().all(|e| !e.key.starts_with('.')),
-            "{limit_entries:?}"
-        );
-        for bad_key in ["", "unknown", "limits", "limits.unknown"] {
-            assert!(
-                via_extension.set(bad_key, "1").is_err(),
-                "expected error for invalid config key '{bad_key}'"
-            );
+                .zip(&defaults)
+                .filter(|(a, b)| a != b)
+                .map(|(a, _)| (a.key.as_str(), a.value.as_deref()))
+                .collect();
+            assert_eq!(changed, [(key, Some("true"))]);
         }
-    }
-
-    #[test]
-    fn diagnostic_keys_bind_only_their_named_control() {
-        for (leaf, expected) in [
-            (
-                "disable_pattern_optimizer",
-                (true, false, false, false, false, false, false),
-            ),
-            (
-                "disable_statistics_absence_pruning",
-                (false, true, false, false, false, false, false),
-            ),
-            (
-                "disable_parallel_no_partition",
-                (false, false, true, false, false, false, false),
-            ),
-            (
-                "disable_managed_aggregates",
-                (false, false, false, true, false, false, false),
-            ),
-            (
-                "disable_register_aggregate_backend",
-                (false, false, false, false, true, false, false),
-            ),
-            (
-                "disable_static_extraction",
-                (false, false, false, false, false, true, false),
-            ),
-            (
-                "disable_replay_free_advance",
-                (false, false, false, false, false, false, true),
-            ),
-        ] {
-            let mut options = ConfigOptions::default();
-            options.extensions.insert(MatchRecognizeConfig::default());
-            options
-                .set(&format!("match_recognize.diagnostics.{leaf}"), "true")
-                .unwrap();
-            let config = options.extensions.get::<MatchRecognizeConfig>().unwrap();
-            assert_eq!(
-                (
-                    config.diagnostics.disable_pattern_optimizer,
-                    config.diagnostics.disable_statistics_absence_pruning,
-                    config.diagnostics.disable_parallel_no_partition,
-                    config.diagnostics.disable_managed_aggregates,
-                    config.diagnostics.disable_register_aggregate_backend,
-                    config.diagnostics.disable_static_extraction,
-                    config.diagnostics.disable_replay_free_advance,
-                ),
-                expected,
-                "{leaf}"
-            );
-        }
-    }
-
-    #[test]
-    fn numeric_keys_bind_distinct_compilation_cancellation_and_cache_limits() {
-        let mut options = ConfigOptions::default();
-        options.extensions.insert(MatchRecognizeConfig::default());
-        for (leaf, value) in [
-            ("pattern_max_permute_branches", "12"),
-            ("pattern_max_nfa_states", "34"),
-            ("pattern_max_epsilon_closure_entries", "56"),
-            ("pattern_max_dense_transition_cells", "78"),
-            ("cancellation_poll_interval", "17"),
-            ("execution_deadline_millis", "250"),
-            ("single_row_array_cache_max_entries", "17"),
-            ("single_row_array_cache_max_bytes", "4096"),
-        ] {
-            options
-                .set(&format!("match_recognize.limits.{leaf}"), value)
-                .unwrap();
-        }
-        let config = options.extensions.get::<MatchRecognizeConfig>().unwrap();
-        assert_eq!(
-            (
-                config.limits.pattern_max_permute_branches,
-                config.limits.pattern_max_nfa_states,
-                config.limits.pattern_max_epsilon_closure_entries,
-                config.limits.pattern_max_dense_transition_cells,
-                config.limits.cancellation_poll_interval,
-                config.limits.execution_deadline_millis,
-                config.limits.single_row_array_cache_max_entries,
-                config.limits.single_row_array_cache_max_bytes
-            ),
-            (12, 34, 56, 78, 17, 250, 17, 4096)
-        );
     }
 
     #[test]
