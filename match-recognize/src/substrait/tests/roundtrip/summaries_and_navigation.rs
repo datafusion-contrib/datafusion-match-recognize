@@ -1204,11 +1204,49 @@ async fn caller_window_sharing_cse_with_matcher_window_roundtrips() -> Result<()
             "{}",
             optimized.display_indent()
         );
-        for plan in [direct, optimized] {
+        for plan in [direct, optimized.clone()] {
             assert_eq!(
                 roundtrip_rows(&ctx, &plan).await?,
                 plan_rows(&ctx, plan).await?
             );
+        }
+        if keep_price {
+            // A CSE projection below the caller window that also
+            // mutates a CSE-referenced source column (`price`) must be rejected.
+            let mutated = optimized
+                .transform_up(|p| match p {
+                    LogicalPlan::Projection(proj)
+                        if proj
+                            .schema
+                            .fields()
+                            .iter()
+                            .any(|f| f.name().starts_with("__common_expr_")) =>
+                    {
+                        let exprs = proj
+                            .expr
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| {
+                                let (q, f) = proj.schema.qualified_field(i);
+                                if f.name() == "price" {
+                                    (col(Column::new(q.cloned(), "price")) + lit(100_i64))
+                                        .alias_qualified(q.cloned(), "price")
+                                } else {
+                                    e.clone()
+                                }
+                            })
+                            .collect();
+                        Ok(Transformed::yes(LogicalPlan::Projection(
+                            datafusion::logical_expr::Projection::try_new(
+                                exprs,
+                                Arc::clone(&proj.input),
+                            )?,
+                        )))
+                    }
+                    other => Ok(Transformed::no(other)),
+                })?
+                .data;
+            assert!(export_input(match_recognize_node(&mutated).unwrap()).is_err());
         }
     }
     Ok(())

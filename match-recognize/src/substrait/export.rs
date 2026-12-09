@@ -376,33 +376,55 @@ fn wrap_caller_window_without_cse<'a>(
         .iter()
         .filter(|col| below.schema().qualified_field_from_column(col).is_err())
         .collect();
+    // When inlining CSE expressions from below a caller window into matcher
+    // windows validated against `below.schema()`, every non-CSE column
+    // referenced by those CSE expressions (and all non-CSE columns when
+    // rebuilding layers to recover pruned `missing` columns) must pass through
+    // identically so inlining never aliases a rewritten column.
+    let mut cse_referenced = BTreeSet::new();
+    for cse_proj in &cse_layers {
+        for (index, (q, f)) in cse_proj.schema.iter().enumerate() {
+            if is_cse_field(q, f, source_schema) {
+                for col in cse_proj.expr[index].column_refs() {
+                    if let Ok((cq, cf)) =
+                        cse_proj.input.schema().qualified_field_from_column(col)
+                        && !is_cse_field(cq, cf, source_schema)
+                    {
+                        cse_referenced.insert(Column::new(cq.cloned(), cf.name()));
+                    }
+                }
+            }
+        }
+    }
+    for cse_proj in &cse_layers {
+        let child_schema = cse_proj.input.schema();
+        for (index, (q, f)) in cse_proj.schema.iter().enumerate() {
+            if is_cse_field(q, f, source_schema) {
+                continue;
+            }
+            let col = Column::new(q.cloned(), f.name());
+            if missing.is_empty() && !cse_referenced.contains(&col) {
+                continue;
+            }
+            let Expr::Column(projected) = cse_proj.expr[index].clone().unalias() else {
+                return Ok(None);
+            };
+            let (Ok(projected_field), Ok(expected_field)) = (
+                child_schema.qualified_field_from_column(&projected),
+                child_schema.qualified_field_from_column(&col),
+            ) else {
+                return Ok(None);
+            };
+            if projected_field != expected_field {
+                return Ok(None);
+            }
+        }
+    }
     let rebuilt = if missing.is_empty() {
         Arc::new(below.clone())
     } else {
         // Recover DEFINE-only source columns pruned from pure CSE helper
         // projections when the child beneath them still supplies those columns.
-        for cse_proj in &cse_layers {
-            let child_schema = cse_proj.input.schema();
-            for (index, (q, f)) in cse_proj.schema.iter().enumerate() {
-                if is_cse_field(q, f, source_schema) {
-                    continue;
-                }
-                let col = Column::new(q.cloned(), f.name());
-                let Expr::Column(projected) = cse_proj.expr[index].clone().unalias()
-                else {
-                    return Ok(None);
-                };
-                let (Ok(projected_field), Ok(expected_field)) = (
-                    child_schema.qualified_field_from_column(&projected),
-                    child_schema.qualified_field_from_column(&col),
-                ) else {
-                    return Ok(None);
-                };
-                if projected_field != expected_field {
-                    return Ok(None);
-                }
-            }
-        }
         let mut recovered = BTreeSet::new();
         for col in missing {
             let (Ok((u_q, u_f)), Ok((s_q, s_f))) = (
@@ -771,7 +793,12 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
             let source_type = cast.expr.get_type(schema)?;
             let target_type = cast.field.data_type();
             Ok(source_type == *target_type
-                || lossless_integer_widening(&source_type, target_type)
+                || (((source_type.is_integer() && target_type.is_integer())
+                    || matches!(
+                        (&source_type, target_type),
+                        (DataType::Decimal128(..), DataType::Decimal128(..))
+                    ))
+                    && crate::planning::cast_is_safe(&source_type, target_type))
                 || matches!(
                     (&source_type, target_type),
                     (
@@ -791,11 +818,7 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
                         DataType::Float32
                     ) | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
                         | (DataType::Utf8View, DataType::LargeUtf8)
-                )
-                || (matches!(
-                    (&source_type, target_type),
-                    (DataType::Decimal128(..), DataType::Decimal128(..))
-                ) && crate::planning::cast_is_safe(&source_type, target_type)))
+                ))
         }
         Expr::Negative(inner) => Ok(is_simplifier_safe_expr(inner, schema)?
             && matches!(
@@ -932,33 +955,6 @@ fn integer_literal_is_safe_divisor(value: &ScalarValue, allow_neg_one: bool) -> 
         ScalarValue::UInt32(Some(value)) => *value != 0,
         ScalarValue::UInt64(Some(value)) => *value != 0,
         _ => false,
-    }
-}
-
-fn integer_domain(data_type: &DataType) -> Option<(bool, u8)> {
-    match data_type {
-        DataType::Int8 => Some((true, 8)),
-        DataType::Int16 => Some((true, 16)),
-        DataType::Int32 => Some((true, 32)),
-        DataType::Int64 => Some((true, 64)),
-        DataType::UInt8 => Some((false, 8)),
-        DataType::UInt16 => Some((false, 16)),
-        DataType::UInt32 => Some((false, 32)),
-        DataType::UInt64 => Some((false, 64)),
-        _ => None,
-    }
-}
-
-fn lossless_integer_widening(source: &DataType, target: &DataType) -> bool {
-    let (Some((source_signed, source_bits)), Some((target_signed, target_bits))) =
-        (integer_domain(source), integer_domain(target))
-    else {
-        return false;
-    };
-    match (source_signed, target_signed) {
-        (true, true) | (false, false) => source_bits <= target_bits,
-        (false, true) => source_bits < target_bits,
-        (true, false) => false,
     }
 }
 
