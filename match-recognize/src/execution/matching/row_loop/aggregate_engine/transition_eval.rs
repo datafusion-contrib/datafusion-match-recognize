@@ -555,48 +555,228 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AggregateEngine, TransitionDecision, checked_position_offset,
-        merge_primitive_values,
+        AbsoluteRow, ActiveThread, AggregateEngine, AggregateId, AggregateValue,
+        BoundPredicate, DataFusionError, ExecutableIncrementalEvaluator,
+        ExecutableSymbolEvaluator, NavigationReadView, PositionOffset,
+        PredicateCacheProbe, SymbolId, TransitionDecision, VmError,
+        account_predicate_result, checked_position_offset, merge_primitive_values,
+        update_tracked_positions,
     };
+    use crate::config::MatchRecognizeConfig;
     use crate::core::vm::{
-        AggregateLayout, AggregateValueSource, RegisterLayout, RegisterWriter, SlotInfo,
-        VmTier,
+        AggregateKind, AggregateLayout, AggregateValueSource, MAX_INLINE_REGISTERS,
+        RegisterLayout, RegisterWriter, SlotInfo, SlotValueType, VmTier,
     };
     use crate::core::{
-        AbsoluteRow, AggregateValue, NormalizedPattern, Pattern, RepetitionQuantifier,
-        Symbol, SymbolId,
+        AggregationPositions, LabeledAggregationPositions, NormalizedPattern, Pattern,
+        RepetitionQuantifier, Symbol, SymbolEvalMode,
     };
     use crate::execution::common::memory::new_unbounded_state_memory;
+    use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
+    #[cfg(target_pointer_width = "64")]
+    use crate::execution::matching::deterministic_test_config;
+    use crate::execution::matching::program::contracts::SymbolProgramTable;
     use crate::execution::matching::row_loop::aggregate_engine::AggregateEngineState;
-    use crate::execution::matching::row_loop::types::{ActiveNFAState, ActiveThread};
+    use crate::execution::matching::row_loop::types::{
+        AccumulatorSet, ActiveNFAState, LabeledPositionTrackingSet, PositionTrackingSet,
+    };
+    use crate::execution::matching::state_set::overflow_keys;
+    use crate::execution::matching::static_test_support::CountingBoolExpr;
     use crate::execution::matching::{
-        build_test_matcher, test_symbol_programs_with_vm_for_automaton,
+        AggregateProgram, PatternMatcher, ResolvedInputColumn, add_count_accumulator,
+        add_count_register, add_count_register_at, build_test_matcher,
+        predicate_test_helper, test_symbol_programs_for_automaton,
+        test_symbol_programs_with_vm_for_automaton, test_user_symbol_program,
     };
     use crate::execution::storage::collection::BatchCollection;
-    use datafusion::arrow::array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use crate::execution::test_support::test_automaton_state_id;
+    use crate::nfa::{AutomatonStateId, CompiledAutomaton};
+    use crate::planning::predicate::{DirectPredicatePlan, VmScalarType};
+    use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
+    use datafusion::arrow::array::{
+        ArrayRef, BooleanArray, Decimal128Array, RecordBatch, UInt32Array,
+    };
+    use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use datafusion::arrow::error::ArrowError;
+    use datafusion::common::internal_err;
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool,
+    };
+    use datafusion::functions_aggregate::average::avg_udaf;
+    use datafusion::logical_expr::{Operator, col, lit};
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::scalar::ScalarValue;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn sym(name: &str) -> Pattern {
+        Pattern::Symbol(Symbol::Named(name.into()))
+    }
+
+    fn single_row_symbol_batch(id: u32, symbols: &[(&str, bool)]) -> RecordBatch {
+        let mut fields = vec![Field::new("id", DataType::UInt32, false)];
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(UInt32Array::from(vec![id]))];
+        for &(name, value) in symbols {
+            fields.push(Field::new(name, DataType::Boolean, false));
+            columns.push(Arc::new(BooleanArray::from(vec![value])));
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+    }
+
+    fn single_batch_collection(batch: RecordBatch) -> BatchCollection {
+        let schema = batch.schema();
+        BatchCollection::try_new(vec![batch], schema).unwrap()
+    }
+
+    fn make_thread(
+        state_id: AutomatonStateId,
+        registers: [u64; MAX_INLINE_REGISTERS],
+        accumulators: Option<AccumulatorSet>,
+        position_tracking: Option<PositionTrackingSet>,
+        labeled_position_tracking: Option<LabeledPositionTrackingSet>,
+    ) -> ActiveThread {
+        ActiveThread::new(
+            ActiveNFAState {
+                state_id,
+                path: None,
+                match_start_row: AbsoluteRow::ZERO,
+                registers,
+                deferred_history_fingerprint: 0,
+            },
+            accumulators,
+            position_tracking,
+            labeled_position_tracking,
+            None,
+        )
+    }
+
+    fn init_single_row_engine<'a, 'state>(
+        matcher: &'a PatternMatcher,
+        input: &'a BatchCollection,
+        state: &'state mut AggregateEngineState,
+    ) -> AggregateEngine<'a, 'state> {
+        let mut engine = AggregateEngine::new(
+            matcher,
+            matcher.program.base_variant(),
+            input,
+            &matcher.program.aggregate_hot_tables().columns,
+            state,
+            0,
+            0,
+            0,
+            1,
+        );
+        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
+        engine
+    }
+
+    fn eval_transition(
+        engine: &mut AggregateEngine<'_, '_>,
+        state: &mut ActiveThread,
+        sym_id: SymbolId,
+    ) -> TransitionDecision {
+        let matcher = engine.matcher;
+        let program = matcher.symbol_programs()[sym_id.index()].user().unwrap();
+        engine
+            .evaluate_transition(
+                state,
+                AbsoluteRow::ZERO,
+                sym_id,
+                program,
+                1,
+                false,
+                false,
+                PredicateCacheProbe::Disabled,
+                &mut |_| Ok(()),
+            )
+            .unwrap()
+    }
+
+    fn tracked_positions(state: &ActiveThread) -> Vec<Vec<PositionOffset>> {
+        state
+            .position_tracking()
+            .unwrap()
+            .iter()
+            .map(|history| history.as_slice().to_vec())
+            .collect()
+    }
+
+    fn int64_register_layout(count: usize, tier: Option<VmTier>) -> RegisterLayout {
+        let aggs = (0..count)
+            .map(|slot| AggregateLayout {
+                slot: Some(SlotInfo::int64(slot)),
+                value_source: AggregateValueSource::Register { slot },
+                ..AggregateLayout::default()
+            })
+            .collect();
+        let builder = RegisterLayout::builder(count, aggs);
+        match tier {
+            Some(tier) => builder.vm_tier(tier),
+            None => builder,
+        }
+        .try_build()
+        .unwrap()
+    }
+
+    fn single_a_direct_matcher(
+        schema: SchemaRef,
+        aggregate: AggregateProgram,
+        source_expr: Option<Arc<dyn PhysicalExpr>>,
+        plan: DirectPredicatePlan,
+        layout: RegisterLayout,
+    ) -> PatternMatcher {
+        let pattern = NormalizedPattern::Ast(sym("A"));
+        let compiled =
+            Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()]).unwrap());
+        let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
+        let source_expr = source_expr
+            .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
+        let programs = SymbolProgramTable::try_new(
+            vec![test_user_symbol_program(
+                a,
+                SymbolEvalMode::Incremental,
+                Some(source_expr),
+                None,
+                vec![],
+                Some(plan),
+            )],
+            layout,
+        )
+        .unwrap();
+        build_test_matcher(
+            schema,
+            pattern,
+            compiled,
+            &MatchRecognizeConfig::default(),
+            move |input| {
+                input.aggregate_programs = vec![aggregate];
+                input.symbols.symbol_programs = programs;
+            },
+        )
+        .unwrap()
+    }
+
+    fn direct_predicate(matcher: &PatternMatcher, sym_id: SymbolId) -> &BoundPredicate {
+        let ExecutableSymbolEvaluator::Incremental(
+            ExecutableIncrementalEvaluator::Direct { predicate, .. },
+        ) = matcher.symbol_programs()[sym_id.index()]
+            .user()
+            .unwrap()
+            .evaluator()
+        else {
+            panic!("expected direct predicate");
+        };
+        predicate
+    }
 
     #[test]
     fn cancellation_during_append_restores_both_histories_on_the_fork() {
-        use super::{AggregateId, PositionOffset};
-        use crate::core::{AggregationPositions, LabeledAggregationPositions};
-        use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
-        use crate::execution::matching::row_loop::types::{
-            LabeledPositionTrackingSet, PositionTrackingSet,
-        };
-        use crate::execution::test_support::test_automaton_state_id;
-
         let count = COARSE_WORK_BATCH_SIZE + 1;
-        let mut source = ActiveThread::new(
-            ActiveNFAState {
-                state_id: test_automaton_state_id(0),
-                path: None,
-                match_start_row: AbsoluteRow::ZERO,
-
-                registers: [0; 16],
-                deferred_history_fingerprint: 0,
-            },
+        let mut source = make_thread(
+            test_automaton_state_id(0),
+            [0; MAX_INLINE_REGISTERS],
             None,
             Some(PositionTrackingSet::new(
                 (0..count).map(|_| AggregationPositions::new()).collect(),
@@ -606,12 +786,11 @@ mod tests {
                     .map(|_| LabeledAggregationPositions::new())
                     .collect(),
             )),
-            None,
         );
         let mut fork = source.clone_fork();
         let mut reports = Vec::new();
         let position = PositionOffset::try_new(0).unwrap();
-        let error = super::update_tracked_positions(
+        let error = update_tracked_positions(
             &mut fork,
             (0..count).map(|i| Some(AggregateId::try_new(i, count).unwrap())),
             position,
@@ -619,9 +798,7 @@ mod tests {
             &mut |units| {
                 reports.push(units);
                 if reports.len() == 3 {
-                    return Err(datafusion::common::DataFusionError::Execution(
-                        "cancelled".into(),
-                    ));
+                    return Err(DataFusionError::Execution("cancelled".into()));
                 }
                 Ok(())
             },
@@ -650,45 +827,28 @@ mod tests {
 
     #[test]
     fn actual_transition_records_history_only_for_final_or_deferred_acceptance() {
-        use crate::config::MatchRecognizeConfig;
-        use crate::core::PositionOffset;
-        use crate::execution::matching::row_loop::predicate_decision::PredicateCacheProbe;
-        use crate::execution::matching::row_loop::types::AccumulatorSet;
-        use crate::execution::matching::{
-            add_count_accumulator, test_symbol_programs_for_automaton,
-        };
-        use crate::nfa::CompiledAutomaton;
-        use datafusion::physical_expr::PhysicalExpr;
-        use datafusion::scalar::ScalarValue;
         let pattern = NormalizedPattern::Ast(Pattern::Repetition(
-            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+            Box::new(sym("A")),
             RepetitionQuantifier::AtMostOne,
         ));
         let compiled =
             Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()]).unwrap());
         let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
+        let (batch, aggregate, _) = add_count_accumulator(
+            single_row_symbol_batch(7, &[("__mr_symbol_a", true)]),
+            a,
+        );
+        let schema = batch.schema();
+        let input = single_batch_collection(batch);
+
         for expected in [
             TransitionDecision::AcceptFinal,
             TransitionDecision::CheckHistory,
             TransitionDecision::Reject,
         ] {
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("id", DataType::UInt32, false),
-                Field::new("__mr_symbol_a", DataType::Boolean, false),
-            ]));
-            let base = RecordBatch::try_new(
-                schema,
-                vec![
-                    Arc::new(UInt32Array::from(vec![7])) as ArrayRef,
-                    Arc::new(BooleanArray::from(vec![true])),
-                ],
-            )
-            .unwrap();
-            let (batch, aggregate, _) = add_count_accumulator(base, a);
-            let predicate: Arc<dyn PhysicalExpr> =
-                Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                    ScalarValue::Boolean(Some(expected != TransitionDecision::Reject)),
-                ));
+            let predicate: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(
+                ScalarValue::Boolean(Some(expected != TransitionDecision::Reject)),
+            ));
             let programs = if expected == TransitionDecision::CheckHistory {
                 test_symbol_programs_with_vm_for_automaton(
                     &compiled,
@@ -702,13 +862,14 @@ mod tests {
             } else {
                 test_symbol_programs_for_automaton(&compiled, &[(a, predicate)], 1)
             };
+            let agg = aggregate.clone();
             let matcher = build_test_matcher(
-                batch.schema(),
+                Arc::clone(&schema),
                 pattern.clone(),
                 Arc::clone(&compiled),
                 &MatchRecognizeConfig::default(),
                 move |input| {
-                    input.aggregate_programs = vec![aggregate];
+                    input.aggregate_programs = vec![agg];
                     input.symbols.symbol_programs = programs;
                 },
             )
@@ -718,61 +879,22 @@ mod tests {
                 variant.empty_position_tracking().is_some(),
                 "test_case must require real aggregate history"
             );
-            let input =
-                BatchCollection::try_new(vec![batch.clone()], batch.schema()).unwrap();
             let mut engine_state = AggregateEngineState::default();
-            let mut engine = AggregateEngine::new(
-                &matcher,
-                variant,
-                &input,
-                &matcher.program.aggregate_hot_tables().columns,
-                &mut engine_state,
-                0,
-                0,
-                0,
-                1,
-            );
-            engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
-
-            let mut state = ActiveThread::new(
-                ActiveNFAState {
-                    state_id: compiled.nfa().start_state(),
-                    path: None,
-                    match_start_row: AbsoluteRow::ZERO,
-
-                    registers: matcher.runtime_vm_layout().initial_inline_registers(),
-                    deferred_history_fingerprint: 0,
-                },
+            let mut engine = init_single_row_engine(&matcher, &input, &mut engine_state);
+            let mut state = make_thread(
+                compiled.nfa().start_state(),
+                matcher.runtime_vm_layout().initial_inline_registers(),
                 Some(
                     AccumulatorSet::try_new(vec![None], &new_unbounded_state_memory())
                         .unwrap(),
                 ),
                 variant.empty_position_tracking().cloned(),
                 variant.empty_labeled_tracking().cloned(),
-                None,
             );
-            let decision = engine
-                .evaluate_transition(
-                    &mut state,
-                    AbsoluteRow::ZERO,
-                    a,
-                    matcher.symbol_programs()[a.index()].user().unwrap(),
-                    1,
-                    false,
-                    false,
-                    PredicateCacheProbe::Disabled,
-                    &mut |_| Ok(()),
-                )
-                .unwrap();
-            assert_eq!(decision, expected);
+            assert_eq!(eval_transition(&mut engine, &mut state, a), expected);
             let accepted = expected != TransitionDecision::Reject;
             assert_eq!(
-                state
-                    .position_tracking()
-                    .unwrap()
-                    .iter()
-                    .map(|history| history.as_slice().to_vec())
-                    .collect::<Vec<_>>(),
+                tracked_positions(&state),
                 vec![if accepted {
                     vec![PositionOffset::try_new(0).unwrap()]
                 } else {
@@ -790,28 +912,8 @@ mod tests {
 
     #[test]
     fn registers_only_tracked_transitions_skip_primitive_snapshots() {
-        use crate::config::MatchRecognizeConfig;
-        use crate::core::PositionOffset;
-        use crate::execution::matching::add_count_register_at;
-        use crate::execution::matching::row_loop::predicate_decision::PredicateCacheProbe;
-        use crate::execution::matching::state_set::overflow_keys;
-        use crate::execution::matching::static_test_support::CountingBoolExpr;
-        use crate::nfa::CompiledAutomaton;
-        use datafusion::execution::memory_pool::{
-            GreedyMemoryPool, MemoryConsumer, MemoryPool,
-        };
-        use datafusion::logical_expr::Operator;
-        use datafusion::physical_expr::PhysicalExpr;
-        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-        use datafusion::scalar::ScalarValue;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let pattern = NormalizedPattern::Ast(Pattern::Repetition(
-            Box::new(Pattern::Alternation(vec![
-                Pattern::Symbol(Symbol::Named("A".into())),
-                Pattern::Symbol(Symbol::Named("B".into())),
-                Pattern::Symbol(Symbol::Named("C".into())),
-            ])),
+            Box::new(Pattern::Alternation(vec![sym("A"), sym("B"), sym("C")])),
             RepetitionQuantifier::OneOrMore,
         ));
         let compiled = Arc::new(
@@ -822,22 +924,14 @@ mod tests {
         let b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
         let c = SymbolId::try_new(3, compiled.num_symbols()).unwrap();
 
-        let base_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::UInt32, false),
-            Field::new("__mr_symbol_a", DataType::Boolean, false),
-            Field::new("__mr_symbol_b", DataType::Boolean, false),
-            Field::new("__mr_symbol_c", DataType::Boolean, false),
-        ]));
-        let base = RecordBatch::try_new(
-            base_schema,
-            vec![
-                Arc::new(UInt32Array::from(vec![7])) as ArrayRef,
-                Arc::new(BooleanArray::from(vec![true])),
-                Arc::new(BooleanArray::from(vec![true])),
-                Arc::new(BooleanArray::from(vec![true])),
+        let base = single_row_symbol_batch(
+            7,
+            &[
+                ("__mr_symbol_a", true),
+                ("__mr_symbol_b", true),
+                ("__mr_symbol_c", true),
             ],
-        )
-        .unwrap();
+        );
         let (batch, agg_a, agg_a_col) = add_count_register_at(base, Some(a), 0, 2);
         let (batch, agg_b, _) = add_count_register_at(batch, Some(b), 1, 2);
         let schema = batch.schema();
@@ -853,24 +947,6 @@ mod tests {
             Arc::clone(&opaque_calls),
             false,
         ));
-        let layout = RegisterLayout::builder(
-            2,
-            vec![
-                AggregateLayout {
-                    slot: Some(SlotInfo::int64(0)),
-                    value_source: AggregateValueSource::Register { slot: 0 },
-                    ..AggregateLayout::default()
-                },
-                AggregateLayout {
-                    slot: Some(SlotInfo::int64(1)),
-                    value_source: AggregateValueSource::Register { slot: 1 },
-                    ..AggregateLayout::default()
-                },
-            ],
-        )
-        .vm_tier(VmTier::Standard)
-        .try_build()
-        .unwrap();
         let programs = test_symbol_programs_with_vm_for_automaton(
             &compiled,
             &[(a, compact_pred), (b, opaque_reject)],
@@ -886,10 +962,10 @@ mod tests {
                 }],
                 vec![],
             ],
-            layout,
+            int64_register_layout(2, Some(VmTier::Standard)),
         );
         let matcher = build_test_matcher(
-            Arc::clone(&schema),
+            schema,
             pattern,
             Arc::clone(&compiled),
             &MatchRecognizeConfig::default(),
@@ -903,65 +979,32 @@ mod tests {
         assert!(matcher.aggregate_backend_set().is_registers_only());
         assert!(!matcher.aggregate_backend_set().requires_accumulator_state());
         assert!(variant.empty_position_tracking().is_some());
-        let input = BatchCollection::try_new(vec![batch], schema).unwrap();
+        let input = single_batch_collection(batch);
         let primitive_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
         let mut engine_state = AggregateEngineState {
             primitive_memory: MemoryConsumer::new("registers-only-primitives")
                 .register(&primitive_pool),
             ..Default::default()
         };
-        let mut engine = AggregateEngine::new(
-            &matcher,
-            variant,
-            &input,
-            &matcher.program.aggregate_hot_tables().columns,
-            &mut engine_state,
-            0,
-            0,
-            0,
-            1,
-        );
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
+        let mut engine = init_single_row_engine(&matcher, &input, &mut engine_state);
 
         let make_state = |reg0: u64, reg1: u64| {
             let mut registers = matcher.runtime_vm_layout().initial_inline_registers();
             registers[0] = reg0;
             registers[1] = reg1;
-            ActiveThread {
-                navigation: None,
-                register_spill: None,
-                accumulators: None,
-                inner: ActiveNFAState {
-                    state_id: compiled.nfa().start_state(),
-                    path: None,
-                    match_start_row: AbsoluteRow::ZERO,
-
-                    registers,
-                    deferred_history_fingerprint: 0,
-                },
-                position_tracking: variant.empty_position_tracking().cloned(),
-                labeled_position_tracking: variant.empty_labeled_tracking().cloned(),
-                primitive_values: None,
-                is_consumed: false,
-            }
+            make_thread(
+                compiled.nfa().start_state(),
+                registers,
+                None,
+                variant.empty_position_tracking().cloned(),
+                variant.empty_labeled_tracking().cloned(),
+            )
         };
 
         // A rejected Physical predicate hydrates only scalar scratch.
         let mut rejected_b = make_state(99, 77);
         assert_eq!(
-            engine
-                .evaluate_transition(
-                    &mut rejected_b,
-                    AbsoluteRow::ZERO,
-                    b,
-                    matcher.symbol_programs()[b.index()].user().unwrap(),
-                    1,
-                    false,
-                    false,
-                    PredicateCacheProbe::Disabled,
-                    &mut |_| Ok(()),
-                )
-                .unwrap(),
+            eval_transition(&mut engine, &mut rejected_b, b),
             TransitionDecision::Reject
         );
         assert_eq!(opaque_calls.load(Ordering::SeqCst), 1);
@@ -969,7 +1012,6 @@ mod tests {
             engine.state.scratch.scratch_agg_results,
             [ScalarValue::Int64(Some(99)), ScalarValue::Int64(Some(77))]
         );
-
         assert!(
             engine
                 .state
@@ -981,19 +1023,7 @@ mod tests {
         // Subsequent Static acceptance must not snapshot scratch or charge memory.
         let mut state_c = make_state(1, 5);
         assert_eq!(
-            engine
-                .evaluate_transition(
-                    &mut state_c,
-                    AbsoluteRow::ZERO,
-                    c,
-                    matcher.symbol_programs()[c.index()].user().unwrap(),
-                    1,
-                    false,
-                    false,
-                    PredicateCacheProbe::Disabled,
-                    &mut |_| Ok(()),
-                )
-                .unwrap(),
+            eval_transition(&mut engine, &mut state_c, c),
             TransitionDecision::AcceptFinal
         );
         assert!(state_c.primitive_values().is_none());
@@ -1003,19 +1033,7 @@ mod tests {
         engine.state.scratch.scratch_agg_results.clear();
         let mut state_a = make_state(1, 5);
         assert_eq!(
-            engine
-                .evaluate_transition(
-                    &mut state_a,
-                    AbsoluteRow::ZERO,
-                    a,
-                    matcher.symbol_programs()[a.index()].user().unwrap(),
-                    1,
-                    false,
-                    false,
-                    PredicateCacheProbe::Disabled,
-                    &mut |_| Ok(()),
-                )
-                .unwrap(),
+            eval_transition(&mut engine, &mut state_a, a),
             TransitionDecision::AcceptFinal
         );
         assert!(
@@ -1030,12 +1048,7 @@ mod tests {
             [ScalarValue::Int64(Some(1)), ScalarValue::Int64(Some(5))]
         );
         assert_eq!(
-            state_a
-                .position_tracking()
-                .unwrap()
-                .iter()
-                .map(|history| history.as_slice().to_vec())
-                .collect::<Vec<_>>(),
+            tracked_positions(&state_a),
             vec![vec![PositionOffset::try_new(0).unwrap()], vec![]]
         );
         assert!(state_a.primitive_values().is_none());
@@ -1057,50 +1070,22 @@ mod tests {
 
     #[test]
     fn direct_predicate_work_runtime_error_precedes_boundary_cancellation() {
-        use super::{
-            DataFusionError, ExecutableIncrementalEvaluator, ExecutableSymbolEvaluator,
-            NavigationReadView,
-        };
-        use crate::config::MatchRecognizeConfig;
-        use crate::core::SymbolEvalMode;
-        use crate::execution::matching::program::contracts::SymbolProgramTable;
-        use crate::execution::matching::{
-            add_count_register, predicate_test_helper, test_user_symbol_program,
-        };
-        use crate::nfa::CompiledAutomaton;
-        use datafusion::arrow::error::ArrowError;
-        use datafusion::logical_expr::{Operator, lit};
-        use datafusion::physical_expr::PhysicalExpr;
-        use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
-        use datafusion::scalar::ScalarValue;
-
         let mut reports = 0;
         let mut report = |units| {
             reports += 1;
             assert_eq!(units, 65);
-            datafusion::common::internal_err!("cancelled at predicate boundary")
+            internal_err!("cancelled at predicate boundary")
         };
 
-        let code = super::account_predicate_result(
-            Err(super::VmError::Overflow),
-            65,
-            &mut report,
-        )
-        .unwrap()
-        .expect_err("the evaluator error must remain primary");
-        assert!(matches!(code, super::VmError::Overflow));
+        let code = account_predicate_result(Err(VmError::Overflow), 65, &mut report)
+            .unwrap()
+            .expect_err("the evaluator error must remain primary");
+        assert!(matches!(code, VmError::Overflow));
         assert_eq!(reports, 1);
 
-        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let compiled =
-            Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()]).unwrap());
-        let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let base = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)])),
-            vec![Arc::new(UInt32Array::from(vec![1])) as ArrayRef],
-        )
-        .unwrap();
-        let (batch, aggregate, _) = add_count_register(base, a);
+        let a = SymbolId::try_new(1, 2).unwrap();
+        let (batch, aggregate, _) =
+            add_count_register(single_row_symbol_batch(1, &[]), a);
         let max_dec = ScalarValue::Decimal128(Some(10_i128.pow(38) - 1), 38, 0);
         let lit_max =
             || -> Arc<dyn PhysicalExpr> { Arc::new(Literal::new(max_dec.clone())) };
@@ -1114,72 +1099,27 @@ mod tests {
             &[],
             vec![],
         );
-        let schema = batch.schema();
-        let matcher = build_test_matcher(
-            Arc::clone(&schema),
-            pattern,
-            compiled,
-            &MatchRecognizeConfig::default(),
-            move |input| {
-                input.aggregate_programs = vec![aggregate];
-                input.symbols.symbol_programs = SymbolProgramTable::try_new(
-                    vec![test_user_symbol_program(
-                        a,
-                        SymbolEvalMode::Incremental,
-                        Some(source_expr),
-                        None,
-                        vec![],
-                        Some(plan),
-                    )],
-                    RegisterLayout::builder(
-                        1,
-                        vec![AggregateLayout {
-                            slot: Some(SlotInfo::int64(0)),
-                            value_source: AggregateValueSource::Register { slot: 0 },
-                            ..AggregateLayout::default()
-                        }],
-                    )
-                    .try_build()
-                    .unwrap(),
-                )
-                .unwrap();
-            },
-        )
-        .unwrap();
-        assert!(matcher.aggregate_backend_set().is_registers_only());
-        let ExecutableSymbolEvaluator::Incremental(
-            ExecutableIncrementalEvaluator::Direct { predicate, .. },
-        ) = matcher.symbol_programs()[a.index()]
-            .user()
-            .unwrap()
-            .evaluator()
-        else {
-            panic!("expected direct predicate");
-        };
-        let input = BatchCollection::try_new(vec![batch], schema).unwrap();
-        let mut state = AggregateEngineState::default();
-        let mut engine = AggregateEngine::new(
-            &matcher,
-            matcher.program.base_variant(),
-            &input,
-            &matcher.program.aggregate_hot_tables().columns,
-            &mut state,
-            0,
-            0,
-            0,
-            1,
+        let matcher = single_a_direct_matcher(
+            batch.schema(),
+            aggregate,
+            Some(source_expr),
+            plan,
+            int64_register_layout(1, None),
         );
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
+        assert!(matcher.aggregate_backend_set().is_registers_only());
+        let input = single_batch_collection(batch);
+        let mut state = AggregateEngineState::default();
+        let mut engine = init_single_row_engine(&matcher, &input, &mut state);
         let mut replay_reports = 0;
         let error = engine
             .evaluate_direct_predicate(
                 &matcher.runtime_vm_layout().initial_registers(),
                 NavigationReadView::Empty,
                 a,
-                predicate,
+                direct_predicate(&matcher, a),
                 &mut |_| {
                     replay_reports += 1;
-                    datafusion::common::internal_err!("cancelled at predicate boundary")
+                    internal_err!("cancelled at predicate boundary")
                 },
             )
             .unwrap_err();
@@ -1197,93 +1137,72 @@ mod tests {
 
     #[test]
     fn register_decimal_average_is_loaded_only_after_the_boolean_guard() {
-        use crate::config::MatchRecognizeConfig;
-        use crate::core::vm::{AggregateKind, SlotValueType};
-        use crate::core::{AggregateId, SymbolEvalMode};
-        use crate::execution::matching::program::contracts::SymbolProgramTable;
-        use crate::execution::matching::row_loop::types::NavigationReadView;
-        use crate::execution::matching::{
-            AggregateProgram, ResolvedInputColumn, predicate_test_helper,
-            test_user_symbol_program,
-        };
-        use crate::nfa::CompiledAutomaton;
-        use crate::planning::predicate::VmScalarType;
-        use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
-        use datafusion::arrow::array::Decimal128Array;
-        use datafusion::functions_aggregate::average::avg_udaf;
-        use datafusion::logical_expr::{col, lit};
-        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
-        use datafusion::physical_expr::expressions::{Column, Literal};
-        use datafusion::scalar::ScalarValue;
+        let a = SymbolId::try_new(1, 2).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Decimal128(34, 0), true),
+            Field::new("__mr_symbol_a", DataType::Boolean, false),
+            Field::new("__mr_managed_agg_0", DataType::Decimal128(38, 4), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(
+                    Decimal128Array::from(vec![Some(1)])
+                        .with_precision_and_scale(34, 0)
+                        .unwrap(),
+                ),
+                Arc::new(BooleanArray::from(vec![true])),
+                Arc::new(
+                    Decimal128Array::from(vec![None])
+                        .with_precision_and_scale(38, 4)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let input = single_batch_collection(batch);
+        let aggregate = AggregateProgram::try_new(
+            AggregateId::try_new(0, 1).unwrap(),
+            Arc::new(
+                AggregateExprBuilder::new(
+                    avg_udaf(),
+                    vec![Arc::new(Column::new("d", 0))],
+                )
+                .schema(Arc::clone(&schema))
+                .alias("__mr_managed_agg_0")
+                .build()
+                .unwrap(),
+            ),
+            "avg(d)",
+            ManagedAggregateBackend::Registers,
+            AccumulatorInputMode::Batch,
+            false,
+            ResolvedInputColumn::new_validated(2),
+            Some(a),
+            &schema,
+        )
+        .unwrap();
+        let layout = RegisterLayout::builder(
+            3,
+            vec![AggregateLayout {
+                slot: Some(SlotInfo::with_kind(
+                    0,
+                    SlotValueType::Decimal128,
+                    0,
+                    AggregateKind::Avg,
+                )),
+                value_source: AggregateValueSource::AvgDecimal128 {
+                    sum_slot: 0,
+                    count_slot: 2,
+                    scale_factor: 10_000,
+                },
+                nonnull_count_slot: None,
+            }],
+        )
+        .try_build()
+        .unwrap();
 
         for guard in [false, true] {
-            let pattern =
-                NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-            let compiled =
-                Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()]).unwrap());
-            let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("d", DataType::Decimal128(34, 0), true),
-                Field::new("__mr_symbol_a", DataType::Boolean, false),
-                Field::new("__mr_managed_agg_0", DataType::Decimal128(38, 4), true),
-            ]));
-            let batch = RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![
-                    Arc::new(
-                        Decimal128Array::from(vec![Some(1)])
-                            .with_precision_and_scale(34, 0)
-                            .unwrap(),
-                    ),
-                    Arc::new(BooleanArray::from(vec![true])),
-                    Arc::new(
-                        Decimal128Array::from(vec![None])
-                            .with_precision_and_scale(38, 4)
-                            .unwrap(),
-                    ),
-                ],
-            )
-            .unwrap();
-            let aggregate = AggregateProgram::try_new(
-                AggregateId::try_new(0, 1).unwrap(),
-                Arc::new(
-                    AggregateExprBuilder::new(
-                        avg_udaf(),
-                        vec![Arc::new(Column::new("d", 0))],
-                    )
-                    .schema(Arc::clone(&schema))
-                    .alias("__mr_managed_agg_0")
-                    .build()
-                    .unwrap(),
-                ),
-                "avg(d)",
-                ManagedAggregateBackend::Registers,
-                AccumulatorInputMode::Batch,
-                false,
-                ResolvedInputColumn::new_validated(2),
-                Some(a),
-                &schema,
-            )
-            .unwrap();
-            let layout = RegisterLayout::builder(
-                3,
-                vec![AggregateLayout {
-                    slot: Some(SlotInfo::with_kind(
-                        0,
-                        SlotValueType::Decimal128,
-                        0,
-                        AggregateKind::Avg,
-                    )),
-                    value_source: AggregateValueSource::AvgDecimal128 {
-                        sum_slot: 0,
-                        count_slot: 2,
-                        scale_factor: 10_000,
-                    },
-                    nonnull_count_slot: None,
-                }],
-            )
-            .try_build()
-            .unwrap();
             // Compile without SQL constant folding so the AVG leaf remains in the program.
             let plan = predicate_test_helper::compile(
                 lit(guard).and(
@@ -1299,65 +1218,27 @@ mod tests {
                 }],
                 vec![],
             );
-            let programs = SymbolProgramTable::try_new(
-                vec![test_user_symbol_program(
-                    a,
-                    SymbolEvalMode::Incremental,
-                    Some(Arc::new(Literal::new(ScalarValue::Boolean(Some(true))))),
-                    None,
-                    vec![],
-                    Some(plan),
-                )],
-                layout,
-            )
-            .unwrap();
-            let matcher = build_test_matcher(
+            let matcher = single_a_direct_matcher(
                 Arc::clone(&schema),
-                pattern,
-                compiled,
-                &MatchRecognizeConfig::default(),
-                move |input| {
-                    input.aggregate_programs = vec![aggregate];
-                    input.symbols.symbol_programs = programs;
-                },
-            )
-            .unwrap();
-            assert!(matcher.aggregate_backend_set().is_registers_only());
-            let input = BatchCollection::try_new(vec![batch], schema).unwrap();
-            let mut state = AggregateEngineState::default();
-            let mut engine = AggregateEngine::new(
-                &matcher,
-                matcher.program.base_variant(),
-                &input,
-                &matcher.program.aggregate_hot_tables().columns,
-                &mut state,
-                0,
-                0,
-                0,
-                1,
+                aggregate.clone(),
+                None,
+                plan,
+                layout.clone(),
             );
-            engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
+            assert!(matcher.aggregate_backend_set().is_registers_only());
+            let mut state = AggregateEngineState::default();
+            let mut engine = init_single_row_engine(&matcher, &input, &mut state);
             let mut registers = matcher.runtime_vm_layout().initial_registers();
             // A valid running sum whose materialization overflows before division.
             let sum = 10_i128.pow(37);
             registers[0] = sum as u64;
             registers[1] = (sum >> 64) as u64;
             registers[2] = 10_000;
-            let evaluator = matcher.symbol_programs()[a.index()]
-                .user()
-                .unwrap()
-                .evaluator();
-            let super::ExecutableSymbolEvaluator::Incremental(
-                super::ExecutableIncrementalEvaluator::Direct { predicate, .. },
-            ) = evaluator
-            else {
-                panic!("expected direct predicate");
-            };
             let result = engine.evaluate_direct_predicate(
                 &registers,
                 NavigationReadView::Empty,
                 a,
-                predicate,
+                direct_predicate(&matcher, a),
                 &mut |_| Ok(()),
             );
             if guard {
@@ -1376,102 +1257,28 @@ mod tests {
 
     #[test]
     fn accumulator_direct_predicate_skips_vm_scratch_hydration() {
-        use super::{
-            ExecutableIncrementalEvaluator, ExecutableSymbolEvaluator, NavigationReadView,
-        };
-        use crate::config::MatchRecognizeConfig;
-        use crate::core::SymbolEvalMode;
-        use crate::execution::matching::program::contracts::SymbolProgramTable;
-        use crate::execution::matching::{
-            add_count_accumulator, predicate_test_helper, test_user_symbol_program,
-        };
-        use crate::nfa::CompiledAutomaton;
-        use crate::planning::predicate::VmScalarType;
-        use datafusion::logical_expr::{col, lit};
-        use datafusion::physical_expr::PhysicalExpr;
-        use datafusion::scalar::ScalarValue;
-
-        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let compiled =
-            Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()]).unwrap());
-        let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::UInt32, false),
-            Field::new("__mr_symbol_a", DataType::Boolean, false),
-        ]));
-        let base = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(UInt32Array::from(vec![7])) as ArrayRef,
-                Arc::new(BooleanArray::from(vec![true])),
-            ],
-        )
-        .unwrap();
-        let (batch, aggregate, _) = add_count_accumulator(base, a);
+        let a = SymbolId::try_new(1, 2).unwrap();
+        let (batch, aggregate, _) = add_count_accumulator(
+            single_row_symbol_batch(7, &[("__mr_symbol_a", true)]),
+            a,
+        );
         let direct_plan = predicate_test_helper::compile(
             col("__mr_managed_agg_0").eq(lit(1_i64)),
             &[VmScalarType::Int64],
             vec![],
         );
-        let source_expr: Arc<dyn PhysicalExpr> =
-            Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                ScalarValue::Boolean(Some(true)),
-            ));
         let layout = RegisterLayout::builder(0, vec![AggregateLayout::default()])
             .vm_tier(VmTier::Standard)
             .try_build()
             .unwrap();
-        let programs = SymbolProgramTable::try_new(
-            vec![test_user_symbol_program(
-                a,
-                SymbolEvalMode::Incremental,
-                Some(source_expr),
-                None,
-                vec![],
-                Some(direct_plan),
-            )],
-            layout,
-        )
-        .unwrap();
-        let batch_schema = batch.schema();
-        let matcher = build_test_matcher(
-            Arc::clone(&batch_schema),
-            pattern,
-            compiled,
-            &MatchRecognizeConfig::default(),
-            move |input| {
-                input.aggregate_programs = vec![aggregate];
-                input.symbols.symbol_programs = programs;
-            },
-        )
-        .unwrap();
+        let matcher =
+            single_a_direct_matcher(batch.schema(), aggregate, None, direct_plan, layout);
         assert!(matcher.aggregate_backend_set().requires_accumulator_state());
         assert!(!matcher.aggregate_backend_set().is_registers_only());
-        let evaluator = matcher.symbol_programs()[a.index()]
-            .user()
-            .unwrap()
-            .evaluator();
-        let ExecutableSymbolEvaluator::Incremental(
-            ExecutableIncrementalEvaluator::Direct { predicate, .. },
-        ) = evaluator
-        else {
-            panic!("expected direct predicate");
-        };
-
-        let input = BatchCollection::try_new(vec![batch], batch_schema).unwrap();
+        let predicate = direct_predicate(&matcher, a);
+        let input = single_batch_collection(batch);
         let mut engine_state = AggregateEngineState::default();
-        let mut engine = AggregateEngine::new(
-            &matcher,
-            matcher.program.base_variant(),
-            &input,
-            &matcher.program.aggregate_hot_tables().columns,
-            &mut engine_state,
-            0,
-            0,
-            0,
-            1,
-        );
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
+        let mut engine = init_single_row_engine(&matcher, &input, &mut engine_state);
         let registers = matcher.runtime_vm_layout().initial_registers();
 
         for (count, expected) in [
@@ -1509,59 +1316,25 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn offset_case(
         with_alternation: bool,
-    ) -> (
-        crate::execution::matching::PatternMatcher,
-        BatchCollection,
-        SymbolId,
-    ) {
-        use crate::execution::matching::{add_count_register, deterministic_test_config};
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::UInt32, false),
-            Field::new("__mr_symbol_a", DataType::Boolean, false),
-            Field::new("__mr_symbol_b", DataType::Boolean, false),
-        ]));
-        let base = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(UInt32Array::from(vec![0])) as ArrayRef,
-                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
-                Arc::new(BooleanArray::from(vec![false])) as ArrayRef,
-            ],
-        )
-        .unwrap();
+    ) -> (PatternMatcher, BatchCollection, SymbolId) {
+        let base = single_row_symbol_batch(
+            0,
+            &[("__mr_symbol_a", true), ("__mr_symbol_b", false)],
+        );
         let repeated = if with_alternation {
-            Pattern::Alternation(vec![
-                Pattern::Symbol(Symbol::Named("A".into())),
-                Pattern::Symbol(Symbol::Named("B".into())),
-            ])
+            Pattern::Alternation(vec![sym("A"), sym("B")])
         } else {
-            Pattern::Symbol(Symbol::Named("A".into()))
+            sym("A")
         };
         let normalized = NormalizedPattern::Ast(Pattern::Repetition(
             Box::new(repeated),
             RepetitionQuantifier::OneOrMore,
         ));
         let automaton = Arc::new(
-            crate::nfa::CompiledAutomaton::compile(
-                &normalized,
-                &["A".into(), "B".into()],
-            )
-            .unwrap(),
+            CompiledAutomaton::compile(&normalized, &["A".into(), "B".into()]).unwrap(),
         );
         let symbol_id = SymbolId::try_new(1, automaton.num_symbols()).unwrap();
         let (batch, aggregate_program, _) = add_count_register(base, symbol_id);
-        let layout = RegisterLayout::builder(
-            1,
-            vec![AggregateLayout {
-                slot: Some(SlotInfo::int64(0)),
-                value_source: AggregateValueSource::Register { slot: 0 },
-                ..AggregateLayout::default()
-            }],
-        )
-        .vm_tier(VmTier::Compact)
-        .try_build()
-        .unwrap();
         let symbol_programs = test_symbol_programs_with_vm_for_automaton(
             automaton.as_ref(),
             &[],
@@ -1573,7 +1346,7 @@ mod tests {
                 }],
                 vec![],
             ],
-            layout,
+            int64_register_layout(1, Some(VmTier::Compact)),
         );
         let matcher = build_test_matcher(
             batch.schema(),
@@ -1586,61 +1359,36 @@ mod tests {
             },
         )
         .unwrap();
-        let collection =
-            BatchCollection::try_new(vec![batch.clone()], batch.schema()).unwrap();
-        (matcher, collection, symbol_id)
-    }
-
-    #[cfg(target_pointer_width = "64")]
-    fn compact_state(match_start_row: AbsoluteRow) -> ActiveThread {
-        ActiveThread {
-            navigation: None,
-            register_spill: None,
-            accumulators: None,
-            inner: ActiveNFAState {
-                state_id: crate::execution::test_support::test_automaton_state_id(0),
-                path: None,
-                match_start_row,
-
-                registers: [0; 16],
-                deferred_history_fingerprint: 0,
-            },
-            position_tracking: None,
-            labeled_position_tracking: None,
-            primitive_values: None,
-            is_consumed: false,
-        }
+        (matcher, single_batch_collection(batch), symbol_id)
     }
 
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn offset_only_checks_relative_domain_without_history_storage() {
+        let overlong = u32::MAX as usize + 1;
+        let empty_thread = || {
+            make_thread(
+                test_automaton_state_id(0),
+                [0; MAX_INLINE_REGISTERS],
+                None,
+                None,
+                None,
+            )
+        };
+
         let (matcher, collection, sym_id) = offset_case(true);
         let variant = matcher.program.base_variant();
         assert!(variant.requires_position_offset());
         assert!(variant.empty_position_tracking().is_none());
         assert!(variant.empty_labeled_tracking().is_none());
         let mut state = AggregateEngineState::default();
-        let overlong = u32::MAX as usize + 1;
-        let mut engine = AggregateEngine::new(
-            &matcher,
-            variant,
-            &collection,
-            &matcher.program.aggregate_hot_tables().columns,
-            &mut state,
-            0,
-            0,
-            overlong,
-            1,
-        );
-        let mut next = compact_state(AbsoluteRow::ZERO);
+        let mut engine = init_single_row_engine(&matcher, &collection, &mut state);
+        engine.global_row_offset = overlong;
+        let mut next = empty_thread();
         let error = engine
             .record_accepted_row(&mut next, sym_id, 1, &mut |_| Ok(()))
             .unwrap_err();
-        assert!(matches!(
-            error,
-            datafusion::common::DataFusionError::ResourcesExhausted(_)
-        ));
+        assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
 
         let late_origin = u32::MAX as usize + 10_000;
         engine.global_row_offset = late_origin;
@@ -1655,18 +1403,9 @@ mod tests {
         assert!(variant.empty_position_tracking().is_none());
         assert!(variant.empty_labeled_tracking().is_none());
         let mut state = AggregateEngineState::default();
-        let mut engine = AggregateEngine::new(
-            &tracking_free,
-            variant,
-            &collection,
-            &[],
-            &mut state,
-            0,
-            0,
-            overlong,
-            1,
-        );
-        let mut next = compact_state(AbsoluteRow::ZERO);
+        let mut engine = init_single_row_engine(&tracking_free, &collection, &mut state);
+        engine.global_row_offset = overlong;
+        let mut next = empty_thread();
         engine
             .record_accepted_row(&mut next, sym_id, 1, &mut |_| Ok(()))
             .unwrap();
@@ -1681,10 +1420,7 @@ mod tests {
             if let Some(expected) = expected {
                 assert_eq!(result.unwrap().as_u32(), expected);
             } else {
-                assert!(matches!(
-                    result.unwrap_err(),
-                    datafusion::common::DataFusionError::Internal(_)
-                ));
+                assert!(matches!(result.unwrap_err(), DataFusionError::Internal(_)));
             }
         }
     }

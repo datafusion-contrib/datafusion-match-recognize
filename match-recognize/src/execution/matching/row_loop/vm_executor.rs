@@ -153,7 +153,7 @@ mod tests {
     use crate::nfa::{AutomatonStateId, CompiledAutomaton};
     use crate::planning::predicate::{
         DirectPredicatePlan, VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
-        VmTriBool, VmType,
+        VmTriBool,
     };
     use datafusion::arrow::array::{
         ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int64Array,
@@ -592,10 +592,10 @@ mod tests {
             )
             .try_build()
             .unwrap();
-        let decimal_ty = VmType::nullable(VmScalarType::Decimal128 {
+        let decimal_ty = VmScalarType::Decimal128 {
             precision: 30,
             scale: 2,
-        });
+        };
         let source_plan = predicate_test_helper::compile(
             col("decimal").gt(lit(ScalarValue::Decimal128(Some(0), 30, 2))),
             &[],

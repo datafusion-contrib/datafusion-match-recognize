@@ -37,7 +37,6 @@ use crate::execution::metrics::PatternMetrics;
 use crate::nfa::CompiledAutomaton;
 use crate::planning::predicate::{
     DirectPredicatePlan, VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
-    VmType,
 };
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, UInt64Array};
@@ -781,7 +780,7 @@ fn closed_direct_driver_hands_off_short_and_trailing_tails_when_skip_disallowed(
         &[VmScalarType::Int64],
         vec![VmPredicateInputColumn::new(
             "v".into(),
-            Some(VmType::non_null(VmScalarType::Int64)),
+            Some(VmScalarType::Int64),
             VmPredicateInputRole::RowValue,
         )],
     );

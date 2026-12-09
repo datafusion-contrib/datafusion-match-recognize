@@ -18,7 +18,7 @@
 use crate::planning::predicate::{
     DirectPredicatePlan, VmCompileContext, VmManagedPredicateColumn,
     VmMetadataComparisonColumn, VmPredicateInputColumn, VmPredicateInputRole,
-    VmScalarType, VmType, compile_direct_predicate,
+    VmScalarType, compile_direct_predicate,
 };
 use datafusion::logical_expr::{Expr, col, lit};
 
@@ -34,7 +34,7 @@ pub(crate) fn compile(
     ] {
         inputs.push(VmPredicateInputColumn::new(
             name.into(),
-            Some(VmType::non_null(VmScalarType::Int64)),
+            Some(VmScalarType::Int64),
             VmPredicateInputRole::Metadata(source),
         ));
     }
@@ -67,7 +67,7 @@ pub(crate) fn static_boolean(index: usize, scalar: bool) -> DirectPredicatePlan 
             };
             VmPredicateInputColumn::new(
                 format!("flag_{i}"),
-                Some(VmType::non_null(VmScalarType::Bool)),
+                Some(VmScalarType::Bool),
                 role,
             )
         })
