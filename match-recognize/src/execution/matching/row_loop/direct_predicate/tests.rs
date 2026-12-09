@@ -16,7 +16,7 @@
 use super::*;
 use crate::planning::predicate::{
     VmCompileContext, VmPredicateInputColumn, VmPredicateInputRole,
-    compile_direct_predicate, vm_type_from_data_type,
+    compile_direct_predicate, vm_scalar_type_from_data_type,
 };
 use datafusion::logical_expr::{ColumnarValue, Expr, Operator, binary_expr, col, lit};
 use datafusion::physical_expr_common::datum::apply_cmp;
@@ -58,7 +58,7 @@ fn bound(expr: &Expr, schema: &Schema) -> BoundPredicate {
             .map(|f| {
                 VmPredicateInputColumn::new(
                     f.name().clone(),
-                    vm_type_from_data_type(f.data_type(), f.is_nullable()),
+                    vm_scalar_type_from_data_type(f.data_type()),
                     VmPredicateInputRole::RowValue,
                 )
             })
@@ -955,18 +955,18 @@ fn resolved_navigation_sources_preserve_missing_defaults_nulls_and_classifiers()
 fn column_binding_accepts_nullability_changes_and_checks_nulls_at_runtime() {
     use datafusion::arrow::datatypes::Field;
 
-    for (declared_nullable, actual_nullable) in [(false, true), (true, false)] {
-        let context = VmCompileContext::try_new(
-            vec![],
-            vec![VmPredicateInputColumn::new(
-                "x".to_string(),
-                vm_type_from_data_type(&DataType::Int64, declared_nullable),
-                VmPredicateInputRole::RowValue,
-            )],
-            Default::default(),
-        )
-        .unwrap();
-        let plan = compile_direct_predicate(&col("x").gt(lit(0_i64)), &context).unwrap();
+    let context = VmCompileContext::try_new(
+        vec![],
+        vec![VmPredicateInputColumn::new(
+            "x".to_string(),
+            Some(VmScalarType::Int64),
+            VmPredicateInputRole::RowValue,
+        )],
+        Default::default(),
+    )
+    .unwrap();
+    let plan = compile_direct_predicate(&col("x").gt(lit(0_i64)), &context).unwrap();
+    for actual_nullable in [true, false] {
         let schema = Arc::new(Schema::new(vec![Field::new(
             "x",
             DataType::Int64,

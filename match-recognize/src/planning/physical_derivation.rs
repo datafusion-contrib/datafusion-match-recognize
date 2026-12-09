@@ -36,7 +36,7 @@ use crate::planning::logical::{
 use crate::planning::predicate::{
     VmCompileContext, VmManagedPredicateColumn, VmMetadataComparisonColumn,
     VmPredicateInputColumn, VmPredicateInputRole, compile_direct_predicate,
-    vm_type_from_data_type,
+    vm_scalar_type_from_data_type,
 };
 use crate::planning::vm_assembly::{
     AggregateAssembly, AssembledMatchVm, VmAssemblyDowngrade, assemble_match_vm_state,
@@ -275,7 +275,7 @@ fn vm_predicate_inputs(
         };
         inputs.push(VmPredicateInputColumn::new(
             name,
-            vm_type_from_data_type(requirement.data_type(), requirement.nullable()),
+            vm_scalar_type_from_data_type(requirement.data_type()),
             role,
         ));
     }
@@ -298,7 +298,7 @@ fn vm_predicate_inputs(
         let name = metadata.as_ref().to_string();
         inputs.push(VmPredicateInputColumn::new(
             name,
-            vm_type_from_data_type(&metadata.data_type(), metadata.is_nullable()),
+            vm_scalar_type_from_data_type(&metadata.data_type()),
             VmPredicateInputRole::Metadata(role),
         ));
     }
@@ -308,7 +308,7 @@ fn vm_predicate_inputs(
         claimed_names.insert(name.clone());
         inputs.push(VmPredicateInputColumn::new(
             name,
-            vm_type_from_data_type(&DataType::Boolean, true),
+            vm_scalar_type_from_data_type(&DataType::Boolean),
             VmPredicateInputRole::Classifier,
         ));
     }
@@ -323,7 +323,7 @@ fn vm_predicate_inputs(
             // name, so retain one unsupported descriptor instead of choosing
             // a field or rejecting predicates that only read unique sources.
             let ty = if row_name_counts[field.name().as_str()] == 1 {
-                vm_type_from_data_type(field.data_type(), field.is_nullable())
+                vm_scalar_type_from_data_type(field.data_type())
             } else {
                 None
             };
@@ -447,8 +447,7 @@ fn managed_predicate_columns(
         columns[index] = Some(VmManagedPredicateColumn::new(
             index,
             aggregate.column_name(),
-            vm_type_from_data_type(requirement.data_type(), requirement.nullable())
-                .map(|ty| ty.scalar),
+            vm_scalar_type_from_data_type(requirement.data_type()),
         ));
     }
     columns

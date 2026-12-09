@@ -721,7 +721,7 @@ fn counted_serial_cycle_driver(rows: usize, overlap: bool) -> CollectionTestDriv
     };
     use crate::execution::matching::add_nav_register_at;
     use crate::planning::predicate::{
-        VmPredicateInputColumn, VmPredicateInputRole, VmScalarType, VmType,
+        VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
     };
     use datafusion::functions_aggregate::first_last::{
         first_value_udaf, last_value_udaf,
@@ -802,7 +802,7 @@ fn counted_serial_cycle_driver(rows: usize, overlap: bool) -> CollectionTestDriv
         &[VmScalarType::Int64; 4],
         vec![VmPredicateInputColumn::new(
             "__mr_symbol_b".into(),
-            Some(VmType::non_null(VmScalarType::Bool)),
+            Some(VmScalarType::Bool),
             VmPredicateInputRole::RowValue,
         )],
     );
@@ -1231,9 +1231,7 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
         NavigationDatum, NavigationLookup, NavigationReadView,
     };
     use crate::execution::storage::accumulator::MatchAccumulator;
-    use crate::planning::predicate::{
-        VmPredicateInputColumn, VmPredicateInputRole, VmType,
-    };
+    use crate::planning::predicate::{VmPredicateInputColumn, VmPredicateInputRole};
     use datafusion::arrow::array::UInt64Array;
     use datafusion::functions_aggregate::first_last::last_value_udaf;
     use datafusion::logical_expr::{Operator, col};
@@ -1323,12 +1321,12 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
         vec![
             VmPredicateInputColumn::new(
                 "__mr_symbol_check".into(),
-                Some(VmType::non_null(VmScalarType::Bool)),
+                Some(VmScalarType::Bool),
                 VmPredicateInputRole::RowValue,
             ),
             VmPredicateInputColumn::new(
                 "amount".into(),
-                Some(VmType::nullable(VmScalarType::Int64)),
+                Some(VmScalarType::Int64),
                 VmPredicateInputRole::RowValue,
             ),
         ],

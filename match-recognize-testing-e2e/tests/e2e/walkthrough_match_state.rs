@@ -110,7 +110,6 @@ async fn walkthrough_s6_retains_the_documented_typed_sources_and_operations()
                 VmSourceRef::Literal(VmLiteral::Int64(Some(3)))
             ));
             assert_eq!(plan.row_columns(), ["temperature"]);
-            assert_eq!(plan.value_slots(), 3);
             found = true;
         }
         Ok(TreeNodeRecursion::Continue)

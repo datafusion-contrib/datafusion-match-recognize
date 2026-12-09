@@ -64,10 +64,10 @@ impl BoundPredicate {
             .collect::<datafusion::common::Result<Vec<_>>>()?;
         let bind = |source: &VmSourceRef| -> datafusion::common::Result<Source> {
             let column = |column: ResolvedInputColumn,
-                          ty: VmType|
+                          ty: VmScalarType|
              -> datafusion::common::Result<Source> {
                 validate_typed_column(schema, column, ty, "predicate source")?;
-                Ok(Source::Column(column.index(), ty.scalar))
+                Ok(Source::Column(column.index(), ty))
             };
             Ok(match source {
                 VmSourceRef::Literal(v) => Source::Literal(v.clone()),
@@ -75,21 +75,25 @@ impl BoundPredicate {
                     let cell = cells
                         .get(*slot_idx as usize)
                         .ok_or_else(|| invalid_binding("managed source index".into()))?;
-                    let actual = crate::planning::predicate::vm_type_from_data_type(
-                        cell.output_type(),
-                        true,
-                    )
-                    .ok_or_else(|| invalid_binding("managed source type".into()))?;
-                    validate_vm_type_compatibility(actual, *ty, "managed source")?;
+                    let actual =
+                        crate::planning::predicate::vm_scalar_type_from_data_type(
+                            cell.output_type(),
+                        )
+                        .ok_or_else(|| invalid_binding("managed source type".into()))?;
+                    if actual != *ty {
+                        return Err(invalid_binding(format!(
+                            "managed source has VM type {actual:?}, but the predicate declares {ty:?}"
+                        )));
+                    }
                     if let BoundStateSource::Navigation(read) = cell.source() {
                         Source::Navigation(
                             read.clone(),
                             packed.as_ref().and_then(|p| p.resolve(read.lookup())),
-                            ty.scalar,
+                            *ty,
                             cell.nonnull_count_slot(),
                         )
                     } else {
-                        Source::Managed(*slot_idx as usize, cell.clone(), ty.scalar)
+                        Source::Managed(*slot_idx as usize, cell.clone(), *ty)
                     }
                 }
                 VmSourceRef::RowValue { column_ref, ty } => column(
@@ -112,7 +116,7 @@ impl BoundPredicate {
                         .get(*bool_idx as usize)
                         .ok_or_else(|| invalid_binding("static Boolean index".into()))?;
                     let resolved = ResolvedInputColumn::new_validated(col.index());
-                    column(resolved, VmType::nullable(VmScalarType::Bool))?
+                    column(resolved, VmScalarType::Bool)?
                 }
                 VmSourceRef::MatchNumber => Source::MatchNumber,
                 VmSourceRef::MatchSequenceNumber => Source::MatchSequenceNumber,
@@ -143,7 +147,7 @@ impl BoundPredicate {
                             pending.push(Task::FinishGuard);
                         }
                         pending.extend([
-                            Task::Emit(Op::Binary(*op, out_ty.scalar)),
+                            Task::Emit(Op::Binary(*op, *out_ty)),
                             Task::Visit(*right),
                         ]);
                         if guard {
@@ -151,7 +155,7 @@ impl BoundPredicate {
                         }
                         pending.push(Task::Visit(*left));
                     }
-                    PredicateNode::Coalesce { left, right, .. } => {
+                    PredicateNode::Coalesce { left, right } => {
                         pending.extend([
                             Task::FinishGuard,
                             Task::Visit(*right),
@@ -163,10 +167,10 @@ impl BoundPredicate {
                     node => {
                         let (op, input) = match node {
                             PredicateNode::Unary { op, out_ty, input } => {
-                                (Unary::Operator(*op, out_ty.scalar), input)
+                                (Unary::Operator(*op, *out_ty), input)
                             }
                             PredicateNode::Cast { target_ty, input } => {
-                                (Unary::Cast(target_ty.scalar), input)
+                                (Unary::Cast(*target_ty), input)
                             }
                             PredicateNode::IsNull { input } => {
                                 (Unary::NullTest(true), input)
@@ -317,42 +321,25 @@ fn resolve_unique_column<'a>(
 pub(crate) fn validate_typed_column(
     schema: &Schema,
     column: ResolvedInputColumn,
-    expected: VmType,
+    expected: VmScalarType,
     context: &str,
 ) -> datafusion::common::Result<()> {
     let field = schema.field(column.index());
-    let actual = crate::planning::predicate::vm_type_from_data_type(
-        field.data_type(),
-        field.is_nullable(),
-    )
-    .ok_or_else(|| {
-        invalid_binding(format!(
-            "{context} column '{}' has unsupported type {}",
-            field.name(),
-            field.data_type()
-        ))
-    })?;
-    validate_vm_type_compatibility(
-        actual,
-        expected,
-        &format!("{context} column '{}'", field.name()),
-    )
-}
-
-fn validate_vm_type_compatibility(
-    actual: VmType,
-    declared: VmType,
-    source: &str,
-) -> datafusion::common::Result<()> {
-    if actual.scalar != declared.scalar {
+    let actual =
+        crate::planning::predicate::vm_scalar_type_from_data_type(field.data_type())
+            .ok_or_else(|| {
+                invalid_binding(format!(
+                    "{context} column '{}' has unsupported type {}",
+                    field.name(),
+                    field.data_type()
+                ))
+            })?;
+    if actual != expected {
         return Err(invalid_binding(format!(
-            "{source} has VM type {:?}, but the predicate declares {:?}",
-            actual.scalar, declared.scalar
+            "{context} column '{}' has VM type {actual:?}, but the predicate declares {expected:?}",
+            field.name(),
         )));
     }
-    // Physical expressions may conservatively widen logical nullability. Readers
-    // check NULLs dynamically (Source::Column retains only the scalar type), so
-    // both widening and the already-supported narrowing are safe here.
     Ok(())
 }
 

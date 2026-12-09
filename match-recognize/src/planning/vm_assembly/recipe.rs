@@ -34,7 +34,7 @@ use datafusion::logical_expr::{Expr, expr::AggregateFunction};
 
 use crate::planning::extract::is_plain_aggregate;
 use crate::planning::logical::{LogicalManagedAggregate, LogicalMatchProgram};
-use crate::planning::predicate::{direct_column_name, vm_type_from_data_type};
+use crate::planning::predicate::{direct_column_name, vm_scalar_type_from_data_type};
 use crate::planning::semantic_metadata::{
     aggregate_references_semantic_metadata, is_managed_classifier_navigation_aggregate,
 };
@@ -330,7 +330,7 @@ fn supports_leading_first_type(data_type: &DataType) -> bool {
             validate_decimal_precision_and_scale::<Decimal256Type>(*p, *s).is_ok()
         }
         DataType::FixedSizeBinary(1..=16) => true,
-        _ => vm_type_from_data_type(data_type, true).is_some(),
+        _ => vm_scalar_type_from_data_type(data_type).is_some(),
     }
 }
 

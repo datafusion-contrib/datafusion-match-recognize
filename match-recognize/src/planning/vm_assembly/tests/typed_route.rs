@@ -31,7 +31,7 @@ use crate::planning::logical::{
 };
 use crate::planning::predicate::{
     DirectPredicatePlan, PredicateNode, VmBinaryOp, VmCompileError, VmLiteral,
-    VmScalarType, VmSourceRef, VmType,
+    VmScalarType, VmSourceRef,
 };
 use crate::planning::{
     ManagedAggregate, ManagedAggregateBackend, MatchCompilerOptions, NamedExpr,
@@ -766,7 +766,7 @@ fn unsigned_sum_keeps_exact_register_routing() {
             compiled_predicate(&predicates, 0).nodes()[0],
             PredicateNode::Source(VmSourceRef::ManagedSlot {
                 slot_idx: 0,
-                ty: VmType::nullable(VmScalarType::UInt64)
+                ty: VmScalarType::UInt64
             })
         );
         assert_eq!(assembly.register_writers[0], [accumulate(0, 0, true)]);
@@ -1498,8 +1498,8 @@ fn direct_predicate_binds_mixed_managed_static_extraction_and_metadata_sources()
     assert_eq!(writers[0], [accumulate(0, 0, false)]);
     let predicates = compile_predicates(&aggregates, &defines, &symbols, &schema);
     let plan = compiled_predicate(&predicates, 0);
-    let int = VmType::nullable(VmScalarType::Int64);
-    let boolean = VmType::nullable(VmScalarType::Bool);
+    let int = VmScalarType::Int64;
+    let boolean = VmScalarType::Bool;
     assert_eq!(
         plan.nodes(),
         [
@@ -1521,7 +1521,7 @@ fn direct_predicate_binds_mixed_managed_static_extraction_and_metadata_sources()
             PredicateNode::Source(VmSourceRef::Literal(VmLiteral::Int64(Some(0)))),
             PredicateNode::Binary {
                 op: VmBinaryOp::Gt,
-                out_ty: VmType::non_null(VmScalarType::Bool),
+                out_ty: boolean,
                 left: 3,
                 right: 4
             },
@@ -1573,7 +1573,7 @@ fn direct_predicate_supports_navigation_arithmetic_with_managed_slots() {
     );
     let predicates = compile_predicates(&aggregates, &defines, &symbols, &schema);
     let plan = compiled_predicate(&predicates, 1);
-    let int = VmType::nullable(VmScalarType::Int64);
+    let int = VmScalarType::Int64;
     assert_eq!(
         plan.nodes(),
         [
@@ -1594,13 +1594,12 @@ fn direct_predicate_supports_navigation_arithmetic_with_managed_slots() {
             },
             PredicateNode::Binary {
                 op: VmBinaryOp::Le,
-                out_ty: VmType::nullable(VmScalarType::Bool),
+                out_ty: VmScalarType::Bool,
                 left: 0,
                 right: 3
             },
         ]
     );
-    assert_eq!(plan.value_slots(), 3);
     assert!(plan.row_columns().is_empty());
 }
 

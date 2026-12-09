@@ -45,9 +45,9 @@ pub fn validate_decimal_scalar_value(value: &ScalarValue) -> Result<(), ArrowErr
 }
 
 /// Source types remain distinct even when their runtime values share a word.
-pub fn vm_type_from_data_type(ty: &DataType, nullable: bool) -> Option<VmType> {
+pub fn vm_scalar_type_from_data_type(ty: &DataType) -> Option<VmScalarType> {
     use VmScalarType as V;
-    let scalar = match ty {
+    Some(match ty {
         DataType::Boolean => V::Bool,
         DataType::Int8 => V::Int8,
         DataType::Int16 => V::Int16,
@@ -81,8 +81,7 @@ pub fn vm_type_from_data_type(ty: &DataType, nullable: bool) -> Option<VmType> {
             }
         }
         _ => return None,
-    };
-    Some(VmType { scalar, nullable })
+    })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VmMetadataComparisonColumn {
@@ -119,13 +118,13 @@ impl VmManagedPredicateColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VmPredicateInputColumn {
     column_name: String,
-    ty: Option<VmType>,
+    ty: Option<VmScalarType>,
     role: VmPredicateInputRole,
 }
 impl VmPredicateInputColumn {
     pub fn new(
         column_name: String,
-        ty: Option<VmType>,
+        ty: Option<VmScalarType>,
         role: VmPredicateInputRole,
     ) -> Self {
         Self {
@@ -224,7 +223,7 @@ pub fn compile_direct_predicate(
         rows: vec![],
     };
     let (root, ty, slots, work, _) = compiler.lower(expr)?;
-    if ty.scalar != VmScalarType::Bool {
+    if ty != VmScalarType::Bool {
         return Err(VmCompileError::TypeResolutionFailure);
     }
     if work + 1 > context.program_limits.max_operations {
@@ -236,12 +235,11 @@ pub fn compile_direct_predicate(
     Ok(DirectPredicatePlan {
         nodes: compiler.nodes,
         root,
-        value_slots: slots as u16,
         row_columns: compiler.rows,
     })
 }
 // Node, exact type, peak live operands, work, literal-only (scalar negation semantics).
-type Value = (u16, VmType, usize, usize, bool);
+type Value = (u16, VmScalarType, usize, usize, bool);
 struct Compiler<'a> {
     context: &'a VmCompileContext,
     nodes: Vec<PredicateNode>,
@@ -256,7 +254,7 @@ impl Compiler<'_> {
         let (node, ty, slots, work, literal) = match expr {
             Expr::Alias(a) => return self.lower(&a.expr),
             Expr::Literal(value, _) => {
-                let ty = vm_type_from_data_type(&value.data_type(), value.is_null())
+                let ty = vm_scalar_type_from_data_type(&value.data_type())
                     .ok_or(UnsupportedSourceDomain)?;
                 validate_decimal_scalar_value(value)
                     .map_err(|_| UnsupportedSourceDomain)?;
@@ -275,12 +273,12 @@ impl Compiler<'_> {
                     .iter()
                     .find(|x| x.column_name == c.name)
                 {
-                    let scalar = c.scalar_type.ok_or(UnsupportedSourceDomain)?;
-                    vm_type_from_data_type(&scalar.arrow_type(), true)
+                    let ty = c.scalar_type.ok_or(UnsupportedSourceDomain)?;
+                    vm_scalar_type_from_data_type(&ty.arrow_type())
                         .ok_or(UnsupportedSourceDomain)?;
                     VmSourceRef::ManagedSlot {
                         slot_idx: c.slot_idx as u16,
-                        ty: VmType::nullable(scalar),
+                        ty,
                     }
                 } else {
                     let c = self
@@ -306,7 +304,7 @@ impl Compiler<'_> {
                         }
                         role => {
                             let ty = c.ty.ok_or(UnsupportedSourceDomain)?;
-                            vm_type_from_data_type(&ty.scalar.arrow_type(), ty.nullable)
+                            vm_scalar_type_from_data_type(&ty.arrow_type())
                                 .ok_or(UnsupportedSourceDomain)?;
                             if let VmPredicateInputRole::StaticScalar { scalar_idx } =
                                 role
@@ -358,22 +356,21 @@ impl Compiler<'_> {
                 let (input, mut ty, slots, work, literal) = self.lower(e)?;
                 let node = match expr {
                     Expr::IsNull(_) => {
-                        ty = VmType::non_null(T::Bool);
+                        ty = T::Bool;
                         N::IsNull { input }
                     }
                     Expr::IsNotNull(_) => {
-                        ty = VmType::non_null(T::Bool);
+                        ty = T::Bool;
                         N::IsNotNull { input }
                     }
                     Expr::Cast(c) => {
                         // Arrow identity casts preserve even out-of-precision decimals.
-                        if ty.scalar.arrow_type() == *c.field.data_type() {
+                        if ty.arrow_type() == *c.field.data_type() {
                             return Ok((input, ty, slots, work, literal));
                         }
-                        let target =
-                            vm_type_from_data_type(c.field.data_type(), ty.nullable)
-                                .ok_or(UnsupportedCast)?;
-                        if !safe_cast(ty.scalar, target.scalar) {
+                        let target = vm_scalar_type_from_data_type(c.field.data_type())
+                            .ok_or(UnsupportedCast)?;
+                        if !safe_cast(ty, target) {
                             return Err(UnsupportedCast);
                         }
                         ty = target;
@@ -384,13 +381,13 @@ impl Compiler<'_> {
                     }
                     _ => {
                         let op = if matches!(expr, Expr::Not(_)) {
-                            if ty.scalar != T::Bool {
+                            if ty != T::Bool {
                                 return Err(unsupported);
                             }
                             VmUnaryOp::Not
                         } else {
                             if !matches!(
-                                ty.scalar,
+                                ty,
                                 T::Int8
                                     | T::Int16
                                     | T::Int32
@@ -435,18 +432,13 @@ impl Compiler<'_> {
                         }
                 {
                     let (left, l, ls, lw, ll) = self.lower(base_expr)?;
-                    let delta = fixed_temporal_interval_delta(l.scalar, interval_lit)
+                    let delta = fixed_temporal_interval_delta(l, interval_lit)
                         .ok_or(unsupported)?;
                     if self.nodes.len() >= self.context.limits.max_ir_nodes {
                         return Err(ExpressionTooLarge);
                     }
                     let right = self.nodes.len() as u16;
-                    let nullable = l.nullable || delta.is_null();
                     self.nodes.push(N::Source(VmSourceRef::Literal(delta)));
-                    let out_ty = VmType {
-                        scalar: l.scalar,
-                        nullable,
-                    };
                     let op = if b.op == Operator::Plus {
                         VmBinaryOp::AddInterval
                     } else {
@@ -455,11 +447,11 @@ impl Compiler<'_> {
                     (
                         N::Binary {
                             op,
-                            out_ty,
+                            out_ty: l,
                             left,
                             right,
                         },
-                        out_ty,
+                        l,
                         ls.max(2),
                         lw + 2,
                         ll,
@@ -467,17 +459,7 @@ impl Compiler<'_> {
                 } else {
                     let (left, l, ls, lw, ll) = self.lower(&b.left)?;
                     let (right, r, rs, rw, rl) = self.lower(&b.right)?;
-                    let (op, scalar) =
-                        binary_type(b.op, l.scalar, r.scalar).ok_or(unsupported)?;
-                    let nullable = if matches!(
-                        op,
-                        VmBinaryOp::IsDistinctFrom | VmBinaryOp::IsNotDistinctFrom
-                    ) {
-                        false
-                    } else {
-                        l.nullable || r.nullable
-                    };
-                    let out_ty = VmType { scalar, nullable };
+                    let (op, out_ty) = binary_type(b.op, l, r).ok_or(unsupported)?;
                     (
                         N::Binary {
                             op,
@@ -500,7 +482,7 @@ impl Compiler<'_> {
                 }
                 let (left, l, ls, lw, ll) = self.lower(&like.expr)?;
                 let (right, r, rs, rw, rl) = self.lower(&like.pattern)?;
-                if !l.scalar.is_string() || !r.scalar.is_string() {
+                if !l.is_string() || !r.is_string() {
                     return Err(unsupported);
                 }
                 // DataFusion evaluates literal-only LIKE patterns via Arrow's
@@ -544,10 +526,7 @@ impl Compiler<'_> {
                 } else {
                     VmBinaryOp::Like
                 };
-                let out_ty = VmType {
-                    scalar: T::Bool,
-                    nullable: l.nullable || r.nullable,
-                };
+                let out_ty = T::Bool;
                 let binary = N::Binary {
                     op,
                     out_ty,
@@ -588,7 +567,7 @@ impl Compiler<'_> {
             {
                 let (input, ty, slots, work, literal) = self.lower(&func.args[0])?;
                 if !matches!(
-                    ty.scalar,
+                    ty,
                     T::Int8
                         | T::Int16
                         | T::Int32
@@ -626,24 +605,23 @@ impl Compiler<'_> {
         &mut self,
         first: &Expr,
         second: &Expr,
-    ) -> Result<(PredicateNode, VmType, usize, usize, bool), VmCompileError> {
+    ) -> Result<(PredicateNode, VmScalarType, usize, usize, bool), VmCompileError> {
         use PredicateNode as N;
         use VmScalarType as T;
 
         // Fast path for COALESCE(boolean, false) -> IsTrue(first).
         if matches!(second, Expr::Literal(ScalarValue::Boolean(Some(false)), _)) {
             let (input, ty, slots, work, literal) = self.lower(first)?;
-            if ty.scalar != T::Bool {
+            if ty != T::Bool {
                 return Err(VmCompileError::UnsupportedFunctionSignature);
             }
-            let out_ty = VmType::non_null(T::Bool);
             return Ok((
                 N::Unary {
                     op: VmUnaryOp::IsTrue,
-                    out_ty,
+                    out_ty: T::Bool,
                     input,
                 },
-                out_ty,
+                T::Bool,
                 slots,
                 work + 1,
                 literal,
@@ -652,18 +630,10 @@ impl Compiler<'_> {
 
         let (left, l, ls, lw, ll) = self.lower(first)?;
         let (right, r, rs, rw, rl) = self.lower(second)?;
-        let scalar = coalesce_scalar_type(l.scalar, r.scalar)
+        let out_ty = coalesce_scalar_type(l, r)
             .ok_or(VmCompileError::UnsupportedFunctionSignature)?;
-        let out_ty = VmType {
-            scalar,
-            nullable: l.nullable && r.nullable,
-        };
         Ok((
-            N::Coalesce {
-                left,
-                right,
-                out_ty,
-            },
+            N::Coalesce { left, right },
             out_ty,
             ls.max(rs),
             lw + rw + 2,
@@ -976,7 +946,7 @@ fn binary_type(
         let result = BinaryTypeCoercer::new(&a.arrow_type(), &op, &b.arrow_type())
             .get_result_type()
             .ok()?;
-        let result = vm_type_from_data_type(&result, true)?.scalar;
+        let result = vm_scalar_type_from_data_type(&result)?;
         let T::Decimal128 { scale: s_out, .. } = result else {
             return None;
         };

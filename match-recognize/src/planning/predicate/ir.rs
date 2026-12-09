@@ -112,33 +112,6 @@ impl VmScalarType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    feature = "proto",
-    derive(serde::Serialize, serde::Deserialize),
-    serde(deny_unknown_fields)
-)]
-pub struct VmType {
-    pub scalar: VmScalarType,
-    pub nullable: bool,
-}
-
-impl VmType {
-    pub const fn non_null(scalar: VmScalarType) -> Self {
-        Self {
-            scalar,
-            nullable: false,
-        }
-    }
-
-    pub const fn nullable(scalar: VmScalarType) -> Self {
-        Self {
-            scalar,
-            nullable: true,
-        }
-    }
-}
-
 /// Immutable plan literals reuse DataFusion's type, equality and hashing rules.
 pub type VmLiteral = datafusion::common::ScalarValue;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -150,15 +123,15 @@ pub enum VmSourceRef {
     ),
     ManagedSlot {
         slot_idx: u16,
-        ty: VmType,
+        ty: VmScalarType,
     },
     RowValue {
         column_ref: u16,
-        ty: VmType,
+        ty: VmScalarType,
     },
     StaticScalar {
         scalar_idx: u16,
-        ty: VmType,
+        ty: VmScalarType,
     },
     StaticPredicate {
         bool_idx: u16,
@@ -168,19 +141,17 @@ pub enum VmSourceRef {
 }
 
 impl VmSourceRef {
-    pub fn output_type(&self) -> VmType {
+    pub fn output_type(&self) -> VmScalarType {
         match self {
             Self::Literal(literal) => {
-                super::vm_type_from_data_type(&literal.data_type(), literal.is_null())
+                super::vm_scalar_type_from_data_type(&literal.data_type())
                     .expect("admitted literal")
             }
             Self::ManagedSlot { ty, .. }
             | Self::RowValue { ty, .. }
             | Self::StaticScalar { ty, .. } => *ty,
-            Self::StaticPredicate { .. } => VmType::nullable(VmScalarType::Bool),
-            Self::MatchNumber | Self::MatchSequenceNumber => {
-                VmType::non_null(VmScalarType::MetadataI64)
-            }
+            Self::StaticPredicate { .. } => VmScalarType::Bool,
+            Self::MatchNumber | Self::MatchSequenceNumber => VmScalarType::MetadataI64,
         }
     }
 }
@@ -221,22 +192,21 @@ pub enum PredicateNode {
     Source(VmSourceRef),
     Unary {
         op: VmUnaryOp,
-        out_ty: VmType,
+        out_ty: VmScalarType,
         input: u16,
     },
     Binary {
         op: VmBinaryOp,
-        out_ty: VmType,
+        out_ty: VmScalarType,
         left: u16,
         right: u16,
     },
     Coalesce {
         left: u16,
         right: u16,
-        out_ty: VmType,
     },
     Cast {
-        target_ty: VmType,
+        target_ty: VmScalarType,
         input: u16,
     },
     IsNull {
@@ -256,7 +226,6 @@ pub enum PredicateNode {
 pub struct DirectPredicatePlan {
     pub(super) nodes: Vec<PredicateNode>,
     pub(super) root: u16,
-    pub(super) value_slots: u16,
     pub(super) row_columns: Vec<String>,
 }
 
@@ -266,10 +235,6 @@ impl DirectPredicatePlan {
     }
     pub fn root(&self) -> u16 {
         self.root
-    }
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn value_slots(&self) -> u16 {
-        self.value_slots
     }
     pub fn row_columns(&self) -> &[String] {
         &self.row_columns

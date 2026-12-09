@@ -27,7 +27,7 @@ use crate::core::vm::{NavigationValueDomain, RegisterLayout};
 pub(crate) use crate::execution::common::coordinates::checked_match_number;
 use crate::planning::predicate::{
     DirectPredicatePlan, PredicateNode, VmBinaryOp, VmScalarType, VmSourceRef, VmTriBool,
-    VmType, VmUnaryOp,
+    VmUnaryOp,
 };
 use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::{DataType, Schema, TimeUnit};
