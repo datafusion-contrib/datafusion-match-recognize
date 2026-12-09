@@ -47,18 +47,15 @@ impl AnchorPolicy for IgnoreAnchors {
 #[derive(Copy, Clone)]
 pub(crate) struct CheckAnchors {
     pub(crate) virt_row: usize,
-    pub(crate) total_virt_rows: usize,
     pub(crate) absolute_partition_start: usize,
-    pub(crate) has_virtual_end: bool,
+    pub(crate) virtual_end_row: Option<usize>,
 }
 
 impl AnchorPolicy for CheckAnchors {
     #[inline(always)]
     fn anchor_environment(&self) -> Option<AnchorEnvironment> {
         let at_start = self.virt_row == self.absolute_partition_start;
-        if self.has_virtual_end
-            && self.virt_row.checked_add(1) == Some(self.total_virt_rows)
-        {
+        if self.virtual_end_row == Some(self.virt_row) {
             return Some(if at_start {
                 AnchorEnvironment::VirtualStartEndEmpty
             } else {
@@ -81,26 +78,28 @@ impl AnchorPolicy for CheckAnchors {
 #[cfg(test)]
 mod tests {
     use super::{AnchorPolicy, CheckAnchors};
-    use crate::nfa::AnchorEnvironment;
+    use crate::nfa::AnchorEnvironment::{
+        PhysicalInterior, PhysicalStart, VirtualEnd, VirtualStartEndEmpty,
+    };
 
     #[test]
-    fn end_anchor_comparison_is_exact_at_usize_boundary() {
+    fn anchor_environment_tracks_start_and_virtual_end() {
         let mut policy = CheckAnchors {
-            virt_row: usize::MAX - 1,
-            total_virt_rows: usize::MAX,
+            virt_row: 0,
             absolute_partition_start: 0,
-            has_virtual_end: true,
+            virtual_end_row: Some(2),
         };
+        assert_eq!(policy.anchor_environment(), Some(PhysicalStart));
+        policy.update_row(1);
+        assert_eq!(policy.anchor_environment(), Some(PhysicalInterior));
+        policy.update_row(2);
+        assert_eq!(policy.anchor_environment(), Some(VirtualEnd));
 
-        assert_eq!(
-            policy.anchor_environment(),
-            Some(AnchorEnvironment::VirtualEnd)
-        );
+        policy.virtual_end_row = Some(0);
+        policy.update_row(0);
+        assert_eq!(policy.anchor_environment(), Some(VirtualStartEndEmpty));
 
-        policy.update_row(usize::MAX);
-        assert_eq!(
-            policy.anchor_environment(),
-            Some(AnchorEnvironment::PhysicalInterior)
-        );
+        policy.virtual_end_row = None;
+        assert_eq!(policy.anchor_environment(), Some(PhysicalStart));
     }
 }

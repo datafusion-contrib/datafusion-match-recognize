@@ -42,6 +42,7 @@ use crate::execution::matching::row_loop::types::{
     NavigationReadView, PackedNavigationFrameView,
 };
 use crate::execution::matching::row_loop::vm_executor;
+use crate::execution::matching::symbols::BoolColumnProvider;
 use crate::execution::matching::{
     ExecutableIncrementalEvaluator, ExecutableSymbolEvaluator, PatternMatcher,
 };

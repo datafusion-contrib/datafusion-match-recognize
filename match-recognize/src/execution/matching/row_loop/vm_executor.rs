@@ -483,15 +483,14 @@ mod tests {
     }
 
     fn bool_provider(rows: usize) -> MultiBatchBoolColumns {
-        MultiBatchBoolColumns::with_offsets(
+        MultiBatchBoolColumns::from_columns(
             vec![
-                vec![BooleanArray::from(vec![false; rows])],
-                vec![BooleanArray::from(vec![true; rows])],
+                Some(BooleanArray::from(vec![false; rows])),
+                Some(BooleanArray::from(vec![true; rows])),
             ],
             vec![],
             vec![],
-            vec![rows],
-            vec![0],
+            rows,
         )
     }
 

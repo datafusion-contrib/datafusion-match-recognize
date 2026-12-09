@@ -502,17 +502,17 @@ pub(super) fn bind_update_program(
             matches!(bound.update, RegisterUpdate::RetainedRow(..));
         ops.push(bound);
     }
-    Ok(ExecutableAggregateStateProgram::new(
-        ExecutableAccumulationProgram {
+    Ok(ExecutableAggregateStateProgram {
+        accumulation: ExecutableAccumulationProgram {
             ops,
             has_retained_row_updates,
         },
-        ExecutableNavigationProgram::bind(
+        navigation: ExecutableNavigationProgram::bind(
             layout.navigation_writers(logical_symbol),
             packed,
             row_bindings,
         )?,
-    ))
+    })
 }
 
 #[cfg(test)]

@@ -369,12 +369,11 @@ fn fresh_managed_accumulators(
 
 fn bool_test_provider(values: BooleanArray) -> MultiBatchBoolColumns {
     let rows = values.len();
-    MultiBatchBoolColumns::with_offsets(
-        vec![vec![BooleanArray::from(vec![false; rows])], vec![values]],
+    MultiBatchBoolColumns::from_columns(
+        vec![Some(BooleanArray::from(vec![false; rows])), Some(values)],
         vec![],
         vec![],
-        vec![rows],
-        vec![0],
+        rows,
     )
 }
 
@@ -675,16 +674,15 @@ fn pending_consumed_history_verification_resumes_or_discards_without_repeating_t
         schema,
     )
     .unwrap();
-    let provider = MultiBatchBoolColumns::with_offsets(
+    let provider = MultiBatchBoolColumns::from_columns(
         vec![
-            vec![BooleanArray::from(vec![false; rows + 1])],
-            vec![values],
-            vec![BooleanArray::from(vec![false; rows + 1])],
+            Some(BooleanArray::from(vec![false; rows + 1])),
+            Some(values),
+            Some(BooleanArray::from(vec![false; rows + 1])),
         ],
         vec![],
         vec![],
-        vec![rows + 1],
-        vec![0],
+        rows + 1,
     );
     let drive = |ctx: &mut ScanContext, start: bool, policy: YieldPolicy| {
         let mut session = test_session(&matcher, &provider, &input, ctx);
@@ -1031,12 +1029,11 @@ impl RowFinalizationHarness {
         )
         .unwrap();
         let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
-        let provider = MultiBatchBoolColumns::with_offsets(
-            vec![vec![BooleanArray::from(vec![false])], vec![a], vec![b]],
+        let provider = MultiBatchBoolColumns::from_columns(
+            vec![Some(BooleanArray::from(vec![false])), Some(a), Some(b)],
             vec![],
             vec![],
-            vec![1],
-            vec![0],
+            1,
         );
         Self {
             compiled,

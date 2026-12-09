@@ -166,7 +166,7 @@ impl<'a> SymbolEvaluator<'a> {
             return Ok(0);
         }
         let loc = provider
-            .locate_with_work(row, completed)?
+            .locate(row)
             .expect("row bound was checked against the provider length");
         self.evaluate_static_prechecks(
             execution_plan,
@@ -362,19 +362,18 @@ mod tests {
         )
         .unwrap();
         assert!(execution_plan.eager_incremental_ids().contains(&a));
-        let provider = MultiBatchBoolColumns::with_offsets(
+        let provider = MultiBatchBoolColumns::from_columns(
             vec![
-                vec![BooleanArray::from(vec![false, false])],
-                vec![BooleanArray::from(vec![true, false])],
-                vec![BooleanArray::from(vec![false, true])],
+                Some(BooleanArray::from(vec![false, false])),
+                Some(BooleanArray::from(vec![true, false])),
+                Some(BooleanArray::from(vec![false, true])),
             ],
             vec![
-                vec![BooleanArray::from(vec![false, true])],
-                vec![BooleanArray::from(vec![true, false])],
+                BooleanArray::from(vec![false, true]),
+                BooleanArray::from(vec![true, false]),
             ],
             vec![Some(0), Some(1)],
-            vec![2],
-            vec![0],
+            2,
         );
         let evaluator = SymbolEvaluator { symbol_programs };
 
@@ -469,16 +468,15 @@ mod tests {
         or[1] = None;
         let mut membership = vec![Some(true); rows];
         membership[17] = None;
-        let provider = MultiBatchBoolColumns::with_offsets(
+        let provider = MultiBatchBoolColumns::from_columns(
             vec![
-                vec![],
-                vec![BooleanArray::from(vec![false; rows])],
-                vec![BooleanArray::from(membership)],
+                None,
+                Some(BooleanArray::from(vec![false; rows])),
+                Some(BooleanArray::from(membership)),
             ],
-            vec![vec![BooleanArray::from(and)], vec![BooleanArray::from(or)]],
+            vec![BooleanArray::from(and), BooleanArray::from(or)],
             vec![Some(0), Some(1)],
-            vec![rows],
-            vec![0],
+            rows,
         );
         let view = MultiBatchBoolColumns::for_range(provider.backing(), 1, rows).unwrap();
         let mut cache = LaneRowMasks::default();
@@ -543,14 +541,13 @@ mod tests {
         )
         .unwrap();
         let mut physical_columns =
-            vec![vec![BooleanArray::from(vec![false])]; compiled.num_symbols()];
-        physical_columns[high_id.index()] = vec![BooleanArray::from(vec![true])];
-        let provider = MultiBatchBoolColumns::with_offsets(
+            vec![Some(BooleanArray::from(vec![false])); compiled.num_symbols()];
+        physical_columns[high_id.index()] = Some(BooleanArray::from(vec![true]));
+        let provider = MultiBatchBoolColumns::from_columns(
             physical_columns,
-            vec![vec![BooleanArray::from(vec![false])]],
+            vec![BooleanArray::from(vec![false])],
             vec![Some(0)],
-            vec![1],
-            vec![0],
+            1,
         );
         let evaluator = SymbolEvaluator {
             symbol_programs: &symbol_programs,
@@ -602,12 +599,11 @@ mod tests {
             symbol_programs: &symbol_programs,
         };
         let num_symbols = compiled.num_symbols();
-        let provider = MultiBatchBoolColumns::with_offsets(
-            vec![vec![BooleanArray::from(vec![true])]; num_symbols],
+        let provider = MultiBatchBoolColumns::from_columns(
+            vec![Some(BooleanArray::from(vec![true])); num_symbols],
             vec![],
             vec![],
-            vec![1],
-            vec![0],
+            1,
         );
         let mut symbols = SymbolEvaluationContext::new(
             num_symbols,

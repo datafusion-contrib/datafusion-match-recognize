@@ -286,7 +286,7 @@ fn format_match_aware_defines(
         .zip(exec.bound.display.symbol_execution_paths())
         .zip(executable.user_symbol_programs())
     {
-        let mut definition = match program.incremental_define() {
+        let mut definition = match program.evaluator().source_expr() {
             Some(expression) => format!("{name}: {mode} [{expression}]"),
             None => format!("{name}: {mode}"),
         };

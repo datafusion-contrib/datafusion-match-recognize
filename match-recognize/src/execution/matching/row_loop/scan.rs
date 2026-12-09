@@ -177,31 +177,14 @@ impl PatternMatcher {
         entry: CandidateScanEntry,
     ) -> ScanOutcome {
         if session.program.automaton().has_anchors() {
-            let coords = session.coordinates()?;
-            let virt_row = coords
-                .provider_origin
-                .checked_add(session.range.row_idx)
-                .ok_or_else(|| {
-                    DataFusionError::ResourcesExhausted(
-                        "MATCH_RECOGNIZE anchor row cannot be represented as usize"
-                            .to_string(),
-                    )
-                })?;
-            let total_virt_rows = session
-                .range
-                .read_end_row
-                .checked_add(usize::from(session.range.has_virtual_row))
-                .ok_or_else(|| {
-                    DataFusionError::ResourcesExhausted(
-                        "MATCH_RECOGNIZE anchor input end cannot be represented as usize"
-                            .to_string(),
-                    )
-                })?;
             let anchor_policy = CheckAnchors {
-                virt_row,
-                total_virt_rows,
+                // Updated to each row's absolute index before any anchor read.
+                virt_row: 0,
                 absolute_partition_start: session.range.absolute_partition_start,
-                has_virtual_end: session.range.has_virtual_row,
+                virtual_end_row: session
+                    .range
+                    .has_virtual_row
+                    .then_some(session.range.read_end_row),
             };
             self.scan_candidate_impl(session, entry, anchor_policy)
         } else {

@@ -107,12 +107,8 @@ fn single_symbol_matcher(config: &MatchRecognizeConfig) -> PatternMatcher {
 struct PresenceProvider<'a>(&'a [bool]);
 
 impl BoolColumnProvider for PresenceProvider<'_> {
-    fn locate_with_work(
-        &self,
-        _row: usize,
-        _completed: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<Option<RowLocation>> {
-        Ok(None)
+    fn locate(&self, _row: usize) -> Option<RowLocation> {
+        None
     }
 
     fn get_bool_with_loc(&self, _symbol_id: SymbolId, _loc: RowLocation) -> bool {
@@ -641,7 +637,10 @@ fn pruning_scans_only_static_symbols_and_preserves_evaluator_facts() {
         .user()
         .expect("base symbol must keep its executable program");
     assert_eq!(a_program.id(), a_id);
-    assert_eq!(a_program.mode(), crate::core::SymbolEvalMode::Incremental);
+    assert_eq!(
+        a_program.evaluator().mode(),
+        crate::core::SymbolEvalMode::Incremental
+    );
     assert!(Arc::ptr_eq(
         a_program.evaluator().source_expr().unwrap(),
         &predicate
@@ -826,12 +825,8 @@ struct Provider {
     reads: Cell<usize>,
 }
 impl BoolColumnProvider for Provider {
-    fn locate_with_work(
-        &self,
-        row: usize,
-        _: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<Option<RowLocation>> {
-        Ok((row < self.num_rows()).then_some(RowLocation { local_row: row }))
+    fn locate(&self, row: usize) -> Option<RowLocation> {
+        (row < self.num_rows()).then_some(RowLocation { local_row: row })
     }
     fn get_bool_with_loc(&self, symbol: SymbolId, row: RowLocation) -> bool {
         self.get_bool_from_col_with_loc(

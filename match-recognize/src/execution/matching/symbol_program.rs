@@ -198,26 +198,12 @@ impl ExecutableSymbolProgram {
             Self::User(program) => Some(program),
         }
     }
-
-    #[inline]
-    #[cfg(test)]
-    pub(crate) fn mode(&self) -> SymbolEvalMode {
-        self.user()
-            .map(ExecutableUserSymbolProgram::mode)
-            .unwrap_or(SymbolEvalMode::Static)
-    }
 }
 
 impl ExecutableUserSymbolProgram {
     #[inline]
     pub(crate) fn id(&self) -> SymbolId {
         self.id
-    }
-
-    #[inline]
-    #[cfg(test)]
-    pub(crate) fn mode(&self) -> SymbolEvalMode {
-        self.evaluator.mode()
     }
 
     #[inline]
@@ -241,11 +227,6 @@ impl ExecutableUserSymbolProgram {
     }
 
     #[inline]
-    pub(crate) fn incremental_define(&self) -> Option<&Arc<dyn PhysicalExpr>> {
-        self.evaluator.source_expr()
-    }
-
-    #[inline]
     pub(crate) fn static_predicate_and_columns(&self) -> &[ResolvedBoolColumn] {
         &self.static_prechecks.and_columns
     }
@@ -253,17 +234,5 @@ impl ExecutableUserSymbolProgram {
     #[inline]
     pub(crate) fn static_predicate_or_columns(&self) -> &[ResolvedBoolColumn] {
         &self.static_prechecks.or_columns
-    }
-}
-
-impl ExecutableAggregateStateProgram {
-    pub(super) fn new(
-        accumulation: ExecutableAccumulationProgram,
-        navigation: ExecutableNavigationProgram,
-    ) -> Self {
-        Self {
-            accumulation,
-            navigation,
-        }
     }
 }

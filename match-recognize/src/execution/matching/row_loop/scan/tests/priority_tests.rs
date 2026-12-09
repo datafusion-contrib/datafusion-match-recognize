@@ -86,14 +86,13 @@ impl OrderedHarness {
             })
             .unwrap();
         matcher.force_generic_scan_for_test(!compact);
-        let provider = MultiBatchBoolColumns::with_offsets(
-            std::iter::once(vec![BooleanArray::from(vec![false; rows])])
-                .chain(arrays.into_iter().map(|array| vec![array]))
+        let provider = MultiBatchBoolColumns::from_columns(
+            std::iter::once(Some(BooleanArray::from(vec![false; rows])))
+                .chain(arrays.into_iter().map(Some))
                 .collect(),
             vec![],
             vec![],
-            vec![rows],
-            vec![0],
+            rows,
         );
         Self {
             matcher,

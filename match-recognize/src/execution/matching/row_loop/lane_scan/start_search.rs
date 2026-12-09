@@ -365,13 +365,10 @@ impl StaticStartSearch {
                                 location
                             } else {
                                 let found = provider
-                                    .locate_with_work(
-                                        self.row - provider_origin,
-                                        &mut |units| {
-                                            governor.record_completed(units, &is_aborted)
-                                        },
-                                    )?
-                                    .ok_or_else(|| invalid("provider omitted a row"))?;
+                                    .locate(self.row - provider_origin)
+                                    .ok_or_else(|| {
+                                    invalid("provider omitted a row")
+                                })?;
                                 location = Some(found);
                                 found
                             };
