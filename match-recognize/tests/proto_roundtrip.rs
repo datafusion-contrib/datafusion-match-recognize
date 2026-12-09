@@ -2303,3 +2303,116 @@ async fn narrow_boolean_all_of_and_any_of_filters_round_trip() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn trailing_constant_narrowing_classified_filter_round_trip() -> Result<()> {
+    let ctx = build_sql_ctx(MatchRecognizeConfig::default(), 4)?;
+    let worker_ctx = build_worker_task_ctx(MatchRecognizeConfig::default(), 4)?;
+    register_tables(&ctx, 16)?;
+
+    // `flag` (`true`) is a uniform boolean constant between `val` (required by `A`/`C`)
+    // and `tag` (used only by optional `B`). `input_constants` narrows `HashGroupedOrderExec`
+    // (`payload_columns=4/5`) without wrapping `ClassifiedPartitionFilter` in `RestoreFilter`
+    // because `val`'s column index is unchanged, while optional `B`'s `tag` sits at index 4
+    // (out of bounds for the narrowed 4-column input schema).
+    for (pattern, extra_def, needles) in [
+        (
+            "A B?",
+            "",
+            &[
+                "HashGroupedOrderExec",
+                "prune=[packed_comparisons=",
+                "payload_columns=",
+            ][..],
+        ),
+        (
+            "(A | C) B?",
+            ", C AS val = 30",
+            &[
+                "HashGroupedOrderExec",
+                "prune=[packed_comparisons=",
+                "any_of=",
+                "payload_columns=",
+            ][..],
+        ),
+    ] {
+        let sql = format!(
+            "WITH src AS (SELECT k, ts, val, true AS flag, tag FROM events)
+             SELECT k, mn, last_val, last_flag FROM src MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, LAST(val) AS last_val, LAST(flag) AS last_flag
+                 ONE ROW PER MATCH PATTERN ({pattern})
+                 DEFINE A AS val < 15, B AS tag IS NOT NULL{extra_def}
+             ) ORDER BY k, mn"
+        );
+        assert_sql_round_trip(&ctx, &worker_ctx, &sql, needles, false).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sixty_four_symbol_demanded_s64_round_trip() -> Result<()> {
+    let ctx = build_sql_ctx(MatchRecognizeConfig::default(), 2)?;
+    let worker_ctx = build_worker_task_ctx(MatchRecognizeConfig::default(), 2)?;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    // Partition 1 has no zero divisor (`clean_demanded_symbols` sees clean S64);
+    // partition 2 includes val = 0 on an unreached row so S64 stays demanded.
+    let mk = |k: Vec<i64>, ts: Vec<i64>, val: Vec<i64>| -> Result<Vec<RecordBatch>> {
+        Ok(vec![RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(k)),
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(Int64Array::from(val)),
+            ],
+        )?])
+    };
+    let parts = vec![
+        mk(vec![1, 1], vec![1, 2], vec![1, 25])?,
+        mk(vec![2, 2, 2], vec![1, 2, 3], vec![0, 2, 25])?,
+    ];
+    ctx.register_table("s64_events", Arc::new(MemTable::try_new(schema, parts)?))?;
+    let alts = (1..=63)
+        .map(|i| format!("S{i:02}"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let defs = (1..=63)
+        .map(|i| format!("S{i:02} AS val = {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT k, mn, last_val FROM s64_events MATCH_RECOGNIZE (
+             PARTITION BY k ORDER BY ts
+             MEASURES MATCH_NUMBER() AS mn, LAST(val) AS last_val
+             ONE ROW PER MATCH PATTERN (({alts}) S64)
+             DEFINE {defs}, S64 AS 100 / val > 2
+         ) ORDER BY k, mn"
+    );
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let mut has_demanded_64 = false;
+    plan.apply(|node| {
+        if node.name() == "MatchRecognizePatternExec" {
+            has_demanded_64 = node.children()[0]
+                .schema()
+                .field_with_name("__mr_demanded_64")
+                .is_ok();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(
+        has_demanded_64,
+        "expected __mr_demanded_64 column on MatchRecognizePatternExec input"
+    );
+    assert_sql_round_trip(
+        &ctx,
+        &worker_ctx,
+        &sql,
+        &["MatchRecognizePatternExec"],
+        false,
+    )
+    .await
+}

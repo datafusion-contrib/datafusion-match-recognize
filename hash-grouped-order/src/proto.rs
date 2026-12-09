@@ -487,6 +487,7 @@ fn encode_partition_filter(
 fn decode_partition_filter(
     proto: ProtoPartitionMaskExtractor,
     input_schema: &Schema,
+    filter_schema: &Schema,
     ctx: &ExecutionPlanDecodeCtx<'_>,
 ) -> Result<Arc<dyn PartitionMaskExtractor>> {
     match required(proto.kind, "PartitionMaskExtractor.kind")? {
@@ -516,7 +517,9 @@ fn decode_partition_filter(
                 .transpose()?;
             let inner = msg
                 .inner
-                .map(|inner| decode_partition_filter(inner, input_schema, ctx))
+                .map(|inner| {
+                    decode_partition_filter(inner, input_schema, filter_schema, ctx)
+                })
                 .transpose()?;
             BoundedPartitionFilter::wrap(inner, min_rows, max_rows).ok_or_else(|| {
                 plan_datafusion_err!(
@@ -529,8 +532,12 @@ fn decode_partition_filter(
             let projector = Arc::new(projection.make_projector(input_schema)?);
             let inner_proto = required(msg.inner, "RestoreFilter.inner")?;
             let restored_schema = projector.output_schema();
-            let inner =
-                decode_partition_filter(inner_proto, restored_schema.as_ref(), ctx)?;
+            let inner = decode_partition_filter(
+                inner_proto,
+                restored_schema.as_ref(),
+                restored_schema.as_ref(),
+                ctx,
+            )?;
             let restored_exprs = projector.projection().as_ref();
             let indices = inner
                 .referenced_columns()
@@ -574,7 +581,7 @@ fn decode_partition_filter(
                         ext.name
                     )
                 })?;
-            decoder(&ext.payload, input_schema, ctx)
+            decoder(&ext.payload, filter_schema, ctx)
         }
     }
 }
@@ -748,10 +755,6 @@ impl ExtensionPlanFromProto for HashGroupedOrderExec {
         let order_by = sort_exprs_try_from_proto(&proto.order_by, &expr_ctx)?;
         let config =
             decode_config(required(proto.config, "HashGroupedOrderExec.config")?)?;
-        let filter = proto
-            .filter
-            .map(|f| decode_partition_filter(f, input_schema.as_ref(), ctx))
-            .transpose()?;
 
         let payload = proto
             .payload
@@ -797,6 +800,20 @@ impl ExtensionPlanFromProto for HashGroupedOrderExec {
                     output_keys,
                     output_order,
                 })
+            })
+            .transpose()?;
+
+        // Trailing constant narrowing omits `RestoreFilter` when referenced
+        // column indices do not shift, so expose the restored schema to
+        // extension filters while `RestoreFilter` still projects from
+        // `input_schema`.
+        let filter_schema = payload.as_ref().map_or(input_schema.as_ref(), |p| {
+            p.projector.output_schema().as_ref()
+        });
+        let filter = proto
+            .filter
+            .map(|f| {
+                decode_partition_filter(f, input_schema.as_ref(), filter_schema, ctx)
             })
             .transpose()?;
 

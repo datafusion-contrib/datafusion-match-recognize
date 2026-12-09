@@ -172,6 +172,12 @@ fn classify_chunk(
     Ok(())
 }
 
+fn symbol_bit(symbol: crate::core::SymbolId) -> Option<u64> {
+    u32::try_from(symbol.index())
+        .ok()
+        .and_then(|s| 1u64.checked_shl(s))
+}
+
 impl MatchAwareClassification {
     pub(crate) fn partition_filter(
         &self,
@@ -215,7 +221,8 @@ impl MatchAwareClassification {
         self.demanded
             .iter()
             .filter(|p| batch.column(p.output).null_count() == 0)
-            .fold(0, |mask, p| mask | (1u64 << p.symbol.index()))
+            .filter_map(|p| symbol_bit(p.symbol))
+            .fold(0, |mask, bit| mask | bit)
     }
 
     pub(crate) fn needs_neighbors(&self) -> bool {
@@ -367,6 +374,7 @@ impl MatchAwareClassification {
             replacements.push((predicate.output, array));
         }
         for predicate in &self.demanded {
+            let lane_bit = has_lane.then(|| symbol_bit(predicate.symbol)).flatten();
             let mut values = BooleanBufferBuilder::new(rows);
             let mut valid = BooleanBufferBuilder::new(rows);
             let mut at = 0;
@@ -397,8 +405,7 @@ impl MatchAwareClassification {
                         let accepted = mask & 1 != 0;
                         values.append(accepted);
                         valid.append(clean);
-                        if has_lane && clean {
-                            let bit = 1u64 << predicate.symbol.index();
+                        if clean && let Some(bit) = lane_bit {
                             if accepted {
                                 lanes[at + i] |= bit;
                             } else {
@@ -747,6 +754,83 @@ mod tests {
                 "{r}"
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_and_clean_demanded_symbols_skip_bitmask_shift_for_symbol_64()
+    -> Result<()> {
+        use crate::execution::{
+            common::{memory::new_unbounded_state_memory, scheduling::SliceControl},
+            storage::buffer::PartitionedBuffer,
+            stream::ordered_input::OrderedInput,
+        };
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::UInt64Type;
+        use datafusion::{common::ScalarValue, logical_expr::Operator};
+
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                "v",
+                Arc::new(Int64Array::from(vec![5, 20])) as ArrayRef,
+                false,
+            ),
+            (
+                "d64",
+                Arc::new(BooleanArray::from(vec![None::<bool>; 2])),
+                true,
+            ),
+            ("lane", Arc::new(UInt64Array::from(vec![0u64; 2])), false),
+        ])?;
+        let schema = batch.schema();
+        let sym64 = crate::core::SymbolId::try_new(64, 65).unwrap();
+        let classify =
+            |r| Arc::new(StaticClassification::for_predicates(vec![r]).unwrap());
+        let class = MatchAwareClassification {
+            demanded: vec![DemandedPredicate {
+                classifier: classify(StaticRule::Literal(
+                    0,
+                    Operator::Gt,
+                    ScalarValue::Int64(Some(10)),
+                )),
+                symbol: sym64,
+                output: 1,
+            }],
+            offsets_only_demanded: false,
+            classifier: classify(StaticRule::Constant(false)),
+            predicates: Vec::new(),
+            eager: 0b10,
+            lane_column: Some(2),
+            required: 0,
+        };
+        let state = new_unbounded_state_memory();
+        let mut input = PhysicalInput::new(
+            OrderedInput {
+                buffer: PartitionedBuffer::new(schema.clone(), vec![], 1),
+                history: SharedHistoryBuffer::new(schema.clone(), state.new_empty()),
+            },
+            Default::default(),
+            SliceControl::for_test_budget(std::num::NonZeroUsize::MAX),
+            state.new_empty(),
+            None,
+        );
+        let out = class
+            .prepare(&batch, &mut input, &state.new_empty(), None)
+            .await?;
+        let [(1, d64), (2, lane)] = out.as_slice() else {
+            panic!("unexpected replacements: {out:?}");
+        };
+        let prepared = RecordBatch::try_new(
+            schema,
+            vec![batch.column(0).clone(), d64.clone(), lane.clone()],
+        )?;
+        assert_eq!(class.cached_demand(&prepared, 0, sym64), Some(false));
+        assert_eq!(class.cached_demand(&prepared, 1, sym64), Some(true));
+        assert_eq!(class.clean_demanded_symbols(&prepared), 0);
+        assert_eq!(
+            &lane.as_primitive::<UInt64Type>().values()[..],
+            &[0b10, 0b10][..]
+        );
         Ok(())
     }
 }
