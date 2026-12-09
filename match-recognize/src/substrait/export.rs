@@ -380,18 +380,13 @@ fn wrap_caller_window_without_cse<'a>(
     // windows validated against `below.schema()`, every non-CSE column
     // referenced by those CSE expressions (and all non-CSE columns when
     // rebuilding layers to recover pruned `missing` columns) must pass through
-    // identically so inlining never aliases a rewritten column.
+    // identically so inlining never aliases a rewritten or re-qualified column.
     let mut cse_referenced = BTreeSet::new();
     for cse_proj in &cse_layers {
         for (index, (q, f)) in cse_proj.schema.iter().enumerate() {
             if is_cse_field(q, f, source_schema) {
                 for col in cse_proj.expr[index].column_refs() {
-                    if let Ok((cq, cf)) =
-                        cse_proj.input.schema().qualified_field_from_column(col)
-                        && !is_cse_field(cq, cf, source_schema)
-                    {
-                        cse_referenced.insert(Column::new(cq.cloned(), cf.name()));
-                    }
+                    cse_referenced.insert(col.name.clone());
                 }
             }
         }
@@ -403,7 +398,7 @@ fn wrap_caller_window_without_cse<'a>(
                 continue;
             }
             let col = Column::new(q.cloned(), f.name());
-            if missing.is_empty() && !cse_referenced.contains(&col) {
+            if missing.is_empty() && !cse_referenced.contains(f.name()) {
                 continue;
             }
             let Expr::Column(projected) = cse_proj.expr[index].clone().unalias() else {
