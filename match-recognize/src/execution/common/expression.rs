@@ -20,11 +20,14 @@ use std::sync::Arc;
 use crate::planning::logical::LogicalSymbolId;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::catalog::Session;
-use datafusion::common::{DFSchema, DataFusionError, Result, plan_err};
+use datafusion::common::{
+    DFSchema, DataFusionError, Result, internal_err, plan_datafusion_err, plan_err,
+};
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
 use datafusion::logical_expr::{Expr, simplify::SimplifyContext};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_planner::PhysicalPlanner;
 
 /// Classify caller-controlled DEFINE binding failures at their owning boundary.
@@ -72,4 +75,58 @@ pub(crate) fn plan_predicate_expr(
         .coerce(expr, schema)
         .and_then(|expr| planner.create_physical_expr(&expr, schema, state, planning_ctx))
         .map_err(|error| predicate_plan_error(error, symbol_id))
+}
+
+/// Scalar UDFs cache their return field from the DFSchema during lowering.
+/// Preserve qualifiers, but bind against the actual Arrow fields and metadata.
+pub(crate) fn physical_backed_schema(
+    logical: &DFSchema,
+    physical: &Schema,
+) -> Result<DFSchema> {
+    if logical.fields().len() != physical.fields().len() {
+        return internal_err!(
+            "MATCH_RECOGNIZE logical and physical schema widths disagree ({} vs {})",
+            logical.fields().len(),
+            physical.fields().len()
+        );
+    }
+    DFSchema::new_with_metadata(
+        logical
+            .iter()
+            .zip(physical.fields())
+            .map(|((qualifier, _), field)| (qualifier.cloned(), Arc::clone(field)))
+            .collect(),
+        physical.metadata().clone(),
+    )
+}
+
+/// Normalize an aggregate's ordering requirement for unordered matcher input.
+///
+/// Matcher rows arrive chronologically rather than in an aggregate's `ORDER BY`
+/// order, so reject accumulators that strictly require presorted input and tell
+/// beneficial-ordering accumulators to sort internally using the separately
+/// evaluated sort keys.
+pub(crate) fn normalize_unordered_aggregate_ordering(
+    aggregate: Arc<AggregateFunctionExpr>,
+    route: &str,
+) -> Result<Arc<AggregateFunctionExpr>> {
+    let sensitivity = aggregate.order_sensitivity();
+    if sensitivity.hard_requires() {
+        return plan_err!(
+            "MATCH_RECOGNIZE {route} aggregate '{}' cannot apply ORDER BY because its accumulator requires presorted input",
+            aggregate.fun().name()
+        );
+    }
+    if sensitivity.is_beneficial() {
+        return Arc::clone(&aggregate)
+            .with_beneficial_ordering(false)?
+            .map(Arc::new)
+            .ok_or_else(|| {
+                plan_datafusion_err!(
+                    "MATCH_RECOGNIZE {route} aggregate '{}' cannot accept unordered input for ORDER BY",
+                    aggregate.fun().name()
+                )
+            });
+    }
+    Ok(aggregate)
 }

@@ -24,7 +24,8 @@ use crate::core::{
     SymbolEvalMode, SymbolId, classifier_bits_col_name,
 };
 use crate::execution::common::expression::{
-    plan_predicate_expr, validate_predicate_type,
+    normalize_unordered_aggregate_ordering, physical_backed_schema, plan_predicate_expr,
+    validate_predicate_type,
 };
 use crate::execution::deferred::DeferredEvaluatorFactory;
 use crate::execution::matching::ExecutableMatchProgram;
@@ -249,6 +250,10 @@ fn build_aggregate_programs(
     session_state: &dyn Session,
     planning_ctx: &PhysicalPlanningContext,
 ) -> Result<Vec<AggregateProgram>> {
+    if routed_aggregates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expr_schema = physical_backed_schema(logical_schema, input_schema)?;
     let mut aggregate_programs = Vec::with_capacity(routed_aggregates.len());
 
     for routed in routed_aggregates {
@@ -261,7 +266,7 @@ fn build_aggregate_programs(
             .map(|expr| {
                 planner.create_physical_expr(
                     expr,
-                    logical_schema,
+                    &expr_schema,
                     session_state,
                     planning_ctx,
                 )
@@ -275,7 +280,7 @@ fn build_aggregate_programs(
             .map(|sort_expr| {
                 let physical_expr = planner.create_physical_expr(
                     &sort_expr.expr,
-                    logical_schema,
+                    &expr_schema,
                     session_state,
                     planning_ctx,
                 )?;
@@ -303,15 +308,7 @@ fn build_aggregate_programs(
             .build()
             .map(Arc::new)?;
 
-        // Like Deferred, managed accumulators consume rows in matcher arrival
-        // order and cannot satisfy an aggregate's presorted-input requirement.
-        if agg_expr.order_sensitivity().hard_requires() {
-            return plan_err!(
-                "MATCH_RECOGNIZE managed aggregate '{}' cannot apply ORDER BY \
-                 because its accumulator requires presorted input",
-                agg_expr.fun().name()
-            );
-        }
+        let agg_expr = normalize_unordered_aggregate_ordering(agg_expr, "managed")?;
 
         aggregate_programs.push(AggregateProgram::try_new(
             routed.id(),
@@ -334,9 +331,11 @@ fn build_symbol_programs(
     routed: &RoutedMatchProgram,
     bindings: &MatcherInputBindings,
     logical_schema: &DFSchema,
+    input_schema: &Schema,
     session_state: &dyn Session,
     planning_ctx: &PhysicalPlanningContext,
 ) -> Result<SymbolProgramTable> {
+    let expr_schema = physical_backed_schema(logical_schema, input_schema)?;
     let history_dependencies = routed
         .deferred()
         .map(DeferredProgramSpec::predicate_history_dependencies)
@@ -380,7 +379,7 @@ fn build_symbol_programs(
             }
             let binder = PhysicalPredicateBinder {
                 planner,
-                schema: logical_schema,
+                schema: &expr_schema,
                 state: session_state,
                 planning_ctx,
                 symbol_id: symbol.id(),
@@ -806,6 +805,7 @@ impl<'a> PhysicalMatchBinder<'a> {
             &routed,
             &bindings,
             logical_schema,
+            &physical_schema,
             session_state,
             planning_ctx,
         )?;
@@ -1230,13 +1230,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn aggregate_program_uses_physical_input_nullability() -> Result<()> {
+    fn build_widened_array_agg(argument: Expr) -> Result<(Schema, AggregateProgram)> {
         let list_type =
             DataType::List(Arc::new(Field::new_list_field(DataType::Int64, true)));
         let aggregate_field = Field::new("aggregate", list_type, true);
-        // Physical projection widened the input. ARRAY_AGG must see that change
-        // when deciding whether IGNORE NULLS needs to filter its input.
         let logical_schema = DFSchema::try_from(Schema::new(vec![
             Field::new("x", DataType::Int64, false),
             aggregate_field.clone(),
@@ -1247,7 +1244,7 @@ mod tests {
         ]);
         let function = AggregateFunction::new_udf(
             datafusion::functions_aggregate::array_agg::array_agg_udaf(),
-            vec![col("x")],
+            vec![argument],
             false,
             None,
             vec![],
@@ -1265,7 +1262,7 @@ mod tests {
             managed: vec![ResolvedInputColumn::new_validated(1)],
             static_extractions: vec![],
         };
-        let programs = build_aggregate_programs(
+        let mut programs = build_aggregate_programs(
             &DefaultPhysicalPlanner::default(),
             &[routed],
             &bindings,
@@ -1274,12 +1271,58 @@ mod tests {
             &SessionContext::new().state(),
             &PhysicalPlanningContext::default(),
         )?;
-        let mut accumulator = programs[0].expression().create_accumulator()?;
+        Ok((input_schema, programs.pop().unwrap()))
+    }
+
+    #[test]
+    fn aggregate_program_uses_physical_input_nullability() -> Result<()> {
+        // Physical projection widened the input. ARRAY_AGG must see that change
+        // when deciding whether IGNORE NULLS needs to filter its input.
+        let (_, program) = build_widened_array_agg(col("x"))?;
+        let mut accumulator = program.expression().create_accumulator()?;
         accumulator.update_batch(&[Arc::new(Int64Array::from(vec![
             Some(1),
             None,
             Some(2),
         ]))])?;
+        let ScalarValue::List(result) = accumulator.evaluate()? else {
+            panic!("ARRAY_AGG must produce a list");
+        };
+        let expected = Int64Array::from(vec![1, 2]);
+        assert_eq!(result.value(0).as_ref(), &expected as &dyn Array);
+        Ok(())
+    }
+
+    #[test]
+    fn aggregate_program_scalar_udf_uses_physical_input_nullability() -> Result<()> {
+        use datafusion::arrow::array::new_null_array;
+        use datafusion::arrow::record_batch::RecordBatch;
+
+        // Scalar UDFs cache their return field during lowering; lowering against
+        // the physical-backed schema keeps COALESCE(x, x) nullable so ARRAY_AGG
+        // preserves IGNORE NULLS and skips NULLs.
+        let argument =
+            datafusion::functions::core::coalesce().call(vec![col("x"), col("x")]);
+        let (input_schema, program) = build_widened_array_agg(argument)?;
+        let input_schema = Arc::new(input_schema);
+        assert!(program.expression().ignore_nulls());
+        assert!(
+            program.input_expressions()[0]
+                .return_field(&input_schema)?
+                .is_nullable()
+        );
+        let batch = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(2)])),
+                new_null_array(input_schema.field(1).data_type(), 3),
+            ],
+        )?;
+        let input = program.input_expressions()[0]
+            .evaluate(&batch)?
+            .into_array(batch.num_rows())?;
+        let mut accumulator = program.expression().create_accumulator()?;
+        accumulator.update_batch(&[input])?;
         let ScalarValue::List(result) = accumulator.evaluate()? else {
             panic!("ARRAY_AGG must produce a list");
         };

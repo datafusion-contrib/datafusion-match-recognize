@@ -48,6 +48,7 @@ use crate::core::{
     AggregateId, NavigationOffset, StaticPredicateKind, SymbolEvalMode, SymbolId,
 };
 use crate::execution::classification::{OffsetColumns, PackedAnchors};
+use crate::execution::common::expression::normalize_unordered_aggregate_ordering;
 use crate::execution::deferred::DeferredHistoryProjection;
 use crate::execution::matching::program::contracts::{
     AggregateProgram, ExecutableMatchProgramInput, ExecutableSymbolProgramInput,
@@ -494,13 +495,17 @@ pub(super) fn decode_program(
                         )
                     },
                 )?;
-            AggregateProgram::try_new(
-                id,
+            let expression = normalize_unordered_aggregate_ordering(
                 tables.aggregate(
                     agg.expression,
                     &input_schema,
                     "AggregateProgram.expression",
                 )?,
+                "managed",
+            )?;
+            AggregateProgram::try_new(
+                id,
+                expression,
                 agg.function_display,
                 agg.backend,
                 agg.accumulator_input_mode,
