@@ -125,15 +125,18 @@ input row and stable summary fields at that boundary. A node requesting
 For a legacy one-row node requesting an unsupported measure such as a distinct
 sum, import groups the selected rows and reconstructs the requested fields.
 Current SQL plans export that grouped aggregate as a standard relation.
-The finalization flag must agree with this required feature. Row-stream
-boundaries omit it and retain their source rows-per-match mode.
+`semantic_node_finalizes_one_row` is part of `match_recognize.extension_v0`
+(not a separate required feature) and requires `semantic_node = true`.
+Row-stream boundaries omit it and retain their source rows-per-match mode.
 
 Current exports identify source fields by zero-based ordinals into the
 `ExtensionSingleRel` input: `SourceExpression.input_field` for ordinary columns
-and `PatternFieldRef.input_field` for symbol-qualified values. The positional
-feature is required for every payload. Source names are not accepted on the wire.
-Both semantic-node boundaries require this marker and carry retained source
-passthrough ordinals, followed by generated fields. Import uses these identities
+and `PatternFieldRef.input_field` for symbol-qualified values. Positional
+`input_field` ordinals are part of `match_recognize.extension_v0` (not a
+separate required feature); source names are not accepted on the wire, and
+missing or out-of-range ordinals or unknown required-feature strings are
+rejected. Both semantic-node boundaries carry retained source passthrough
+ordinals, followed by generated fields. Import uses these identities
 even when the output field count already matches; equal names and types do not identify equal values.
 An empty retained-source list is valid for summary-only output.
 Retained prepared window fields carry their full source-based window expression
@@ -160,21 +163,27 @@ without a matcher use DataFusion's standard substring function encoding.
 If a node has no `BoundMatchSource`, export rejects it. Reconstructing source
 meaning from physical expressions or generated columns would be ambiguous.
 The [`export_input`](../../match-recognize/src/substrait/export.rs) helper removes
-safe preparation projections and windows. It preserves source boundaries such
-as filters, limits and aliases, and recovers required source columns when a
-preparation projection has pruned them. Custom producers must serialize this
-same relation alongside `encode_match_recognize_detail`, because the detail's
-field ordinals refer to its schema.
+safe preparation projections and windows, inlining DataFusion `__common_expr_*`
+CSE helper projections across prepared projections, stacked prepared windows,
+and caller-owned windows beneath matcher windows. It preserves source boundaries
+such as filters, limits and aliases, and recovers required source columns when a
+preparation or CSE helper projection has pruned them. Custom producers must
+serialize this same relation alongside `encode_match_recognize_detail`, because
+the detail's field ordinals refer to its schema.
 
 Prepared-expression checks first apply DataFusion type coercion and, when
 expressions still differ, run DataFusion's `ExprSimplifier` over safe,
 non-fallible subtrees together with Boolean identity folding (`AND true` /
-`OR false`). Safe subtrees cover bound columns, lossless integer and
-`Float32 -> Float64` widening casts on bound columns, comparisons, Boolean
-connectives and null/truth tests, `BETWEEN`, `IN` lists, and pure literal
-expressions (including `Volatility::Immutable` scalar functions on pure literal
-arguments). Volatile or stable functions, function calls over non-literal
-arguments, and fallible casts are excluded from simplification.
+`OR false`). Safe subtrees cover bound columns, lossless integer, string,
+`Decimal128`, and lossless `Float32`/narrow-int-to-float widening casts over
+safe subtrees, wrapping integer `+`/`-`/`*`, safe integer `/` and `%` by
+nonzero literal divisors (excluding `-1` for `/`), overflow-free `Decimal128`
+`+`/`-`/`*`, signed-integer/float unary `-`, same-width `Float32`/`Float64`
+arithmetic, `CASE`, comparisons, Boolean connectives and null/truth tests,
+`BETWEEN`, `IN` lists, default-escape `LIKE`, and pure literal expressions
+(including `Volatility::Immutable` scalar functions on pure literal arguments).
+Volatile or stable functions, function calls over non-literal arguments, and
+fallible casts are excluded from simplification.
 
 Some rewrites remain unsupported. Filtering above prepared navigation can
 change what LAG or LEAD sees when the source specification is rebuilt. Changing
@@ -255,8 +264,9 @@ Source expressions follow these rules:
 
 - Ordinary source columns use `input_field` ordinals. Symbol-qualified values
   use `pattern_field` with a symbol and input ordinal.
-- Every payload requires the positional feature. Missing or out-of-range
-  ordinals are rejected.
+- Positional `input_field` ordinals are part of `match_recognize.extension_v0`
+  (not a separate required feature). Missing or out-of-range ordinals and
+  unknown required-feature strings are rejected.
 - `wildcard_symbol` means only `COUNT(symbol.*)`. It has no positional
   arguments and cannot use `DISTINCT`.
 

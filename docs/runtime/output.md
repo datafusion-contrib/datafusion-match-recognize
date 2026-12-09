@@ -196,19 +196,28 @@ and `AFTER MATCH SKIP`.
 | Input endpoints | Direct (`DirectEdge`) | `FIRST`/`LAST` with literal logical offsets `0..=256` (`MAX_DIRECT_EDGE_OFFSET = 256`), physical `PREV`/`NEXT` (checked separately for physical shift bounds and optional literal defaults), and compound `PREV`/`NEXT(FIRST/LAST(...))` over retained match and partition history without emitting synthetic navigation buffer rows. Missing symbols or out-of-bounds targets yield `NULL` or the literal default while preserving in-bounds SQL `NULL`s. Logical offsets `> 256` retain ordinary evaluation. |
 | Metadata endpoints | Direct | Bare or `FIRST`/`LAST` `CLASSIFIER()` and `MATCH_SEQUENCE_NUMBER()`. Nonempty bare metadata selects the last assigned row; `FIRST`/`LAST` include excluded rows. For an empty match, bare sequence number is `1` and classifier / explicit `FIRST`/`LAST` metadata are `NULL`. |
 | Typed value reductions | Direct (`DirectSliceAgg` / `DirectRegister`) | `SUM`, `MIN`, `MAX`, `AVG`, and `COUNT(column)` on `Int32`, `Int64`, `Float32`, `Float64`, and `Decimal128`, subject to supported result types (`Float32` requires `Float64` results except for `COUNT`; decimal-result `AVG` requires precision at most 25 and nonnegative scale). `SUM`/`MIN`/`MAX`/`AVG` also admit infallible widening casts from `Int32` to `Int64`, and from `Int32`, `Int64`, `Float32`, or `Decimal128` to `Float64`. `DirectRegister` forwards an already-computed `DEFINE` register from a winning candidate; `DirectSliceAgg` reduces assigned rows from the elected match. Both include excluded assignments and skip `NULL`s (empty selection gives `0` for `COUNT` and `NULL` otherwise). |
-| General measures | DataFusion aggregate | Any measure list with a user `FILTER`, `DISTINCT`, reduction `ORDER BY`, unsupported type/argument, logical offset `> 256`, or input-column summaries in programmatic plans with unprepared floating-point partition keys. |
+| General measures | DataFusion aggregate | Any measure list with a user `FILTER`, `DISTINCT`, reduction `ORDER BY`, unsupported type/argument, or logical offset `> 256`. |
 
-Before summary admission, logical planning simplifies several common patterns so
-they can use direct finalizers or avoid extra work: plain unqualified
-`FIRST`/`LAST`, `MIN`/`MAX`, `BOOL_AND`/`BOOL_OR`, and `BIT_AND`/`BIT_OR` of an
-exact partition key reuse that key when every match consumes a row (preserving
-float signed-zero semantics by keeping float `MIN`/`MAX` and `FIRST`/`LAST` on
-actual selected rows); `COUNT(symbol.key)` lowers to the symbol's row count with
-a `NULL`-key guard when needed; an outer query discarding every aggregate value
-can request one representative per match (except for float keys); and filtered
-aggregates with fallible or volatile sort keys evaluate their filter once to
-guard the sort key. See [`planning/measures.rs`](../../match-recognize/src/planning/measures.rs)
-and [`planning/logical/output.rs`](../../match-recognize/src/planning/logical/output.rs).
+Three separate stages simplify, recover, or guard one-row measures:
+
+- **Pre-admission logical simplifications**
+  ([`planning/measures/simplify.rs`](../../match-recognize/src/planning/measures/simplify.rs)):
+  plain unqualified `FIRST`/`LAST`, `MIN`/`MAX`, `BOOL_AND`/`BOOL_OR`, and
+  `BIT_AND`/`BIT_OR` of an exact partition key reuse that key when every match
+  consumes a row (preserving float signed-zero semantics by keeping float
+  `MIN`/`MAX` and `FIRST`/`LAST` on actual selected rows), and
+  `COUNT(symbol.key)` lowers to the symbol's row count with a `NULL`-key guard
+  when needed.
+- **Post-optimization physical folding**
+  ([`execution/physical/planner.rs`](../../match-recognize/src/execution/physical/planner.rs),
+  `fold_one_row_aggregate`): when DataFusion's logical optimizer prunes measures
+  so only direct-eligible (or zero) aggregates remain on a grouped `Aggregate`,
+  physical planning folds it back into `SelectedSummaries` (skipping float
+  partition keys when the outer projection is non-empty).
+- **DataFusion-aggregate fallback**
+  ([`planning/measures.rs`](../../match-recognize/src/planning/measures.rs),
+  `prepare_filtered_inputs`): filtered aggregates with fallible or volatile
+  arguments or sort keys evaluate their filter once to guard those inputs.
 
 At runtime, compact summaries use one resumable preparation cursor for captured
 facts, winning registers, input reductions, and offset endpoints. Typed reductions

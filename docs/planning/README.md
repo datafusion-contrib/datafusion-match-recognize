@@ -53,15 +53,18 @@ An empty summary list still means one row per selected match.
 
 ### Remove unused values without removing matches
 
-The facade's projection rule handles a direct `Projection -> MatchRecognize`
-shape. It can remove unused input columns, metadata, classifier flags, or
+The facade's projection rule handles direct `Projection -> MatchRecognize` and
+`Projection -> Limit* -> MatchRecognize` shapes (walking through zero or more
+`Limit` nodes placed below `Projection` by `PushDownLimit`).
+It can remove unused input columns, metadata, classifier flags, or
 complete summary pairs. Surviving summary IDs stay unchanged. Dependencies in
 aggregate arguments, filters, and ordering remain available, even when they
 are not visible output columns.
 
 A child-schema change remaps visible and private field positions together.
 Pruning every visible summary does not turn summary output into row output or
-remove its cardinality requirement. Other plan shapes retain their full output
+remove its cardinality requirement. Other plan shapes (such as intervening
+non-`Limit` operators or other parent operators) retain their full output
 description rather than assuming the same proof applies.
 
 [Logical validation](../../match-recognize/src/planning/logical/program.rs)
@@ -210,7 +213,7 @@ reference agrees. MEASURES and selected-output accumulators remain common.
 - [Candidate state and register layout](../runtime/match_state.md)
 - [Plan display and observations](../explain.md#read-evaluator-and-state-choices)
 
-Use `cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::`
+Use `cargo test -p match-recognize-testing-e2e --test e2e -- route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::`
 for route/backend selection and
 `cargo test -p datafusion-match-recognize --all-features`
 for changes spanning VM construction and execution.
@@ -265,7 +268,7 @@ normalization or pruning of structural impossibilities.
 ## Check a planning change
 
 Run commands from the repository root. Use `cargo sqltest .srt` for adaptation,
-`cargo test -p match-recognize-testing-e2e --test e2e output_semantics_confidence:: selected_summary_filters::`
+`cargo test -p match-recognize-testing-e2e --test e2e -- output_semantics_confidence:: selected_summary_filters::`
 for output dependencies, and `cargo sqltest explain` for physical plans. Pattern
 compilation has `cargo test -p datafusion-match-recognize --lib nfa::`; facade rewrites
 have `cargo test -p match-recognize-testing-e2e --test e2e optimizer_source_confidence::`.

@@ -27,7 +27,7 @@ fields are reserved. Out-of-range ordinals are rejected.
 
 The NULL cases use case-local tables. Static cases make NULL sort placement,
 UNKNOWN DEFINE rejection, aggregate NULL handling, and PREV defaults observable.
-The optional aggregate case also checks candidate SUM over mixed and all-NULL
+The aggregate case also checks candidate SUM over mixed and all-NULL
 inputs. Expected rows are authored in the manifest without SQL or exporter
 round trips.
 
@@ -37,8 +37,8 @@ The manifest selects each reviewed plan and supplies its input tables, expected
 schema and rows, or expected error stage and message. The plan JSON
 owns the wire URL, schema version, and required-feature declarations.
 
-The runner verifies unique plan paths, exact coverage of the plan files, and
-schema-aware DEFINE requirements before selecting executions. Negative plans
+The runner verifies unique plan paths and exact `.mrplan.json` coverage, then
+executes every manifest case unconditionally. Negative plans
 observe errors from complete-plan import or execution; they do not substitute a
 detail-only precheck for importer rejection. Error stages are `import` and
 `execution`. These test files check this adapter's behavior; they do not certify

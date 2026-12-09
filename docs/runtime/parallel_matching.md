@@ -143,14 +143,14 @@ an execution route before reading rows and do not change match semantics.
 ## Keyed input
 
 A keyed query needs bounded input ordered by every partition key and the SQL
-row ordering. For non-raw-float column partition keys, `HaloChunkExec` and
+row ordering. For column partition keys, `HaloChunkExec` and
 `HaloFinalizeExec` run in parallel keyed mode (`Distribution::KeyPartitioned`),
 omitting the synthetic `__mr_halo_group_id` column and identifying chunks
 directly by `(partition_by..., __mr_halo_chunk_id)`. Because each physical
 partition owns complete logical keys, chunk IDs are collision-free across
 partitions and distributed workers, and multi-partition pre-sorted inputs are
-eligible without coalescing to one partition. Programmatic raw-float partition
-keys continue to use the single-partition `__mr_halo_group_id` path.
+eligible without coalescing to one partition. Non-column partition keys
+continue to use the single-partition `__mr_halo_group_id` path.
 
 Planning uses row-count and distinct-count statistics to avoid splitting input
 whose existing keys already provide enough parallel work. These values are
@@ -168,7 +168,7 @@ even when it qualifies.
 
 Read the parallel plan upward from its ordered input. `HaloChunkExec` forms
 the work units, and a hash exchange distributes them to ordinary matchers.
-When output needs global match numbers, unpartitioned and raw-float keyed plans
+When output needs global match numbers, unpartitioned and non-column keyed plans
 use an order-preserving merge (`SortPreservingMergeExec`) before
 single-partition `HaloFinalizeExec`; parallel keyed plans repartition matched
 rows by `PARTITION BY` keys with order preserved so `HaloFinalizeExec` renumbers
@@ -184,7 +184,7 @@ measure, filter, sort key or final projection still requires global numbering.
 Consumers obtain any required ordering or distribution through DataFusion's
 ordinary physical requirements.
 
-Unpartitioned (and raw-float keyed) plans coalesce chunks through
+Unpartitioned (and non-column keyed) plans coalesce chunks through
 `SortPreservingMergeExec`:
 
 ```text

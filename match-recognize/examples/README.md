@@ -13,7 +13,8 @@ expected row.
 
 All four examples run with the default `sql` feature enabled.
 
-`quickstart.rs` is also copied into the external-adopter smoke project, so keep
-it self-contained and update the [application integration
-guide](../../docs/integration.md) in the same
-change when its setup changes.
+Both `quickstart.rs` and `running_count.rs` are copied into and run in the
+standalone external-adopter smoke project (and packaged-example checks), so keep
+both self-contained without fixture files or workspace dev-dependencies, and
+update the [application integration guide](../../docs/integration.md) in the
+same change when `quickstart.rs` setup changes.

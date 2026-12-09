@@ -12,6 +12,7 @@ access this module directly; install the functions through
 | DataFusion family | Registered names | Purpose |
 | --- | --- | --- |
 | Scalar UDF | `classifier`, `match_number`, `match_sequence_number`, `excluded` | Planning placeholders for match metadata; planning replaces every call with an internal metadata field before physical execution |
+| Scalar UDF (internal) | `__mr_partition_float_key`, `__mr_volatile_key` | Internal planning scalar UDFs (`planning::internal_scalar_udfs()`) used in physical plans for canonical float/volatile partitioning and protobuf decoding |
 | Window UDF | `first`, `last`, `prev`, `next` | Row-relative navigation used by row-level output |
 | Aggregate UDF | `__mr_first_agg`, `__mr_last_agg`, `__mr_prev_agg`, `__mr_next_agg` | Internal logical-offset edge and physical/compound-offset navigation used by collapsed output and stateful paths |
 
@@ -46,8 +47,8 @@ instead of registering functions directly.
 
 | Internal API | Use |
 | --- | --- |
-| `register_all` | Install all three families in a `FunctionRegistry`; same-name entries are replaced |
-| `udf::functions` | Obtain the metadata scalar UDF set |
+| `register_all` | Install all three families (metadata and `planning::internal_scalar_udfs()` scalar UDFs, navigation UDWFs, and navigation UDAFs) in a `FunctionRegistry`; same-name entries are replaced |
+| `udf::functions` | Obtain the four metadata placeholder scalar UDFs (excludes `planning::internal_scalar_udfs()`) |
 | `udwf::functions` | Obtain the row-relative navigation UDWF set |
 | `udaf::functions` | Obtain the package-owned navigation UDAF set (offset `FIRST`/`LAST` and `PREV`/`NEXT`) |
 | `udf`, `udwf`, `udaf` | Access the individual internal function factories |

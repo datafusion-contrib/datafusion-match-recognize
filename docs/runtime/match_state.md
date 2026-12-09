@@ -56,7 +56,7 @@ argument shapes that remain at that stage retain a DataFusion `Accumulator`.
 | --- | --- | --- |
 | `COUNT` | Supported wildcard, direct column, alias-wrapped direct column, or supported non-null literal. | `COUNT(column)` uses the validity bitmap for ordinary Arrow arrays and follows encoded rows to determine logical NULLs. |
 | `SUM` | One direct numeric column with an exact state representation. | Signed and unsigned integers, Float32/64, and Decimal128 where the selected operation supports them. |
-| `MIN`, `MAX` | One direct value column with an exact state representation. | Numeric values above, the temporal domains in the [predicate type table](predicates.md#typed-predicates), and string or binary columns (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary`, `BinaryView`, `FixedSizeBinary`) tracked as retained-row coordinates. |
+| `MIN`, `MAX` | One direct value column with an exact state representation. | Numeric values above, the temporal word domains in [`words.rs`](../../match-recognize/src/core/vm/words.rs) (`Date32`, `Date64`, `Time32(Second)` / `Time32(Millisecond)`, `Time64(Microsecond)` / `Time64(Nanosecond)`, `Timestamp(_, _)` including timezone-aware, and `Duration(_)`), and string or binary columns (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary`, `BinaryView`, `FixedSizeBinary`) tracked as retained-row coordinates. |
 | `AVG` / `MEAN` | One direct numeric column or canonical Float64 coercion. | Value plus count. Decimal128 through precision 25 keeps a decimal sum; wider Decimal128 and Decimal256 retain Accumulator state. |
 | `BOOL_AND`, `BOOL_OR` | One direct Boolean column. | Boolean update with SQL null tracking. |
 | Variance and standard deviation | Canonical sample or population implementation over one numeric column. | Shared Welford state. |
@@ -149,8 +149,8 @@ do not share.
 Register-backed navigation stores `FIRST` with logical offsets `0..=255`
 (`MAX_FIRST_OFFSET = 255`) and `LAST` or causal `PREV` up to depth `<= 31`
 (`MAX_PREV_DEPTH = 31`). Supported value domains are Boolean, signed and unsigned
-integers, Float32/64, Decimal128, the temporal domains in the
-[predicate type table](predicates.md#typed-predicates), and `CLASSIFIER()`
+integers, Float32/64, Decimal128, the temporal domains listed in the
+[register admission table](#register-admission-is-exact) above, and `CLASSIFIER()`
 (`NavigationValueDomain::Classifier`). Proved leading `FIRST` (`CandidateStart`)
 also serves `FixedSizeBinary(1..=16)` and `Decimal256` without allocating
 navigation storage; other semantic metadata, `FixedSizeBinary`, and `Decimal256`
@@ -165,8 +165,10 @@ Input-only unqualified and current-symbol `PREV` and `NEXT` can use
 `LAG` and `LEAD` windows or matcher-owned physical offsets over the ordered
 partition. Eligible other-symbol offsets prepare the shifted value over the
 same partition. Causal `PREV(..., 0)` reads that value from the latest accepted
-row of its symbol. History-dependent other-symbol forms preserve the candidate
-start as their backward-navigation boundary.
+row of its symbol. Deferred `PREV` without row-scoped metadata (`CLASSIFIER()`,
+`MATCH_SEQUENCE_NUMBER()`, `EXCLUDED()`) preserves partition-wide lookbehind,
+while forms reading row-scoped metadata keep the candidate start as their
+backward-navigation boundary.
 [Physical offset preparation](predicates.md#source-selection)
 
 Storage is shared according to the requested history:
@@ -245,8 +247,10 @@ state for the program must fit within `MAX_REGISTERS`.
 
 General scans use one `ActiveThread` and one `ThreadBuffers` layout. Optional
 `SharedAccumulatorSet` storage stays absent for register-only programs and forks
-with copy-on-write ownership for accumulator-backed programs. The active tier
-still selects navigation initialization and reports the existing route metrics.
+with copy-on-write ownership for accumulator-backed programs. Navigation storage
+is allocated lazily on first write (`ActiveThread::nav_mut`), while `VmTier`
+governs layout validation, Lane control admission, compact thread equivalence,
+EXPLAIN markers, and `route.tier.*` metrics.
 
 `RegisterLayout` pairs each managed aggregate with optional register storage,
 its result source, and optional non-null tracking. A navigation-backed value
@@ -402,7 +406,7 @@ Route and backend names shown in plans are defined in
 
 `cargo test -p datafusion-match-recognize --all-features`
 covers the cross-crate state contract.
-`cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: aggregate_tier_confidence::`
+`cargo test -p match-recognize-testing-e2e --test e2e -- route_confidence:: aggregate_tier_confidence::`
 covers aggregate backend and symbol-route selection.
 
 ### Shared packed navigation storage

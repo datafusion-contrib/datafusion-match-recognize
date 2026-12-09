@@ -39,7 +39,8 @@ identities, checked input boundary, and output records. Candidate predicates
 use `MatchAwareSymbolPredicate`. When they need extracted expressions or
 managed aggregates, `ExecutableMatchProgram` records those definitions. The
 [optimizer expression adapter](logical/logical_node.rs) handles partition
-keys, sort keys, local and history predicates, and managed aggregates in order.
+keys, sort keys, demanded static predicates, local and history predicates, and
+managed aggregates in order.
 
 ## Preparing static DEFINEs
 

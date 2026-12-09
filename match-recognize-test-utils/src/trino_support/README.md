@@ -97,7 +97,9 @@ match-recognize-testing-e2e/test_files/shared/trino-artifacts/
 The cache can hold the pinned server-core archive and the `memory`, `tpch`, and
 `tpcds` connector ZIPs. Every cached, pre-seeded, or downloaded artifact is
 checked against the versioned checksum manifest under `ci/` before use. An
-invalid workspace-cache entry is removed and fetched again.
+invalid workspace-cache entry is rejected and stays in place until a verified
+replacement is atomically renamed over it (or remains unused if a valid
+pre-seeded connector satisfies lookup or fetching fails).
 
 `TRINO_ARTIFACT_DIR` selects a pre-seeded source. Otherwise, `/opt/trino` is
 used when present before a download from the pinned GitHub release. The
