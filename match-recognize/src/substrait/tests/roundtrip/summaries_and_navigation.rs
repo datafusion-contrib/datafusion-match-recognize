@@ -1139,6 +1139,82 @@ async fn optimized_stacked_windows_and_merged_cse_keys_roundtrip() -> Result<()>
 }
 
 #[tokio::test]
+async fn caller_window_sharing_cse_with_matcher_window_roundtrips() -> Result<()> {
+    use crate::planning::{
+        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
+    };
+    use datafusion::functions_aggregate::sum::sum_udaf;
+    use datafusion::logical_expr::{
+        ExprFunctionExt, SortExpr, WindowFunctionDefinition, expr::WindowFunction,
+    };
+
+    let ctx = context_with_input().await?;
+    let scan = ctx.table("t").await?.into_unoptimized_plan();
+    let caller_w = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+        vec![col("price") + lit(1_i64)],
+    )))
+    .order_by(vec![SortExpr::new(col("ts"), true, false)])
+    .build()?
+    .alias("caller_w");
+    let caller_window = LogicalPlanBuilder::from(scan)
+        .window(vec![caller_w])?
+        .build()?;
+    let template = sql_plan(
+        &ctx,
+        "SELECT out_p FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES LAST(A.price) AS out_p ONE ROW PER MATCH PATTERN (A+) DEFINE A AS PREV(price + 1) > 0)",
+    )
+    .await?;
+    let base_spec = match_recognize_node(&template)
+        .unwrap()
+        .bound_source()
+        .unwrap()
+        .canonical_spec()
+        .as_spec()
+        .clone();
+    let caller_m = MatchRecognizeMeasure {
+        expression: BoundMatchExpr::InputColumn(Column::from_name("caller_w")),
+        name: Some("out_w".into()),
+    };
+    for keep_price in [true, false] {
+        let mut spec = base_spec.clone();
+        spec.measures = if keep_price {
+            vec![caller_m.clone(), spec.measures[0].clone()]
+        } else {
+            vec![caller_m.clone()]
+        };
+        let direct = plan_match_recognize_from_source(
+            &mut DefaultMatchRecognizePlanningContext::new(),
+            caller_window.clone(),
+            spec,
+        )?;
+        let optimized = ctx.state().optimize(&direct)?;
+        assert!(
+            optimized.exists(|p| Ok(matches!(
+                p,
+                LogicalPlan::Window(o) if matches!(
+                    o.input.as_ref(),
+                    LogicalPlan::Window(c) if matches!(
+                        c.input.as_ref(),
+                        LogicalPlan::Projection(proj)
+                            if proj.schema.fields().iter().any(|f| f.name().starts_with("__common_expr_"))
+                    )
+                )
+            )))?,
+            "{}",
+            optimized.display_indent()
+        );
+        for plan in [direct, optimized] {
+            assert_eq!(
+                roundtrip_rows(&ctx, &plan).await?,
+                plan_rows(&ctx, plan).await?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn logical_offset_and_compound_navigation_roundtrip_sql_execution() -> Result<()> {
     let ctx = export_context().await?;
     for sql in [

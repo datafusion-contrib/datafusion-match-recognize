@@ -1340,3 +1340,50 @@ async fn prepared_widened_cast_and_safe_arithmetic_roundtrip() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn prepared_decimal128_widening_and_arithmetic_roundtrip() -> Result<()> {
+    use datafusion::arrow::array::Decimal128Array;
+
+    let ctx = context_with_input().await?;
+    let amount = Decimal128Array::from(vec![
+        Some(500),
+        Some(1000),
+        Some(2000),
+        None,
+        Some(9950),
+        Some(15000),
+    ])
+    .with_precision_and_scale(7, 2)?;
+    ctx.register_batch(
+        "dec_input",
+        RecordBatch::try_from_iter([
+            (
+                "ts",
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])) as ArrayRef,
+            ),
+            ("amount", Arc::new(amount) as ArrayRef),
+        ])?,
+    )?;
+    for (pred, n) in [
+        ("amount > 100", 1_i64),
+        ("amount BETWEEN 10 AND 20", 2),
+        ("amount IN (10, 20)", 2),
+        ("(amount + CAST(1.00 AS DECIMAL(7, 2))) > 100", 2),
+    ] {
+        let sql = format!(
+            "SELECT n FROM dec_input MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (A+) DEFINE A AS {pred})"
+        );
+        let direct = sql_plan(&ctx, &sql).await?;
+        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
+            assert_roundtrip_output(
+                &ctx,
+                plan,
+                &[("n", DataType::Int64, false)],
+                &[vec![n.into()]],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}

@@ -83,6 +83,8 @@ mod bound_expr_lowering;
 mod deferred_program;
 mod define;
 mod expr_safety;
+#[cfg(feature = "substrait")]
+pub(crate) use expr_safety::decimal128_arithmetic_type;
 pub(crate) use expr_safety::{
     boolean_transport_narrows, cast_is_safe, comparison_type_is_safe,
     scalar_ordering_type_is_safe,
