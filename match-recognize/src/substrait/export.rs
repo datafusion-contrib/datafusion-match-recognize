@@ -278,11 +278,12 @@ fn is_runtime_placeholder_column(node: &MatchRecognize, name: &str) -> bool {
 /// First apply DataFusion's type coercion to the retained expression. If the
 /// optimized projection still differs, delegate safe, non-fallible subtrees
 /// (bound columns, lossless widening casts over safe subtrees, pure literals,
-/// wrapping integer `+`/`-`/`*`, integer `%` by a nonzero literal, same-width
-/// `Float32`/`Float64` arithmetic, comparisons, Boolean connectives, `BETWEEN`,
-/// `IN` lists, and default-escape `LIKE`) directly to DataFusion's own
-/// [`ExprSimplifier`] so optimizer rewrites stay in lockstep without
-/// simplifying functions, volatile expressions, or fallible casts.
+/// wrapping integer `+`/`-`/`*`, safe integer `/` and `%` by literal divisors,
+/// signed-integer and float unary `-`, same-width `Float32`/`Float64`
+/// arithmetic, `CASE`, comparisons, Boolean connectives, `BETWEEN`, `IN` lists,
+/// and default-escape `LIKE`) directly to DataFusion's own [`ExprSimplifier`]
+/// so optimizer rewrites stay in lockstep without simplifying functions,
+/// volatile expressions, or fallible casts.
 pub(super) fn same_prepared_expression(
     actual: &Expr,
     expected: &Expr,
@@ -444,11 +445,35 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
                 || lossless_integer_widening(&source_type, target_type)
                 || matches!(
                     (&source_type, target_type),
-                    (DataType::Float32, DataType::Float64)
-                        | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
+                    (
+                        DataType::Float32
+                            | DataType::Int8
+                            | DataType::Int16
+                            | DataType::Int32
+                            | DataType::UInt8
+                            | DataType::UInt16
+                            | DataType::UInt32,
+                        DataType::Float64
+                    ) | (
+                        DataType::Int8
+                            | DataType::Int16
+                            | DataType::UInt8
+                            | DataType::UInt16,
+                        DataType::Float32
+                    ) | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
                         | (DataType::Utf8View, DataType::LargeUtf8)
                 ))
         }
+        Expr::Negative(inner) => Ok(is_simplifier_safe_expr(inner, schema)?
+            && matches!(
+                inner.get_type(schema)?,
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64
+            )),
         Expr::Not(inner)
         | Expr::IsNull(inner)
         | Expr::IsNotNull(inner)
@@ -458,6 +483,23 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
         | Expr::IsNotFalse(inner)
         | Expr::IsUnknown(inner)
         | Expr::IsNotUnknown(inner) => is_simplifier_safe_expr(inner, schema),
+        Expr::Case(case) => {
+            if let Some(expr) = case.expr.as_deref()
+                && !is_simplifier_safe_expr(expr, schema)?
+            {
+                return Ok(false);
+            }
+            for (when, then) in &case.when_then_expr {
+                if !is_simplifier_safe_expr(when, schema)?
+                    || !is_simplifier_safe_expr(then, schema)?
+                {
+                    return Ok(false);
+                }
+            }
+            case.else_expr
+                .as_deref()
+                .map_or(Ok(true), |expr| is_simplifier_safe_expr(expr, schema))
+        }
         Expr::Between(between) => Ok(is_simplifier_safe_expr(&between.expr, schema)?
             && is_simplifier_safe_expr(&between.low, schema)?
             && is_simplifier_safe_expr(&between.high, schema)?),
@@ -516,13 +558,16 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
                         (lt.is_integer() && (rt == lt || rt.is_null()))
                             || (rt.is_integer() && lt.is_null())
                     }
-                    Operator::Modulo => {
+                    Operator::Divide | Operator::Modulo => {
                         lt.is_integer()
                             && rt == lt
                             && matches!(
                                 binary.right.as_ref(),
                                 Expr::Literal(divisor, _)
-                                    if integer_literal_is_nonzero(divisor)
+                                    if integer_literal_is_safe_divisor(
+                                        divisor,
+                                        binary.op == Operator::Modulo,
+                                    )
                             )
                     }
                     _ => false,
@@ -535,12 +580,12 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
     }
 }
 
-fn integer_literal_is_nonzero(value: &ScalarValue) -> bool {
+fn integer_literal_is_safe_divisor(value: &ScalarValue, allow_neg_one: bool) -> bool {
     match value {
-        ScalarValue::Int8(Some(value)) => *value != 0,
-        ScalarValue::Int16(Some(value)) => *value != 0,
-        ScalarValue::Int32(Some(value)) => *value != 0,
-        ScalarValue::Int64(Some(value)) => *value != 0,
+        ScalarValue::Int8(Some(value)) => *value != 0 && (allow_neg_one || *value != -1),
+        ScalarValue::Int16(Some(value)) => *value != 0 && (allow_neg_one || *value != -1),
+        ScalarValue::Int32(Some(value)) => *value != 0 && (allow_neg_one || *value != -1),
+        ScalarValue::Int64(Some(value)) => *value != 0 && (allow_neg_one || *value != -1),
         ScalarValue::UInt8(Some(value)) => *value != 0,
         ScalarValue::UInt16(Some(value)) => *value != 0,
         ScalarValue::UInt32(Some(value)) => *value != 0,
