@@ -113,7 +113,6 @@ impl OrderedHarness {
         for _ in 0..10000 {
             let mut session =
                 test_session(&self.matcher, &self.provider, &self.input, ctx);
-            session.range.total_rows = rows + usize::from(eof);
             session.range.read_end_row = rows;
             session.range.has_virtual_row = eof;
             session.yield_policy = if yielding {
@@ -309,7 +308,6 @@ fn lane_retires_self_acceptance_and_final_physical_row_before_yield() {
             let mut ctx = initialized_scan_context(&h.matcher);
             let mut collection = LaneCollection::new();
             let mut session = test_session(&h.matcher, &h.provider, &h.input, &mut ctx);
-            session.range.total_rows = 1 + usize::from(eof);
             session.range.read_end_row = 1;
             session.range.has_virtual_row = eof;
             session.yield_policy = if yielding {

@@ -382,15 +382,21 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 SkipDirect::AtRow(row) if row == self.row_idx => {
                     self.skip_direct = SkipDirect::None;
                 }
-                _ => match self.drive_direct_window()? {
-                    direct::DirectStop::Window => {
-                        return Ok(Step::Stop(self.finish_window()?));
+                SkipDirect::Until(end) if self.row_idx < end => {}
+                _ => {
+                    self.skip_direct = SkipDirect::None;
+                    match self.drive_direct_window()? {
+                        direct::DirectStop::Window => {
+                            return Ok(Step::Stop(self.finish_window()?));
+                        }
+                        direct::DirectStop::Yield => {
+                            return Ok(Step::Stop(
+                                self.yield_progress(ComputeStep::Yield)?,
+                            ));
+                        }
+                        direct::DirectStop::Handoff => {}
                     }
-                    direct::DirectStop::Yield => {
-                        return Ok(Step::Stop(self.yield_progress(ComputeStep::Yield)?));
-                    }
-                    direct::DirectStop::Handoff => {}
-                },
+                }
             }
         }
         if let SkipDirect::StaticFailure(row) = self.skip_direct
@@ -881,7 +887,6 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             },
             range: ScanRange {
                 row_idx: provider_row,
-                total_rows: self.setup.total_rows,
                 candidate_end_row: self.end_row,
                 read_end_row: self.read_end_row,
                 global_row_offset: self.scan_ctx.partition.global_row_offset,
@@ -1706,7 +1711,6 @@ mod tests {
                 );
                 let mut scan = candidates(driver);
                 scan.setup.final_flush = false;
-                scan.setup.total_rows = scan.end_row;
                 scan.min_match_rows = 2;
                 scan.yield_policy = YieldPolicy::Disabled;
                 let (step, _) = scan.run()?;
@@ -1795,6 +1799,38 @@ mod tests {
                 .min_retained_input_row(0)?,
             65
         );
+
+        // 6. Exit-free open head and tail with repeated [A, A, neither] runs keep
+        //    linear work instead of re-probing the exit-free range on every start.
+        let n = 510usize;
+        let rep_a: Vec<bool> = (0..n).map(|i| i % 3 != 2).collect();
+        for (prefix_a, prefix_b, direct_matches) in [
+            (vec![], vec![], 0),
+            (
+                vec![true, true, true, false],
+                vec![false, false, false, true],
+                1,
+            ),
+        ] {
+            let mut a = prefix_a;
+            a.extend_from_slice(&rep_a);
+            let mut b = prefix_b;
+            b.resize(a.len(), false);
+            let len = a.len();
+            let mut d = build(a, b, true)?;
+            run_open_head(&mut d)?;
+            assert_eq!(d.metrics.route_scan_continuous.value(), direct_matches);
+            assert_eq!(d.metrics.candidate_starts.value(), n / 3);
+            assert!(!d.scratch.as_ref().unwrap().has_live_continuation());
+            let work = d
+                .scratch
+                .as_ref()
+                .unwrap()
+                .scan_state
+                .governor
+                .progress_epoch_for_observation();
+            assert!(work <= (len as u64) * 32, "quadratic work: {work}");
+        }
         Ok(())
     }
 }

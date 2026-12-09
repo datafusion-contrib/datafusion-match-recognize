@@ -50,16 +50,6 @@ pub(crate) struct CollectionIdentity {
     program_id: MatchProgramId,
 }
 
-/// Which fixed-capacity active-state layout this scan uses.
-///
-/// An enum ensures that exactly one layout is active.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ActiveTier {
-    Compact,
-    Standard,
-    Accumulator,
-}
-
 pub(crate) struct ScanContext {
     pub(crate) partition: PartitionContext,
     /// Progress across candidate start rows in `process_rows_collection`.

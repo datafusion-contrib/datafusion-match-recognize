@@ -38,7 +38,7 @@ use crate::execution::matching::row_loop::aggregate_engine::{
     AggregateEngine, AggregateEngineState,
 };
 use crate::execution::matching::row_loop::state::{
-    ActiveContainerGeneration, ActiveTier, ScanContext,
+    ActiveContainerGeneration, ScanContext,
 };
 use crate::execution::matching::row_loop::thread_store::ThreadBuffers;
 use crate::execution::matching::row_loop::types::{AccumulatorSet, SharedAccumulatorSet};
@@ -470,15 +470,12 @@ fn failed_first_row_reuses_accounted_seed_capacity_for_the_next_candidate() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
     let memory = Arc::new(MemoryConsumer::new("candidate-seed-test").register(&pool));
     let mut store = ThreadStore::try_new_with_state_memory(0, memory).unwrap();
-    store
-        .select_tier(matcher.resolve_active_tier(), n_states)
-        .unwrap();
+    store.ensure_buffers(n_states).unwrap();
     ctx.thread_store.buffers = store.buffers.take();
 
     for row_idx in 0..2 {
         let mut session = test_session(&matcher, &provider, &input, &mut ctx);
         session.range.row_idx = row_idx;
-        session.range.total_rows = 2;
         session.range.read_end_row = 2;
         assert_eq!(
             matcher.start_candidate_scan(session).unwrap(),
@@ -688,7 +685,6 @@ fn pending_consumed_history_verification_resumes_or_discards_without_repeating_t
     let drive = |ctx: &mut ScanContext, start: bool, policy: YieldPolicy| {
         let mut session = test_session(&matcher, &provider, &input, ctx);
         session.range.row_idx = 1;
-        session.range.total_rows = rows + 1;
         session.range.read_end_row = rows + 1;
         session.yield_policy = policy;
         if start {
@@ -779,7 +775,6 @@ fn test_session<'a, 'ctx>(
         },
         range: ScanRange {
             row_idx: 0,
-            total_rows: 1,
             candidate_end_row: 1,
             read_end_row: 1,
             global_row_offset: 0,
@@ -1201,44 +1196,6 @@ fn row_finalization_atomic_publication_cancels_and_retries_exactly() {
         assert_eq!(baseline_work, baseline_publication_work as u64);
         assert_eq!(baseline_after.without_allocation_identity(), retry_logical);
     }
-}
-
-#[test]
-fn resume_uses_the_thread_tier_owned_by_the_continuation() {
-    let (compiled, matcher, input, provider) = named_test_helper(false);
-    let mut ctx = initialized_scan_context(&matcher);
-    assert_eq!(matcher.resolve_active_tier(), ActiveTier::Standard);
-    ctx.thread_store
-        .select_tier(ActiveTier::Compact, compiled.nfa().state_count())
-        .unwrap();
-    let initial = matcher
-        .initial_active_thread(
-            matcher.program.base_variant(),
-            compiled.nfa().start_state(),
-            AbsoluteRow::ZERO,
-            ctx.thread_store.state_memory(),
-        )
-        .unwrap();
-    let Some(buffers) = &mut ctx.thread_store.buffers else {
-        unreachable!("the test selected the compact thread tier")
-    };
-    buffers.active.push(initial);
-    ctx.thread_store.active_generation = ctx.thread_store.active_generation.next();
-    ctx.begin_continuation(
-        AbsoluteRow::ZERO,
-        AbsoluteRow::ZERO,
-        AbsoluteRow::new(1),
-        0,
-        false,
-        false,
-    )
-    .unwrap();
-
-    matcher
-        .resume_candidate_scan(test_session(&matcher, &provider, &input, &mut ctx))
-        .unwrap();
-
-    assert_eq!(ctx.thread_store.selected_tier(), Some(ActiveTier::Compact));
 }
 
 fn evaluate_wide_arguments(
@@ -1731,7 +1688,6 @@ fn short_candidate_history_reservation_is_independent_of_start_row() {
             };
             let mut session = test_session(&matcher, &provider, &input, ctx);
             session.range.row_idx = row;
-            session.range.total_rows = read_end + 1;
             session.range.read_end_row = read_end;
             session.range.has_virtual_row = true;
             session.yield_policy = if resume {

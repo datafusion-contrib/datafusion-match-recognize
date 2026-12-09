@@ -110,11 +110,8 @@ fn activate_compact_test_program(
     activate_test_program(context, matcher);
     context
         .thread_store
-        .select_tier(
-            ActiveTier::Compact,
-            matcher.automaton_arc().nfa().state_count(),
-        )
-        .expect("test program should fit the compact thread tier");
+        .ensure_buffers(matcher.automaton_arc().nfa().state_count())
+        .expect("test program should allocate thread buffers");
 }
 
 fn test_lifted_state(match_start_row: AbsoluteRow, path: Option<u32>) -> ActiveThread {
@@ -296,10 +293,7 @@ fn continuation_start_rejects_a_misaligned_provider_without_publishing_a_continu
         .unwrap();
 
     activate_test_program(&mut context, &matcher);
-    context
-        .thread_store
-        .select_tier(ActiveTier::Compact, 1)
-        .unwrap();
+    context.thread_store.ensure_buffers(1).unwrap();
     seed_initial_state(&mut context, AbsoluteRow::ZERO);
     context.scan_state.current_row = 1;
     let error =
@@ -587,10 +581,7 @@ fn candidate_discard_clears_local_state_and_preserves_reusable_owners() {
     let (matcher, mut context) = seeded_partition_context();
     context
         .thread_store
-        .select_tier(
-            ActiveTier::Compact,
-            matcher.automaton_arc().nfa().state_count(),
-        )
+        .ensure_buffers(matcher.automaton_arc().nfa().state_count())
         .unwrap();
     seed_initial_state(&mut context, AbsoluteRow::ZERO);
     begin_zero_continuation(&mut context).expect("test continuation should allocate");
@@ -639,9 +630,8 @@ fn candidate_discard_clears_local_state_and_preserves_reusable_owners() {
         .node_arena
         .extend_for_test([test_path_node(None)]);
     let Some(buffers) = &mut context.thread_store.buffers else {
-        panic!("expected compact buffers");
+        panic!("expected thread buffers");
     };
-    assert_eq!(buffers.tier, ActiveTier::Compact);
     buffers.active[0].set_path(Some(0));
 
     let specialized_variant = Arc::clone(
@@ -677,9 +667,8 @@ fn candidate_discard_clears_local_state_and_preserves_reusable_owners() {
 
     assert!(context.thread_store.node_arena.is_empty());
     let Some(buffers) = &context.thread_store.buffers else {
-        panic!("expected compact buffers");
+        panic!("expected thread buffers");
     };
-    assert_eq!(buffers.tier, ActiveTier::Compact);
     assert!(buffers.active.is_empty());
 
     let partition = context.partition.logical().unwrap();
@@ -734,16 +723,15 @@ fn candidate_discard_reuses_pathological_high_water_without_leaking_owners() {
     activate_test_program(&mut context, &matcher);
     context
         .thread_store
-        .select_tier(ActiveTier::Standard, HIGH_WATER)
-        .expect("standard tier should fit in the test pool");
+        .ensure_buffers(HIGH_WATER)
+        .expect("thread buffers should fit in the test pool");
     seed_initial_state(&mut context, AbsoluteRow::ZERO);
     begin_zero_continuation(&mut context)
         .expect("pathological scan should allocate a continuation");
 
     let Some(buffers) = &mut context.thread_store.buffers else {
-        panic!("expected standard buffers");
+        panic!("expected thread buffers");
     };
-    assert_eq!(buffers.tier, ActiveTier::Standard);
     try_reserve_accounted(
         &mut buffers.active,
         &buffers.memory,
@@ -768,9 +756,8 @@ fn candidate_discard_reuses_pathological_high_water_without_leaking_owners() {
 
     let retained_storage = |context: &ScanContext| {
         let Some(buffers) = &context.thread_store.buffers else {
-            panic!("expected standard buffers");
+            panic!("expected thread buffers");
         };
-        assert_eq!(buffers.tier, ActiveTier::Standard);
         RetainedStorage {
             active_capacity: buffers.active.capacity(),
         }
@@ -779,9 +766,8 @@ fn candidate_discard_reuses_pathological_high_water_without_leaking_owners() {
     let high_water_reservation = pool.reserved();
     assert!(high_water_storage.active_capacity >= HIGH_WATER);
     let Some(buffers) = &context.thread_store.buffers else {
-        panic!("expected standard buffers");
+        panic!("expected thread buffers");
     };
-    assert_eq!(buffers.tier, ActiveTier::Standard);
     assert_eq!(
         high_water_reservation,
         stable_resource_reservation
@@ -792,8 +778,8 @@ fn candidate_discard_reuses_pathological_high_water_without_leaking_owners() {
     for _ in 0..SMALL_SCANS {
         context
             .thread_store
-            .select_tier(ActiveTier::Standard, 1)
-            .expect("small scan should reuse the standard tier");
+            .ensure_buffers(1)
+            .expect("small scan should reuse thread buffers");
         seed_initial_state(&mut context, AbsoluteRow::ZERO);
         begin_zero_continuation(&mut context)
             .expect("small scan should allocate a continuation");
@@ -803,9 +789,8 @@ fn candidate_discard_reuses_pathological_high_water_without_leaking_owners() {
         assert!(context.candidate_history.is_none());
         assert!(!context.has_live_continuation());
         let Some(buffers) = &context.thread_store.buffers else {
-            panic!("expected standard buffers");
+            panic!("expected thread buffers");
         };
-        assert_eq!(buffers.tier, ActiveTier::Standard);
         assert!(buffers.active.is_empty());
         assert!(buffers.next_active.is_empty());
         assert_eq!(retained_storage(&context), high_water_storage);
@@ -820,10 +805,7 @@ fn candidate_discard_reuses_pathological_high_water_without_leaking_owners() {
 fn collection_and_partition_reset_have_explicit_owner_and_generation_scopes() {
     for new_partition in [false, true] {
         let (matcher, mut context) = seeded_partition_context();
-        context
-            .thread_store
-            .select_tier(ActiveTier::Standard, 3)
-            .unwrap();
+        context.thread_store.ensure_buffers(3).unwrap();
         seed_initial_state(&mut context, AbsoluteRow::ZERO);
         context
             .thread_store

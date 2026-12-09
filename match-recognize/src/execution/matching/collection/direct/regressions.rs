@@ -124,7 +124,6 @@ pub(in super::super) fn candidates(
             provider: MultiBatchBoolColumns::from_backing(Arc::clone(
                 &driver.bool_columns,
             )),
-            total_rows: rows + 1,
             variant: ActiveVariant::Base,
             input_buffer: &driver.collection,
             final_flush: true,

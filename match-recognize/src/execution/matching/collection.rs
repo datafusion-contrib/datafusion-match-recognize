@@ -44,7 +44,6 @@ struct CollectionSetup<'a> {
     provider_origin: usize,
     absolute_read_end: usize,
     provider: MultiBatchBoolColumns,
-    total_rows: usize,
     variant: ActiveVariant,
     input_buffer: &'a BatchCollection,
     final_flush: bool,
@@ -58,6 +57,8 @@ pub(crate) enum SkipDirect {
     #[default]
     None,
     AtRow(usize),
+    /// An open replay-free reverse probe proved no exit row exists before this row.
+    Until(usize),
     /// A long static scan already proved this candidate has no winner.
     StaticFailure(usize),
 }

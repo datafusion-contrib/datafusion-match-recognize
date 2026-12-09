@@ -153,18 +153,16 @@ impl<'a> SymbolEvaluator<'a> {
         execution_plan: &SymbolExecutionPlan,
         provider: &P,
         row: usize,
-        total_rows: usize,
+        physical_rows: usize,
         has_virtual_row: bool,
         symbols: &mut SymbolEvaluationContext,
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<u64> {
-        let is_virtual = has_virtual_row && row >= total_rows.saturating_sub(1);
         symbols.matched_ids.clear();
-        if is_virtual {
-            let _ = symbols.next_seen_generation(completed)?;
-            return Ok(0);
-        }
-        if row >= total_rows {
+        if row >= physical_rows {
+            if has_virtual_row {
+                let _ = symbols.next_seen_generation(completed)?;
+            }
             return Ok(0);
         }
         let loc = provider
@@ -394,7 +392,7 @@ mod tests {
 
         for (
             row,
-            total_rows,
+            physical_rows,
             has_virtual_row,
             expected_prechecks,
             expected_or,
@@ -422,7 +420,7 @@ mod tests {
             // Virtual and out-of-range rows leave scratch untouched.
             (
                 2,
-                3,
+                2,
                 true,
                 [false, true, true],
                 [true, false, false],
@@ -445,7 +443,7 @@ mod tests {
                     &execution_plan,
                     &provider,
                     row,
-                    total_rows,
+                    physical_rows,
                     has_virtual_row,
                     &mut symbols,
                     &mut |units| {

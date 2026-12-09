@@ -48,11 +48,6 @@ impl PatternMatcher {
                 "MATCH_RECOGNIZE collection read end {read_end_row} precedes start {start_row}"
             ))
         })?;
-        let total_rows = read_len.checked_add(1).ok_or_else(|| {
-            DataFusionError::ResourcesExhausted(
-                "MATCH_RECOGNIZE collection scan extent exceeds usize".to_string(),
-            )
-        })?;
         let absolute_read_end =
             global_offset.checked_add(read_end_row).ok_or_else(|| {
                 DataFusionError::ResourcesExhausted(
@@ -220,7 +215,6 @@ impl PatternMatcher {
                 provider_origin,
                 absolute_read_end,
                 provider,
-                total_rows,
                 variant,
                 input_buffer: batches,
                 final_flush,
