@@ -120,28 +120,20 @@ pub(super) fn try_shifted_input(
     let mut missing = [0u64; MISSING_WORDS];
     let mut any_missing = false;
     while row < limit {
-        let partition = &input.ranges[index];
-        let stop = partition.end.min(limit);
+        let stop = input.ranges[index].end.min(limit);
         let absolute = input.origin + row;
         let count = stop - row;
+        let extent = input.partition_extent(index);
         let (offset, n) = if previous {
-            let lower = if index == 0 {
-                input.first_start
-            } else {
-                input.origin + partition.start
-            };
-            let n = lower
+            let n = extent
+                .start
                 .saturating_add(distance)
                 .saturating_sub(absolute)
                 .min(count);
             (row - first_row, n)
         } else {
-            let upper = if index + 1 == input.ranges.len() {
-                input.last_end
-            } else {
-                input.origin + partition.end
-            };
-            let valid = upper
+            let valid = extent
+                .end
                 .saturating_sub(distance)
                 .saturating_sub(absolute)
                 .min(count);

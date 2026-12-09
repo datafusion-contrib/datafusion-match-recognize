@@ -25,11 +25,21 @@ use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion::physical_plan::PhysicalExpr;
 
+#[cfg(test)]
+thread_local! {
+    static APPLIED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_applied_rows() -> usize {
+    APPLIED_ROWS.with(|count| count.replace(0))
+}
+
 /// Checked arithmetic on two current or shifted Int64 leaves. Results stay
 /// private until the entire chunk succeeds, including across partition edges.
 #[derive(Debug, Clone)]
 pub(super) struct Int64Compare {
-    pub(super) shape: Int64ComparisonShape,
+    shape: Int64ComparisonShape,
     left: usize,
     right: usize,
     subtract: bool,
@@ -38,7 +48,7 @@ pub(super) struct Int64Compare {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(super) enum Int64ComparisonShape {
+enum Int64ComparisonShape {
     /// `(left +/- right) op literal`.
     Arithmetic,
     /// `left op (right +/- literal)`; evaluate RHS even when LHS is NULL.
@@ -131,24 +141,23 @@ impl Int64Compare {
         if out.len() > 64 {
             return Ok(false);
         }
+        let shifted = if leaves[self.left].shift != 0 || leaves[self.right].shift != 0 {
+            let Some(nav) = navigation else {
+                return Ok(false);
+            };
+            Some(nav)
+        } else {
+            None
+        };
         let mut passing = 0u64;
         let mut offset = 0;
         while offset < out.len() {
             let mut len = out.len() - offset;
-            let (lhs, rhs) = if let Some((history, input, base)) = navigation {
+            let (lhs, rhs) = if let Some((history, input, base)) = shifted {
                 let local = base + start + offset;
                 let segment = input.ranges.partition_point(|r| r.end <= local);
-                let range = &input.ranges[segment];
-                len = len.min(range.end - local);
-                let partition = if segment == 0 {
-                    input.first_start
-                } else {
-                    input.origin + range.start
-                }..if segment + 1 == input.ranges.len() {
-                    input.last_end
-                } else {
-                    input.origin + range.end
-                };
+                len = len.min(input.ranges[segment].end - local);
+                let partition = input.partition_extent(segment);
                 let (lhs, n) = leaves[self.left].span(
                     history,
                     &partition,
@@ -165,9 +174,6 @@ impl Int64Compare {
                 len = len.min(n);
                 (lhs, rhs)
             } else {
-                if leaves[self.left].shift != 0 || leaves[self.right].shift != 0 {
-                    return Ok(false);
-                }
                 (
                     Some((batch.column(leaves[self.left].column), start + offset)),
                     Some((batch.column(leaves[self.right].column), start + offset)),
@@ -224,6 +230,8 @@ impl Int64Compare {
                 *word |= bit;
             }
         }
+        #[cfg(test)]
+        APPLIED_ROWS.with(|count| count.set(count.get() + out.len()));
         Ok(true)
     }
 

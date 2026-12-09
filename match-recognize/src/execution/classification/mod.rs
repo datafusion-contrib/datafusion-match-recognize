@@ -30,6 +30,7 @@ pub(crate) use packed::{ColumnPredicate, StaticClassification};
 /// Maximum rows per packed classification pass.
 pub(crate) const PACKED_CLASSIFY_CHUNK_ROWS: usize = 512;
 const PACKED_CLASSIFY_WORK_BUDGET: usize = 2048;
+use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use crate::execution::stream::ordered_input::PhysicalInput;
 use crate::nfa::{CompiledAutomaton, MAX_REQUIRED_ANCHORS, RequiredAnchor};
 use arrayvec::ArrayVec;
@@ -39,6 +40,7 @@ use datafusion::arrow::array::{
 use datafusion::arrow::buffer::NullBuffer;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +151,27 @@ impl PackedAnchors {
     }
 }
 
+fn classify_chunk(
+    classifier: &StaticClassification,
+    history: &SharedHistoryBuffer,
+    batch: &RecordBatch,
+    start: usize,
+    masks: &mut [u64],
+    admission: &MemoryReservation,
+    navigation: Option<(usize, NavigationInput<'_>)>,
+) -> Result<()> {
+    classifier.classify(batch, start, masks)?;
+    if let Some(nav) = &classifier.navigation {
+        masks.iter_mut().for_each(|word| *word |= nav.always);
+        if let Some((base, context)) = navigation.filter(|_| nav.needs_neighbors()) {
+            nav.classify(history, context, (base, batch), start, masks, admission)?;
+        } else {
+            nav.classify_current(batch, start, masks)?;
+        }
+    }
+    Ok(())
+}
+
 impl MatchAwareClassification {
     pub(crate) fn partition_filter(
         &self,
@@ -196,16 +219,9 @@ impl MatchAwareClassification {
     }
 
     pub(crate) fn needs_neighbors(&self) -> bool {
-        self.demanded.iter().any(|p| {
-            p.classifier
-                .navigation
-                .as_ref()
-                .is_some_and(|n| n.previous != 0 || n.following != 0)
-        }) || self
-            .classifier
-            .navigation
-            .as_ref()
-            .is_some_and(|nav| nav.previous != 0 || nav.following != 0)
+        std::iter::once(&self.classifier)
+            .chain(self.demanded.iter().map(|p| &p.classifier))
+            .any(|c| c.navigation.as_ref().is_some_and(|n| n.needs_neighbors()))
     }
 
     /// Prepare private fields at admission for raw comparisons, or after the
@@ -214,7 +230,7 @@ impl MatchAwareClassification {
         &self,
         batch: &RecordBatch,
         input: &mut PhysicalInput,
-        admission: &datafusion::execution::memory_pool::MemoryReservation,
+        admission: &MemoryReservation,
         navigation: Option<(usize, NavigationInput<'_>)>,
     ) -> Result<Vec<(usize, ArrayRef)>> {
         let rows = batch.num_rows();
@@ -231,111 +247,111 @@ impl MatchAwareClassification {
                 })
             })
             .collect::<Vec<_>>();
+        let has_lane = self.lane_column.is_some();
         let mut lanes = Vec::<u64>::new();
-        if self.lane_column.is_some() {
+        if has_lane {
             lanes
                 .try_reserve_exact(rows)
                 .map_err(|e| DataFusionError::ResourcesExhausted(e.to_string()))?;
         }
-        let mut start = 0;
-        let units = self
-            .classifier
-            .work_per_row
-            .max(self.predicates.len())
-            .max(1);
-        let chunk_rows =
-            (PACKED_CLASSIFY_WORK_BUDGET / units).clamp(1, PACKED_CLASSIFY_CHUNK_ROWS);
-        let has_lane = self.lane_column.is_some();
-        let mut words = [0u64; PACKED_CLASSIFY_CHUNK_ROWS];
-        input
-            .chunks(|ordered, work| {
-                let len = (rows - start).min(chunk_rows);
-                let masks = &mut words[..len];
-                masks.fill(0);
-                self.classifier.classify(batch, start, masks)?;
-                if let Some(nav) = &self.classifier.navigation {
-                    masks.iter_mut().for_each(|word| *word |= nav.always);
-                    if let Some((base, ctx)) =
-                        navigation.filter(|_| self.needs_neighbors())
-                    {
-                        nav.classify(
-                            &ordered.history,
-                            ctx,
-                            (base, batch),
-                            start,
-                            masks,
-                            admission,
-                        )?;
-                    } else {
-                        nav.classify_current(batch, start, masks)?;
+        if !self.predicates.is_empty() {
+            let mut start = 0;
+            let units = self
+                .classifier
+                .work_per_row
+                .max(self.predicates.len())
+                .max(1);
+            let chunk_rows = (PACKED_CLASSIFY_WORK_BUDGET / units)
+                .clamp(1, PACKED_CLASSIFY_CHUNK_ROWS);
+            let mut words = [0u64; PACKED_CLASSIFY_CHUNK_ROWS];
+            input
+                .chunks(|ordered, work| {
+                    let len = (rows - start).min(chunk_rows);
+                    let masks = &mut words[..len];
+                    masks.fill(0);
+                    classify_chunk(
+                        &self.classifier,
+                        &ordered.history,
+                        batch,
+                        start,
+                        masks,
+                        admission,
+                        navigation,
+                    )?;
+                    if has_lane {
+                        lanes.resize(start + len, self.eager);
                     }
-                }
-                if has_lane {
-                    lanes.resize(start + len, self.eager);
-                }
-                for (predicate, buffer) in self.predicates.iter().zip(&mut buffers) {
-                    if buffer.is_none() && predicate.and_guards == 0 {
-                        if has_lane {
-                            let bit = predicate.bit;
-                            let symbols = predicate.symbols;
-                            for (lane, &mask) in
-                                lanes[start..start + len].iter_mut().zip(masks.iter())
-                            {
-                                let hit = ((mask & bit) != 0) as u64;
-                                *lane |= symbols & hit.wrapping_neg();
-                            }
-                        }
-                        continue;
-                    }
-                    for (word_idx, mask_word) in masks.chunks(64).enumerate() {
-                        let sub_start = start + word_idx * 64;
-                        let sub_len = mask_word.len();
-                        let valid = match predicate.validity {
-                            PredicateValidity::NonNull => u64::MAX,
-                            PredicateValidity::Column(column) => {
-                                batch.column(column).nulls().map_or(u64::MAX, |nulls| {
-                                    // Each sub-slice is at most one word. Arrow handles its bit offset.
-                                    nulls
-                                        .buffer()
-                                        .bit_chunks(nulls.offset() + sub_start, sub_len)
-                                        .iter_padded()
-                                        .next()
-                                        .unwrap_or_default()
-                                })
-                            }
-                            PredicateValidity::NullBit(bit) => {
-                                mask_word.iter().enumerate().fold(0, |word, (i, mask)| {
-                                    word | (u64::from(mask & bit == 0) << i)
-                                })
-                            }
-                        };
-                        let mut values = 0;
-                        for (i, &mask) in mask_word.iter().enumerate() {
-                            let matches = mask & predicate.bit != 0;
-                            values |= u64::from(matches) << i;
+                    for (predicate, buffer) in self.predicates.iter().zip(&mut buffers) {
+                        if buffer.is_none() && predicate.and_guards == 0 {
                             if has_lane {
-                                let lane = &mut lanes[sub_start + i];
-                                if matches {
-                                    *lane |= predicate.symbols;
-                                } else if valid & (1 << i) != 0 {
-                                    // UNKNOWN AND <fallible candidate> still reaches the candidate.
-                                    *lane &= !predicate.and_guards;
+                                let bit = predicate.bit;
+                                let symbols = predicate.symbols;
+                                for (lane, &mask) in
+                                    lanes[start..start + len].iter_mut().zip(masks.iter())
+                                {
+                                    let hit = ((mask & bit) != 0) as u64;
+                                    *lane |= symbols & hit.wrapping_neg();
+                                }
+                            }
+                            continue;
+                        }
+                        for (word_idx, mask_word) in masks.chunks(64).enumerate() {
+                            let sub_start = start + word_idx * 64;
+                            let sub_len = mask_word.len();
+                            let valid = match predicate.validity {
+                                PredicateValidity::NonNull => u64::MAX,
+                                PredicateValidity::Column(column) => batch
+                                    .column(column)
+                                    .nulls()
+                                    .map_or(u64::MAX, |nulls| {
+                                        // Each sub-slice is at most one word. Arrow handles its bit offset.
+                                        nulls
+                                            .buffer()
+                                            .bit_chunks(
+                                                nulls.offset() + sub_start,
+                                                sub_len,
+                                            )
+                                            .iter_padded()
+                                            .next()
+                                            .unwrap_or_default()
+                                    }),
+                                PredicateValidity::NullBit(bit) => mask_word
+                                    .iter()
+                                    .enumerate()
+                                    .fold(0, |word, (i, mask)| {
+                                        word | (u64::from(mask & bit == 0) << i)
+                                    }),
+                            };
+                            let mut values = 0;
+                            for (i, &mask) in mask_word.iter().enumerate() {
+                                let matches = mask & predicate.bit != 0;
+                                values |= u64::from(matches) << i;
+                                if has_lane {
+                                    let lane = &mut lanes[sub_start + i];
+                                    if matches {
+                                        *lane |= predicate.symbols;
+                                    } else if valid & (1 << i) != 0 {
+                                        // UNKNOWN AND <fallible candidate> still reaches the candidate.
+                                        *lane &= !predicate.and_guards;
+                                    }
+                                }
+                            }
+                            if let Some((bits, validity)) = buffer {
+                                bits.append_word(values, sub_len);
+                                if let Some(validity) = validity {
+                                    validity.append_word(valid, sub_len);
                                 }
                             }
                         }
-                        if let Some((bits, validity)) = buffer {
-                            bits.append_word(values, sub_len);
-                            if let Some(validity) = validity {
-                                validity.append_word(valid, sub_len);
-                            }
-                        }
                     }
-                }
-                start += len;
-                work(len * units)?;
-                Ok((start == rows).then_some(()))
-            })
-            .await?;
+                    start += len;
+                    work(len * units)?;
+                    Ok((start == rows).then_some(()))
+                })
+                .await?;
+        } else if has_lane {
+            lanes.resize(rows, self.eager);
+        }
         let mut replacements = Vec::new();
         for (predicate, buffer) in self.predicates.iter().zip(buffers) {
             let Some((mut values, validity)) = buffer else {
@@ -359,25 +375,15 @@ impl MatchAwareClassification {
                     let len = (rows - at).min(COARSE_WORK_BATCH_SIZE);
                     let mut words = [0; COARSE_WORK_BATCH_SIZE];
                     let masks = &mut words[..len];
-                    let result = (|| {
-                        predicate.classifier.classify(batch, at, masks)?;
-                        if let Some(nav) = &predicate.classifier.navigation {
-                            masks.iter_mut().for_each(|m| *m |= nav.always);
-                            if let Some((base, context)) = navigation {
-                                nav.classify(
-                                    &ordered.history,
-                                    context,
-                                    (base, batch),
-                                    at,
-                                    masks,
-                                    admission,
-                                )?;
-                            } else {
-                                nav.classify_current(batch, at, masks)?;
-                            }
-                        }
-                        Ok::<_, DataFusionError>(())
-                    })();
+                    let result = classify_chunk(
+                        &predicate.classifier,
+                        &ordered.history,
+                        batch,
+                        at,
+                        masks,
+                        admission,
+                        navigation,
+                    );
                     // A failed private chunk is unavailable, not FALSE. The original
                     // predicate remains authoritative when a candidate reaches it.
                     let clean = match result {
@@ -391,7 +397,7 @@ impl MatchAwareClassification {
                         let accepted = mask & 1 != 0;
                         values.append(accepted);
                         valid.append(clean);
-                        if self.lane_column.is_some() && clean {
+                        if has_lane && clean {
                             let bit = 1u64 << predicate.symbol.index();
                             if accepted {
                                 lanes[at + i] |= bit;
@@ -405,12 +411,11 @@ impl MatchAwareClassification {
                     Ok((at == rows).then_some(()))
                 })
                 .await?;
+            let nulls =
+                Some(NullBuffer::new(valid.finish())).filter(|n| n.null_count() != 0);
             replacements.push((
                 predicate.output,
-                Arc::new(BooleanArray::new(
-                    values.finish(),
-                    Some(NullBuffer::new(valid.finish())),
-                )),
+                Arc::new(BooleanArray::new(values.finish(), nulls)),
             ));
         }
         if let Some(index) = self.lane_column {
@@ -503,7 +508,6 @@ mod tests {
         use crate::execution::common::memory::new_unbounded_state_memory;
         use crate::execution::common::scheduling::SliceControl;
         use crate::execution::storage::buffer::PartitionedBuffer;
-        use crate::execution::storage::history_buffer::SharedHistoryBuffer;
         use crate::execution::stream::ordered_input::OrderedInput;
         use datafusion::arrow::array::Int32Array;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
@@ -642,6 +646,181 @@ mod tests {
                 expected_lane |= 0b1_0000;
             }
             assert_eq!(lanes.value(row), expected_lane, "lane row {row} (v={v:?})");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prepare_demanded_only_skips_empty_predicates_and_elides_clean_nulls()
+    -> Result<()> {
+        use crate::core::SymbolId;
+        use crate::execution::common::memory::new_unbounded_state_memory;
+        use crate::execution::common::scheduling::SliceControl;
+        use crate::execution::storage::buffer::PartitionedBuffer;
+        use crate::execution::stream::ordered_input::OrderedInput;
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::common::ScalarValue;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion::physical_plan::PhysicalExpr;
+        use std::num::NonZeroUsize;
+
+        // 70 rows span two 64-row demanded chunks; chunk 1 hits divide-by-zero at row 66.
+        let rows = 70;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("num", DataType::Int64, false),
+            Field::new("den", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef,
+                Arc::new(Int64Array::from_iter_values(
+                    (0..rows).map(|i| if i == 66 { 0 } else { 2 }),
+                )) as ArrayRef,
+            ],
+        )?;
+        let zero_leaves = vec![
+            Neighbor {
+                column: 0,
+                shift: 0,
+                default: None,
+            },
+            Neighbor {
+                column: 1,
+                shift: 0,
+                default: None,
+            },
+        ];
+        let clean_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("num", 0)),
+                Operator::Minus,
+                Arc::new(Column::new("den", 1)),
+            )),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
+        ));
+        let fallible_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("num", 0)),
+                Operator::Divide,
+                Arc::new(Column::new("den", 1)),
+            )),
+            Operator::Gt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
+        ));
+        let clean_expr = OffsetExpression::try_new(
+            clean_pred,
+            zero_leaves.clone(),
+            Arc::clone(&schema),
+        )
+        .unwrap();
+        let fallible_expr =
+            OffsetExpression::try_new(fallible_pred, zero_leaves, Arc::clone(&schema))
+                .unwrap();
+
+        let class = MatchAwareClassification {
+            demanded: vec![
+                DemandedPredicate {
+                    classifier: Arc::new(
+                        StaticClassification::for_predicates(vec![StaticRule::Expr(
+                            clean_expr,
+                        )])
+                        .unwrap(),
+                    ),
+                    symbol: SymbolId::try_new(1, 3).unwrap(),
+                    output: 2,
+                },
+                DemandedPredicate {
+                    classifier: Arc::new(
+                        StaticClassification::for_predicates(vec![StaticRule::Expr(
+                            fallible_expr,
+                        )])
+                        .unwrap(),
+                    ),
+                    symbol: SymbolId::try_new(2, 3).unwrap(),
+                    output: 3,
+                },
+            ],
+            offsets_only_demanded: false,
+            classifier: Arc::new(
+                StaticClassification::for_predicates(vec![StaticRule::Constant(false)])
+                    .unwrap(),
+            ),
+            predicates: Vec::new(),
+            eager: 0b1101,
+            lane_column: Some(4),
+            required: 0,
+        };
+        assert!(!class.needs_neighbors());
+
+        let state = new_unbounded_state_memory();
+        let history = SharedHistoryBuffer::new(Arc::clone(&schema), state.new_empty());
+        let mut input = PhysicalInput::new(
+            OrderedInput {
+                buffer: PartitionedBuffer::new(Arc::clone(&schema), vec![], 1),
+                history,
+            },
+            Default::default(),
+            SliceControl::for_test_budget(NonZeroUsize::MAX),
+            state.new_empty(),
+            None,
+        );
+        let admission = state.new_empty();
+        // Supply navigation context with empty history: row-local demanded classifiers
+        // must stay on `classify_current` rather than touching history.
+        let range = 0..rows;
+        let nav = NavigationInput {
+            origin: 0,
+            ranges: std::slice::from_ref(&range),
+            first_start: 0,
+            last_end: rows,
+        };
+        let replacements = class
+            .prepare(&batch, &mut input, &admission, Some((0, nav)))
+            .await?;
+        let clean = replacements
+            .iter()
+            .find(|(idx, _)| *idx == 2)
+            .unwrap()
+            .1
+            .as_boolean();
+        let fallible = replacements
+            .iter()
+            .find(|(idx, _)| *idx == 3)
+            .unwrap()
+            .1
+            .as_boolean();
+        let lanes = replacements
+            .iter()
+            .find(|(idx, _)| *idx == 4)
+            .unwrap()
+            .1
+            .as_primitive::<datafusion::arrow::datatypes::UInt64Type>();
+
+        assert!(clean.nulls().is_none());
+        assert!(fallible.nulls().is_some());
+        assert_eq!(fallible.null_count(), rows - COARSE_WORK_BATCH_SIZE);
+        for row in 0..rows {
+            let clean_ok = (row as i64 - if row == 66 { 0 } else { 2 }) > 10;
+            assert_eq!(clean.value(row), clean_ok, "clean row {row}");
+            let mut expected_lane = 0b1101_u64;
+            if clean_ok {
+                expected_lane |= 0b0010;
+            }
+            if row < COARSE_WORK_BATCH_SIZE {
+                assert!(fallible.is_valid(row));
+                let div_ok = (row as i64 / 2) > 10;
+                assert_eq!(fallible.value(row), div_ok, "fallible row {row}");
+                if !div_ok {
+                    expected_lane &= !0b0100;
+                }
+            } else {
+                assert!(fallible.is_null(row));
+            }
+            assert_eq!(lanes.value(row), expected_lane, "lane row {row}");
         }
         Ok(())
     }
