@@ -253,14 +253,7 @@ pub(in crate::execution) fn bind_post_order_input(
         && (input.is::<BoundedWindowAggExec>() || input.is::<WindowAggExec>())
     {
         let schema = input.schema();
-        let identity: Vec<_> = schema
-            .fields()
-            .iter()
-            .enumerate()
-            .map(|(i, f)| {
-                ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name())
-            })
-            .collect();
+        let identity = identity_projection_exprs(&schema);
         if let Some((source, shifts)) =
             checked_windows_on(input, &identity, mr, partition, order)
             && let Some(bound) = bind_projection(
@@ -282,6 +275,15 @@ pub(in crate::execution) fn bind_post_order_input(
     bind_identity_lane(input, program, mr, &protected)
 }
 
+fn identity_projection_exprs(schema: &SchemaRef) -> Vec<ProjectionExpr> {
+    schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name()))
+        .collect()
+}
+
 /// Bind precomputed Arrow Boolean columns in-place so Lane can consume a
 /// packed `u64` eligibility column without moving or re-evaluating their
 /// expressions across an upstream exchange.
@@ -295,12 +297,7 @@ fn bind_identity_lane(
         return Ok(None);
     }
     let schema = input.schema();
-    let identity: Vec<_> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(i, f)| ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name()))
-        .collect();
+    let identity = identity_projection_exprs(&schema);
     bind_projection(
         ProjectionView {
             schema: schema.clone(),
@@ -842,9 +839,7 @@ mod tests {
         ]));
         let source: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
         let identity = ProjectionExec::try_new(
-            source.schema().fields().iter().enumerate().map(|(i, f)| {
-                ProjectionExpr::new(Arc::new(Column::new(f.name(), i)), f.name())
-            }),
+            identity_projection_exprs(&source.schema()),
             Arc::clone(&source),
         )?;
         let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
@@ -1035,98 +1030,51 @@ mod tests {
         let unsupported_ty = DataType::Time32(TimeUnit::Microsecond);
         assert!(ScalarValue::try_from(&unsupported_ty).is_err());
 
-        let source_schema = Arc::new(Schema::new(vec![
-            Field::new("ord", DataType::Int64, false),
-            Field::new("val", unsupported_ty.clone(), true),
-            Field::new(symbol_col_name("A"), DataType::Boolean, false),
-        ]));
-        let window_schema = Arc::new(Schema::new(vec![
-            Field::new("ord", DataType::Int64, false),
-            Field::new("val", unsupported_ty.clone(), true),
-            Field::new(symbol_col_name("A"), DataType::Boolean, false),
-            Field::new("prev_val", unsupported_ty, true),
-        ]));
-        let source: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(source_schema));
-        let window_plan: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(Arc::clone(&window_schema)));
-        let projection = ProjectionExec::try_new(
-            vec![
-                ProjectionExpr::new(Arc::new(Column::new("ord", 0)), "ord"),
-                ProjectionExpr::new(Arc::new(Column::new("val", 1)), "val"),
-                ProjectionExpr::new(
-                    Arc::new(Column::new(&symbol_col_name("A"), 2)),
-                    symbol_col_name("A"),
-                ),
-                ProjectionExpr::new(Arc::new(Column::new("prev_val", 3)), "prev_val"),
-            ],
-            window_plan,
-        )?;
         let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
         let automaton = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-        let program = build_test_executable(
-            window_schema,
-            pattern.clone(),
-            Arc::clone(&automaton),
-            |_| {},
-        )?;
         let shifts = ShiftMap::from([(3, (Column::new("val", 1), -1, None))]);
         let protected = HashSet::from([0, 1]);
-        assert!(
-            bind_projection(
-                ProjectionView::from_exec(&projection),
-                &program,
-                &[],
-                &protected,
-                &source,
-                &shifts,
-            )?
-            .is_none()
-        );
+        let bind_shifted =
+            |val_ty: DataType, extra_cols: &[&str]| -> Result<Option<BoundInput>> {
+                let mut fields = vec![
+                    Field::new("ord", DataType::Int64, false),
+                    Field::new("val", val_ty.clone(), true),
+                    Field::new(symbol_col_name("A"), DataType::Boolean, false),
+                ];
+                let source: Arc<dyn ExecutionPlan> =
+                    Arc::new(EmptyExec::new(Arc::new(Schema::new(fields.clone()))));
+                fields.extend(
+                    extra_cols
+                        .iter()
+                        .map(|&name| Field::new(name, val_ty.clone(), true)),
+                );
+                let window_schema = Arc::new(Schema::new(fields));
+                let window_plan: Arc<dyn ExecutionPlan> =
+                    Arc::new(EmptyExec::new(Arc::clone(&window_schema)));
+                let projection = ProjectionExec::try_new(
+                    identity_projection_exprs(&window_schema),
+                    window_plan,
+                )?;
+                let program = build_test_executable(
+                    window_schema,
+                    pattern.clone(),
+                    Arc::clone(&automaton),
+                    |_| {},
+                )?;
+                bind_projection(
+                    ProjectionView::from_exec(&projection),
+                    &program,
+                    &[],
+                    &protected,
+                    &source,
+                    &shifts,
+                )
+            };
 
+        assert!(bind_shifted(unsupported_ty, &["prev_val"])?.is_none());
         // Also verify ProjectionExec::try_new failure falls back to Ok(None) when an
         // unshifted projection column references an index outside `source.schema()`.
-        let ok_source_schema = Arc::new(Schema::new(vec![
-            Field::new("ord", DataType::Int64, false),
-            Field::new("val", DataType::Int64, true),
-            Field::new(symbol_col_name("A"), DataType::Boolean, false),
-        ]));
-        let ok_window_schema = Arc::new(Schema::new(vec![
-            Field::new("ord", DataType::Int64, false),
-            Field::new("val", DataType::Int64, true),
-            Field::new(symbol_col_name("A"), DataType::Boolean, false),
-            Field::new("prev_val", DataType::Int64, true),
-            Field::new("other_win", DataType::Int64, true),
-        ]));
-        let ok_source: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(ok_source_schema));
-        let ok_window_plan: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(Arc::clone(&ok_window_schema)));
-        let ok_projection = ProjectionExec::try_new(
-            vec![
-                ProjectionExpr::new(Arc::new(Column::new("ord", 0)), "ord"),
-                ProjectionExpr::new(Arc::new(Column::new("val", 1)), "val"),
-                ProjectionExpr::new(
-                    Arc::new(Column::new(&symbol_col_name("A"), 2)),
-                    symbol_col_name("A"),
-                ),
-                ProjectionExpr::new(Arc::new(Column::new("prev_val", 3)), "prev_val"),
-                ProjectionExpr::new(Arc::new(Column::new("other_win", 4)), "other_win"),
-            ],
-            ok_window_plan,
-        )?;
-        let ok_program =
-            build_test_executable(ok_window_schema, pattern, automaton, |_| {})?;
-        assert!(
-            bind_projection(
-                ProjectionView::from_exec(&ok_projection),
-                &ok_program,
-                &[],
-                &protected,
-                &ok_source,
-                &shifts,
-            )?
-            .is_none()
-        );
+        assert!(bind_shifted(DataType::Int64, &["prev_val", "other_win"])?.is_none());
         Ok(())
     }
 
@@ -1261,333 +1209,256 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn in_list_with_null_guard_does_not_inherit_column_validity() -> Result<()> {
-        use crate::execution::matching::program::contracts::ResolvedStaticExtraction;
-        use crate::execution::matching::{
-            ResolvedBoolColumn, test_symbol_programs_for_automaton,
-        };
-        use datafusion::physical_expr::expressions::InListExpr;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum GuardMode {
+        AndGuard,
+        NullableAndGuard,
+        StaticSymbol,
+    }
 
-        let source_schema = Arc::new(Schema::new(vec![
+    enum ExpectedRules {
+        ColumnFormula(usize),
+        Eq(usize, i64),
+        EqThenFalse(usize, i64),
+        EqThenIsNull(usize, i64, usize),
+    }
+
+    impl ExpectedRules {
+        fn matches(self, rules: &[StaticRule]) -> bool {
+            let eq = |r: &StaticRule, col, val| {
+                matches!(
+                    r,
+                    StaticRule::Literal(c, Operator::Eq, ScalarValue::Int64(Some(v)))
+                        if *c == col && *v == val
+                )
+            };
+            match self {
+                Self::ColumnFormula(col) => {
+                    matches!(rules, [StaticRule::ColumnFormula(c, _)] if *c == col)
+                }
+                Self::Eq(col, val) => matches!(rules, [r] if eq(r, col, val)),
+                Self::EqThenFalse(col, val) => {
+                    matches!(rules, [r, StaticRule::Constant(false)] if eq(r, col, val))
+                }
+                Self::EqThenIsNull(col, val, null_col) => matches!(
+                    rules,
+                    [r, StaticRule::IsNull(n, true)]
+                        if eq(r, col, val) && n.column == null_col && n.shift == 0
+                ),
+            }
+        }
+    }
+
+    fn xy_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
             Field::new("x", DataType::Int64, false),
             Field::new("y", DataType::Int64, true),
-        ]));
+        ]))
+    }
+
+    fn i64_lit(value: Option<i64>) -> Arc<dyn PhysicalExpr> {
+        Arc::new(Literal::new(ScalarValue::Int64(value)))
+    }
+
+    fn eq_i64(lhs: Arc<dyn PhysicalExpr>, rhs: i64) -> Arc<dyn PhysicalExpr> {
+        Arc::new(BinaryExpr::new(lhs, Operator::Eq, i64_lit(Some(rhs))))
+    }
+
+    fn in_list_x(values: &[Option<i64>]) -> Result<Arc<dyn PhysicalExpr>> {
+        use datafusion::physical_expr::expressions::InListExpr;
+        let schema = xy_schema();
+        Ok(Arc::new(InListExpr::try_new(
+            Arc::new(Column::new("x", 0)),
+            values.iter().copied().map(i64_lit).collect(),
+            false,
+            &schema,
+        )?))
+    }
+
+    fn coalesce_y_eq(fallback: Option<i64>, rhs: i64) -> Result<Arc<dyn PhysicalExpr>> {
+        use datafusion::physical_expr::expressions::{CaseExpr, IsNotNullExpr};
+        let y: Arc<dyn PhysicalExpr> = Arc::new(Column::new("y", 1));
+        let case = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(Arc::new(IsNotNullExpr::new(Arc::clone(&y))), y)],
+            Some(i64_lit(fallback)),
+        )?);
+        Ok(eq_i64(case, rhs))
+    }
+
+    fn bind_and_guard(
+        symbols: &[String],
+        target: &str,
+        expr: Arc<dyn PhysicalExpr>,
+        mode: GuardMode,
+    ) -> Result<(SymbolId, Option<BoundInput>)> {
+        use crate::execution::matching::{
+            ResolvedBoolColumn, program::contracts::ResolvedStaticExtraction,
+            test_symbol_programs_for_automaton,
+        };
+
+        let source_schema = xy_schema();
         let source: Arc<dyn ExecutionPlan> =
             Arc::new(EmptyExec::new(Arc::clone(&source_schema)));
-        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let automaton = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-        let a_id = automaton
+        let pattern =
+            NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named(target.into())));
+        let automaton = Arc::new(CompiledAutomaton::compile(&pattern, symbols)?);
+        let (target_id, _) = automaton
             .symbols_iter()
-            .find(|(_, name)| *name == "A")
-            .unwrap()
-            .0;
-        let protected = HashSet::from([0, 1]);
-
-        let build_and_guard = |guard_expr: Arc<dyn PhysicalExpr>| -> Result<_> {
-            let projection = ProjectionExec::try_new(
-                vec![
-                    ProjectionExpr::new(Arc::new(Column::new("x", 0)), "x"),
-                    ProjectionExpr::new(Arc::new(Column::new("y", 1)), "y"),
-                    ProjectionExpr::new(guard_expr, "__mr_static_predicate_and_0"),
-                ],
-                Arc::clone(&source),
-            )?;
-            let symbol_programs = test_symbol_programs_for_automaton(
-                &automaton,
-                &[(
-                    a_id,
-                    Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
-                )],
-                0,
-            );
-            let program = build_test_executable(
-                projection.schema(),
-                pattern.clone(),
-                Arc::clone(&automaton),
-                |input| {
-                    input.symbols.symbol_programs = symbol_programs;
+            .find(|(_, name)| *name == target)
+            .unwrap();
+        let alias = match mode {
+            GuardMode::StaticSymbol => symbol_col_name(target),
+            GuardMode::AndGuard | GuardMode::NullableAndGuard => {
+                "__mr_static_predicate_and_0".to_string()
+            }
+        };
+        let mut exprs = identity_projection_exprs(&source_schema);
+        exprs.push(ProjectionExpr::new(expr, alias.as_str()));
+        let schema = if mode == GuardMode::NullableAndGuard {
+            let mut fields = source_schema.fields().to_vec();
+            fields.push(Arc::new(Field::new(alias, DataType::Boolean, true)));
+            Arc::new(Schema::new(fields))
+        } else {
+            ProjectionExec::try_new(exprs.clone(), Arc::clone(&source))?.schema()
+        };
+        let program = build_test_executable(
+            Arc::clone(&schema),
+            pattern,
+            Arc::clone(&automaton),
+            |input| {
+                if mode != GuardMode::StaticSymbol {
+                    let lit_true: Arc<dyn PhysicalExpr> =
+                        Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
+                    let locals: Vec<_> = automaton
+                        .symbols_iter()
+                        .map(|(id, _)| (id, Arc::clone(&lit_true)))
+                        .collect();
+                    input.symbols.symbol_programs =
+                        test_symbol_programs_for_automaton(&automaton, &locals, 0);
                     input.symbols.static_extractions = vec![ResolvedStaticExtraction {
-                        symbol_id: a_id,
+                        symbol_id: target_id,
                         column: ResolvedBoolColumn::new_validated(2),
                         kind: StaticPredicateKind::BooleanAnd,
                         expr_display: "guard".into(),
                     }];
-                },
-            )?;
-            Ok((projection, program))
-        };
-
-        // Unreduced nullable `x IN (1, NULL)` must NOT inherit `Column(x)` validity.
-        let in_list_with_null: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
-            Arc::new(Column::new("x", 0)),
-            vec![
-                Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
-                Arc::new(Literal::new(ScalarValue::Int64(None))),
-            ],
-            false,
-            &source_schema,
-        )?);
-        let (projection, program) = build_and_guard(Arc::clone(&in_list_with_null))?;
-        assert!(
-            bind_projection(
-                ProjectionView::from_exec(&projection),
-                &program,
-                &[],
-                &protected,
-                &source,
-                &ShiftMap::new(),
-            )?
-            .is_none(),
-            "nullable `x IN (1, NULL)` BooleanAnd guard must not collapse to Column validity"
-        );
-
-        // Non-nullable `x IN (1, 2)` stays bound as NonNull ColumnFormula.
-        let non_null_in_list: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
-            Arc::new(Column::new("x", 0)),
-            vec![
-                Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
-                Arc::new(Literal::new(ScalarValue::Int64(Some(2)))),
-            ],
-            false,
-            &source_schema,
-        )?);
-        let (projection, program) = build_and_guard(non_null_in_list)?;
+                }
+            },
+        )?;
+        let protected = HashSet::from([0, 1]);
         let bound = bind_projection(
-            ProjectionView::from_exec(&projection),
+            ProjectionView {
+                schema,
+                exprs: &exprs,
+                source_schema,
+            },
             &program,
             &[],
             &protected,
             &source,
             &ShiftMap::new(),
-        )?
-        .expect("non-nullable `x IN (1, 2)` guard should still bind");
-        assert!(matches!(
-            bound.rules.as_slice(),
-            [StaticRule::ColumnFormula(0, _)]
-        ));
-        let classification = bound.classification.expect("classification");
-        assert!(matches!(
-            classification.predicates[0].validity,
-            PredicateValidity::NonNull
-        ));
+        )?;
+        Ok((target_id, bound))
+    }
 
-        // Strict binary comparison `y = 1` still inherits `Column(y)` validity.
-        let strict_cmp: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            Arc::new(Column::new("y", 1)),
-            Operator::Eq,
-            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
-        ));
-        let (projection, program) = build_and_guard(strict_cmp)?;
-        let bound = bind_projection(
-            ProjectionView::from_exec(&projection),
-            &program,
-            &[],
-            &protected,
-            &source,
-            &ShiftMap::new(),
-        )?
-        .expect("strict comparison guard should still bind");
-        assert!(matches!(
-            bound.rules.as_slice(),
-            [StaticRule::Literal(
-                1,
-                Operator::Eq,
-                ScalarValue::Int64(Some(1))
-            )]
-        ));
-        let classification = bound.classification.expect("classification");
-        assert!(matches!(
-            classification.predicates[0].validity,
-            PredicateValidity::Column(1)
-        ));
+    fn assert_guard(
+        expr: Arc<dyn PhysicalExpr>,
+        mode: GuardMode,
+        expected: Option<(PredicateValidity, ExpectedRules)>,
+        msg: &str,
+    ) -> Result<()> {
+        let (_, bound) = bind_and_guard(&["A".into()], "A", expr, mode)?;
+        match expected {
+            None => assert!(bound.is_none(), "{msg}"),
+            Some((validity, rules)) => {
+                let bound = bound.expect(msg);
+                assert!(rules.matches(&bound.rules), "{msg}");
+                assert_eq!(
+                    bound.classification.expect("classification").predicates[0].validity,
+                    validity,
+                    "{msg}"
+                );
+            }
+        }
+        Ok(())
+    }
 
-        // Reduced static symbol `(x IN (1, NULL)) IS TRUE` still binds as NonNull Literal.
+    #[test]
+    fn in_list_with_null_guard_does_not_inherit_column_validity() -> Result<()> {
+        let in_list_with_null = in_list_x(&[Some(1), None])?;
         let is_true: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            in_list_with_null,
+            Arc::clone(&in_list_with_null),
             Operator::IsNotDistinctFrom,
             Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
         ));
-        let static_projection = ProjectionExec::try_new(
-            vec![
-                ProjectionExpr::new(Arc::new(Column::new("x", 0)), "x"),
-                ProjectionExpr::new(Arc::new(Column::new("y", 1)), "y"),
-                ProjectionExpr::new(is_true, symbol_col_name("A")),
-            ],
-            Arc::clone(&source),
-        )?;
-        let static_program = build_test_executable(
-            static_projection.schema(),
-            pattern,
-            automaton,
-            |_| {},
-        )?;
-        let bound = bind_projection(
-            ProjectionView::from_exec(&static_projection),
-            &static_program,
-            &[],
-            &protected,
-            &source,
-            &ShiftMap::new(),
-        )?
-        .expect("IS TRUE static symbol should still bind");
-        assert!(matches!(
-            bound.rules.as_slice(),
-            [StaticRule::Literal(
-                0,
-                Operator::Eq,
-                ScalarValue::Int64(Some(1))
-            )]
-        ));
-        let classification = bound.classification.expect("classification");
-        assert!(matches!(
-            classification.predicates[0].validity,
-            PredicateValidity::NonNull
-        ));
+        for (expr, mode, expected, msg) in [
+            // Unreduced nullable `x IN (1, NULL)` must NOT inherit `Column(x)` validity.
+            (
+                in_list_with_null,
+                GuardMode::AndGuard,
+                None,
+                "nullable `x IN (1, NULL)` BooleanAnd guard must not collapse to Column validity",
+            ),
+            // Non-nullable `x IN (1, 2)` stays bound as NonNull ColumnFormula.
+            (
+                in_list_x(&[Some(1), Some(2)])?,
+                GuardMode::AndGuard,
+                Some((PredicateValidity::NonNull, ExpectedRules::ColumnFormula(0))),
+                "non-nullable `x IN (1, 2)` guard should still bind",
+            ),
+            // Strict binary comparison `y = 1` still inherits `Column(y)` validity.
+            (
+                eq_i64(Arc::new(Column::new("y", 1)), 1),
+                GuardMode::AndGuard,
+                Some((PredicateValidity::Column(1), ExpectedRules::Eq(1, 1))),
+                "strict comparison guard should still bind",
+            ),
+            // Reduced static symbol `(x IN (1, NULL)) IS TRUE` still binds as NonNull Literal.
+            (
+                is_true,
+                GuardMode::StaticSymbol,
+                Some((PredicateValidity::NonNull, ExpectedRules::Eq(0, 1))),
+                "IS TRUE static symbol should still bind",
+            ),
+        ] {
+            assert_guard(expr, mode, expected, msg)?;
+        }
         Ok(())
     }
 
     #[test]
     fn coalesce_and_guard_preserves_exact_null_validity() -> Result<()> {
-        use crate::execution::matching::program::contracts::ResolvedStaticExtraction;
-        use crate::execution::matching::{
-            ResolvedBoolColumn, test_symbol_programs_for_automaton,
-        };
-        use datafusion::physical_expr::expressions::{CaseExpr, IsNotNullExpr};
-
-        let source_schema = Arc::new(Schema::new(vec![
-            Field::new("x", DataType::Int64, false),
-            Field::new("y", DataType::Int64, true),
-        ]));
-        let source: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(Arc::clone(&source_schema)));
-        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let automaton = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-        let a_id = automaton
-            .symbols_iter()
-            .find(|(_, name)| *name == "A")
-            .unwrap()
-            .0;
-        let protected = HashSet::from([0, 1]);
-
-        let bind_guard = |guard_expr: Arc<dyn PhysicalExpr>,
-                          force_nullable: bool|
-         -> Result<_> {
-            let exprs = vec![
-                ProjectionExpr::new(Arc::new(Column::new("x", 0)), "x"),
-                ProjectionExpr::new(Arc::new(Column::new("y", 1)), "y"),
-                ProjectionExpr::new(guard_expr, "__mr_static_predicate_and_0"),
-            ];
-            let schema = if force_nullable {
-                Arc::new(Schema::new(vec![
-                    Field::new("x", DataType::Int64, false),
-                    Field::new("y", DataType::Int64, true),
-                    Field::new("__mr_static_predicate_and_0", DataType::Boolean, true),
-                ]))
-            } else {
-                ProjectionExec::try_new(exprs.clone(), Arc::clone(&source))?.schema()
-            };
-            let symbol_programs = test_symbol_programs_for_automaton(
-                &automaton,
-                &[(
-                    a_id,
-                    Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
-                )],
-                0,
-            );
-            let program = build_test_executable(
-                Arc::clone(&schema),
-                pattern.clone(),
-                Arc::clone(&automaton),
-                |input| {
-                    input.symbols.symbol_programs = symbol_programs;
-                    input.symbols.static_extractions = vec![ResolvedStaticExtraction {
-                        symbol_id: a_id,
-                        column: ResolvedBoolColumn::new_validated(2),
-                        kind: StaticPredicateKind::BooleanAnd,
-                        expr_display: "guard".into(),
-                    }];
-                },
-            )?;
-            bind_projection(
-                ProjectionView {
-                    schema,
-                    exprs: &exprs,
-                    source_schema: Arc::clone(&source_schema),
-                },
-                &program,
-                &[],
-                &protected,
-                &source,
-                &ShiftMap::new(),
-            )
-        };
-
-        let y_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("y", 1));
-        let make_cmp = |fallback: ScalarValue| -> Result<Arc<dyn PhysicalExpr>> {
-            let case: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
-                None,
-                vec![(
-                    Arc::new(IsNotNullExpr::new(Arc::clone(&y_col))),
-                    Arc::clone(&y_col),
-                )],
-                Some(Arc::new(Literal::new(fallback))),
-            )?);
-            Ok(Arc::new(BinaryExpr::new(
-                case,
-                Operator::Eq,
-                Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
-            )))
-        };
-
-        // 1. Non-null fallback with DataFusion's inferred non-nullable schema.
-        let non_null_cmp = make_cmp(ScalarValue::Int64(Some(0)))?;
-        let bound = bind_guard(Arc::clone(&non_null_cmp), false)?
-            .expect("non-null COALESCE comparison guard should bind");
-        assert!(matches!(
-            bound.rules.as_slice(),
-            [StaticRule::Literal(
-                1,
-                Operator::Eq,
-                ScalarValue::Int64(Some(10))
-            )]
-        ));
-        assert!(matches!(
-            bound.classification.expect("classification").predicates[0].validity,
-            PredicateValidity::NonNull
-        ));
-
-        // 2. Conservative nullable schema must NOT inherit `Column(y)` validity;
-        //    it must emit a `Constant(false)` null bit so `y = NULL` stays FALSE.
-        let bound = bind_guard(non_null_cmp, true)?
-            .expect("nullable-schema COALESCE comparison guard should bind");
-        assert!(matches!(
-            bound.rules.as_slice(),
-            [
-                StaticRule::Literal(1, Operator::Eq, ScalarValue::Int64(Some(10))),
-                StaticRule::Constant(false),
-            ]
-        ));
-        assert!(matches!(
-            bound.classification.expect("classification").predicates[0].validity,
-            PredicateValidity::NullBit(2)
-        ));
-
-        // 3. NULL fallback (`else_expr: None` after CaseExpr normalization) keeps
-        //    `IsNull(y, true)` so `y = NULL` stays UNKNOWN.
-        let bound = bind_guard(make_cmp(ScalarValue::Int64(None))?, false)?
-            .expect("NULL-default COALESCE comparison guard should bind");
-        assert!(matches!(
-            bound.rules.as_slice(),
-            [
-                StaticRule::Literal(1, Operator::Eq, ScalarValue::Int64(Some(10))),
-                StaticRule::IsNull(neighbor, true),
-            ] if neighbor.column == 1 && neighbor.shift == 0
-        ));
-        assert!(matches!(
-            bound.classification.expect("classification").predicates[0].validity,
-            PredicateValidity::NullBit(2)
-        ));
+        let non_null_cmp = coalesce_y_eq(Some(0), 10)?;
+        for (expr, mode, validity, rules, msg) in [
+            // 1. Non-null fallback with DataFusion's inferred non-nullable schema.
+            (
+                Arc::clone(&non_null_cmp),
+                GuardMode::AndGuard,
+                PredicateValidity::NonNull,
+                ExpectedRules::Eq(1, 10),
+                "non-null COALESCE comparison guard should bind",
+            ),
+            // 2. Conservative nullable schema must NOT inherit `Column(y)` validity;
+            //    it must emit a `Constant(false)` null bit so `y = NULL` stays FALSE.
+            (
+                non_null_cmp,
+                GuardMode::NullableAndGuard,
+                PredicateValidity::NullBit(2),
+                ExpectedRules::EqThenFalse(1, 10),
+                "nullable-schema COALESCE comparison guard should bind",
+            ),
+            // 3. NULL fallback (`else_expr: None` after CaseExpr normalization) keeps
+            //    `IsNull(y, true)` so `y = NULL` stays UNKNOWN.
+            (
+                coalesce_y_eq(None, 10)?,
+                GuardMode::AndGuard,
+                PredicateValidity::NullBit(2),
+                ExpectedRules::EqThenIsNull(1, 10, 1),
+                "NULL-default COALESCE comparison guard should bind",
+            ),
+        ] {
+            assert_guard(expr, mode, Some((validity, rules)), msg)?;
+        }
         Ok(())
     }
 
@@ -1598,185 +1469,103 @@ mod tests {
         use datafusion::arrow::array::{ArrayRef, Int64Array};
         use datafusion::arrow::record_batch::RecordBatch;
         use datafusion::execution::SessionStateBuilder;
+        use datafusion::prelude::SessionContext;
+
+        async fn eval_mr(
+            ctx: &SessionContext,
+            prefix: &str,
+            source: &str,
+            define: &str,
+        ) -> Result<usize> {
+            let sql = format!(
+                "{prefix}SELECT seq FROM {source} MATCH_RECOGNIZE (\
+                 ORDER BY seq ALL ROWS PER MATCH PATTERN (A) DEFINE A AS {define})"
+            );
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            Ok(batches.iter().map(RecordBatch::num_rows).sum())
+        }
 
         let ctx = crate::new_match_recognize_context(
             SessionStateBuilder::new().with_default_features(),
         )?;
-        let make_xyz = |seq: i64, x: i64, y: i64| -> Result<RecordBatch> {
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("seq", DataType::Int64, false),
-                Field::new("x", DataType::Int64, false),
-                Field::new("y", DataType::Int64, false),
-            ]));
-            Ok(RecordBatch::try_new(
-                schema,
-                vec![
-                    Arc::new(Int64Array::from(vec![seq])) as ArrayRef,
-                    Arc::new(Int64Array::from(vec![x])) as ArrayRef,
-                    Arc::new(Int64Array::from(vec![y])) as ArrayRef,
-                ],
-            )?)
-        };
-        ctx.register_batch("t_err", make_xyz(1, 2, 0)?)?;
-        ctx.register_batch("t_ok", make_xyz(1, 1, 1)?)?;
-        ctx.register_batch("t_short", make_xyz(1, 3, 0)?)?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::Int64, false),
+            Field::new("x", DataType::Int64, false),
+            Field::new("y", DataType::Int64, false),
+        ]));
+        for (name, rows) in [
+            ("t_err", [1, 2, 0]),
+            ("t_ok", [1, 1, 1]),
+            ("t_short", [1, 3, 0]),
+        ] {
+            let cols = rows
+                .into_iter()
+                .map(|v: i64| Arc::new(Int64Array::from(vec![v])) as ArrayRef)
+                .collect();
+            ctx.register_batch(name, RecordBatch::try_new(Arc::clone(&schema), cols)?)?;
+        }
 
-        // `x = 2` makes `x IN (1, NULL)` evaluate to UNKNOWN; SQL 3VL must reach `1 / 0`.
-        let err = ctx
-            .sql(
-                "SELECT seq FROM t_err MATCH_RECOGNIZE (
-                    ORDER BY seq
-                    ALL ROWS PER MATCH
-                    PATTERN (A)
-                    DEFINE A AS x IN (1, NULL) AND (1 / y > 0 OR COUNT(A.x) > 0)
-                )",
-            )
-            .await?
-            .collect()
-            .await
-            .expect_err("UNKNOWN AND (1 / 0 > 0 OR ...) must raise divide by zero");
-        assert!(
-            err.to_string().to_lowercase().contains("divide by zero"),
-            "{err}"
-        );
-
-        let matched = ctx
-            .sql(
-                "SELECT seq FROM t_ok MATCH_RECOGNIZE (
-                    ORDER BY seq
-                    ALL ROWS PER MATCH
-                    PATTERN (A)
-                    DEFINE A AS x IN (1, NULL) AND (1 / y > 0 OR COUNT(A.x) > 0)
-                )",
-            )
-            .await?
-            .collect()
-            .await?;
-        assert_eq!(matched.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
-
-        // Non-nullable `x IN (1, 2)` is FALSE for `x = 3` and still short-circuits `1 / 0`.
-        let short_circuited = ctx
-            .sql(
-                "SELECT seq FROM t_short MATCH_RECOGNIZE (
-                    ORDER BY seq
-                    ALL ROWS PER MATCH
-                    PATTERN (A)
-                    DEFINE A AS x IN (1, 2) AND (1 / y > 0 OR COUNT(A.x) > 0)
-                )",
-            )
-            .await?
-            .collect()
-            .await?;
-        assert_eq!(
-            short_circuited
-                .iter()
-                .map(RecordBatch::num_rows)
-                .sum::<usize>(),
-            0
-        );
-
-        // Flattened fallible LHS (`1 / y`) in an all-NULL IN list (> 3 items so
-        // DataFusion keeps `InListExpr` instead of rewriting a 1-item list to `= NULL`)
-        // must not be elided.
-        let err = ctx
-            .sql(
-                "WITH s AS (
-                    SELECT seq, 1 / y AS inv FROM t_err
-                )
-                SELECT seq FROM s MATCH_RECOGNIZE (
-                    ORDER BY seq
-                    ALL ROWS PER MATCH
-                    PATTERN (A)
-                    DEFINE A AS inv IN (
-                        CAST(NULL AS BIGINT),
-                        CAST(NULL AS BIGINT),
-                        CAST(NULL AS BIGINT),
-                        CAST(NULL AS BIGINT)
-                    )
-                )",
-            )
-            .await?
-            .collect()
-            .await
-            .expect_err("fallible LHS in all-NULL IN list must raise divide by zero");
-        assert!(
-            err.to_string().to_lowercase().contains("divide by zero"),
-            "{err}"
-        );
+        let nullable_guard = "x IN (1, NULL) AND (1 / y > 0 OR COUNT(A.x) > 0)";
+        for (prefix, source, define, expected) in [
+            // `x = 2` makes `x IN (1, NULL)` evaluate to UNKNOWN; SQL 3VL must reach `1 / 0`.
+            (
+                "",
+                "t_err",
+                nullable_guard,
+                Err("UNKNOWN AND (1 / 0 > 0 OR ...) must raise divide by zero"),
+            ),
+            ("", "t_ok", nullable_guard, Ok(1)),
+            // Non-nullable `x IN (1, 2)` is FALSE for `x = 3` and still short-circuits `1 / 0`.
+            (
+                "",
+                "t_short",
+                "x IN (1, 2) AND (1 / y > 0 OR COUNT(A.x) > 0)",
+                Ok(0),
+            ),
+            // Flattened fallible LHS (`1 / y`) in an all-NULL IN list (> 3 items so
+            // DataFusion keeps `InListExpr` instead of rewriting a 1-item list to `= NULL`)
+            // must not be elided.
+            (
+                "WITH s AS (SELECT seq, 1 / y AS inv FROM t_err) ",
+                "s",
+                "inv IN (CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), \
+                 CAST(NULL AS BIGINT), CAST(NULL AS BIGINT))",
+                Err("fallible LHS in all-NULL IN list must raise divide by zero"),
+            ),
+        ] {
+            match expected {
+                Ok(rows) => {
+                    assert_eq!(eval_mr(&ctx, prefix, source, define).await?, rows)
+                }
+                Err(msg) => {
+                    let err = eval_mr(&ctx, prefix, source, define).await.expect_err(msg);
+                    assert!(
+                        err.to_string().to_lowercase().contains("divide by zero"),
+                        "{err}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
     #[test]
     fn boolean_and_guard_on_high_symbol_id_preserves_nullable_validity() -> Result<()> {
-        use crate::execution::matching::{
-            ResolvedBoolColumn, program::contracts::ResolvedStaticExtraction,
-            test_symbol_programs_for_automaton,
-        };
-        use datafusion::physical_expr::expressions::{
-            CaseExpr, InListExpr, IsNotNullExpr,
-        };
-
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("x", DataType::Int64, false),
-            Field::new("y", DataType::Int64, true),
-        ]));
-        let source: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema.clone()));
         let syms: Vec<_> = (1..=64).map(|i| format!("S{i}")).collect();
-        let pat = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("S64".into())));
-        let aut = Arc::new(CompiledAutomaton::compile(&pat, &syms)?);
-        let (s64, _) = aut.symbols_iter().find(|(_, n)| *n == "S64").unwrap();
-        assert_eq!(s64.index(), 64);
-        let t: Arc<dyn PhysicalExpr> =
-            Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
-        let locals: Vec<_> = aut.symbols_iter().map(|(id, _)| (id, t.clone())).collect();
-        let protected = HashSet::from([0, 1]);
-
-        let l =
-            |v| Arc::new(Literal::new(ScalarValue::Int64(v))) as Arc<dyn PhysicalExpr>;
-        let x: Arc<dyn PhysicalExpr> = Arc::new(Column::new("x", 0));
-        let y: Arc<dyn PhysicalExpr> = Arc::new(Column::new("y", 1));
-        let coalesce = Arc::new(CaseExpr::try_new(
-            None,
-            vec![(Arc::new(IsNotNullExpr::new(y.clone())), y.clone())],
-            Some(l(None)),
-        )?);
-        let cmp = |lhs: Arc<dyn PhysicalExpr>, v| -> Arc<dyn PhysicalExpr> {
-            Arc::new(BinaryExpr::new(lhs, Operator::Eq, l(Some(v))))
-        };
-        let in_null: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
-            x.clone(),
-            vec![l(Some(1)), l(None)],
-            false,
-            &schema,
-        )?);
         // Symbol 64 overflows `1u64.checked_shl(64)` -> 0; verify Column, NullBit, and IN-NULL rejection.
         for (guard, expected) in [
-            (cmp(y.clone(), 1), Some(PredicateValidity::Column(1))),
-            (cmp(coalesce, 10), Some(PredicateValidity::NullBit(2))),
-            (in_null, None),
+            (
+                eq_i64(Arc::new(Column::new("y", 1)), 1),
+                Some(PredicateValidity::Column(1)),
+            ),
+            (
+                coalesce_y_eq(None, 10)?,
+                Some(PredicateValidity::NullBit(2)),
+            ),
+            (in_list_x(&[Some(1), None])?, None),
         ] {
-            let proj = ProjectionExec::try_new(
-                vec![
-                    ProjectionExpr::new(x.clone(), "x"),
-                    ProjectionExpr::new(y.clone(), "y"),
-                    ProjectionExpr::new(guard, "__mr_static_predicate_and_0"),
-                ],
-                source.clone(),
-            )?;
-            let prog =
-                build_test_executable(proj.schema(), pat.clone(), aut.clone(), |i| {
-                    i.symbols.symbol_programs =
-                        test_symbol_programs_for_automaton(&aut, &locals, 0);
-                    i.symbols.static_extractions = vec![ResolvedStaticExtraction {
-                        symbol_id: s64,
-                        column: ResolvedBoolColumn::new_validated(2),
-                        kind: StaticPredicateKind::BooleanAnd,
-                        expr_display: "guard".into(),
-                    }];
-                })?;
-            let view = ProjectionView::from_exec(&proj);
-            let bound =
-                bind_projection(view, &prog, &[], &protected, &source, &ShiftMap::new())?;
+            let (s64, bound) = bind_and_guard(&syms, "S64", guard, GuardMode::AndGuard)?;
+            assert_eq!(s64.index(), 64);
             let got = bound.map(|b| {
                 let p = &b.classification.unwrap().predicates[0];
                 assert_eq!(p.and_guards, 0);
