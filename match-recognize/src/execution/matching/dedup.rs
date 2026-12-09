@@ -23,8 +23,9 @@
 //!
 //! The index retains capacity across rows; new peers admit growth before publication.
 
+use crate::execution::common::memory::try_reserve_accounted;
 use crate::execution::matching::row_loop::types::ActiveThread;
-use datafusion::common::utils::memory::estimate_memory_size;
+#[cfg(test)]
 use datafusion::common::utils::proxy::VecAllocExt;
 use datafusion::common::{DataFusionError, HashMap, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -78,61 +79,30 @@ fn append_to_chain(
     chain.tail = Some(entry_idx);
 }
 
-fn entries_growth_target(
-    current_capacity: usize,
-    current_bytes: usize,
-    target: usize,
-) -> Result<Option<(usize, usize)>> {
-    if target <= current_capacity {
-        return Ok(None);
-    }
-    let capacity = if current_capacity == 0 {
-        target
-    } else {
-        current_capacity
-            .checked_mul(2)
-            .ok_or_else(|| {
-                resource_error("overflow index entries", "capacity growth overflow")
-            })?
-            .max(target)
-    };
-    let target_bytes =
-        capacity
-            .checked_mul(size_of::<IndexedState>())
-            .ok_or_else(|| {
-                resource_error("overflow index entries", "capacity byte size overflow")
-            })?;
-    Ok(Some((capacity, target_bytes.saturating_sub(current_bytes))))
-}
-
-fn map_growth_estimate(map: &HashMap<u64, Chain>, key: Option<u64>) -> Result<usize> {
-    let Some(key) = key else { return Ok(0) };
-    if map.contains_key(&key) {
-        return Ok(0);
-    }
-    let target = map.len().checked_add(1).ok_or_else(|| {
-        resource_error("overflow index", "length cannot be represented as usize")
-    })?;
-    if target <= map.capacity() {
-        return Ok(0);
-    }
-    let estimated = estimate_memory_size::<(u64, Chain)>(
-        target.max(8),
-        size_of::<HashMap<u64, Chain>>(),
-    )
-    .map_err(|error| resource_error("overflow index", error))?;
-    let current = map.allocation_size();
-    Ok(estimated.saturating_sub(current).max(current.max(1)))
-}
-
 fn try_reserve_map(
     map: &mut HashMap<u64, Chain>,
-    delta: usize,
+    memory: &MemoryReservation,
+    key: Option<u64>,
     label: &str,
 ) -> Result<()> {
-    if delta > 0 {
-        map.try_reserve(1)
-            .map_err(|error| resource_error(label, error))?;
+    let Some(key) = key else { return Ok(()) };
+    if map.len() < map.capacity() || map.contains_key(&key) {
+        return Ok(());
+    }
+    let before = map.allocation_size();
+    let estimate = before.max(8 * size_of::<(u64, Chain)>());
+    memory
+        .try_grow(estimate)
+        .map_err(|error| resource_error(label, error))?;
+    if let Err(error) = map.try_reserve(1) {
+        memory.shrink(estimate);
+        return Err(resource_error(label, error));
+    }
+    let actual = map.allocation_size().saturating_sub(before);
+    if actual > estimate {
+        memory.grow(actual - estimate);
+    } else if estimate > actual {
+        memory.shrink(estimate - actual);
     }
     Ok(())
 }
@@ -161,62 +131,29 @@ impl OverflowIndex {
         }
     }
 
-    fn allocated_bytes(&self) -> usize {
-        self.history
-            .allocation_size()
-            .saturating_add(self.values.allocation_size())
-            .saturating_add(self.entries.allocated_size())
-    }
-
     /// Reserve metadata for the proof keys of one overflow entry.
     pub(crate) fn try_reserve_append(&mut self, keys: OverflowKeys) -> Result<()> {
         if keys.history.is_none() && keys.values.is_none() {
             return Ok(());
         }
-        let entries_target = self.entries.len().checked_add(1).ok_or_else(|| {
-            resource_error(
-                "overflow index entries",
-                "length cannot be represented as usize",
-            )
-        })?;
-        let entries_growth = entries_growth_target(
-            self.entries.capacity(),
-            self.entries.allocated_size(),
-            entries_target,
+        try_reserve_accounted(
+            &mut self.entries,
+            &self.memory,
+            1,
+            "overflow index entries",
         )?;
-        let history_delta = map_growth_estimate(&self.history, keys.history)?;
-        let values_delta = map_growth_estimate(&self.values, keys.values)?;
-
-        if entries_growth.is_none() && history_delta == 0 && values_delta == 0 {
-            return Ok(());
-        }
-
-        let estimated_delta = entries_growth
-            .map_or(0, |(_, delta)| delta)
-            .checked_add(history_delta)
-            .and_then(|bytes| bytes.checked_add(values_delta))
-            .ok_or_else(|| {
-                resource_error("overflow index", "reservation size overflow")
-            })?;
-
-        self.memory
-            .try_grow(estimated_delta)
-            .map_err(|error| resource_error("overflow index", error))?;
-
-        let reserve_result = (|| -> Result<()> {
-            if let Some((capacity, _)) = entries_growth {
-                let additional = capacity.saturating_sub(self.entries.len());
-                self.entries
-                    .try_reserve_exact(additional)
-                    .map_err(|error| resource_error("overflow index entries", error))?;
-            }
-            try_reserve_map(&mut self.history, history_delta, "overflow history index")?;
-            try_reserve_map(&mut self.values, values_delta, "overflow value index")?;
-            Ok(())
-        })();
-
-        self.memory.resize(self.allocated_bytes());
-        reserve_result
+        try_reserve_map(
+            &mut self.history,
+            &self.memory,
+            keys.history,
+            "overflow history index",
+        )?;
+        try_reserve_map(
+            &mut self.values,
+            &self.memory,
+            keys.values,
+            "overflow value index",
+        )
     }
 
     /// Publish one already-reserved entry referencing `next_slot` in `next_active`.
@@ -299,7 +236,10 @@ impl OverflowIndex {
 
     #[cfg(test)]
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.allocated_bytes()
+        self.history
+            .allocation_size()
+            .saturating_add(self.values.allocation_size())
+            .saturating_add(self.entries.allocated_size())
     }
 }
 
@@ -445,7 +385,7 @@ mod tests {
         let memory = reservation(&pool);
         let mut index = OverflowIndex::new(&memory);
         index.entries.try_reserve_exact(1).unwrap();
-        index.memory.try_resize(index.allocated_bytes()).unwrap();
+        index.memory.try_resize(index.retained_bytes()).unwrap();
         let retained = index.retained_bytes();
         let blocker = memory.new_empty();
         blocker.try_grow(4096 - retained).unwrap();
