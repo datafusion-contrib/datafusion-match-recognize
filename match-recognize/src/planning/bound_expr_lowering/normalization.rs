@@ -805,6 +805,16 @@ impl BoundExprLowerer<'_> {
                         })))
         });
 
+        let value_expr = if input_value_field.is_none() && !offset_value.is_zero() {
+            // Non-zero PREV/NEXT can step onto leading/trailing halo rows whose
+            // `__mr_match_sequence_number` carries internal sentinels (`-d` /
+            // `MAX_VALID_MATCH_SEQUENCE_NUMBER + d`). Mask out-of-match rows to
+            // SQL NULL so sentinels never leak or overflow user expressions.
+            Self::mask_halo_sequence_number(value.expr)?
+        } else {
+            value.expr
+        };
+
         out.expr = if let Some(value_field) = input_value_field {
             let partition_shift = |arg: Expr, shift_default: Expr| {
                 window_expr(
@@ -822,8 +832,7 @@ impl BoundExprLowerer<'_> {
             };
             if defer_fallible_value {
                 let value_type = value_field.data_type().clone();
-                let shifted_value = value
-                    .expr
+                let shifted_value = value_expr
                     .transform_up(|node| match node {
                         Expr::Column(column) => Ok(Transformed::yes(partition_shift(
                             Expr::Column(column),
@@ -872,7 +881,7 @@ impl BoundExprLowerer<'_> {
                 } else {
                     default
                 };
-                partition_shift(value.expr, default)
+                partition_shift(value_expr, default)
             }
         } else if self.use_match_level_aggregate(clause)
             || matches!(clause, SourceClause::Define { .. })
@@ -891,7 +900,7 @@ impl BoundExprLowerer<'_> {
                     .map(classifier_mask_expr)
                     .unwrap_or_else(is_matched_expr)
             };
-            let mut args = vec![value.expr, offset_lit, default, is_matched_expr(), mask];
+            let mut args = vec![value_expr, offset_lit, default, is_matched_expr(), mask];
             if let Some((is_first, logical_offset)) = compound_anchor {
                 args.extend([lit(is_first), lit(logical_offset.as_u64())]);
             }
@@ -928,7 +937,7 @@ impl BoundExprLowerer<'_> {
                 )
             }
         } else {
-            let mut args = vec![value.expr, offset_lit, default];
+            let mut args = vec![value_expr, offset_lit, default];
             if let Some((is_first, logical_offset)) = compound_anchor {
                 // ALL ROWS: 6-arg window signature keeps mask last.
                 args.extend([
@@ -962,6 +971,24 @@ impl BoundExprLowerer<'_> {
             )
         };
         Ok(out)
+    }
+
+    fn mask_halo_sequence_number(expr: Expr) -> Result<Expr> {
+        let seq_name = MatchMetadataColumn::MatchSequenceNumber.as_ref();
+        expr.transform_up(|node| match node {
+            Expr::Column(col) if col.relation.is_none() && col.name == seq_name => {
+                Ok(Transformed::yes(Expr::Case(Case::new(
+                    None,
+                    vec![(
+                        Box::new(valid_match_row_expr()),
+                        Box::new(Expr::Column(col)),
+                    )],
+                    None,
+                ))))
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .data()
     }
 
     pub(super) fn normalize_aggregate(
