@@ -503,27 +503,14 @@ pub(super) fn bind_atom(
         };
         StaticAtom::Constant(value.unwrap_or(false))
     } else if let Some(col) = expr.downcast_ref::<Column>() {
-        if original.fields().get(col.index())?.data_type() != &DataType::Boolean {
+        let source = shifts.get(&col.index()).map_or(col, |(src, ..)| src);
+        if original.fields().get(col.index())?.data_type() != &DataType::Boolean
+            || original.fields().get(source.index())?.data_type() != &DataType::Boolean
+        {
             return None;
         }
-        if col.index() < width {
-            StaticAtom::Literal(
-                raw_column(raw, col)?,
-                Operator::Eq,
-                ScalarValue::Boolean(Some(true)),
-            )
-        } else {
-            let (source, ..) = shifts.get(&col.index())?;
-            if original.fields().get(source.index())?.data_type() != &DataType::Boolean {
-                return None;
-            }
-            let neighbor = bind_neighbor(col, shifts, width, raw)?;
-            neighbor_literal_atom(
-                &neighbor,
-                Operator::Eq,
-                ScalarValue::Boolean(Some(true)),
-            )
-        }
+        let neighbor = bind_neighbor(col, shifts, width, raw)?;
+        neighbor_literal_atom(&neighbor, Operator::Eq, ScalarValue::Boolean(Some(true)))
     } else if let Some(null) = expr.downcast_ref::<IsNullExpr>() {
         bind_null_atom(null.arg(), true, shifts, width, raw, original, excluded)?
     } else if let Some(null) = expr.downcast_ref::<IsNotNullExpr>() {
@@ -531,19 +518,15 @@ pub(super) fn bind_atom(
     } else if let Some((operand, op, lit)) = comparison_expr(expr)
         && let Some(col) = operand.downcast_ref::<Column>()
     {
+        let source = shifts.get(&col.index()).map_or(col, |(src, ..)| src);
         let ty = original.fields().get(col.index())?.data_type();
+        if original.fields().get(source.index())?.data_type() != ty {
+            return None;
+        }
         let value = typed_literal(ty, lit)?;
         StaticClassification::supports_comparison(op, &value).then_some(())?;
-        if col.index() < width {
-            StaticAtom::Literal(raw_column(raw, col)?, op, value)
-        } else {
-            let (source, ..) = shifts.get(&col.index())?;
-            if original.fields().get(source.index())?.data_type() != ty {
-                return None;
-            }
-            let neighbor = bind_neighbor(col, shifts, width, raw)?;
-            neighbor_literal_atom(&neighbor, op, value)
-        }
+        let neighbor = bind_neighbor(col, shifts, width, raw)?;
+        neighbor_literal_atom(&neighbor, op, value)
     } else if let Some((operand, op, lit)) = comparison_expr(expr)
         && let Some(column) = existing_raw_column(raw, operand, width, excluded)
     {
@@ -716,31 +699,17 @@ fn bind_formula(
         }
         return formula;
     }
-    if let Some(null) = expr.downcast_ref::<IsNullExpr>() {
+    if let Some((arg, null)) = expr
+        .downcast_ref::<IsNullExpr>()
+        .map(|null| (null.arg(), true))
+        .or_else(|| {
+            expr.downcast_ref::<IsNotNullExpr>()
+                .map(|null| (null.arg(), false))
+        })
+    {
         let saved = raw.len();
         if let Some(formula) = bind_strict_comparison_null_test(
-            null.arg(),
-            true,
-            shifts,
-            width,
-            raw,
-            original,
-            excluded,
-        ) {
-            return Some(formula);
-        }
-        raw.truncate(saved);
-    }
-    if let Some(null) = expr.downcast_ref::<IsNotNullExpr>() {
-        let saved = raw.len();
-        if let Some(formula) = bind_strict_comparison_null_test(
-            null.arg(),
-            false,
-            shifts,
-            width,
-            raw,
-            original,
-            excluded,
+            arg, null, shifts, width, raw, original, excluded,
         ) {
             return Some(formula);
         }
@@ -777,47 +746,24 @@ pub(in crate::execution::physical) fn bind_rule_excluding(
     original: &Schema,
     excluded: &HashSet<usize>,
 ) -> Option<StaticRule> {
-    let mut atom_raw = raw.clone();
-    if let Some(atom) = bind_atom(expr, shifts, width, &mut atom_raw, original, excluded)
-    {
-        *raw = atom_raw;
+    let saved = raw.len();
+    if let Some(atom) = bind_atom(expr, shifts, width, raw, original, excluded) {
         return Some(rule_from_atom(atom));
     }
-    let unwrapped = membership(expr);
-    let can_bind_formula = unwrapped
-        .downcast_ref::<BinaryExpr>()
-        .is_some_and(|binary| {
-            matches!(binary.op(), Operator::And | Operator::Or)
-                || is_strict_comparison(*binary.op())
-        })
-        || unwrapped.is::<InListExpr>()
-        || unwrapped.is::<IsNullExpr>()
-        || unwrapped.is::<IsNotNullExpr>()
-        || coalesce_expr_literal(unwrapped).is_some();
-    if can_bind_formula {
-        let mut formula_raw = raw.clone();
-        let mut budget = 32;
-        if let Some(formula) = bind_formula(
-            expr,
-            shifts,
-            width,
-            &mut formula_raw,
-            original,
-            excluded,
-            &mut budget,
-        ) {
-            *raw = formula_raw;
-            return Some(match formula {
-                StaticFormula::Atom(atom) => rule_from_atom(atom),
-                formula => match column_formula(&formula) {
-                    Some((column, predicate)) => {
-                        StaticRule::ColumnFormula(column, predicate)
-                    }
-                    None => StaticRule::Formula(formula),
-                },
-            });
-        }
+    raw.truncate(saved);
+    let mut budget = 32;
+    if let Some(formula) =
+        bind_formula(expr, shifts, width, raw, original, excluded, &mut budget)
+    {
+        return Some(match formula {
+            StaticFormula::Atom(atom) => rule_from_atom(atom),
+            formula => match column_formula(&formula) {
+                Some((column, predicate)) => StaticRule::ColumnFormula(column, predicate),
+                None => StaticRule::Formula(formula),
+            },
+        });
     }
+    raw.truncate(saved);
     expression_rule(expr, shifts, width, raw, original, false)
 }
 
