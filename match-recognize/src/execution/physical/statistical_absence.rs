@@ -28,6 +28,7 @@ use datafusion::common::stats::Precision;
 use datafusion::common::{DFSchema, ScalarValue, Statistics};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
@@ -184,6 +185,16 @@ fn predicate_is_proven_absent(
     } else {
         predicate
     };
+    // Physical evaluation resolves `Column` by ordinal while pruning resolves
+    // statistics by name; fail open if any reference disagrees with `schema`.
+    if !collect_columns(&predicate).iter().all(|col| {
+        schema
+            .fields()
+            .get(col.index())
+            .is_some_and(|field| field.name() == col.name())
+    }) {
+        return false;
+    }
     let Ok(pruning_predicate) = PruningPredicateBuilder::new()
         .with_file_schema(Arc::clone(schema))
         .try_build(predicate)
@@ -214,6 +225,7 @@ mod tests {
         ClosureStatisticsProvider, StatisticsResult,
     };
     use datafusion::physical_plan::test::exec::StatisticsExec;
+    use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn two_symbol_node() -> datafusion::common::Result<MatchRecognize> {
@@ -521,6 +533,60 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_column_ordinal_and_name_fails_open() -> datafusion::common::Result<()> {
+        let node = two_symbol_node()?;
+        let field = |name| Field::new(name, DataType::Int64, true);
+        let exact = |v| Precision::Exact(ScalarValue::Int64(Some(v)));
+        let mut stats = statistics(exact(200), exact(300), Precision::Exact(0));
+        stats.column_statistics.push(
+            ColumnStatistics::new_unknown()
+                .with_min_value(exact(1))
+                .with_max_value(exact(10))
+                .with_null_count(Precision::Exact(0)),
+        );
+        let source: Arc<dyn ExecutionPlan> = Arc::new(StatisticsExec::new(
+            stats,
+            Schema::new(vec![field("a"), field("b")]),
+        ));
+        let alias = crate::core::symbol_col_name("A");
+        let gt_100 = |idx| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("b", idx)),
+                Operator::Gt,
+                Arc::new(Literal::new(ScalarValue::Int64(Some(100)))),
+            ))
+        };
+        let swapped = Schema::new(vec![field("b"), field("a")]);
+        let mismatched = Arc::new(ProjectionExec::try_new(
+            vec![(gt_100(0), alias.clone())],
+            Arc::new(StatisticsExec::new(
+                Statistics::new_unknown(&swapped),
+                swapped,
+            )),
+        )?)
+        .replace_children(
+            vec![Arc::clone(&source)],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Keep),
+        )?;
+        let aligned: Arc<dyn ExecutionPlan> =
+            Arc::new(ProjectionExec::try_new(vec![(gt_100(1), alias)], source)?);
+        let absence = |input: &Arc<dyn ExecutionPlan>| {
+            exact_static_symbol_absence(
+                node.program(),
+                node.input().schema().as_ref(),
+                input,
+                None,
+            )
+        };
+        assert!(absence(&mismatched).is_empty());
+        assert_eq!(
+            absence(&aligned),
+            HashMap::from([("A".to_string(), SymbolStatus::False)])
+        );
         Ok(())
     }
 
