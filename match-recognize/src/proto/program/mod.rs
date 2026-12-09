@@ -202,6 +202,27 @@ fn decode_symbol_id(idx: usize, num_symbols: usize, field: &str) -> Result<Symbo
     })
 }
 
+fn validate_offset_columns(
+    offsets: &OffsetColumns,
+    raw_width: usize,
+    working_width: usize,
+) -> Result<()> {
+    for (slot, neighbor) in &offsets.columns {
+        if *slot >= working_width {
+            return plan_err!(
+                "MATCH_RECOGNIZE proto OffsetColumns.slot column index {slot} out of bounds for schema width {working_width}"
+            );
+        }
+        if neighbor.column >= raw_width {
+            return plan_err!(
+                "MATCH_RECOGNIZE proto OffsetColumns.neighbor column index {} out of bounds for schema width {raw_width}",
+                neighbor.column
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn encode_program(
     program: &ExecutableMatchProgram,
     tables: &mut EncodeTables<'_>,
@@ -556,11 +577,14 @@ pub(super) fn decode_program(
     program.can_skip_candidate_evaluation = wire.can_skip_candidate_evaluation;
     program.non_overlapping_starts &= program.can_skip_candidate_evaluation;
     program.virtual_input = wire.virtual_input.map(Arc::new);
-    program.offset_columns = wire.offset_columns.map(Arc::new);
     let working_width = program
         .virtual_input
         .as_ref()
         .map_or(raw_width, |v| v.working_schema.fields().len());
+    if let Some(offsets) = wire.offset_columns {
+        validate_offset_columns(&offsets, raw_width, working_width)?;
+        program.offset_columns = Some(Arc::new(offsets));
+    }
     program.classification = wire
         .classification
         .map(|c| {
@@ -598,4 +622,45 @@ pub(super) fn decode_program(
     };
 
     Ok(program)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::execution::classification::Neighbor;
+
+    #[test]
+    fn rejects_out_of_bounds_offset_columns() {
+        let nb = |column| Neighbor {
+            column,
+            shift: -1,
+            default: None,
+        };
+        for (columns, raw, working, expected) in [
+            (vec![], 0, 0, None),
+            (vec![(2, nb(1))], 2, 3, None),
+            (
+                vec![(0, nb(0)), (3, nb(1))],
+                2,
+                3,
+                Some("OffsetColumns.slot"),
+            ),
+            (vec![(2, nb(0))], 2, 2, Some("OffsetColumns.slot")),
+            (vec![(0, nb(2))], 2, 3, Some("OffsetColumns.neighbor")),
+            (vec![(0, nb(0))], 0, 1, Some("OffsetColumns.neighbor")),
+        ] {
+            let offsets = OffsetColumns {
+                columns,
+                ..Default::default()
+            };
+            let res = validate_offset_columns(&offsets, raw, working);
+            match expected {
+                None => assert!(res.is_ok(), "{res:?}"),
+                Some(s) => assert!(
+                    matches!(&res, Err(DataFusionError::Plan(m)) if m.contains(s)),
+                    "{res:?}"
+                ),
+            }
+        }
+    }
 }
