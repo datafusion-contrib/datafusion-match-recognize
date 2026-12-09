@@ -653,102 +653,51 @@ mod tests {
     #[tokio::test]
     async fn prepare_demanded_only_skips_empty_predicates_and_elides_clean_nulls()
     -> Result<()> {
-        use crate::core::SymbolId;
-        use crate::execution::common::memory::new_unbounded_state_memory;
-        use crate::execution::common::scheduling::SliceControl;
-        use crate::execution::storage::buffer::PartitionedBuffer;
-        use crate::execution::stream::ordered_input::OrderedInput;
+        use crate::execution::{
+            common::{memory::new_unbounded_state_memory, scheduling::SliceControl},
+            storage::buffer::PartitionedBuffer,
+            stream::ordered_input::OrderedInput,
+        };
         use datafusion::arrow::array::Int64Array;
-        use datafusion::arrow::datatypes::{DataType, Field, Schema};
-        use datafusion::common::ScalarValue;
-        use datafusion::logical_expr::Operator;
         use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-        use datafusion::physical_plan::PhysicalExpr;
-        use std::num::NonZeroUsize;
+        use datafusion::{common::ScalarValue, logical_expr::Operator};
 
         // 70 rows span two 64-row demanded chunks; chunk 1 hits divide-by-zero at row 66.
-        let rows = 70;
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("num", DataType::Int64, false),
-            Field::new("den", DataType::Int64, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef,
-                Arc::new(Int64Array::from_iter_values(
-                    (0..rows).map(|i| if i == 66 { 0 } else { 2 }),
-                )) as ArrayRef,
-            ],
-        )?;
-        let zero_leaves = vec![
-            Neighbor {
-                column: 0,
-                shift: 0,
-                default: None,
-            },
-            Neighbor {
-                column: 1,
-                shift: 0,
-                default: None,
-            },
-        ];
-        let clean_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            Arc::new(BinaryExpr::new(
-                Arc::new(Column::new("num", 0)),
-                Operator::Minus,
-                Arc::new(Column::new("den", 1)),
-            )),
-            Operator::Gt,
-            Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
-        ));
-        let fallible_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            Arc::new(BinaryExpr::new(
-                Arc::new(Column::new("num", 0)),
-                Operator::Divide,
-                Arc::new(Column::new("den", 1)),
-            )),
-            Operator::Gt,
-            Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
-        ));
-        let clean_expr = OffsetExpression::try_new(
-            clean_pred,
-            zero_leaves.clone(),
-            Arc::clone(&schema),
-        )
-        .unwrap();
-        let fallible_expr =
-            OffsetExpression::try_new(fallible_pred, zero_leaves, Arc::clone(&schema))
-                .unwrap();
-
+        const ROWS: usize = 70;
+        let arr = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        let den = (0..ROWS).map(|i| if i == 66 { 0 } else { 2 }).collect();
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("num", arr((0..ROWS as i64).collect()), false),
+            ("den", arr(den), false),
+        ])?;
+        let schema = batch.schema();
+        let classify =
+            |r| Arc::new(StaticClassification::for_predicates(vec![r]).unwrap());
+        let c0 = Arc::new(Column::new("num", 0));
+        let c1 = Arc::new(Column::new("den", 1));
+        let l10 = Arc::new(Literal::new(ScalarValue::Int64(Some(10))));
+        let leaves = [0, 1].map(|column| Neighbor {
+            column,
+            shift: 0,
+            default: None,
+        });
+        let demanded = [(Operator::Minus, 1, 2), (Operator::Divide, 2, 3)]
+            .map(|(op, sym, output)| {
+                let lhs = Arc::new(BinaryExpr::new(c0.clone(), op, c1.clone()));
+                let pred = Arc::new(BinaryExpr::new(lhs, Operator::Gt, l10.clone()));
+                let expr =
+                    OffsetExpression::try_new(pred, leaves.to_vec(), schema.clone());
+                DemandedPredicate {
+                    classifier: classify(StaticRule::Expr(expr.unwrap())),
+                    symbol: crate::core::SymbolId::try_new(sym, 3).unwrap(),
+                    output,
+                }
+            })
+            .into();
         let class = MatchAwareClassification {
-            demanded: vec![
-                DemandedPredicate {
-                    classifier: Arc::new(
-                        StaticClassification::for_predicates(vec![StaticRule::Expr(
-                            clean_expr,
-                        )])
-                        .unwrap(),
-                    ),
-                    symbol: SymbolId::try_new(1, 3).unwrap(),
-                    output: 2,
-                },
-                DemandedPredicate {
-                    classifier: Arc::new(
-                        StaticClassification::for_predicates(vec![StaticRule::Expr(
-                            fallible_expr,
-                        )])
-                        .unwrap(),
-                    ),
-                    symbol: SymbolId::try_new(2, 3).unwrap(),
-                    output: 3,
-                },
-            ],
+            demanded,
             offsets_only_demanded: false,
-            classifier: Arc::new(
-                StaticClassification::for_predicates(vec![StaticRule::Constant(false)])
-                    .unwrap(),
-            ),
+            classifier: classify(StaticRule::Constant(false)),
             predicates: Vec::new(),
             eager: 0b1101,
             lane_column: Some(4),
@@ -757,70 +706,46 @@ mod tests {
         assert!(!class.needs_neighbors());
 
         let state = new_unbounded_state_memory();
-        let history = SharedHistoryBuffer::new(Arc::clone(&schema), state.new_empty());
         let mut input = PhysicalInput::new(
             OrderedInput {
-                buffer: PartitionedBuffer::new(Arc::clone(&schema), vec![], 1),
-                history,
+                buffer: PartitionedBuffer::new(schema.clone(), vec![], 1),
+                history: SharedHistoryBuffer::new(schema, state.new_empty()),
             },
             Default::default(),
-            SliceControl::for_test_budget(NonZeroUsize::MAX),
+            SliceControl::for_test_budget(std::num::NonZeroUsize::MAX),
             state.new_empty(),
             None,
         );
-        let admission = state.new_empty();
-        // Supply navigation context with empty history: row-local demanded classifiers
-        // must stay on `classify_current` rather than touching history.
-        let range = 0..rows;
+        // Empty history with navigation context verifies row-local demanded paths stay on `classify_current`.
+        let all_rows = 0..ROWS;
         let nav = NavigationInput {
             origin: 0,
-            ranges: std::slice::from_ref(&range),
+            ranges: std::slice::from_ref(&all_rows),
             first_start: 0,
-            last_end: rows,
+            last_end: ROWS,
         };
-        let replacements = class
-            .prepare(&batch, &mut input, &admission, Some((0, nav)))
+        let out = class
+            .prepare(&batch, &mut input, &state.new_empty(), Some((0, nav)))
             .await?;
-        let clean = replacements
-            .iter()
-            .find(|(idx, _)| *idx == 2)
-            .unwrap()
-            .1
-            .as_boolean();
-        let fallible = replacements
-            .iter()
-            .find(|(idx, _)| *idx == 3)
-            .unwrap()
-            .1
-            .as_boolean();
-        let lanes = replacements
-            .iter()
-            .find(|(idx, _)| *idx == 4)
-            .unwrap()
-            .1
-            .as_primitive::<datafusion::arrow::datatypes::UInt64Type>();
+        let [(2, c), (3, f), (4, l)] = out.as_slice() else {
+            panic!()
+        };
+        let (clean, fallible) = (c.as_boolean(), f.as_boolean());
+        let lanes = l.as_any().downcast_ref::<UInt64Array>().unwrap();
 
-        assert!(clean.nulls().is_none());
-        assert!(fallible.nulls().is_some());
-        assert_eq!(fallible.null_count(), rows - COARSE_WORK_BATCH_SIZE);
-        for row in 0..rows {
-            let clean_ok = (row as i64 - if row == 66 { 0 } else { 2 }) > 10;
-            assert_eq!(clean.value(row), clean_ok, "clean row {row}");
-            let mut expected_lane = 0b1101_u64;
-            if clean_ok {
-                expected_lane |= 0b0010;
-            }
-            if row < COARSE_WORK_BATCH_SIZE {
-                assert!(fallible.is_valid(row));
-                let div_ok = (row as i64 / 2) > 10;
-                assert_eq!(fallible.value(row), div_ok, "fallible row {row}");
-                if !div_ok {
-                    expected_lane &= !0b0100;
-                }
-            } else {
-                assert!(fallible.is_null(row));
-            }
-            assert_eq!(lanes.value(row), expected_lane, "lane row {row}");
+        assert!(clean.nulls().is_none() && fallible.nulls().is_some());
+        assert_eq!(fallible.null_count(), ROWS - COARSE_WORK_BATCH_SIZE);
+        for r in 0..ROWS {
+            let ok = (r as i64 - if r == 66 { 0 } else { 2 }) > 10;
+            let div = (r < COARSE_WORK_BATCH_SIZE).then_some((r as i64 / 2) > 10);
+            let lane =
+                (0b1101 | u64::from(ok) << 1) & !(u64::from(div == Some(false)) << 2);
+            let f_val = fallible.is_valid(r).then(|| fallible.value(r));
+            assert_eq!(
+                (clean.value(r), f_val, lanes.value(r)),
+                (ok, div, lane),
+                "{r}"
+            );
         }
         Ok(())
     }

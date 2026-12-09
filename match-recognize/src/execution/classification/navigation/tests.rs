@@ -567,416 +567,192 @@ fn offset_expression_requires_boolean_root_and_matching_arity() {
     assert_eq!(out, [0, 0]);
 }
 
-fn eval_expr_bits(
-    predicate: &Arc<dyn PhysicalExpr>,
-    batch: &RecordBatch,
-    bit: u64,
-) -> datafusion::common::Result<Vec<u64>> {
-    let array = predicate.evaluate(batch)?.into_array(batch.num_rows())?;
-    let booleans = array.as_boolean();
-    Ok((0..batch.num_rows())
-        .map(|row| {
-            if booleans.is_valid(row) && booleans.value(row) {
-                bit
-            } else {
-                0
-            }
-        })
-        .collect())
-}
-
-fn int64_arithmetic_predicate(
-    arith_op: Operator,
-    cmp_op: Operator,
-    rhs: i64,
-    fail_on_overflow: bool,
-) -> Arc<dyn PhysicalExpr> {
-    Arc::new(BinaryExpr::new(
-        Arc::new(
-            BinaryExpr::new(
-                Arc::new(Column::new("a", 0)),
-                arith_op,
-                Arc::new(Column::new("b", 1)),
-            )
-            .with_fail_on_overflow(fail_on_overflow),
-        ),
-        cmp_op,
-        Arc::new(Literal::new(ScalarValue::Int64(Some(rhs)))),
-    ))
-}
-
-#[test]
-fn int64_arithmetic_zero_shift_executes_fast_path_on_wide_chunks()
--> datafusion::common::Result<()> {
+fn check_arith(
+    a: &[Option<i64>],
+    b: &[Option<i64>],
+    parts: &[std::ops::Range<usize>],
+    shifted: Option<(usize, usize, Option<i64>)>,
+    resv: &datafusion::execution::memory_pool::MemoryReservation,
+    (checked, base, bit, exp_rows, err): (bool, u64, u64, usize, bool),
+) -> datafusion::common::Result<()> {
     const ROWS: usize = 150;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("a", DataType::Int64, true),
-        Field::new("b", DataType::Int64, true),
-    ]));
-    let a: Vec<Option<i64>> = (0..ROWS)
-        .map(|i| match i {
-            2 | 70 => None,
-            17 => Some(i64::MAX),
-            135 => Some(i64::MIN),
-            _ if i % 11 == 0 => None,
-            _ => Some((i as i64) * 3 - 40),
-        })
+    let origin = shifted.map_or(0, |s| s.0);
+    let ranges: Vec<_> = parts
+        .iter()
+        .map(|p| p.start.saturating_sub(origin)..(p.end - origin).min(ROWS))
         .collect();
-    let b: Vec<Option<i64>> = (0..ROWS)
-        .map(|i| match i {
-            2 => Some(i64::MIN),
-            17 | 70 | 135 => None,
-            _ if i % 13 == 0 => None,
-            _ => Some((i as i64) * 2 - 45),
-        })
-        .collect();
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(a)) as ArrayRef,
-            Arc::new(Int64Array::from(b)) as ArrayRef,
-        ],
-    )?;
-    let predicate = int64_arithmetic_predicate(Operator::Minus, Operator::Gt, 10, true);
-    let bit = 0b0100;
-    let expected = eval_expr_bits(&predicate, &batch, bit)?;
-    let expr = OffsetExpression::try_new(
-        predicate,
-        (0..2)
-            .map(|column| Neighbor {
-                column,
-                shift: 0,
-                default: None,
-            })
-            .collect(),
-        Arc::clone(&schema),
+    let input = NavigationInput {
+        origin,
+        ranges: &ranges,
+        first_start: parts[0].start,
+        last_end: parts.last().unwrap().end,
+    };
+    let col = |v: &[Option<i64>]| Arc::new(Int64Array::from(v.to_vec())) as ArrayRef;
+    let nb = |column, shift, d: Option<i64>| Neighbor {
+        column,
+        shift,
+        default: d.map(|v| Arc::new(ScalarValue::Int64(Some(v)))),
+    };
+    let (batch, hist, ref_b, cmp, rhs, second) = match shifted {
+        None => {
+            let batch = RecordBatch::try_from_iter_with_nullable([
+                ("a", col(a), true),
+                ("b", col(b), true),
+            ])?;
+            let hist = SharedHistoryBuffer::new(batch.schema(), resv.new_empty());
+            (batch.clone(), hist, batch, Operator::Gt, 10, nb(1, 0, None))
+        }
+        Some((_, chunk, def)) => {
+            let raw = RecordBatch::try_from_iter_with_nullable([("a", col(a), true)])?;
+            let state = new_unbounded_state_memory();
+            let mut hist = SharedHistoryBuffer::new(raw.schema(), state.new_empty());
+            for at in (0..a.len()).step_by(chunk) {
+                hist.append(raw.slice(at, (a.len() - at).min(chunk)))?;
+            }
+            let prev: Vec<_> = (0..ROWS)
+                .map(|i| {
+                    let r = origin + i;
+                    let start = parts[parts.partition_point(|p| p.end <= r)].start;
+                    if r > start { a[r - 1] } else { def }
+                })
+                .collect();
+            let ref_b = RecordBatch::try_from_iter_with_nullable([
+                ("a", col(&a[origin..origin + ROWS]), true),
+                ("b", col(&prev), true),
+            ])?;
+            (
+                raw.slice(origin, ROWS),
+                hist,
+                ref_b,
+                Operator::GtEq,
+                90,
+                nb(0, -1, def),
+            )
+        }
+    };
+    let diff = BinaryExpr::new(
+        Arc::new(Column::new("a", 0)),
+        Operator::Minus,
+        Arc::new(Column::new("b", 1)),
     )
-    .unwrap();
+    .with_fail_on_overflow(checked);
+    let lit = Arc::new(Literal::new(ScalarValue::Int64(Some(rhs))));
+    let pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(Arc::new(diff), cmp, lit));
+    let inputs = vec![nb(0, 0, None), second];
+    let expr = OffsetExpression::try_new(pred.clone(), inputs, ref_b.schema()).unwrap();
     assert!(expr.int64_compare.is_some());
     let mut nav = StaticNavigation::default();
     nav.add(StaticRule::Expr(expr), bit).unwrap();
-
-    let mut masks = vec![0_u64; ROWS];
-    int64_compare::take_applied_rows();
-    nav.classify_current(&batch, 0, &mut masks)?;
-    assert_eq!(int64_compare::take_applied_rows(), ROWS);
-    assert_eq!(masks, expected);
-
-    // Empty history + zero-byte pool verifies zero-shift Arithmetic reads `batch`
-    // directly without history/partition lookup or scratch allocations.
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
-    let no_scratch = MemoryConsumer::new("no scratch").register(&pool);
-    let empty_history =
-        SharedHistoryBuffer::new(Arc::clone(&schema), no_scratch.new_empty());
-    let ranges = [0..37, 37..101, 101..ROWS];
-    let input = NavigationInput {
-        origin: 0,
-        ranges: &ranges,
-        first_start: 0,
-        last_end: ROWS,
+    let eval = |rb: &RecordBatch| -> Vec<u64> {
+        let arr = pred
+            .evaluate(rb)
+            .unwrap()
+            .into_array(rb.num_rows())
+            .unwrap();
+        let v = arr.as_boolean();
+        let at = |r| base | if v.is_valid(r) && v.value(r) { bit } else { 0 };
+        (0..rb.num_rows()).map(at).collect()
     };
-    masks.fill(0);
-    int64_compare::take_applied_rows();
-    nav.classify(
-        &empty_history,
-        input,
-        (0, &batch),
-        0,
-        &mut masks,
-        &no_scratch,
-    )?;
-    assert_eq!(int64_compare::take_applied_rows(), ROWS);
-    assert_eq!(masks, expected);
-    assert_eq!(pool.reserved(), 0);
-    Ok(())
-}
-
-#[test]
-fn int64_arithmetic_shifted_executes_fast_path_across_partitions()
--> datafusion::common::Result<()> {
-    const TOTAL: usize = 170;
-    const ORIGIN: usize = 10;
-    const ROWS: usize = 150;
-    let raw_schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
-    let expr_schema = Arc::new(Schema::new(vec![
-        Field::new("a", DataType::Int64, true),
-        Field::new("b", DataType::Int64, true),
-    ]));
-    let raw_a: Vec<Option<i64>> = (0..TOTAL)
-        .map(|i| match i % 7 {
-            0 => None,
-            1 => Some(100),
-            2 => Some(190),
-            3 => Some(279),
-            4 => Some(370),
-            5 => Some(50),
-            _ => Some(140),
-        })
-        .collect();
-    let raw_batch = RecordBatch::try_new(
-        Arc::clone(&raw_schema),
-        vec![Arc::new(Int64Array::from(raw_a.clone())) as ArrayRef],
-    )?;
-    let state = new_unbounded_state_memory();
-    let mut history =
-        SharedHistoryBuffer::new(Arc::clone(&raw_schema), state.new_empty());
-    for at in (0..TOTAL).step_by(40) {
-        history.append(raw_batch.slice(at, (TOTAL - at).min(40)))?;
-    }
-    let batch = raw_batch.slice(ORIGIN, ROWS);
-    let partitions = [3..45, 45..46, 46..110, 110..165];
-    let ranges = [0..35, 35..36, 36..100, 100..ROWS];
-    let input = NavigationInput {
-        origin: ORIGIN,
-        ranges: &ranges,
-        first_start: 3,
-        last_end: 165,
+    let modes: &[bool] = if shifted.is_some() {
+        &[true]
+    } else {
+        &[false, true]
     };
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
-    let no_scratch = MemoryConsumer::new("no scratch").register(&pool);
-    let bit = 0b1000;
-
-    for default in [None, Some(189_i64)] {
-        let predicate =
-            int64_arithmetic_predicate(Operator::Minus, Operator::GtEq, 90, true);
-        let cur: Vec<Option<i64>> = (0..ROWS).map(|i| raw_a[ORIGIN + i]).collect();
-        let prev: Vec<Option<i64>> = (0..ROWS)
-            .map(|i| {
-                let row = ORIGIN + i;
-                let part = &partitions[partitions.partition_point(|p| p.end <= row)];
-                if row > part.start {
-                    raw_a[row - 1]
-                } else {
-                    default
-                }
-            })
-            .collect();
-        let ref_batch = RecordBatch::try_new(
-            Arc::clone(&expr_schema),
-            vec![
-                Arc::new(Int64Array::from(cur)) as ArrayRef,
-                Arc::new(Int64Array::from(prev)) as ArrayRef,
-            ],
-        )?;
-        let expected = eval_expr_bits(&predicate, &ref_batch, bit)?;
-        let expr = OffsetExpression::try_new(
-            predicate,
-            vec![
-                Neighbor {
-                    column: 0,
-                    shift: 0,
-                    default: None,
-                },
-                Neighbor {
-                    column: 0,
-                    shift: -1,
-                    default: default.map(|v| Arc::new(ScalarValue::Int64(Some(v)))),
-                },
-            ],
-            Arc::clone(&expr_schema),
-        )
-        .unwrap();
-        assert!(expr.int64_compare.is_some());
-        let mut nav = StaticNavigation::default();
-        nav.add(StaticRule::Expr(expr), bit).unwrap();
-
-        let mut masks = vec![0_u64; ROWS];
+    for &use_cls in modes {
+        let mut masks = vec![base; ROWS];
         int64_compare::take_applied_rows();
-        nav.classify(&history, input, (0, &batch), 0, &mut masks, &no_scratch)?;
-        assert_eq!(int64_compare::take_applied_rows(), ROWS);
-        assert_eq!(masks, expected, "default={default:?}");
-        assert_eq!(pool.reserved(), 0);
-    }
-    Ok(())
-}
-
-#[test]
-fn int64_arithmetic_wide_chunk_overflow_wrapping_and_nulls()
--> datafusion::common::Result<()> {
-    const ROWS: usize = 150;
-    const SENTINEL: u64 = 16;
-    let bit = 0b0100;
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("a", DataType::Int64, true),
-        Field::new("b", DataType::Int64, true),
-    ]));
-    // Chunk 0 (0..64) has NULL-guarded extremes; chunk 1 (64..128) overflows at 70..=71;
-    // chunk 2 (128..150) has no overflow.
-    let a: Vec<Option<i64>> = (0..ROWS)
-        .map(|i| match i {
-            3 => None,
-            4 | 70 => Some(i64::MAX),
-            71 => Some(i64::MIN),
-            _ => Some((i as i64) * 3 - 40),
-        })
-        .collect();
-    let b: Vec<Option<i64>> = (0..ROWS)
-        .map(|i| match i {
-            3 => Some(i64::MIN),
-            4 => None,
-            70 => Some(-1),
-            71 => Some(1),
-            _ => Some((i as i64) * 2 - 45),
-        })
-        .collect();
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(a)) as ArrayRef,
-            Arc::new(Int64Array::from(b)) as ArrayRef,
-        ],
-    )?;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-    let memory = MemoryConsumer::new("arith overflow").register(&pool);
-    let empty_history = SharedHistoryBuffer::new(Arc::clone(&schema), memory.new_empty());
-    let input = NavigationInput {
-        origin: 0,
-        ranges: std::slice::from_ref(&(0..ROWS)),
-        first_start: 0,
-        last_end: ROWS,
-    };
-
-    for checked in [false, true] {
-        let predicate =
-            int64_arithmetic_predicate(Operator::Minus, Operator::Gt, 10, checked);
-        let prefix_expected: Vec<u64> =
-            eval_expr_bits(&predicate, &batch.slice(0, 64), bit)?
-                .into_iter()
-                .map(|m| SENTINEL | m)
-                .collect();
-        let full_expected = (!checked).then(|| {
-            eval_expr_bits(&predicate, &batch, bit)
-                .unwrap()
-                .into_iter()
-                .map(|m| SENTINEL | m)
-                .collect::<Vec<_>>()
-        });
-        let expr = OffsetExpression::try_new(
-            predicate,
-            (0..2)
-                .map(|column| Neighbor {
-                    column,
-                    shift: 0,
-                    default: None,
-                })
-                .collect(),
-            Arc::clone(&schema),
-        )
-        .unwrap();
-        let mut nav = StaticNavigation::default();
-        nav.add(StaticRule::Expr(expr), bit).unwrap();
-
-        for use_classify in [false, true] {
-            let mut masks = vec![SENTINEL; ROWS];
-            int64_compare::take_applied_rows();
-            let result = if use_classify {
-                nav.classify(&empty_history, input, (0, &batch), 0, &mut masks, &memory)
-            } else {
-                nav.classify_current(&batch, 0, &mut masks)
-            };
-            if checked {
-                assert!(result.is_err());
-                assert_eq!(int64_compare::take_applied_rows(), 64);
-                assert_eq!(&masks[..64], prefix_expected.as_slice());
-                assert!(masks[64..].iter().all(|&m| m == SENTINEL));
-            } else {
-                result?;
-                assert_eq!(int64_compare::take_applied_rows(), 64 + (ROWS - 128));
-                assert_eq!(masks, full_expected.as_ref().unwrap().as_slice());
-            }
-        }
-    }
-
-    // Shifted `(a - PREV(a, 1, -1)) >= 90` overflows at partition boundary row 70,
-    // exercising the segmented fallback after chunk 0 succeeds on the fast path.
-    let single_schema =
-        Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, true)]));
-    let shifted_a: Vec<Option<i64>> = (0..ROWS)
-        .map(|i| match i {
-            0 => Some(100),
-            10 | 12 => None,
-            11 | 70 => Some(i64::MAX),
-            71 => Some(-2),
-            72 => Some(90),
-            _ => Some(((i % 5) as i64) * 50),
-        })
-        .collect();
-    let shifted_batch = RecordBatch::try_new(
-        Arc::clone(&single_schema),
-        vec![Arc::new(Int64Array::from(shifted_a.clone())) as ArrayRef],
-    )?;
-    let state = new_unbounded_state_memory();
-    let mut history =
-        SharedHistoryBuffer::new(Arc::clone(&single_schema), state.new_empty());
-    history.append(shifted_batch.clone())?;
-    let ranges = [0..70, 70..ROWS];
-    let shifted_input = NavigationInput {
-        origin: 0,
-        ranges: &ranges,
-        first_start: 0,
-        last_end: ROWS,
-    };
-    let prev_vals: Vec<Option<i64>> = (0..ROWS)
-        .map(|i| {
-            if i == 0 || i == 70 {
-                Some(-1)
-            } else {
-                shifted_a[i - 1]
-            }
-        })
-        .collect();
-    let ref_batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(shifted_a)) as ArrayRef,
-            Arc::new(Int64Array::from(prev_vals)) as ArrayRef,
-        ],
-    )?;
-    for checked in [false, true] {
-        let predicate =
-            int64_arithmetic_predicate(Operator::Minus, Operator::GtEq, 90, checked);
-        let expr = OffsetExpression::try_new(
-            Arc::clone(&predicate),
-            vec![
-                Neighbor {
-                    column: 0,
-                    shift: 0,
-                    default: None,
-                },
-                Neighbor {
-                    column: 0,
-                    shift: -1,
-                    default: Some(Arc::new(ScalarValue::Int64(Some(-1)))),
-                },
-            ],
-            Arc::clone(&schema),
-        )
-        .unwrap();
-        let mut nav = StaticNavigation::default();
-        nav.add(StaticRule::Expr(expr), bit).unwrap();
-
-        let mut masks = vec![SENTINEL; ROWS];
-        int64_compare::take_applied_rows();
-        let result = nav.classify(
-            &history,
-            shifted_input,
-            (0, &shifted_batch),
-            0,
-            &mut masks,
-            &memory,
-        );
-        assert_eq!(int64_compare::take_applied_rows(), 64);
-        if checked {
-            assert!(result.is_err());
+        let r = if use_cls {
+            nav.classify(&hist, input, (0, &batch), 0, &mut masks, resv)
         } else {
-            result?;
-            let expected: Vec<u64> = eval_expr_bits(&predicate, &ref_batch, bit)?
-                .into_iter()
-                .map(|m| SENTINEL | m)
-                .collect();
-            assert_eq!(masks, expected);
+            nav.classify_current(&batch, 0, &mut masks)
+        };
+        assert_eq!(r.is_err(), err);
+        assert_eq!(int64_compare::take_applied_rows(), exp_rows);
+        if err && shifted.is_none() {
+            assert_eq!(&masks[..64], eval(&ref_b.slice(0, 64)).as_slice());
+            assert!(masks[64..].iter().all(|&m| m == base));
+        } else if !err {
+            assert_eq!(masks, eval(&ref_b));
         }
     }
-    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[test]
+fn int64_arithmetic_wide_chunks() -> datafusion::common::Result<()> {
+    const ROWS: usize = 150;
+    let zero_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+    let no_scratch = MemoryConsumer::new("no scratch").register(&zero_pool);
+    let mem_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let mem = MemoryConsumer::new("arith overflow").register(&mem_pool);
+
+    // 1. Zero-shift fast path (NULL-guarded extremes, 0-byte pool, empty history).
+    let (mut a, mut b): (Vec<_>, Vec<_>) = (0..ROWS)
+        .map(|i| {
+            (
+                (i % 11 != 0).then_some(i as i64 * 3 - 40),
+                (i % 13 != 0).then_some(i as i64 * 2 - 45),
+            )
+        })
+        .unzip();
+    (a[2], b[2], a[17], b[17]) = (None, Some(i64::MIN), Some(i64::MAX), None);
+    (a[70], b[70], a[135], b[135]) = (None, None, Some(i64::MIN), None);
+    let p = [0..37, 37..101, 101..ROWS];
+    check_arith(
+        &a,
+        &b,
+        &p,
+        None,
+        &no_scratch,
+        (true, 0, 0b0100, ROWS, false),
+    )?;
+
+    // 2. Shifted cross-partition fast path (`None` and explicit default, 0-byte pool).
+    let pat = [-1, 100, 190, 279, 370, 50, 140];
+    let raw_a: Vec<_> = (0..170)
+        .map(|i| (pat[i % 7] >= 0).then_some(pat[i % 7]))
+        .collect();
+    let parts = [3..45, 45..46, 46..110, 110..165];
+    for def in [None, Some(189)] {
+        let c = (true, 0, 0b1000, ROWS, false);
+        check_arith(&raw_a, &[], &parts, Some((10, 40, def)), &no_scratch, c)?;
+    }
+    assert_eq!(zero_pool.reserved(), 0);
+
+    // 3. Zero-shift wrapping vs checked overflow (chunk 0 NULL-guarded, chunk 1 overflows at 70..=71, chunk 2 clean).
+    let (mut oa, mut ob): (Vec<_>, Vec<_>) = (0..ROWS)
+        .map(|i| (Some(i as i64 * 3 - 40), Some(i as i64 * 2 - 45)))
+        .unzip();
+    (oa[3], ob[3], oa[4], ob[4]) = (None, Some(i64::MIN), Some(i64::MAX), None);
+    (oa[70], ob[70], oa[71], ob[71]) =
+        (Some(i64::MAX), Some(-1), Some(i64::MIN), Some(1));
+    let all_rows = 0..ROWS;
+    for (chk, exp) in [(false, 64 + (ROWS - 128)), (true, 64)] {
+        check_arith(
+            &oa,
+            &ob,
+            std::slice::from_ref(&all_rows),
+            None,
+            &mem,
+            (chk, 16, 0b0100, exp, chk),
+        )?;
+    }
+
+    // 4. Shifted wrapping vs checked overflow at partition boundary row 70.
+    let mut sa: Vec<_> = (0..ROWS).map(|i| Some((i % 5) as i64 * 50)).collect();
+    (sa[0], sa[10], sa[11], sa[12]) = (Some(100), None, Some(i64::MAX), None);
+    (sa[70], sa[71], sa[72]) = (Some(i64::MAX), Some(-2), Some(90));
+    for chk in [false, true] {
+        let c = (chk, 16, 0b0100, 64, chk);
+        check_arith(
+            &sa,
+            &[],
+            &[0..70, 70..ROWS],
+            Some((0, ROWS, Some(-1))),
+            &mem,
+            c,
+        )?;
+    }
+    assert_eq!(mem_pool.reserved(), 0);
     Ok(())
 }

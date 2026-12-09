@@ -1206,100 +1206,52 @@ mod tests {
     #[test]
     fn lookbehind_protection_guards_causal_operations_and_tracks_narrow_offsets()
     -> Result<()> {
-        let input_schema = DFSchema::try_from(Schema::new(vec![Field::new(
-            "x",
-            DataType::Int64,
-            true,
-        )]))?;
-        let path_row = valid_match_row_expr();
-        let fallible_filter = (lit(1_i64) / col("x")).gt(lit(0_i64));
+        use datafusion::functions_aggregate::array_agg::array_agg_udaf;
+        use datafusion::logical_expr::when;
 
-        let mut filtered_agg = WindowFunction::new(
-            AggregateUDF(datafusion::functions_aggregate::array_agg::array_agg_udaf()),
-            vec![col("x")],
-        );
-        filtered_agg.params.filter = Some(Box::new(fallible_filter.clone()));
-
-        let unfiltered_sum =
-            WindowFunction::new(AggregateUDF(sum_udaf()), vec![col("x")]);
-
-        let prev_zero = WindowFunction::new(
-            AggregateUDF(mr_prev_udaf()),
-            vec![
-                col("x"),
-                lit(0_u64),
-                lit(0_i64),
-                col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
-                path_row.clone(),
-            ],
-        );
-
-        let prev_two = WindowFunction::new(
-            AggregateUDF(mr_prev_udaf()),
-            vec![
-                col("x"),
-                lit(2_u64),
-                lit(0_i64),
-                col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
-                path_row.clone(),
-            ],
-        );
-
-        let pred_a =
-            Expr::WindowFunction(Box::new(unfiltered_sum.clone())).gt(lit(0_i64));
-        let pred_b = Expr::WindowFunction(Box::new(filtered_agg))
+        let xf = Field::new("x", DataType::Int64, true);
+        let schema = DFSchema::try_from(Schema::new(vec![xf]))?;
+        let (x, path_row) = (col("x"), valid_match_row_expr());
+        let cls = col(MatchMetadataColumn::Classifier.as_ref());
+        let fallible = (lit(1_i64) / x.clone()).gt(lit(0_i64));
+        let agg = |f, args| WindowFunction::new(AggregateUDF(f), args);
+        let win = |f, args| Expr::WindowFunction(Box::new(agg(f, args)));
+        let prev = |v, o: u64, d| {
+            let args = vec![v, lit(o), d, cls.clone().is_not_null(), path_row.clone()];
+            win(mr_prev_udaf(), args)
+        };
+        let mut filt = agg(array_agg_udaf(), vec![x.clone()]);
+        filt.params.filter = Some(Box::new(fallible.clone()));
+        let (sum, gt0) = (win(sum_udaf(), vec![x.clone()]), |e: Expr| e.gt(lit(0_i64)));
+        // A also checks PREV(CLASSIFIER(), 1, 'START'): lookbehind stays 0 with halo filter.
+        let a = gt0(sum.clone()).and(prev(cls.clone(), 1, lit("START")).is_not_null());
+        let b = Expr::WindowFunction(Box::new(filt))
             .is_not_null()
-            .and(Expr::WindowFunction(Box::new(unfiltered_sum)).gt(lit(0_i64)))
-            .and(Expr::WindowFunction(Box::new(prev_zero)).gt(lit(0_i64)))
-            .and(Expr::WindowFunction(Box::new(prev_two)).gt(lit(0_i64)));
-
+            .and(gt0(sum))
+            .and(gt0(prev(x.clone(), 0, lit(0_i64))))
+            .and(gt0(prev(x, 2, lit(0_i64))));
+        let sym = |n: &str| Pattern::Symbol(Symbol::Named(n.into()));
+        let def = LogicalSymbolInput::deferred;
         let program = LogicalMatchProgram::try_new(program_input(
-            Pattern::Concat(vec![
-                Pattern::Symbol(Symbol::Named("A".into())),
-                Pattern::Symbol(Symbol::Named("B".into())),
-            ]),
-            vec![
-                LogicalSymbolInput::deferred("A", pred_a),
-                LogicalSymbolInput::deferred("B", pred_b),
-            ],
+            Pattern::Concat(vec![sym("A"), sym("B")]),
+            vec![def("A", a), def("B", b)],
         ))?;
-        let spec = compile_deferred_program(&program, &input_schema)?
-            .expect("deferred symbols must compile");
-        assert_eq!(spec.max_lookahead_rows(), NavigationOffset::ZERO);
-        assert_eq!(
-            spec.max_lookbehind_rows(),
-            NavigationOffset::try_new(2).unwrap()
+        let spec = compile_deferred_program(&program, &schema)?.expect("deferred");
+        let (zero, two) = (
+            NavigationOffset::ZERO,
+            NavigationOffset::try_new(2).unwrap(),
         );
-        assert_eq!(
-            spec.predicates()[0].as_ref().unwrap().max_lookbehind_rows(),
-            NavigationOffset::ZERO
-        );
-        assert_eq!(
-            spec.predicates()[1].as_ref().unwrap().max_lookbehind_rows(),
-            NavigationOffset::try_new(2).unwrap()
-        );
-
-        let filters: Vec<Option<&Expr>> = spec
-            .operations()
-            .iter()
-            .map(|operation| {
-                let Expr::WindowFunction(window) = operation.expr() else {
-                    panic!("expected window operation, got {:?}", operation.expr());
-                };
-                window.params.filter.as_deref()
-            })
-            .collect();
-        // Operations in lexical symbol order: A adds SUM(x), then B adds
-        // filtered ARRAY_AGG, PREV(..., 0), and PREV(..., 2).
-        let expected_case = Expr::Case(Case::new(
-            None,
-            vec![(Box::new(path_row.clone()), Box::new(fallible_filter))],
-            Some(Box::new(lit(false))),
-        ));
-        assert_eq!(filters[0], Some(&path_row));
-        assert_eq!(filters[1], Some(&expected_case));
-        assert_eq!(filters[2], Some(&path_row));
-        assert_eq!(filters[3], None);
+        let lb = |i: usize| spec.predicates()[i].as_ref().unwrap().max_lookbehind_rows();
+        let (la, max_lb) = (spec.max_lookahead_rows(), spec.max_lookbehind_rows());
+        assert_eq!((la, max_lb, lb(0), lb(1)), (zero, two, zero, two));
+        assert_eq!(spec.operations().len(), 5);
+        let f = |i: usize| match spec.operations()[i].expr() {
+            Expr::WindowFunction(w) => w.params.filter.as_deref(),
+            e => panic!("expected window operation, got {e:?}"),
+        };
+        let case = when(path_row.clone(), fallible).otherwise(lit(false))?;
+        let pr = Some(&path_row);
+        assert_eq!([0, 1, 2, 3, 4].map(f), [pr, pr, Some(&case), pr, None]);
         Ok(())
     }
 }

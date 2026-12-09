@@ -2112,151 +2112,85 @@ mod input_tests {
         let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
             Field::new("i", DataType::Int64, false),
             Field::new("f", DataType::Float64, false),
-            Field::new(
-                "arr",
-                DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
-                true,
-            ),
+            Field::new("arr", DataType::new_list(DataType::Int64, true), true),
         ]))?);
-        let safe_case = Expr::Case(Case::new(
-            None,
-            vec![(Box::new(col("i").gt(lit(0_i64))), Box::new(col("i")))],
-            Some(Box::new(col("f"))),
-        ));
-        let fallible_case = Expr::Case(Case::new(
-            None,
-            vec![(
-                Box::new((lit(1_i64) / col("i")).gt(lit(0_i64))),
-                Box::new(col("i")),
-            )],
-            Some(Box::new(col("f"))),
-        ));
-        let first_pred = match_window(
-            first_value(safe_case.clone(), vec![]),
-            Some(col(classifier_bits_col_name("A"))),
-        )
-        .gt(lit(0_i64));
-        let sum_pred = match_window(
-            sum(fallible_case.clone()),
-            Some(col(classifier_bits_col_name("B"))),
-        )
-        .gt(lit(0_i64));
-
-        let prepared = prepare_input_from_planned_symbols(
+        let b = Box::new;
+        let case = |w, t, e| Expr::Case(Case::new(None, vec![(b(w), b(t))], Some(b(e))));
+        let i_pos = col("i").gt(lit(0_i64));
+        let safe = case(i_pos.clone(), col("i"), col("f"));
+        let fallible = case((lit(1_i64) / col("i")).gt(lit(0_i64)), col("i"), col("f"));
+        let mask = |s| Some(col(classifier_bits_col_name(s)));
+        let pred = |agg, s| match_window(agg, mask(s)).gt(lit(0_i64));
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: schema.clone(),
+        });
+        let syms = vec![
+            planned_symbol("A", pred(first_value(safe.clone(), vec![]), "A")),
+            planned_symbol("B", pred(sum(fallible.clone()), "B")),
+        ];
+        let mode = RowsPerMatch::AllRows(EmptyMatchesMode::Omit);
+        let p = prepare_input_from_planned_symbols(
             &mut DefaultMatchRecognizePlanningContext::new(),
-            LogicalPlan::EmptyRelation(EmptyRelation {
-                produce_one_row: false,
-                schema: Arc::clone(&schema),
-            }),
+            input,
             pattern_vars(&["A", "B"]),
-            vec![
-                planned_symbol("A", first_pred),
-                planned_symbol("B", sum_pred),
-            ],
+            syms,
             &[],
             &[],
-            &RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
+            &mode,
             true,
             false,
         )?;
-
-        assert_eq!(prepared.managed_aggregates.len(), 2);
+        let [a0, a1] = p.managed_aggregates.as_slice() else {
+            panic!()
+        };
         assert_eq!(
-            prepared.prepared_exprs,
-            vec![NamedExpr {
-                name: "__mr_expr_0".into(),
-                expr: safe_case.clone(),
-            }]
+            p.prepared_exprs,
+            [planned_symbol("__mr_expr_0", safe.clone())]
         );
-        assert_eq!(
-            prepared.managed_aggregates[0].func.params.args,
-            [col("__mr_expr_0")]
-        );
-        assert_eq!(
-            prepared.managed_aggregates[1].func.params.args,
-            [fallible_case]
-        );
-        for (slot, symbol) in [(0, "A"), (1, "B")] {
-            assert_eq!(
-                prepared
-                    .input
-                    .schema()
-                    .data_type(&Column::from_name(format!("__mr_managed_agg_{slot}")))?,
-                &DataType::Float64
-            );
-            assert!(matches!(
-                prepared.symbol_plans[slot].predicate.match_aware(),
-                Some(CandidatePredicate::Local(_))
-            ));
-            assert!(!aggregate_requires_define_demand(
-                &prepared.managed_aggregates[slot],
-                symbol,
-                false,
-                prepared.input.schema(),
-            ));
+        assert_eq!(a0.func.params.args, [col("__mr_expr_0")]);
+        assert_eq!(a1.func.params.args, [fallible]);
+        let out_s = p.input.schema();
+        for (i, sym) in [(0, "A"), (1, "B")] {
+            let ph = Column::from_name(format!("__mr_managed_agg_{i}"));
+            assert_eq!(out_s.data_type(&ph)?, &DataType::Float64);
+            let ma = p.symbol_plans[i].predicate.match_aware();
+            assert!(matches!(ma, Some(CandidatePredicate::Local(_))));
+            let agg = &p.managed_aggregates[i];
+            assert!(!aggregate_requires_define_demand(agg, sym, false, out_s));
         }
 
         // Uncoercible CASE branches or non-Boolean WHEN must decline managed extraction.
         let masks = BTreeMap::from([(classifier_bits_col_name("A"), "A".into())]);
-        let mask_names = masks.keys().cloned().collect();
-        let bad_branches = Expr::Case(Case::new(
-            None,
-            vec![(Box::new(col("i").gt(lit(0_i64))), Box::new(col("i")))],
-            Some(Box::new(col("arr"))),
-        ));
-        let bad_when = Expr::Case(Case::new(
-            None,
-            vec![(Box::new(col("arr")), Box::new(col("i")))],
-            Some(Box::new(col("f"))),
-        ));
-        for call in [first_value(bad_branches, vec![]), sum(bad_when)] {
-            assert!(aggregate_requires_define_demand(
-                &managed_aggregate(0, call.clone(), "A"),
-                "A",
-                true,
-                schema.as_ref(),
-            ));
-            let predicate = match_window(call, Some(col(classifier_bits_col_name("A"))))
-                .is_not_null();
-            let mut planner = SymbolPlanner::new(schema.as_ref(), &[]);
-            let plan = planner.plan_symbol(
-                planned_symbol("A", predicate.clone()),
-                schema.as_ref(),
-                &masks,
-                StaticAnalysis::new(&mask_names),
-                false,
-                &ConfigOptions::default(),
-            )?;
+        let names = masks.keys().cloned().collect();
+        let (sa, opts) = (StaticAnalysis::new(&names), ConfigOptions::default());
+        for call in [
+            first_value(case(i_pos.clone(), col("i"), col("arr")), vec![]),
+            sum(case(col("arr"), col("i"), col("f"))),
+        ] {
+            let agg = managed_aggregate(0, call.clone(), "A");
+            assert!(aggregate_requires_define_demand(&agg, "A", true, &schema));
+            let expr = match_window(call, mask("A")).is_not_null();
+            let mut pl = SymbolPlanner::new(&schema, &[]);
+            let def = planned_symbol("A", expr.clone());
+            let plan = pl.plan_symbol(def, &schema, &masks, sa, false, &opts)?;
             assert!(matches!(
                 plan.predicate.match_aware(),
-                Some(CandidatePredicate::History { expr, local: None })
-                    if expr == &predicate
+                Some(CandidatePredicate::History { expr: e, local: None }) if e == &expr
             ));
-            assert!(planner.managed_aggregates.is_empty());
+            assert!(pl.managed_aggregates.is_empty());
         }
 
         // `coerce_define_predicate` probes coerced CASE types without mutating valid predicates.
-        let null_or_bool = Expr::Case(Case::new(
-            None,
-            vec![(
-                Box::new(col("i").gt(lit(0_i64))),
-                Box::new(lit(ScalarValue::Null)),
-            )],
-            Some(Box::new(lit(true))),
-        ));
-        let mut valid = [planned_symbol("A", null_or_bool.clone())];
-        coerce_planned_define_types(schema.as_ref(), &mut valid)?;
-        assert_eq!(valid[0].expr, null_or_bool);
-
-        let error = coerce_planned_define_types(
-            schema.as_ref(),
-            &mut [planned_symbol("A", safe_case)],
-        )
-        .expect_err("Float64 CASE DEFINE predicate must be rejected");
-        assert!(
-            error.to_string().contains("must be Boolean, got Float64"),
-            "{error}"
-        );
+        let null_bool = case(i_pos, lit(ScalarValue::Null), lit(true));
+        let mut valid = [planned_symbol("A", null_bool.clone())];
+        coerce_planned_define_types(&schema, &mut valid)?;
+        assert_eq!(valid[0].expr, null_bool);
+        let mut bad = [planned_symbol("A", safe)];
+        let err = coerce_planned_define_types(&schema, &mut bad)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be Boolean, got Float64"), "{err}");
         Ok(())
     }
 }
@@ -2757,40 +2691,20 @@ mod aggregate_demand_tests {
         let ctx = crate::new_match_recognize_context(
             SessionStateBuilder::new().with_default_features(),
         )?;
-        for (query, expected_rows) in [
-            (
-                "WITH t(id, i, f) AS (VALUES
-                     (1, CAST(0 AS BIGINT), CAST(1.5 AS DOUBLE)),
-                     (2, CAST(2 AS BIGINT), CAST(0.5 AS DOUBLE)))
-                 SELECT id FROM t MATCH_RECOGNIZE (
-                     ORDER BY id ALL ROWS PER MATCH PATTERN (A+)
-                     DEFINE A AS FIRST(CASE WHEN i > 0 THEN i ELSE f END) > 0)",
-                2,
-            ),
-            (
-                "WITH t(id, i, f) AS (VALUES
-                     (1, CAST(2 AS BIGINT), CAST(0.5 AS DOUBLE)),
-                     (2, CAST(1 AS BIGINT), CAST(1.5 AS DOUBLE)))
-                 SELECT id FROM t MATCH_RECOGNIZE (
-                     ORDER BY id ALL ROWS PER MATCH PATTERN (A+)
-                     DEFINE A AS SUM(CASE WHEN 1 / i > 0 THEN i ELSE f END) > 0)",
-                2,
-            ),
-            (
-                "WITH t(id, i, f) AS (VALUES
-                     (1, CAST(0 AS BIGINT), CAST(1.5 AS DOUBLE)))
-                 SELECT id FROM t MATCH_RECOGNIZE (
-                     ORDER BY id ALL ROWS PER MATCH PATTERN (A)
-                     DEFINE A AS id = 2 AND SUM(CASE WHEN 1 / i > 0 THEN i ELSE f END) > 0)",
-                0,
-            ),
+        for (vals, pat, pfx, agg, when, expected) in [
+            ("(1, 0, 1.5), (2, 2, 0.5)", "A+", "", "FIRST", "i > 0", 2),
+            ("(1, 2, 0.5), (2, 1, 1.5)", "A+", "", "SUM", "1 / i > 0", 2),
+            ("(1, 0, 1.5)", "A", "id = 2 AND ", "SUM", "1 / i > 0", 0),
         ] {
-            let batches = ctx.sql(query).await?.collect().await?;
-            assert_eq!(
-                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
-                expected_rows,
-                "{query}"
+            let sql = format!(
+                "WITH r(id, i, f) AS (VALUES {vals}), \
+                 t AS (SELECT id, CAST(i AS BIGINT) AS i, CAST(f AS DOUBLE) AS f FROM r) \
+                 SELECT id FROM t MATCH_RECOGNIZE (ORDER BY id ALL ROWS PER MATCH \
+                 PATTERN ({pat}) DEFINE A AS {pfx}{agg}(CASE WHEN {when} THEN i ELSE f END) > 0)"
             );
+            let batches = ctx.sql(&sql).await?.collect().await?;
+            let count: usize = batches.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(count, expected, "{sql}");
         }
         Ok(())
     }

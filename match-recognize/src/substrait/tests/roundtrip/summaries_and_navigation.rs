@@ -808,167 +808,116 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
 async fn one_row_unqualified_simple_case_over_not_null_columns_roundtrips() -> Result<()>
 {
     let ctx = context_with_input().await?;
-    ctx.register_batch(
-        "not_null_case_input",
-        RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("ts", DataType::Int64, false),
-                Field::new("price", DataType::Int64, false),
-            ])),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(Int64Array::from(vec![2, 10, 4])),
-            ],
-        )?,
-    )?;
-
+    let c = |v: &[i64]| Arc::new(Int64Array::from(v.to_vec())) as ArrayRef;
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("ts", c(&[1, 2, 3]), false),
+        ("price", c(&[2, 10, 4]), false),
+    ])?;
+    ctx.register_batch("not_null_case_input", batch)?;
     let ordinary = sql_plan(
         &ctx,
-        "SELECT s_else, s_no_else, s_qual
-         FROM not_null_case_input MATCH_RECOGNIZE (
-             ORDER BY ts
-             MEASURES
+        "SELECT s_else, s_no_else, s_qual FROM not_null_case_input MATCH_RECOGNIZE (
+             ORDER BY ts MEASURES
                  SUM(CASE price WHEN ts + 1 THEN 1 ELSE 0 END) AS s_else,
                  SUM(CASE price WHEN ts + 1 THEN 1 END) AS s_no_else,
                  SUM(CASE A.price WHEN A.ts + 1 THEN 1 ELSE 0 END) AS s_qual
-             ONE ROW PER MATCH
-             PATTERN (A+)
-             DEFINE A AS true
-         )",
+             ONE ROW PER MATCH PATTERN (A+) DEFINE A AS true)",
     )
     .await?;
-    let source = match_recognize_node(&ordinary)
-        .expect("one-row matcher")
+    let src = match_recognize_node(&ordinary)
+        .unwrap()
         .bound_source()
-        .expect("bound source");
+        .unwrap();
+    let mut pctx = crate::planning::DefaultMatchRecognizePlanningContext::new();
     let native = plan_match_recognize_native_one_row_node_from_source_with_capabilities(
-        &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
-        source.input().clone(),
-        source.canonical_spec().as_spec().clone(),
-        source.capabilities(),
+        &mut pctx,
+        src.input().clone(),
+        src.canonical_spec().as_spec().clone(),
+        src.capabilities(),
     )?;
-    let node = match_recognize_node(&native).expect("native one-row matcher");
+    let node = match_recognize_node(&native).unwrap();
     assert!(node.program().output().finalizes_selected_summaries());
-    let summary_cols: Vec<String> = node
-        .program()
-        .selected_match_summaries()
+    let aliases = ["s_else", "s_no_else", "s_qual"];
+    let sums = node.program().selected_match_summaries();
+    assert_eq!(sums.len(), 3);
+    let proj = sums
         .iter()
-        .map(|summary| summary.column_name())
-        .collect();
-    assert_eq!(summary_cols.len(), 3);
-
+        .zip(aliases)
+        .map(|(s, a)| col(s.column_name()).alias(a));
     let direct = LogicalPlanBuilder::from(native.clone())
-        .project(vec![
-            col(&summary_cols[0]).alias("s_else"),
-            col(&summary_cols[1]).alias("s_no_else"),
-            col(&summary_cols[2]).alias("s_qual"),
-        ])?
+        .project(proj)?
         .build()?;
     let state = ctx.state();
-    let columns = [
-        ("s_else", DataType::Int64, true),
-        ("s_no_else", DataType::Int64, true),
-        ("s_qual", DataType::Int64, true),
-    ];
-    let expected = [vec![2_i64.into(), 2_i64.into(), 2_i64.into()]];
-    let optimized = state.optimize(&direct)?;
-    for plan in [direct, optimized] {
+    let cols = aliases.map(|n| (n, DataType::Int64, true));
+    let exp = [vec![2_i64.into(), 2_i64.into(), 2_i64.into()]];
+    let check_arms = |fs: &[payload::SummaryOutputField], n| {
+        let ok = |f: &payload::SummaryOutputField| matches!(&f.args[0].rex_type, Some(RexType::IfThen(it)) if it.ifs.len() == n);
+        assert!(fs.len() == 3 && fs.iter().all(ok));
+    };
+    let opt = state.optimize(&direct)?;
+    for plan in [direct, opt] {
         let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
-        let payload = root_payload(&exported)?;
-        assert_eq!(payload.summary_output_fields.len(), 3);
-        for field in &payload.summary_output_fields {
-            let Some(RexType::IfThen(if_then)) = &field.args[0].rex_type else {
-                panic!("expected Substrait IfThen summary arg");
-            };
-            assert_eq!(
-                if_then.ifs.len(),
-                1,
-                "NOT NULL base should not emit IS NULL guard"
-            );
-        }
-        assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
+        check_arms(&root_payload(&exported)?.summary_output_fields, 1);
+        assert_roundtrip_output(&ctx, plan, &cols, &exp).await?;
     }
 
-    // Legacy V0 backward-compatibility: a previously exported payload whose
-    // summary_output_fields were encoded against a forced-nullable schema
-    // carries a leading `WHEN price IS NULL THEN <else>` guard over NOT NULL `price`.
-    let mut legacy_producer = MatchRecognizeSubstraitProducer::new(&state);
-    let mut legacy_root = legacy_producer.handle_plan(&native)?;
-    let Some(RelType::ExtensionSingle(extension)) = &mut legacy_root.rel_type else {
-        panic!("expected matcher extension relation");
+    // Legacy V0 compatibility: decode 2-arm IS NULL-guarded summary args over NOT NULL columns.
+    let mut prod = MatchRecognizeSubstraitProducer::new(&state);
+    let mut root = prod.handle_plan(&native)?;
+    let Some(RelType::ExtensionSingle(ext)) = &mut root.rel_type else {
+        panic!()
     };
-    let mut legacy_payload =
-        decode_detail_payload(extension.detail.as_ref().expect("detail"))?;
-    let source_schema = source.input().schema();
-    let legacy_summary_schema =
-        MatchRecognizeOutputSpec::full_from(source_schema, &["A".to_string()])
-            .build_df_schema(source_schema)?;
-    let simple_case = |else_expr: Option<Expr>| {
-        Expr::Case(expr::Case {
-            expr: Some(Box::new(col("price"))),
-            when_then_expr: vec![(
-                Box::new(col("ts") + lit(1_i64)),
-                Box::new(lit(1_i64)),
-            )],
-            else_expr: else_expr.map(Box::new),
-        })
+    let mut legacy = decode_detail_payload(ext.detail.as_ref().unwrap())?;
+    let src_s = src.input().schema();
+    let leg_s = MatchRecognizeOutputSpec::full_from(src_s, &["A".into()])
+        .build_df_schema(src_s)?;
+    let b = Box::new;
+    let when = vec![(b(col("ts") + lit(1_i64)), b(lit(1_i64)))];
+    let case = |e: Option<Expr>| {
+        Expr::Case(expr::Case::new(
+            Some(b(col("price"))),
+            when.clone(),
+            e.map(b),
+        ))
     };
-    let guarded_else = legacy_producer
-        .handle_expr(&simple_case(Some(lit(0_i64))), &legacy_summary_schema)?;
-    let guarded_no_else =
-        legacy_producer.handle_expr(&simple_case(None), &legacy_summary_schema)?;
-    legacy_payload.summary_output_fields[0].args = vec![guarded_else.clone()];
-    legacy_payload.summary_output_fields[1].args = vec![guarded_no_else];
-    legacy_payload.summary_output_fields[2].args = vec![guarded_else];
-    for field in &legacy_payload.summary_output_fields {
-        let Some(RexType::IfThen(if_then)) = &field.args[0].rex_type else {
-            panic!("expected legacy Substrait IfThen summary arg");
-        };
-        assert_eq!(
-            if_then.ifs.len(),
-            2,
-            "legacy forced-nullable summary arg should carry IS NULL guard"
-        );
-    }
-    extension.detail = Some(encode_detail(legacy_payload));
-    let names = to_substrait_named_struct(&mut legacy_producer, native.schema())?.names;
+    let g_else = prod.handle_expr(&case(Some(lit(0_i64))), &leg_s)?;
+    let g_none = prod.handle_expr(&case(None), &leg_s)?;
+    legacy.summary_output_fields[0].args = vec![g_else.clone()];
+    legacy.summary_output_fields[1].args = vec![g_none];
+    legacy.summary_output_fields[2].args = vec![g_else];
+    check_arms(&legacy.summary_output_fields, 2);
+    ext.detail = Some(encode_detail(legacy));
+    let names = to_substrait_named_struct(&mut prod, native.schema())?.names;
+    let rel = plan_rel::RelType::Root(RelRoot {
+        input: Some(*root),
+        names,
+    });
     let legacy_plan = Plan {
         version: Some(version::version_with_producer("datafusion")),
-        extensions: legacy_producer.get_extensions().into(),
+        extensions: prod.get_extensions().into(),
         relations: vec![PlanRel {
-            rel_type: Some(plan_rel::RelType::Root(RelRoot {
-                input: Some(*legacy_root),
-                names,
-            })),
+            rel_type: Some(rel),
         }],
         expected_type_urls: vec![MATCH_RECOGNIZE_TYPE_URL.to_string()],
         ..Default::default()
     };
-    let legacy_imported =
-        from_substrait_plan_with_match_recognize(&state, &legacy_plan).await?;
-    assert_eq!(
-        plan_rows(&ctx, legacy_imported).await?,
-        plan_rows(&ctx, native).await?
-    );
+    let imp = from_substrait_plan_with_match_recognize(&state, &legacy_plan).await?;
+    assert_eq!(plan_rows(&ctx, imp).await?, plan_rows(&ctx, native).await?);
 
-    // A non-matching leading `IS NULL` arm over a NOT NULL base must not be stripped.
-    let distinct_guard = Expr::Case(expr::Case {
-        expr: None,
-        when_then_expr: vec![
-            (Box::new(col("price").is_null()), Box::new(lit(99_i64))),
-            (
-                Box::new(Expr::eq(col("price"), col("ts") + lit(1_i64))),
-                Box::new(lit(1_i64)),
-            ),
-        ],
-        else_expr: Some(Box::new(lit(0_i64))),
-    });
-    let Expr::Case(normalized_distinct) =
-        consumer::normalize_wire_expr(distinct_guard, source_schema)?
-    else {
-        panic!("expected CASE expression");
-    };
-    assert_eq!(normalized_distinct.when_then_expr.len(), 2);
+    // Non-matching leading `IS NULL` arm over NOT NULL base must not be stripped.
+    let eq_arm = (
+        b(Expr::eq(col("price"), col("ts") + lit(1_i64))),
+        b(lit(1_i64)),
+    );
+    let distinct = Expr::Case(expr::Case::new(
+        None,
+        vec![(b(col("price").is_null()), b(lit(99_i64))), eq_arm],
+        Some(b(lit(0_i64))),
+    ));
+    assert!(matches!(
+        consumer::normalize_wire_expr(distinct, src_s)?,
+        Expr::Case(c) if c.when_then_expr.len() == 2
+    ));
     Ok(())
 }
 
