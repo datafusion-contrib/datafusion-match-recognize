@@ -118,9 +118,10 @@ pub(in crate::execution::storage) fn next_buffer_sequence_number(
             offset.as_usize()
         );
     }
-    // NavigationOffset bounds the positive difference to 2^62 - 1, so the
-    // sequence is at least 2^62 and stays above the matched-row range.
-    Ok(i64::MAX - (offset.as_usize() - relative_row) as i64)
+    // NavigationOffset bounds relative_row to < 2^62 - 1, so distance
+    // relative_row + 1 stays in 1..=(2^62 - 1) and the sequence stays in
+    // (MAX_VALID_MATCH_SEQUENCE_NUMBER + 1)..=(i64::MAX - 1).
+    Ok(MAX_VALID_MATCH_SEQUENCE_NUMBER + 1 + relative_row as i64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1219,6 +1220,7 @@ mod tests {
         rows.push(encoder.empty_row(8, 4, 0..5).unwrap().unwrap());
 
         let physical = AbsoluteRow::new;
+        let next = MAX_VALID_MATCH_SEQUENCE_NUMBER;
         let actual: Vec<_> = rows
             .iter()
             .map(|row| {
@@ -1237,8 +1239,8 @@ mod tests {
                 (physical(0), 7, -2, None, false),
                 (physical(1), 7, -1, None, false),
                 (physical(2), 7, 1, Some("A"), true),
-                (physical(3), 7, i64::MAX - 2, None, false),
-                (physical(4), 7, i64::MAX - 1, None, false),
+                (physical(3), 7, next + 1, None, false),
+                (physical(4), 7, next + 2, None, false),
                 (physical(4), 8, 1, None, false),
             ]
         );
@@ -1249,19 +1251,19 @@ mod tests {
     }
     #[test]
     fn next_sequence_categories_cover_small_and_platform_maximum_offsets() {
-        for (raw, first) in [
-            (1, i64::MAX - 1),
-            (300, i64::MAX - 300),
-            (
-                crate::core::MAX_NAVIGATION_OFFSET,
-                MAX_VALID_MATCH_SEQUENCE_NUMBER + 1,
-            ),
+        for (raw, last) in [
+            (1, MAX_VALID_MATCH_SEQUENCE_NUMBER + 1),
+            (300, MAX_VALID_MATCH_SEQUENCE_NUMBER + 300),
+            (crate::core::MAX_NAVIGATION_OFFSET, i64::MAX - 1),
         ] {
             if let Some(offset) = NavigationOffset::try_from_u64(raw) {
-                assert_eq!(next_buffer_sequence_number(offset, 0).unwrap(), first);
+                assert_eq!(
+                    next_buffer_sequence_number(offset, 0).unwrap(),
+                    MAX_VALID_MATCH_SEQUENCE_NUMBER + 1
+                );
                 assert_eq!(
                     next_buffer_sequence_number(offset, offset.as_usize() - 1).unwrap(),
-                    i64::MAX - 1
+                    last
                 );
             }
         }

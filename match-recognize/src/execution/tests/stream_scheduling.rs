@@ -1820,7 +1820,10 @@ fn next_buffer_survives_input_flush_boundary() -> Result<()> {
     );
     assert_eq!(
         primitive_values::<Int64Type>(&batches, 2),
-        vec![Some(1), Some(i64::MAX - 1)]
+        vec![
+            Some(1),
+            Some(crate::core::MAX_VALID_MATCH_SEQUENCE_NUMBER + 1)
+        ]
     );
 
     Ok(())
