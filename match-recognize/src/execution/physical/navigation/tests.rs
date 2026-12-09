@@ -371,6 +371,99 @@ fn flatten_projections_composes_cse_layers_and_guards_volatile_reuse() -> Result
     Ok(())
 }
 
+#[test]
+fn flatten_projections_allows_unconditional_fallible_and_infallible_casts_or_wrapping_ops()
+-> Result<()> {
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("i32_col", DataType::Int32, false),
+        Field::new("i64_col", DataType::Int64, false),
+        Field::new("flag", DataType::Boolean, false),
+    ]));
+    let base: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+    let col_i32: Arc<dyn PhysicalExpr> = Arc::new(Column::new("i32_col", 0));
+    let col_i64: Arc<dyn PhysicalExpr> = Arc::new(Column::new("i64_col", 1));
+    let col_flag: Arc<dyn PhysicalExpr> = Arc::new(Column::new("flag", 2));
+    let lit1: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Int64(Some(1))));
+    let c_non_null: Arc<dyn PhysicalExpr> =
+        Arc::new(IsNotNullExpr::new(Arc::new(Column::new("c", 0))));
+    let flag_and_c: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("flag", 1)),
+        Operator::And,
+        Arc::clone(&c_non_null),
+    ));
+    let flattens = |expr, outs: Vec<ProjectionExpr>| -> Result<bool> {
+        let inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+            vec![
+                ProjectionExpr::new(expr, "c"),
+                ProjectionExpr::new(Arc::clone(&col_flag), "flag"),
+            ],
+            Arc::clone(&base),
+        )?);
+        let outer = ProjectionExec::try_new(outs, inner)?;
+        Ok(Arc::ptr_eq(flatten_projections(&outer).0, &base))
+    };
+
+    // Fallible CSE (`1 / i64_col`) flattens when another output evaluates it unconditionally.
+    let div: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&lit1),
+        Operator::Divide,
+        Arc::clone(&col_i64),
+    ));
+    assert!(flattens(
+        div,
+        vec![
+            ProjectionExpr::new(Arc::clone(&flag_and_c), "short_circuited"),
+            ProjectionExpr::new(c_non_null, "unconditional"),
+        ],
+    )?);
+
+    // Lossless widening CastExpr and wrapping integer BinaryExpr flatten even inside AND;
+    // narrowing CastExpr and checked BinaryExpr (`fail_on_overflow = true`) do not.
+    let checked_sub: Arc<dyn PhysicalExpr> = Arc::new(
+        BinaryExpr::new(Arc::clone(&col_i64), Operator::Minus, Arc::clone(&lit1))
+            .with_fail_on_overflow(true),
+    );
+    for (expr, expected) in [
+        (
+            Arc::new(CastExpr::new(col_i32, DataType::Int64, None))
+                as Arc<dyn PhysicalExpr>,
+            true,
+        ),
+        (
+            Arc::new(CastExpr::new(Arc::clone(&col_i64), DataType::Int32, None)),
+            false,
+        ),
+        (
+            Arc::new(BinaryExpr::new(Arc::clone(&col_i64), Operator::Minus, lit1)),
+            true,
+        ),
+        (Arc::clone(&checked_sub), false),
+    ] {
+        assert_eq!(
+            flattens(
+                expr,
+                vec![ProjectionExpr::new(Arc::clone(&flag_and_c), "g")]
+            )?,
+            expected
+        );
+    }
+
+    // Checked physical BinaryExpr (`fail_on_overflow = true`) is also rejected by expression_rule.
+    let checked_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        checked_sub,
+        Operator::Gt,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+    ));
+    let mut raw = vec![ProjectionExpr::new(col_i64, "i64_col")];
+    assert!(
+        expression_rule(&checked_pred, &ShiftMap::new(), 3, &mut raw, &schema, false)
+            .is_none()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn infallible_static_navigation_rejects_nested_and_encoded_partition_keys()
 -> Result<()> {
