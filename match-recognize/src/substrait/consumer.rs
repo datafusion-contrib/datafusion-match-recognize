@@ -1278,7 +1278,7 @@ fn normalize_wire_scalar(value: &ScalarValue) -> Result<Option<ScalarValue>> {
                 let value_field = Field::new(
                     "value",
                     schema::bare_decoded_type(kv_fields[1].data_type()),
-                    kv_fields[1].is_nullable(),
+                    true,
                 );
                 let entries_type =
                     Field::new_struct("entries", vec![key_field, value_field], false);
