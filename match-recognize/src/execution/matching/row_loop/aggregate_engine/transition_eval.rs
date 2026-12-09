@@ -338,6 +338,12 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
                         && (self.cached_batch.is_some()
                             || self.cached_batch_location.is_some())
                     {
+                        // Account replay work without letting boundary
+                        // cancellation mask the primary overflow error.
+                        let mut replay_report = |units| {
+                            let _ = report(units);
+                            Ok(())
+                        };
                         if registers_only {
                             hydrate_fallback_aggregates(
                                 self.matcher.bound_state_cells(),
@@ -346,14 +352,14 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
                                 Some(self.candidate_input()),
                                 self.matcher.automaton().id_to_symbol(),
                                 &mut self.state.scratch.scratch_agg_results,
-                                report,
+                                &mut replay_report,
                             )?;
                         }
                         // Direct predicates run on a consuming transition's current row.
                         self.evaluate_physical_expr(
                             &expr,
                             self.current_row.saturating_add(1),
-                            report,
+                            &mut replay_report,
                         )?;
                     }
                     Err(VmError::Overflow.into_datafusion())
@@ -1050,6 +1056,23 @@ mod tests {
 
     #[test]
     fn direct_predicate_work_runtime_error_precedes_boundary_cancellation() {
+        use super::{
+            DataFusionError, ExecutableIncrementalEvaluator, ExecutableSymbolEvaluator,
+            NavigationReadView,
+        };
+        use crate::config::MatchRecognizeConfig;
+        use crate::core::SymbolEvalMode;
+        use crate::execution::matching::program::contracts::SymbolProgramTable;
+        use crate::execution::matching::{
+            add_count_register, predicate_test_helper, test_user_symbol_program,
+        };
+        use crate::nfa::CompiledAutomaton;
+        use datafusion::arrow::error::ArrowError;
+        use datafusion::logical_expr::{Operator, lit};
+        use datafusion::physical_expr::PhysicalExpr;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Literal};
+        use datafusion::scalar::ScalarValue;
+
         let mut reports = 0;
         let mut report = |units| {
             reports += 1;
@@ -1066,6 +1089,109 @@ mod tests {
         .expect_err("the evaluator error must remain primary");
         assert!(matches!(code, super::VmError::Overflow));
         assert_eq!(reports, 1);
+
+        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
+        let compiled =
+            Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()]).unwrap());
+        let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
+        let base = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::UInt32, false)])),
+            vec![Arc::new(UInt32Array::from(vec![1])) as ArrayRef],
+        )
+        .unwrap();
+        let (batch, aggregate, _) = add_count_register(base, a);
+        let max_dec = ScalarValue::Decimal128(Some(10_i128.pow(38) - 1), 38, 0);
+        let lit_max =
+            || -> Arc<dyn PhysicalExpr> { Arc::new(Literal::new(max_dec.clone())) };
+        let source_expr: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(BinaryExpr::new(lit_max(), Operator::Plus, lit_max())),
+            Operator::Eq,
+            lit_max(),
+        ));
+        let plan = predicate_test_helper::compile(
+            (lit(max_dec.clone()) + lit(max_dec.clone())).eq(lit(max_dec)),
+            &[],
+            vec![],
+        );
+        let schema = batch.schema();
+        let matcher = build_test_matcher(
+            Arc::clone(&schema),
+            pattern,
+            compiled,
+            &MatchRecognizeConfig::default(),
+            move |input| {
+                input.aggregate_programs = vec![aggregate];
+                input.symbols.symbol_programs = SymbolProgramTable::try_new(
+                    vec![test_user_symbol_program(
+                        a,
+                        SymbolEvalMode::Incremental,
+                        Some(source_expr),
+                        None,
+                        vec![],
+                        Some(plan),
+                    )],
+                    RegisterLayout::builder(
+                        1,
+                        vec![AggregateLayout {
+                            slot: Some(SlotInfo::int64(0)),
+                            value_source: AggregateValueSource::Register { slot: 0 },
+                            ..AggregateLayout::default()
+                        }],
+                    )
+                    .try_build()
+                    .unwrap(),
+                )
+                .unwrap();
+            },
+        )
+        .unwrap();
+        assert!(matcher.aggregate_backend_set().is_registers_only());
+        let ExecutableSymbolEvaluator::Incremental(
+            ExecutableIncrementalEvaluator::Direct { predicate, .. },
+        ) = matcher.symbol_programs()[a.index()]
+            .user()
+            .unwrap()
+            .evaluator()
+        else {
+            panic!("expected direct predicate");
+        };
+        let input = BatchCollection::try_new(vec![batch], schema).unwrap();
+        let mut state = AggregateEngineState::default();
+        let mut engine = AggregateEngine::new(
+            &matcher,
+            matcher.program.base_variant(),
+            &input,
+            &matcher.program.aggregate_hot_tables().columns,
+            &mut state,
+            0,
+            0,
+            0,
+            1,
+        );
+        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
+        let mut replay_reports = 0;
+        let error = engine
+            .evaluate_direct_predicate(
+                &matcher.runtime_vm_layout().initial_registers(),
+                NavigationReadView::Empty,
+                a,
+                predicate,
+                &mut |_| {
+                    replay_reports += 1;
+                    datafusion::common::internal_err!("cancelled at predicate boundary")
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.find_root(),
+                DataFusionError::ArrowError(source, _)
+                    if matches!(source.as_ref(), ArrowError::ArithmeticOverflow(_))
+            ),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("cancelled"), "{error}");
+        assert!(replay_reports > 1);
     }
 
     #[test]
