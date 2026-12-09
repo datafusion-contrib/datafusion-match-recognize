@@ -22,29 +22,12 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 
-/// Shared partition-key schema metadata and its admitted allocation.
-#[derive(Debug)]
-pub(crate) struct PartitionKeySchema {
-    pub(crate) schema: SchemaRef,
-    _memory: MemoryReservation,
-}
-
-impl PartitionKeySchema {
-    pub(crate) fn new(schema: SchemaRef, memory: MemoryReservation) -> Arc<Self> {
-        Arc::new(Self {
-            schema,
-            _memory: memory,
-        })
-    }
-}
-
 /// The partition expressions evaluated once for one accepted input batch.
 /// Its lease includes every shared input buffer reachable from these columns.
 #[derive(Debug)]
 pub(crate) struct PartitionKeyBatch {
     pub(crate) values: RecordBatch,
     pub(crate) grouped: Option<Box<GroupedRanges>>,
-    schema_owner: Option<Arc<PartitionKeySchema>>,
     _memory: MemoryReservation,
     // Replay keys can outlive history and may alias a sliced input column.
     _shared_backing: Option<Arc<MemoryReservation>>,
@@ -53,13 +36,7 @@ pub(crate) struct PartitionKeyBatch {
 impl PartitionKeyBatch {
     #[cfg(test)]
     pub(crate) fn new(values: RecordBatch, memory: MemoryReservation) -> Arc<Self> {
-        Arc::new(Self {
-            values,
-            grouped: None,
-            schema_owner: None,
-            _memory: memory,
-            _shared_backing: None,
-        })
+        Self::admitted(values, memory, None, None)
     }
 
     pub(crate) fn closed_grouped(
@@ -71,28 +48,18 @@ impl PartitionKeyBatch {
             EMPTY_SCHEMA
                 .get_or_init(|| Arc::new(datafusion::arrow::datatypes::Schema::empty())),
         );
-        Arc::new(Self {
-            values: RecordBatch::new_empty(schema),
-            grouped: Some(grouped),
-            schema_owner: None,
-            _memory: memory,
-            _shared_backing: None,
-        })
+        Self::admitted(RecordBatch::new_empty(schema), memory, Some(grouped), None)
     }
 
-    /// Keep the admitted schema alive until the native batch releases it.
-    pub(crate) fn new_with_schema(
+    pub(crate) fn admitted(
         values: RecordBatch,
         memory: MemoryReservation,
-        schema_owner: Arc<PartitionKeySchema>,
         grouped: Option<Box<GroupedRanges>>,
         shared_backing: Option<Arc<MemoryReservation>>,
     ) -> Arc<Self> {
-        debug_assert!(Arc::ptr_eq(&values.schema(), &schema_owner.schema));
         Arc::new(Self {
             values,
             grouped,
-            schema_owner: Some(schema_owner),
             _memory: memory,
             _shared_backing: shared_backing,
         })
@@ -253,13 +220,7 @@ impl OwnedPartitionKey {
             RecordBatch::try_new_with_options(batch.values.schema(), columns, &opts)?;
         memory.try_resize(values.get_array_memory_size())?;
         Ok(Arc::new(Self {
-            batch: Some(Arc::new(PartitionKeyBatch {
-                values,
-                grouped: None,
-                schema_owner: batch.schema_owner.clone(),
-                _memory: memory,
-                _shared_backing: None,
-            })),
+            batch: Some(PartitionKeyBatch::admitted(values, memory, None, None)),
             row: 0,
             compacted_group_start,
         }))
@@ -449,8 +410,7 @@ mod tests {
         let grp = GroupedRanges::admit(vec![r], 0, None, &gm, None)?;
         let gcol: ArrayRef = Arc::new(Int64Array::from(vec![42]));
         let gb = RecordBatch::try_from_iter([("k", gcol)])?;
-        let own = PartitionKeySchema::new(gb.schema(), reg(&pool, "s"));
-        let gkb = PartitionKeyBatch::new_with_schema(gb, gm, own, Some(grp), None);
+        let gkb = PartitionKeyBatch::admitted(gb, gm, Some(grp), None);
         let gk = OwnedPartitionKey::try_new(gkb, 0)?;
         let gc = gk.compact_single_row(&state_m)?;
         assert_eq!((gk.group_start(), gc.group_start()), (Some(0), Some(0)));
