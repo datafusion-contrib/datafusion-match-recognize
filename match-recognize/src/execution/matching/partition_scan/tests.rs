@@ -1213,7 +1213,7 @@ impl PartitionActivationHarness {
             ActiveVariant::from_pruned(variant, self.matcher.program.base_variant());
         let current = self.current_mut();
         current.validate_logical_partition(partition_id).unwrap();
-        current.install_active_variant(active).unwrap();
+        current.install_active_variant(active);
         current
             .publish_collection_binding(head, 0, 2, false)
             .unwrap();
@@ -2715,11 +2715,10 @@ struct OpenKeyFixture {
     keys: Vec<ArrayRef>,
 }
 
-enum OpenKeyStop {
-    Complete(usize),
-    PlanYield,
-    CopyYield(usize),
-    MidValue(usize),
+enum OpenKeyMode {
+    Complete,
+    DropOnYield,
+    ExpectOom,
 }
 
 impl OpenKeyFixture {
@@ -2790,8 +2789,9 @@ impl OpenKeyFixture {
         })
     }
 
-    fn run_line(&mut self, lbl: &str, cap: usize, stop: OpenKeyStop) -> Result<String> {
+    fn run_line(&mut self, lbl: &str, cap: usize, mode: OpenKeyMode) -> Result<String> {
         use crate::config::YieldPolicy;
+        use datafusion::arrow::array::AsArray;
 
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(cap));
         let state = Arc::new(MemoryConsumer::new("open-key").register(&pool));
@@ -2826,75 +2826,60 @@ impl OpenKeyFixture {
             collection: &col,
             origin: 0,
         };
-        let (mut plan_y, mut copy_y, mut mid, mut stopped, mut live_ok) =
-            (0, 0, false, false, false);
-        while bound.advance(ComputeRuntime {
-            pattern_matcher: &mut self.matcher,
-            history_buffer: None,
-            metrics: &self.metrics,
-            pending_output: &mut pending,
-        })? == ComputeStep::Yield
-        {
-            if let Some(p) = bound.partitions.pending_open_key.as_ref() {
-                if p.compaction.is_copying() {
-                    copy_y += 1;
-                    mid |= p.compaction.is_mid_value();
-                } else {
-                    plan_y += 1;
+        let mut yields = 0usize;
+        loop {
+            match bound.advance(ComputeRuntime {
+                pattern_matcher: &mut self.matcher,
+                history_buffer: None,
+                metrics: &self.metrics,
+                pending_output: &mut pending,
+            }) {
+                Ok(ComputeStep::Yield) => {
+                    yields += 1;
+                    if matches!(mode, OpenKeyMode::DropOnYield) {
+                        let live_ok = pool.reserved() > 0;
+                        drop(bound);
+                        drop((col, head, scan, state));
+                        return Ok(format!(
+                            "{lbl} => stopped=true live_ok={live_ok} post_drop={}",
+                            pool.reserved()
+                        ));
+                    }
                 }
-                let hit = match stop {
-                    OpenKeyStop::Complete(_) => false,
-                    OpenKeyStop::PlanYield => {
-                        assert!(!p.compaction.is_copying());
-                        live_ok = pool.reserved() > 0;
-                        true
-                    }
-                    OpenKeyStop::CopyYield(n) if copy_y >= n => {
-                        live_ok = pool.reserved() > 0;
-                        true
-                    }
-                    OpenKeyStop::MidValue(min) if p.compaction.is_mid_value() => {
-                        live_ok = pool.reserved() >= min;
-                        true
-                    }
-                    _ => false,
-                };
-                if hit {
-                    stopped = true;
-                    break;
+                Ok(ComputeStep::Complete) => break,
+                Err(e) => {
+                    assert!(matches!(mode, OpenKeyMode::ExpectOom), "{lbl}: {e}");
+                    let oom = matches!(e, DataFusionError::ResourcesExhausted(_));
+                    drop(bound);
+                    let no_key = scan.open_tail_key()?.is_none();
+                    drop((col, head, scan, state));
+                    return Ok(format!(
+                        "{lbl} => oom={oom} no_key={no_key} post_drop={}",
+                        pool.reserved()
+                    ));
                 }
             }
         }
-        let summary = if stopped {
-            drop(bound);
-            drop((col, head, scan, state));
-            format!(
-                "{lbl} => stopped=true live_ok={live_ok} post_drop={}",
-                pool.reserved()
-            )
-        } else {
-            let OpenKeyStop::Complete(min_copy) = stop else {
-                unreachable!()
-            };
-            assert!(bound.partitions.pending_open_key.is_none());
-            drop(bound);
-            drop((col, head));
-            let key = scan.open_tail_key()?.expect("compacted open key");
-            let eq = self
-                .keys
-                .iter()
-                .enumerate()
-                .all(|(i, e)| key.column(i).as_ref() == e.slice(0, 1).as_ref());
-            let (live, ret) = (pool.reserved() > 0, scan.min_retained_input_row(0)?);
-            drop((key, scan, state));
-            format!(
-                "{lbl} => plan_y>=5={} copy_y>={min_copy}={} mid={mid} eq={eq} live={live} ret={ret:?} post_drop={}",
-                plan_y >= 5,
-                copy_y >= min_copy,
-                pool.reserved()
-            )
-        };
-        Ok(summary)
+        assert!(matches!(mode, OpenKeyMode::Complete));
+        drop(bound);
+        drop((col, head));
+        let key = scan.open_tail_key()?.expect("compacted open key");
+        let eq = self
+            .keys
+            .iter()
+            .enumerate()
+            .all(|(i, e)| key.column(i).as_ref() == e.slice(0, 1).as_ref());
+        let detached = self.keys.iter().enumerate().all(|(i, e)| {
+            key.column(i).as_string_view().data_buffers()[0].as_ptr()
+                != e.as_string_view().data_buffers()[0].as_ptr()
+        });
+        let (live, ret) = (pool.reserved() > 0, scan.min_retained_input_row(0)?);
+        drop((key, scan, state));
+        Ok(format!(
+            "{lbl} => yields>=1={} eq={eq} detached={detached} live={live} ret={ret:?} post_drop={}",
+            yields >= 1,
+            pool.reserved()
+        ))
     }
 }
 
@@ -2902,11 +2887,11 @@ impl OpenKeyFixture {
 fn open_key_compaction_lifecycle_and_decoupled_frontiers() -> Result<()> {
     use crate::core::{AbsoluteRow, PhysicalRowCount};
     use crate::execution::matching::row_loop::continuation::ScanFrontiers;
-    use datafusion::arrow::array::StringViewArray;
+    use datafusion::arrow::array::{Array, StringViewArray};
 
     let mut tr = Vec::new();
 
-    // 1. Wide multi-column Utf8View open key: Plan->Fill yields + mid-plan/mid-copy drops.
+    // 1. Wide multi-column Utf8View open key: yield, detachment, and early drop.
     let wide_cols: Vec<ArrayRef> = (0..COARSE_WORK_BATCH_SIZE * 3 + 3)
         .map(|i| {
             let v = format!("non-inline-open-key-col-{i:06}");
@@ -2914,26 +2899,17 @@ fn open_key_compaction_lifecycle_and_decoupled_frontiers() -> Result<()> {
         })
         .collect();
     let mut w = OpenKeyFixture::new(wide_cols, false)?;
-    tr.push(w.run_line("wide_cols/complete", 4 << 20, OpenKeyStop::Complete(5))?);
-    tr.push(w.run_line("wide_cols/drop_plan", 4 << 20, OpenKeyStop::PlanYield)?);
-    tr.push(w.run_line("wide_cols/drop_copy", 4 << 20, OpenKeyStop::CopyYield(3))?);
+    tr.push(w.run_line("wide_cols/complete", 4 << 20, OpenKeyMode::Complete)?);
+    tr.push(w.run_line("wide_cols/drop_yield", 4 << 20, OpenKeyMode::DropOnYield)?);
 
-    // 2. Wide 2 MiB single-column key: 64 KiB chunked copy + mid-value drop.
+    // 2. Wide 2 MiB single-column key: detachment + tight-pool rejection.
     let big = "W".repeat(2 << 20);
     let view: ArrayRef =
         Arc::new(StringViewArray::from(vec![big.as_str(), big.as_str()]));
+    let oom_cap = view.get_array_memory_size() + (1 << 20);
     let mut fix = OpenKeyFixture::new(vec![view], true)?;
-    let min_y = ((2usize << 20) / (64 * 1024)) - 1;
-    tr.push(fix.run_line(
-        "utf8view_2mib/complete",
-        16 << 20,
-        OpenKeyStop::Complete(min_y),
-    )?);
-    tr.push(fix.run_line(
-        "utf8view_2mib/drop_mid",
-        16 << 20,
-        OpenKeyStop::MidValue(2 << 20),
-    )?);
+    tr.push(fix.run_line("utf8view_2mib/complete", 16 << 20, OpenKeyMode::Complete)?);
+    tr.push(fix.run_line("utf8view_2mib/oom", oom_cap, OpenKeyMode::ExpectOom)?);
 
     // 3. Decoupled ScanFrontiers: initial install clamp, advanced floor, and legacy lookbehind.
     let r = AbsoluteRow::new;
@@ -2960,11 +2936,10 @@ fn open_key_compaction_lifecycle_and_decoupled_frontiers() -> Result<()> {
     assert_eq!(
         tr.join("\n"),
         "\
-wide_cols/complete => plan_y>=5=true copy_y>=5=true mid=false eq=true live=true ret=Some(1) post_drop=0
-wide_cols/drop_plan => stopped=true live_ok=true post_drop=0
-wide_cols/drop_copy => stopped=true live_ok=true post_drop=0
-utf8view_2mib/complete => plan_y>=5=false copy_y>=31=true mid=true eq=true live=true ret=Some(1) post_drop=0
-utf8view_2mib/drop_mid => stopped=true live_ok=true post_drop=0
+wide_cols/complete => yields>=1=true eq=true detached=true live=true ret=Some(1) post_drop=0
+wide_cols/drop_yield => stopped=true live_ok=true post_drop=0
+utf8view_2mib/complete => yields>=1=true eq=true detached=true live=true ret=Some(1) post_drop=0
+utf8view_2mib/oom => oom=true no_key=true post_drop=0
 frontiers/initial_clamp => replay=25 retained=20
 frontiers/decoupled_floor => replay=120 retained=117
 frontiers/no_floor => replay=120 retained=18"

@@ -52,7 +52,6 @@ macro_rules! typed_id {
 typed_id!(MatchProgramId, u64);
 typed_id!(ExecutionPartitionId, usize);
 typed_id!(MatchPartitionId, usize, get);
-typed_id!(ActiveProgramGeneration, u64, get);
 typed_id!(CollectionHeadGeneration, u64, get);
 
 static NEXT_MATCH_PROGRAM_ID: AtomicU64 = AtomicU64::new(1);

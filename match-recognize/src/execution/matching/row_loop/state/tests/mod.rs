@@ -96,13 +96,11 @@ fn activate_test_program(
     context: &mut ScanContext,
     matcher: &crate::execution::matching::PatternMatcher,
 ) {
-    context
-        .install_active_variant(
-            crate::execution::matching::row_loop::continuation::ActiveVariant::base(
-                matcher.program.base_variant(),
-            ),
-        )
-        .expect("test active variant generation should allocate");
+    context.install_active_variant(
+        crate::execution::matching::row_loop::continuation::ActiveVariant::base(
+            matcher.program.base_variant(),
+        ),
+    );
 }
 
 fn activate_compact_test_program(

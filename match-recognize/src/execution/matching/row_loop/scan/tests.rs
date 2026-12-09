@@ -814,8 +814,7 @@ fn activate_test_program(
         crate::execution::matching::row_loop::continuation::ActiveVariant::base(
             matcher.program.base_variant(),
         ),
-    )
-    .expect("test active variant generation should allocate");
+    );
 }
 
 fn initialized_scan_context(

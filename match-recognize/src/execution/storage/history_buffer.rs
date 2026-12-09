@@ -29,42 +29,12 @@ use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 
 use crate::execution::common::compaction::{
-    FlatCompactionJob, flat_batch_memory_bytes, i32_offset_value_len, is_i32_offset_type,
-    plan_storage_bytes,
+    compact_column, estimate_column_bytes, supports_flat_compaction,
 };
-use crate::execution::common::memory::reserved_vec;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::matching::{
     PartitionKeyBatch, PartitionKeyRows, key_memory_overflow,
 };
-use crate::execution::storage::collection::projected_schema_bytes;
-
-fn push_reserved<T>(
-    vec: &mut Vec<T>,
-    value: T,
-    memory: &MemoryReservation,
-) -> Result<usize> {
-    let cap = vec.capacity();
-    let mut grown = 0;
-    if vec.len() == cap {
-        let new_cap = if cap == 0 {
-            4
-        } else {
-            cap.checked_mul(2).ok_or_else(key_memory_overflow)?
-        };
-        let delta = (new_cap - cap)
-            .checked_mul(size_of::<T>())
-            .ok_or_else(key_memory_overflow)?;
-        memory.try_grow(delta)?;
-        if vec.try_reserve_exact(new_cap - cap).is_err() {
-            memory.shrink(delta);
-            return Err(key_memory_overflow());
-        }
-        grown = delta;
-    }
-    vec.push(value);
-    Ok(grown)
-}
 
 /// Distinguishes a live history batch from a detached pinned-rows batch so
 /// `group_bounds`/`key_rows`/`partition_end` never misindex `batches`.
@@ -75,81 +45,36 @@ pub(crate) enum HistoryBatchRef {
 }
 
 struct PinnedRows {
-    batches: Vec<RecordBatch>,
-    batch_ends: Box<[usize]>,
+    batch: Option<RecordBatch>,
     columns: Box<[usize]>,
     row_ids: Box<[usize]>,
     // Declared last so arrays and slices drop before releasing the lease.
     memory: MemoryReservation,
 }
 
-struct PinnedSplitState {
-    i32_cols: Vec<usize>,
-    chunk_bytes: Vec<usize>,
-    row: usize,
-    col: usize,
-    chunk_start: usize,
-}
-
-/// Resumable 3-stage preparation state for syncing detached pinned rows.
+/// Resumable preparation state for syncing detached pinned rows.
 ///
-/// Splits pinned rows across multiple representable Arrow batches whenever
-/// adding another row would exceed signed 32-bit offsets on any `Utf8` or
-/// `Binary` column, then drives [`FlatCompactionJob`] (`Plan -> Pre-admit ->
-/// Chunked Fill`) in bounded cooperative chunks while old pins remain charged.
+/// Estimates and pre-admits compacted output bytes on a private reservation
+/// while existing pins remain intact, then compacts columns via Arrow
+/// `take`/`interleave` + byte-view `gc()` in bounded cooperative chunks.
 pub(crate) struct PinnedRowsPrep {
     rows: Box<[usize]>,
     cols: Box<[usize]>,
-    schema: SchemaRef,
-    handles: usize,
-    meta: usize,
-    setup_bytes: usize,
-    completed_bytes: usize,
-    max_i32_offset: usize,
-    #[cfg(test)]
-    max_view_block: Option<usize>,
     sources: Vec<HistoryBatchRef>,
     indices: Vec<(usize, usize)>,
-    split: Option<PinnedSplitState>,
-    chunk_ranges: Vec<Range<usize>>,
-    chunk_idx: usize,
-    completed_batches: Vec<RecordBatch>,
-    job: Option<FlatCompactionJob>,
-    // Declared last so partial output builders, completed batches, and vectors
-    // drop before releasing the lease on error or cancellation.
+    estimated_bytes: usize,
+    next_estimate_col: usize,
+    admitted: bool,
+    compacted_cols: Vec<ArrayRef>,
+    // Declared last so compacted arrays drop before releasing the lease on
+    // error or cancellation.
     new_memory: MemoryReservation,
 }
 
+#[cfg(test)]
 impl PinnedRowsPrep {
-    fn new_job(&self) -> FlatCompactionJob {
-        let job = FlatCompactionJob::new(self.cols.len());
-        #[cfg(test)]
-        if let Some(limit) = self.max_view_block {
-            return job.with_max_view_block_bytes(limit);
-        }
-        job
-    }
-
-    fn push_chunk_range(&mut self, range: Range<usize>) -> Result<()> {
-        let grown = push_reserved(&mut self.chunk_ranges, range, &self.new_memory)?;
-        self.setup_bytes = self
-            .setup_bytes
-            .checked_add(grown)
-            .ok_or_else(key_memory_overflow)?;
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_copying(&self) -> bool {
-        self.job.as_ref().is_some_and(FlatCompactionJob::is_filling)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_max_view_block_bytes(&mut self, limit: usize) {
-        self.max_view_block = Some(limit);
-        if let Some(job) = self.job.take() {
-            self.job = Some(job.with_max_view_block_bytes(limit));
-        }
+    pub(crate) fn is_admitted(&self) -> bool {
+        self.admitted
     }
 }
 
@@ -164,8 +89,6 @@ pub struct SharedHistoryBuffer {
     pinned: PinnedRows,
     /// Total rows appended since stream start. This never decreases.
     total_rows_appended: usize,
-    #[cfg(test)]
-    max_pinned_i32_offset_bytes: usize,
     /// Accounts retained slot capacity and serves as the consumer template for
     /// per-batch reservations.
     reservation: MemoryReservation,
@@ -188,8 +111,7 @@ impl SharedHistoryBuffer {
     /// Create a new shared history buffer.
     pub fn new(schema: SchemaRef, reservation: MemoryReservation) -> Self {
         let pinned = PinnedRows {
-            batches: Vec::new(),
-            batch_ends: Box::default(),
+            batch: None,
             columns: Box::default(),
             row_ids: Box::default(),
             memory: reservation.new_empty(),
@@ -199,26 +121,8 @@ impl SharedHistoryBuffer {
             batches: VecDeque::new(),
             pinned,
             total_rows_appended: 0,
-            #[cfg(test)]
-            max_pinned_i32_offset_bytes: i32::MAX as usize,
             reservation,
         }
-    }
-
-    fn max_pinned_i32_offset_bytes(&self) -> usize {
-        #[cfg(test)]
-        {
-            self.max_pinned_i32_offset_bytes
-        }
-        #[cfg(not(test))]
-        {
-            i32::MAX as usize
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_max_pinned_i32_offset_bytes(&mut self, limit: usize) {
-        self.max_pinned_i32_offset_bytes = limit;
     }
 
     /// Append an accepted batch after reserving its Arrow array memory.
@@ -450,12 +354,7 @@ impl SharedHistoryBuffer {
         if row < self.head_index()
             && let Ok(pos) = self.pinned.row_ids.binary_search(&row)
         {
-            if self.pinned.batches.len() == 1 {
-                return Ok((HistoryBatchRef::Pinned(0), pos));
-            }
-            let bi = self.pinned.batch_ends.partition_point(|&end| end <= pos);
-            let start = bi.checked_sub(1).map_or(0, |p| self.pinned.batch_ends[p]);
-            return Ok((HistoryBatchRef::Pinned(bi), pos - start));
+            return Ok((HistoryBatchRef::Pinned(0), pos));
         }
         self.locate(row).map(|(i, l)| (HistoryBatchRef::Live(i), l))
     }
@@ -467,13 +366,14 @@ impl SharedHistoryBuffer {
     ) -> Result<&ArrayRef> {
         let arr = match batch {
             HistoryBatchRef::Live(i) => self.batches[i].batch.columns().get(col),
-            HistoryBatchRef::Pinned(bi) => self.pinned.batches.get(bi).and_then(|b| {
+            HistoryBatchRef::Pinned(0) => self.pinned.batch.as_ref().and_then(|b| {
                 self.pinned
                     .columns
                     .binary_search(&col)
                     .ok()
                     .map(|p| b.column(p))
             }),
+            HistoryBatchRef::Pinned(_) => None,
         };
         arr.ok_or_else(|| DataFusionError::Internal(format!("missing column {col}")))
     }
@@ -499,8 +399,7 @@ impl SharedHistoryBuffer {
         debug_assert!(cols.windows(2).all(|w| w[0] < w[1]));
         if rows.is_empty() || cols.is_empty() {
             if !self.pinned.row_ids.is_empty() {
-                self.pinned.batches = Vec::new();
-                self.pinned.batch_ends = Box::default();
+                self.pinned.batch = None;
                 self.pinned.columns = Box::default();
                 self.pinned.row_ids = Box::default();
                 self.pinned.memory.free();
@@ -510,251 +409,98 @@ impl SharedHistoryBuffer {
         if self.pinned.row_ids.as_ref() == rows && self.pinned.columns.as_ref() == cols {
             return Ok(None);
         }
-        let new_memory = self.reservation.new_empty();
-        let mut i32_col_count = 0usize;
         for &c in cols {
-            if c >= self.schema.fields().len() {
+            let Some(field) = self.schema.fields().get(c) else {
                 return internal_err!(
                     "MATCH_RECOGNIZE pinned column {c} out of bounds ({})",
                     self.schema.fields().len()
                 );
-            }
-            if rows.len() > 1 && is_i32_offset_type(self.schema.field(c).data_type()) {
-                i32_col_count += 1;
+            };
+            if !supports_flat_compaction(field.data_type()) {
+                return internal_err!(
+                    "unsupported flat compaction type: {}",
+                    field.data_type()
+                );
             }
         }
-        // Admit projected schema, row/column index storage, split workspace, and
-        // Stage 1 planning storage before allocating, while previous pins remain
-        // charged in `self.pinned.memory`.
-        let schema_bytes = projected_schema_bytes(self.schema.as_ref(), cols.len())?;
-        let mut meta = schema_bytes
-            .checked_add(
-                rows.len()
-                    .checked_add(cols.len())
-                    .and_then(|n| n.checked_mul(size_of::<usize>()))
-                    .ok_or_else(key_memory_overflow)?,
-            )
-            .ok_or_else(key_memory_overflow)?;
-        let planning_bytes = plan_storage_bytes(cols.len())?;
-        let split_bytes = i32_col_count
-            .checked_mul(2 * size_of::<usize>())
-            .ok_or_else(key_memory_overflow)?;
-        let single_batch_meta = if i32_col_count == 0 {
-            size_of::<RecordBatch>()
-                .checked_add(size_of::<usize>())
-                .ok_or_else(key_memory_overflow)?
-        } else {
-            0
-        };
-        let single_range_bytes = if i32_col_count == 0 {
-            size_of::<Range<usize>>()
-        } else {
-            0
-        };
-        let upfront = meta
-            .checked_add(planning_bytes)
-            .and_then(|b| b.checked_add(split_bytes))
-            .and_then(|b| b.checked_add(single_batch_meta))
-            .and_then(|b| b.checked_add(single_range_bytes))
-            .ok_or_else(key_memory_overflow)?;
-        new_memory.try_grow(upfront)?;
-        meta = meta
-            .checked_add(single_batch_meta)
-            .ok_or_else(key_memory_overflow)?;
-
         let mut sources = Vec::new();
-        let mut indices = reserved_vec(rows.len(), &new_memory, "pinned indices")?;
+        let mut indices = Vec::with_capacity(rows.len());
         for &row in rows {
             let (src, local) = self.locate_any(row)?;
             if sources.last() != Some(&src) {
                 debug_assert!(!sources.contains(&src));
-                push_reserved(&mut sources, src, &new_memory)?;
+                sources.push(src);
             }
             indices.push((sources.len() - 1, local));
         }
-        let schema = Arc::new(self.schema.project(cols)?);
-        let handles = cols
-            .len()
-            .checked_mul(size_of::<ArrayRef>())
-            .ok_or_else(key_memory_overflow)?;
-        let (split, chunk_ranges, completed_batches, job) = if i32_col_count > 0 {
-            let mut i32_cols = Vec::with_capacity(i32_col_count);
-            for (ci, &c) in cols.iter().enumerate() {
-                if is_i32_offset_type(self.schema.field(c).data_type()) {
-                    i32_cols.push(ci);
-                }
-            }
-            let chunk_bytes = vec![0usize; i32_col_count];
-            (
-                Some(PinnedSplitState {
-                    i32_cols,
-                    chunk_bytes,
-                    row: 0,
-                    col: 0,
-                    chunk_start: 0,
-                }),
-                Vec::new(),
-                Vec::new(),
-                None,
-            )
-        } else {
-            (
-                None,
-                std::iter::once(0..rows.len()).collect(),
-                Vec::with_capacity(1),
-                Some(FlatCompactionJob::new(cols.len())),
-            )
-        };
-        let setup_bytes = new_memory.size();
         Ok(Some(PinnedRowsPrep {
             rows: rows.into(),
             cols: cols.into(),
-            schema,
-            handles,
-            meta,
-            setup_bytes,
-            completed_bytes: 0,
-            max_i32_offset: self.max_pinned_i32_offset_bytes(),
-            #[cfg(test)]
-            max_view_block: None,
             sources,
             indices,
-            split,
-            chunk_ranges,
-            chunk_idx: 0,
-            completed_batches,
-            job,
-            new_memory,
+            estimated_bytes: 0,
+            next_estimate_col: 0,
+            admitted: false,
+            compacted_cols: Vec::new(),
+            new_memory: self.reservation.new_empty(),
         }))
     }
 
     /// Advance pinned-row compaction by at most one cooperative chunk across
-    /// `i32`-offset chunk splitting (when needed), Stage 1 (`Plan`), Stage 2
-    /// (`Pre-admit` while old pins remain charged), and Stage 3 (`Chunked Fill`).
+    /// estimation/pre-admission (while old pins remain charged) and per-column
+    /// compaction via Arrow `take`/`interleave` + byte-view `gc()`.
     pub(crate) fn advance_sync_pinned_chunk(
         &self,
         prep: &mut PinnedRowsPrep,
         work: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<bool> {
-        if let Some(mut split) = prep.split.take() {
-            let mut units = 0usize;
-            let mut cached = None::<(usize, usize, ArrayRef)>;
-            let split_res: Result<()> = (|| {
-                while units < COARSE_WORK_BATCH_SIZE && split.row < prep.indices.len() {
-                    let (src_idx, local_row) = prep.indices[split.row];
-                    let col_idx = split.i32_cols[split.col];
-                    if cached
-                        .as_ref()
-                        .is_none_or(|(c, s, _)| *c != col_idx || *s != src_idx)
-                    {
-                        let arr = self
-                            .column_any(prep.sources[src_idx], prep.cols[col_idx])?
-                            .clone();
-                        cached = Some((col_idx, src_idx, arr));
-                    }
-                    let arr = cached.as_ref().unwrap().2.as_ref();
-                    if local_row >= arr.len() {
-                        return internal_err!("pinned row out of bounds");
-                    }
-                    let dt = prep.schema.field(col_idx).data_type();
-                    let len = i32_offset_value_len(arr, dt, local_row);
-                    if len > prep.max_i32_offset {
-                        return Err(DataFusionError::ResourcesExhausted(
-                            "MATCH_RECOGNIZE compacted size overflow".into(),
-                        ));
-                    }
-                    units += 1;
-                    if split.row > split.chunk_start
-                        && split.chunk_bytes[split.col].saturating_add(len)
-                            > prep.max_i32_offset
-                    {
-                        prep.push_chunk_range(split.chunk_start..split.row)?;
-                        split.chunk_start = split.row;
-                        split.chunk_bytes.fill(0);
-                        split.col = 0;
-                        continue;
-                    }
-                    split.chunk_bytes[split.col] += len;
-                    split.col += 1;
-                    if split.col == split.i32_cols.len() {
-                        split.col = 0;
-                        split.row += 1;
-                    }
+        let row_work = prep.indices.len().max(1);
+        let mut units = 0usize;
+        let mut src_arrays = Vec::with_capacity(prep.sources.len());
+        if !prep.admitted {
+            while prep.next_estimate_col < prep.cols.len()
+                && (units == 0 || units + row_work <= COARSE_WORK_BATCH_SIZE)
+            {
+                let col = prep.cols[prep.next_estimate_col];
+                src_arrays.clear();
+                for &src in &prep.sources {
+                    src_arrays.push(self.column_any(src, col)?.as_ref());
                 }
-                Ok(())
-            })();
-            split_res?;
-            if split.row >= prep.indices.len() {
-                prep.push_chunk_range(split.chunk_start..prep.indices.len())?;
-                let k = prep.chunk_ranges.len();
-                let batch_meta = k
-                    .checked_mul(size_of::<RecordBatch>() + size_of::<usize>())
+                let col_bytes = estimate_column_bytes(&src_arrays, &prep.indices)?;
+                prep.estimated_bytes = prep
+                    .estimated_bytes
+                    .checked_add(col_bytes)
                     .ok_or_else(key_memory_overflow)?;
-                prep.new_memory.try_grow(batch_meta)?;
-                if prep.completed_batches.try_reserve_exact(k).is_err() {
-                    prep.new_memory.shrink(batch_meta);
-                    return Err(key_memory_overflow());
-                }
-                prep.meta = prep
-                    .meta
-                    .checked_add(batch_meta)
-                    .ok_or_else(key_memory_overflow)?;
-                prep.setup_bytes = prep
-                    .setup_bytes
-                    .checked_add(batch_meta)
-                    .ok_or_else(key_memory_overflow)?;
-                prep.job = Some(prep.new_job());
-            } else {
-                prep.split = Some(split);
+                prep.next_estimate_col += 1;
+                units += row_work;
+            }
+            if prep.next_estimate_col == prep.cols.len() {
+                prep.new_memory.try_grow(prep.estimated_bytes)?;
+                prep.admitted = true;
+                prep.compacted_cols = Vec::with_capacity(prep.cols.len());
             }
             work(units.max(1))?;
             return Ok(false);
         }
 
-        let range = prep.chunk_ranges[prep.chunk_idx].clone();
-        let mut get_col = |col_idx: usize, src_idx: usize| {
-            self.column_any(prep.sources[src_idx], prep.cols[col_idx])
-                .cloned()
-        };
-        let done = prep
-            .job
-            .as_mut()
-            .expect("active compaction job")
-            .advance_chunk(
-                &prep.indices[range],
-                &mut get_col,
-                &prep.new_memory,
-                prep.handles,
-                work,
-            )?;
-        if !done {
-            return Ok(false);
+        while prep.compacted_cols.len() < prep.cols.len()
+            && (units == 0 || units + row_work <= COARSE_WORK_BATCH_SIZE)
+        {
+            let col = prep.cols[prep.compacted_cols.len()];
+            src_arrays.clear();
+            for &src in &prep.sources {
+                src_arrays.push(self.column_any(src, col)?.as_ref());
+            }
+            prep.compacted_cols
+                .push(compact_column(&src_arrays, &prep.indices)?);
+            units += row_work;
         }
-        let arrays = prep.job.take().expect("finished compaction job").finish()?;
-        let batch = RecordBatch::try_new(Arc::clone(&prep.schema), arrays)?;
-        let batch_bytes = flat_batch_memory_bytes(&batch)?
-            .checked_add(prep.handles)
-            .ok_or_else(key_memory_overflow)?;
-        prep.completed_bytes = prep
-            .completed_bytes
-            .checked_add(batch_bytes)
-            .ok_or_else(key_memory_overflow)?;
-        prep.completed_batches.push(batch);
-        prep.chunk_idx += 1;
-        if prep.chunk_idx < prep.chunk_ranges.len() {
-            let keep = prep
-                .setup_bytes
-                .checked_add(prep.completed_bytes)
-                .ok_or_else(key_memory_overflow)?;
-            prep.new_memory.try_resize(keep)?;
-            prep.job = Some(prep.new_job());
-            return Ok(false);
-        }
-        Ok(true)
+        work(units.max(1))?;
+        Ok(prep.compacted_cols.len() == prep.cols.len())
     }
 
-    /// Reconcile reservation to actual retained bytes across all filled pinned
-    /// batches and swap atomically so OOM or cancellation leaves existing pins
+    /// Reconcile reservation to actual retained bytes of the compacted pinned
+    /// batch and swap atomically so OOM or cancellation leaves existing pins
     /// intact.
     pub(crate) fn finish_sync_pinned_rows(&mut self, prep: PinnedRowsPrep) -> Result<()> {
         // Bind `new_memory` first so locals drop before releasing the lease on error.
@@ -762,25 +508,16 @@ impl SharedHistoryBuffer {
             new_memory,
             rows,
             cols,
-            meta,
-            completed_bytes,
-            chunk_ranges,
-            completed_batches,
-            schema,
+            compacted_cols,
             sources,
             indices,
-            split,
-            job,
             ..
         } = prep;
-        let batch_ends: Box<[usize]> = chunk_ranges.iter().map(|r| r.end).collect();
-        drop((schema, sources, indices, split, chunk_ranges, job));
-        let actual_total = completed_bytes
-            .checked_add(meta)
-            .ok_or_else(key_memory_overflow)?;
-        new_memory.try_resize(actual_total)?;
-        self.pinned.batches = completed_batches;
-        self.pinned.batch_ends = batch_ends;
+        drop((sources, indices));
+        let schema = Arc::new(self.schema.project(&cols)?);
+        let batch = RecordBatch::try_new(schema, compacted_cols)?;
+        new_memory.try_resize(batch.get_array_memory_size())?;
+        self.pinned.batch = Some(batch);
         self.pinned.columns = cols;
         self.pinned.row_ids = rows;
         self.pinned.memory = new_memory;
@@ -1337,16 +1074,16 @@ mod tests {
         h.append(make_batch(&schema, 4..8))?;
         h.sync_pinned_rows(&[1], &[0])?;
         h.prune(4);
-        let ptr = Arc::as_ptr(h.pinned.batches[0].column(0));
+        let ptr = Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0));
         let before = pool.reserved();
         assert!(before > 0 && h.contains_row(1) && !h.contains_row(2));
         h.sync_pinned_rows(&[1], &[0])?;
-        assert_eq!(Arc::as_ptr(h.pinned.batches[0].column(0)), ptr);
+        assert_eq!(Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0)), ptr);
         let fill = MemoryConsumer::new("fill").register(&pool);
         fill.try_grow(8192 - before)?;
         assert!(h.sync_pinned_rows(&[1, 5], &[0]).is_err());
         assert_eq!(h.pinned.row_ids.as_ref(), &[1]);
-        assert_eq!(Arc::as_ptr(h.pinned.batches[0].column(0)), ptr);
+        assert_eq!(Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0)), ptr);
         assert_eq!(h.batches.len(), 1);
         drop(fill);
         h.sync_pinned_rows(&[], &[])?;
@@ -1356,163 +1093,118 @@ mod tests {
     }
 
     #[test]
-    fn sync_pinned_rows_multi_block_extra_blocks_pre_admit_and_preserve_old_pins()
-    -> Result<()> {
-        use datafusion::arrow::array::{BinaryViewArray, make_view};
-        use datafusion::arrow::buffer::{Buffer, ScalarBuffer};
+    fn sync_pinned_rows_multi_source_interleave_detachment_and_oom_rollback() -> Result<()>
+    {
+        use datafusion::arrow::array::{
+            Array, AsArray, BinaryArray, BinaryViewBuilder, StringArray,
+        };
 
-        let n_rows = 16_384usize;
-        let payload = [0x5Bu8; 40];
-        let view = make_view(&payload, 0, 0);
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "bv",
-            DataType::BinaryView,
-            false,
-        )]));
-        let bv: ArrayRef = Arc::new(BinaryViewArray::try_new(
-            ScalarBuffer::from(vec![view; n_rows]),
-            vec![Buffer::from(payload.as_slice())],
-            None,
-        )?);
-        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![bv])?;
-        let batch_mem = batch.get_array_memory_size();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("b", DataType::Binary, true),
+            Field::new("bv", DataType::BinaryView, true),
+            Field::new("id", DataType::Int32, false),
+        ]));
+        type Row<'a> = (Option<&'a str>, Option<&'a [u8]>, Option<&'a [u8]>, i32);
+        let pad = vec![0xABu8; 256 * 1024];
+        let mk_batch = |rows: &[Row<'_>]| -> Result<RecordBatch> {
+            let s: ArrayRef = Arc::new(StringArray::from(
+                rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+            ));
+            let b: ArrayRef = Arc::new(BinaryArray::from_opt_vec(
+                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+            ));
+            let mut bv = BinaryViewBuilder::new();
+            for r in rows {
+                bv.append_option(r.2);
+            }
+            bv.append_value(&pad);
+            let bv: ArrayRef = Arc::new(bv.finish().slice(0, rows.len()));
+            let id: ArrayRef =
+                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.3)));
+            Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![s, b, bv, id],
+            )?)
+        };
 
-        // Tight pool holds the live batch + 1 existing pin + setup indices/row-ids
-        // + ~48 KiB headroom, denying multi-block `extra_blocks` growth during Stage 1
-        // planning before overshooting while leaving the previous pin intact.
-        let limit = batch_mem
-            + n_rows * (size_of::<(usize, usize)>() + size_of::<usize>())
-            + 48 * 1024;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
         let mut h = SharedHistoryBuffer::new(
             Arc::clone(&schema),
-            MemoryConsumer::new("pinned-multi-block").register(&pool),
+            MemoryConsumer::new("pinned-multi-source").register(&pool),
         );
-        h.append(batch)?;
-        h.sync_pinned_rows(&[0], &[0])?;
-        let old_ptr = Arc::as_ptr(h.pinned.batches[0].column(0));
+        let b0 = mk_batch(&[
+            (
+                Some("row0-utf8"),
+                Some(b"row0-bin".as_slice()),
+                Some(b"non-inline-bv-payload-row0!!".as_slice()),
+                0,
+            ),
+            (None, None, None, 1),
+        ])?;
+        let src_bv_ptr = b0.column(2).as_binary_view().data_buffers()[0].as_ptr();
+        h.append(b0)?;
+        h.append(mk_batch(&[(
+            Some("row2-utf8"),
+            Some(b"row2-bin".as_slice()),
+            Some(b"non-inline-bv-payload-row2!!".as_slice()),
+            2,
+        )])?)?;
 
-        let rows: Vec<usize> = (0..n_rows).collect();
-        let mut prep = h
-            .begin_sync_pinned_rows(&rows, &[0])?
-            .expect("expected pinned prep");
-        prep.set_max_view_block_bytes(64);
-        let err = loop {
-            match h.advance_sync_pinned_chunk(&mut prep, &mut |_| Ok(())) {
-                Ok(true) => panic!("expected tight pool denial on extra_blocks growth"),
-                Ok(false) => assert!(pool.reserved() <= limit && !prep.is_copying()),
-                Err(e) => break e,
-            }
-        };
-        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
-        assert!(
-            !prep.is_copying(),
-            "denial must occur in Stage 1 extra_blocks growth"
+        // Initial pin detaches BinaryView from the 256 KiB source batch.
+        h.sync_pinned_rows(&[0, 1], &[0, 1, 2, 3])?;
+        h.prune(2);
+        let pinned_col2 = h.pinned.batch.as_ref().unwrap().column(2);
+        assert_ne!(
+            pinned_col2.as_binary_view().data_buffers()[0].as_ptr(),
+            src_bv_ptr
         );
-        drop(prep);
-        assert_eq!(h.pinned.row_ids.as_ref(), &[0]);
-        assert_eq!(Arc::as_ptr(h.pinned.batches[0].column(0)), old_ptr);
+        assert!(h.pinned.memory.size() < 4096);
+
+        // Tight-pool OOM during re-pinning preserves the existing pin atomically.
+        let old_ptr0 = Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0));
+        let reserved_before = pool.reserved();
+        let blocker = MemoryConsumer::new("oom-block").register(&pool);
+        blocker.try_grow((2 << 20) - reserved_before)?;
+        assert!(matches!(
+            h.sync_pinned_rows(&[0, 1, 2], &[0, 1, 2, 3]),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(h.pinned.row_ids.as_ref(), &[0, 1]);
+        assert_eq!(
+            Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0)),
+            old_ptr0
+        );
+        drop(blocker);
+
+        // Re-pin from Pinned(0) + Live(0) via interleave, preserving NULLs.
+        h.sync_pinned_rows(&[0, 1, 2], &[0, 1, 2, 3])?;
+        h.prune(3);
+        assert_eq!(h.locate_any(0)?, (HistoryBatchRef::Pinned(0), 0));
+        assert_eq!(h.locate_any(1)?, (HistoryBatchRef::Pinned(0), 1));
+        assert_eq!(h.locate_any(2)?, (HistoryBatchRef::Pinned(0), 2));
+        let col0 = h
+            .column_any(HistoryBatchRef::Pinned(0), 0)?
+            .as_string::<i32>();
+        let col1 = h
+            .column_any(HistoryBatchRef::Pinned(0), 1)?
+            .as_binary::<i32>();
+        let col2 = h
+            .column_any(HistoryBatchRef::Pinned(0), 2)?
+            .as_binary_view();
+        assert_eq!(col0.value(0), "row0-utf8");
+        assert!(col0.is_null(1));
+        assert_eq!(col0.value(2), "row2-utf8");
+        assert_eq!(col1.value(0), b"row0-bin".as_slice());
+        assert!(col1.is_null(1));
+        assert_eq!(col1.value(2), b"row2-bin".as_slice());
+        assert_eq!(col2.value(0), b"non-inline-bv-payload-row0!!".as_slice());
+        assert!(col2.is_null(1));
+        assert_eq!(col2.value(2), b"non-inline-bv-payload-row2!!".as_slice());
+        assert!(pool.reserved() < 4096);
+
         h.sync_pinned_rows(&[], &[])?;
-        h.prune(n_rows);
         assert_eq!(pool.reserved(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn sync_pinned_rows_splits_across_batches_at_i32_offset_boundary() -> Result<()> {
-        use datafusion::arrow::array::{AsArray, BinaryArray, StringArray};
-
-        for is_binary in [false, true] {
-            let dt = if is_binary {
-                DataType::Binary
-            } else {
-                DataType::Utf8
-            };
-            let schema = Arc::new(Schema::new(vec![
-                Field::new("s", dt.clone(), true),
-                Field::new("id", DataType::Int32, false),
-            ]));
-            let mk_row = |val: Option<&[u8]>, id: i32| -> Result<RecordBatch> {
-                let col: ArrayRef = if is_binary {
-                    Arc::new(BinaryArray::from_opt_vec(vec![val]))
-                } else {
-                    let s = val.map(|b| std::str::from_utf8(b).unwrap());
-                    Arc::new(StringArray::from(vec![s]))
-                };
-                Ok(RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![col, Arc::new(Int32Array::from(vec![id]))],
-                )?)
-            };
-            let read_bytes =
-                |h: &SharedHistoryBuffer, row: usize| -> Result<Option<Vec<u8>>> {
-                    let (bref, local) = h.locate_any(row)?;
-                    let col = h.column_any(bref, 0)?;
-                    if col.is_null(local) {
-                        return Ok(None);
-                    }
-                    Ok(Some(if is_binary {
-                        col.as_binary::<i32>().value(local).to_vec()
-                    } else {
-                        col.as_string::<i32>().value(local).as_bytes().to_vec()
-                    }))
-                };
-
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-            let mut h = SharedHistoryBuffer::new(
-                Arc::clone(&schema),
-                MemoryConsumer::new("pinned-split").register(&pool),
-            );
-            h.set_max_pinned_i32_offset_bytes(16);
-
-            // 1. Exact fit at boundary (8 + 8 = 16) stays in a single pinned batch.
-            h.append(mk_row(Some(b"aaaaaaaa"), 0)?)?;
-            h.append(mk_row(Some(b"bbbbbbbb"), 1)?)?;
-            h.sync_pinned_rows(&[0, 1], &[0, 1])?;
-            h.prune(2);
-            assert_eq!(h.pinned.batches.len(), 1);
-            assert_eq!(h.locate_any(0)?, (HistoryBatchRef::Pinned(0), 0));
-            assert_eq!(h.locate_any(1)?, (HistoryBatchRef::Pinned(0), 1));
-            assert_eq!(read_bytes(&h, 0)?.as_deref(), Some(&b"aaaaaaaa"[..]));
-            assert_eq!(read_bytes(&h, 1)?.as_deref(), Some(&b"bbbbbbbb"[..]));
-
-            // 2. Boundary + 1 (9 + 8 = 17 > 16) splits into 2 pinned batches, plus
-            //    a NULL row stays coalesced cleanly and re-pinning from split pins works.
-            h.sync_pinned_rows(&[], &[])?;
-            h.append(mk_row(Some(b"123456789"), 2)?)?;
-            h.append(mk_row(Some(b"abcdefgh"), 3)?)?;
-            h.append(mk_row(None, 4)?)?;
-            h.append(mk_row(Some(b"zzzzzzzzz"), 5)?)?;
-            h.sync_pinned_rows(&[2, 3, 4], &[0, 1])?;
-            h.prune(5);
-            assert_eq!(h.pinned.batches.len(), 2);
-            assert_eq!(h.locate_any(2)?, (HistoryBatchRef::Pinned(0), 0));
-            assert_eq!(h.locate_any(3)?, (HistoryBatchRef::Pinned(1), 0));
-            assert_eq!(h.locate_any(4)?, (HistoryBatchRef::Pinned(1), 1));
-            assert_eq!(read_bytes(&h, 2)?.as_deref(), Some(&b"123456789"[..]));
-            assert_eq!(read_bytes(&h, 3)?.as_deref(), Some(&b"abcdefgh"[..]));
-            assert_eq!(read_bytes(&h, 4)?, None);
-
-            // Re-pin from already-split Pinned(0) + Pinned(1) + Live(0) into 3 batches.
-            let old_ptr0 = Arc::as_ptr(h.pinned.batches[0].column(0));
-            let reserved_before = pool.reserved();
-            let blocker = MemoryConsumer::new("oom-block").register(&pool);
-            blocker.try_grow((1 << 20) - reserved_before)?;
-            assert!(h.sync_pinned_rows(&[2, 3, 5], &[0, 1]).is_err());
-            assert_eq!(h.pinned.batches.len(), 2);
-            assert_eq!(Arc::as_ptr(h.pinned.batches[0].column(0)), old_ptr0);
-            drop(blocker);
-
-            h.sync_pinned_rows(&[2, 3, 5], &[0, 1])?;
-            h.prune(6);
-            assert_eq!(h.pinned.batches.len(), 3);
-            assert_eq!(read_bytes(&h, 2)?.as_deref(), Some(&b"123456789"[..]));
-            assert_eq!(read_bytes(&h, 3)?.as_deref(), Some(&b"abcdefgh"[..]));
-            assert_eq!(read_bytes(&h, 5)?.as_deref(), Some(&b"zzzzzzzzz"[..]));
-
-            h.sync_pinned_rows(&[], &[])?;
-            assert_eq!(pool.reserved(), 0);
-        }
         Ok(())
     }
 }
