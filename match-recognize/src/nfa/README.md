@@ -25,7 +25,7 @@ validates the graph and makes it read-only before returning it to callers.
 | --- | --- |
 | Understand the ordered NFA and its compilation rules | [Pattern compilation](../../../docs/planning/patterns.md) |
 | Check accepted SQL row-pattern syntax | [SQL reference](../../../docs/sql/reference.md#row-patterns) |
-| Understand where NFA compilation occurs in query planning | [Query Lifecycle](../../../docs/planning/README.md#require-evidence-for-an-optimization) |
+| Understand where NFA compilation occurs in query planning | [Query Lifecycle](../../../docs/query_lifecycle.md#build-an-executable-matcher) |
 | Follow mutable candidates after compilation | [Row Loop](../../../docs/runtime/matching.md) |
 
 Module API contracts are in the Rustdoc rooted at [`mod.rs`](mod.rs).

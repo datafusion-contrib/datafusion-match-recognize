@@ -100,7 +100,7 @@ rather than committing them to the repository.
 
 ## Regression gate and query corpus
 
-Run `cargo test -p match-recognize-testing-e2e --test e2e upstream_count_ordering:: workload_regressions::`
+Run `cargo test -p match-recognize-testing-e2e --test e2e -- upstream_count_ordering:: workload_regressions::`
 before benchmarking a runtime change. It checks representative workloads, skew,
 ordered `COUNT`, memory exhaustion and recovery, and shared-pool concurrency
 without flaky timing thresholds.

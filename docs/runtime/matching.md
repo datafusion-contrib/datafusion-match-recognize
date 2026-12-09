@@ -325,8 +325,10 @@ history still accounts for every row. FIRST, PREV, buffers, register updates, an
 dynamic predicates continue to observe individual rows. Navigation stores and
 direct predicate reads use frame offsets resolved at binding time.
 
-For pure-static graphs of at most 64 states, an ambiguous candidate first runs a
-bounded bitset reachability probe. Rejection needs no Lane frontier; possible
+For pure-static graphs without `$`—either of at most 64 states, or non-nullable
+graphs exceeding 64 raw NFA states when `<= 64` reachable continuing states fit
+in a budgeted `StaticProbeRemap`—an ambiguous candidate first runs a bounded
+bitset reachability probe. Rejection needs no Lane frontier; possible
 winners still use ordered Lane for precedence and history. At a closed batch tail,
 proven required-symbol membership can bound the last possible candidate start.
 This tail proof runs only when skipping candidate evaluation preserves errors.

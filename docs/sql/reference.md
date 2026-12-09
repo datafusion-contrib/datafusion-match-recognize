@@ -206,15 +206,16 @@ the current candidate and moves `k` physical rows back in SQL partition order
 If no `A` row exists or the target lies outside the reachable range, the
 default applies; an existing SQL `NULL` stays `NULL`.
 
-When the navigated value and the partition and ordering keys are input-only and
-nonvolatile, other-symbol `PREV` can reach earlier rows in the partition before
-the match starts, and `NEXT` can read forward to the end of the partition.
-Forms with volatile values, volatile partition or ordering keys, or candidate
-references keep candidate-bounded `PREV` (targets before the candidate start
-return the default) while `NEXT` still reads up to the end of the SQL
-partition. Missing history always remains distinct from a reachable row
-containing SQL `NULL`. See the [predicate reference](../runtime/predicates.md)
-and [state reference](../runtime/match_state.md) for execution details;
+Other-symbol `PREV` preserves partition-wide pre-match lookbehind for
+input-only expressions, volatile values, volatile partition or ordering keys,
+and `MATCH_NUMBER()`. Only forms referencing row-scoped metadata
+(`CLASSIFIER()`, `MATCH_SEQUENCE_NUMBER()`, or `EXCLUDED()`) keep
+candidate-bounded `PREV` (targets before the candidate start return the
+default). `NEXT` reads forward to the end of the SQL partition and masks
+out-of-match `MATCH_SEQUENCE_NUMBER()` values to `NULL`. Missing history always
+remains distinct from a reachable row containing SQL `NULL`. See the
+[predicate reference](../runtime/predicates.md) and
+[state reference](../runtime/match_state.md) for execution details;
 `MEASURES` use the shared selected-output implementation.
 
 ## Expressions and functions

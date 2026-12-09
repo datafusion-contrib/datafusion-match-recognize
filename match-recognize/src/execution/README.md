@@ -36,18 +36,10 @@ and execute through [`stream/stateful_stream.rs`](stream/stateful_stream.rs).
 The physical [`classification.rs`](physical/classification.rs) binder prepares
 ordered input for the shared [`classification/`](classification/) adapter, which
 supplies vectorized `PackedComparisons` / `PackedNavigation` membership for
-input-only predicates. For eligible `ThresholdSafe`, non-pruning compact layouts
-without offsets, demanded expressions, or neighbor lookups, ordered input stays
-narrow through sorting and hash-grouped ordering and widens to the working
-schema once at matcher admission, retaining the derived membership columns in
-`PartitionedBuffer` and `SharedHistoryBuffer` while a match stays open so replay
-skips repeated classification. Other layouts keep their existing placement:
-compact inputs with virtual computed fields expand the selected head after
-lookahead and replay, scratch-only fields are supplied during fallback
-evaluation, and Halo retains its planned transport schema (head reconstruction
-and any Boolean bitmap concatenation in
-[`matching/collection_batch.rs`](matching/collection_batch.rs) remain separate
-from classification).
+input-only predicates. See
+[predicates.md](../../../docs/runtime/predicates.md#static-extraction) for
+classification placement and working-schema widening rules across compact,
+fallback, and Halo layouts.
 Demanded expressions and candidate state use the same direct, Lane, and General
 pipeline, including retained input, output, memory accounting, and scheduling.
 
@@ -78,6 +70,7 @@ DataFusion's standard execution.
 | Directory | Responsibility |
 | --- | --- |
 | [`src/execution/physical/`](physical/) | Unified physical planning, plan properties and display, and bounded core-and-halo planning |
+| [`src/execution/classification/`](classification/) | Shared `PackedComparisons` / `PackedNavigation` classification adapter and offset column preparation |
 | [`src/execution/stream/`](stream/) | `RecordBatchStream` adapter and resumable partition driver |
 | [`src/execution/storage/`](storage/) | Partition segmentation, multi-batch views, retained history and row gathering, route-specific summary state, and output batches |
 | [`src/execution/matching/`](matching/) | Unified candidate scans, shared graph and output contracts, and bound DEFINE predicates |
@@ -88,10 +81,12 @@ Deferred checks have three implementation modules: [`compiler.rs`](deferred/comp
 binds the logical specification, [`history.rs`](deferred/history.rs) owns resumable
 source gathering and metadata encoding, and [`runtime.rs`](deferred/runtime.rs)
 prepares aggregate inputs and replays candidate prefixes. Each symbol evaluates
-only its referenced operations and scalar inputs, with its own lookahead budget.
-Prefix replay stays within that symbol, preserving opaque accumulator update
-boundaries and caching volatile inputs across forks. History columns are gathered
-directly into bounded batches under one memory reservation.
+only its referenced operations and scalar inputs, with its own lookahead
+(`max_lookahead_rows`) and pre-match `PREV` lookbehind (`max_lookbehind_rows`)
+budgets. Saved-prefix replay stays within that symbol, preserving opaque
+accumulator update boundaries and caching volatile inputs across forks, and is
+disabled when either lookahead or lookbehind is nonzero (`halo_free`). History
+columns are gathered directly into bounded batches under one memory reservation.
 
 Runtime architecture lives in `docs/runtime/`:
 [overview](../../../docs/runtime/README.md),
@@ -156,5 +151,5 @@ Keep changes aligned with these runtime invariants:
 
 - Execution unit tests: `cargo test -p datafusion-match-recognize --lib execution::`
 - SQL execution tests: `cargo sqltest execution`
-- Route and tier selection: `cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: aggregate_tier_confidence::`
+- Route and tier selection: `cargo test -p match-recognize-testing-e2e --test e2e -- route_confidence:: aggregate_tier_confidence::`
 - Scheduling and memory lifecycle: `cargo test -p match-recognize-testing-e2e --test e2e workload_regressions::`

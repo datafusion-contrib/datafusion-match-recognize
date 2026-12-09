@@ -53,14 +53,23 @@ anchor. On bounded sources, other programs can process safe prefixes, including
 `A+`, `A*`, `A{n,}` and ordered alternatives. Optional Deferred history adds its
 own [boundary and owner requirements](runtime/streaming.md#deferred-handoff).
 
-Unbounded sources require threshold-safe retention, a finite maximum match
-length, and a surrounding plan that can stream. Boundary-only programs and
-patterns without a finite maximum are rejected even with `PARTITION BY`: a key
-may never change, or an endless candidate may retain its start indefinitely.
+Unbounded sources require threshold-safe retention, output without
+`ALL ROWS PER MATCH WITH UNMATCHED ROWS`, bounded candidate storage—either a
+finite maximum match length or an eligible replay-free static
+`ONE ROW PER MATCH` / `SKIP PAST LAST ROW` pattern over flat (non-nested)
+partition-key and retained `FIRST`/`LAST` types with bounded replay lag—and a
+surrounding plan that can stream (see
+[unbounded inputs](runtime/streaming.md#unbounded-inputs)). Boundary-only
+programs, `ALL ROWS PER MATCH WITH UNMATCHED ROWS`, and unbounded patterns
+without bounded streaming storage are rejected even with `PARTITION BY`: a key
+may never change, or an unprunable candidate or unmatched-row state may retain
+prior rows indefinitely.
 
 Retained input includes rows needed by live candidates, history, and
-unpublished output. On bounded sources, a long live match such as `A+ B` can
-retain increasing amounts of input while waiting for `B`. Use a bounded
+unpublished output. On bounded sources, an unprunable long live match such as
+`A+ B` under `ALL ROWS PER MATCH` or with stateful predicates can retain
+increasing amounts of input while waiting for `B`, whereas eligible replay-free
+`ONE ROW PER MATCH` forms fold and evict completed prefix rows. Use a bounded
 DataFusion memory pool and realistic worst-case partitions and match lengths.
 
 The first row of a new partition closes the previous one even below the batch

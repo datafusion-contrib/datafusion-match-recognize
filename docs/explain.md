@@ -191,9 +191,11 @@ raw input columns and exposes an N-column schema to the matcher. With
 `static_input=PackedComparisons`, the matcher can classify the raw ordered
 payload after grouping.
 
-A `prune=[...]` field identifies a whole-partition presence check.
+A `prune=[...]` field identifies whole-partition presence checks, partition
+row-count bounds (`rows>=N`, `rows<=M`, `rows=N..=M`), or both.
 `hash_groups_pruned_pre_sort` and `hash_rows_pruned_pre_sort` count groups and
-rows discarded before sorting because a match requires an absent symbol.
+rows discarded before sorting because a match requires an absent symbol or a
+partition falls outside those row-count bounds.
 When `prune` includes `any_of`, one occurrence of any symbol in that mask
 satisfies the corresponding clause. A group lacking every alternative can be
 discarded even if all its other required symbols occur.
@@ -208,7 +210,7 @@ disabled, set `match_recognize.diagnostics.disable_pattern_optimizer` to
 `true`.
 
 For a comparison, set `match_recognize.diagnostics.disable_pre_sort_partition_pruning`
-to `true` to keep grouping and turn off its presence check, or set
+to `true` to keep grouping and turn off pre-sort pruning, or set
 `match_recognize.diagnostics.disable_hash_grouped_ordering` to `true` to
 bypass the [ordering operator](../hash-grouped-order/README.md) and use the
 original input plan.
@@ -216,7 +218,7 @@ original input plan.
 ## Parallel splitting and memory
 
 `HaloChunkExec: core_rows=..., halo_rows=...` identifies a Halo plan; keyed
-plans without raw float grouping append `, parallel_keyed=true` to both
+plans with column partition keys append `, parallel_keyed=true` to both
 `HaloChunkExec` and `HaloFinalizeExec` when chunks and global match numbers run
 in parallel per partition key. When the output needs global match numbers, the
 plan adds `HaloFinalizeExec` to renumber `MATCH_NUMBER` across chunks within

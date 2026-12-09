@@ -26,14 +26,14 @@ suites; none updates expected output.
 | Symptom | Inspect | Focused check |
 | --- | --- | --- |
 | SQL rejection or changed source request | [Binding and source snapshots](planning/README.md#bind-the-source-request) | `cargo sqltest .srt` |
-| Missing, reordered, or mistyped columns | [Logical output and pruning](planning/README.md#keep-query-meaning-in-the-logical-node) | `cargo test -p match-recognize-testing-e2e --test e2e output_semantics_confidence:: selected_summary_filters::` |
-| Unexpected evaluator or aggregate storage | [Predicate selection](runtime/predicates.md) and [match state](runtime/match_state.md) | `cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::` |
+| Missing, reordered, or mistyped columns | [Logical output and pruning](planning/README.md#keep-query-meaning-in-the-logical-node) | `cargo test -p match-recognize-testing-e2e --test e2e -- output_semantics_confidence:: selected_summary_filters::` |
+| Unexpected evaluator or aggregate storage | [Predicate selection](runtime/predicates.md) and [match state](runtime/match_state.md) | `cargo test -p match-recognize-testing-e2e --test e2e -- route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::` |
 | Invalid state slot, typed operation, or physical binding | [VM construction](runtime/match_state.md) | `cargo test -p datafusion-match-recognize --all-features` |
 | Changed physical operator or input requirement | [Physical preparation](planning/README.md#prepare-physical-execution) | `cargo sqltest explain` |
 | Wrong acceptance or preferred match | [Pattern compilation](planning/patterns.md), then [matching](runtime/matching.md) | `cargo sqltest execution` |
 | Wrong navigation, classifier, or match number | [SQL behavior](sql/reference.md) and [match state](runtime/match_state.md) | `cargo test -p match-recognize-testing-e2e --test e2e navigation_confidence::` |
 | Deferred or Hybrid results differ | [History evaluation](runtime/predicates.md) and [candidate resumption](runtime/matching.md) | `cargo test -p match-recognize-testing-e2e --test e2e deferred_differential::` |
-| Wrong row count, exclusion, or summary | [Output](runtime/output.md) and [empty-match results](sql/reference.md) | `cargo test -p match-recognize-testing-e2e --test e2e output_semantics_confidence:: selected_summary_filters::` |
+| Wrong row count, exclusion, or summary | [Output](runtime/output.md) and [empty-match results](sql/reference.md) | `cargo test -p match-recognize-testing-e2e --test e2e -- output_semantics_confidence:: selected_summary_filters::` |
 | Results depend on yields, batches, or parallelism | [Streaming](runtime/streaming.md) and [parallel matching](runtime/parallel_matching.md) | `cargo test -p match-recognize-testing-e2e --test e2e execution_strategy_confidence::` |
 | Failed interchange round trip | [Substrait](substrait/README.md) | `cargo test -p datafusion-match-recognize --all-features --lib substrait:: && cargo sqltest --substrait execution/synthetic` |
 

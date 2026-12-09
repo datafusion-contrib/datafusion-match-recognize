@@ -168,7 +168,7 @@ function with a built-in name does not inherit the built-in route.
 | Safe `FIRST`/`LAST` arithmetic and eligible single-arg `SUM`/`AVG`/`MIN`/`MAX`/`COUNT` inputs | Prepares the computed row expression once per input row (sharing identical columns) while keeping ordinary symbol scope, ordering, and NULL/missing-anchor behavior. | Requires the shared input-safety proof below. Safe arguments of single-arg `SUM` and one-arg managed `FIRST`/`LAST` can be prepared even with `FILTER`, `DISTINCT`, ordering, or null treatment; those clauses and aggregate/navigation evaluation remain candidate-local. `AVG`/`MIN`/`MAX`/`COUNT` require plain calls. Moving arithmetic inside `FIRST`/`LAST` excludes filtered, `DISTINCT`, and explicit null-treatment forms; arbitrary UDFs and unproved fallible expressions stay in candidate evaluation. |
 | Input-only unqualified or `A`-qualified `PREV`/`NEXT` in `DEFINE A` | Lowers to DataFusion `LAG`/`LEAD` or matcher-owned `physical_offsets` (`static_input=PackedNavigation` when classifying static symbols/guards over neighbors). | Clips to SQL partition bounds and requests lookahead as needed. These input-only rewrites are independent of `disable_managed_aggregates`. |
 | Eligible other-symbol `PREV`/`NEXT` | Shifts the value over the same SQL partition/ordering; causal `PREV(..., 0)` reads the shifted value from the latest accepted row of that symbol. | Cross-symbol `NEXT` rewriting requires managed aggregates to be enabled; `PREV` rewriting also runs with `disable_managed_aggregates`. Direct/infallible expressions prepare one shifted column; compound expressions with casts, division, or unknown functions shift each input column plus a row-presence marker and guard evaluation in a candidate `CASE` (evaluating on real targets even with NULL inputs; returning coerced default only when the target is missing). |
-| Other-symbol navigation with volatile values/keys or candidate assignments | Remains `Deferred` (backward navigation bounded by candidate match start). | Planner validates exact `FIRST`/`LAST`/`PREV` shapes (no typed `NEXT` opcode); malformed masks/params fall back. Row-dependent defaults fail planning. |
+| Other-symbol navigation with volatile values/keys or candidate assignments | Remains `Deferred` (`PREV` gathers preceding halo rows up to the logical partition start unless its value references row-scoped metadata `CLASSIFIER()`, `MATCH_SEQUENCE_NUMBER()`, or `EXCLUDED()`, which stay bounded by candidate match start). | Planner validates exact `FIRST`/`LAST`/`PREV` shapes (no typed `NEXT` opcode); malformed masks/params fall back. Row-dependent defaults fail planning. |
 
 <a id="prepare-safe-firstlast-arithmetic"></a>
 
@@ -266,7 +266,7 @@ zeros. Decimal-to-Float64 conversion uses the shared single-rounding conversion.
 inconclusive and still demands the right operand. Skipped branches cannot raise
 errors, and a null operand never hides errors in another demanded operand.
 Each visited source, operator, Boolean guard and final result contributes one
-work unit. Speculative precheck errors remain inconclusive.
+work unit.
 
 <a id="evaluator-selection"></a>
 
@@ -314,10 +314,11 @@ left-to-right demand with explicit Boolean guards. Register and navigation
 reads avoid temporary Arrow arrays. Strings borrow their original input or
 accumulator storage for the synchronous evaluation only.
 
-Ordinary Lane, the [continuous Lane loop](matching.md#continuous-lane), and the
-optional COUNT precheck execute this same instruction stream. The continuous
-cursor uses already-bound native columns when its source storage is available;
-ordinary evaluation also supports retained input and accumulator values.
+General NFA, ordinary Lane, and the [continuous Lane](matching.md#continuous-lane)
+(direct-linear and inline-multilane) loops execute this same instruction stream.
+Direct-row evaluation uses already-bound native columns when its source storage
+is available (falling back to ordinary evaluation on missing storage or runtime
+errors); ordinary evaluation also supports retained input and accumulator values.
 There is no secondary scalar evaluator or domain retry inside a direct predicate.
 
 <a id="deferred-evaluation"></a>
@@ -332,12 +333,17 @@ evaluator within the candidate scan. The proposed transition remains private
 until its condition passes.
 
 The evaluator reads the graph path in input order, including the proposed
-row and symbol, gathering only required columns and metadata. A following-row
-offset adds available rows from the same logical partition; causal aggregates
-see only the classified prefix. On first check, the candidate creates its
-evaluator; extending the accepted prefix reuses state, while earlier branching
-rebuilds accumulators from the applicable prefix (retaining evaluated arguments
-or filters for volatile/non-undoable aggregates).
+row and symbol, gathering only required columns and metadata. A preceding-row
+`PREV` lookbehind halo adds available rows back to the logical partition start
+for non-row-metadata values (row-scoped metadata stays candidate-bounded), and a
+following-row offset adds available rows forward within the same logical
+partition. Causal operations see only valid match rows, and lookbehind-only or
+lookahead-only operations are isolated from the opposite halo. On first check,
+the candidate creates its evaluator; when both lookahead and lookbehind are zero
+(`halo_free`), extending the accepted prefix reuses state and earlier branching
+rebuilds accumulators from the applicable saved prefix (retaining evaluated
+arguments or filters for volatile/non-undoable aggregates), while nonzero
+lookahead or lookbehind disables saved-prefix reuse and rebuilds for each check.
 
 History gathering, expression preparation, aggregate updates and result
 evaluation work on bounded slices and preserve progress across cooperative
@@ -374,7 +380,7 @@ those observations.
 | Evaluator and kernel binding | [`program/build.rs`](../../match-recognize/src/execution/matching/program/build.rs) and [`direct_predicate/`](../../match-recognize/src/execution/matching/row_loop/direct_predicate) | route-confidence and crate VM tests |
 | Deferred history | [`execution/deferred/`](../../match-recognize/src/execution/deferred/) | Deferred differential and evaluator tests |
 
-`cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::`
+`cargo test -p match-recognize-testing-e2e --test e2e -- route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::`
 covers planned route selection.
 `cargo test -p datafusion-match-recognize --all-features`
 covers the cross-crate typed-predicate contract.

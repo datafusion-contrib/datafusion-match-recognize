@@ -17,19 +17,10 @@ parse SQL, choose a physical strategy, or own mutable matcher state.
 | [`symbol_eval_mode`](symbol_eval_mode.rs) | Per-symbol DEFINE evaluation modes |
 | [`vm`](vm/) | Register and navigation layouts, update instructions, and aggregate projection sources |
 
-Register aggregate state covers `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`
-(`Decimal128` `AVG` up to precision 25), Boolean aggregates, and univariate
-`VAR`/`STDDEV` over primitive, temporal, and `Decimal128` words, plus
-`RetainedRow` `MIN`/`MAX` over `Utf8`/`LargeUtf8`/`Utf8View`,
-`Binary`/`LargeBinary`/`BinaryView`, and `FixedSizeBinary`, and proved leading
-`FIRST` (`CandidateStart`) including `FixedSizeBinary(1..=16)` and
-`Decimal256`. `Decimal128` `AVG` with precision > 25, remaining
-`FixedSizeBinary` and `Decimal256` value aggregates (outside bitmap-only
-`COUNT`, `RetainedRow` `MIN`/`MAX`, and `CandidateStart` `FIRST`), covariance,
-correlation, `REGR_*`, and integer bitwise aggregates retain DataFusion
-`Accumulator` state; see the
-[register admission rules](../../../docs/runtime/match_state.md#register-admission-is-exact)
-for the full boundary table.
+Aggregate state uses `Registers` (fixed-width words, `RetainedRow` extrema,
+`CandidateStart` leading `FIRST`, and navigation storage) or DataFusion
+`Accumulator` state; see [register admission rules](../../../docs/runtime/match_state.md#register-admission-is-exact)
+for the canonical family and type boundary table.
 
 VM types and update instructions live in [`vm/mod.rs`](vm/mod.rs), storage
 construction and capacity checks in [`vm/register_layout.rs`](vm/register_layout.rs),

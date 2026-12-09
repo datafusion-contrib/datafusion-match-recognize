@@ -234,8 +234,11 @@ copied into the compacted buffer. Likewise, compacting a nested container
 calls cannot drop out-of-line child payloads hidden behind a NULL parent row
 unless the caller propagates ancestor validity masks manually.
 
-- **Local impact:** `running_window::compact_array` (also used by
-  `HaloFinalizeExec` for nested boundary keys) delegates to `.gc()`, so
+- **Local impact:** `running_window::compact_array` (module-private, used for
+  lookahead tail batches) delegates to `.gc()`, while
+  `halo::copy_single_key_row` (used by `HaloFinalizeExec` for boundary keys)
+  and `running_window::compact_scalar` delegate to DataFusion's
+  `ScalarValue::compacted()` (which internally calls `.gc()`), so
   manually constructed Arrow inputs that attach a parent or leaf `NullBuffer`
   without zeroing underlying descriptors can retain hidden payload bytes.
   Normal SQL / DataFusion / Parquet execution produces empty (`0u128`) child

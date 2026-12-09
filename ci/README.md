@@ -36,9 +36,14 @@ Markdown files anywhere in the repository, legal and lint-config files, and
 non-CI Python/release tooling skip Rust build jobs.
 `.slt`/`.slt.part`/`.srt`-only edits run only Rust and SQL tests; standalone
 adopter-harness edits run only the adopter workers; non-publishable workspace
-crate edits skip adopters and MSRV; publishable crates, shared Rust build
-actions, and unrecognized paths conservatively select the full suite. Manual
-dispatch selects every ordinary check.
+crate edits skip adopters and MSRV; remaining paths (publishable crates,
+shared Rust build actions, and unrecognized paths) conservatively select all
+`Build and Test` workers, while `Public API MSRV` runs only on
+`.rs`/`.toml`/`.lock`/`.proto` files, `rust-toolchain*`, `.github/actions/**`,
+and MSRV infra paths (`ci.yml`, `changed_scope.py`, `rust_msrv.sh`,
+`tool-versions.env`)—so unrecognized paths without those extensions skip MSRV.
+Manual dispatch, force-pushes, and unavailable or empty diffs select every
+ordinary check including `Public API MSRV`.
 
 When build/test checks are in scope, up to seven parallel worker jobs run split
 Rust test suites (`Rust Tests (Core)` for `datafusion-hash-grouped-order` and

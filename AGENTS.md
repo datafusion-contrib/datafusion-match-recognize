@@ -58,9 +58,9 @@ route tests for planner choices, and controlled Rust tests for state lifetimes.
 | Pattern syntax / NFA compilation | `cargo test -p datafusion-match-recognize --lib core::` / `cargo test -p datafusion-match-recognize --lib nfa::` |
 | SQL snapshots / results / EXPLAIN | `cargo sqltest .srt` / `cargo sqltest execution` / `cargo sqltest explain` |
 | Metadata and navigation | `cargo sqltest execution/synthetic/clause/metadata_navigation` / `cargo test -p match-recognize-testing-e2e --test e2e navigation_confidence::` |
-| Evaluator and aggregate-backend selection | `cargo test -p match-recognize-testing-e2e --test e2e route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::` |
+| Evaluator and aggregate-backend selection | `cargo test -p match-recognize-testing-e2e --test e2e -- route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::` |
 | Streaming / strategy selection | `cargo test -p datafusion-match-recognize --lib execution::` / `cargo test -p match-recognize-testing-e2e --test e2e execution_strategy_confidence::` |
-| Realistic workloads, skew, memory, concurrency | `cargo test -p match-recognize-testing-e2e --test e2e upstream_count_ordering:: workload_regressions::` |
+| Realistic workloads, skew, memory, concurrency | `cargo test -p match-recognize-testing-e2e --test e2e -- upstream_count_ordering:: workload_regressions::` |
 | Changes spanning direct predicates and register state | `cargo test -p datafusion-match-recognize --all-features` |
 | Cross-engine compatibility (Trino / DuckDB) | `cargo sqltest --trino compatibility benchmarks` / `cargo sqltest --duckdb compatibility benchmarks` |
 | Physical-plan protobuf codecs / distributed E2E | `cargo test -p datafusion-hash-grouped-order --features proto --test proto_roundtrip` / `cargo test -p datafusion-match-recognize --features proto --test proto_roundtrip` / `cargo test -p match-recognize-testing-e2e --test e2e distributed_e2e::` |
