@@ -26,8 +26,8 @@ use crate::planning::deferred_program::{
     DeferredOperationSpec, DeferredProgramSpec, compile_deferred_program,
 };
 use crate::planning::expr_safety::{
-    can_discard_scalar, can_precompute, scalar_ordering_type_is_safe,
-    scalar_value_type_is_safe,
+    builtin_unary_aggregate_is_infallible, can_discard_scalar, can_precompute,
+    scalar_ordering_type_is_safe, scalar_value_type_is_safe,
 };
 use crate::planning::hybrid_guard::LogicalHybridGuardExpr;
 use crate::planning::logical::{
@@ -61,73 +61,49 @@ fn deferred_aggregate_is_infallible(
     result_type: &DataType,
     history_schema: &DFSchema,
 ) -> bool {
+    use datafusion::functions_aggregate::{
+        count::count_udaf,
+        first_last::{first_value_udaf, last_value_udaf},
+    };
+
     // LoweredAggregateBuilder instantiates accumulators lazily without
     // SingleDistinctToGroupBy, so DISTINCT aggregates can fail at execution
     // time and must not enable speculative Hybrid guard short-circuiting.
     if udaf.signature().volatility != Volatility::Immutable || window.params.distinct {
         return false;
     }
-    let Ok(arg_fields) = window
-        .params
-        .args
-        .iter()
-        .map(|arg| arg.to_field(history_schema).map(|(_, field)| field))
-        .collect::<Result<Vec<_>>>()
-    else {
-        return false;
-    };
-    let Ok(coerced_fields) = fields_with_udf(&arg_fields, udaf) else {
-        return false;
-    };
-    // LoweredAggregateBuilder does not coerce aggregate arguments, so every
-    // input must already match its coerced UDF type.
-    if coerced_fields.len() != arg_fields.len()
-        || !arg_fields
+    if udaf == count_udaf().as_ref() {
+        // LoweredAggregateBuilder does not coerce aggregate arguments, so every
+        // input must already match its coerced UDF type.
+        return window
+            .params
+            .args
             .iter()
-            .zip(&coerced_fields)
-            .all(|(source, target)| source.data_type() == target.data_type())
-    {
-        return false;
-    }
-    if udaf == datafusion::functions_aggregate::count::count_udaf().as_ref() {
-        return true;
-    }
-    if arg_fields.len() != 1 {
-        return false;
-    }
-    if udaf == datafusion::functions_aggregate::sum::sum_udaf().as_ref() {
-        return matches!(
-            result_type,
-            DataType::Int64 | DataType::UInt64 | DataType::Float64
-        );
-    }
-    if udaf == datafusion::functions_aggregate::average::avg_udaf().as_ref() {
-        return *result_type == DataType::Float64;
-    }
-    if udaf == datafusion::functions_aggregate::min_max::min_udaf().as_ref()
-        || udaf == datafusion::functions_aggregate::min_max::max_udaf().as_ref()
-    {
-        return arg_fields[0].data_type() == result_type
-            && !result_type.is_null()
-            && scalar_ordering_type_is_safe(result_type);
-    }
-    if udaf == datafusion::functions_aggregate::bool_and_or::bool_and_udaf().as_ref()
-        || udaf == datafusion::functions_aggregate::bool_and_or::bool_or_udaf().as_ref()
-    {
-        return *result_type == DataType::Boolean;
-    }
-    if udaf == datafusion::functions_aggregate::first_last::first_value_udaf().as_ref()
-        || udaf == datafusion::functions_aggregate::first_last::last_value_udaf().as_ref()
-    {
-        return arg_fields[0].data_type() == result_type
-            && scalar_value_type_is_safe(result_type)
-            && window.params.order_by.iter().all(|sort| {
-                sort.expr
-                    .get_type(history_schema)
-                    .is_ok_and(|data_type| scalar_ordering_type_is_safe(&data_type))
+            .map(|arg| arg.to_field(history_schema).map(|(_, field)| field))
+            .collect::<Result<Vec<_>>>()
+            .is_ok_and(|args| {
+                fields_with_udf(&args, udaf).is_ok_and(|coerced| {
+                    coerced.len() == args.len()
+                        && args
+                            .iter()
+                            .zip(&coerced)
+                            .all(|(s, t)| s.data_type() == t.data_type())
+                })
             });
     }
-    false
+    let [arg] = window.params.args.as_slice() else {
+        return false;
+    };
+    arg.to_field(history_schema).is_ok_and(|(_, arg_field)| {
+        builtin_unary_aggregate_is_infallible(udaf, &arg_field, Some(result_type))
+            && ((udaf != first_value_udaf().as_ref()
+                && udaf != last_value_udaf().as_ref())
+                || window.params.order_by.iter().all(|sort| {
+                    sort.expr
+                        .get_type(history_schema)
+                        .is_ok_and(|dt| scalar_ordering_type_is_safe(&dt))
+                }))
+    })
 }
 
 fn deferred_operation_is_safe(

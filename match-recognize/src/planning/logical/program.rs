@@ -1027,20 +1027,10 @@ pub(crate) fn managed_aggregate_is_infallible(
     safe: &impl Fn(&Expr) -> bool,
 ) -> bool {
     use crate::planning::expr_safety::{
-        scalar_ordering_type_is_safe, scalar_value_type_is_safe,
+        builtin_unary_aggregate_is_infallible, scalar_ordering_type_is_safe,
     };
-    use datafusion::functions_aggregate::{
-        average::avg_udaf,
-        bool_and_or::{bool_and_udaf, bool_or_udaf},
-        count::count_udaf,
-        first_last::{first_value_udaf, last_value_udaf},
-        min_max::{max_udaf, min_udaf},
-        stddev::{stddev_pop_udaf, stddev_udaf},
-        sum::sum_udaf,
-        variance::{var_pop_udaf, var_samp_udaf},
-    };
-    use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
-    use datafusion::logical_expr::{ExprSchemable, Volatility};
+    use datafusion::functions_aggregate::count::count_udaf;
+    use datafusion::logical_expr::Volatility;
 
     if !crate::planning::extract::is_plain_aggregate(func)
         || func.func.signature().volatility != Volatility::Immutable
@@ -1077,62 +1067,9 @@ pub(crate) fn managed_aggregate_is_infallible(
     let [arg] = func.params.args.as_slice() else {
         return false;
     };
-    let Ok((_, arg_field)) = arg.to_field(input_schema) else {
-        return false;
-    };
-    let Ok(coerced_fields) = fields_with_udf(std::slice::from_ref(&arg_field), udaf)
-    else {
-        return false;
-    };
-    let [coerced_field] = coerced_fields.as_slice() else {
-        return false;
-    };
-    // Physical managed aggregate execution (`build_aggregate_programs`) does not
-    // coerce aggregate arguments, so the input must already match its coerced
-    // UDF type.
-    if arg_field.data_type() != coerced_field.data_type() {
-        return false;
-    }
-    let Ok(return_field) = func.func.return_field(&coerced_fields) else {
-        return false;
-    };
-    let coerced_type = coerced_field.data_type();
-    let return_type = return_field.data_type();
-    if udaf == first_value_udaf().as_ref() || udaf == last_value_udaf().as_ref() {
-        return scalar_value_type_is_safe(coerced_type) && return_type == coerced_type;
-    }
-    if udaf == min_udaf().as_ref() || udaf == max_udaf().as_ref() {
-        return !coerced_type.is_null()
-            && scalar_ordering_type_is_safe(coerced_type)
-            && return_type == coerced_type;
-    }
-    if udaf == bool_and_udaf().as_ref() || udaf == bool_or_udaf().as_ref() {
-        return *coerced_type == DataType::Boolean && *return_type == DataType::Boolean;
-    }
-    if udaf == sum_udaf().as_ref() {
-        return match (coerced_type, return_type) {
-            (DataType::Int64 | DataType::UInt64 | DataType::Float64, _) => {
-                return_type == coerced_type
-            }
-            // DataFusion's SumAccumulator<Decimal128Type> uses wrapping i128
-            // addition without precision-value overflow validation.
-            (DataType::Decimal128(_, s), DataType::Decimal128(_, rs)) => {
-                s == rs
-                    && scalar_value_type_is_safe(coerced_type)
-                    && scalar_value_type_is_safe(return_type)
-            }
-            _ => false,
-        };
-    }
-    if udaf == avg_udaf().as_ref()
-        || udaf == stddev_udaf().as_ref()
-        || udaf == stddev_pop_udaf().as_ref()
-        || udaf == var_samp_udaf().as_ref()
-        || udaf == var_pop_udaf().as_ref()
-    {
-        return *coerced_type == DataType::Float64 && *return_type == DataType::Float64;
-    }
-    false
+    arg.to_field(input_schema).is_ok_and(|(_, arg_field)| {
+        builtin_unary_aggregate_is_infallible(udaf, &arg_field, None)
+    })
 }
 
 /// Zero-based identity of a user-defined symbol in a logical match program.
