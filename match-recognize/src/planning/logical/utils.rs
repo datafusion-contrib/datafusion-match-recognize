@@ -708,18 +708,49 @@ pub(crate) fn guard_navigation_value(
         Some(Expr::Literal(scalar, _)) => scalar_to_usize(scalar).ok(),
         _ => None,
     };
+    let compound_anchor = match args {
+        [
+            _,
+            _,
+            _,
+            Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
+            Expr::Literal(lo, _),
+            _,
+        ]
+        | [
+            _,
+            _,
+            _,
+            _,
+            _,
+            Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
+            Expr::Literal(lo, _),
+        ] => scalar_to_usize(lo).ok().map(|lo| (*is_first, lo)),
+        _ => None,
+    };
+    let effective_halo = match (literal_offset, compound_anchor) {
+        (Some(offset), Some((is_first, lo))) if is_first == previous => {
+            Some(offset.saturating_sub(lo))
+        }
+        (offset, _) => offset,
+    };
     let guard = if literal_offset == Some(0) {
         // At offset zero the target is the symbol's logical anchor itself.
         mask_index.map_or_else(is_matched_expr, |index| args[index].clone())
+    } else if effective_halo == Some(0) {
+        // `PREV(FIRST(..., lo), k)` and `NEXT(LAST(..., lo), k)` with `lo >= k`
+        // have at least `lo` matched rows between anchor and boundary, so they
+        // never reach outside the match.
+        is_matched_expr()
     } else {
         // Empty markers have sequence 1 but no classifier. Halo rows also lack
         // classifiers, but belong to a match and use directional sentinels:
         // `-d` for leading `PREV` rows and `MAX_VALID_MATCH_SEQUENCE_NUMBER + d`
         // for trailing `NEXT` rows at distance `d >= 1`. Bound the halo to this
-        // call's own offset so sibling measures with deeper halos cannot force
-        // evaluation on unreachable rows.
+        // call's reachable depth so sibling measures or shallower compound
+        // anchors cannot force evaluation on unreachable rows.
         let sequence = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
-        let halo_depth = literal_offset.and_then(|offset| i64::try_from(offset).ok());
+        let halo_depth = effective_halo.and_then(|offset| i64::try_from(offset).ok());
         let halo = if previous {
             let base = sequence.clone().lt(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER));
             match halo_depth.and_then(i64::checked_neg) {
@@ -1404,7 +1435,11 @@ mod expr_rebasing_tests {
                 in_match(seq.clone().gt(lit(HI)).and(seq.clone().lt_eq(lit(HI + 2)))),
             ),
             (col("denom"), true, in_match(seq.clone().lt(lit(LO)))),
-            (lit((HI as u64) + 2), false, in_match(seq.gt(lit(HI)))),
+            (
+                lit((HI as u64) + 2),
+                false,
+                in_match(seq.clone().gt(lit(HI))),
+            ),
         ];
         for (offset, previous, expected) in cases {
             let mut args = vec![val.clone(), offset, lit(ScalarValue::Null), col("mask")];
@@ -1417,6 +1452,54 @@ mod expr_rebasing_tests {
                     None
                 ))
             );
+        }
+        // Compound anchors: PREV(FIRST(..., lo), k) / NEXT(LAST(..., lo), k)
+        // shrink reachable halo depth by `lo` (0 => matched rows only).
+        let compound_cases = [
+            (lit(1_u64), true, true, 1_u64, is_matched_expr()),
+            (lit(1_u64), false, false, 1_u64, is_matched_expr()),
+            (
+                lit(3_u64),
+                true,
+                true,
+                1_u64,
+                in_match(seq.clone().lt(lit(LO)).and(seq.clone().gt_eq(lit(-2_i64)))),
+            ),
+            (
+                lit(1_u64),
+                true,
+                false,
+                1_u64,
+                in_match(seq.clone().lt(lit(LO)).and(seq.gt_eq(lit(-1_i64)))),
+            ),
+        ];
+        for (offset, previous, is_first, lo, expected) in compound_cases {
+            let expected_case = Expr::Case(Case::new(
+                None,
+                vec![(Box::new(expected), Box::new(val.clone()))],
+                None,
+            ));
+            let mut udwf = vec![
+                val.clone(),
+                offset.clone(),
+                lit(ScalarValue::Null),
+                lit(is_first),
+                lit(lo),
+                col("mask"),
+            ];
+            guard_navigation_value(&mut udwf, Some(5), previous, &schema)?;
+            assert_eq!(udwf[0], expected_case);
+            let mut udaf = vec![
+                val.clone(),
+                offset,
+                lit(ScalarValue::Null),
+                col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
+                col("mask"),
+                lit(is_first),
+                lit(lo),
+            ];
+            guard_navigation_value(&mut udaf, Some(4), previous, &schema)?;
+            assert_eq!(udaf[0], expected_case);
         }
         Ok(())
     }
@@ -1432,9 +1515,25 @@ mod expr_rebasing_tests {
             SessionStateBuilder::new().with_default_features(),
         )?;
         let seqs = Arc::new(Int64Array::from(vec![1_i64, 2, 3])) as ArrayRef;
-        for (table, denoms, match_seq, dir, expected_row) in [
-            ("prev_t", vec![0_i64, 1, 1], 3, "PREV", "| 1 | 1   |"),
-            ("next_t", vec![1_i64, 1, 0], 1, "NEXT", "| 1 | 3   |"),
+        for (table, denoms, match_seq, dir, anchor, cond, expected_row) in [
+            (
+                "prev_t",
+                vec![0_i64, 1, 1],
+                3,
+                "PREV",
+                "FIRST",
+                "seq >= 2",
+                "| 1 | 1   |",
+            ),
+            (
+                "next_t",
+                vec![1_i64, 1, 0],
+                1,
+                "NEXT",
+                "LAST",
+                "seq <= 2",
+                "| 1 | 3   |",
+            ),
         ] {
             let batch = RecordBatch::try_from_iter(vec![
                 ("seq", Arc::clone(&seqs)),
@@ -1458,6 +1557,20 @@ mod expr_rebasing_tests {
                     ],
                     &batches
                 );
+                let compound_sql = format!(
+                    "SELECT v FROM {table} MATCH_RECOGNIZE (ORDER BY seq \
+                     MEASURES {dir}({anchor}(1 / denom, 1), 1) AS v \
+                     {rows} PATTERN (A+) DEFINE A AS {cond})"
+                );
+                let compound = ctx.sql(&compound_sql).await?.collect().await?;
+                let expected = if rows.starts_with("ONE") {
+                    vec!["+---+", "| v |", "+---+", "| 1 |", "+---+"]
+                } else {
+                    // Default ALL ROWS uses RUNNING semantics: row 1 has no
+                    // offset-1 anchor yet (NULL), row 2 reads the matched row.
+                    vec!["+---+", "| v |", "+---+", "|   |", "| 1 |", "+---+"]
+                };
+                datafusion::common::assert_batches_eq!(expected, &compound);
             }
         }
         Ok(())
