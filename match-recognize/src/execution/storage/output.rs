@@ -30,6 +30,7 @@ pub(super) use encoder::{
 };
 
 use crate::core::{AbsoluteRow, PhysicalRowCount};
+use crate::execution::common::memory::try_reserve_deque_accounted;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
@@ -80,46 +81,12 @@ impl PendingOutput {
     }
 
     pub(crate) fn try_reserve(&mut self, additional: usize) -> Result<()> {
-        let required = self.len().checked_add(additional).ok_or_else(|| {
-            resource_error("pending output queue length overflow".into())
-        })?;
-        if required <= self.batches.capacity() {
-            return Ok(());
-        }
-        let capacity = self
-            .batches
-            .capacity()
-            .checked_mul(2)
-            .ok_or_else(|| {
-                resource_error("pending output queue capacity overflow".into())
-            })?
-            .max(required);
-        let bytes = capacity
-            .checked_mul(size_of::<PendingBatch>())
-            .ok_or_else(|| {
-                resource_error("pending output queue byte size overflow".into())
-            })?;
-        let memory = self.memory.new_empty();
-        memory.try_grow(bytes)?;
-        let mut replacement = VecDeque::new();
-        replacement.try_reserve_exact(capacity).map_err(|error| {
-            resource_error(format!(
-                "pending output queue could not reserve {capacity} batches: {error}"
-            ))
-        })?;
-        memory.try_resize(
-            replacement
-                .capacity()
-                .checked_mul(size_of::<PendingBatch>())
-                .ok_or_else(|| {
-                    resource_error("pending output queue allocation size overflow".into())
-                })?,
+        try_reserve_deque_accounted(
+            &mut self.batches,
+            &self.memory,
+            additional,
+            "pending output queue",
         )?;
-        replacement.append(&mut self.batches);
-        let old_batches = std::mem::replace(&mut self.batches, replacement);
-        let old_memory = std::mem::replace(&mut self.memory, memory);
-        drop(old_batches);
-        drop(old_memory);
         Ok(())
     }
 

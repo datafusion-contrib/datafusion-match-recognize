@@ -16,7 +16,6 @@
 //! Exact, windowed presence tracking for physical input rows.
 
 use std::collections::VecDeque;
-use std::mem::size_of;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -28,6 +27,7 @@ use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, UnboundedMemoryPool,
 };
 
+use crate::execution::common::memory::try_reserve_deque_accounted;
 #[cfg(test)]
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::common::progress::CoarseWorkBatch;
@@ -265,39 +265,13 @@ impl RowPresence {
     }
 
     fn ensure_capacity(&mut self, required_chunks: usize) -> Result<()> {
-        if required_chunks <= self.chunks.capacity() {
-            return Ok(());
-        }
-
-        let previous_bytes = allocation_bytes(self.chunks.capacity())?;
-        let doubled = self
-            .chunks
-            .capacity()
-            .checked_mul(2)
-            .ok_or_else(|| resource_error("chunk capacity growth overflow"))?;
-        let target_capacity = required_chunks
-            .max(doubled)
-            .max(1)
-            .checked_next_power_of_two()
-            .ok_or_else(|| resource_error("chunk capacity growth overflow"))?;
-        let target_bytes = allocation_bytes(target_capacity)?;
-        let delta = target_bytes.saturating_sub(previous_bytes);
-
-        self.reservation
-            .try_grow(delta)
-            .map_err(|error| resource_error(error.to_string()))?;
-
-        let reserve_additional = target_capacity.saturating_sub(self.chunks.len());
-        if let Err(error) = self.chunks.try_reserve_exact(reserve_additional) {
-            self.reservation.shrink(delta);
-            return Err(resource_error(error.to_string()));
-        }
-
-        self.reservation.resize(
-            self.chunks
-                .capacity()
-                .saturating_mul(size_of::<PresenceChunk>()),
-        );
+        let additional = required_chunks.saturating_sub(self.chunks.len());
+        try_reserve_deque_accounted(
+            &mut self.chunks,
+            &self.reservation,
+            additional,
+            "exact row-presence",
+        )?;
         Ok(())
     }
 }
@@ -316,12 +290,6 @@ fn chunk_distance(start: AbsoluteRow, end: AbsoluteRow) -> Result<usize> {
     }
     usize::try_from(rows / ROWS_PER_CHUNK)
         .map_err(|_| resource_error("chunk distance cannot be represented as usize"))
-}
-
-fn allocation_bytes(capacity: usize) -> Result<usize> {
-    capacity
-        .checked_mul(size_of::<PresenceChunk>())
-        .ok_or_else(|| resource_error("allocated chunk bytes exceed usize"))
 }
 
 fn resource_error(detail: impl std::fmt::Display) -> DataFusionError {

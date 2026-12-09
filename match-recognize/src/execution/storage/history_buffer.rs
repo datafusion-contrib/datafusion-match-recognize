@@ -31,6 +31,7 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use crate::execution::common::compaction::{
     compact_column, estimate_column_bytes, supports_flat_compaction,
 };
+use crate::execution::common::memory::try_reserve_deque_accounted;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::matching::{
     PartitionKeyBatch, PartitionKeyRows, key_memory_overflow,
@@ -264,33 +265,12 @@ impl SharedHistoryBuffer {
                 "MATCH_RECOGNIZE cached partition keys do not cover their input batch"
             );
         }
-        let moved = if self.batches.len() == self.batches.capacity() {
-            let target_capacity = self
-                .batches
-                .len()
-                .checked_add(1)
-                .and_then(usize::checked_next_power_of_two)
-                .ok_or_else(key_memory_overflow)?;
-            let growth = target_capacity
-                .checked_sub(self.batches.capacity())
-                .and_then(|slots| slots.checked_mul(size_of::<HistoryBatch>()))
-                .ok_or_else(key_memory_overflow)?;
-            self.reservation.try_grow(growth)?;
-            if let Err(error) = self
-                .batches
-                .try_reserve_exact(target_capacity - self.batches.len())
-            {
-                self.reservation.shrink(growth);
-                return Err(DataFusionError::ResourcesExhausted(format!(
-                    "MATCH_RECOGNIZE history metadata allocation failed: {error}"
-                )));
-            }
-            self.reservation
-                .resize(self.batches.capacity() * size_of::<HistoryBatch>());
-            self.batches.len()
-        } else {
-            0
-        };
+        let moved = try_reserve_deque_accounted(
+            &mut self.batches,
+            &self.reservation,
+            1,
+            "history metadata",
+        )?;
         let batch = entry.batch.clone();
         self.total_rows_appended = entry.end_row;
         self.batches.push_back(entry);
