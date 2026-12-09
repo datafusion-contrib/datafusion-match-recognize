@@ -34,13 +34,16 @@ use crate::planning::logical::{
 use crate::planning::phases::{PreparedInput, SymbolPlan, SymbolPlanPredicate};
 use crate::planning::static_extraction::{StaticAnalysis, StaticExtraction};
 use crate::planning::{ManagedAggregate, MatchRecognizePlanningContext, NamedExpr};
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, DFSchema, Result, ScalarValue, plan_err};
+use datafusion::common::{
+    Column, DFSchema, Result, ScalarValue, TableReference, plan_err,
+};
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{
     Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, SortExpr, lit,
 };
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -61,14 +64,32 @@ use process::add_default_defines;
 #[cfg(test)]
 use process::{promote_resolved_history_symbols, unresolved_history_columns};
 
+/// Probe an expression's post-coercion field without retaining casts on the
+/// original expression, leaving session-aware `TypeCoercion` to materialize
+/// casts (including timestamps) later.
+fn probe_coerced_field(
+    expr: &Expr,
+    schema: &DFSchema,
+) -> Result<(Option<TableReference>, FieldRef)> {
+    expr.clone()
+        .rewrite(&mut TypeCoercionRewriter::new(schema))?
+        .data
+        .to_field(schema)
+}
+
 /// Coerce an untyped `DataType::Null` DEFINE predicate to `DataType::Boolean`
 /// via `CAST`, preserving fallible or volatile subexpressions.
-pub(crate) fn coerce_define_predicate(
+fn coerce_define_predicate(
     name: &str,
     predicate: Expr,
     schema: &DFSchema,
 ) -> Result<Expr> {
-    match predicate.get_type(schema)? {
+    // Probe without retaining casts so session-aware `TypeCoercion` still owns
+    // timestamp casts and reports invalid subexpressions cleanly.
+    let data_type = probe_coerced_field(&predicate, schema)
+        .map(|(_, field)| field.data_type().clone())
+        .or_else(|_| predicate.get_type(schema))?;
+    match data_type {
         DataType::Boolean => Ok(predicate),
         DataType::Null => Ok(Expr::Cast(Cast::new(
             Box::new(predicate),
@@ -134,18 +155,18 @@ fn coerce_planned_define_types(
 
 fn append_missing_managed_aggregate_placeholders(
     projection_exprs: &mut Vec<Expr>,
-    input: &LogicalPlan,
+    schema: &DFSchema,
     managed_aggregates: &[ManagedAggregate],
 ) -> Result<()> {
     use datafusion::common::metadata::FieldMetadata;
 
     for agg in managed_aggregates {
         let col_name = agg.column_name();
-        if input.schema().has_column_with_unqualified_name(&col_name) {
+        if schema.has_column_with_unqualified_name(&col_name) {
             continue;
         }
         let (_, field) =
-            Expr::AggregateFunction(agg.func.clone()).to_field(input.schema())?;
+            probe_coerced_field(&Expr::AggregateFunction(agg.func.clone()), schema)?;
         let val = ScalarValue::try_from(field.data_type())?;
         let metadata =
             (!field.metadata().is_empty()).then(|| FieldMetadata::from(field.as_ref()));
@@ -205,14 +226,19 @@ fn build_prepare_input_projection(
         // Managed aggregate arguments may reference aliases introduced by this
         // same projection (for example prepared aggregate columns or
         // metadata/classifier placeholders), so placeholder type inference must
-        // see the projected schema even though the returned plan keeps a single
-        // final projection node.
-        let placeholder_input = LogicalPlanBuilder::from(input.clone())
-            .project(projection_exprs.clone())?
-            .build()?;
+        // see the post-coercion projected schema even though the returned plan
+        // keeps the original expressions in a single final projection node.
+        let placeholder_fields = projection_exprs
+            .iter()
+            .map(|expr| probe_coerced_field(expr, input.schema()))
+            .collect::<Result<Vec<_>>>()?;
+        let placeholder_schema = DFSchema::new_with_metadata(
+            placeholder_fields,
+            input.schema().metadata().clone(),
+        )?;
         append_missing_managed_aggregate_placeholders(
             &mut projection_exprs,
-            &placeholder_input,
+            &placeholder_schema,
             managed_aggregates,
         )?;
     }

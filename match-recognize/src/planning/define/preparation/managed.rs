@@ -17,7 +17,7 @@
 //! match-aware `DEFINE` predicates.
 
 use super::{
-    CandidatePredicate, LocalHistoryPredicate, is_safe_input_expr,
+    CandidatePredicate, LocalHistoryPredicate, is_safe_input_expr, probe_coerced_field,
     replace_managed_columns,
 };
 use crate::core::MatchMetadataColumn;
@@ -39,7 +39,7 @@ use datafusion::common::{Column, DFSchema, Result};
 use datafusion::logical_expr::expr::{AggregateFunction, BinaryExpr, NullTreatment};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
-    DistinctHandling, Expr, ExprSchemable, Operator, Volatility, WindowFunctionDefinition,
+    DistinctHandling, Expr, Operator, Volatility, WindowFunctionDefinition,
 };
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
@@ -300,7 +300,7 @@ fn probe_managed_accumulator(
     let arg_fields = params
         .args
         .iter()
-        .map(|arg| arg.to_field(schema).ok().map(|(_, f)| f))
+        .map(|arg| probe_coerced_field(arg, schema).ok().map(|(_, f)| f))
         .collect::<Option<Vec<_>>>()?;
     let coerced = fields_with_udf(&arg_fields, func.func.as_ref()).ok()?;
     if coerced.len() != params.args.len() {
@@ -330,7 +330,7 @@ fn probe_managed_accumulator(
         .order_by
         .iter()
         .map(|sort| {
-            let (_, field) = sort.expr.to_field(schema).ok()?;
+            let (_, field) = probe_coerced_field(&sort.expr, schema).ok()?;
             if !scalar_ordering_type_is_safe(field.data_type()) {
                 return None;
             }
@@ -441,8 +441,10 @@ pub(super) fn aggregate_requires_define_demand(
         || func.func.as_ref()
             == datafusion::functions_aggregate::min_max::max_udaf().as_ref())
         && !params.args.iter().all(|arg| {
-            arg.get_type(schema)
-                .is_ok_and(|ty| !ty.is_null() && scalar_ordering_type_is_safe(&ty))
+            probe_coerced_field(arg, schema).is_ok_and(|(_, field)| {
+                let ty = field.data_type();
+                !ty.is_null() && scalar_ordering_type_is_safe(ty)
+            })
         })
     {
         return true;
@@ -491,7 +493,7 @@ impl<'a> SymbolPlanner<'a> {
             .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
             .collect::<Vec<_>>();
         for expr in self.bindings.aliased_expressions_from(0) {
-            fields.push(expr.to_field(schema)?);
+            fields.push(probe_coerced_field(&expr, schema)?);
         }
         DFSchema::new_with_metadata(fields, aggregate_schema.metadata().clone())
     }
@@ -555,9 +557,11 @@ impl<'a> SymbolPlanner<'a> {
             extraction.managed_aggregates.iter().any(|aggregate| {
                 // Managed state needs a typed NULL placeholder in the input
                 // projection, even when the aggregate itself stays demanded.
-                !Expr::AggregateFunction(aggregate.func.clone())
-                    .get_type(&aggregate_schema)
-                    .is_ok_and(|data_type| scalar_value_type_is_safe(&data_type))
+                !probe_coerced_field(
+                    &Expr::AggregateFunction(aggregate.func.clone()),
+                    &aggregate_schema,
+                )
+                .is_ok_and(|(_, field)| scalar_value_type_is_safe(field.data_type()))
                     || aggregate_requires_define_demand(
                         aggregate,
                         &name,
