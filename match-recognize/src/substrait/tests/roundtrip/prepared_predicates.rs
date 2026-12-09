@@ -553,6 +553,7 @@ fn prepared_in_list_and_boolean_tests_canonicalize_losslessly() -> Result<()> {
         Field::new("wide", DataType::Int64, true),
         Field::new("unsigned", DataType::UInt64, true),
         Field::new("small_unsigned", DataType::UInt32, true),
+        Field::new("dec", DataType::Decimal128(10, 2), true),
     ]))?;
     let in_list = |expr, list, negated| {
         Expr::InList(expr::InList::new(Box::new(expr), list, negated))
@@ -675,6 +676,12 @@ fn prepared_in_list_and_boolean_tests_canonicalize_losslessly() -> Result<()> {
         (col("wide"), lit(1_i64) / col("wide")),
         (col("wide"), col("wide") % lit(0_i64)),
         (col("wide"), col("wide") % col("wide")),
+        (col("wide"), col("wide") / lit(0_i64)),
+        (col("wide"), col("wide") / lit(-1_i64)),
+        (col("wide"), col("wide") / col("wide")),
+        (col("small_unsigned"), col("small_unsigned") / lit(0_u32)),
+        (col("dec"), Expr::Negative(Box::new(col("dec")))),
+        (col("v"), Expr::Negative(Box::new(fallible.clone()))),
     ] {
         let comparison = probe.clone().eq(item.clone());
         assert!(!same_prepared_expression(
@@ -1239,16 +1246,17 @@ async fn prepared_widened_cast_and_safe_arithmetic_roundtrip() -> Result<()> {
     use datafusion::arrow::array::{Float64Array, Int16Array, Int32Array};
 
     let ctx = context_with_input().await?;
+    let schema = Schema::new(vec![
+        Field::new("ts", DataType::Int64, false),
+        Field::new("a", DataType::Int32, true),
+        Field::new("b", DataType::Int32, true),
+        Field::new("s", DataType::Int16, true),
+        Field::new("f", DataType::Float64, true),
+    ]);
     ctx.register_batch(
         "arith_input",
         RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("ts", DataType::Int64, false),
-                Field::new("a", DataType::Int32, true),
-                Field::new("b", DataType::Int32, true),
-                Field::new("s", DataType::Int16, true),
-                Field::new("f", DataType::Float64, true),
-            ])),
+            Arc::new(schema.clone()),
             vec![
                 Arc::new(Int64Array::from(vec![1, 2, 3])),
                 Arc::new(Int32Array::from(vec![Some(4), None, Some(7)])),
@@ -1265,6 +1273,12 @@ async fn prepared_widened_cast_and_safe_arithmetic_roundtrip() -> Result<()> {
         ("(ts % 1) = 0", &[3]),
         ("(f * 1.0) > 0.0", &[1]),
         ("(f / 1.0) > 0.0", &[1]),
+        ("CASE WHEN a > 0 THEN 1 ELSE 0 END = 1", &[1, 1]),
+        ("(ts / 1) > 0", &[3]),
+        ("-(-f) > 0.0", &[1]),
+        ("-(-ts) > 0", &[3]),
+        ("a BETWEEN 1.0 AND 10.0", &[1, 1]),
+        ("(a * 1.0) > 0.0", &[1, 1]),
     ] {
         let direct = sql_plan(
             &ctx,
@@ -1279,6 +1293,50 @@ async fn prepared_widened_cast_and_safe_arithmetic_roundtrip() -> Result<()> {
         for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
             assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
         }
+    }
+    let df_schema = DFSchema::try_from(schema)?;
+    let cast = |v, t| Expr::Cast(expr::Cast::new(Box::new(v), t));
+    let neg = |v| Expr::Negative(Box::new(v));
+    let case = |e: Option<Expr>, w, el: Option<Expr>| {
+        Expr::Case(expr::Case::new(
+            e.map(Box::new),
+            vec![(Box::new(w), Box::new(lit(1_i64)))],
+            el.map(Box::new),
+        ))
+    };
+    for (probe, item, allowed) in [
+        (
+            col("ts"),
+            case(None, col("a").gt(lit(0_i32)), Some(lit(0_i64))),
+            true,
+        ),
+        (col("ts"), case(Some(col("a")), lit(4_i32), None), true),
+        (
+            col("ts"),
+            case(Some(col("ts") / lit(0_i64)), lit(1_i64), None),
+            false,
+        ),
+        (col("ts"), col("ts") / lit(1_i64), true),
+        (col("ts"), col("ts") / lit(-2_i64), true),
+        (col("ts"), neg(neg(col("ts"))), true),
+        (col("f"), neg(neg(col("f"))), true),
+        (
+            col("f"),
+            cast(col("a"), DataType::Float64) * lit(1.0_f64),
+            true,
+        ),
+        (cast(col("s"), DataType::Float32), lit(1.0_f32), true),
+        (cast(col("a"), DataType::Float32), lit(1.0_f32), false),
+        (cast(col("ts"), DataType::Float64), lit(1.0_f64), false),
+    ] {
+        assert_eq!(
+            export::same_prepared_expression(
+                &probe.clone().eq(item.clone()),
+                &probe.in_list(vec![item], false),
+                &df_schema,
+            )?,
+            allowed,
+        );
     }
     Ok(())
 }
