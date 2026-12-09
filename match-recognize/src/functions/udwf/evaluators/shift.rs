@@ -51,6 +51,23 @@ fn shift_with_default_value(
     }
 
     let kept_len = len - offset;
+    if contains_dictionary(array.data_type()) {
+        // `arrow::compute::concat` merges full dictionary value arrays without
+        // compacting unused entries from sliced inputs, which can overflow
+        // narrow key types; `gather_with_default` compacts selected entries.
+        let indices: Vec<Option<usize>> = match kind {
+            NavigationKind::Prev => std::iter::repeat_n(None, offset)
+                .chain((0..kept_len).map(Some))
+                .collect(),
+            NavigationKind::Next => (offset..len)
+                .map(Some)
+                .chain(std::iter::repeat_n(None, offset))
+                .collect(),
+            NavigationKind::First | NavigationKind::Last => unreachable!(),
+        };
+        return gather_with_default(array, indices, default_value);
+    }
+
     let default_values = default_value.to_array_of_size(offset)?;
     match kind {
         NavigationKind::Prev => {
@@ -373,6 +390,49 @@ mod tests {
                     ))),
                 );
                 assert_eq!(ScalarValue::try_from_array(&result, row)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unmasked_sliced_narrow_dictionary_shift_avoids_key_overflow() -> Result<()> {
+        use datafusion::arrow::array::{AsArray, DictionaryArray, Int8Array};
+        use datafusion::arrow::datatypes::Int8Type;
+
+        let data: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from_iter_values(0..=i8::MAX),
+                Arc::new(StringViewArray::from_iter_values(
+                    (0..128).map(|i| format!("value-payload-{i}")),
+                )),
+            )?
+            .slice(10, 2),
+        );
+        for default in [None, Some("fallback-payload")] {
+            let scalar = default.map_or(ScalarValue::Null, |s| {
+                ScalarValue::Utf8View(Some(s.to_string()))
+            });
+            for (kind, expected) in [
+                (NavigationKind::Prev, [default, Some("value-payload-10")]),
+                (NavigationKind::Next, [Some("value-payload-11"), default]),
+            ] {
+                let mut evaluator = MatchRecognizeShiftEvaluator::new(
+                    false,
+                    LogicalAnchor::Last(0),
+                    1,
+                    scalar.clone(),
+                    kind,
+                    data.data_type(),
+                );
+                let result = evaluator.evaluate_all(&[Arc::clone(&data)], 2)?;
+                assert_eq!(result.data_type(), data.data_type());
+                let dict = result.as_dictionary::<Int8Type>();
+                let values = dict.values().as_string_view();
+                let decoded: Vec<_> = (0..dict.len())
+                    .map(|i| dict.key(i).map(|k| values.value(k)))
+                    .collect();
+                assert_eq!(decoded, expected, "{kind:?} default={default:?}");
             }
         }
         Ok(())
