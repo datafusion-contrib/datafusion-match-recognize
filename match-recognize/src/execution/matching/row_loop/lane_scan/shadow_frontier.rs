@@ -197,7 +197,7 @@ mod tests {
                 disjoint: d.iter().map(|(x, y)| ((*x).into(), (*y).into())).collect(),
                 implies: vec![],
             };
-            let a = analyze_replay_lag(&c, &rel, 0, true, true, false, None).unwrap();
+            let a = analyze_replay_lag(&c, &rel, 0, false).unwrap();
             let m = new_unbounded_state_memory();
             let sf = ShadowFrontier::try_new(a.sim_dom.len(), a.masks, &m).unwrap();
             (c, a.sim_dom, sf)

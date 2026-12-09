@@ -105,22 +105,33 @@ impl PairGraph<'_> {
 }
 
 /// Compute simulation dominance and a conservative replay-lag bound for an
-/// eligible static Lane automaton.
+/// eligible static Lane automaton with exact capacity.
 pub(crate) fn analyze_replay_lag(
     compiled: &CompiledAutomaton,
     relationships: &SymbolRelationships,
     greedy_mask: u64,
-    exact_capacity: bool,
-    all_static: bool,
     possessive_controls_already_verified: bool,
-    budgets: Option<(usize, usize)>,
+) -> Result<ReplayLagAnalysis> {
+    analyze_replay_lag_with_budgets(
+        compiled,
+        relationships,
+        greedy_mask,
+        possessive_controls_already_verified,
+        (MAX_PRODUCT_PAIRS, MAX_PRODUCT_WORK),
+    )
+}
+
+fn analyze_replay_lag_with_budgets(
+    compiled: &CompiledAutomaton,
+    relationships: &SymbolRelationships,
+    greedy_mask: u64,
+    possessive_controls_already_verified: bool,
+    (max_pairs, work_left): (usize, usize),
 ) -> Result<ReplayLagAnalysis> {
     let nfa = compiled.nfa();
     let state_count = nfa.state_count();
     let symbol_count = compiled.num_symbols();
-    if !all_static
-        || !exact_capacity
-        || compiled.min_match_rows() == 0
+    if compiled.min_match_rows() == 0
         || compiled.has_end_anchor()
         || !(1..=MAX_STATES).contains(&state_count)
         || symbol_count > MAX_STATES
@@ -190,7 +201,7 @@ pub(crate) fn analyze_replay_lag(
             break;
         }
     }
-    let (mut implies, mut disjoint) = ([0u64; MAX_STATES], [0u64; MAX_STATES]);
+    let mut implies = [0u64; MAX_STATES];
     (1..symbol_count).for_each(|sym| implies[sym] = 1u64 << sym);
     let find_sym = |name: &str| {
         compiled
@@ -211,25 +222,27 @@ pub(crate) fn analyze_replay_lag(
             }
         }
     }
-    let prefix_implies = |continuations_only: bool| {
-        greedy_mask != 0
-            && (0..state_count)
-                .filter(|&src| reach & (1 << src) != 0)
-                .all(|src| {
-                    edges[src].iter().all(|&(sym, tgt)| {
-                        (continuations_only && edges[tgt as usize].is_empty())
-                            || implies[sym as usize] & greedy_mask != 0
-                    })
+    // When every reachable continuing edge implies `greedy_mask`, the first row
+    // outside `greedy_mask` can only take terminal edges, so GreedyPrefix
+    // advances the replay floor on every consumed row with zero lag and the
+    // runtime never selects Shadow or reads `sim_dom`.
+    if greedy_mask != 0
+        && (0..state_count)
+            .filter(|&src| reach & (1 << src) != 0)
+            .all(|src| {
+                edges[src].iter().all(|&(sym, tgt)| {
+                    edges[tgt as usize].is_empty()
+                        || implies[sym as usize] & greedy_mask != 0
                 })
-    };
-    if prefix_implies(false) {
+            })
+    {
         return Ok(ReplayLagAnalysis {
-            sim_dom: Box::new([]),
-            masks: ShadowMasks::default(),
             bounded_replay_lag: Some(0),
             greedy_prefix_covers_continuations: true,
+            ..Default::default()
         });
     }
+    let mut disjoint = [0u64; MAX_STATES];
     for (lhs, rhs) in &relationships.disjoint {
         if let (Some(lhs), Some(rhs)) = (find_sym(lhs), find_sym(rhs)) {
             let implied_by = |target: usize| {
@@ -285,41 +298,28 @@ pub(crate) fn analyze_replay_lag(
         acc_int: accept_int,
         live,
     };
-    let (max_pairs, work_left) = budgets.unwrap_or((MAX_PRODUCT_PAIRS, MAX_PRODUCT_WORK));
-    let bounded_replay_lag = if accept_int & (1 << start) != 0 {
-        None
-    } else {
-        let mut memo = HashMap::new();
-        memo.try_reserve(max_pairs)
-            .map_err(|e| Oom(e.to_string()))?;
-        let mut graph = PairGraph {
-            edges: &edges,
-            masks,
-            accept_syms: &accept_syms,
-            implies: &implies,
-            disjoint: &disjoint,
-            sim_dom: &sim_dom,
-            memo,
-            max_pairs,
-            work_left,
-        };
-        (0..state_count as u8)
-            .filter(|&p| reach & (1 << p) != 0)
-            .try_fold(0usize, |best, p| Some(best.max(graph.dfs(p, start as u8)?)))
+    let mut memo = HashMap::new();
+    memo.try_reserve(max_pairs)
+        .map_err(|e| Oom(e.to_string()))?;
+    let mut graph = PairGraph {
+        edges: &edges,
+        masks,
+        accept_syms: &accept_syms,
+        implies: &implies,
+        disjoint: &disjoint,
+        sim_dom: &sim_dom,
+        memo,
+        max_pairs,
+        work_left,
     };
-    let greedy_prefix_covers_continuations = prefix_implies(true);
-    // When GreedyPrefix covers every continuing edge, the runtime always selects
-    // GreedyPrefix over Shadow and never uses the simulation table.
-    let (sim_dom, masks) = if greedy_prefix_covers_continuations {
-        (Box::new([]) as Box<[u64]>, ShadowMasks::default())
-    } else {
-        (sim_dom, masks)
-    };
+    let bounded_replay_lag = (0..state_count as u8)
+        .filter(|&p| reach & (1 << p) != 0)
+        .try_fold(0usize, |best, p| Some(best.max(graph.dfs(p, start as u8)?)));
     Ok(ReplayLagAnalysis {
         sim_dom,
         masks,
         bounded_replay_lag,
-        greedy_prefix_covers_continuations,
+        greedy_prefix_covers_continuations: false,
     })
 }
 
@@ -339,14 +339,21 @@ mod tests {
             disjoint: d.iter().map(|(x, y)| ((*x).into(), (*y).into())).collect(),
             implies: i.iter().map(|(x, y)| ((*x).into(), (*y).into())).collect(),
         };
-        let lag_b = |pat: P, d: &[(&str, &str)], i: &[(&str, &str)], b| {
-            let norm = NormalizedPattern::Ast(pat.clone());
+        let compile = |pat: P| {
             let names: Vec<String> = pat.symbol_names().into_iter().collect();
+            let norm = NormalizedPattern::Ast(pat);
             let c = CompiledAutomaton::compile(&norm, &names).unwrap();
             let gm = greedy_prefix_mask(&norm, &c);
-            analyze_replay_lag(&c, &rel(d, i), gm, true, true, false, b).unwrap()
+            (c, gm)
         };
-        let lag = |pat: P, d, i| lag_b(pat, d, i, None);
+        let lag = |pat: P, d: &[(&str, &str)], i: &[(&str, &str)]| {
+            let (c, gm) = compile(pat);
+            analyze_replay_lag(&c, &rel(d, i), gm, false).unwrap()
+        };
+        let lag_b = |pat: P, d: &[(&str, &str)], i: &[(&str, &str)], b| {
+            let (c, gm) = compile(pat);
+            analyze_replay_lag_with_budgets(&c, &rel(d, i), gm, false, b).unwrap()
+        };
         let (a, b, c, d) = (sym("A"), sym("B"), sym("C"), sym("D"));
         let (ab, abc) = (&[("A", "B")][..], &[("A", "B"), ("A", "C"), ("B", "C")][..]);
         let ia = &[("B", "A"), ("C", "A")][..];
@@ -374,14 +381,22 @@ mod tests {
         }
         // Mandatory `^` and greedy-prefix-covered patterns do not store sim_dom.
         assert!(lag(anc, &[], &[]).sim_dom.is_empty());
-        let gp_disjoint = lag(ap_b.clone(), ab, &[]);
-        assert!(gp_disjoint.greedy_prefix_covers_continuations);
-        assert!(gp_disjoint.sim_dom.is_empty());
-        let gp_implied = lag(ap_bp_c.clone(), &[], ia);
-        assert!(gp_implied.greedy_prefix_covers_continuations);
-        assert!(gp_implied.sim_dom.is_empty());
+        let ap_branch = P::Concat(vec![
+            pl(a.clone()),
+            P::Alternation(vec![ap_b.clone(), c.clone()]),
+        ]);
+        for (pat, dj, im) in [
+            (ap_b.clone(), ab, &[][..]),
+            (ap_bp_c.clone(), &[], ia),
+            (ap_branch, &[], &[]),
+        ] {
+            let gp = lag(pat.clone(), dj, im);
+            assert_eq!(gp.bounded_replay_lag, Some(0), "{pat:?}");
+            assert!(gp.greedy_prefix_covers_continuations, "{pat:?}");
+            assert!(gp.sim_dom.is_empty(), "{pat:?}");
+        }
 
-        let ov = lag(a_bp_c.clone(), &[], &[]);
+        let ov = lag(a_bp_c, &[], &[]);
         assert!(
             ov.sim_dom
                 .iter()
@@ -401,22 +416,6 @@ mod tests {
             assert!(res.sim_dom.is_empty(), "{pat:?}");
             assert_eq!(res.bounded_replay_lag, None, "{pat:?}");
         }
-        let norm = NormalizedPattern::Ast(a_bp_c.clone());
-        let comp =
-            CompiledAutomaton::compile(&norm, &["A".into(), "B".into(), "C".into()])
-                .unwrap();
-        let inexact = analyze_replay_lag(
-            &comp,
-            &SymbolRelationships::default(),
-            0,
-            false,
-            true,
-            true,
-            None,
-        )
-        .unwrap();
-        assert!(inexact.sim_dom.is_empty());
-        assert_eq!(inexact.bounded_replay_lag, None);
 
         let perm = P::Permute(vec![Symbol::Named("A".into()), Symbol::Named("B".into())]);
         let bb_c = P::Concat(vec![pl(P::Concat(vec![b.clone(), b])), c.clone()]);
@@ -437,10 +436,7 @@ mod tests {
         }
         let alt = P::Alternation(vec![ap_b, ac]);
         for (b, exp) in [((256, 4096), Some(1)), ((0, 4096), None), ((256, 1), None)] {
-            assert_eq!(
-                lag_b(alt.clone(), abc, &[], Some(b)).bounded_replay_lag,
-                exp
-            );
+            assert_eq!(lag_b(alt.clone(), abc, &[], b).bounded_replay_lag, exp);
         }
     }
 }

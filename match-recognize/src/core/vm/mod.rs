@@ -499,19 +499,6 @@ pub enum NavigationLocation {
     PrevBuffer { index: usize, depth: usize },
 }
 
-/// History location and canonical extraction column for a managed aggregate.
-#[derive(Debug, Clone, Copy)]
-pub struct NavigationInput<'a> {
-    /// Role and physical storage offset.
-    pub location: NavigationLocation,
-    /// Packed value representation and width.
-    pub domain: NavigationValueDomain,
-    /// Exact spelling from the domain's extraction table.
-    pub column_name: &'a str,
-    /// Caller-supplied default for a missing position. Physical binding casts it to the output type.
-    pub default_value: Option<&'a ScalarValue>,
-}
-
 /// One accepted row's update to an aggregate, in managed aggregate order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
@@ -539,16 +526,11 @@ impl RegisterWriter {
         }
     }
 
-    /// The input whose SQL validity governs the whole update.
-    pub const fn null_input(&self) -> Option<usize> {
+    /// Whether the input's SQL validity governs the whole update.
+    pub const fn is_nullable(&self) -> bool {
         match *self {
-            Self::Count { input, .. } => input,
-            Self::Accumulate {
-                input,
-                nullable: true,
-                ..
-            } => Some(input),
-            Self::Accumulate { .. } => None,
+            Self::Count { input, .. } => input.is_some(),
+            Self::Accumulate { nullable, .. } => nullable,
         }
     }
 }

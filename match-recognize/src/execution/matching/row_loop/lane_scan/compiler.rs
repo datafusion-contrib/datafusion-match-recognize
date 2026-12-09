@@ -481,15 +481,8 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         && compiled.min_match_rows() > 0
         && !boundary_anchors.requires_partition_end()
     {
-        let replay_lag = analyze_replay_lag(
-            compiled,
-            relationships,
-            facts.greedy_prefix_mask,
-            exact_capacity,
-            all_static,
-            true,
-            None,
-        )?;
+        let replay_lag =
+            analyze_replay_lag(compiled, relationships, facts.greedy_prefix_mask, true)?;
         lane.attach_replay_lag(replay_lag, source_relative_limit_bytes);
     }
     if facts.allow_optional_probe_remap {
@@ -597,9 +590,7 @@ impl LaneScanProgram {
             } else {
                 replay_lag.sim_dom = Box::new([]);
                 replay_lag.masks = Default::default();
-                if !replay_lag.greedy_prefix_covers_continuations {
-                    replay_lag.bounded_replay_lag = None;
-                }
+                replay_lag.bounded_replay_lag = None;
             }
         }
         self.greedy_prefix_covers_continuations =

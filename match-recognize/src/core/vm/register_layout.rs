@@ -20,12 +20,11 @@
 
 use crate::core::MatchMetadataColumn;
 use crate::core::vm::NavigationSource;
-use datafusion::common::ScalarValue;
 
 use super::{
     AggregateKind, AggregateValueSource, MAX_FIRST_OFFSET, MAX_NAV_SLOTS,
     MAX_PREV_BUFFERS, MAX_PREV_DEPTH, MAX_REGISTERS, MAX_VM_NAV_D128_VALUES,
-    MAX_VM_NAV_VALUES, MAX_VM_ROW_VALUES, NavSlotInfo, NavigationInput, NavigationLayout,
+    MAX_VM_NAV_VALUES, MAX_VM_ROW_VALUES, NavSlotInfo, NavigationLayout,
     NavigationLocation, NavigationValueDomain, SlotInfo, SlotValueType, VmTier,
 };
 
@@ -406,111 +405,87 @@ impl RegisterLayoutBuilder {
     }
 }
 
-impl AggregateValueSource {
-    /// Resolve a managed navigation source against its slot and extraction tables.
-    /// Non-navigation projections return `None`. Physical schema binding uses
-    /// this lookup, including PREV buffer depth.
-    pub fn navigation_input<'a>(
-        &'a self,
+impl NavigationSource<NavigationLocation> {
+    /// Resolve this managed navigation source against its slot and extraction
+    /// tables and return its canonical extraction column name. Physical schema
+    /// binding uses this lookup, including PREV buffer depth.
+    pub fn resolve_column_name<'a>(
+        &self,
         registers: &'a RegisterLayout,
-    ) -> Result<Option<NavigationInput<'a>>, String> {
-        let Self::Navigation(NavigationSource {
-            location,
-            domain,
-            default_value,
-        }) = self
-        else {
-            return Ok(None);
+    ) -> Result<&'a str, String> {
+        use NavigationLocation as L;
+        let label = match self.location {
+            L::First(_) => "FIRST",
+            L::Last(_) => "LAST",
+            L::Prev(_) => "PREV",
+            L::PrevBuffer { .. } => "PREV buffer",
         };
-        resolve_navigation_input(*location, *domain, default_value.as_ref(), registers)
-            .map(Some)
-    }
-}
-
-fn resolve_navigation_input<'a>(
-    location: NavigationLocation,
-    domain: NavigationValueDomain,
-    default_value: Option<&'a ScalarValue>,
-    registers: &'a RegisterLayout,
-) -> Result<NavigationInput<'a>, String> {
-    use NavigationLocation as L;
-    let label = match location {
-        L::First(_) => "FIRST",
-        L::Last(_) => "LAST",
-        L::Prev(_) => "PREV",
-        L::PrevBuffer { .. } => "PREV buffer",
-    };
-    let layout = registers.navigation_layout.as_ref().ok_or_else(|| {
-        format!("aggregate {label} source has no navigation layout metadata")
-    })?;
-    let slot_input = |slots: &[NavSlotInfo], index| {
-        let info = matching_navigation_entry(
-            slots.iter().filter(|s| s.nav_slot == index),
-            domain,
-            |s| s.domain,
-            label,
-            index,
-        )?;
-        Ok::<_, String>(info.value_idx)
-    };
-    let value = match location {
-        L::First(index) => slot_input(&layout.first_slots, index)?,
-        L::Last(index) => slot_input(&layout.last_slots, index)?,
-        L::Prev(index) => slot_input(&layout.prev_slots, index)?,
-        L::PrevBuffer { index, depth } => {
+        let layout = registers.navigation_layout.as_ref().ok_or_else(|| {
+            format!("aggregate {label} source has no navigation layout metadata")
+        })?;
+        let slot_input = |slots: &[NavSlotInfo], index| {
             let info = matching_navigation_entry(
-                layout
-                    .prev_buffer_slots
-                    .iter()
-                    .filter(|b| b.buffer_idx == index),
-                domain,
-                |b| b.domain,
+                slots.iter().filter(|s| s.nav_slot == index),
+                self.domain,
+                |s| s.domain,
                 label,
                 index,
             )?;
-            if depth > info.depth {
-                return Err(format!(
-                    "aggregate PREV buffer source depth exceeds navigation layout (source={depth}, metadata={})",
-                    info.depth
-                ));
+            Ok::<_, String>(info.value_idx)
+        };
+        let value = match self.location {
+            L::First(index) => slot_input(&layout.first_slots, index)?,
+            L::Last(index) => slot_input(&layout.last_slots, index)?,
+            L::Prev(index) => slot_input(&layout.prev_slots, index)?,
+            L::PrevBuffer { index, depth } => {
+                let info = matching_navigation_entry(
+                    layout
+                        .prev_buffer_slots
+                        .iter()
+                        .filter(|b| b.buffer_idx == index),
+                    self.domain,
+                    |b| b.domain,
+                    label,
+                    index,
+                )?;
+                if depth > info.depth {
+                    return Err(format!(
+                        "aggregate PREV buffer source depth exceeds navigation layout (source={depth}, metadata={})",
+                        info.depth
+                    ));
+                }
+                info.value_idx
             }
-            info.value_idx
-        }
-    };
-    let column_name: &str = match domain {
-        NavigationValueDomain::Primitive => registers
-            .nav_column_names
-            .get(value)
-            .map(String::as_str)
-            .ok_or_else(|| {
-                format!(
-                    "aggregate {label} navigation value index {value} is outside its extraction table"
-                )
-            })?,
-        NavigationValueDomain::Decimal128 => registers
-            .nav_d128_column_names
-            .get(value)
-            .map(String::as_str)
-            .ok_or_else(|| {
-                format!(
-                    "aggregate {label} navigation value index {value} is outside its extraction table"
-                )
-            })?,
-        NavigationValueDomain::Classifier => {
-            if value != 0 {
-                return Err(format!(
-                    "aggregate {label} classifier navigation value index must be zero (idx={value})"
-                ));
+        };
+        match self.domain {
+            NavigationValueDomain::Primitive => registers
+                .nav_column_names
+                .get(value)
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    format!(
+                        "aggregate {label} navigation value index {value} is outside its extraction table"
+                    )
+                }),
+            NavigationValueDomain::Decimal128 => registers
+                .nav_d128_column_names
+                .get(value)
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    format!(
+                        "aggregate {label} navigation value index {value} is outside its extraction table"
+                    )
+                }),
+            NavigationValueDomain::Classifier => {
+                if value != 0 {
+                    return Err(format!(
+                        "aggregate {label} classifier navigation value index must be zero (idx={value})"
+                    ));
+                }
+                Ok(MatchMetadataColumn::Classifier.as_ref())
             }
-            MatchMetadataColumn::Classifier.as_ref()
         }
-    };
-    Ok(NavigationInput {
-        location,
-        domain,
-        column_name,
-        default_value,
-    })
+    }
 }
 
 fn matching_navigation_entry<'a, T>(

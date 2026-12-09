@@ -25,13 +25,16 @@ use crate::core::vm::{
     AggregateKind, SlotValueType, StatisticalPopulation, VarianceProjection,
 };
 use crate::core::{MatchMetadataColumn, Pattern, Symbol, classifier_bits_col_name};
+use datafusion::arrow::array::types::{
+    Decimal256Type, validate_decimal_precision_and_scale,
+};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::{Expr, expr::AggregateFunction};
 
 use crate::planning::extract::is_plain_aggregate;
 use crate::planning::logical::{LogicalManagedAggregate, LogicalMatchProgram};
-use crate::planning::predicate::direct_column_name;
+use crate::planning::predicate::{direct_column_name, vm_type_from_data_type};
 use crate::planning::semantic_metadata::{
     aggregate_references_semantic_metadata, is_managed_classifier_navigation_aggregate,
 };
@@ -306,8 +309,7 @@ fn navigation_recipe(
                 .find(|field| field.name() == &column)
                 .or_else(|| schema_field(input_schema, &column))?
                 .data_type();
-            if crate::planning::predicate::vm_type_from_data_type(data_type, true)
-                .is_some()
+            if supports_leading_first_type(data_type)
                 && leading_symbol(program.pattern()).is_some_and(|name| {
                     aggregate
                         .symbol()
@@ -320,6 +322,16 @@ fn navigation_recipe(
     }
     NavigationRequest::interpret(aggregate, program, family, input_schema)
         .map(RegisterAggregateRecipe::Navigation)
+}
+
+fn supports_leading_first_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Decimal256(p, s) => {
+            validate_decimal_precision_and_scale::<Decimal256Type>(*p, *s).is_ok()
+        }
+        DataType::FixedSizeBinary(1..=16) => true,
+        _ => vm_type_from_data_type(data_type, true).is_some(),
+    }
 }
 
 /// Conservative proof that every match consumes this symbol at its first row.
