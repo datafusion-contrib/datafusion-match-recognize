@@ -79,22 +79,23 @@ fn probe_coerced_field(
 
 /// Coerce an untyped `DataType::Null` DEFINE predicate to `DataType::Boolean`
 /// via `CAST`, preserving fallible or volatile subexpressions.
-fn coerce_define_predicate(
+pub(crate) fn coerce_define_predicate(
     name: &str,
-    predicate: Expr,
+    predicate: &mut Expr,
     schema: &DFSchema,
-) -> Result<Expr> {
+) -> Result<()> {
     // Probe without retaining casts so session-aware `TypeCoercion` still owns
     // timestamp casts and reports invalid subexpressions cleanly.
-    let data_type = probe_coerced_field(&predicate, schema)
+    let data_type = probe_coerced_field(predicate, schema)
         .map(|(_, field)| field.data_type().clone())
         .or_else(|_| predicate.get_type(schema))?;
     match data_type {
-        DataType::Boolean => Ok(predicate),
-        DataType::Null => Ok(Expr::Cast(Cast::new(
-            Box::new(predicate),
-            DataType::Boolean,
-        ))),
+        DataType::Boolean => Ok(()),
+        DataType::Null => {
+            let inner = std::mem::replace(predicate, lit(true));
+            *predicate = Expr::Cast(Cast::new(Box::new(inner), DataType::Boolean));
+            Ok(())
+        }
         data_type => plan_err!(
             "MATCH_RECOGNIZE DEFINE predicate for symbol '{name}' must be Boolean, got {data_type}"
         ),
@@ -147,8 +148,7 @@ fn coerce_planned_define_types(
     symbols: &mut [NamedExpr],
 ) -> Result<()> {
     for symbol in symbols {
-        let expr = std::mem::replace(&mut symbol.expr, lit(true));
-        symbol.expr = coerce_define_predicate(&symbol.name, expr, schema)?;
+        coerce_define_predicate(&symbol.name, &mut symbol.expr, schema)?;
     }
     Ok(())
 }

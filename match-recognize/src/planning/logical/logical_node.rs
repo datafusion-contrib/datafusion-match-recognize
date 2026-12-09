@@ -28,6 +28,7 @@ use crate::core::{
     RowsPerMatch,
 };
 use crate::planning::bound_expr_lowering::{LoweredSourceMatch, lower_bound_match_spec};
+use crate::planning::define::preparation::coerce_define_predicate;
 use crate::planning::define::{MatchRecognizeRequirements, requirements_for_lowered};
 use crate::planning::hybrid_guard::build_logical_hybrid_guard;
 use crate::planning::logical::utils::{
@@ -42,13 +43,13 @@ use crate::planning::source::{
     canonicalize_bound_match_spec,
 };
 use crate::planning::{MatchRecognizePlanningContext, NamedExpr};
-use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, plan_err};
 use datafusion::logical_expr::Extension;
+#[cfg(test)]
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{
-    Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, Projection, col, lit,
+    Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, Projection, col,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
@@ -311,19 +312,7 @@ impl MatchRecognize {
         let mut program = LogicalMatchProgram::try_new(program)?;
         for symbol in &mut program.symbols {
             if let LogicalSymbolPredicate::Static { expr } = &mut symbol.predicate {
-                match expr.get_type(input.schema())? {
-                    DataType::Boolean => {}
-                    DataType::Null => {
-                        let inner = std::mem::replace(expr, lit(true));
-                        *expr = Expr::Cast(Cast::new(Box::new(inner), DataType::Boolean));
-                    }
-                    data_type => {
-                        return datafusion::common::plan_err!(
-                            "MATCH_RECOGNIZE static predicate for symbol '{}' must be Boolean, got {data_type}",
-                            symbol.name
-                        );
-                    }
-                }
+                coerce_define_predicate(&symbol.name, expr, input.schema())?;
             }
         }
         Self::from_program(input, program, bound_source, Arc::default())
@@ -1277,6 +1266,62 @@ mod logical_node_udf_core_tests {
         assert!(matches!(retained, LogicalPlan::Filter(_)));
         Ok(())
     }
+
+    #[test]
+    fn static_predicate_coercion_probes_post_coercion_types() -> Result<()> {
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::common::ScalarValue;
+        use datafusion::functions::core::{greatest, nullif};
+        use datafusion::logical_expr::EmptyRelation;
+
+        let dict = |k| DataType::Dictionary(Box::new(k), Box::new(DataType::Boolean));
+        let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
+            Field::new("d1", dict(DataType::Int8), true),
+            Field::new("d2", dict(DataType::Int32), true),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new(symbol_col_name("A"), DataType::Boolean, false),
+        ]))?);
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema,
+        });
+        let build = |predicate: Expr| {
+            MatchRecognize::try_new(
+                input.clone(),
+                LogicalMatchProgramInput {
+                    partition_by: vec![],
+                    order_by: vec![],
+                    after_skip: AfterMatchSkip::PastLastRow,
+                    pattern: Pattern::Symbol(Symbol::Named("A".into())),
+                    symbols: vec![LogicalSymbolInput::static_("A", predicate)],
+                    match_aware: None,
+                    output: LogicalMatchOutput::rows(
+                        RowsPerMatch::OneRow,
+                        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+                    ),
+                    symbol_relationships: Default::default(),
+                },
+            )
+        };
+
+        for predicate in [
+            nullif().call(vec![col("d1"), col("d2")]),
+            greatest().call(vec![col("d1"), col("d2")]),
+            greatest().call(vec![lit(ScalarValue::Null), col("flag")]),
+        ] {
+            let node = build(predicate.clone())?;
+            assert_eq!(
+                node.program().symbols()[0].predicate().static_expr(),
+                Some(&predicate)
+            );
+        }
+        let err = build(lit(1_i64)).expect_err("Int64 static predicate must fail");
+        assert!(
+            err.to_string().contains("must be Boolean, got Int64"),
+            "{err}"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1287,10 +1332,11 @@ mod grouped_output_tests {
     use crate::planning::expressions::test_support::prepare_symbol_fields;
     use crate::planning::logical::{LogicalSelectedMatchSummary, is_matched_expr};
     use crate::planning::symbol_relationships::SymbolRelationships;
+    use datafusion::arrow::datatypes::DataType;
     use datafusion::common::ScalarValue;
     use datafusion::functions_aggregate::sum::sum;
     use datafusion::logical_expr::expr::AggregateFunction;
-    use datafusion::logical_expr::{Aggregate, AggregateUDF, LogicalPlanBuilder};
+    use datafusion::logical_expr::{Aggregate, AggregateUDF, LogicalPlanBuilder, lit};
 
     fn single_summary_node(
         input: LogicalPlan,
