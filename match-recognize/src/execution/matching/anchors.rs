@@ -159,11 +159,12 @@ impl AnchorJumps {
             return (Some(cursor..limit), 0);
         };
         let max = anchor.max_before.expect("bounded jump anchor");
+        let search_end = limit.saturating_add(max).min(batch_end);
         let from = self
             .searched
             .max(cursor.saturating_add(anchor.min_before))
-            .min(batch_end);
-        let end = from.saturating_add(COARSE_WORK_BATCH_SIZE).min(batch_end);
+            .min(search_end);
+        let end = from.saturating_add(COARSE_WORK_BATCH_SIZE).min(search_end);
         let scanned = end - from;
         if let Some(i) = find_anchor(&words[from - base..end - base], anchor.mask) {
             let hit = from + i;
@@ -181,7 +182,7 @@ impl AnchorJumps {
             return (Some(start..stop), scanned);
         }
         self.searched = end;
-        if end < batch_end {
+        if end < search_end {
             return (None, scanned);
         }
         let next = if closed_tail {
@@ -534,6 +535,34 @@ mod tests {
         assert_eq!(
             jumps.step(&words[..], 0, 9, words.len(), true).0,
             Some(138..147)
+        );
+    }
+
+    #[test]
+    fn trimmed_start_end_stops_jump_scan_at_limit_plus_max() {
+        let clause = RequiredAnchor {
+            mask: 4,
+            min_before: 1,
+            max_before: Some(4),
+        };
+        let mut words = [1u64; 256];
+        let base = 100;
+        let start_end = base + 20;
+        // Row `limit + max` cannot admit a start below `limit` and is not scanned.
+        words[24] |= 4;
+        for closed in [false, true] {
+            let mut jumps = AnchorJumps::new(Some(clause));
+            assert_eq!(
+                jumps.step(&words, base, base, start_end, closed),
+                (Some(start_end..start_end), 23)
+            );
+        }
+        // Row `limit + max - 1` still admits `limit - 1`.
+        words[23] |= 4;
+        let mut jumps = AnchorJumps::new(Some(clause));
+        assert_eq!(
+            jumps.step(&words, base, base, start_end, false),
+            (Some(start_end - 1..start_end), 23)
         );
     }
 }
