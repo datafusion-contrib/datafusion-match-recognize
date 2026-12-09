@@ -24,7 +24,9 @@ use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion::logical_expr::simplify::SimplifyContext;
-use datafusion::logical_expr::{ExprSchemable, Operator, Projection, Volatility, lit};
+use datafusion::logical_expr::{
+    ExprSchemable, Operator, Projection, Volatility, Window, lit,
+};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 
 /// Derive the input relation to use when exporting a matcher node.
@@ -103,24 +105,50 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                 else {
                     break;
                 };
-                peeled
+                peeled.as_ref()
             }
-            LogicalPlan::Window(window) => {
+            LogicalPlan::Window(_) => {
                 let source_schema = source.input().schema();
-                // Collect consecutive non-boundary windows so a shared CSE
-                // projection beneath the deepest layer inlines into every layer.
-                let mut windows = vec![window];
-                let mut below = &window.input;
-                while let LogicalPlan::Window(inner) = below.as_ref() {
-                    if has_columns(below.schema(), &required)
-                        && source_fields_only(below.schema(), source_schema)
+                let is_caller_window = |w: &Window| {
+                    w.window_expr
+                        .iter()
+                        .any(|e| node.prepared_expr(&e.qualified_name().1).is_none())
+                };
+                // Collect consecutive matcher-prepared windows, stopping at a
+                // clean source boundary or a caller-owned window carrying CSE
+                // helper columns.
+                let mut windows = Vec::new();
+                let mut below = input;
+                while let LogicalPlan::Window(inner) = below {
+                    if (has_columns(below.schema(), &required)
+                        && source_fields_only(below.schema(), source_schema))
+                        || (is_caller_window(inner)
+                            && source_fields_plus_cse(below.schema(), source_schema))
                     {
                         break;
                     }
                     windows.push(inner);
-                    below = &inner.input;
+                    below = inner.input.as_ref();
                 }
-                let (cse, window_input) = match below.as_ref() {
+                let mut wrapped_caller = None;
+                let (cse, window_input) = match below {
+                    LogicalPlan::Window(caller_win)
+                        if is_caller_window(caller_win)
+                            && source_fields_plus_cse(below.schema(), source_schema) =>
+                    {
+                        let Some((wrapped, cse_layers)) = wrap_caller_window_without_cse(
+                            below,
+                            &required,
+                            source_schema,
+                        )?
+                        else {
+                            return plan_err!(
+                                "MATCH_RECOGNIZE Substrait export cannot preserve rewritten CSE projection below caller window"
+                            );
+                        };
+                        wrapped_caller = Some(wrapped);
+                        (WindowCse::UnderCaller(cse_layers), below)
+                    }
                     LogicalPlan::Projection(cse_proj)
                         if is_cse_projection(cse_proj, source_schema) =>
                     {
@@ -136,24 +164,44 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                                 "MATCH_RECOGNIZE Substrait export cannot preserve rewritten CSE projection below prepared window"
                             );
                         };
-                        (Some((cse_proj.schema.as_ref(), cse_exprs)), child_plan)
+                        (
+                            WindowCse::Peeled(cse_proj.schema.as_ref(), cse_exprs),
+                            child_plan.as_ref(),
+                        )
                     }
-                    _ => (None, below),
+                    _ => (WindowCse::None, below),
                 };
                 // Source windows remain above the boundary checked earlier.
                 // Validate peeled windows bottom-up against the schema below them.
-                let mut current_schema = Cow::Borrowed(window_input.schema().as_ref());
+                let mut current_schema = Cow::Borrowed(
+                    wrapped_caller
+                        .as_ref()
+                        .map_or(window_input.schema().as_ref(), |p| p.schema().as_ref()),
+                );
                 let total = windows.len();
                 for (layer_idx, layer) in windows.into_iter().rev().enumerate() {
                     let window_exprs = match &cse {
-                        Some((cse_schema, cse_exprs)) => {
+                        WindowCse::Peeled(cse_schema, cse_exprs) => {
                             Cow::Owned(inline_projection_exprs(
                                 layer.window_expr.clone(),
                                 cse_schema,
                                 cse_exprs,
+                                None,
                             )?)
                         }
-                        None => Cow::Borrowed(layer.window_expr.as_slice()),
+                        WindowCse::UnderCaller(cse_layers) => {
+                            let mut exprs = layer.window_expr.clone();
+                            for cse_proj in cse_layers {
+                                exprs = inline_projection_exprs(
+                                    exprs,
+                                    &cse_proj.schema,
+                                    &cse_proj.expr,
+                                    Some(source_schema),
+                                )?;
+                            }
+                            Cow::Owned(exprs)
+                        }
+                        WindowCse::None => Cow::Borrowed(layer.window_expr.as_slice()),
                     };
                     for expr in window_exprs.as_ref() {
                         let (_, name) = expr.qualified_name();
@@ -190,6 +238,10 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                             current_schema.metadata().clone(),
                         )?);
                     }
+                }
+                drop(current_schema);
+                if let Some(wrapped) = wrapped_caller {
+                    return Ok(wrapped);
                 }
                 window_input
             }
@@ -255,33 +307,166 @@ fn source_fields_only(schema: &DFSchema, source: &DFSchema) -> bool {
     })
 }
 
+enum WindowCse<'a> {
+    None,
+    Peeled(&'a DFSchema, Vec<Expr>),
+    UnderCaller(Vec<&'a Projection>),
+}
+
+fn is_cse_field(
+    qualifier: Option<&TableReference>,
+    field: &Field,
+    source: &DFSchema,
+) -> bool {
+    qualifier.is_none()
+        && field.name().starts_with("__common_expr_")
+        && source
+            .qualified_field_from_column(&Column::new(
+                None::<TableReference>,
+                field.name(),
+            ))
+            .is_err()
+}
+
+fn source_fields_plus_cse(schema: &DFSchema, source: &DFSchema) -> bool {
+    let mut has_cse = false;
+    for (qualifier, field) in schema.iter() {
+        if is_cse_field(qualifier, field, source) {
+            has_cse = true;
+        } else if source
+            .qualified_field_from_column(&Column::new(qualifier.cloned(), field.name()))
+            .is_err()
+        {
+            return false;
+        }
+    }
+    has_cse
+}
+
 fn is_cse_projection(projection: &Projection, source: &DFSchema) -> bool {
-    projection.schema.iter().any(|(q, f)| {
-        q.is_none()
-            && f.name().starts_with("__common_expr_")
-            && source
-                .qualified_field_from_column(&Column::new(
-                    None::<TableReference>,
-                    f.name(),
-                ))
-                .is_err()
-    })
+    projection
+        .schema
+        .iter()
+        .any(|(q, f)| is_cse_field(q, f, source))
+}
+
+fn wrap_caller_window_without_cse<'a>(
+    below: &'a LogicalPlan,
+    required: &BTreeSet<Column>,
+    source_schema: &DFSchema,
+) -> Result<Option<(LogicalPlan, Vec<&'a Projection>)>> {
+    let mut caller_windows = Vec::new();
+    let mut cursor = below;
+    while let LogicalPlan::Window(w) = cursor {
+        caller_windows.push(w);
+        cursor = w.input.as_ref();
+    }
+    let mut cse_layers = Vec::new();
+    while let LogicalPlan::Projection(cse_proj) = cursor {
+        if !is_cse_projection(cse_proj, source_schema) {
+            break;
+        }
+        cse_layers.push(cse_proj);
+        cursor = cse_proj.input.as_ref();
+    }
+    if cse_layers.is_empty() {
+        return Ok(None);
+    }
+    let missing: Vec<&Column> = required
+        .iter()
+        .filter(|col| below.schema().qualified_field_from_column(col).is_err())
+        .collect();
+    let rebuilt = if missing.is_empty() {
+        Arc::new(below.clone())
+    } else {
+        // Recover DEFINE-only source columns pruned from pure CSE helper
+        // projections when the child beneath them still supplies those columns.
+        for cse_proj in &cse_layers {
+            let child_schema = cse_proj.input.schema();
+            for (index, (q, f)) in cse_proj.schema.iter().enumerate() {
+                if is_cse_field(q, f, source_schema) {
+                    continue;
+                }
+                let col = Column::new(q.cloned(), f.name());
+                let Expr::Column(projected) = cse_proj.expr[index].clone().unalias()
+                else {
+                    return Ok(None);
+                };
+                let (Ok(projected_field), Ok(expected_field)) = (
+                    child_schema.qualified_field_from_column(&projected),
+                    child_schema.qualified_field_from_column(&col),
+                ) else {
+                    return Ok(None);
+                };
+                if projected_field != expected_field {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut recovered = BTreeSet::new();
+        for col in missing {
+            let (Ok((u_q, u_f)), Ok((s_q, s_f))) = (
+                cursor.schema().qualified_field_from_column(col),
+                source_schema.qualified_field_from_column(col),
+            ) else {
+                return Ok(None);
+            };
+            if u_q != s_q
+                || u_f.name() != s_f.name()
+                || u_f.data_type() != s_f.data_type()
+            {
+                return Ok(None);
+            }
+            recovered.insert(Column::new(u_q.cloned(), u_f.name()));
+        }
+        let mut plan = Arc::new(cursor.clone());
+        for cse_proj in cse_layers.iter().rev() {
+            let mut exprs = cse_proj.expr.clone();
+            for col in &recovered {
+                if cse_proj.schema.index_of_column(col).is_err() {
+                    exprs.push(Expr::Column(col.clone()));
+                }
+            }
+            plan = Arc::new(LogicalPlan::Projection(Projection::try_new(exprs, plan)?));
+        }
+        for caller_win in caller_windows.iter().rev() {
+            plan = Arc::new(LogicalPlan::Window(Window::try_new(
+                caller_win.window_expr.clone(),
+                plan,
+            )?));
+        }
+        plan
+    };
+    let proj_exprs = rebuilt
+        .schema()
+        .iter()
+        .filter(|&(q, f)| !is_cse_field(q, f, source_schema))
+        .map(|(q, f)| Expr::Column(Column::new(q.cloned(), f.name())))
+        .collect();
+    let wrapped = LogicalPlan::Projection(Projection::try_new(proj_exprs, rebuilt)?);
+    Ok(Some((wrapped, cse_layers)))
 }
 
 fn inline_projection_exprs(
     exprs: Vec<Expr>,
     schema: &DFSchema,
     projection_exprs: &[Expr],
+    cse_only_source: Option<&DFSchema>,
 ) -> Result<Vec<Expr>> {
     exprs
         .into_iter()
         .map(|expr| {
             expr.transform_up(|sub| match sub {
                 Expr::Column(col) => match schema.index_of_column(&col) {
-                    Ok(idx) => {
+                    Ok(idx)
+                        if cse_only_source.is_none_or(|source| {
+                            let (q, f) = schema.qualified_field(idx);
+                            is_cse_field(q, f, source)
+                        }) =>
+                    {
                         Ok(Transformed::yes(projection_exprs[idx].clone().unalias()))
                     }
-                    Err(_) => Ok(Transformed::no(Expr::Column(col))),
+                    _ => Ok(Transformed::no(Expr::Column(col))),
                 },
                 other => Ok(Transformed::no(other)),
             })
@@ -302,7 +487,7 @@ fn compose_cse_projections<'a>(
         if !is_cse_projection(inner, source) {
             break;
         }
-        exprs = inline_projection_exprs(exprs, &inner.schema, &inner.expr)?;
+        exprs = inline_projection_exprs(exprs, &inner.schema, &inner.expr, None)?;
         child = &inner.input;
     }
     Ok((exprs, child))
@@ -360,9 +545,7 @@ fn validate_prepared_projection(
     for (index, (qualifier, field)) in schema.iter().enumerate() {
         let column = Column::new(qualifier.cloned(), field.name());
         if source.qualified_field_from_column(&column).is_ok()
-            || (allow_cse
-                && qualifier.is_none()
-                && field.name().starts_with("__common_expr_"))
+            || (allow_cse && is_cse_field(qualifier, field, source))
         {
             continue;
         }
@@ -425,11 +608,11 @@ fn is_runtime_placeholder_column(node: &MatchRecognize, name: &str) -> bool {
 /// optimized projection still differs, delegate safe, non-fallible subtrees
 /// (bound columns, lossless widening casts over safe subtrees, pure literals,
 /// wrapping integer `+`/`-`/`*`, safe integer `/` and `%` by literal divisors,
-/// signed-integer and float unary `-`, same-width `Float32`/`Float64`
-/// arithmetic, `CASE`, comparisons, Boolean connectives, `BETWEEN`, `IN` lists,
-/// and default-escape `LIKE`) directly to DataFusion's own [`ExprSimplifier`]
-/// so optimizer rewrites stay in lockstep without simplifying functions,
-/// volatile expressions, or fallible casts.
+/// overflow-free `Decimal128` `+`/`-`/`*`, signed-integer and float unary `-`,
+/// same-width `Float32`/`Float64` arithmetic, `CASE`, comparisons, Boolean
+/// connectives, `BETWEEN`, `IN` lists, and default-escape `LIKE`) directly to
+/// DataFusion's own [`ExprSimplifier`] so optimizer rewrites stay in lockstep
+/// without simplifying functions, volatile expressions, or fallible casts.
 pub(super) fn same_prepared_expression(
     actual: &Expr,
     expected: &Expr,
@@ -608,7 +791,11 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
                         DataType::Float32
                     ) | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
                         | (DataType::Utf8View, DataType::LargeUtf8)
-                ))
+                )
+                || (matches!(
+                    (&source_type, target_type),
+                    (DataType::Decimal128(..), DataType::Decimal128(..))
+                ) && crate::planning::cast_is_safe(&source_type, target_type)))
         }
         Expr::Negative(inner) => Ok(is_simplifier_safe_expr(inner, schema)?
             && matches!(
@@ -698,11 +885,19 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
             );
             let same_float =
                 lt == rt && matches!(lt, DataType::Float32 | DataType::Float64);
+            let is_decimal_operand =
+                |t: &DataType| matches!(t, DataType::Decimal128(..) | DataType::Null);
             let safe_op = same_float
                 || match binary.op {
                     Operator::Plus | Operator::Minus | Operator::Multiply => {
                         (lt.is_integer() && (rt == lt || rt.is_null()))
                             || (rt.is_integer() && lt.is_null())
+                            || (is_decimal_operand(&lt)
+                                && is_decimal_operand(&rt)
+                                && crate::planning::decimal128_arithmetic_type(
+                                    &lt, binary.op, &rt,
+                                )
+                                .is_some())
                     }
                     Operator::Divide | Operator::Modulo => {
                         lt.is_integer()

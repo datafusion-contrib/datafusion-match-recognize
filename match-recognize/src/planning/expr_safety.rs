@@ -1036,13 +1036,14 @@ fn arithmetic_type(
     if binary.op == Operator::Divide {
         return None;
     }
-    // Limit coercion probes to the numeric types covered by this proof,
-    // including Decimal128 operands with nonnegative scales.
+    if matches!(left, DataType::Decimal128(..))
+        || matches!(right, DataType::Decimal128(..))
+    {
+        return decimal128_arithmetic_type(&left, binary.op, &right);
+    }
+    // Limit coercion probes to the numeric types covered by this proof.
     for operand in [&left, &right] {
-        if decimal128_parts(operand).is_none()
-            && integer_range(operand).is_none()
-            && !matches!(operand, DataType::Null)
-        {
+        if integer_range(operand).is_none() && !matches!(operand, DataType::Null) {
             return None;
         }
     }
@@ -1050,19 +1051,45 @@ fn arithmetic_type(
     if !cast_is_safe(&left, &coerced_left) || !cast_is_safe(&right, &coerced_right) {
         return None;
     }
-    if !matches!(left, DataType::Decimal128(..))
-        && !matches!(right, DataType::Decimal128(..))
+    // Pinned DataFusion `BinaryExpr` plans integer `+`/`-`/`*` with Arrow's `*_wrapping` kernels.
+    let result = coercer.get_result_type().ok()?;
+    (matches!(
+        binary.op,
+        Operator::Plus | Operator::Minus | Operator::Multiply
+    ) && (left.is_integer() || right.is_integer())
+        && coerced_left.is_integer()
+        && coerced_left == coerced_right
+        && result == coerced_left)
+        .then_some(result)
+}
+
+/// Return the overflow-free `Decimal128` result type for `+`, `-`, or `*` when
+/// at least one operand is `Decimal128` and both coerce losslessly.
+pub(crate) fn decimal128_arithmetic_type(
+    left: &DataType,
+    op: Operator,
+    right: &DataType,
+) -> Option<DataType> {
+    if !matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply)
+        || (!matches!(left, DataType::Decimal128(..))
+            && !matches!(right, DataType::Decimal128(..)))
     {
-        // Pinned DataFusion `BinaryExpr` plans integer `+`/`-`/`*` with Arrow's `*_wrapping` kernels.
-        let result = coercer.get_result_type().ok()?;
-        return (matches!(
-            binary.op,
-            Operator::Plus | Operator::Minus | Operator::Multiply
-        ) && (left.is_integer() || right.is_integer())
-            && coerced_left.is_integer()
-            && coerced_left == coerced_right
-            && result == coerced_left)
-            .then_some(result);
+        return None;
+    }
+    // Limit coercion probes to the numeric types covered by this proof,
+    // including Decimal128 operands with nonnegative scales.
+    for operand in [left, right] {
+        if decimal128_parts(operand).is_none()
+            && integer_range(operand).is_none()
+            && !matches!(operand, DataType::Null)
+        {
+            return None;
+        }
+    }
+    let coercer = BinaryTypeCoercer::new(left, &op, right);
+    let (coerced_left, coerced_right) = coercer.get_input_types().ok()?;
+    if !cast_is_safe(left, &coerced_left) || !cast_is_safe(right, &coerced_right) {
+        return None;
     }
     let (lp, ls) = decimal128_parts(&coerced_left)?;
     let (rp, rs) = decimal128_parts(&coerced_right)?;
@@ -1071,7 +1098,7 @@ fn arithmetic_type(
     // subtraction align scales before operating and need one carry digit.
     // Multiplication uses the raw product: p_left + p_right digits suffice,
     // including a safe clamp from DataFusion's requested precision 39 to 38.
-    let (required_precision, scale) = match binary.op {
+    let (required_precision, scale) = match op {
         Operator::Plus | Operator::Minus => {
             let scale = ls.max(rs);
             let left_digits = lp + scale - ls;
