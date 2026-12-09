@@ -30,7 +30,7 @@ use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, TableReference};
-use datafusion::logical_expr::expr::Case;
+use datafusion::logical_expr::expr::{Case, Cast};
 use datafusion::logical_expr::{
     Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, SortExpr, WindowFrame,
     WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
@@ -713,6 +713,34 @@ pub(crate) fn materialize_windows<'a>(
     Ok((plan, bindings))
 }
 
+/// Guard `value` behind `CASE WHEN guard THEN value END`, preserving Arrow
+/// field metadata through both logical and physical planning.
+///
+/// `Expr::Case` does not inherit field metadata from its value branch, and
+/// DataFusion's `create_physical_expr` discards `Alias.metadata` for
+/// non-literals, so an identity target-field `Cast` carries the metadata into
+/// physical window and aggregate arguments.
+fn guard_value_preserving_metadata(
+    guard: Expr,
+    value: &mut Expr,
+    schema: &DFSchema,
+) -> Result<()> {
+    let (_, field) = value.to_field(schema)?;
+    let selected = Expr::Case(Case::new(
+        None,
+        vec![(Box::new(guard), Box::new(value.clone()))],
+        None,
+    ));
+    *value = if field.metadata().is_empty() {
+        selected
+    } else {
+        let target = Field::new("", field.data_type().clone(), true)
+            .with_metadata(field.metadata().clone());
+        Expr::Cast(Cast::new_from_field(Box::new(selected), Arc::new(target)))
+    };
+    Ok(())
+}
+
 /// Guard only the value input: filtering rows would change physical offsets.
 /// Callers supply the mask position for the window or aggregate signature.
 pub(crate) fn guard_navigation_value(
@@ -795,20 +823,7 @@ pub(crate) fn guard_navigation_value(
             .is_not_null()
             .and(halo))
     };
-    let value = &mut args[0];
-    let selected = Expr::Case(Case::new(
-        None,
-        vec![(Box::new(guard), Box::new(value.clone()))],
-        None,
-    ));
-    // CASE does not inherit field metadata from its value branch.
-    let metadata = value.metadata(schema)?;
-    *value = if metadata.is_empty() {
-        selected
-    } else {
-        selected.alias_with_metadata(value.schema_name().to_string(), Some(metadata))
-    };
-    Ok(())
+    guard_value_preserving_metadata(guard, &mut args[0], schema)
 }
 
 fn materialize_bound_windows(
@@ -872,18 +887,7 @@ fn materialize_bound_windows(
         // FIRST/LAST use a mask argument rather than FILTER. Window executors
         // evaluate values eagerly, so rejected and marker rows must skip any
         // fallible or volatile work before the navigation evaluator sees it.
-        let selected = Expr::Case(Case::new(
-            None,
-            vec![(Box::new(mask.clone()), Box::new(value.clone()))],
-            None,
-        ));
-        // CASE does not inherit field metadata from its value branch.
-        let metadata = value.metadata(plan.schema().as_ref())?;
-        *value = if metadata.is_empty() {
-            selected
-        } else {
-            selected.alias_with_metadata(value.schema_name().to_string(), Some(metadata))
-        };
+        guard_value_preserving_metadata(mask.clone(), value, plan.schema())?;
     }
     // Windows retain their input fields, so temporary columns must not take
     // any of the already allocated window output names.
@@ -1186,8 +1190,9 @@ mod expr_rebasing_tests {
         Ok(())
     }
 
-    #[test]
-    fn masked_match_navigation_guards_values_and_preserves_metadata() -> Result<()> {
+    #[tokio::test]
+    async fn masked_match_navigation_guards_values_and_preserves_metadata() -> Result<()>
+    {
         use crate::core::{
             MAX_VALID_MATCH_SEQUENCE_NUMBER, MIN_VALID_MATCH_SEQUENCE_NUMBER,
         };
@@ -1196,7 +1201,10 @@ mod expr_rebasing_tests {
         };
         use crate::planning::logical::is_matched_expr;
         use datafusion::arrow::datatypes::Metadata;
-        use datafusion::logical_expr::{EmptyRelation, expr::Cast};
+        use datafusion::logical_expr::EmptyRelation;
+        use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+        use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
+        use datafusion::prelude::SessionContext;
 
         let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
             Field::new("denom", DataType::Int64, false),
@@ -1221,6 +1229,8 @@ mod expr_rebasing_tests {
             produce_one_row: false,
             schema,
         });
+        let state = SessionContext::new().state();
+        let planner = DefaultPhysicalPlanner::default();
         let metadata = Metadata::new().with("unit", "widgets");
         let fallible = Expr::Cast(Cast::new_from_field(
             Box::new(lit(1_i64) / col("denom")),
@@ -1265,12 +1275,27 @@ mod expr_rebasing_tests {
                         std::slice::from_ref(&original),
                         [],
                     )?;
-                    let actual_field = plan
-                        .schema()
-                        .field_from_column(&bindings.column(&original)?)?;
+                    let output_col = bindings.column(&original)?;
+                    let actual_field = plan.schema().field_from_column(&output_col)?;
                     assert_eq!(actual_field.data_type(), expected_field.data_type());
                     assert_eq!(actual_field.is_nullable(), expected_field.is_nullable());
                     assert_eq!(actual_field.metadata(), expected_field.metadata());
+                    let physical = planner.create_physical_plan(&plan, &state).await?;
+                    assert!(
+                        physical.is::<WindowAggExec>()
+                            || physical.is::<BoundedWindowAggExec>(),
+                        "expected window operator, got {}",
+                        physical.name()
+                    );
+                    let physical_schema = physical.schema();
+                    let physical_field =
+                        physical_schema.field_with_name(&output_col.name)?;
+                    assert_eq!(physical_field.data_type(), expected_field.data_type());
+                    assert_eq!(
+                        physical_field.is_nullable(),
+                        expected_field.is_nullable()
+                    );
+                    assert_eq!(physical_field.metadata(), expected_field.metadata());
                     let LogicalPlan::Window(window) = &plan else {
                         panic!("window plan")
                     };
@@ -1284,13 +1309,38 @@ mod expr_rebasing_tests {
                     assert!(actual.params.filter.is_none());
                     if needs_guard {
                         let guarded = &actual.params.args[0];
+                        let expected_value_field =
+                            value.to_field(input.schema().as_ref())?.1;
                         assert_eq!(
                             guarded.metadata(input.schema())?,
                             value.metadata(input.schema())?
                         );
-                        let guarded = match guarded {
-                            Expr::Alias(alias) => alias.expr.as_ref(),
-                            other => other,
+                        let physical_guarded = state
+                            .create_physical_expr(guarded.clone(), input.schema())?;
+                        assert_eq!(
+                            physical_guarded
+                                .return_field(input.schema().as_arrow())?
+                                .metadata(),
+                            expected_value_field.metadata()
+                        );
+                        let guarded = if expected_value_field.metadata().is_empty() {
+                            guarded
+                        } else {
+                            let Expr::Cast(cast) = guarded else {
+                                panic!(
+                                    "metadata-bearing guard must wrap CASE in a target-field Cast"
+                                );
+                            };
+                            assert_eq!(
+                                cast.field.as_ref(),
+                                &Field::new(
+                                    "",
+                                    expected_value_field.data_type().clone(),
+                                    true,
+                                )
+                                .with_metadata(expected_value_field.metadata().clone())
+                            );
+                            cast.expr.as_ref()
                         };
                         let guard = if shift && with_offset {
                             let seq =
