@@ -31,7 +31,7 @@ use datafusion::common::{
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion_hash_grouped_order::gather::interleave_compact_with_memory;
 
-use crate::core::MatchMetadataColumn;
+use crate::core::{MAX_VALID_MATCH_SEQUENCE_NUMBER, MatchMetadataColumn};
 use crate::execution::common::coordinates::{
     absolute_row_to_usize, checked_match_number,
 };
@@ -130,23 +130,23 @@ impl PathMetadataProvider<'_> {
                 .saturating_add(COARSE_WORK_BATCH_SIZE)
                 .min(self.num_rows);
             for index in start..end {
-                let value = if let Some(step_index) = index.checked_sub(self.leading_halo)
-                    && step_index < self.steps.len()
-                {
-                    let offset = i64::try_from(step_index).map_err(|_| {
-                        DataFusionError::ResourcesExhausted(
-                            "MATCH_RECOGNIZE match-sequence offset cannot be represented as Int64"
-                                .to_string(),
-                        )
-                    })?;
-                    self.sequence_start.checked_add(offset).ok_or_else(|| {
-                        DataFusionError::ResourcesExhausted(
-                            "MATCH_RECOGNIZE match-sequence number cannot be represented as Int64"
-                                .to_string(),
-                        )
-                    })?
-                } else {
-                    -1
+                let value = match index.checked_sub(self.leading_halo) {
+                    None => -1,
+                    Some(step_index) if step_index < self.steps.len() => {
+                        let offset = i64::try_from(step_index).map_err(|_| {
+                            DataFusionError::ResourcesExhausted(
+                                "MATCH_RECOGNIZE match-sequence offset cannot be represented as Int64"
+                                    .to_string(),
+                            )
+                        })?;
+                        self.sequence_start.checked_add(offset).ok_or_else(|| {
+                            DataFusionError::ResourcesExhausted(
+                                "MATCH_RECOGNIZE match-sequence number cannot be represented as Int64"
+                                    .to_string(),
+                            )
+                        })?
+                    }
+                    Some(_) => MAX_VALID_MATCH_SEQUENCE_NUMBER + 1,
                 };
                 values.push(value);
             }

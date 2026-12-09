@@ -954,3 +954,76 @@ fn deferred_prev_reads_pre_match_halo_clamped_to_partition_without_polluting_cau
     }
     Ok(())
 }
+
+#[test]
+fn deferred_prev_match_number_and_mixed_fallible_halo_isolation() -> Result<()> {
+    use crate::execution::common::memory::new_unbounded_state_memory;
+    use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
+    use WindowFunctionDefinition::AggregateUDF as Agg;
+
+    let (x, pr) = (col("x"), crate::planning::logical::valid_match_row_expr());
+    let cls = col(MatchMetadataColumn::Classifier.as_ref());
+    let mn = col(MatchMetadataColumn::MatchNumber.as_ref());
+    let div = lit(100_i64) / x.clone();
+    let nav = |f, val, d| {
+        let args = vec![val, lit(1_u64), d, cls.clone().is_not_null(), pr.clone()];
+        Expr::WindowFunction(Box::new(WindowFunction::new(Agg(f), args)))
+    };
+    let a = nav(mr_prev_udaf(), x.clone() + mn, lit(0_i64))
+        .eq(lit(17_i64))
+        .and(nav(mr_prev_udaf(), cls.clone(), lit("START")).eq(lit("START")));
+    let b = (nav(mr_prev_udaf(), div.clone(), lit(99_i64))
+        + nav(mr_next_udaf(), x.clone(), lit(99_i64)))
+    .eq(lit(20_i64));
+    let c = (nav(mr_prev_udaf(), x, lit(99_i64)) + nav(mr_next_udaf(), div, lit(99_i64)))
+        .eq(lit(20_i64));
+    let xf = Field::new("x", DataType::Int64, false);
+    let sym = |s: &str| Pattern::Symbol(Symbol::Named(s.into()));
+    let def = LogicalSymbolInput::deferred;
+    let spec = compile_deferred_symbols(
+        xf.clone(),
+        Pattern::Concat(["A", "B", "C"].map(sym).into()),
+        vec![def("A", a), def("B", b), def("C", c)],
+    )?;
+    let schema = Arc::new(Schema::new(vec![xf]));
+    let syms = [1, 2, 3].map(|i| SymbolId::try_new(i, 4).unwrap());
+    let f = DeferredEvaluatorFactory::try_from_spec(
+        &spec,
+        &DefaultPhysicalPlanner::default(),
+        &SessionContext::new().state(),
+        &PhysicalPlanningContext::default(),
+        &schema,
+        &syms,
+        &[None, Some("A".into()), Some("B".into()), Some("C".into())],
+    )?;
+    let vals: ArrayRef = Arc::new(Int64Array::from(vec![5, 10, 0, 10, 5]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![vals])?;
+    let coll = BatchCollection::try_new(vec![batch], schema)?;
+    for (row, s, match_no, want) in [
+        (1, 1, 12, true),
+        (1, 1, 11, false),
+        (1, 2, 1, true),
+        (3, 3, 1, true),
+    ] {
+        let step = PathStep {
+            row: AbsoluteRow::new(row),
+            sym: Sym::from_index(s),
+            excluded: false,
+        };
+        let nodes = [PathNode {
+            step,
+            prev: None,
+            depth: 0,
+        }];
+        let mem = new_unbounded_state_memory();
+        let mut h = f.candidate_history(&mem)?;
+        h.begin(0, syms[s - 1], match_no)?;
+        let ok = loop {
+            if let Some(ok) = h.advance(&coll, &nodes, 0, 0, 5, &mut |_| Ok(()))? {
+                break ok;
+            }
+        };
+        assert_eq!(ok, want);
+    }
+    Ok(())
+}
