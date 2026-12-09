@@ -36,6 +36,7 @@ use datafusion::physical_plan::PhysicalExpr;
 pub(crate) enum ValueProvider<'a> {
     Row {
         arguments: &'a mut [Vec<ArrayRef>],
+        argument_bytes: &'a mut [usize],
         argument_memory: &'a MemoryReservation,
         programs: &'a [AggregateProgram],
         cached_batch: &'a mut Option<RecordBatch>,
@@ -49,15 +50,27 @@ pub(crate) enum ValueProvider<'a> {
 }
 
 /// Drop retained argument arrays before releasing their charge.
-pub(super) fn clear_argument_slot(slot: &mut Vec<ArrayRef>, memory: &MemoryReservation) {
-    let bytes = slot.iter().map(|array| array.get_array_memory_size()).sum();
+pub(super) fn clear_argument_slot(
+    slot: &mut Vec<ArrayRef>,
+    charged_bytes: &mut usize,
+    memory: &MemoryReservation,
+) {
     slot.clear();
-    memory.shrink(bytes);
+    let bytes = std::mem::take(charged_bytes);
+    if bytes > 0 {
+        memory.shrink(bytes);
+    }
 }
 
-fn charge_argument(array: ArrayRef, memory: &MemoryReservation) -> Result<ArrayRef> {
-    memory.try_grow(array.get_array_memory_size())?;
-    Ok(array)
+fn charge_argument(
+    array: ArrayRef,
+    memory: &MemoryReservation,
+) -> Result<(ArrayRef, usize)> {
+    let bytes = array.get_array_memory_size();
+    if bytes > 0 {
+        memory.try_grow(bytes)?;
+    }
+    Ok((array, bytes))
 }
 
 fn try_evaluate_direct_arg(
@@ -68,7 +81,7 @@ fn try_evaluate_direct_arg(
     symbol_id: Option<SymbolId>,
     symbol_name_arrays: &[Option<ArrayRef>],
     argument_memory: &MemoryReservation,
-) -> Option<Result<ArrayRef>> {
+) -> Option<Result<(ArrayRef, usize)>> {
     if let Some(column) = expression.downcast_ref::<Column>() {
         if column.name() == MatchMetadataColumn::Classifier.as_ref() {
             let Some(sym_id) = symbol_id else {
@@ -86,18 +99,20 @@ fn try_evaluate_direct_arg(
                     sym_id.index()
                 ))));
             };
-            return Some(charge_argument(Arc::clone(array), argument_memory));
+            // Static program storage, not a per-row allocation.
+            return Some(Ok((Arc::clone(array), 0)));
         }
         let col_idx = column.index();
         if let Some(batch) = cached_batch {
+            // Zero-copy slice of an input batch already reserved in SharedHistoryBuffer.
             return batch
                 .columns()
                 .get(col_idx)
-                .map(|col| charge_argument(Arc::clone(col), argument_memory));
+                .map(|col| Ok((Arc::clone(col), 0)));
         }
         let col = input.batch(batch_index).columns().get(col_idx)?;
-        let sliced = col.slice(local_row, 1);
-        return Some(charge_argument(sliced, argument_memory));
+        // Zero-copy slice of an input batch already reserved in SharedHistoryBuffer.
+        return Some(Ok((col.slice(local_row, 1), 0)));
     }
     if let Some(literal) = expression.downcast_ref::<Literal>() {
         return Some(
@@ -131,6 +146,7 @@ impl ValueProvider<'_> {
                 .ok_or_else(missing_slot),
             Self::Row {
                 arguments,
+                argument_bytes,
                 argument_memory,
                 programs,
                 cached_batch,
@@ -140,6 +156,9 @@ impl ValueProvider<'_> {
                 symbol_name_arrays,
             } => {
                 let slot = arguments
+                    .get_mut(aggregate_index)
+                    .ok_or_else(missing_slot)?;
+                let slot_bytes = argument_bytes
                     .get_mut(aggregate_index)
                     .ok_or_else(missing_slot)?;
                 let program = programs.get(aggregate_index).ok_or_else(|| {
@@ -152,7 +171,7 @@ impl ValueProvider<'_> {
                 // instead of reusing a cached array on the row.
                 // A failed fill also clears any arguments it already pushed.
                 if program.has_volatile_inputs() || program.reads_classifier() {
-                    clear_argument_slot(slot, argument_memory);
+                    clear_argument_slot(slot, slot_bytes, argument_memory);
                 } else if !slot.is_empty() {
                     return Ok(slot);
                 }
@@ -182,7 +201,7 @@ impl ValueProvider<'_> {
                         if skip_prev_masks && (idx == 3 || idx == 4) {
                             continue;
                         }
-                        let array = if let Some(direct) = try_evaluate_direct_arg(
+                        let evaluated = if let Some(direct) = try_evaluate_direct_arg(
                             expression,
                             cached_batch.as_ref(),
                             input,
@@ -215,14 +234,15 @@ impl ValueProvider<'_> {
                         // Account for the completed atomic call even when it
                         // fails, preserving its error at a cancellation boundary.
                         let accounting = work.complete_one(report);
-                        let array = array?;
+                        let (array, bytes) = evaluated?;
+                        *slot_bytes = slot_bytes.saturating_add(bytes);
                         slot.push(array);
                         accounting?;
                     }
                     Ok(())
                 })();
                 if result.is_err() {
-                    clear_argument_slot(slot, argument_memory);
+                    clear_argument_slot(slot, slot_bytes, argument_memory);
                 }
                 result?;
                 Ok(slot)
@@ -276,7 +296,7 @@ mod tests {
         let lit_expr: Arc<dyn PhysicalExpr> =
             Arc::new(Literal::new(ScalarValue::Utf8(Some(",".to_string()))));
 
-        let first = try_evaluate_direct_arg(
+        let (first, first_bytes) = try_evaluate_direct_arg(
             &col_expr,
             None,
             &input,
@@ -287,7 +307,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let second = try_evaluate_direct_arg(
+        let (second, second_bytes) = try_evaluate_direct_arg(
             &col_expr,
             None,
             &input,
@@ -298,6 +318,10 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        assert_eq!(
+            (first_bytes, second_bytes, argument_memory.size()),
+            (0, 0, 0)
+        );
         assert_eq!(first.to_data(), second.to_data());
         assert_eq!(
             first
@@ -308,7 +332,7 @@ mod tests {
             "b"
         );
 
-        let delim = try_evaluate_direct_arg(
+        let (delim, delim_bytes) = try_evaluate_direct_arg(
             &lit_expr,
             None,
             &input,
@@ -319,6 +343,8 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+        assert_eq!(delim_bytes, delim.get_array_memory_size());
+        assert_eq!(argument_memory.size(), delim_bytes);
         assert_eq!(
             delim
                 .as_any()
@@ -441,9 +467,11 @@ mod tests {
         let argument_memory =
             crate::execution::common::memory::new_unbounded_state_memory().new_empty();
         let mut arguments = vec![Vec::new(), Vec::new()];
+        let mut argument_bytes = vec![0, 0];
         let mut cached_batch = None;
         let mut provider = ValueProvider::Row {
             arguments: &mut arguments,
+            argument_bytes: &mut argument_bytes,
             argument_memory: &argument_memory,
             programs: &programs,
             cached_batch: &mut cached_batch,
@@ -548,5 +576,20 @@ mod tests {
             missing_array.to_string().contains("no bound name array"),
             "{missing_array}"
         );
+
+        let bound_name: ArrayRef = Arc::new(StringArray::from(vec!["A"]));
+        let (classifier, charged) = try_evaluate_direct_arg(
+            &classifier_expr,
+            None,
+            &input,
+            (0, 0),
+            Some(sym_a),
+            &[None, Some(Arc::clone(&bound_name))],
+            &argument_memory,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(Arc::ptr_eq(&classifier, &bound_name));
+        assert_eq!((charged, argument_memory.size()), (0, 0));
     }
 }

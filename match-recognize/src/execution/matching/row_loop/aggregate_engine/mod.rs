@@ -52,6 +52,7 @@ pub(crate) struct ScratchState {
     pub(crate) scratch_agg_columns: Vec<ArrayRef>,
     pub(crate) array_arena: SingleRowArrayArena,
     pub(crate) pre_evaluated_aggs: Vec<Vec<ArrayRef>>,
+    pub(crate) pre_evaluated_agg_bytes: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -153,6 +154,7 @@ impl AggregateEngineState {
                     Default::default(),
                 ),
                 pre_evaluated_aggs: Vec::new(),
+                pre_evaluated_agg_bytes: Vec::new(),
             },
             evaluation: EvaluationState::default(),
             define_cache_state: DefineCacheState {
@@ -179,12 +181,14 @@ impl AggregateEngineState {
         for arguments in &mut self.scratch.pre_evaluated_aggs {
             arguments.clear();
         }
+        self.scratch.pre_evaluated_agg_bytes.fill(0);
         self.argument_memory.free();
     }
 
     pub(crate) fn reset_partition_generation(&mut self) {
         self.define_cache_state.define_cache_gen = 0;
         self.scratch.pre_evaluated_aggs = Vec::new();
+        self.scratch.pre_evaluated_agg_bytes = Vec::new();
         self.argument_memory.free();
     }
 }
@@ -448,21 +452,32 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             // Program construction validates that aggregate IDs match slice positions.
             let program_count = self.matcher.program.aggregate_programs().len();
             let buffers = &mut self.state.scratch.pre_evaluated_aggs;
+            let buffer_bytes = &mut self.state.scratch.pre_evaluated_agg_bytes;
             let additional = program_count.saturating_sub(buffers.len());
             buffers.try_reserve(additional).map_err(|error| {
                 datafusion::common::DataFusionError::ResourcesExhausted(format!(
                     "MATCH_RECOGNIZE could not reserve aggregate argument slots: {error}"
                 ))
             })?;
+            let additional_bytes = program_count.saturating_sub(buffer_bytes.len());
+            buffer_bytes.try_reserve(additional_bytes).map_err(|error| {
+                datafusion::common::DataFusionError::ResourcesExhausted(format!(
+                    "MATCH_RECOGNIZE could not reserve aggregate argument byte slots: {error}"
+                ))
+            })?;
             let mut program_work =
                 crate::execution::common::progress::CoarseWorkCounter::new();
             let preparation_result = (|| {
                 for aggregate_index in 0..program_count {
+                    if aggregate_index == buffer_bytes.len() {
+                        buffer_bytes.push(0);
+                    }
                     if aggregate_index == buffers.len() {
                         buffers.push(Vec::new());
                     } else {
                         clear_argument_slot(
                             &mut buffers[aggregate_index],
+                            &mut buffer_bytes[aggregate_index],
                             &self.state.argument_memory,
                         );
                     }
@@ -587,7 +602,7 @@ mod tests {
     use crate::execution::matching::test_symbol_programs_for_automaton;
     use crate::nfa::CompiledAutomaton;
     use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
-    use datafusion::arrow::array::{BooleanArray, Int64Array};
+    use datafusion::arrow::array::{BooleanArray, Int64Array, StringArray};
     use datafusion::arrow::compute::SortOptions;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::DFSchema;
@@ -597,10 +612,12 @@ mod tests {
     use datafusion::functions_aggregate::count::count_udaf;
     use datafusion::functions_aggregate::first_last::first_value_udaf;
     use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
-    use datafusion::logical_expr::{ColumnarValue, Volatility, col, create_udf};
+    use datafusion::logical_expr::{
+        ColumnarValue, Operator, Volatility, col, create_udf,
+    };
     use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_expr::execution_props::ExecutionProps;
-    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
     use datafusion::physical_expr::{
         PhysicalExpr, PhysicalSortExpr, create_physical_expr,
     };
@@ -720,6 +737,7 @@ mod tests {
     fn evaluate_argument(engine: &mut AggregateEngine<'_, '_>) -> Result<()> {
         let mut provider = ValueProvider::Row {
             arguments: &mut engine.state.scratch.pre_evaluated_aggs,
+            argument_bytes: &mut engine.state.scratch.pre_evaluated_agg_bytes,
             argument_memory: &engine.state.argument_memory,
             programs: engine.matcher.program.aggregate_programs(),
             cached_batch: &mut engine.cached_batch,
@@ -763,11 +781,10 @@ mod tests {
                 assert!(retained >= ARGUMENT_BYTES);
                 let last = engine.state.scratch.pre_evaluated_aggs[0].last().unwrap();
                 let weak = Arc::downgrade(last);
-                let payload_bytes: usize = engine.state.scratch.pre_evaluated_aggs[0]
-                    .iter()
-                    .map(|array| array.get_array_memory_size())
-                    .sum();
-                assert_eq!(retained, payload_bytes);
+                // Direct input columns are zero-copy slices already reserved in input
+                // storage; only the allocated literal/computed payload (`last`) charges.
+                assert_eq!(retained, last.get_array_memory_size());
+                assert_eq!(engine.state.scratch.pre_evaluated_agg_bytes[0], retained);
                 // A cooperative pause drops the borrowed engine, keeping scan state.
                 drop(engine);
                 assert_eq!(pool.reserved(), retained);
@@ -811,5 +828,113 @@ mod tests {
                 assert_eq!(pool.reserved(), 0);
             }
         }
+    }
+
+    #[test]
+    fn direct_column_arguments_skip_backing_buffer_charge_under_tight_pool() {
+        let payload = "x".repeat(512);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("txt", DataType::Utf8, false),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![payload.as_str(); 1024])),
+                Arc::new(Int64Array::from(vec![0; 1024])),
+            ],
+        )
+        .unwrap();
+        assert!(batch.column(0).get_array_memory_size() > 512 * 1024);
+        let col_txt: Arc<dyn PhysicalExpr> = Arc::new(Column::new("txt", 0));
+        let lit_ok: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("z".repeat(512)))));
+        let computed: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new("n", 1)),
+            Operator::Plus,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
+        ));
+        let oom_lit: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("w".repeat(16 * 1024)))));
+        let make = |id, expr, order_by, col_i| {
+            let agg = Arc::new(
+                AggregateExprBuilder::new(first_value_udaf(), vec![expr])
+                    .schema(Arc::clone(&schema))
+                    .order_by(order_by)
+                    .alias(format!("agg_{id}"))
+                    .build()
+                    .unwrap(),
+            );
+            let name = agg.name().to_owned();
+            AggregateProgram::try_new(
+                AggregateId::try_new(id, 5).unwrap(),
+                agg,
+                name,
+                ManagedAggregateBackend::Accumulator,
+                AccumulatorInputMode::Batch,
+                false,
+                ResolvedInputColumn::new_validated(col_i),
+                None,
+                schema.as_ref(),
+            )
+            .unwrap()
+        };
+        let oom_order = vec![PhysicalSortExpr {
+            expr: oom_lit,
+            options: SortOptions::default(),
+        }];
+        let programs = vec![
+            make(0, Arc::clone(&col_txt), vec![], 0),
+            make(1, Arc::clone(&lit_ok), vec![], 0),
+            make(2, computed, vec![], 1),
+            make(3, col_txt, vec![], 0),
+            make(4, lit_ok, oom_order, 0),
+        ];
+        let input = BatchCollection::try_new(vec![batch], schema).unwrap();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024));
+        let memory = MemoryConsumer::new("tight-direct-arg").register(&pool);
+        let (mut arguments, mut argument_bytes, mut cached_batch) =
+            (vec![Vec::new(); 5], vec![0; 5], None);
+        let mut provider = ValueProvider::Row {
+            arguments: &mut arguments,
+            argument_bytes: &mut argument_bytes,
+            argument_memory: &memory,
+            programs: &programs,
+            cached_batch: &mut cached_batch,
+            input: &input,
+            location: (0, 0),
+            symbol_id: None,
+            symbol_name_arrays: &[],
+        };
+        let mut work = CoarseWorkCounter::new();
+        let mut eval = |id| {
+            provider
+                .evaluate_args(
+                    AggregateId::try_new(id, 5).unwrap(),
+                    &mut work,
+                    &mut |_| Ok(()),
+                )
+                .map(|args| args[0].get_array_memory_size())
+        };
+        eval(0).unwrap();
+        assert_eq!(pool.reserved(), 0);
+        let lit_bytes = eval(1).unwrap();
+        assert!(lit_bytes >= 512 && pool.reserved() == lit_bytes);
+        let computed_bytes = eval(2).unwrap();
+        assert!(computed_bytes > 0 && pool.reserved() == lit_bytes + computed_bytes);
+        eval(3).unwrap();
+        assert_eq!(pool.reserved(), lit_bytes + computed_bytes);
+        assert!(matches!(
+            eval(4),
+            Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(pool.reserved(), lit_bytes + computed_bytes);
+        assert!(
+            cached_batch.is_some() && arguments[4].is_empty() && argument_bytes[4] == 0
+        );
+        for (slot, bytes) in arguments.iter_mut().zip(argument_bytes.iter_mut()) {
+            clear_argument_slot(slot, bytes, &memory);
+        }
+        assert_eq!((pool.reserved(), argument_bytes), (0, vec![0; 5]));
     }
 }
