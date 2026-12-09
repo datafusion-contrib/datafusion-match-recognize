@@ -254,7 +254,7 @@ impl MatchAwareClassification {
                 .try_reserve_exact(rows)
                 .map_err(|e| DataFusionError::ResourcesExhausted(e.to_string()))?;
         }
-        if !self.predicates.is_empty() {
+        if !self.predicates.is_empty() || has_lane {
             let mut start = 0;
             let units = self
                 .classifier
@@ -268,16 +268,18 @@ impl MatchAwareClassification {
                 .chunks(|ordered, work| {
                     let len = (rows - start).min(chunk_rows);
                     let masks = &mut words[..len];
-                    masks.fill(0);
-                    classify_chunk(
-                        &self.classifier,
-                        &ordered.history,
-                        batch,
-                        start,
-                        masks,
-                        admission,
-                        navigation,
-                    )?;
+                    if !self.predicates.is_empty() {
+                        masks.fill(0);
+                        classify_chunk(
+                            &self.classifier,
+                            &ordered.history,
+                            batch,
+                            start,
+                            masks,
+                            admission,
+                            navigation,
+                        )?;
+                    }
                     if has_lane {
                         lanes.resize(start + len, self.eager);
                     }
@@ -349,8 +351,6 @@ impl MatchAwareClassification {
                     Ok((start == rows).then_some(()))
                 })
                 .await?;
-        } else if has_lane {
-            lanes.resize(rows, self.eager);
         }
         let mut replacements = Vec::new();
         for (predicate, buffer) in self.predicates.iter().zip(buffers) {
