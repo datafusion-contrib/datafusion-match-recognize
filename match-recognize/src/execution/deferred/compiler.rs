@@ -23,7 +23,7 @@ use datafusion::catalog::Session;
 #[cfg(test)]
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchemaRef, Result, internal_err};
+use datafusion::common::{DFSchemaRef, Result, internal_datafusion_err, internal_err};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{
     Expr, Volatility, physical_planning_context::PhysicalPlanningContext,
@@ -70,6 +70,16 @@ impl DeferredSchemaColumnPlan {
     /// here even when the logical specification supplied their semantic owners.
     fn validate(&self, require_path: bool) -> Result<()> {
         let schema = &self.schema;
+        if self.input_ordinals.len().checked_add(self.metadata.len())
+            != Some(schema.fields().len())
+        {
+            return internal_err!(
+                "deferred history column plan binds {} input and {} metadata slots for schema width {}",
+                self.input_ordinals.len(),
+                self.metadata.len(),
+                schema.fields().len()
+            );
+        }
         if require_path {
             let path = MatchMetadataColumn::PathId;
             let Some((path_index, field)) = schema.column_with_name(path.as_ref()) else {
@@ -99,8 +109,22 @@ impl DeferredSchemaColumnPlan {
                 );
             }
         }
+        let mut prev_index: Option<usize> = None;
         for &(index, owner) in self.metadata.iter() {
-            let field = schema.field(index);
+            if let Some(prev) = prev_index
+                && index <= prev
+            {
+                return internal_err!(
+                    "deferred history metadata slot {index} is unsorted or duplicated after {prev}"
+                );
+            }
+            prev_index = Some(index);
+            let field = schema.fields().get(index).ok_or_else(|| {
+                internal_datafusion_err!(
+                    "deferred history metadata slot {index} is outside schema width {}",
+                    schema.fields().len()
+                )
+            })?;
             // Joined input names can repeat. Internal metadata names must be unique.
             if schema
                 .fields()
@@ -406,19 +430,51 @@ impl BoundHistoryProgram {
         let encoder = MetadataEncoder::try_new(&history, symbol_names)?;
         // Replaying raw rows must never invoke a volatile aggregate argument again.
         // Immutable inputs can instead re-read a competing prefix from the arena.
+        let history_width = history.schema.fields().len();
         for predicate in predicates.iter_mut().flatten() {
-            predicate.save_history_inputs =
-                predicate.operation_indices.iter().any(|&index| {
-                    let op = &operations[index];
-                    op.lowered.aggregate.fun().signature().volatility
-                        != Volatility::Immutable
-                        || !DeferredEvaluatorFactory::immutable_roots(&op.input_exprs)
-                        || op.lowered.filter.as_ref().is_some_and(|filter| {
-                            !DeferredEvaluatorFactory::immutable_roots(
-                                std::slice::from_ref(filter),
+            if predicate
+                .operation_indices
+                .len()
+                .checked_add(predicate.extra_ordinals.len())
+                != Some(predicate.predicate_schema.fields().len())
+            {
+                return internal_err!(
+                    "deferred predicate binds {} operations and {} extras for schema width {}",
+                    predicate.operation_indices.len(),
+                    predicate.extra_ordinals.len(),
+                    predicate.predicate_schema.fields().len()
+                );
+            }
+            for &ordinal in &predicate.extra_ordinals {
+                if ordinal >= history_width {
+                    return internal_err!(
+                        "deferred predicate extra ordinal {ordinal} is outside history schema width {history_width}"
+                    );
+                }
+            }
+            let mut save_history_inputs = false;
+            for &index in &predicate.operation_indices {
+                let op = operations.get(index).ok_or_else(|| {
+                    internal_datafusion_err!(
+                        "deferred predicate operation index {index} is outside {} operations",
+                        operations.len()
+                    )
+                })?;
+                if !save_history_inputs {
+                    save_history_inputs =
+                        op.lowered.aggregate.fun().signature().volatility
+                            != Volatility::Immutable
+                            || !DeferredEvaluatorFactory::immutable_roots(
+                                &op.input_exprs,
                             )
-                        })
-                });
+                            || op.lowered.filter.as_ref().is_some_and(|filter| {
+                                !DeferredEvaluatorFactory::immutable_roots(
+                                    std::slice::from_ref(filter),
+                                )
+                            });
+                }
+            }
+            predicate.save_history_inputs = save_history_inputs;
         }
         Ok(Arc::new(Self {
             operations: operations
@@ -748,3 +804,66 @@ mod factory_tests;
 #[cfg(test)]
 #[path = "tests/compiler.rs"]
 mod compiler_tests;
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_deferred_plan_and_predicate_bounds() {
+        let p = MatchMetadataColumn::PathId.arrow_field();
+        let s = MatchMetadataColumn::MatchSequenceNumber.arrow_field();
+        let (s1, s2) = (
+            Arc::new(Schema::new(vec![Arc::clone(&p)])),
+            Arc::new(Schema::new(vec![Arc::clone(&p), s])),
+        );
+        let pm = DeferredMetadataColumnOwner::Metadata(MatchMetadataColumn::PathId);
+        let sm = DeferredMetadataColumnOwner::Metadata(
+            MatchMetadataColumn::MatchSequenceNumber,
+        );
+        let plan =
+            |schema: &SchemaRef,
+             input_ordinals,
+             metadata: &[(usize, DeferredMetadataColumnOwner)]| {
+                DeferredSchemaColumnPlan {
+                    schema: Arc::clone(schema),
+                    input_ordinals,
+                    metadata: Arc::from(metadata),
+                }
+            };
+        for bad in [
+            plan(&s1, vec![0], &[(0, pm)]),         // width mismatch
+            plan(&s1, vec![], &[(5, pm)]),          // OOB metadata slot
+            plan(&s2, vec![], &[(0, pm), (0, pm)]), // duplicate slot
+            plan(&s2, vec![], &[(1, sm), (0, pm)]), // unsorted slots
+        ] {
+            assert!(bad.validate(false).is_err());
+        }
+        let mk = |ops, extras, schema| DeferredSymbolPredicateProgram {
+            operation_indices: ops,
+            extra_ordinals: extras,
+            predicate_schema: schema,
+            max_lookahead_rows: NavigationOffset::ZERO,
+            max_lookbehind_rows: NavigationOffset::ZERO,
+            save_history_inputs: false,
+            predicate: None,
+        };
+        let syms = [None, Some("A".into())];
+        let bind = |pred| {
+            BoundHistoryProgram::bind(
+                vec![],
+                vec![None, Some(pred)],
+                plan(&s1, vec![], &[(0, pm)]),
+                &syms,
+            )
+        };
+        assert!(bind(mk(vec![], vec![0], Arc::clone(&s1))).is_ok());
+        for bad in [
+            mk(vec![0], vec![], Arc::clone(&s1)),
+            mk(vec![], vec![1], Arc::clone(&s1)),
+            mk(vec![], vec![0], Arc::new(Schema::empty())),
+        ] {
+            assert!(bind(bad).is_err());
+        }
+    }
+}

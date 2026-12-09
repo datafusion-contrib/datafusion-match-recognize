@@ -152,7 +152,12 @@ impl ExtensionPlanFromProto for MatchRecognizePatternExec {
             wire.pattern_compile_limits,
             worker_config.limits.pattern_compile_limits(),
         );
-        let program = Arc::new(decode_program(wire.program, limits, &tables)?);
+        let program = Arc::new(decode_program(
+            wire.program,
+            child_schema.fields().len(),
+            limits,
+            &tables,
+        )?);
 
         let partition_by = wire
             .partition_by
