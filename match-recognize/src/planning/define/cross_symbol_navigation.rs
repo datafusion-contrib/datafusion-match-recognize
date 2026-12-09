@@ -148,7 +148,7 @@ fn eligible_cross_symbol_navigation(
     };
     let offset =
         crate::planning::bound_expr_lowering::literal_nonnegative_u64(offset_value)?;
-    if (prev || is_compound) && offset == 0 {
+    if offset == 0 {
         return None;
     }
     let mask_valid = match &window.params.args[4] {
@@ -207,11 +207,7 @@ fn eligible_cross_symbol_navigation(
             WindowFrame::new_bounds(
                 WindowFrameUnits::Rows,
                 WindowFrameBound::CurrentRow,
-                if offset == 0 {
-                    WindowFrameBound::CurrentRow
-                } else {
-                    WindowFrameBound::Following(ScalarValue::UInt64(Some(offset)))
-                },
+                WindowFrameBound::Following(ScalarValue::UInt64(Some(offset))),
             ),
         )
     };
@@ -1423,17 +1419,17 @@ mod tests {
             assert_eq!(rewrite.classifier_mask, mask, "{label}");
         }
 
-        // Physical offset 0 on compound 7-arg navigation is declined so Deferred reads directly.
+        // Physical offset 0 on both plain 5-arg and compound 7-arg navigation
+        // is declined so causal/Deferred execution reads the anchor directly
+        // without materializing a zero-offset LAG/LEAD window.
         for is_next in [false, true] {
-            let nav = nav_expr(
-                is_next,
-                col("v"),
-                0,
-                lit(-1_i64),
-                valid_match_row_expr(),
-                Some((lit(true), lit(1_u64))),
-            );
-            assert!(fixture.eligible(&nav, true).is_none());
+            for (mask, anchor) in [
+                (mask_a(), None),
+                (valid_match_row_expr(), Some((lit(true), lit(1_u64)))),
+            ] {
+                let nav = nav_expr(is_next, col("v"), 0, lit(-1_i64), mask, anchor);
+                assert!(fixture.eligible(&nav, true).is_none(), "{nav}");
+            }
         }
         Ok(())
     }

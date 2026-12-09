@@ -19,7 +19,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::core::{MatchMetadataColumn, NavigationOffset, classifier_bits_col_name};
-use crate::functions::udaf::mr_next_udaf;
+use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
 use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
@@ -85,6 +85,7 @@ pub struct DeferredPredicateSpec {
     operation_indices: Vec<usize>,
     extra_ordinals: Vec<usize>,
     max_lookahead_rows: NavigationOffset,
+    max_lookbehind_rows: NavigationOffset,
 }
 
 impl DeferredPredicateSpec {
@@ -108,6 +109,11 @@ impl DeferredPredicateSpec {
         self.max_lookahead_rows
     }
 
+    /// Preceding rows needed by this symbol's operations only.
+    pub const fn max_lookbehind_rows(&self) -> NavigationOffset {
+        self.max_lookbehind_rows
+    }
+
     /// Return the predicate expression rebased to operation outputs.
     pub const fn expr(&self) -> &Expr {
         &self.expr
@@ -123,6 +129,7 @@ pub struct DeferredProgramSpec {
     operations: Vec<DeferredOperationSpec>,
     predicates: Vec<Option<DeferredPredicateSpec>>,
     max_lookahead_rows: NavigationOffset,
+    max_lookbehind_rows: NavigationOffset,
 }
 
 impl DeferredProgramSpec {
@@ -154,6 +161,11 @@ impl DeferredProgramSpec {
     /// Return the greatest number of following rows required by a Deferred operation.
     pub const fn max_lookahead_rows(&self) -> NavigationOffset {
         self.max_lookahead_rows
+    }
+
+    /// Return the greatest number of preceding rows required by a Deferred operation.
+    pub const fn max_lookbehind_rows(&self) -> NavigationOffset {
+        self.max_lookbehind_rows
     }
 
     /// Return whether Deferred evaluation owns a history-backed operation.
@@ -520,16 +532,47 @@ fn operation_lookahead_rows(
     })
 }
 
-fn protect_causal_operations_from_lookahead(
+fn operation_lookbehind_rows(
+    operation: &DeferredOperationSpec,
+) -> Result<NavigationOffset> {
+    let Expr::WindowFunction(window) = operation.expr() else {
+        return Ok(NavigationOffset::ZERO);
+    };
+    let AggregateUDF(udaf) = &window.fun else {
+        return Ok(NavigationOffset::ZERO);
+    };
+    if udaf.as_ref() != mr_prev_udaf().as_ref() {
+        return Ok(NavigationOffset::ZERO);
+    }
+    let offset = match window.params.args.get(1) {
+        Some(Expr::Literal(value, _)) if value.is_null() => 1,
+        Some(arg) => literal_nonnegative_u64(arg).ok_or_else(|| {
+            internal(
+                "Deferred lookbehind operation does not have a finite nonnegative offset",
+            )
+        })?,
+        None => 1,
+    };
+    NavigationOffset::try_from_u64(offset).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "MATCH_RECOGNIZE lookbehind offset {offset} cannot be represented on this execution platform"
+        ))
+    })
+}
+
+fn protect_causal_operations_from_halo(
     operations: &mut [DeferredOperationSpec],
     max_lookahead_rows: NavigationOffset,
+    max_lookbehind_rows: NavigationOffset,
 ) -> Result<()> {
-    if max_lookahead_rows.is_zero() {
+    if max_lookahead_rows.is_zero() && max_lookbehind_rows.is_zero() {
         return Ok(());
     }
 
     for operation in operations {
-        if !operation_lookahead_rows(operation)?.is_zero() {
+        if !operation_lookahead_rows(operation)?.is_zero()
+            || !operation_lookbehind_rows(operation)?.is_zero()
+        {
             continue;
         }
         let Expr::WindowFunction(window) = &mut operation.expr else {
@@ -537,8 +580,8 @@ fn protect_causal_operations_from_lookahead(
         };
         let path_row = valid_match_row_expr();
         // Guard existing filters with searched CASE instead of eager AND so
-        // lookahead rows outside the candidate match never evaluate fallible
-        // or volatile FILTER predicates.
+        // halo rows outside the candidate match never evaluate fallible or
+        // volatile FILTER predicates.
         let filter = match window.params.filter.take() {
             None => Box::new(path_row),
             Some(existing) if *existing == path_row => existing,
@@ -608,6 +651,7 @@ pub(crate) fn compile_deferred_program(
             operation_indices: Vec::new(),
             extra_ordinals: Vec::new(),
             max_lookahead_rows: NavigationOffset::ZERO,
+            max_lookbehind_rows: NavigationOffset::ZERO,
         });
     }
     let max_lookahead_rows =
@@ -616,7 +660,17 @@ pub(crate) fn compile_deferred_program(
             .try_fold(NavigationOffset::ZERO, |maximum, operation| {
                 operation_lookahead_rows(operation).map(|rows| maximum.max(rows))
             })?;
-    protect_causal_operations_from_lookahead(&mut operations, max_lookahead_rows)?;
+    let max_lookbehind_rows =
+        operations
+            .iter()
+            .try_fold(NavigationOffset::ZERO, |maximum, operation| {
+                operation_lookbehind_rows(operation).map(|rows| maximum.max(rows))
+            })?;
+    protect_causal_operations_from_halo(
+        &mut operations,
+        max_lookahead_rows,
+        max_lookbehind_rows,
+    )?;
     let history_schema = compact_history(
         &full_history_schema,
         &mut history_owners,
@@ -641,6 +695,9 @@ pub(crate) fn compile_deferred_program(
                 predicate.max_lookahead_rows = predicate
                     .max_lookahead_rows
                     .max(operation_lookahead_rows(&operations[operation])?);
+                predicate.max_lookbehind_rows = predicate
+                    .max_lookbehind_rows
+                    .max(operation_lookbehind_rows(&operations[operation])?);
             }
         }
     }
@@ -651,6 +708,7 @@ pub(crate) fn compile_deferred_program(
         operations,
         predicates,
         max_lookahead_rows,
+        max_lookbehind_rows,
     }))
 }
 
@@ -1139,6 +1197,106 @@ mod tests {
         assert_eq!(filters[2], Some(&path_row));
 
         // 4. Lookahead NEXT operation itself is not filtered to path_row.
+        assert_eq!(filters[3], None);
+        Ok(())
+    }
+
+    #[test]
+    fn lookbehind_protection_guards_causal_operations_and_tracks_narrow_offsets()
+    -> Result<()> {
+        let input_schema = DFSchema::try_from(Schema::new(vec![Field::new(
+            "x",
+            DataType::Int64,
+            true,
+        )]))?;
+        let path_row = valid_match_row_expr();
+        let fallible_filter = (lit(1_i64) / col("x")).gt(lit(0_i64));
+
+        let mut filtered_agg = WindowFunction::new(
+            AggregateUDF(datafusion::functions_aggregate::array_agg::array_agg_udaf()),
+            vec![col("x")],
+        );
+        filtered_agg.params.filter = Some(Box::new(fallible_filter.clone()));
+
+        let unfiltered_sum =
+            WindowFunction::new(AggregateUDF(sum_udaf()), vec![col("x")]);
+
+        let prev_zero = WindowFunction::new(
+            AggregateUDF(mr_prev_udaf()),
+            vec![
+                col("x"),
+                lit(0_u64),
+                lit(0_i64),
+                col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
+                path_row.clone(),
+            ],
+        );
+
+        let prev_two = WindowFunction::new(
+            AggregateUDF(mr_prev_udaf()),
+            vec![
+                col("x"),
+                lit(2_u64),
+                lit(0_i64),
+                col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
+                path_row.clone(),
+            ],
+        );
+
+        let pred_a =
+            Expr::WindowFunction(Box::new(unfiltered_sum.clone())).gt(lit(0_i64));
+        let pred_b = Expr::WindowFunction(Box::new(filtered_agg))
+            .is_not_null()
+            .and(Expr::WindowFunction(Box::new(unfiltered_sum)).gt(lit(0_i64)))
+            .and(Expr::WindowFunction(Box::new(prev_zero)).gt(lit(0_i64)))
+            .and(Expr::WindowFunction(Box::new(prev_two)).gt(lit(0_i64)));
+
+        let program = LogicalMatchProgram::try_new(program_input(
+            Pattern::Concat(vec![
+                Pattern::Symbol(Symbol::Named("A".into())),
+                Pattern::Symbol(Symbol::Named("B".into())),
+            ]),
+            vec![
+                LogicalSymbolInput::deferred("A", pred_a),
+                LogicalSymbolInput::deferred("B", pred_b),
+            ],
+        ))?;
+        let spec = compile_deferred_program(&program, &input_schema)?
+            .expect("deferred symbols must compile");
+        assert_eq!(spec.max_lookahead_rows(), NavigationOffset::ZERO);
+        assert_eq!(
+            spec.max_lookbehind_rows(),
+            NavigationOffset::try_new(2).unwrap()
+        );
+        assert_eq!(
+            spec.predicates()[0].as_ref().unwrap().max_lookbehind_rows(),
+            NavigationOffset::ZERO
+        );
+        assert_eq!(
+            spec.predicates()[1].as_ref().unwrap().max_lookbehind_rows(),
+            NavigationOffset::try_new(2).unwrap()
+        );
+
+        let filters: Vec<Option<&Expr>> = spec
+            .operations()
+            .iter()
+            .map(|operation| {
+                let Expr::WindowFunction(window) = operation.expr() else {
+                    panic!("expected window operation, got {:?}", operation.expr());
+                };
+                window.params.filter.as_deref()
+            })
+            .collect();
+        // Operations in lexical symbol order: A adds SUM(x), then B adds
+        // filtered ARRAY_AGG, PREV(..., 0), and PREV(..., 2).
+        let expected_case = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(path_row.clone()), Box::new(fallible_filter))],
+            Some(Box::new(lit(false))),
+        ));
+        assert_eq!(filters[0], Some(&path_row));
+        assert_eq!(filters[1], Some(&expected_case));
+        assert_eq!(filters[2], Some(&path_row));
         assert_eq!(filters[3], None);
         Ok(())
     }

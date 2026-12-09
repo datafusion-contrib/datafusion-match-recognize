@@ -111,7 +111,7 @@ fn eval_single_row(
     history.begin(0, SymbolId::try_new(1, 2).unwrap(), 1)?;
     loop {
         if let Some(accepted) =
-            history.advance(&collection, &nodes, 0, 1, &mut |_| Ok(()))?
+            history.advance(&collection, &nodes, 0, 0, 1, &mut |_| Ok(()))?
         {
             return Ok(accepted);
         }
@@ -748,7 +748,7 @@ fn shared_operations_keep_symbol_local_accumulators_and_replay() -> Result<()> {
             history.begin(node, symbol, 1)?;
             let accepted = loop {
                 if let Some(accepted) =
-                    history.advance(&collection, &nodes, 0, 3, &mut |_| Ok(()))?
+                    history.advance(&collection, &nodes, 0, 0, 3, &mut |_| Ok(()))?
                 {
                     break accepted;
                 }
@@ -851,7 +851,7 @@ fn symbol_lookahead_and_predicate_extras_are_narrow() -> Result<()> {
     history.begin(0, SymbolId::try_new(1, 3).unwrap(), 1)?;
     loop {
         if let Some(accepted) =
-            history.advance(&collection, &nodes, 0, 2, &mut |_| Ok(()))?
+            history.advance(&collection, &nodes, 0, 0, 2, &mut |_| Ok(()))?
         {
             assert!(accepted);
             break;
@@ -862,5 +862,245 @@ fn symbol_lookahead_and_predicate_extras_are_narrow() -> Result<()> {
         1,
         "A must not gather B's lookahead"
     );
+    Ok(())
+}
+
+#[test]
+fn deferred_prev_reads_pre_match_halo_clamped_to_partition_without_polluting_causal_ops()
+-> Result<()> {
+    let valid_row = crate::planning::logical::valid_match_row_expr();
+    let is_matched = col(MatchMetadataColumn::Classifier.as_ref()).is_not_null();
+    let sum = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion::functions_aggregate::sum::sum_udaf(),
+        ),
+        vec![col("x")],
+    )));
+    let count = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion::functions_aggregate::count::count_udaf(),
+        ),
+        vec![col("x")],
+    )));
+    let prev_two = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(crate::functions::udaf::mr_prev_udaf()),
+        vec![
+            col("x"),
+            lit(2_u64),
+            lit(-1_i64),
+            is_matched.clone(),
+            valid_row.clone(),
+        ],
+    )));
+    let next_one = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(crate::functions::udaf::mr_next_udaf()),
+        vec![col("x"), lit(1_u64), lit(-2_i64), is_matched, valid_row],
+    )));
+    let pattern = Pattern::Concat(
+        ["A", "B"]
+            .into_iter()
+            .map(|name| Pattern::Symbol(Symbol::Named(name.into())))
+            .collect(),
+    );
+    let spec = compile_deferred_symbols(
+        Field::new("x", DataType::Int64, false),
+        pattern,
+        vec![
+            LogicalSymbolInput::deferred("A", sum.clone().eq(col("x"))),
+            // B checks PREV(x, 2, -1) + NEXT(x, 1, -2) + SUM(x) + COUNT(x).
+            LogicalSymbolInput::deferred(
+                "B",
+                (prev_two.clone() + next_one.clone() + sum.clone() + count.clone())
+                    .eq(lit(81_i64)),
+            ),
+        ],
+    )?;
+    assert_eq!(spec.max_lookahead_rows(), NavigationOffset::ONE);
+    assert_eq!(
+        spec.max_lookbehind_rows(),
+        NavigationOffset::try_new(2).unwrap()
+    );
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let symbols = [
+        SymbolId::try_new(1, 3).unwrap(),
+        SymbolId::try_new(2, 3).unwrap(),
+    ];
+    let factory = DeferredEvaluatorFactory::try_from_spec(
+        &spec,
+        &DefaultPhysicalPlanner::default(),
+        &SessionContext::new().state(),
+        &PhysicalPlanningContext::default(),
+        &schema,
+        &symbols,
+        &[None, Some("A".into()), Some("B".into())],
+    )?;
+    assert_eq!(
+        factory.max_lookbehind_rows(),
+        NavigationOffset::try_new(2).unwrap()
+    );
+    assert_eq!(
+        factory.program.predicates[1]
+            .as_ref()
+            .unwrap()
+            .max_lookbehind_rows,
+        NavigationOffset::ZERO
+    );
+    assert_eq!(
+        factory.program.predicates[2]
+            .as_ref()
+            .unwrap()
+            .max_lookbehind_rows,
+        NavigationOffset::try_new(2).unwrap()
+    );
+
+    // Collection contains two logical partitions:
+    //   partition 0: rows [0..2] -> [999, 30]
+    //   partition 1: rows [2..7] -> [10, 20, 30, 40, 50]
+    let collection = BatchCollection::try_new(
+        vec![RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![
+                999, 30, 10, 20, 30, 40, 50,
+            ]))],
+        )?],
+        Arc::clone(&schema),
+    )?;
+
+    let run = |factory: &DeferredEvaluatorFactory,
+               nodes: &[PathNode],
+               node: u32,
+               symbol: SymbolId,
+               head: usize,
+               partition_start: usize,
+               partition_end: usize|
+     -> Result<(bool, u64)> {
+        let memory = crate::execution::common::memory::new_unbounded_state_memory();
+        let mut history = factory.candidate_history(&memory)?;
+        history.begin(node, symbol, 1)?;
+        let accepted = loop {
+            if let Some(accepted) = history.advance(
+                &collection,
+                nodes,
+                head,
+                partition_start,
+                partition_end,
+                &mut |_| Ok(()),
+            )? {
+                break accepted;
+            }
+        };
+        Ok((accepted, history.gathered_rows()))
+    };
+
+    for head in [0usize, 100usize] {
+        let part_start = head + 2;
+        let part_end = head + 7;
+        // 1) Match starts at partition row 2 (abs head+4, x=30):
+        //    PREV(x, 2, -1) = 10 (pre-match row head+2),
+        //    NEXT(x, 1, -2) = 40 (post-match row head+5),
+        //    SUM(x) = 30, COUNT(x) = 1 => 10 + 40 + 30 + 1 = 81.
+        let single = [PathNode {
+            step: PathStep {
+                row: AbsoluteRow::new((head + 4) as u64),
+                sym: Sym::from_index(2),
+                excluded: false,
+            },
+            prev: None,
+            depth: 0,
+        }];
+        let (accepted, gathered) =
+            run(&factory, &single, 0, symbols[1], head, part_start, part_end)?;
+        assert!(accepted, "head={head}: PREV+NEXT+SUM+COUNT must equal 81");
+        assert_eq!(gathered, 4, "2 preceding + 1 path + 1 following");
+
+        // 2) Match starts at partition row 1 (abs head+3, x=20):
+        //    Only 1 pre-match row in partition 1; PREV(x, 2, -1) must clamp at
+        //    partition_start and return default -1 (NOT 30 from partition 0,
+        //    which would make 30 + 30 + 20 + 1 == 81).
+        //    -1 + 30 + 20 + 1 = 50 != 81.
+        let clamped = [PathNode {
+            step: PathStep {
+                row: AbsoluteRow::new((head + 3) as u64),
+                sym: Sym::from_index(2),
+                excluded: false,
+            },
+            prev: None,
+            depth: 0,
+        }];
+        let (accepted, gathered) = run(
+            &factory, &clamped, 0, symbols[1], head, part_start, part_end,
+        )?;
+        assert!(
+            !accepted,
+            "head={head}: PREV must not cross partition_start"
+        );
+        assert_eq!(gathered, 3, "1 preceding + 1 path + 1 following");
+
+        // 3) Symbol A (max_lookbehind_rows=0, max_lookahead_rows=0) gathers
+        //    only its own path row without pre-match or post-match halo.
+        let a_only = [PathNode {
+            step: PathStep {
+                row: AbsoluteRow::new((head + 4) as u64),
+                sym: Sym::from_index(1),
+                excluded: false,
+            },
+            prev: None,
+            depth: 0,
+        }];
+        let (accepted, gathered) =
+            run(&factory, &a_only, 0, symbols[0], head, part_start, part_end)?;
+        assert!(accepted, "head={head}: A causal SUM(x) == x");
+        assert_eq!(gathered, 1, "A must not gather B's lookbehind or lookahead");
+    }
+
+    // 4) Multi-row match [row 4 (A, 30), row 5 (B, 40)] where B uses
+    //    PREV(x, 2, -1) = 20 (pre-match row 3), NEXT(x, 1, -2) = 50 (row 6),
+    //    SUM(x) = 70, COUNT(x) = 2 => 20 + 50 + 70 + 2 = 142.
+    let spec_two = compile_deferred_symbols(
+        Field::new("x", DataType::Int64, false),
+        Pattern::Concat(vec![
+            Pattern::Symbol(Symbol::Named("A".into())),
+            Pattern::Symbol(Symbol::Named("B".into())),
+        ]),
+        vec![
+            LogicalSymbolInput::deferred("A", sum.clone().eq(col("x"))),
+            LogicalSymbolInput::deferred(
+                "B",
+                (prev_two + next_one + sum + count).eq(lit(142_i64)),
+            ),
+        ],
+    )?;
+    let factory_two = DeferredEvaluatorFactory::try_from_spec(
+        &spec_two,
+        &DefaultPhysicalPlanner::default(),
+        &SessionContext::new().state(),
+        &PhysicalPlanningContext::default(),
+        &schema,
+        &symbols,
+        &[None, Some("A".into()), Some("B".into())],
+    )?;
+    let two_rows = [
+        PathNode {
+            step: PathStep {
+                row: AbsoluteRow::new(4),
+                sym: Sym::from_index(1),
+                excluded: false,
+            },
+            prev: None,
+            depth: 0,
+        },
+        PathNode {
+            step: PathStep {
+                row: AbsoluteRow::new(5),
+                sym: Sym::from_index(2),
+                excluded: false,
+            },
+            prev: Some(0),
+            depth: 1,
+        },
+    ];
+    let (accepted, gathered) = run(&factory_two, &two_rows, 1, symbols[1], 0, 2, 7)?;
+    assert!(accepted, "two-row match must read pre-match halo at row 3");
+    assert_eq!(gathered, 5, "2 preceding + 2 path + 1 following");
     Ok(())
 }

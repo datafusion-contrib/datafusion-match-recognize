@@ -2893,3 +2893,208 @@ fn all_rows_measure_windows_guard_args_when_materialized() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn define_prev_next_dictionary_and_ree_fall_back_to_deferred() -> Result<()> {
+    let dictionary =
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let nested_dictionary =
+        DataType::Struct(vec![Field::new("d", dictionary.clone(), true)].into());
+    let ree = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int16, false)),
+        Arc::new(Field::new("values", DataType::Int64, true)),
+    );
+
+    for data_type in [dictionary, nested_dictionary, ree] {
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("company", DataType::Utf8, true),
+            Field::new("ts", DataType::Int64, true),
+            Field::new("v", data_type.clone(), true),
+            Field::new("n", DataType::Int64, true),
+        ]))?;
+        let mut context = datafusion::common::config::ConfigOptions::default();
+        let mut normalizer = define_normalizer(&mut context, &schema);
+
+        let fallible_bool = Expr::Case(Case::new(
+            None,
+            vec![(
+                Box::new((lit(1_i64) / col("n")).gt(lit(0_i64))),
+                Box::new(col("v").is_null()),
+            )],
+            Some(Box::new(lit(false))),
+        ));
+        let fallible_value = Expr::Case(Case::new(
+            None,
+            vec![(
+                Box::new((lit(1_i64) / col("n")).gt(lit(0_i64))),
+                Box::new(col("v")),
+            )],
+            Some(Box::new(col("v"))),
+        ));
+
+        for is_prev in [true, false] {
+            let expected_udaf = if is_prev {
+                crate::functions::udaf::mr_prev_udaf()
+            } else {
+                crate::functions::udaf::mr_next_udaf()
+            };
+            let expected_native = if is_prev {
+                datafusion::functions_window::lead_lag::lag_udwf()
+            } else {
+                datafusion::functions_window::lead_lag::lead_udwf()
+            };
+
+            let make_nav = |expr: BoundMatchExpr, default: Option<ScalarValue>| {
+                let offset = Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(
+                    Some(1),
+                ))));
+                let default =
+                    default.map(|scalar| Box::new(BoundMatchExpr::Literal(scalar)));
+                if is_prev {
+                    MatchNavigation::Prev {
+                        expr: Box::new(expr),
+                        offset,
+                        default,
+                    }
+                } else {
+                    MatchNavigation::Next {
+                        expr: Box::new(expr),
+                        offset,
+                        default,
+                    }
+                }
+            };
+
+            for (expr, default) in [
+                (BoundMatchExpr::InputColumn(Column::from_name("v")), None),
+                (
+                    BoundMatchExpr::PatternField(MatchPatternFieldRef {
+                        symbol: "A".into(),
+                        column: Column::from_name("v"),
+                    }),
+                    None,
+                ),
+                (BoundMatchExpr::InputExpr(fallible_value.clone()), None),
+                (
+                    BoundMatchExpr::InputExpr(fallible_bool.clone()),
+                    Some(ScalarValue::Boolean(Some(false))),
+                ),
+                (
+                    BoundMatchExpr::InputExpr(
+                        col("n").gt(lit(0_i64)).and(lit(ScalarValue::Null)),
+                    ),
+                    Some(ScalarValue::try_from(&data_type)?),
+                ),
+            ] {
+                let lowered = normalizer.lower_expr(
+                    SourceClause::Define { symbol: "A" },
+                    ExprRole::Scalar,
+                    BoundMatchExpr::Navigation(make_nav(expr, default)),
+                )?;
+                let Expr::WindowFunction(window) = lowered.expr else {
+                    panic!("{data_type}: expected Deferred navigation window");
+                };
+                assert_eq!(
+                    window.fun,
+                    WindowFunctionDefinition::AggregateUDF(Arc::clone(&expected_udaf)),
+                    "{data_type}"
+                );
+                assert_eq!(window.params.args[4], valid_match_row_expr());
+            }
+
+            // Positive control: infallible Boolean projection over Dictionary/REE
+            // keeps native LAG/LEAD since neither values nor defaults carry it.
+            let lowered = normalizer.lower_expr(
+                SourceClause::Define { symbol: "A" },
+                ExprRole::Scalar,
+                BoundMatchExpr::Navigation(make_nav(
+                    BoundMatchExpr::InputExpr(col("v").is_null()),
+                    Some(ScalarValue::Boolean(Some(false))),
+                )),
+            )?;
+            let Expr::WindowFunction(window) = lowered.expr else {
+                panic!("{data_type}: expected native LAG/LEAD for Boolean projection");
+            };
+            assert_eq!(
+                window.fun,
+                WindowFunctionDefinition::WindowUDF(expected_native),
+                "{data_type}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn define_next_zero_offset_folds_to_causal_prev_without_compound_anchor() -> Result<()> {
+    let dictionary =
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let schema = DFSchema::try_from(Schema::new(vec![
+        Field::new("company", DataType::Utf8, true),
+        Field::new("ts", DataType::Int64, true),
+        Field::new("price", DataType::Int64, true),
+        Field::new("d", dictionary, true),
+    ]))?;
+    let mut context = datafusion::common::config::ConfigOptions::default();
+    let mut normalizer = define_normalizer_with_symbols(
+        &mut context,
+        &schema,
+        BTreeSet::from(["A".into(), "B".into()]),
+    );
+    let zero = Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(Some(
+        0,
+    )))));
+
+    for (clause, expr, default, expected_mask) in [
+        (
+            SourceClause::Define { symbol: "B" },
+            BoundMatchExpr::PatternField(MatchPatternFieldRef {
+                symbol: "A".into(),
+                column: Column::from_name("price"),
+            }),
+            Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(Some(
+                -1,
+            ))))),
+            classifier_mask_expr("A"),
+        ),
+        (
+            SourceClause::Define { symbol: "A" },
+            BoundMatchExpr::InputColumn(Column::from_name("d")),
+            None,
+            valid_match_row_expr(),
+        ),
+        (
+            SourceClause::Define { symbol: "A" },
+            BoundMatchExpr::Metadata(MatchMetadataFunction::Classifier),
+            Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Utf8(Some(
+                "x".into(),
+            ))))),
+            valid_match_row_expr(),
+        ),
+    ] {
+        let lowered = normalizer.lower_expr(
+            clause,
+            ExprRole::Scalar,
+            BoundMatchExpr::Navigation(MatchNavigation::Next {
+                expr: Box::new(expr),
+                offset: zero.clone(),
+                default,
+            }),
+        )?;
+        let Expr::WindowFunction(window) = lowered.expr else {
+            panic!("zero-offset DEFINE NEXT fallback must lower to a window");
+        };
+        assert_eq!(
+            window.fun,
+            WindowFunctionDefinition::AggregateUDF(crate::functions::udaf::mr_prev_udaf())
+        );
+        assert_eq!(window.params.args.len(), 5);
+        assert_eq!(window.params.args[1], lit(0_u64));
+        assert_eq!(window.params.args[4], expected_mask);
+        assert_eq!(
+            window.params.window_frame,
+            crate::planning::logical::utils::causal_window_frame()
+        );
+    }
+    Ok(())
+}

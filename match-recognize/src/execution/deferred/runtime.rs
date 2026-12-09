@@ -334,6 +334,7 @@ struct Pending {
     parent: Option<usize>,
     path: Vec<PathNodeIndex>,
     raw_replay_to: Option<PathNodeIndex>,
+    preceding: Range<usize>,
     tail: Range<usize>,
     saved: Vec<PathDelta>,
     phase: Phase,
@@ -462,6 +463,7 @@ impl CandidateHistory {
             parent: None,
             path: Vec::new(),
             raw_replay_to: None,
+            preceding: 0..0,
             tail: 0..0,
             saved: Vec::new(),
             phase: Phase::Start,
@@ -513,6 +515,7 @@ impl CandidateHistory {
         collection: &BatchCollection,
         arena: &[PathNode],
         head: usize,
+        partition_start: usize,
         partition_end: usize,
         completed: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<Option<bool>> {
@@ -531,10 +534,12 @@ impl CandidateHistory {
                 )
             })?;
         let lookahead = predicate.max_lookahead_rows;
+        let lookbehind = predicate.max_lookbehind_rows;
+        let halo_free = lookahead.is_zero() && lookbehind.is_zero();
         completed(1)?;
         check.phase = match check.phase {
             Phase::Start => {
-                if predicate.save_history_inputs && lookahead.is_zero() {
+                if predicate.save_history_inputs && halo_free {
                     try_reserve_accounted(
                         &mut self.prefixes,
                         &self.memory,
@@ -567,10 +572,25 @@ impl CandidateHistory {
                 let mut phase = None;
                 for _ in 0..COARSE_WORK_BATCH_SIZE {
                     let Some(index) = next else {
+                        if !lookbehind.is_zero()
+                            && let Some(&start_node) = check.path.last()
+                        {
+                            let match_start = absolute_row_to_usize(
+                                arena[start_node as usize].step.row,
+                                "candidate lookbehind",
+                            )?;
+                            let floor = partition_start.max(head);
+                            let end = match_start.min(partition_end);
+                            let start = match_start
+                                .saturating_sub(lookbehind.as_usize())
+                                .max(floor)
+                                .min(end);
+                            check.preceding = start..end;
+                        }
                         phase = Some(Phase::Reset);
                         break;
                     };
-                    if index != check.node && lookahead.is_zero() {
+                    if index != check.node && halo_free {
                         if check.raw_replay_to.is_none()
                             && self.boundaries.binary_search(&index).is_ok()
                             && arena[index as usize].step.sym.to_index()
@@ -699,28 +719,47 @@ impl CandidateHistory {
             }
             Phase::NextChunk => {
                 self.current = None;
-                if check.path.is_empty() && check.tail.is_empty() {
+                if check.preceding.is_empty()
+                    && check.path.is_empty()
+                    && check.tail.is_empty()
+                {
                     Phase::Result
                 } else {
-                    let mut start =
-                        check.path.len().saturating_sub(COARSE_WORK_BATCH_SIZE);
-                    // Recreate the same update_batch boundaries on a branch switch.
-                    // A floating SUM or opaque UDAF can distinguish different
-                    // groupings of identical inputs. Four bytes per checked node
-                    // suffice for deterministic inputs; volatile inputs own deltas.
-                    if check.raw_replay_to.is_some() && lookahead.is_zero() {
-                        for index in (start..check.path.len()).rev() {
-                            if self.boundaries.binary_search(&check.path[index]).is_ok()
-                                && arena[check.path[index] as usize].step.sym.to_index()
-                                    == check.symbol.index()
-                            {
-                                start = index;
-                                break;
+                    let (preceding, start, following) = if !check.preceding.is_empty() {
+                        let end = check
+                            .preceding
+                            .start
+                            .saturating_add(COARSE_WORK_BATCH_SIZE)
+                            .min(check.preceding.end);
+                        let range = check.preceding.start..end;
+                        check.preceding.start = end;
+                        (range, check.path.len(), 0..0)
+                    } else if !check.path.is_empty() {
+                        let mut start =
+                            check.path.len().saturating_sub(COARSE_WORK_BATCH_SIZE);
+                        // Recreate the same update_batch boundaries on a branch switch.
+                        // A floating SUM or opaque UDAF can distinguish different
+                        // groupings of identical inputs. Four bytes per checked node
+                        // suffice for deterministic inputs; volatile inputs own deltas.
+                        if check.raw_replay_to.is_some() && halo_free {
+                            for index in (start..check.path.len()).rev() {
+                                if self
+                                    .boundaries
+                                    .binary_search(&check.path[index])
+                                    .is_ok()
+                                    && arena[check.path[index] as usize]
+                                        .step
+                                        .sym
+                                        .to_index()
+                                        == check.symbol.index()
+                                {
+                                    start = index;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    let nodes = &check.path[start..];
-                    let following = if nodes.is_empty() {
+                        (0..0, start, 0..0)
+                    } else {
                         let end = check
                             .tail
                             .start
@@ -728,20 +767,21 @@ impl CandidateHistory {
                             .min(check.tail.end);
                         let range = check.tail.start..end;
                         check.tail.start = end;
-                        range
-                    } else {
-                        0..0
+                        (0..0, check.path.len(), range)
                     };
+                    let nodes = &check.path[start..];
                     let gather = HistoryPreparation::candidate_chunk(
                         &self.program.history,
                         collection,
                         &self.program.encoder,
                         arena,
+                        preceding,
                         nodes,
                         following,
                         check.node,
                         check.match_number,
                         head,
+                        partition_start,
                         partition_end,
                         &self.memory,
                         completed,
@@ -788,7 +828,7 @@ impl CandidateHistory {
                     Self::apply(&mut self.operations[operation], value)?;
                     completed(delta.row_count.max(1))?;
                 }
-                if predicate.save_history_inputs && lookahead.is_zero() {
+                if predicate.save_history_inputs && halo_free {
                     try_reserve_accounted(
                         &mut check.saved,
                         &check.memory,
@@ -829,7 +869,7 @@ impl CandidateHistory {
                 } else {
                     true
                 };
-                if accepted && lookahead.is_zero() {
+                if accepted && halo_free {
                     self.current = Some(check.node);
                     self.current_symbol = Some(check.symbol);
                     if !predicate.save_history_inputs

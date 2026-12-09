@@ -1092,6 +1092,13 @@ impl<'a, 'state> TransitionContext<'a, 'state> {
             check.started = true;
         }
         let head = self.agg_engine.global_row_offset;
+        let partition_start = head
+            .checked_add(self.agg_engine.partition_start_row)
+            .ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(
+                    "History partition start exceeds usize".into(),
+                )
+            })?;
         let end = head
             .checked_add(self.outputs.partition_end_row)
             .ok_or_else(|| {
@@ -1103,6 +1110,7 @@ impl<'a, 'state> TransitionContext<'a, 'state> {
             self.agg_engine.input_buffer,
             self.scratch.node_arena,
             head,
+            partition_start,
             end,
             &mut |units| {
                 self.scratch

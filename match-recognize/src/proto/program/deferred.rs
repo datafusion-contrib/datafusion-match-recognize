@@ -66,6 +66,7 @@ struct WireDeferredSymbolPredicate {
     #[serde(with = "serde_proto")]
     predicate_schema: SchemaRef,
     max_lookahead_rows: u64,
+    max_lookbehind_rows: u64,
     predicate: Option<ExprRef>,
 }
 
@@ -130,6 +131,7 @@ pub(super) fn encode_deferred_factory(
                          extra_ordinals,
                          predicate_schema,
                          max_lookahead_rows,
+                         max_lookbehind_rows,
                          // Recomputed by `BoundHistoryProgram::bind` on decode.
                          save_history_inputs: _,
                          predicate,
@@ -139,6 +141,7 @@ pub(super) fn encode_deferred_factory(
                             extra_ordinals: extra_ordinals.clone(),
                             predicate_schema: Arc::clone(predicate_schema),
                             max_lookahead_rows: max_lookahead_rows.as_u64(),
+                            max_lookbehind_rows: max_lookbehind_rows.as_u64(),
                             predicate: predicate
                                 .as_ref()
                                 .map(|expr| tables.push_expr(expr))
@@ -240,6 +243,15 @@ pub(super) fn decode_deferred_factory(
                         p.max_lookahead_rows
                     )
                 })?;
+                let max_lookbehind_rows = NavigationOffset::try_from_u64(
+                    p.max_lookbehind_rows,
+                )
+                .ok_or_else(|| {
+                    plan_datafusion_err!(
+                        "DeferredSymbolPredicate.max_lookbehind_rows {} exceeds limit",
+                        p.max_lookbehind_rows
+                    )
+                })?;
                 let predicate = p
                     .predicate
                     .map(|id| {
@@ -255,6 +267,7 @@ pub(super) fn decode_deferred_factory(
                     extra_ordinals: p.extra_ordinals,
                     predicate_schema,
                     max_lookahead_rows,
+                    max_lookbehind_rows,
                     // Recomputed by `BoundHistoryProgram::bind` inside `from_proto_parts`.
                     save_history_inputs: false,
                     predicate,
