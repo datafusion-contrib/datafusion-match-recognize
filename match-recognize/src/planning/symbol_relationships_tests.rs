@@ -424,16 +424,13 @@ fn retained_floating_in_list_implication_matches_binary_equality() {
         }
     }
 
-    assert!(
-        PredicatePairAnalysis::new(
-            &col("float").eq(lit(-0.0_f64)),
-            &col("float")
-                .eq(lit(-0.0_f64))
-                .or(col("float").eq(lit(1.0_f64))),
-            &simplifier,
-        )
-        .is_subset()
-    );
+    assert!(is_subset(
+        &col("float").eq(lit(-0.0_f64)),
+        &col("float")
+            .eq(lit(-0.0_f64))
+            .or(col("float").eq(lit(1.0_f64))),
+        &simplifier,
+    ));
 }
 
 #[test]

@@ -22,8 +22,6 @@ pub(crate) use partition_filter::ClassifiedPartitionFilter;
 use super::navigation::{
     StaticAtom, StaticFormula, StaticNavigation, StaticRule, is_strict_comparison,
 };
-#[cfg(test)]
-use crate::execution::matching::SymbolColumn;
 use datafusion::arrow::array::{
     Array, ArrayAccessor, ArrayRef, AsArray, BooleanArray, PrimitiveArray,
     make_comparator,
@@ -804,44 +802,6 @@ impl ColumnThresholds {
 }
 
 impl StaticClassification {
-    #[cfg(test)]
-    pub(crate) fn try_new(
-        first_symbol_column: usize,
-        symbols: &[SymbolColumn],
-        rules: &[(usize, Operator, ScalarValue)],
-    ) -> Option<Self> {
-        Self::from_rules(
-            first_symbol_column,
-            symbols,
-            rules
-                .iter()
-                .map(|(i, op, lit)| StaticRule::Literal(*i, *op, lit.clone())),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_rules(
-        first_symbol_column: usize,
-        symbols: &[SymbolColumn],
-        rules: impl ExactSizeIterator<Item = StaticRule>,
-    ) -> Option<Self> {
-        if symbols.len() != rules.len() || !(1..=64).contains(&symbols.len()) {
-            return None;
-        }
-        let last = symbols.iter().map(|s| s.column.index()).max()?;
-        let mut symbol_slots =
-            vec![0; last.checked_sub(first_symbol_column)?.checked_add(1)?];
-        for symbol in symbols {
-            let slot = symbol_slots
-                .get_mut(symbol.column.index().checked_sub(first_symbol_column)?)?;
-            if *slot != 0 || !(1..=64).contains(&symbol.id.index()) {
-                return None;
-            }
-            *slot = symbol.id.index();
-        }
-        Self::indexed_rules(symbols.iter().map(|s| 1 << (s.id.index() - 1)).zip(rules))
-    }
-
     #[cfg(feature = "proto")]
     pub(crate) fn source_rules(&self) -> &[(u64, StaticRule)] {
         &self.source_rules
