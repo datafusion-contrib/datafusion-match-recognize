@@ -23,6 +23,7 @@ use crate::core::{
     MAX_VALID_MATCH_SEQUENCE_NUMBER, MIN_VALID_MATCH_SEQUENCE_NUMBER,
     MatchMetadataColumn, NavigationOffset, classifier_bits_col_name,
 };
+use crate::functions::navigation_common::nullable_navigation_data_type;
 use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
 use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -442,6 +443,19 @@ fn compile_operation(
                 "MATCH_RECOGNIZE Deferred {} expects one value",
                 source.name()
             );
+        }
+        if matches!(
+            family,
+            NavigationFunctionFamily::First | NavigationFunctionFamily::Last
+        ) && window.params.args.len() == 1
+        {
+            // Native FIRST_VALUE/LAST_VALUE keep non-nullable REE value fields
+            // and fail when 0 matched rows produce a NULL scalar.
+            let arg_type = window.params.args[0].get_type(schema.as_ref())?;
+            if nullable_navigation_data_type(&arg_type) != arg_type {
+                window.params.args.push(lit(0_u64));
+                target_udaf = family.offset_udaf();
+            }
         }
         window.fun = AggregateUDF(target_udaf);
     }
@@ -1000,6 +1014,71 @@ mod tests {
             assert_eq!(window.params.args, vec![col("value"), lit(2_u64)]);
             assert_eq!(window.params.filter.as_deref(), Some(&col("mask")));
             assert_eq!(operation.result_field().metadata(), &metadata);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_non_nullable_ree_edges_compile_to_offset_aggregates() -> Result<()> {
+        use crate::functions::udaf::{mr_first_offset_udaf, mr_last_offset_udaf};
+        use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
+        use datafusion::functions_window::nth_value::{
+            first_value_udwf, last_value_udwf,
+        };
+
+        let metadata = Metadata::new().with("source", "ree");
+        let ree = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int16, false)),
+            Arc::new(Field::new("values", DataType::Int64, false)),
+        );
+        let expected_type = nullable_navigation_data_type(&ree);
+        let schema = Arc::new(DFSchema::try_from(Arc::new(Schema::new(vec![
+            Field::new("ree", ree, false).with_metadata(metadata.clone()),
+            Field::new("mask", DataType::Boolean, true),
+        ])))?);
+        let (r, m) = (col("ree"), col("mask"));
+        for (pkg, native, offset_agg) in [
+            (mr_first_udwf(), first_value_udwf(), mr_first_offset_udaf()),
+            (mr_last_udwf(), last_value_udwf(), mr_last_offset_udaf()),
+        ] {
+            for (udwf, args, want_args, want_filter) in [
+                (
+                    pkg.clone(),
+                    vec![r.clone(), m.clone()],
+                    vec![r.clone(), lit(0_u64)],
+                    Some(&m),
+                ),
+                (
+                    pkg.clone(),
+                    vec![r.clone()],
+                    vec![r.clone(), lit(0_u64)],
+                    None,
+                ),
+                (native, vec![r.clone()], vec![r.clone(), lit(0_u64)], None),
+                (
+                    pkg,
+                    vec![r.clone(), lit(2_u64), m.clone()],
+                    vec![r.clone(), lit(2_u64)],
+                    Some(&m),
+                ),
+            ] {
+                let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
+                    WindowUDF(udwf),
+                    args,
+                )));
+                let op = compile_operation(0, expr, &schema)?;
+                let Expr::WindowFunction(w) = op.expr() else {
+                    panic!("deferred REE edge must remain a window operation");
+                };
+                assert!(
+                    matches!(&w.fun, AggregateUDF(a) if a.as_ref() == offset_agg.as_ref())
+                );
+                assert_eq!(w.params.args, want_args);
+                assert_eq!(w.params.filter.as_deref(), want_filter);
+                assert_eq!(op.result_field().data_type(), &expected_type);
+                assert!(op.result_field().is_nullable());
+                assert_eq!(op.result_field().metadata(), &metadata);
+            }
         }
         Ok(())
     }

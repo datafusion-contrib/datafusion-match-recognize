@@ -1027,3 +1027,91 @@ fn deferred_prev_match_number_and_mixed_fallible_halo_isolation() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn deferred_non_nullable_ree_edges_evaluate_null_and_matched_rows() -> Result<()> {
+    use crate::core::classifier_bits_col_name;
+    use crate::execution::common::memory::new_unbounded_state_memory;
+    use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
+    use datafusion::arrow::array::{Int16Array, RunArray, make_array};
+    use datafusion::arrow::datatypes::Int16Type;
+
+    let ree = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int16, false)),
+        Arc::new(Field::new("values", DataType::Int64, false)),
+    );
+    let run = RunArray::<Int16Type>::try_new(
+        &Int16Array::from(vec![1_i16, 2, 3]),
+        &Int64Array::from(vec![10, 20, 30]),
+    )?;
+    let arr = make_array(
+        run.to_data()
+            .into_builder()
+            .data_type(ree.clone())
+            .build()?,
+    );
+    let field = Field::new("ree", ree, false);
+    let schema = Arc::new(Schema::new(vec![field.clone()]));
+    let coll = BatchCollection::try_new(
+        vec![RecordBatch::try_new(Arc::clone(&schema), vec![arr])?],
+        Arc::clone(&schema),
+    )?;
+    let syms = [1, 2].map(|i| SymbolId::try_new(i, 3).unwrap());
+    let node = |r, s, prev, depth| PathNode {
+        step: PathStep {
+            row: AbsoluteRow::new(r),
+            sym: Sym::from_index(s),
+            excluded: false,
+        },
+        prev,
+        depth,
+    };
+    let zero_a = [node(0, 2, None, 0)];
+    let matched_a = [
+        node(0, 1, None, 0),
+        node(1, 1, Some(0), 1),
+        node(2, 2, Some(1), 2),
+    ];
+    let pat = Pattern::Concat(
+        ["A", "B"]
+            .map(|s| Pattern::Symbol(Symbol::Named(s.into())))
+            .into(),
+    );
+
+    for udwf in [mr_first_udwf(), mr_last_udwf()] {
+        let pred = Expr::WindowFunction(Box::new(WindowFunction::new(
+            WindowFunctionDefinition::WindowUDF(udwf),
+            vec![col("ree"), col(classifier_bits_col_name("A"))],
+        )))
+        .is_null();
+        let spec = compile_deferred_symbols(
+            field.clone(),
+            pat.clone(),
+            vec![
+                LogicalSymbolInput::deferred("A", lit(true)),
+                LogicalSymbolInput::deferred("B", pred),
+            ],
+        )?;
+        let factory = DeferredEvaluatorFactory::try_from_spec(
+            &spec,
+            &DefaultPhysicalPlanner::default(),
+            &SessionContext::new().state(),
+            &PhysicalPlanningContext::default(),
+            &schema,
+            &syms,
+            &[None, Some("A".into()), Some("B".into())],
+        )?;
+        for (nodes, idx, want) in [(&zero_a[..], 0, true), (&matched_a[..], 2, false)] {
+            let mem = new_unbounded_state_memory();
+            let mut h = factory.candidate_history(&mem)?;
+            h.begin(idx, syms[1], 1)?;
+            let ok = loop {
+                if let Some(ok) = h.advance(&coll, nodes, 0, 0, 3, &mut |_| Ok(()))? {
+                    break ok;
+                }
+            };
+            assert_eq!(ok, want);
+        }
+    }
+    Ok(())
+}
