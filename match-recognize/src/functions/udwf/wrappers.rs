@@ -271,10 +271,33 @@ mod tests {
 
     use datafusion::arrow::array::{ArrayRef, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, FieldRef};
-    use datafusion::common::ScalarValue;
-    use datafusion::logical_expr::function::PartitionEvaluatorArgs;
-    use datafusion::logical_expr::function::WindowUDFFieldArgs;
+    use datafusion::common::{Result, ScalarValue};
+    use datafusion::logical_expr::function::{
+        PartitionEvaluatorArgs, WindowUDFFieldArgs,
+    };
+    use datafusion::logical_expr::{PartitionEvaluator, WindowUDF};
     use datafusion::physical_expr::{PhysicalExpr, expressions::Literal};
+
+    fn literal_evaluator(
+        udf: &WindowUDF,
+        scalars: &[ScalarValue],
+    ) -> Result<Box<dyn PartitionEvaluator>> {
+        let fields: Vec<FieldRef> = scalars
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                Arc::new(Field::new(format!("arg{i}"), value.data_type(), true))
+            })
+            .collect();
+        let args: Vec<Arc<dyn PhysicalExpr>> = scalars
+            .iter()
+            .cloned()
+            .map(|value| Arc::new(Literal::new(value)) as Arc<dyn PhysicalExpr>)
+            .collect();
+        udf.partition_evaluator_factory(PartitionEvaluatorArgs::new(
+            &args, &fields, false, false,
+        ))
+    }
 
     #[test]
     fn dictionary_input_fields_disable_bounded_evaluators() {
@@ -292,19 +315,7 @@ mod tests {
             if matches!(udf.name(), "prev" | "next") {
                 scalars.extend([ScalarValue::Int64(Some(1)), ScalarValue::Null]);
             }
-            let fields: Vec<FieldRef> = scalars
-                .iter()
-                .map(|value| Arc::new(Field::new("arg", value.data_type(), true)))
-                .collect();
-            let args: Vec<Arc<dyn PhysicalExpr>> = scalars
-                .into_iter()
-                .map(|value| Arc::new(Literal::new(value)) as Arc<dyn PhysicalExpr>)
-                .collect();
-            let evaluator = udf
-                .partition_evaluator_factory(PartitionEvaluatorArgs::new(
-                    &args, &fields, false, false,
-                ))
-                .unwrap();
+            let evaluator = literal_evaluator(&udf, &scalars).unwrap();
             assert!(!evaluator.supports_bounded_execution());
         }
     }
@@ -387,24 +398,9 @@ mod tests {
                 i64::from(u32::MAX) + 1,
                 i64::MAX,
             ] {
-                let args: Vec<Arc<dyn PhysicalExpr>> = [7, offset, -1]
-                    .into_iter()
-                    .map(|value| {
-                        Arc::new(Literal::new(ScalarValue::Int64(Some(value))))
-                            as Arc<dyn PhysicalExpr>
-                    })
-                    .collect();
-                let fields: Vec<FieldRef> = (0..3)
-                    .map(|index| {
-                        Arc::new(Field::new(
-                            format!("arg{index}"),
-                            DataType::Int64,
-                            false,
-                        ))
-                    })
-                    .collect();
-                let evaluator = udf.partition_evaluator_factory(
-                    PartitionEvaluatorArgs::new(&args, &fields, false, false),
+                let evaluator = literal_evaluator(
+                    &udf,
+                    &[7, offset, -1].map(|value| ScalarValue::Int64(Some(value))),
                 );
                 if offset < 0 {
                     let error = evaluator.unwrap_err();
@@ -583,84 +579,53 @@ mod tests {
         use datafusion::arrow::array::{Array, BooleanArray, NullArray};
 
         // 1. Unmasked 3-arg PREV(NULL, 1, 42) and NEXT(NULL, 1, 42) after Null->Int64 coercion.
-        let unmasked_args: Vec<Arc<dyn PhysicalExpr>> = vec![
-            Arc::new(Literal::new(ScalarValue::Int64(None))),
-            Arc::new(Literal::new(ScalarValue::UInt64(Some(1)))),
-            Arc::new(Literal::new(ScalarValue::Int64(Some(42)))),
-        ];
-        let unmasked_fields: Vec<FieldRef> = vec![
-            Arc::new(Field::new("val", DataType::Int64, true)),
-            Arc::new(Field::new("offset", DataType::UInt64, false)),
-            Arc::new(Field::new("default", DataType::Int64, false)),
+        let unmasked_scalars = [
+            ScalarValue::Int64(None),
+            ScalarValue::UInt64(Some(1)),
+            ScalarValue::Int64(Some(42)),
         ];
         let null_int64_values: Vec<ArrayRef> =
             vec![Arc::new(Int64Array::from(vec![None::<i64>, None]))];
-
-        let mut prev_eval = crate::functions::udwf::mr_prev_udwf()
-            .partition_evaluator_factory(PartitionEvaluatorArgs::new(
-                &unmasked_args,
-                &unmasked_fields,
-                false,
-                false,
-            ))
-            .unwrap();
-        let prev_out = prev_eval.evaluate_all(&null_int64_values, 2).unwrap();
-        assert_eq!(
-            prev_out.as_any().downcast_ref::<Int64Array>().unwrap(),
-            &Int64Array::from(vec![Some(42), None])
-        );
-        assert_eq!(
-            prev_eval.evaluate(&null_int64_values, &(0..1)).unwrap(),
-            ScalarValue::Int64(Some(42))
-        );
-
-        let mut next_eval = crate::functions::udwf::mr_next_udwf()
-            .partition_evaluator_factory(PartitionEvaluatorArgs::new(
-                &unmasked_args,
-                &unmasked_fields,
-                false,
-                false,
-            ))
-            .unwrap();
-        let next_out = next_eval.evaluate_all(&null_int64_values, 2).unwrap();
-        assert_eq!(
-            next_out.as_any().downcast_ref::<Int64Array>().unwrap(),
-            &Int64Array::from(vec![None, Some(42)])
-        );
-        assert_eq!(
-            next_eval.evaluate(&null_int64_values, &(1..2)).unwrap(),
-            ScalarValue::Int64(Some(42))
-        );
+        for (udf, expected, range) in [
+            (
+                crate::functions::udwf::mr_prev_udwf(),
+                vec![Some(42), None],
+                0..1,
+            ),
+            (
+                crate::functions::udwf::mr_next_udwf(),
+                vec![None, Some(42)],
+                1..2,
+            ),
+        ] {
+            let mut eval = literal_evaluator(&udf, &unmasked_scalars).unwrap();
+            let out = eval.evaluate_all(&null_int64_values, 2).unwrap();
+            assert_eq!(
+                out.as_any().downcast_ref::<Int64Array>().unwrap(),
+                &Int64Array::from(expected)
+            );
+            assert_eq!(
+                eval.evaluate(&null_int64_values, &range).unwrap(),
+                ScalarValue::Int64(Some(42))
+            );
+        }
 
         // 2. Compound 6-arg PREV(FIRST(NULL, 0), 1, 42) after Null->Int64 coercion.
-        let compound_args: Vec<Arc<dyn PhysicalExpr>> = vec![
-            Arc::new(Literal::new(ScalarValue::Int64(None))),
-            Arc::new(Literal::new(ScalarValue::UInt64(Some(1)))),
-            Arc::new(Literal::new(ScalarValue::Int64(Some(42)))),
-            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
-            Arc::new(Literal::new(ScalarValue::UInt64(Some(0)))),
-            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
-        ];
-        let compound_fields: Vec<FieldRef> = vec![
-            Arc::new(Field::new("val", DataType::Int64, true)),
-            Arc::new(Field::new("offset", DataType::UInt64, false)),
-            Arc::new(Field::new("default", DataType::Int64, false)),
-            Arc::new(Field::new("is_first", DataType::Boolean, false)),
-            Arc::new(Field::new("lo", DataType::UInt64, false)),
-            Arc::new(Field::new("mask", DataType::Boolean, false)),
+        let compound_scalars = [
+            ScalarValue::Int64(None),
+            ScalarValue::UInt64(Some(1)),
+            ScalarValue::Int64(Some(42)),
+            ScalarValue::Boolean(Some(true)),
+            ScalarValue::UInt64(Some(0)),
+            ScalarValue::Boolean(Some(true)),
         ];
         let compound_values: Vec<ArrayRef> = vec![
             Arc::new(Int64Array::from(vec![None::<i64>, None])),
             Arc::new(BooleanArray::from(vec![true, false])),
         ];
-        let mut compound_eval = crate::functions::udwf::mr_prev_udwf()
-            .partition_evaluator_factory(PartitionEvaluatorArgs::new(
-                &compound_args,
-                &compound_fields,
-                false,
-                false,
-            ))
-            .unwrap();
+        let mut compound_eval =
+            literal_evaluator(&crate::functions::udwf::mr_prev_udwf(), &compound_scalars)
+                .unwrap();
         let compound_out = compound_eval.evaluate_all(&compound_values, 2).unwrap();
         assert_eq!(
             compound_out.as_any().downcast_ref::<Int64Array>().unwrap(),
@@ -669,17 +634,11 @@ mod tests {
         assert!(!compound_eval.supports_bounded_execution());
 
         // 3. All-Null PREV(NULL, 1, NULL) and NEXT(NULL, 1, NULL) (unmasked & masked).
-        let all_null_args: Vec<Arc<dyn PhysicalExpr>> = vec![
-            Arc::new(Literal::new(ScalarValue::Null)),
-            Arc::new(Literal::new(ScalarValue::UInt64(Some(1)))),
-            Arc::new(Literal::new(ScalarValue::Null)),
-            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
-        ];
-        let all_null_fields: Vec<FieldRef> = vec![
-            Arc::new(Field::new("val", DataType::Null, true)),
-            Arc::new(Field::new("offset", DataType::UInt64, false)),
-            Arc::new(Field::new("default", DataType::Null, true)),
-            Arc::new(Field::new("mask", DataType::Boolean, false)),
+        let all_null_scalars = [
+            ScalarValue::Null,
+            ScalarValue::UInt64(Some(1)),
+            ScalarValue::Null,
+            ScalarValue::Boolean(Some(true)),
         ];
         let all_null_values: Vec<ArrayRef> = vec![
             Arc::new(NullArray::new(2)),
@@ -690,14 +649,8 @@ mod tests {
             crate::functions::udwf::mr_next_udwf(),
         ] {
             for arity in [3usize, 4] {
-                let mut eval = udf
-                    .partition_evaluator_factory(PartitionEvaluatorArgs::new(
-                        &all_null_args[..arity],
-                        &all_null_fields[..arity],
-                        false,
-                        false,
-                    ))
-                    .unwrap();
+                let mut eval =
+                    literal_evaluator(&udf, &all_null_scalars[..arity]).unwrap();
                 let vals = if arity == 3 {
                     &all_null_values[..1]
                 } else {

@@ -63,7 +63,6 @@ fn bound(expr: &Expr, schema: &Schema) -> BoundPredicate {
                 )
             })
             .collect(),
-        Default::default(),
     )
     .unwrap();
     let plan = compile_direct_predicate(expr, &context).unwrap();
@@ -962,7 +961,6 @@ fn column_binding_accepts_nullability_changes_and_checks_nulls_at_runtime() {
             Some(VmScalarType::Int64),
             VmPredicateInputRole::RowValue,
         )],
-        Default::default(),
     )
     .unwrap();
     let plan = compile_direct_predicate(&col("x").gt(lit(0_i64)), &context).unwrap();

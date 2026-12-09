@@ -29,7 +29,7 @@ use datafusion::common::utils::offset_span;
 use datafusion::common::{DataFusionError, HashMap, Result, ScalarValue};
 use datafusion::logical_expr::groups_accumulator::{EmitTo, GroupsAccumulator};
 use datafusion_hash_grouped_order::gather::{
-    compact_byte_view_array, interleave_compact_with_memory,
+    compact_byte_view_array, interleave_compact,
 };
 
 use crate::functions::navigation_common::{
@@ -104,6 +104,12 @@ fn batch_ordering_row(
         .as_ref()
         .expect("navigation row reference points to a live batch")
         .ordering_row(row_idx)
+}
+
+struct StateBatch<'a> {
+    value: &'a ArrayRef,
+    symbol: Option<&'a ArrayRef>,
+    orderings: &'a [ArrayRef],
 }
 
 /// Evaluates navigation aggregates for many groups at once.
@@ -217,11 +223,29 @@ impl NavigationGroupsAccumulator {
             .expect("navigation row reference points to a live batch")
     }
 
-    fn retain_batch(&mut self, mut batch: RetainedNavigationBatch) -> Result<u32> {
-        batch.value = compact_byte_view_array(batch.value);
-        for ordering in &mut batch.orderings {
+    fn retain_batch(
+        &mut self,
+        value: ArrayRef,
+        symbol: Option<ArrayRef>,
+        mut orderings: Vec<ArrayRef>,
+        live_rows: usize,
+    ) -> Result<u32> {
+        let ordering_rows = self
+            .ordering
+            .as_ref()
+            .map(|ordering| ordering.convert_columns(&orderings))
+            .transpose()?;
+        let value = compact_byte_view_array(value);
+        for ordering in &mut orderings {
             *ordering = compact_byte_view_array(Arc::clone(ordering));
         }
+        let batch = RetainedNavigationBatch {
+            value,
+            symbol,
+            orderings,
+            ordering_rows,
+            live_rows,
+        };
         let batch_idx = match self.free_batch_indices.pop() {
             Some(index) => index,
             None => {
@@ -373,60 +397,74 @@ impl NavigationGroupsAccumulator {
         )
     }
 
-    fn list_state_array(
-        &self,
+    fn list_state_array<'a>(
         data_type: &DataType,
         offsets: &OffsetBuffer<i32>,
         interleave_indices: &[(usize, usize)],
-        used_batches: &[usize],
-        array: impl Fn(&RetainedNavigationBatch) -> &ArrayRef,
+        sources: impl IntoIterator<Item = &'a ArrayRef>,
     ) -> Result<ArrayRef> {
         let data_type = state_history_data_type(data_type);
         let values = if interleave_indices.is_empty() {
             new_empty_array(&data_type)
         } else {
-            let sources = used_batches
-                .iter()
-                .map(|&batch_idx| {
-                    let batch = self.batches[batch_idx]
-                        .as_ref()
-                        .expect("navigation row reference points to a live batch");
-                    normalize_state_history_array(array(batch), &data_type)
-                })
+            let sources = sources
+                .into_iter()
+                .map(|array| normalize_state_history_array(array, &data_type))
                 .collect::<Result<Vec<_>>>()?;
             let sources: Vec<&dyn Array> =
                 sources.iter().map(|array| array.as_ref()).collect();
-            interleave_compact_with_memory(&sources, interleave_indices, None)?
+            interleave_compact(&sources, interleave_indices)?
         };
 
         Ok(Arc::new(ListArray::new(
-            Arc::new(Field::new("item", data_type.clone(), true)),
+            Arc::new(Field::new("item", data_type, true)),
             offsets.clone(),
             values,
             None,
         )))
     }
 
-    fn list_state_array_for_selected_rows(
-        data_type: &DataType,
-        source: &ArrayRef,
-        selected_rows: &[(usize, usize)],
+    fn list_state_columns(
+        &self,
         offsets: &OffsetBuffer<i32>,
-    ) -> Result<ArrayRef> {
-        let data_type = state_history_data_type(data_type);
-        let values = if selected_rows.is_empty() {
-            new_empty_array(&data_type)
-        } else {
-            let source = normalize_state_history_array(source, &data_type)?;
-            interleave_compact_with_memory(&[source.as_ref()], selected_rows, None)?
-        };
-
-        Ok(Arc::new(ListArray::new(
-            Arc::new(Field::new("item", data_type.clone(), true)),
-            offsets.clone(),
-            values,
-            None,
-        )))
+        interleave_indices: &[(usize, usize)],
+        batches: &[StateBatch<'_>],
+    ) -> Result<Vec<ArrayRef>> {
+        let ordering_count = self
+            .ordering
+            .as_ref()
+            .map_or(0, NavigationOrdering::num_columns);
+        let mut result =
+            Vec::with_capacity(base_state_fields(self.kind) + ordering_count);
+        result.push(Self::list_state_array(
+            &self.data_type,
+            offsets,
+            interleave_indices,
+            batches.iter().map(|batch| batch.value),
+        )?);
+        if self.kind.is_shift() {
+            result.push(Self::list_state_array(
+                &DataType::Boolean,
+                offsets,
+                interleave_indices,
+                batches.iter().map(|batch| {
+                    batch
+                        .symbol
+                        .expect("shift navigation batch must retain classifier mask")
+                }),
+            )?);
+        }
+        if let Some(ordering) = &self.ordering {
+            for (idx, data_type) in ordering.data_types().iter().enumerate() {
+                result.push(Self::list_state_array(
+                    data_type,
+                    offsets,
+                    interleave_indices,
+                    batches.iter().map(|batch| &batch.orderings[idx]),
+                )?);
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -459,21 +497,12 @@ impl GroupsAccumulator for NavigationGroupsAccumulator {
             return Ok(());
         }
 
-        let orderings: Vec<ArrayRef> =
-            batch_args.ordering_arrays.iter().map(Arc::clone).collect();
-        let ordering_rows = self
-            .ordering
-            .as_ref()
-            .map(|ordering| ordering.convert_columns(&orderings))
-            .transpose()?;
-
-        let batch_idx = self.retain_batch(RetainedNavigationBatch {
-            value: batch_args.value_array,
-            symbol: batch_args.symbol_mask,
-            orderings,
-            ordering_rows,
+        let batch_idx = self.retain_batch(
+            batch_args.value_array,
+            batch_args.symbol_mask,
+            batch_args.ordering_arrays.to_vec(),
             live_rows,
-        })?;
+        )?;
 
         for (row_idx, &group_id) in (0..=last_row).zip(group_indices) {
             if !row_passes_filter(opt_filter, row_idx as usize) {
@@ -548,7 +577,12 @@ impl GroupsAccumulator for NavigationGroupsAccumulator {
             for &(batch_idx, row_idx) in rows {
                 let source = *batch_indices.entry(batch_idx).or_insert_with(|| {
                     let source = used_batches.len();
-                    used_batches.push(batch_idx as usize);
+                    let batch = self.batch(batch_idx);
+                    used_batches.push(StateBatch {
+                        value: &batch.value,
+                        symbol: batch.symbol.as_ref(),
+                        orderings: &batch.orderings,
+                    });
                     source
                 });
                 interleave_indices.push((source, row_idx as usize));
@@ -556,47 +590,8 @@ impl GroupsAccumulator for NavigationGroupsAccumulator {
         }
         let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
 
-        let values = self.list_state_array(
-            &self.data_type,
-            &offsets,
-            &interleave_indices,
-            &used_batches,
-            |batch| &batch.value,
-        )?;
-
-        let ordering_count = self
-            .ordering
-            .as_ref()
-            .map_or(0, NavigationOrdering::num_columns);
-        let mut result =
-            Vec::with_capacity(base_state_fields(self.kind) + ordering_count);
-        result.push(values);
-        if self.kind.is_shift() {
-            let symbol_matched = self.list_state_array(
-                &DataType::Boolean,
-                &offsets,
-                &interleave_indices,
-                &used_batches,
-                |batch| {
-                    batch
-                        .symbol
-                        .as_ref()
-                        .expect("shift navigation batch must retain classifier mask")
-                },
-            )?;
-            result.push(symbol_matched);
-        }
-        if let Some(ordering) = &self.ordering {
-            for (idx, data_type) in ordering.data_types().iter().enumerate() {
-                result.push(self.list_state_array(
-                    data_type,
-                    &offsets,
-                    &interleave_indices,
-                    &used_batches,
-                    |batch| &batch.orderings[idx],
-                )?);
-            }
-        }
+        let result =
+            self.list_state_columns(&offsets, &interleave_indices, &used_batches)?;
 
         self.release_groups(emit_to);
 
@@ -656,23 +651,12 @@ impl GroupsAccumulator for NavigationGroupsAccumulator {
             let symbol = state_lists
                 .symbols
                 .map(|symbols| symbols.values().slice(span_start, span_len));
-            let orderings: Vec<ArrayRef> = state_lists
+            let orderings = state_lists
                 .orderings
                 .iter()
                 .map(|list| list.values().slice(span_start, span_len))
                 .collect();
-            let ordering_rows = self
-                .ordering
-                .as_ref()
-                .map(|ordering| ordering.convert_columns(&orderings))
-                .transpose()?;
-            let batch_idx = self.retain_batch(RetainedNavigationBatch {
-                value,
-                symbol,
-                orderings,
-                ordering_rows,
-                live_rows,
-            })?;
+            let batch_idx = self.retain_batch(value, symbol, orderings, live_rows)?;
 
             for (row_idx, &group_id) in group_indices.iter().enumerate() {
                 if state_lists.values.is_null(row_idx) {
@@ -705,18 +689,8 @@ impl GroupsAccumulator for NavigationGroupsAccumulator {
 
             let live_rows = value_state.len();
             let last_row = last_navigation_row_index(live_rows)?;
-            let ordering_rows = self
-                .ordering
-                .as_ref()
-                .map(|ordering| ordering.convert_columns(&orderings))
-                .transpose()?;
-            let batch_idx = self.retain_batch(RetainedNavigationBatch {
-                value: value_state,
-                symbol: symbol_state,
-                orderings,
-                ordering_rows,
-                live_rows,
-            })?;
+            let batch_idx =
+                self.retain_batch(value_state, symbol_state, orderings, live_rows)?;
             let rows = &mut self.group_row_refs[group_id];
             let capacity = rows.capacity();
             rows.extend((0..=last_row).map(|row| (batch_idx, row)));
@@ -751,40 +725,15 @@ impl GroupsAccumulator for NavigationGroupsAccumulator {
         }
         let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
 
-        let values = Self::list_state_array_for_selected_rows(
-            &self.data_type,
-            &batch_args.value_array,
-            &selected_rows,
+        self.list_state_columns(
             &offsets,
-        )?;
-
-        let mut state = Vec::with_capacity(
-            base_state_fields(self.kind) + batch_args.ordering_arrays.len(),
-        );
-        state.push(values);
-        if let Some(ref symbol_mask) = batch_args.symbol_mask {
-            let symbol_matched = Self::list_state_array_for_selected_rows(
-                &DataType::Boolean,
-                symbol_mask,
-                &selected_rows,
-                &offsets,
-            )?;
-            state.push(symbol_matched);
-        }
-        if let Some(ordering) = &self.ordering {
-            for (ordering_array, data_type) in
-                batch_args.ordering_arrays.iter().zip(ordering.data_types())
-            {
-                state.push(Self::list_state_array_for_selected_rows(
-                    data_type,
-                    ordering_array,
-                    &selected_rows,
-                    &offsets,
-                )?);
-            }
-        }
-
-        Ok(state)
+            &selected_rows,
+            &[StateBatch {
+                value: &batch_args.value_array,
+                symbol: batch_args.symbol_mask.as_ref(),
+                orderings: batch_args.ordering_arrays,
+            }],
+        )
     }
 
     fn size(&self) -> usize {

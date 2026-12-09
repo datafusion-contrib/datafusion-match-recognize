@@ -20,39 +20,17 @@ mod ir;
 pub use compile::*;
 pub use ir::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VmCompileLimits {
+pub struct PredicateProgramLimits {
     pub max_ir_nodes: usize,
     pub max_constants: usize,
-}
-
-impl VmCompileLimits {
-    pub const MAX: Self = Self {
-        max_ir_nodes: 512,
-        max_constants: 256,
-    };
-
-    pub(crate) fn bounded(self) -> Self {
-        Self {
-            max_ir_nodes: self.max_ir_nodes.min(Self::MAX.max_ir_nodes),
-            max_constants: self.max_constants.min(Self::MAX.max_constants),
-        }
-    }
-}
-
-impl Default for VmCompileLimits {
-    fn default() -> Self {
-        Self::MAX
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PredicateProgramLimits {
     pub max_operations: usize,
     pub max_eval_stack: usize,
 }
 
 impl PredicateProgramLimits {
     pub const MAX: Self = Self {
+        max_ir_nodes: 512,
+        max_constants: 256,
         max_operations: 768,
         max_eval_stack: 64,
     };
@@ -60,6 +38,8 @@ impl PredicateProgramLimits {
     #[cfg(test)]
     pub(crate) fn bounded(self) -> Self {
         Self {
+            max_ir_nodes: self.max_ir_nodes.min(Self::MAX.max_ir_nodes),
+            max_constants: self.max_constants.min(Self::MAX.max_constants),
             max_operations: self.max_operations.min(Self::MAX.max_operations),
             max_eval_stack: self.max_eval_stack.min(Self::MAX.max_eval_stack),
         }

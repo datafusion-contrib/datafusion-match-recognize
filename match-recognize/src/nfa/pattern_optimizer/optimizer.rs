@@ -80,7 +80,7 @@ pub(crate) struct PatternFact {
     // these constraints also apply to excluded anchors and required repeats.
     pub(crate) mandatory_start_anchor: bool,
     pub(crate) mandatory_end_anchor: bool,
-    pub(crate) impossible_anchor: Option<String>,
+    pub(crate) impossible_anchor: bool,
 }
 
 #[derive(Default)]
@@ -151,14 +151,6 @@ impl PatternFacts {
         leading_symbols
     }
 
-    fn impossible_alternation_reason(child_facts: &[PatternFact]) -> Option<String> {
-        let (first, rest) = child_facts.split_first()?;
-        let reason = first.impossible_anchor.as_ref()?;
-        rest.iter()
-            .all(|fact| fact.impossible_anchor.is_some())
-            .then(|| reason.clone())
-    }
-
     fn compute_fact(&self, pattern: &Pattern) -> PatternFact {
         match pattern {
             Pattern::Symbol(symbol) | Pattern::Exclude(symbol) => PatternFact {
@@ -169,7 +161,7 @@ impl PatternFacts {
                 structural_info: pattern.structural_info(),
                 mandatory_start_anchor: matches!(symbol, Symbol::Start),
                 mandatory_end_anchor: matches!(symbol, Symbol::End),
-                impossible_anchor: None,
+                impossible_anchor: false,
             },
             Pattern::Permute(symbols) => PatternFact {
                 leading_symbols: symbols
@@ -182,7 +174,7 @@ impl PatternFacts {
                 structural_info: PatternStructuralInfo::for_permute(symbols),
                 mandatory_start_anchor: symbols.contains(&Symbol::Start),
                 mandatory_end_anchor: symbols.contains(&Symbol::End),
-                impossible_anchor: None,
+                impossible_anchor: false,
             },
             Pattern::Concat(parts) => self.compute_concat_fact(parts),
             Pattern::Group(inner) => self.fact(inner),
@@ -193,13 +185,14 @@ impl PatternFacts {
                     .map(|fact| fact.structural_info)
                     .collect::<Vec<_>>();
                 let leading_symbols = Self::collect_leading_symbols(&child_facts, false);
-                let impossible_anchor = Self::impossible_alternation_reason(&child_facts);
+                let impossible_anchor = !child_facts.is_empty()
+                    && child_facts.iter().all(|fact| fact.impossible_anchor);
                 // An impossible arm cannot provide an anchor-free bypass.
                 // Keep the empty set non-mandatory rather than relying on a
                 // vacuous all() result for an already impossible alternation.
                 let mut viable = child_facts
                     .iter()
-                    .filter(|fact| fact.impossible_anchor.is_none())
+                    .filter(|fact| !fact.impossible_anchor)
                     .peekable();
                 let has_viable = viable.peek().is_some();
                 let mandatory_start_anchor =
@@ -219,23 +212,14 @@ impl PatternFacts {
             }
             Pattern::Repetition(inner, quantifier) => {
                 let inner_fact = self.fact(inner);
-                let required = quantifier.min_repetitions() > 0;
-                let impossible_anchor = if !required {
-                    None
-                } else if inner_fact.impossible_anchor.is_some() {
-                    inner_fact.impossible_anchor
-                } else if quantifier.min_repetitions() >= 2
-                    && inner_fact.structural_info.min_match_rows() > 0
-                    && (inner_fact.mandatory_start_anchor
-                        || inner_fact.mandatory_end_anchor)
-                {
-                    Some(
-                        "Required repetitions consume rows between mandatory partition anchors"
-                            .to_string(),
-                    )
-                } else {
-                    None
-                };
+                let min_reps = quantifier.min_repetitions();
+                let required = min_reps > 0;
+                let impossible_anchor = required
+                    && (inner_fact.impossible_anchor
+                        || (min_reps >= 2
+                            && inner_fact.structural_info.min_match_rows() > 0
+                            && (inner_fact.mandatory_start_anchor
+                                || inner_fact.mandatory_end_anchor)));
                 PatternFact {
                     leading_symbols: inner_fact.leading_symbols,
                     structural_info: PatternStructuralInfo::from_repetition_child(
@@ -277,34 +261,22 @@ impl PatternFacts {
 fn analyze_concat_anchors(
     child_facts: &[PatternFact],
     child_info: &[PatternStructuralInfo],
-) -> Option<String> {
+) -> bool {
     let mut rows_consumed = RowsConsumed::Zero;
-    let mut suffix_requires_rows = vec![false; child_facts.len()];
-    let mut required_after = false;
-    for idx in (0..child_facts.len()).rev() {
-        suffix_requires_rows[idx] = required_after;
-        required_after |= child_info[idx].min_match_rows() > 0;
-    }
+    let last_required = child_info.iter().rposition(|i| i.min_match_rows() > 0);
 
     for (idx, fact) in child_facts.iter().enumerate() {
-        if let Some(reason) = &fact.impossible_anchor {
-            return Some(reason.clone());
-        }
-        if fact.mandatory_start_anchor && !rows_consumed.could_be_zero() {
-            return Some(format!(
-                "Mandatory start anchor (^) in child {idx} but one or more rows already consumed"
-            ));
-        }
-        if fact.mandatory_end_anchor && suffix_requires_rows[idx] {
-            return Some(format!(
-                "Mandatory end anchor ($) in child {idx} but one or more rows required after"
-            ));
+        if fact.impossible_anchor
+            || (fact.mandatory_start_anchor && !rows_consumed.could_be_zero())
+            || (fact.mandatory_end_anchor && last_required.is_some_and(|last| idx < last))
+        {
+            return true;
         }
 
         rows_consumed = rows_consumed.after(child_info[idx].min_match_rows());
     }
 
-    None
+    false
 }
 
 impl<'a> PatternOptimizer<'a> {
@@ -416,8 +388,8 @@ impl<'a> PatternOptimizer<'a> {
         // Structural anchor impossibilities do not depend on input data or the
         // caller's pruning setting.
         let fact = self.pattern_facts.fact(pattern);
-        if let Some(reason) = fact.impossible_anchor {
-            log::debug!("Structurally impossible anchor detected: {reason}");
+        if fact.impossible_anchor {
+            log::debug!("Structurally impossible anchor detected");
             return NormalizedPattern::Never;
         }
 
@@ -456,11 +428,9 @@ impl<'a> PatternOptimizer<'a> {
         if fact.structural_info.has_anchors()
             && let NormalizedPattern::Ast(optimized) = &result
             && optimized != pattern
-            && let Some(reason) = self.pattern_facts.fact(optimized).impossible_anchor
+            && self.pattern_facts.fact(optimized).impossible_anchor
         {
-            log::debug!(
-                "Structurally impossible anchor exposed by optimization: {reason}"
-            );
+            log::debug!("Structurally impossible anchor exposed by optimization");
             return NormalizedPattern::Never;
         }
         result
