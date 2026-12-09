@@ -23,8 +23,9 @@ use crate::execution::classification::{
 use crate::execution::classification::{
     Neighbor, OffsetColumns, StaticClassification, StaticRule, is_strict_comparison,
 };
-use crate::execution::matching::ExecutableMatchProgram;
-use crate::execution::matching::ExecutableOutputFinalizer;
+use crate::execution::matching::{
+    ExecutableMatchProgram, ExecutableOutputFinalizer, ExecutableSymbolEvaluator,
+};
 use crate::execution::physical::navigation::{
     ShiftMap, bind_rule_excluding, checked_windows_on, flatten_projections,
     is_infallible_physical_expr,
@@ -639,11 +640,28 @@ fn bind_projection(
             output,
         });
     }
-    let offsets_only_demanded = !demanded.is_empty()
+    let vm = program.vm_program();
+    let b = vm.row_bindings();
+    // Skipping `offsets.columns` on clean demanded batches is sound only when
+    // no non-demanded runtime consumer reads any emitted offset slot.
+    let mut offsets_only_demanded = !demanded.is_empty()
         && demanded_count == demanded.len()
+        && program.aggregate_programs().is_empty()
+        && program.static_extractions().is_empty()
+        && !program.has_deferred_evaluator_factory()
+        && vm.bound_state_cells().is_empty()
+        && b.row_inputs.is_empty()
+        && b.static_scalar_columns.iter().all(Option::is_none)
+        && b.nav_columns.is_empty()
+        && b.nav_d128_columns.is_empty()
         && logical_symbols.iter().all(|s| {
             s.predicate().static_expr().is_some()
                 && s.demanded_expr().is_none_or(|e| !e.is_volatile())
+        })
+        && program.user_symbol_programs().all(|user| {
+            matches!(user.evaluator(), ExecutableSymbolEvaluator::Static)
+                || (matches!(user.evaluator(), ExecutableSymbolEvaluator::Incremental(_))
+                    && demanded.iter().any(|p| p.symbol == user.id()))
         });
     let mut offsets = OffsetColumns::default();
     let mut unused_window_columns = HashSet::new();
@@ -687,6 +705,19 @@ fn bind_projection(
                 offsets.previous = offsets.previous.max(distance);
             } else {
                 offsets.following = offsets.following.max(distance);
+            }
+            if target_slots.contains(&out)
+                || b.static_predicate_columns.iter().any(|c| c.index() == out)
+                || [
+                    b.match_number_column,
+                    b.match_sequence_column,
+                    b.excluded_column,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|c| c.index() == out)
+            {
+                offsets_only_demanded = false;
             }
             offsets.columns.push((
                 out,
@@ -1572,6 +1603,173 @@ mod tests {
                 p.validity
             });
             assert_eq!(got, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn offsets_only_demanded_rejects_non_demanded_offset_consumers() -> Result<()> {
+        use crate::core::{
+            AfterMatchSkip, AggregateId, RowsPerMatch, managed_aggregate_col_name,
+        };
+        use crate::execution::matching::{
+            AggregateProgram, ResolvedInputColumn, test_symbol_programs_for_automaton,
+        };
+        use crate::planning::logical::{
+            LogicalMatchOutput, LogicalMatchProgram, LogicalMatchProgramInput,
+            LogicalSymbolInput,
+        };
+        use crate::planning::{
+            AccumulatorInputMode, ManagedAggregateBackend, SymbolRelationships,
+        };
+        use datafusion::functions_aggregate::count::count_udaf;
+        use datafusion::logical_expr::lit;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+
+        let base_fields = vec![
+            Field::new("x", DataType::Int64, false),
+            Field::new("flag", DataType::Boolean, false),
+        ];
+        let source_schema = Arc::new(Schema::new(base_fields.clone()));
+        let window_schema = Arc::new(Schema::new(
+            [
+                base_fields,
+                vec![
+                    Field::new("prev_x", DataType::Int64, true),
+                    Field::new("prev_flag", DataType::Boolean, true),
+                ],
+            ]
+            .concat(),
+        ));
+        let source: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::clone(&source_schema)));
+        let shifts = ShiftMap::from([
+            (2, (Column::new("x", 0), -1, None)),
+            (3, (Column::new("flag", 1), -1, None)),
+        ]);
+        let protected = HashSet::from([0, 1]);
+
+        // Control (demanded-only), (a) unabsorbed 65th shifted static symbol,
+        // and (b) managed aggregate reading a shifted column.
+        for (extra_static, with_agg, offset_slot, expected) in [
+            (0_i64, false, 2, true),
+            (65, false, 67, false),
+            (0, true, 2, false),
+        ] {
+            let mut names = vec!["D".to_string()];
+            let mut logical_inputs = vec![LogicalSymbolInput::demanded("D", lit(true))];
+            let mut exprs = identity_projection_exprs(&source_schema);
+            exprs.push(ProjectionExpr::new(
+                Arc::new(Column::new("prev_x", 2)),
+                "prev_x",
+            ));
+            for i in 1..=extra_static {
+                let name = format!("S{i}");
+                let expr: Arc<dyn PhysicalExpr> = if i == 65 {
+                    Arc::new(Column::new("prev_flag", 3))
+                } else {
+                    eq_i64(Arc::new(Column::new("x", 0)), i)
+                };
+                exprs.push(ProjectionExpr::new(expr, symbol_col_name(&name)));
+                names.push(name.clone());
+                logical_inputs.push(LogicalSymbolInput::static_(name, lit(true)));
+            }
+            let agg_slot = exprs.len();
+            if with_agg {
+                exprs.push(ProjectionExpr::new(
+                    i64_lit(None),
+                    managed_aggregate_col_name(0),
+                ));
+            }
+            let out_schema = ProjectionExec::try_new(
+                exprs.clone(),
+                Arc::new(EmptyExec::new(Arc::clone(&window_schema))),
+            )?
+            .schema();
+            let pattern = Pattern::Alternation(
+                names
+                    .iter()
+                    .map(|n| Pattern::Symbol(Symbol::Named(n.clone())))
+                    .collect(),
+            );
+            let normalized = NormalizedPattern::Ast(pattern.clone());
+            let automaton = Arc::new(CompiledAutomaton::compile(&normalized, &names)?);
+            let d_id = automaton.symbols_iter().find(|(_, n)| *n == "D").unwrap().0;
+            let agg = if with_agg {
+                let expr = Arc::new(
+                    AggregateExprBuilder::new(
+                        count_udaf(),
+                        vec![Arc::new(Column::new("prev_x", 2)) as Arc<dyn PhysicalExpr>],
+                    )
+                    .schema(Arc::clone(&out_schema))
+                    .alias(managed_aggregate_col_name(0))
+                    .build()?,
+                );
+                Some(AggregateProgram::try_new(
+                    AggregateId::try_new(0, 1).unwrap(),
+                    expr,
+                    "count(prev_x)",
+                    ManagedAggregateBackend::Accumulator,
+                    AccumulatorInputMode::Batch,
+                    false,
+                    ResolvedInputColumn::new_validated(agg_slot),
+                    None,
+                    out_schema.as_ref(),
+                )?)
+            } else {
+                None
+            };
+            let program = build_test_executable(
+                Arc::clone(&out_schema),
+                normalized,
+                Arc::clone(&automaton),
+                |input| {
+                    input.symbols.symbol_programs = test_symbol_programs_for_automaton(
+                        &automaton,
+                        &[(d_id, eq_i64(Arc::new(Column::new("prev_x", 2)), 1))],
+                        usize::from(with_agg),
+                    );
+                    input.aggregate_programs.extend(agg);
+                },
+            )?;
+            let logical = LogicalMatchProgram::try_new(LogicalMatchProgramInput {
+                partition_by: vec![],
+                order_by: vec![],
+                after_skip: AfterMatchSkip::PastLastRow,
+                pattern,
+                symbols: logical_inputs,
+                match_aware: None,
+                output: LogicalMatchOutput::rows(
+                    RowsPerMatch::OneRow,
+                    MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+                ),
+                symbol_relationships: SymbolRelationships::default(),
+            })?;
+            let bound = bind_projection(
+                ProjectionView {
+                    schema: out_schema,
+                    exprs: &exprs,
+                    source_schema: Arc::clone(&window_schema),
+                },
+                &program,
+                logical.symbols(),
+                &protected,
+                &source,
+                &shifts,
+            )?
+            .expect("demanded shifted projection should bind");
+            assert!(
+                bound
+                    .offsets
+                    .expect("offsets")
+                    .columns
+                    .iter()
+                    .any(|(slot, _)| *slot == offset_slot)
+            );
+            assert_eq!(
+                bound.classification.unwrap().offsets_only_demanded,
+                expected
+            );
         }
         Ok(())
     }
