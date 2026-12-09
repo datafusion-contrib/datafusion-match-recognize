@@ -820,7 +820,6 @@ mod tests {
             },
             range: ScanRange {
                 row_idx: 0,
-                total_rows: 1,
                 candidate_end_row: 1,
                 read_end_row: 1,
                 global_row_offset: 0,
@@ -1559,7 +1558,6 @@ mod tests {
             );
             let mut context = scan_context(&test_case);
             let mut session = scan_session(&test_case, &provider, &input, &mut context);
-            session.range.total_rows = 2;
             session.range.read_end_row = 2;
             let result = test_case.matcher.start_candidate_scan(session);
             assert_eq!(result.unwrap(), ComputeStep::Complete);

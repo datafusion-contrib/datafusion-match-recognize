@@ -20,7 +20,7 @@ pub(crate) mod transition;
 
 use self::driver::ScanLoopDriver;
 use super::policies::{AnchorPolicy, CheckAnchors, IgnoreAnchors};
-use super::state::{ActiveTier, ScanContext};
+use super::state::ScanContext;
 use crate::core::AbsoluteRow;
 use crate::execution::common::coordinates::absolute_row_from_usize;
 use crate::execution::common::progress::ComputeStep;
@@ -38,11 +38,10 @@ pub(crate) struct ScanSource<'a> {
     pub(crate) input_buffer: &'a BatchCollection,
 }
 
-/// Provider-local `row_idx` and physical-plus-optional-virtual `total_rows` bound.
+/// Provider-local `row_idx` and absolute scan bounds.
 #[derive(Clone, Copy)]
 pub(crate) struct ScanRange {
     pub(crate) row_idx: usize,
-    pub(crate) total_rows: usize,
     /// Absolute exclusive end of rows eligible to start new matches (may be
     /// smaller than `read_end_row` for Halo chunks with a right-tail).
     pub(crate) candidate_end_row: usize,
@@ -178,21 +177,10 @@ impl PatternMatcher {
         entry: CandidateScanEntry,
     ) -> ScanOutcome {
         if session.program.automaton().has_anchors() {
-            let provider_origin = session
-                .ctx
-                .partition
-                .partition_start_row
-                .checked_add(session.range.global_row_offset)
-                .ok_or_else(|| {
-                    DataFusionError::ResourcesExhausted(
-                        "MATCH_RECOGNIZE anchor provider origin cannot be represented as usize"
-                            .to_string(),
-                    )
-                })?;
-            let virt_row = session
-                .range
-                .row_idx
-                .checked_add(provider_origin)
+            let coords = session.coordinates()?;
+            let virt_row = coords
+                .provider_origin
+                .checked_add(session.range.row_idx)
                 .ok_or_else(|| {
                     DataFusionError::ResourcesExhausted(
                         "MATCH_RECOGNIZE anchor row cannot be represented as usize"
@@ -201,14 +189,14 @@ impl PatternMatcher {
                 })?;
             let total_virt_rows = session
                 .range
-                .total_rows
-                .checked_add(provider_origin)
+                .read_end_row
+                .checked_add(usize::from(session.range.has_virtual_row))
                 .ok_or_else(|| {
-                DataFusionError::ResourcesExhausted(
-                    "MATCH_RECOGNIZE anchor input end cannot be represented as usize"
-                        .to_string(),
-                )
-            })?;
+                    DataFusionError::ResourcesExhausted(
+                        "MATCH_RECOGNIZE anchor input end cannot be represented as usize"
+                            .to_string(),
+                    )
+                })?;
             let anchor_policy = CheckAnchors {
                 virt_row,
                 total_virt_rows,
@@ -228,17 +216,19 @@ impl PatternMatcher {
         anchor_policy: AP,
     ) -> ScanOutcome {
         if matches!(entry, CandidateScanEntry::Start) {
-            let active_tier = self.resolve_active_tier();
-            session.ctx.thread_store.select_tier(
-                active_tier,
-                session.program.automaton().nfa().state_count(),
-            )?;
+            session
+                .ctx
+                .thread_store
+                .ensure_buffers(session.program.automaton().nfa().state_count())?;
             if let Some(metrics) = &self.services.metrics {
                 metrics.route_scan_generic.add(1);
-                let tier = match active_tier {
-                    ActiveTier::Compact => &metrics.route_tier_compact,
-                    ActiveTier::Standard => &metrics.route_tier_standard,
-                    ActiveTier::Accumulator => &metrics.route_tier_accumulator,
+                let tier = if !self.aggregate_backend_set().supports_lifted_state() {
+                    &metrics.route_tier_accumulator
+                } else {
+                    match self.runtime_vm_layout().tier() {
+                        crate::core::vm::VmTier::Compact => &metrics.route_tier_compact,
+                        crate::core::vm::VmTier::Standard => &metrics.route_tier_standard,
+                    }
                 };
                 tier.add(1);
                 let path = if session.program.path_representation().uses_compact_paths() {
@@ -270,19 +260,6 @@ impl PatternMatcher {
         }
 
         self.run_scan_driver_for_active_tier(session, anchor_policy)
-    }
-
-    #[inline]
-    fn resolve_active_tier(&self) -> ActiveTier {
-        // Preserve backend route reporting and navigation initialization.
-        if !self.aggregate_backend_set().supports_lifted_state() {
-            return ActiveTier::Accumulator;
-        }
-        use crate::core::vm::VmTier;
-        match self.runtime_vm_layout().tier() {
-            VmTier::Compact => ActiveTier::Compact,
-            VmTier::Standard => ActiveTier::Standard,
-        }
     }
 
     fn initial_active_thread(
@@ -330,19 +307,19 @@ impl PatternMatcher {
         let next_generation = session.ctx.thread_store.active_generation.next();
 
         let factories = &self.program.aggregate_hot_tables().factories;
-        let initial_accumulators = if session.ctx.thread_store.selected_tier()
-            == Some(ActiveTier::Accumulator)
-            && !factories.is_empty()
-        {
-            Some(super::types::AccumulatorSet::try_new(
-                std::iter::repeat_with(|| None)
-                    .take(factories.len())
-                    .collect(),
-                session.ctx.thread_store.state_memory(),
-            )?)
-        } else {
-            None
-        };
+        let initial_accumulators =
+            if !self.aggregate_backend_set().supports_lifted_state()
+                && !factories.is_empty()
+            {
+                Some(super::types::AccumulatorSet::try_new(
+                    std::iter::repeat_with(|| None)
+                        .take(factories.len())
+                        .collect(),
+                    session.ctx.thread_store.state_memory(),
+                )?)
+            } else {
+                None
+            };
 
         let mut state = self.initial_active_thread(
             session.program,

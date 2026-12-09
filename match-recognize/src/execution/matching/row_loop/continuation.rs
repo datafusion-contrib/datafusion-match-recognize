@@ -316,7 +316,7 @@ impl ScanContinuation {
                 );
             }
         } else {
-            if resources.thread_store.selected_tier().is_none() {
+            if resources.thread_store.buffers.is_none() {
                 return internal_err!(
                     "MATCH_RECOGNIZE continuation has no selected thread tier"
                 );

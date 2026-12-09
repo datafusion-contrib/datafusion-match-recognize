@@ -269,9 +269,10 @@ impl ClosedDirectDriver<'_> {
                     }
                 }
                 None => {
-                    return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
-                        *row_idx,
-                    )));
+                    return Ok(BatchOutcome::Done(ClosedSegmentOutcome::Handoff {
+                        row_idx: *row_idx,
+                        skip_direct: SkipDirect::Until(batch_span_end),
+                    }));
                 }
             }
         }
@@ -878,9 +879,10 @@ impl ClosedDirectDriver<'_> {
             }
         }
         if open_tail_handoff && *row_idx < span.end_row {
-            return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
-                *row_idx,
-            )));
+            return Ok(BatchOutcome::Done(ClosedSegmentOutcome::Handoff {
+                row_idx: *row_idx,
+                skip_direct: SkipDirect::Until(batch_span_end),
+            }));
         }
         Ok(if is_eof {
             BatchOutcome::Done(ClosedSegmentOutcome::Complete(*row_idx))

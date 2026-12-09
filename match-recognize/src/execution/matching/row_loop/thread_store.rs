@@ -19,9 +19,7 @@ use crate::core::AbsoluteRow;
 use crate::execution::common::memory::try_reserve_accounted;
 use crate::execution::matching::dedup::OverflowIndex;
 use crate::execution::matching::graph::path_nodes::PathNodeArena;
-use crate::execution::matching::row_loop::state::{
-    ActiveContainerGeneration, ActiveTier,
-};
+use crate::execution::matching::row_loop::state::ActiveContainerGeneration;
 use crate::execution::matching::row_loop::transition_kernel::PendingTransition;
 use crate::execution::matching::row_loop::types::ActiveThread;
 #[cfg(test)]
@@ -30,9 +28,8 @@ use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
-/// State buffers for one selected execution tier.
+/// State buffers for active and staged execution threads.
 pub(crate) struct ThreadBuffers {
-    pub(crate) tier: ActiveTier,
     pub(crate) pending_transition: Option<PendingTransition>,
     pub(crate) active: Vec<ActiveThread>,
     /// Emission-ordered staged successors for the next row.
@@ -45,11 +42,7 @@ pub(crate) struct ThreadBuffers {
 }
 
 impl ThreadBuffers {
-    fn new(
-        n_states: usize,
-        memory: &MemoryReservation,
-        tier: ActiveTier,
-    ) -> Result<Self> {
+    fn new(n_states: usize, memory: &MemoryReservation) -> Result<Self> {
         let tier_memory = memory.new_empty();
         let mut active = Vec::new();
         // A fresh candidate publishes one seed before fallible row growth.
@@ -58,7 +51,6 @@ impl ThreadBuffers {
         try_reserve_accounted(&mut next_primary_slot, &tier_memory, n_states, "next")?;
         next_primary_slot.resize(n_states, 0);
         Ok(Self {
-            tier,
             pending_transition: None,
             active,
             next_active: Vec::new(),
@@ -154,23 +146,15 @@ impl ThreadStore {
         Ok(store)
     }
 
-    /// Select the program's tier. Repeated calls for the same tier preserve
-    /// capacity, and a failed replacement leaves the current tier intact.
-    pub(crate) fn select_tier(
-        &mut self,
-        tier: ActiveTier,
-        n_states: usize,
-    ) -> Result<()> {
-        if self.buffers.as_ref().map(|buffers| buffers.tier) != Some(tier) {
-            let replacement = ThreadBuffers::new(n_states, &self.memory, tier)?;
-            self.buffers = Some(replacement);
-        } else {
-            self.buffers
-                .as_mut()
-                .expect("selected buffers")
-                .ensure_capacity(n_states)?;
+    /// Lazily allocate thread buffers on first use and grow primary-slot capacity.
+    pub(crate) fn ensure_buffers(&mut self, n_states: usize) -> Result<()> {
+        match &mut self.buffers {
+            Some(buffers) => buffers.ensure_capacity(n_states),
+            None => {
+                self.buffers = Some(ThreadBuffers::new(n_states, &self.memory)?);
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     pub(crate) fn state_memory(&self) -> &MemoryReservation {
@@ -188,10 +172,6 @@ impl ThreadStore {
     #[cfg(test)]
     pub(crate) fn position_history_bytes(&self) -> usize {
         self.position_history_bytes
-    }
-
-    pub(crate) fn selected_tier(&self) -> Option<ActiveTier> {
-        self.buffers.as_ref().map(|buffers| buffers.tier)
     }
 
     pub(crate) fn ensure_capacity(&mut self, n_states: usize) -> Result<()> {
@@ -402,29 +382,20 @@ mod tests {
     }
 
     #[test]
-    fn selecting_a_tier_initializes_and_reuses_shared_buffers() {
+    fn ensure_buffers_initializes_and_grows_shared_buffers() {
         let mut store = ThreadStore::new(7);
 
-        store.select_tier(ActiveTier::Standard, 7).unwrap();
-        let Some(buffers) = &store.buffers else {
-            panic!("expected standard buffers");
-        };
-        assert_eq!(buffers.tier, ActiveTier::Standard);
+        store.ensure_buffers(7).unwrap();
+        let buffers = store.buffers.as_ref().expect("expected buffers");
         assert_eq!(buffers.next_primary_slot.len(), 7);
 
-        store.select_tier(ActiveTier::Standard, 14).unwrap();
-        let Some(buffers) = &store.buffers else {
-            panic!("expected standard buffers");
-        };
-        assert_eq!(buffers.tier, ActiveTier::Standard);
+        store.ensure_buffers(14).unwrap();
+        let buffers = store.buffers.as_ref().expect("expected buffers");
         assert_eq!(buffers.next_primary_slot.len(), 14);
 
-        store.select_tier(ActiveTier::Compact, 3).unwrap();
-        let Some(buffers) = &store.buffers else {
-            panic!("expected compact buffers");
-        };
-        assert_eq!(buffers.tier, ActiveTier::Compact);
-        assert_eq!(buffers.next_primary_slot.len(), 3);
+        store.ensure_buffers(3).unwrap();
+        let buffers = store.buffers.as_ref().expect("expected buffers");
+        assert_eq!(buffers.next_primary_slot.len(), 14);
     }
 
     #[test]
@@ -438,11 +409,11 @@ mod tests {
             let mut store =
                 ThreadStore::try_new_with_state_memory(N_STATES, state_memory(&pool))
                     .unwrap();
-            let result = store.select_tier(ActiveTier::Compact, N_STATES);
+            let result = store.ensure_buffers(N_STATES);
             if capacity == required {
                 result.unwrap();
                 let Some(buffers) = &mut store.buffers else {
-                    panic!("expected compact buffers");
+                    panic!("expected buffers");
                 };
                 buffers.active.push(lifted_state());
                 assert_eq!(pool.reserved(), required);
@@ -470,9 +441,9 @@ mod tests {
             (true, true, true, Some(4)),
         ] {
             let mut store = ThreadStore::new(4);
-            store.select_tier(ActiveTier::Compact, 4).unwrap();
+            store.ensure_buffers(4).unwrap();
             let Some(buffers) = &mut store.buffers else {
-                panic!("expected compact buffers");
+                panic!("expected buffers");
             };
             if active {
                 buffers.active.push(state_at_row(lifted_state(), 0, 9));
@@ -500,15 +471,11 @@ mod tests {
 
     #[test]
     fn discard_scan_releases_compact_and_navigation_storage() {
-        for tier in [
-            ActiveTier::Compact,
-            ActiveTier::Standard,
-            ActiveTier::Accumulator,
-        ] {
+        for has_navigation in [false, true] {
             let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1_000_000));
             let mut store =
                 ThreadStore::try_new_with_state_memory(4, state_memory(&pool)).unwrap();
-            store.select_tier(tier, 4).unwrap();
+            store.ensure_buffers(4).unwrap();
             store.cur_gen = 9;
             store.next_gen_flags.copy_from_slice(&[3, 9, 5, 7]);
             let before_path = pool.reserved();
@@ -517,8 +484,7 @@ mod tests {
             let path_bytes = pool.reserved() - before_path;
             assert!(path_bytes >= size_of::<PathNode>());
 
-            let retained =
-                seed_tier(store.buffers.as_mut().unwrap(), tier != ActiveTier::Compact);
+            let retained = seed_tier(store.buffers.as_mut().unwrap(), has_navigation);
 
             let charged = pool.reserved();
             assert!(charged > 0);
@@ -535,28 +501,5 @@ mod tests {
             drop(store);
             assert_eq!(pool.reserved(), 0);
         }
-    }
-
-    #[test]
-    fn failed_tier_replacement_keeps_the_live_accounted_layout() {
-        let capacity = size_of::<u32>()
-            + size_of::<ActiveThread>()
-            + size_of::<usize>()
-            + size_of::<ActiveThread>();
-        let concrete = Arc::new(GreedyMemoryPool::new(capacity));
-        let pool: Arc<dyn MemoryPool> = concrete.clone();
-        let mut store =
-            ThreadStore::try_new_with_state_memory(1, state_memory(&pool)).unwrap();
-        store.select_tier(ActiveTier::Compact, 1).unwrap();
-
-        let before = pool.reserved();
-        let error = store
-            .select_tier(ActiveTier::Standard, 1)
-            .expect_err("the pool cannot hold both old and replacement layouts");
-
-        assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
-        assert!(error.to_string().contains("next state storage"), "{error}");
-        assert_eq!(store.selected_tier(), Some(ActiveTier::Compact));
-        assert_eq!(pool.reserved(), before);
     }
 }

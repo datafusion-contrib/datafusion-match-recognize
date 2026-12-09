@@ -165,7 +165,11 @@ where
     }
 
     /// Phase 1: evaluate symbol booleans and refresh matched-symbol metadata.
-    fn phase_evaluate_symbols(&mut self, cur_row: usize) -> Result<u64> {
+    fn phase_evaluate_symbols(
+        &mut self,
+        cur_row: usize,
+        physical_rows: usize,
+    ) -> Result<u64> {
         let evaluator = SymbolEvaluator {
             symbol_programs: self.session.program.symbol_programs(),
         };
@@ -178,7 +182,7 @@ where
             self.session.program.symbol_execution_plan(),
             self.session.source.provider,
             cur_row,
-            self.session.range.total_rows,
+            physical_rows,
             self.session.range.has_virtual_row,
             symbols,
             &mut |units| governor.record_completed(units, || matcher.is_aborted()),
@@ -205,7 +209,8 @@ where
                         },
                     )?;
                 }
-                let matched_bitmap = self.phase_evaluate_symbols(current_row)?;
+                let matched_bitmap =
+                    self.phase_evaluate_symbols(current_row, partition_len)?;
                 let define_cache_generation = self
                     .session
                     .ctx
