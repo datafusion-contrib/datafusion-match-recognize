@@ -763,6 +763,8 @@ mod tests {
         }
     }
 
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
     fn int_schema() -> SchemaRef {
         Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]))
     }
@@ -775,32 +777,51 @@ mod tests {
         .unwrap()
     }
 
-    fn bytes_batch(num_bytes: usize) -> (SchemaRef, RecordBatch) {
+    fn bytes_batch(num_bytes: usize) -> RecordBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("b", DataType::UInt8, false)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
+        RecordBatch::try_new(
+            schema,
             vec![Arc::new(UInt8Array::from(vec![0u8; num_bytes]))],
         )
-        .unwrap();
-        (schema, batch)
+        .unwrap()
     }
 
-    fn single_budget(capacity: usize, headroom: Option<PoolHeadroom>) -> BufferBudget {
+    fn single_budget(
+        capacity: usize,
+        headroom: Option<(&Arc<dyn MemoryPool>, usize)>,
+    ) -> BufferBudget {
         let (partition_floor, shared_capacity) = split_aggregate_capacity(capacity, 1);
         BufferBudget {
             partition_floor,
             shared_capacity,
             shared: Arc::new(SharedAggregateBudget::default()),
-            headroom,
+            headroom: headroom.map(|(pool, limit)| PoolHeadroom {
+                pool: Arc::clone(pool),
+                max_pool_used: limit - limit / BOUNDED_POOL_HEADROOM_DIVISOR,
+            }),
         }
     }
 
+    fn test_stream(
+        schema: &SchemaRef,
+        items: impl IntoIterator<Item = Result<RecordBatch>>,
+        reservation: Option<MemoryReservation>,
+        dropped: Option<Arc<AtomicBool>>,
+    ) -> SendableRecordBatchStream {
+        Box::pin(TestStream {
+            schema: Arc::clone(schema),
+            items: items.into_iter().collect(),
+            reservation,
+            dropped,
+        })
+    }
+
     fn test_buffer(
-        schema: SchemaRef,
         input: SendableRecordBatchStream,
         budget: BufferBudget,
         pool: &Arc<dyn MemoryPool>,
     ) -> HeadroomBufferStream {
+        let schema = input.schema();
         let metrics = ExecutionPlanMetricsSet::new();
         let max_mem = MetricBuilder::new(&metrics).peak_memory_usage("max_mem_used", 0);
         let max_queued = MetricBuilder::new(&metrics)
@@ -808,6 +829,147 @@ mod tests {
             .gauge("max_queued", 0);
         let reservation = MemoryConsumer::new("test_buffer").register(pool);
         HeadroomBufferStream::new(schema, input, budget, reservation, max_mem, max_queued)
+    }
+
+    async fn wait_for(ready: impl Fn() -> bool, msg: &str) {
+        timeout(TEST_TIMEOUT, async {
+            while !ready() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect(msg);
+    }
+
+    async fn next_timed(
+        stream: &mut HeadroomBufferStream,
+    ) -> Option<Result<RecordBatch>> {
+        timeout(TEST_TIMEOUT, stream.next())
+            .await
+            .expect("stream.next() must not hang")
+    }
+
+    async fn assert_headroom_backoff_and_drain(
+        pool: &Arc<dyn MemoryPool>,
+        batches: Vec<RecordBatch>,
+        limit: usize,
+        expected_external: usize,
+    ) {
+        let schema = batches[0].schema();
+        let expected_rows: Vec<usize> =
+            batches.iter().map(RecordBatch::num_rows).collect();
+        let mut stream = test_buffer(
+            test_stream(&schema, batches.into_iter().map(Ok), None, None),
+            single_budget(512 * 1024, Some((pool, limit))),
+            pool,
+        );
+        wait_for(
+            || !lock_state(&stream.shared).queue.is_empty(),
+            "producer must queue first batch under headroom backoff",
+        )
+        .await;
+        {
+            let state = lock_state(&stream.shared);
+            assert_eq!(state.queue.len(), 1);
+            assert_eq!(state.queue[0].reserved, 0);
+            assert!(state.pressure_backoff);
+            assert_eq!(state.reservation.size(), 0);
+        }
+        assert_eq!(pool.reserved(), expected_external);
+        assert!(limit - pool.reserved() >= limit / BOUNDED_POOL_HEADROOM_DIVISOR);
+
+        // Demand-driven delivery still drains all batches without failing.
+        for rows in expected_rows {
+            let batch = next_timed(&mut stream).await.unwrap().unwrap();
+            assert_eq!(batch.num_rows(), rows);
+        }
+        assert!(next_timed(&mut stream).await.is_none());
+    }
+
+    struct SaturatedSiblings {
+        stream0: HeadroomBufferStream,
+        stream1: HeadroomBufferStream,
+        shared: Arc<SharedAggregateBudget>,
+        pool: Arc<dyn MemoryPool>,
+        shared_capacity: usize,
+        stream0_dropped: Arc<AtomicBool>,
+    }
+
+    async fn setup_saturated_siblings() -> SaturatedSiblings {
+        let batch = bytes_batch(64 * 1024);
+        let schema = batch.schema();
+        let batch_bytes = batch.get_array_memory_size();
+        let partition_floor = batch_bytes;
+        let shared_capacity = 2 * batch_bytes;
+        let shared = Arc::new(SharedAggregateBudget::default());
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let make_budget = || BufferBudget {
+            partition_floor,
+            shared_capacity,
+            shared: Arc::clone(&shared),
+            headroom: None,
+        };
+
+        // Partition 0 can burst up to partition_floor + shared_capacity (3 batches),
+        // leaving its 4th batch unpulled while the shared pool is saturated.
+        let stream0_dropped = Arc::new(AtomicBool::new(false));
+        let stream0 = test_buffer(
+            test_stream(
+                &schema,
+                (0..4).map(|_| Ok(batch.clone())),
+                None,
+                Some(Arc::clone(&stream0_dropped)),
+            ),
+            make_budget(),
+            &pool,
+        );
+        wait_for(
+            || lock_state(&stream0.shared).queue.len() >= 3,
+            "partition 0 must fill floor + shared capacity",
+        )
+        .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        {
+            let state0 = lock_state(&stream0.shared);
+            assert_eq!(state0.queue.len(), 3);
+            assert_eq!(state0.queued_bytes, 3 * batch_bytes);
+            assert_eq!(state0.shared_bytes, shared_capacity);
+        }
+        assert_eq!(shared.queued_bytes(), shared_capacity);
+
+        // Partition 1 still buffers up to its guaranteed partition_floor (1 batch)
+        // even while the shared pool is saturated, then blocks on shared capacity.
+        let stream1 = test_buffer(
+            test_stream(&schema, (0..3).map(|_| Ok(batch.clone())), None, None),
+            make_budget(),
+            &pool,
+        );
+        wait_for(
+            || !lock_state(&stream1.shared).queue.is_empty(),
+            "partition 1 must still buffer its guaranteed floor",
+        )
+        .await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        {
+            let state1 = lock_state(&stream1.shared);
+            assert_eq!(state1.queue.len(), 1);
+            assert_eq!(state1.queued_bytes, partition_floor);
+            assert_eq!(state1.shared_bytes, 0);
+        }
+        assert_eq!(shared.queued_bytes(), shared_capacity);
+
+        SaturatedSiblings {
+            stream0,
+            stream1,
+            shared,
+            pool,
+            shared_capacity,
+            stream0_dropped,
+        }
     }
 
     #[test]
@@ -832,128 +994,54 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
 
         // Polling after Some(Err(_)) must return Poll::Ready(None) immediately.
-        let err_input: SendableRecordBatchStream = Box::pin(TestStream {
-            schema: Arc::clone(&schema),
-            items: VecDeque::from([Ok(int_batch(&schema, &[1, 2])), exec_err!("boom")]),
-            reservation: None,
-            dropped: None,
-        });
         let mut err_stream = test_buffer(
-            Arc::clone(&schema),
-            err_input,
+            test_stream(
+                &schema,
+                [Ok(int_batch(&schema, &[1, 2])), exec_err!("boom")],
+                None,
+                None,
+            ),
             single_budget(AGGREGATE_BUFFER_CAPACITY, None),
             &pool,
         );
-        let first = timeout(Duration::from_secs(5), err_stream.next())
-            .await
-            .expect("first batch must not hang")
-            .unwrap()
-            .unwrap();
+        let first = next_timed(&mut err_stream).await.unwrap().unwrap();
         assert_eq!(first.num_rows(), 2);
-        let err = timeout(Duration::from_secs(5), err_stream.next())
-            .await
-            .expect("error item must not hang")
-            .unwrap()
-            .unwrap_err();
+        let err = next_timed(&mut err_stream).await.unwrap().unwrap_err();
         assert!(err.to_string().contains("boom"), "{err}");
         assert!(matches!(err_stream.next().now_or_never(), Some(None)));
         assert!(matches!(err_stream.next().now_or_never(), Some(None)));
 
         // Polling after normal EOF must also return Poll::Ready(None) immediately.
-        let eof_input: SendableRecordBatchStream = Box::pin(TestStream {
-            schema: Arc::clone(&schema),
-            items: VecDeque::from([Ok(int_batch(&schema, &[3]))]),
-            reservation: None,
-            dropped: None,
-        });
         let mut eof_stream = test_buffer(
-            schema,
-            eof_input,
+            test_stream(&schema, [Ok(int_batch(&schema, &[3]))], None, None),
             single_budget(AGGREGATE_BUFFER_CAPACITY, None),
             &pool,
         );
-        let only = timeout(Duration::from_secs(5), eof_stream.next())
-            .await
-            .expect("single batch must not hang")
-            .unwrap()
-            .unwrap();
+        let only = next_timed(&mut eof_stream).await.unwrap().unwrap();
         assert_eq!(only.num_rows(), 1);
-        assert!(
-            timeout(Duration::from_secs(5), eof_stream.next())
-                .await
-                .expect("EOF must not hang")
-                .is_none()
-        );
+        assert!(next_timed(&mut eof_stream).await.is_none());
         assert!(matches!(eof_stream.next().now_or_never(), Some(None)));
     }
 
     #[tokio::test]
     async fn finite_pool_headroom_caps_speculative_reservation_and_keeps_progress() {
         let limit = 1024 * 1024;
-        let max_pool_used = limit - limit / BOUNDED_POOL_HEADROOM_DIVISOR;
-        let (schema, batch1) = bytes_batch(256 * 1024);
-        let (_, batch2) = bytes_batch(256 * 1024);
+        let external_bytes = 600 * 1024;
+        let batch1 = bytes_batch(256 * 1024);
+        let batch2 = bytes_batch(256 * 1024);
 
         // Pre-check: a speculative batch whose size would breach the 25% headroom
         // skips try_grow, sets pressure_backoff, and preserves >= 25% free pool.
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
         let external = MemoryConsumer::new("external").register(&pool);
-        external.try_grow(600 * 1024).unwrap();
-        let input: SendableRecordBatchStream = Box::pin(TestStream {
-            schema: Arc::clone(&schema),
-            items: VecDeque::from([Ok(batch1.clone()), Ok(batch2)]),
-            reservation: None,
-            dropped: None,
-        });
-        let mut stream = test_buffer(
-            Arc::clone(&schema),
-            input,
-            single_budget(
-                512 * 1024,
-                Some(PoolHeadroom {
-                    pool: Arc::clone(&pool),
-                    max_pool_used,
-                }),
-            ),
+        external.try_grow(external_bytes).unwrap();
+        assert_headroom_backoff_and_drain(
             &pool,
-        );
-        timeout(Duration::from_secs(5), async {
-            while lock_state(&stream.shared).queue.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("producer must speculatively queue first batch");
-        {
-            let state = lock_state(&stream.shared);
-            assert_eq!(state.queue.len(), 1);
-            assert_eq!(state.queue[0].reserved, 0);
-            assert!(state.pressure_backoff);
-            assert_eq!(state.reservation.size(), 0);
-        }
-        assert_eq!(pool.reserved(), 600 * 1024);
-        assert!(limit - pool.reserved() >= limit / BOUNDED_POOL_HEADROOM_DIVISOR);
-
-        // Demand-driven delivery still drains all batches without failing.
-        let first = timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.num_rows(), 256 * 1024);
-        let second = timeout(Duration::from_secs(5), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(second.num_rows(), 256 * 1024);
-        assert!(
-            timeout(Duration::from_secs(5), stream.next())
-                .await
-                .unwrap()
-                .is_none()
-        );
-        drop(stream);
+            vec![batch1.clone(), batch2],
+            limit,
+            external_bytes,
+        )
+        .await;
         drop(external);
         assert_eq!(pool.reserved(), 0);
 
@@ -964,57 +1052,18 @@ mod tests {
         let peer = MemoryConsumer::new("concurrent_peer").register(&inner_pool);
         let racing_pool = Arc::new(ConcurrentGrowthPool {
             inner: Arc::clone(&inner),
-            pending_peer: Mutex::new(Some((peer, 600 * 1024))),
+            pending_peer: Mutex::new(Some((peer, external_bytes))),
             held_peers: Mutex::new(Vec::new()),
         });
         let racing_pool_dyn: Arc<dyn MemoryPool> =
             Arc::clone(&racing_pool) as Arc<dyn MemoryPool>;
-        let racing_input: SendableRecordBatchStream = Box::pin(TestStream {
-            schema: Arc::clone(&schema),
-            items: VecDeque::from([Ok(batch1)]),
-            reservation: None,
-            dropped: None,
-        });
-        let mut racing_stream = test_buffer(
-            schema,
-            racing_input,
-            single_budget(
-                512 * 1024,
-                Some(PoolHeadroom {
-                    pool: Arc::clone(&racing_pool_dyn),
-                    max_pool_used,
-                }),
-            ),
+        assert_headroom_backoff_and_drain(
             &racing_pool_dyn,
-        );
-        timeout(Duration::from_secs(5), async {
-            while lock_state(&racing_stream.shared).queue.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("producer must queue batch after concurrent growth rollback");
-        {
-            let state = lock_state(&racing_stream.shared);
-            assert_eq!(state.queue.len(), 1);
-            assert_eq!(state.queue[0].reserved, 0);
-            assert!(state.pressure_backoff);
-            assert_eq!(state.reservation.size(), 0);
-        }
-        assert_eq!(racing_pool.reserved(), 600 * 1024);
-        let drained = timeout(Duration::from_secs(5), racing_stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(drained.num_rows(), 256 * 1024);
-        assert!(
-            timeout(Duration::from_secs(5), racing_stream.next())
-                .await
-                .unwrap()
-                .is_none()
-        );
-        drop(racing_stream);
+            vec![batch1],
+            limit,
+            external_bytes,
+        )
+        .await;
         racing_pool.held_peers.lock().unwrap().clear();
         assert_eq!(inner.reserved(), 0);
     }
@@ -1023,7 +1072,6 @@ mod tests {
     async fn child_reservation_released_before_consumer_observes_terminal() {
         let schema = int_schema();
         let limit = 1024 * 1024;
-        let max_pool_used = limit - limit / BOUNDED_POOL_HEADROOM_DIVISOR;
 
         for is_error in [false, true] {
             for _ in 0..32 {
@@ -1033,33 +1081,18 @@ mod tests {
                 assert_eq!(pool.reserved(), 4096);
 
                 let dropped = Arc::new(AtomicBool::new(false));
-                let items = if is_error {
-                    VecDeque::from([exec_err!("child stream failed")])
-                } else {
-                    VecDeque::new()
-                };
-                let input: SendableRecordBatchStream = Box::pin(TestStream {
-                    schema: Arc::clone(&schema),
-                    items,
-                    reservation: Some(child_res),
-                    dropped: Some(Arc::clone(&dropped)),
-                });
                 let mut stream = test_buffer(
-                    Arc::clone(&schema),
-                    input,
-                    single_budget(
-                        128 * 1024,
-                        Some(PoolHeadroom {
-                            pool: Arc::clone(&pool),
-                            max_pool_used,
-                        }),
+                    test_stream(
+                        &schema,
+                        is_error.then(|| exec_err!("child stream failed")),
+                        Some(child_res),
+                        Some(Arc::clone(&dropped)),
                     ),
+                    single_budget(128 * 1024, Some((&pool, limit))),
                     &pool,
                 );
 
-                let terminal = timeout(Duration::from_secs(5), stream.next())
-                    .await
-                    .expect("terminal item must not hang");
+                let terminal = next_timed(&mut stream).await;
                 if is_error {
                     assert!(matches!(terminal, Some(Err(_))));
                 } else {
@@ -1082,246 +1115,62 @@ mod tests {
     #[tokio::test]
     async fn shared_aggregate_budget_caps_sibling_burst_without_starving_floor_and_wakes_on_drain()
      {
-        let (schema, batch) = bytes_batch(64 * 1024);
-        let batch_bytes = batch.get_array_memory_size();
-        let partition_floor = batch_bytes;
-        let shared_capacity = 2 * batch_bytes;
-        let shared = Arc::new(SharedAggregateBudget::default());
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-
-        // Partition 0 can burst up to partition_floor + shared_capacity (3 batches),
-        // leaving its 4th batch unpulled while the shared pool is saturated.
-        let input0: SendableRecordBatchStream = Box::pin(TestStream {
-            schema: Arc::clone(&schema),
-            items: VecDeque::from([
-                Ok(batch.clone()),
-                Ok(batch.clone()),
-                Ok(batch.clone()),
-                Ok(batch.clone()),
-            ]),
-            reservation: None,
-            dropped: None,
-        });
-        let mut stream0 = test_buffer(
-            Arc::clone(&schema),
-            input0,
-            BufferBudget {
-                partition_floor,
-                shared_capacity,
-                shared: Arc::clone(&shared),
-                headroom: None,
-            },
-            &pool,
-        );
-        timeout(Duration::from_secs(5), async {
-            while lock_state(&stream0.shared).queue.len() < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("partition 0 must fill floor + shared capacity");
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        {
-            let state0 = lock_state(&stream0.shared);
-            assert_eq!(state0.queue.len(), 3);
-            assert_eq!(state0.queued_bytes, 3 * batch_bytes);
-            assert_eq!(state0.shared_bytes, shared_capacity);
-        }
-        assert_eq!(shared.queued_bytes(), shared_capacity);
-
-        // Partition 1 still buffers up to its guaranteed partition_floor (1 batch)
-        // even while the shared pool is saturated, then blocks on shared capacity.
-        let input1: SendableRecordBatchStream = Box::pin(TestStream {
-            schema: Arc::clone(&schema),
-            items: VecDeque::from([Ok(batch.clone()), Ok(batch.clone()), Ok(batch)]),
-            reservation: None,
-            dropped: None,
-        });
-        let mut stream1 = test_buffer(
-            schema,
-            input1,
-            BufferBudget {
-                partition_floor,
-                shared_capacity,
-                shared: Arc::clone(&shared),
-                headroom: None,
-            },
-            &pool,
-        );
-        timeout(Duration::from_secs(5), async {
-            while lock_state(&stream1.shared).queue.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("partition 1 must still buffer its guaranteed floor");
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        {
-            let state1 = lock_state(&stream1.shared);
-            assert_eq!(state1.queue.len(), 1);
-            assert_eq!(state1.queued_bytes, partition_floor);
-            assert_eq!(state1.shared_bytes, 0);
-        }
-        assert_eq!(shared.queued_bytes(), shared_capacity);
+        let mut sib = setup_saturated_siblings().await;
 
         // Draining 3 batches from partition 0 exhausts its input down to at most 1
         // queued batch (0 shared bytes), automatically waking partition 1 via
         // SharedAggregateBudget::notify so it buffers its remaining 2 batches.
         for _ in 0..3 {
-            let item = timeout(Duration::from_secs(5), stream0.next())
-                .await
-                .expect("partition 0 pop must not hang")
-                .unwrap()
-                .unwrap();
+            let item = next_timed(&mut sib.stream0).await.unwrap().unwrap();
             assert_eq!(item.num_rows(), 64 * 1024);
         }
-        timeout(Duration::from_secs(5), async {
-            while lock_state(&stream1.shared).queue.len() < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect(
+        wait_for(
+            || lock_state(&sib.stream1.shared).queue.len() >= 3,
             "partition 1 must wake and buffer once partition 0 releases shared budget",
-        );
+        )
+        .await;
         {
-            let state1 = lock_state(&stream1.shared);
+            let state1 = lock_state(&sib.stream1.shared);
             assert_eq!(state1.queue.len(), 3);
-            assert_eq!(state1.shared_bytes, shared_capacity);
+            assert_eq!(state1.shared_bytes, sib.shared_capacity);
         }
-        assert_eq!(shared.queued_bytes(), shared_capacity);
+        assert_eq!(sib.shared.queued_bytes(), sib.shared_capacity);
 
         // Drain remaining batches and EOF from both streams.
-        assert!(
-            timeout(Duration::from_secs(5), stream0.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .is_ok()
-        );
-        assert!(
-            timeout(Duration::from_secs(5), stream0.next())
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(next_timed(&mut sib.stream0).await.unwrap().is_ok());
+        assert!(next_timed(&mut sib.stream0).await.is_none());
         for _ in 0..3 {
-            assert!(
-                timeout(Duration::from_secs(5), stream1.next())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .is_ok()
-            );
+            assert!(next_timed(&mut sib.stream1).await.unwrap().is_ok());
         }
-        assert!(
-            timeout(Duration::from_secs(5), stream1.next())
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(shared.queued_bytes(), 0);
-        assert_eq!(pool.reserved(), 0);
+        assert!(next_timed(&mut sib.stream1).await.is_none());
+        assert_eq!(sib.shared.queued_bytes(), 0);
+        assert_eq!(sib.pool.reserved(), 0);
     }
 
     #[tokio::test]
     async fn dropping_buffered_stream_releases_shared_budget_and_wakes_siblings() {
-        let (schema, batch) = bytes_batch(64 * 1024);
-        let batch_bytes = batch.get_array_memory_size();
-        let partition_floor = batch_bytes;
-        let shared_capacity = 2 * batch_bytes;
-        let shared = Arc::new(SharedAggregateBudget::default());
-        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
-
-        let dropped = Arc::new(AtomicBool::new(false));
-        let input0: SendableRecordBatchStream = Box::pin(TestStream {
-            schema: Arc::clone(&schema),
-            items: VecDeque::from([
-                Ok(batch.clone()),
-                Ok(batch.clone()),
-                Ok(batch.clone()),
-                Ok(batch.clone()),
-            ]),
-            reservation: None,
-            dropped: Some(Arc::clone(&dropped)),
-        });
-        let stream0 = test_buffer(
-            Arc::clone(&schema),
-            input0,
-            BufferBudget {
-                partition_floor,
-                shared_capacity,
-                shared: Arc::clone(&shared),
-                headroom: None,
-            },
-            &pool,
-        );
-        timeout(Duration::from_secs(5), async {
-            while lock_state(&stream0.shared).queue.len() < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("partition 0 must fill shared budget");
-        assert_eq!(shared.queued_bytes(), shared_capacity);
-
-        let input1: SendableRecordBatchStream = Box::pin(TestStream {
-            schema: Arc::clone(&schema),
-            items: VecDeque::from([Ok(batch.clone()), Ok(batch.clone()), Ok(batch)]),
-            reservation: None,
-            dropped: None,
-        });
-        let stream1 = test_buffer(
-            schema,
-            input1,
-            BufferBudget {
-                partition_floor,
-                shared_capacity,
-                shared: Arc::clone(&shared),
-                headroom: None,
-            },
-            &pool,
-        );
-        timeout(Duration::from_secs(5), async {
-            while lock_state(&stream1.shared).queue.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("partition 1 must buffer its floor");
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(lock_state(&stream1.shared).queue.len(), 1);
+        let sib = setup_saturated_siblings().await;
 
         // Dropping partition 0 while batches remain queued must release its shared
         // bytes and wake blocked sibling partition 1 immediately.
-        let state0 = Arc::downgrade(&stream0.shared);
-        drop(stream0);
-        timeout(Duration::from_secs(5), async {
-            while !dropped.load(Ordering::Acquire) || state0.upgrade().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("abort-on-drop must release the producer waiting for headroom");
-        timeout(Duration::from_secs(5), async {
-            while lock_state(&stream1.shared).queue.len() < 3 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("dropping partition 0 must wake partition 1 to use freed shared budget");
-        assert_eq!(shared.queued_bytes(), shared_capacity);
+        let state0 = Arc::downgrade(&sib.stream0.shared);
+        drop(sib.stream0);
+        wait_for(
+            || sib.stream0_dropped.load(Ordering::Acquire) && state0.upgrade().is_none(),
+            "abort-on-drop must release the producer waiting for headroom",
+        )
+        .await;
+        wait_for(
+            || lock_state(&sib.stream1.shared).queue.len() >= 3,
+            "dropping partition 0 must wake partition 1 to use freed shared budget",
+        )
+        .await;
+        assert_eq!(sib.shared.queued_bytes(), sib.shared_capacity);
 
         // Dropping partition 1 while batches remain queued must return shared
         // usage and memory reservations to zero.
-        drop(stream1);
-        assert_eq!(shared.queued_bytes(), 0);
-        assert_eq!(pool.reserved(), 0);
+        drop(sib.stream1);
+        assert_eq!(sib.shared.queued_bytes(), 0);
+        assert_eq!(sib.pool.reserved(), 0);
     }
 }

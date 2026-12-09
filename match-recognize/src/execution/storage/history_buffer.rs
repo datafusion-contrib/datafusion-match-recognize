@@ -670,8 +670,11 @@ impl SharedHistoryBuffer {
 mod tests {
     use super::*;
     use crate::execution::storage::collection::PreparingReplayCollection;
-    use datafusion::arrow::array::{ArrayRef, Int32Array, new_null_array};
-    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::arrow::array::{
+        Array, ArrayRef, AsArray, BinaryArray, BinaryViewBuilder, Int32Array,
+        StringArray, new_null_array,
+    };
+    use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema};
     use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
@@ -1063,148 +1066,94 @@ mod tests {
     }
 
     #[test]
-    fn sync_pinned_rows_noop_oom_rollback_and_clear() -> Result<()> {
-        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8192));
-        let mut h = SharedHistoryBuffer::new(
-            Arc::clone(&schema),
-            MemoryConsumer::new("pinned").register(&pool),
-        );
-        h.append(make_batch(&schema, 0..4))?;
-        h.append(make_batch(&schema, 4..8))?;
-        h.sync_pinned_rows(&[1], &[0])?;
-        h.prune(4);
-        let ptr = Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0));
-        let before = pool.reserved();
-        assert!(before > 0 && h.contains_row(1) && !h.contains_row(2));
-        h.sync_pinned_rows(&[1], &[0])?;
-        assert_eq!(Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0)), ptr);
-        let fill = MemoryConsumer::new("fill").register(&pool);
-        fill.try_grow(8192 - before)?;
-        assert!(h.sync_pinned_rows(&[1, 5], &[0]).is_err());
-        assert_eq!(h.pinned.row_ids.as_ref(), &[1]);
-        assert_eq!(Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0)), ptr);
-        assert_eq!(h.batches.len(), 1);
-        drop(fill);
-        h.sync_pinned_rows(&[], &[])?;
-        h.prune(8);
-        assert_eq!(pool.reserved(), 0);
-        Ok(())
-    }
-
-    #[test]
     fn sync_pinned_rows_multi_source_interleave_detachment_and_oom_rollback() -> Result<()>
     {
-        use datafusion::arrow::array::{
-            Array, AsArray, BinaryArray, BinaryViewBuilder, StringArray,
-        };
-
         let schema = Arc::new(Schema::new(vec![
             Field::new("s", DataType::Utf8, true),
             Field::new("b", DataType::Binary, true),
             Field::new("bv", DataType::BinaryView, true),
             Field::new("id", DataType::Int32, false),
         ]));
-        type Row<'a> = (Option<&'a str>, Option<&'a [u8]>, Option<&'a [u8]>, i32);
         let pad = vec![0xABu8; 256 * 1024];
-        let mk_batch = |rows: &[Row<'_>]| -> Result<RecordBatch> {
-            let s: ArrayRef = Arc::new(StringArray::from(
-                rows.iter().map(|r| r.0).collect::<Vec<_>>(),
-            ));
-            let b: ArrayRef = Arc::new(BinaryArray::from_opt_vec(
-                rows.iter().map(|r| r.1).collect::<Vec<_>>(),
-            ));
+        let mk = |start: i32, tags: &[Option<&str>]| -> Result<RecordBatch> {
+            let map = |suf: &'static str| {
+                tags.iter().map(move |&t| t.map(|s| format!("{s}-{suf}")))
+            };
             let mut bv = BinaryViewBuilder::new();
-            for r in rows {
-                bv.append_option(r.2);
-            }
+            map("non-inline-bv-payload!!").for_each(|v| bv.append_option(v));
             bv.append_value(&pad);
-            let bv: ArrayRef = Arc::new(bv.finish().slice(0, rows.len()));
-            let id: ArrayRef =
-                Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.3)));
-            Ok(RecordBatch::try_new(
-                Arc::clone(&schema),
-                vec![s, b, bv, id],
-            )?)
+            let n = tags.len();
+            let cols: Vec<ArrayRef> = vec![
+                Arc::new(StringArray::from_iter(map("utf8"))),
+                Arc::new(BinaryArray::from_iter(map("bin"))),
+                Arc::new(bv.finish().slice(0, n)),
+                Arc::new(Int32Array::from_iter_values(start..start + n as i32)),
+            ];
+            Ok(RecordBatch::try_new(Arc::clone(&schema), cols)?)
         };
 
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
-        let mut h = SharedHistoryBuffer::new(
-            Arc::clone(&schema),
-            MemoryConsumer::new("pinned-multi-source").register(&pool),
-        );
-        let b0 = mk_batch(&[
-            (
-                Some("row0-utf8"),
-                Some(b"row0-bin".as_slice()),
-                Some(b"non-inline-bv-payload-row0!!".as_slice()),
-                0,
-            ),
-            (None, None, None, 1),
-        ])?;
-        let src_bv_ptr = b0.column(2).as_binary_view().data_buffers()[0].as_ptr();
+        let mem = MemoryConsumer::new("pinned").register(&pool);
+        let mut h = SharedHistoryBuffer::new(Arc::clone(&schema), mem);
+        let b0 = mk(0, &[Some("row0"), None, Some("drop")])?;
+        let src_bv = b0.column(2).as_binary_view().data_buffers()[0].as_ptr();
         h.append(b0)?;
-        h.append(mk_batch(&[(
-            Some("row2-utf8"),
-            Some(b"row2-bin".as_slice()),
-            Some(b"non-inline-bv-payload-row2!!".as_slice()),
-            2,
-        )])?)?;
+        h.append(mk(3, &[Some("row3")])?)?;
 
-        // Initial pin detaches BinaryView from the 256 KiB source batch.
-        h.sync_pinned_rows(&[0, 1], &[0, 1, 2, 3])?;
-        h.prune(2);
-        let pinned_col2 = h.pinned.batch.as_ref().unwrap().column(2);
-        assert_ne!(
-            pinned_col2.as_binary_view().data_buffers()[0].as_ptr(),
-            src_bv_ptr
-        );
-        assert!(h.pinned.memory.size() < 4096);
+        // Initial pin detaches BinaryView from the 256 KiB batch; no-op keeps pointer.
+        fn pinned(h: &SharedHistoryBuffer) -> &RecordBatch {
+            h.pinned.batch.as_ref().unwrap()
+        }
+        let cols = [0, 1, 2, 3];
+        h.sync_pinned_rows(&[0, 1], &cols)?;
+        h.prune(3);
+        let ptr0 = Arc::as_ptr(pinned(&h).column(0));
+        let bv_ptr = pinned(&h).column(2).as_binary_view().data_buffers()[0].as_ptr();
+        let before = pool.reserved();
+        assert!(bv_ptr != src_bv && h.pinned.memory.size() < 4096 && before > 0);
+        assert!(h.contains_row(0) && !h.contains_row(2) && h.contains_row(3));
+        h.sync_pinned_rows(&[0, 1], &cols)?;
+        assert_eq!(Arc::as_ptr(pinned(&h).column(0)), ptr0);
 
-        // Tight-pool OOM during re-pinning preserves the existing pin atomically.
-        let old_ptr0 = Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0));
-        let reserved_before = pool.reserved();
-        let blocker = MemoryConsumer::new("oom-block").register(&pool);
-        blocker.try_grow((2 << 20) - reserved_before)?;
-        assert!(matches!(
-            h.sync_pinned_rows(&[0, 1, 2], &[0, 1, 2, 3]),
-            Err(DataFusionError::ResourcesExhausted(_))
-        ));
-        assert_eq!(h.pinned.row_ids.as_ref(), &[0, 1]);
-        assert_eq!(
-            Arc::as_ptr(h.pinned.batch.as_ref().unwrap().column(0)),
-            old_ptr0
-        );
+        // Tight-pool OOM during re-pinning rolls back atomically.
+        let blocker = MemoryConsumer::new("oom").register(&pool);
+        blocker.try_grow((2 << 20) - before)?;
+        let oom = h.sync_pinned_rows(&[0, 1, 3], &cols);
+        assert!(matches!(oom, Err(DataFusionError::ResourcesExhausted(_))));
+        let same_ptr = std::ptr::addr_eq(Arc::as_ptr(pinned(&h).column(0)), ptr0);
+        assert!(h.pinned.row_ids.as_ref() == [0, 1] && same_ptr && h.batches.len() == 1);
         drop(blocker);
 
-        // Re-pin from Pinned(0) + Live(0) via interleave, preserving NULLs.
-        h.sync_pinned_rows(&[0, 1, 2], &[0, 1, 2, 3])?;
-        h.prune(3);
-        assert_eq!(h.locate_any(0)?, (HistoryBatchRef::Pinned(0), 0));
-        assert_eq!(h.locate_any(1)?, (HistoryBatchRef::Pinned(0), 1));
-        assert_eq!(h.locate_any(2)?, (HistoryBatchRef::Pinned(0), 2));
-        let col0 = h
-            .column_any(HistoryBatchRef::Pinned(0), 0)?
-            .as_string::<i32>();
-        let col1 = h
-            .column_any(HistoryBatchRef::Pinned(0), 1)?
-            .as_binary::<i32>();
-        let col2 = h
-            .column_any(HistoryBatchRef::Pinned(0), 2)?
-            .as_binary_view();
-        assert_eq!(col0.value(0), "row0-utf8");
-        assert!(col0.is_null(1));
-        assert_eq!(col0.value(2), "row2-utf8");
-        assert_eq!(col1.value(0), b"row0-bin".as_slice());
-        assert!(col1.is_null(1));
-        assert_eq!(col1.value(2), b"row2-bin".as_slice());
-        assert_eq!(col2.value(0), b"non-inline-bv-payload-row0!!".as_slice());
-        assert!(col2.is_null(1));
-        assert_eq!(col2.value(2), b"non-inline-bv-payload-row2!!".as_slice());
+        // Re-pin from Pinned(0) + Live(0) via interleave, preserving NULLs, then clear.
+        h.sync_pinned_rows(&[0, 1, 3], &cols)?;
+        h.prune(4);
+        fn s(v: Option<&[u8]>) -> &str {
+            v.map_or("NULL", |b| std::str::from_utf8(b).unwrap())
+        }
+        let mut rows = Vec::new();
+        for r in [0, 1, 3] {
+            let (br, i) = h.locate_any(r)?;
+            let c0 = h.column_any(br, 0)?.as_string::<i32>();
+            let c1 = h.column_any(br, 1)?.as_binary::<i32>();
+            let c2 = h.column_any(br, 2)?.as_binary_view();
+            let id = h.column_any(br, 3)?.as_primitive::<Int32Type>().value(i);
+            rows.push(format!(
+                "{r}@{br:?}[{i}] s={} b={} bv={} id={id}",
+                s(c0.is_valid(i).then(|| c0.value(i).as_bytes())),
+                s(c1.is_valid(i).then(|| c1.value(i))),
+                s(c2.is_valid(i).then(|| c2.value(i))),
+            ));
+        }
+        assert_eq!(
+            rows.join("\n"),
+            "\
+0@Pinned(0)[0] s=row0-utf8 b=row0-bin bv=row0-non-inline-bv-payload!! id=0
+1@Pinned(0)[1] s=NULL b=NULL bv=NULL id=1
+3@Pinned(0)[2] s=row3-utf8 b=row3-bin bv=row3-non-inline-bv-payload!! id=3"
+        );
         assert!(pool.reserved() < 4096);
-
         h.sync_pinned_rows(&[], &[])?;
-        assert_eq!(pool.reserved(), 0);
+        assert!(!h.contains_row(0) && pool.reserved() == 0);
         Ok(())
     }
 }
