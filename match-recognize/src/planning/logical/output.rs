@@ -23,14 +23,16 @@ use crate::core::{
     OutputSpecWithDFSchema, RowsPerMatch, classifier_bits_col_name,
     is_reserved_internal_column_name,
 };
-use crate::functions::navigation_common::nullable_navigation_data_type;
+use crate::functions::navigation_common::{
+    nullable_navigation_data_type, scalar_to_logical_offset, scalar_to_usize,
+};
 use crate::functions::udaf::{
     mr_first_offset_udaf, mr_last_offset_udaf, mr_next_udaf, mr_prev_udaf,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, ScalarValue};
 use datafusion::logical_expr::{
-    BinaryExpr, Expr, Operator, SortExpr, col, expr::AggregateFunction, lit,
+    AggregateUDF, BinaryExpr, Expr, Operator, SortExpr, col, expr::AggregateFunction, lit,
 };
 pub use reduction::SelectedReductionOp;
 use std::collections::BTreeSet;
@@ -76,23 +78,14 @@ pub(crate) fn is_internal_sequence_ordering(sort: &SortExpr) -> bool {
         )
 }
 
-fn edge_direction(aggregate: &AggregateFunction) -> Option<bool> {
-    let params = &aggregate.params;
-    if params.args.len() != 1
-        || params.distinct
-        || params.null_treatment.is_some()
-        || !matches!(params.order_by.as_slice(), [sort] if is_internal_sequence_ordering(sort))
-    {
-        return None;
-    }
-    let function = aggregate.func.as_ref();
-    if function
-        == datafusion::functions_aggregate::first_last::first_value_udaf().as_ref()
-    {
+fn edge_direction(
+    function: &AggregateUDF,
+    first: &AggregateUDF,
+    last: &AggregateUDF,
+) -> Option<bool> {
+    if function == first {
         Some(false)
-    } else if function
-        == datafusion::functions_aggregate::first_last::last_value_udaf().as_ref()
-    {
+    } else if function == last {
         Some(true)
     } else {
         None
@@ -197,44 +190,18 @@ fn parse_logical_offset_expr(expr: &Expr) -> Option<usize> {
     let Expr::Literal(scalar, _) = expr else {
         return None;
     };
-    let offset = match scalar {
-        ScalarValue::Int8(Some(v)) if *v >= 0 => usize::try_from(*v).ok()?,
-        ScalarValue::Int16(Some(v)) if *v >= 0 => usize::try_from(*v).ok()?,
-        ScalarValue::Int32(Some(v)) if *v >= 0 => usize::try_from(*v).ok()?,
-        ScalarValue::Int64(Some(v)) if *v >= 0 => usize::try_from(*v).ok()?,
-        ScalarValue::UInt8(Some(v)) => usize::from(*v),
-        ScalarValue::UInt16(Some(v)) => usize::from(*v),
-        ScalarValue::UInt32(Some(v)) => usize::try_from(*v).ok()?,
-        ScalarValue::UInt64(Some(v)) => usize::try_from(*v).ok()?,
-        _ => return None,
-    };
-    (offset <= MAX_DIRECT_EDGE_OFFSET).then_some(offset)
+    scalar_to_logical_offset(scalar)
+        .ok()
+        .filter(|&offset| offset <= MAX_DIRECT_EDGE_OFFSET)
 }
 
 fn parse_shift_offset_expr(expr: &Expr) -> Option<i64> {
     let Expr::Literal(scalar, _) = expr else {
         return None;
     };
-    match scalar {
-        ScalarValue::Null
-        | ScalarValue::Int8(None)
-        | ScalarValue::Int16(None)
-        | ScalarValue::Int32(None)
-        | ScalarValue::Int64(None)
-        | ScalarValue::UInt8(None)
-        | ScalarValue::UInt16(None)
-        | ScalarValue::UInt32(None)
-        | ScalarValue::UInt64(None) => Some(1),
-        ScalarValue::Int8(Some(v)) if *v >= 0 => Some(i64::from(*v)),
-        ScalarValue::Int16(Some(v)) if *v >= 0 => Some(i64::from(*v)),
-        ScalarValue::Int32(Some(v)) if *v >= 0 => Some(i64::from(*v)),
-        ScalarValue::Int64(Some(v)) if *v >= 0 => Some(*v),
-        ScalarValue::UInt8(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::UInt16(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::UInt32(Some(v)) => Some(i64::from(*v)),
-        ScalarValue::UInt64(Some(v)) => i64::try_from(*v).ok(),
-        _ => None,
-    }
+    scalar_to_usize(scalar)
+        .ok()
+        .and_then(|offset| i64::try_from(offset).ok())
 }
 
 fn eval_const_literal(expr: &Expr) -> Option<ScalarValue> {
@@ -274,25 +241,6 @@ fn extract_literal_default(
         Some(None)
     } else {
         Some(Some(cast))
-    }
-}
-
-fn offset_edge_direction(aggregate: &AggregateFunction) -> Option<bool> {
-    let params = &aggregate.params;
-    if params.args.len() != 2
-        || params.distinct
-        || params.null_treatment.is_some()
-        || !matches!(params.order_by.as_slice(), [sort] if is_internal_sequence_ordering(sort))
-    {
-        return None;
-    }
-    let function = aggregate.func.as_ref();
-    if function == mr_first_offset_udaf().as_ref() {
-        Some(false)
-    } else if function == mr_last_offset_udaf().as_ref() {
-        Some(true)
-    } else {
-        None
     }
 }
 
@@ -384,73 +332,75 @@ fn direct_summary<'a>(
         });
     }
 
-    if let Some(is_last) = offset_edge_direction(aggregate) {
-        let [Expr::Column(column), lo_expr] = params.args.as_slice() else {
-            return None;
-        };
-        if is_reserved_internal_column_name(&column.name) {
-            return None;
-        }
-        let logical_offset = parse_logical_offset_expr(lo_expr)?;
-        let classifier = explicit_edge_classifier(filter).or_else(|| {
-            (is_last && logical_offset == 0)
-                .then(simple_classifier)
-                .flatten()
-        })?;
-        return Some(SelectedPathSummary {
-            classifier,
-            edge: Some(SelectedEdge {
-                column,
-                last: is_last,
-                logical_offset,
-                physical_shift: 0,
-                default_value: None,
-            }),
-            metadata: None,
-        });
-    }
-
-    let is_last = edge_direction(aggregate)?;
-    let [Expr::Column(column)] = params.args.as_slice() else {
+    if !matches!(params.order_by.as_slice(), [sort] if is_internal_sequence_ordering(sort))
+    {
         return None;
-    };
-    if is_reserved_internal_column_name(&column.name) {
-        if column.relation.is_some() {
-            return None;
-        }
-        // The bare scalar admits the empty marker. Explicit FIRST/LAST and
-        // symbol-qualified filters select assigned rows only.
-        let include_empty = filter == &valid_match_row_expr();
-        let classifier = if include_empty {
-            None
-        } else {
-            explicit_edge_classifier(filter)?
-        };
-        let metadata = match column.name.parse().ok()? {
-            MatchMetadataColumn::Classifier => {
-                MetadataEndpoint::Classifier { last: is_last }
-            }
-            MatchMetadataColumn::MatchSequenceNumber => MetadataEndpoint::Sequence {
-                last: is_last,
-                include_empty,
-            },
-            _ => return None,
-        };
-        return Some(SelectedPathSummary {
-            classifier,
-            edge: None,
-            metadata: Some(metadata),
-        });
     }
+    let function = aggregate.func.as_ref();
+    let (column, is_last, logical_offset) = match params.args.as_slice() {
+        [Expr::Column(column)] => {
+            let is_last = edge_direction(
+                function,
+                datafusion::functions_aggregate::first_last::first_value_udaf().as_ref(),
+                datafusion::functions_aggregate::first_last::last_value_udaf().as_ref(),
+            )?;
+            if is_reserved_internal_column_name(&column.name) {
+                if column.relation.is_some() {
+                    return None;
+                }
+                // The bare scalar admits the empty marker. Explicit FIRST/LAST and
+                // symbol-qualified filters select assigned rows only.
+                let include_empty = filter == &valid_match_row_expr();
+                let classifier = if include_empty {
+                    None
+                } else {
+                    explicit_edge_classifier(filter)?
+                };
+                let metadata = match column.name.parse().ok()? {
+                    MatchMetadataColumn::Classifier => {
+                        MetadataEndpoint::Classifier { last: is_last }
+                    }
+                    MatchMetadataColumn::MatchSequenceNumber => {
+                        MetadataEndpoint::Sequence {
+                            last: is_last,
+                            include_empty,
+                        }
+                    }
+                    _ => return None,
+                };
+                return Some(SelectedPathSummary {
+                    classifier,
+                    edge: None,
+                    metadata: Some(metadata),
+                });
+            }
+            (column, is_last, 0)
+        }
+        [Expr::Column(column), lo_expr] => {
+            let is_last = edge_direction(
+                function,
+                mr_first_offset_udaf().as_ref(),
+                mr_last_offset_udaf().as_ref(),
+            )?;
+            if is_reserved_internal_column_name(&column.name) {
+                return None;
+            }
+            (column, is_last, parse_logical_offset_expr(lo_expr)?)
+        }
+        _ => return None,
+    };
     // A bare ONE ROW column lowers to LAST_VALUE with the classifier filter alone.
-    let classifier = explicit_edge_classifier(filter)
-        .or_else(|| is_last.then(simple_classifier).flatten())?;
+    let classifier = explicit_edge_classifier(filter).or_else(|| {
+        (is_last && logical_offset == 0)
+            .then(simple_classifier)
+            .flatten()
+    })?;
     Some(SelectedPathSummary {
         classifier,
         edge: Some(SelectedEdge {
             column,
             last: is_last,
-            logical_offset: 0,
+            logical_offset,
             physical_shift: 0,
             default_value: None,
         }),
