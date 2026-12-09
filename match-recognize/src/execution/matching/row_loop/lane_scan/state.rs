@@ -658,144 +658,94 @@ impl LaneScanState {
                         if from < target {
                             debug_assert!(target <= usize::MAX as u64);
                             let w = c.summary_indices.len();
-                            if stride == 0 {
-                                let hi = target as usize;
-                                loop {
-                                    let at = prep.fold_row.unwrap_or(from as usize);
-                                    if at >= hi {
-                                        break;
-                                    }
-                                    let (b, loc) = history.locate(at)?;
-                                    let batch = history.batch(b);
-                                    let ce = match prep.chunk_end {
-                                        Some(ce) => ce,
-                                        None => {
-                                            let avail =
-                                                (hi - at).min(batch.num_rows() - loc);
-                                            let ce =
-                                                at + avail.min(COARSE_WORK_BATCH_SIZE);
-                                            prep.fold_row = Some(at);
-                                            prep.chunk_end = Some(ce);
-                                            ce
-                                        }
-                                    };
-                                    let n = ce - at;
-                                    let k = prep.summary_idx;
-                                    let s = &summaries[c.summary_indices[k]];
-                                    let carry = &mut c.carries[slot * w + k];
-                                    if s.symbol_id().is_none() {
-                                        let col = batch
-                                            .column(s.input_column().expect("reduction"));
-                                        carry.update(s, col, loc, n, &c.memory)?;
-                                        budget_spent += n.max(1);
-                                    } else {
-                                        budget_spent += 1;
-                                    }
-                                    prep.summary_idx += 1;
-                                    if prep.summary_idx == w {
-                                        prep.fold_row = Some(ce);
-                                        prep.chunk_end = None;
-                                        prep.summary_idx = 0;
-                                    }
-                                    if budget_spent >= COARSE_WORK_BATCH_SIZE {
-                                        work(budget_spent)?;
-                                        return Ok(false);
-                                    }
-                                }
-                            } else {
-                                while prep.run_idx < runs.len() {
+                            let span_count = if stride == 0 { 1 } else { runs.len() };
+                            while prep.run_idx < span_count {
+                                let (run, rs, re) = if stride == 0 {
+                                    (None, from, target)
+                                } else {
                                     let run = runs[prep.run_idx];
                                     let rs = run.first_row().as_u64();
-                                    let re = rs + run.steps().as_u64();
-                                    if re <= from || rs >= target {
-                                        prep.run_idx += 1;
-                                        budget_spent += 1;
-                                        if budget_spent >= COARSE_WORK_BATCH_SIZE {
-                                            work(budget_spent)?;
-                                            return Ok(false);
-                                        }
-                                        continue;
-                                    }
-                                    let lo = from.max(rs) as usize;
-                                    let hi = target.min(re) as usize;
-                                    let at = prep.fold_row.unwrap_or(lo);
-                                    if at >= hi {
-                                        prep.run_idx += 1;
-                                        prep.fold_row = None;
-                                        prep.chunk_end = None;
-                                        prep.summary_idx = 0;
-                                        continue;
-                                    }
-                                    let (b, loc) = history.locate(at)?;
-                                    let batch = history.batch(b);
-                                    let (edge0, period) = run
-                                        .edge_and_period(&self.program, at as u64 - rs)?;
-                                    let ce = match prep.chunk_end {
-                                        Some(ce) => ce,
-                                        None => {
-                                            let batch_avail =
-                                                (hi - at).min(batch.num_rows() - loc);
-                                            let step =
-                                                batch_avail.min(COARSE_WORK_BATCH_SIZE);
-                                            let ce = at + step;
-                                            prep.fold_row = Some(at);
-                                            prep.chunk_end = Some(ce);
-                                            ce
-                                        }
-                                    };
-                                    let n = ce - at;
-                                    let k = prep.summary_idx;
-                                    let s = &summaries[c.summary_indices[k]];
-                                    let carry = &mut c.carries[slot * w + k];
-                                    if period == 1 {
-                                        if s.symbol_id()
-                                            .is_none_or(|id| id == edge0.symbol_id)
-                                        {
-                                            let col = batch.column(
-                                                s.input_column().expect("reduction"),
-                                            );
-                                            carry.update(s, col, loc, n, &c.memory)?;
-                                            budget_spent += n.max(1);
-                                        } else {
-                                            budget_spent += 1;
-                                        }
-                                    } else if let Some(sym) = s.symbol_id() {
-                                        let col = batch
-                                            .column(s.input_column().expect("reduction"));
-                                        for o in 0..n {
-                                            let rel = (at + o) as u64 - rs;
-                                            if run
-                                                .edge_and_period(&self.program, rel)?
-                                                .0
-                                                .symbol_id
-                                                == sym
-                                            {
-                                                carry.update(
-                                                    s,
-                                                    col,
-                                                    loc + o,
-                                                    1,
-                                                    &c.memory,
-                                                )?;
-                                            }
-                                        }
-                                        budget_spent += n.max(1);
-                                    } else {
-                                        let col = batch
-                                            .column(s.input_column().expect("reduction"));
-                                        carry.update(s, col, loc, n, &c.memory)?;
-                                        budget_spent += n.max(1);
-                                    }
-                                    prep.summary_idx += 1;
-                                    if prep.summary_idx == w {
-                                        prep.fold_row = Some(ce);
-                                        prep.chunk_end = None;
-                                        prep.summary_idx = 0;
-                                    }
+                                    (Some(run), rs, rs + run.steps().as_u64())
+                                };
+                                if re <= from || rs >= target {
+                                    prep.run_idx += 1;
+                                    budget_spent += 1;
                                     if budget_spent >= COARSE_WORK_BATCH_SIZE {
                                         work(budget_spent)?;
                                         return Ok(false);
                                     }
+                                    continue;
+                                }
+                                let lo = from.max(rs) as usize;
+                                let hi = target.min(re) as usize;
+                                let at = prep.fold_row.unwrap_or(lo);
+                                if at >= hi {
+                                    prep.run_idx += 1;
+                                    prep.fold_row = None;
+                                    prep.chunk_end = None;
+                                    prep.summary_idx = 0;
+                                    continue;
+                                }
+                                let (b, loc) = history.locate(at)?;
+                                let batch = history.batch(b);
+                                let ce = prep.chunk_end.unwrap_or_else(|| {
+                                    let avail = (hi - at).min(batch.num_rows() - loc);
+                                    let ce = at + avail.min(COARSE_WORK_BATCH_SIZE);
+                                    prep.fold_row = Some(at);
+                                    prep.chunk_end = Some(ce);
+                                    ce
+                                });
+                                let n = ce - at;
+                                let k = prep.summary_idx;
+                                let s = &summaries[c.summary_indices[k]];
+                                let (carry, mem) =
+                                    (&mut c.carries[slot * w + k], &c.memory);
+                                let col =
+                                    batch.column(s.input_column().expect("reduction"));
+                                let mut fold =
+                                    |off, len| carry.update(s, col, off, len, mem);
+                                budget_spent += match (s.symbol_id(), run) {
+                                    (Some(sym), Some(run)) => {
+                                        let (e0, period) = run.edge_and_period(
+                                            &self.program,
+                                            at as u64 - rs,
+                                        )?;
+                                        if period == 1 {
+                                            if e0.symbol_id == sym {
+                                                fold(loc, n)?;
+                                                n.max(1)
+                                            } else {
+                                                1
+                                            }
+                                        } else {
+                                            for o in 0..n {
+                                                let rel = (at + o) as u64 - rs;
+                                                let (e, _) = run.edge_and_period(
+                                                    &self.program,
+                                                    rel,
+                                                )?;
+                                                if e.symbol_id == sym {
+                                                    fold(loc + o, 1)?;
+                                                }
+                                            }
+                                            n.max(1)
+                                        }
+                                    }
+                                    (Some(_), None) => 1,
+                                    (None, _) => {
+                                        fold(loc, n)?;
+                                        n.max(1)
+                                    }
+                                };
+                                prep.summary_idx += 1;
+                                if prep.summary_idx == w {
+                                    prep.fold_row = Some(ce);
+                                    prep.chunk_end = None;
+                                    prep.summary_idx = 0;
+                                }
+                                if budget_spent >= COARSE_WORK_BATCH_SIZE {
+                                    work(budget_spent)?;
+                                    return Ok(false);
                                 }
                             }
                             c.folded_through[slot] = target_end;
