@@ -277,11 +277,12 @@ fn is_runtime_placeholder_column(node: &MatchRecognize, name: &str) -> bool {
 ///
 /// First apply DataFusion's type coercion to the retained expression. If the
 /// optimized projection still differs, delegate safe, non-fallible subtrees
-/// (bound columns, lossless widening casts, pure literals, wrapping integer +,-,*,
-/// comparisons, Boolean connectives, `BETWEEN`, `IN` lists, and default-escape
-/// `LIKE`) directly to DataFusion's own [`ExprSimplifier`] so optimizer rewrites
-/// stay in lockstep without simplifying functions, volatile expressions, or
-/// fallible casts.
+/// (bound columns, lossless widening casts over safe subtrees, pure literals,
+/// wrapping integer `+`/`-`/`*`, integer `%` by a nonzero literal, same-width
+/// `Float32`/`Float64` arithmetic, comparisons, Boolean connectives, `BETWEEN`,
+/// `IN` lists, and default-escape `LIKE`) directly to DataFusion's own
+/// [`ExprSimplifier`] so optimizer rewrites stay in lockstep without
+/// simplifying functions, volatile expressions, or fallible casts.
 pub(super) fn same_prepared_expression(
     actual: &Expr,
     expected: &Expr,
@@ -432,17 +433,17 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
     match expr {
         Expr::Column(_) => Ok(true),
         Expr::Cast(cast) => {
-            if !is_default_cast_field(&cast.field) {
+            if !is_default_cast_field(&cast.field)
+                || !is_simplifier_safe_expr(&cast.expr, schema)?
+            {
                 return Ok(false);
             }
-            let Expr::Column(column) = cast.expr.as_ref() else {
-                return Ok(false);
-            };
-            let source_type = schema.qualified_field_from_column(column)?.1.data_type();
-            Ok(source_type == cast.field.data_type()
-                || lossless_integer_widening(source_type, cast.field.data_type())
+            let source_type = cast.expr.get_type(schema)?;
+            let target_type = cast.field.data_type();
+            Ok(source_type == *target_type
+                || lossless_integer_widening(&source_type, target_type)
                 || matches!(
-                    (source_type, cast.field.data_type()),
+                    (&source_type, target_type),
                     (DataType::Float32, DataType::Float64)
                         | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
                         | (DataType::Utf8View, DataType::LargeUtf8)
@@ -496,20 +497,55 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
         Expr::BinaryExpr(binary)
             if matches!(
                 binary.op,
-                Operator::Plus | Operator::Minus | Operator::Multiply
+                Operator::Plus
+                    | Operator::Minus
+                    | Operator::Multiply
+                    | Operator::Divide
+                    | Operator::Modulo
             ) =>
         {
             let (lt, rt) = (
                 binary.left.get_type(schema)?,
                 binary.right.get_type(schema)?,
             );
-            let same_int = (lt.is_integer() && (rt == lt || rt.is_null()))
-                || (rt.is_integer() && lt.is_null());
-            Ok(same_int
+            let same_float =
+                lt == rt && matches!(lt, DataType::Float32 | DataType::Float64);
+            let safe_op = same_float
+                || match binary.op {
+                    Operator::Plus | Operator::Minus | Operator::Multiply => {
+                        (lt.is_integer() && (rt == lt || rt.is_null()))
+                            || (rt.is_integer() && lt.is_null())
+                    }
+                    Operator::Modulo => {
+                        lt.is_integer()
+                            && rt == lt
+                            && matches!(
+                                binary.right.as_ref(),
+                                Expr::Literal(divisor, _)
+                                    if integer_literal_is_nonzero(divisor)
+                            )
+                    }
+                    _ => false,
+                };
+            Ok(safe_op
                 && is_simplifier_safe_expr(&binary.left, schema)?
                 && is_simplifier_safe_expr(&binary.right, schema)?)
         }
         _ => Ok(false),
+    }
+}
+
+fn integer_literal_is_nonzero(value: &ScalarValue) -> bool {
+    match value {
+        ScalarValue::Int8(Some(value)) => *value != 0,
+        ScalarValue::Int16(Some(value)) => *value != 0,
+        ScalarValue::Int32(Some(value)) => *value != 0,
+        ScalarValue::Int64(Some(value)) => *value != 0,
+        ScalarValue::UInt8(Some(value)) => *value != 0,
+        ScalarValue::UInt16(Some(value)) => *value != 0,
+        ScalarValue::UInt32(Some(value)) => *value != 0,
+        ScalarValue::UInt64(Some(value)) => *value != 0,
+        _ => false,
     }
 }
 

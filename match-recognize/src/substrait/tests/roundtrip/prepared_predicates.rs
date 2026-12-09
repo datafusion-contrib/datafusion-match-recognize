@@ -671,7 +671,10 @@ fn prepared_in_list_and_boolean_tests_canonicalize_losslessly() -> Result<()> {
     let fallible = cast(col("wide"), DataType::Int32);
     for (probe, item) in [
         (col("v"), fallible.clone()),
+        (col("wide"), cast(fallible.clone(), DataType::Int64)),
         (col("wide"), lit(1_i64) / col("wide")),
+        (col("wide"), col("wide") % lit(0_i64)),
+        (col("wide"), col("wide") % col("wide")),
     ] {
         let comparison = probe.clone().eq(item.clone());
         assert!(!same_prepared_expression(
@@ -1228,5 +1231,54 @@ async fn can_peel_projection_stops_instead_of_propagating_field_not_found() -> R
         ),
         "{error}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_widened_cast_and_safe_arithmetic_roundtrip() -> Result<()> {
+    use datafusion::arrow::array::{Float64Array, Int16Array, Int32Array};
+
+    let ctx = context_with_input().await?;
+    ctx.register_batch(
+        "arith_input",
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("ts", DataType::Int64, false),
+                Field::new("a", DataType::Int32, true),
+                Field::new("b", DataType::Int32, true),
+                Field::new("s", DataType::Int16, true),
+                Field::new("f", DataType::Float64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![Some(4), None, Some(7)])),
+                Arc::new(Int32Array::from(vec![Some(6), Some(3), Some(3)])),
+                Arc::new(Int16Array::from(vec![Some(10), None, Some(5)])),
+                Arc::new(Float64Array::from(vec![Some(1.5), None, Some(-1.0)])),
+            ],
+        )?,
+    )?;
+    let columns = [("n", DataType::Int64, false)];
+    for (predicate, counts) in [
+        ("(a + b) = 10", &[1_i64, 1][..]),
+        ("CAST(s AS INT) = 10", &[1]),
+        ("(ts % 1) = 0", &[3]),
+        ("(f * 1.0) > 0.0", &[1]),
+        ("(f / 1.0) > 0.0", &[1]),
+    ] {
+        let direct = sql_plan(
+            &ctx,
+            &format!(
+                "SELECT n FROM arith_input MATCH_RECOGNIZE (
+                 ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH
+                 PATTERN (A+) DEFINE A AS {predicate})"
+            ),
+        )
+        .await?;
+        let expected = counts.iter().map(|&n| vec![n.into()]).collect::<Vec<_>>();
+        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
+            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
+        }
+    }
     Ok(())
 }
