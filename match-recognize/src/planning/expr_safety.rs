@@ -1280,7 +1280,7 @@ fn between_is_safe(
 // container children and reject unsupported containers (`ListView`,
 // `LargeListView`, `Union`, `Map` under ordering, and nested
 // `Dictionary`/`RunEndEncoded` fields).
-fn comparison_type_is_safe(data_type: &DataType, ordering: bool) -> bool {
+pub(crate) fn comparison_type_is_safe(data_type: &DataType, ordering: bool) -> bool {
     match data_type {
         DataType::Dictionary(key, value) => {
             key.is_integer() && scalar_ordering_type_is_safe(value)

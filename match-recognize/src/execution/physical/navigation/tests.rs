@@ -464,6 +464,177 @@ fn flatten_projections_allows_unconditional_fallible_and_infallible_casts_or_wra
     Ok(())
 }
 
+#[test]
+fn infallible_physical_expr_rejects_unsafe_comparisons_in_list_and_safe_casts()
+-> Result<()> {
+    use datafusion::arrow::compute::CastOptions;
+    use datafusion::physical_plan::empty::EmptyExec;
+
+    let nested_dict = DataType::Dictionary(
+        Box::new(DataType::Int8),
+        Box::new(DataType::Dictionary(
+            Box::new(DataType::Int8),
+            Box::new(DataType::Utf8),
+        )),
+    );
+    let ree_type = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+        Arc::new(Field::new("values", DataType::Int64, true)),
+    );
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("dict_a", nested_dict.clone(), true),
+        Field::new("dict_b", nested_dict, true),
+        Field::new("ree_a", ree_type.clone(), true),
+        Field::new("ree_b", ree_type, true),
+        Field::new("dec", DataType::Decimal128(10, 0), true),
+        Field::new("i64_col", DataType::Int64, false),
+        Field::new("flag", DataType::Boolean, false),
+    ]));
+    let base: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+    let col_dict_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("dict_a", 0));
+    let col_dict_b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("dict_b", 1));
+    let col_ree_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ree_a", 2));
+    let col_ree_b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ree_b", 3));
+    let col_dec: Arc<dyn PhysicalExpr> = Arc::new(Column::new("dec", 4));
+    let col_i64: Arc<dyn PhysicalExpr> = Arc::new(Column::new("i64_col", 5));
+    let col_flag: Arc<dyn PhysicalExpr> = Arc::new(Column::new("flag", 6));
+
+    let safe_cast_opts = CastOptions {
+        safe: true,
+        ..Default::default()
+    };
+
+    let nested_dict_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_dict_a),
+        Operator::Eq,
+        Arc::clone(&col_dict_b),
+    ));
+    let nested_dict_lt: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_dict_a),
+        Operator::Lt,
+        Arc::clone(&col_dict_b),
+    ));
+    let nested_dict_in_list: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+        col_dict_a,
+        vec![col_dict_b],
+        false,
+        &schema,
+    )?);
+    let ree_in_list: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+        col_ree_a,
+        vec![col_ree_b],
+        false,
+        &schema,
+    )?);
+    let safe_decimal_overflow_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::clone(&col_dec),
+        DataType::Decimal128(10, 5),
+        Some(safe_cast_opts.clone()),
+    ));
+    let safe_unsupported_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::clone(&col_flag),
+        DataType::Date32,
+        Some(safe_cast_opts.clone()),
+    ));
+
+    let short_circuited_and: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new("flag", 1)),
+        Operator::And,
+        Arc::new(IsNotNullExpr::new(Arc::new(Column::new("c", 0)))),
+    ));
+    let check_not_infallible_and_no_flatten =
+        |label: &str, expr: Arc<dyn PhysicalExpr>| -> Result<()> {
+            assert!(
+                !is_infallible_physical_expr(&expr, &schema),
+                "{label} must not be treated as infallible"
+            );
+            let inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+                vec![
+                    ProjectionExpr::new(expr, "c"),
+                    ProjectionExpr::new(Arc::clone(&col_flag), "flag"),
+                ],
+                Arc::clone(&base),
+            )?);
+            // Must not flatten behind a short-circuiting AND.
+            let short_circuit_outer = ProjectionExec::try_new(
+                vec![ProjectionExpr::new(
+                    Arc::clone(&short_circuited_and),
+                    "guarded",
+                )],
+                Arc::clone(&inner),
+            )?;
+            assert!(
+                Arc::ptr_eq(flatten_projections(&short_circuit_outer).0, &inner),
+                "{label} must not flatten behind short-circuiting AND"
+            );
+            // Must not flatten when dropped by the outer projection.
+            let drop_outer = ProjectionExec::try_new(
+                vec![ProjectionExpr::new(
+                    Arc::new(Column::new("flag", 1)),
+                    "flag",
+                )],
+                Arc::clone(&inner),
+            )?;
+            assert!(
+                Arc::ptr_eq(flatten_projections(&drop_outer).0, &inner),
+                "{label} must not flatten when dropped by outer projection"
+            );
+            Ok(())
+        };
+
+    for (label, expr) in [
+        ("nested Dictionary Eq", nested_dict_eq),
+        ("nested Dictionary Lt", nested_dict_lt),
+        ("nested Dictionary InList", nested_dict_in_list),
+        ("RunEndEncoded InList", ree_in_list),
+        (
+            "safe CastExpr decimal scale-increase overflow",
+            safe_decimal_overflow_cast,
+        ),
+        ("safe CastExpr unsupported pair", safe_unsupported_cast),
+    ] {
+        check_not_infallible_and_no_flatten(label, expr)?;
+    }
+
+    // Non-Boolean NotExpr and And/Or operands must not be treated as infallible.
+    let non_bool_not: Arc<dyn PhysicalExpr> =
+        Arc::new(NotExpr::new(Arc::clone(&col_i64)));
+    let non_bool_and: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_i64),
+        Operator::And,
+        Arc::clone(&col_flag),
+    ));
+    let non_bool_or: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&col_flag),
+        Operator::Or,
+        col_i64,
+    ));
+    for (label, expr) in [
+        ("non-Boolean NotExpr", non_bool_not),
+        ("non-Boolean And", non_bool_and),
+        ("non-Boolean Or", non_bool_or),
+    ] {
+        assert!(
+            !is_infallible_physical_expr(&expr, &schema),
+            "{label} must not be treated as infallible"
+        );
+    }
+
+    // Safe widening decimal cast and Boolean NotExpr remain infallible.
+    let safe_widening_decimal_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
+        col_dec,
+        DataType::Decimal128(15, 5),
+        Some(safe_cast_opts),
+    ));
+    let bool_not: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(col_flag));
+    assert!(is_infallible_physical_expr(
+        &safe_widening_decimal_cast,
+        &schema
+    ));
+    assert!(is_infallible_physical_expr(&bool_not, &schema));
+    Ok(())
+}
+
 #[tokio::test]
 async fn infallible_static_navigation_rejects_nested_and_encoded_partition_keys()
 -> Result<()> {

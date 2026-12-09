@@ -55,10 +55,9 @@ pub(in crate::execution::physical) fn is_infallible_physical_expr(
     }
     if let Some(e) = expr.downcast_ref::<CastExpr>() {
         return is_infallible_physical_expr(e.expr(), schema)
-            && (e.cast_options().safe
-                || e.expr().data_type(schema).ok().is_some_and(|src| {
-                    crate::planning::cast_is_safe(&src, e.cast_type())
-                }));
+            && e.expr()
+                .data_type(schema)
+                .is_ok_and(|src| crate::planning::cast_is_safe(&src, e.cast_type()));
     }
     if let Some(e) = expr.downcast_ref::<IsNullExpr>() {
         return is_infallible_physical_expr(e.arg(), schema);
@@ -67,13 +66,20 @@ pub(in crate::execution::physical) fn is_infallible_physical_expr(
         return is_infallible_physical_expr(e.arg(), schema);
     }
     if let Some(e) = expr.downcast_ref::<NotExpr>() {
-        return is_infallible_physical_expr(e.arg(), schema);
+        return matches!(e.arg().data_type(schema), Ok(DataType::Boolean))
+            && is_infallible_physical_expr(e.arg(), schema);
     }
     if let Some(e) = expr.downcast_ref::<InListExpr>() {
-        return is_infallible_physical_expr(e.expr(), schema)
-            && e.list()
-                .iter()
-                .all(|item| is_infallible_physical_expr(item, schema));
+        let Ok(ty) = e.expr().data_type(schema) else {
+            return false;
+        };
+        return !matches!(ty, DataType::RunEndEncoded(_, _))
+            && crate::planning::comparison_type_is_safe(&ty, false)
+            && is_infallible_physical_expr(e.expr(), schema)
+            && e.list().iter().all(|item| {
+                item.data_type(schema).is_ok_and(|item_ty| item_ty == ty)
+                    && is_infallible_physical_expr(item, schema)
+            });
     }
     if let Some(b) = expr.downcast_ref::<BinaryExpr>() {
         if !is_infallible_physical_expr(b.left(), schema)
@@ -81,27 +87,33 @@ pub(in crate::execution::physical) fn is_infallible_physical_expr(
         {
             return false;
         }
+        let (Ok(lt), Ok(rt)) = (b.left().data_type(schema), b.right().data_type(schema))
+        else {
+            return false;
+        };
         return match b.op() {
+            Operator::And | Operator::Or => {
+                lt == DataType::Boolean && rt == DataType::Boolean
+            }
             Operator::Eq
             | Operator::NotEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
             | Operator::Lt
             | Operator::LtEq
             | Operator::Gt
-            | Operator::GtEq
-            | Operator::IsDistinctFrom
-            | Operator::IsNotDistinctFrom
-            | Operator::And
-            | Operator::Or => true,
+            | Operator::GtEq => {
+                let ordering = matches!(
+                    b.op(),
+                    Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+                );
+                lt == rt && crate::planning::comparison_type_is_safe(&lt, ordering)
+            }
             Operator::Plus
             | Operator::Minus
             | Operator::Multiply
             | Operator::Divide
             | Operator::Modulo => {
-                let (Ok(lt), Ok(rt)) =
-                    (b.left().data_type(schema), b.right().data_type(schema))
-                else {
-                    return false;
-                };
                 lt == rt
                     && (matches!(lt, DataType::Float32 | DataType::Float64)
                         || (lt.is_integer()
