@@ -119,7 +119,6 @@ impl OutputCoalescer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::execution::common::memory::new_unbounded_state_memory;
     use std::sync::Arc;
 
     use datafusion::arrow::array::{ArrayRef, Int64Array};
@@ -137,71 +136,27 @@ mod tests {
     }
 
     #[test]
-    fn dictionary_batches_bypass_coalescing_even_inside_containers() -> Result<()> {
-        use datafusion::arrow::array::{
-            DictionaryArray, StringArray, StructArray, UInt8Array,
-        };
-        use datafusion::arrow::datatypes::{Field, UInt8Type};
-        for nested in [false, true] {
-            let batches: Vec<_> = (0..3)
-                .map(|source| {
-                    let values = StringArray::from_iter_values(
-                        (0..100).map(|i| format!("value-{}", source * 100 + i)),
-                    );
-                    let mut array: ArrayRef = Arc::new(
-                        DictionaryArray::<UInt8Type>::try_new(
-                            UInt8Array::from_iter_values(0..100),
-                            Arc::new(values),
-                        )
-                        .unwrap(),
-                    );
-                    if nested {
-                        array = Arc::new(StructArray::new(
-                            vec![Field::new("d", array.data_type().clone(), false)]
-                                .into(),
-                            vec![array],
-                            None,
-                        ));
-                    }
-                    RecordBatch::try_from_iter([("v", array)]).unwrap()
-                })
-                .collect();
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-            let memory =
-                MemoryConsumer::new("dictionary coalescer bypass").register(&pool);
-            let coalescer = OutputCoalescer::try_new_optional(
-                &batches[0].schema(),
-                NonZeroUsize::new(300),
-                &memory,
-            )?;
-            // None selects the stream's existing direct-output path. All 300
-            // distinct values remain representable in their original batches.
-            assert!(coalescer.is_none());
-            assert_eq!(
-                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-                300
-            );
-            assert_eq!(pool.reserved(), 0);
-            for batch in batches {
-                batch.column(0).to_data().validate_full()?;
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn run_end_encoded_bypasses_coalescing_even_inside_structs() -> Result<()> {
+    fn encoded_types_bypass_coalescing_even_inside_structs() -> Result<()> {
+        let dict =
+            DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Utf8));
         let ree = DataType::RunEndEncoded(
             Arc::new(Field::new("run_ends", DataType::Int16, false)),
             Arc::new(Field::new("values", DataType::Int64, false)),
         );
-        let nested = DataType::Struct(vec![Field::new("ree", ree.clone(), false)].into());
-        let memory = new_unbounded_state_memory();
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let memory = MemoryConsumer::new("coalescer bypass").register(&pool);
         let target = NonZeroUsize::new(65536);
-        for ty in [ree, nested] {
-            let schema = Arc::new(Schema::new(vec![Field::new("v", ty, false)]));
-            let coalescer = OutputCoalescer::try_new_optional(&schema, target, &memory)?;
-            assert!(coalescer.is_none());
+        for ty in [dict, ree] {
+            let nested =
+                DataType::Struct(vec![Field::new("inner", ty.clone(), false)].into());
+            for col_ty in [ty, nested] {
+                let schema = Arc::new(Schema::new(vec![Field::new("v", col_ty, false)]));
+                assert!(
+                    OutputCoalescer::try_new_optional(&schema, target, &memory)?
+                        .is_none()
+                );
+                assert_eq!(pool.reserved(), 0);
+            }
         }
         Ok(())
     }

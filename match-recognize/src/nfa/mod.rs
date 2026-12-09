@@ -62,7 +62,7 @@ pub use compilation::{
     AnchorEnvironment, CompactPathShape, CompactPrefixSuffixInfo, CompiledAutomaton,
     MAX_REQUIRED_ANCHORS, PatternCompileLimits, RequiredAnchor,
 };
-pub use pattern_optimizer::{PatternOptimizer, SymbolStatus, display_pattern_or_clone};
+pub use pattern_optimizer::{PatternOptimizer, SymbolStatus};
 pub use types::{AutomatonStateId, CompiledStateRef};
 
 #[cfg(test)]

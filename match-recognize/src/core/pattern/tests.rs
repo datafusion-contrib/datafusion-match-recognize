@@ -177,10 +177,7 @@ fn compact_paths_require_greedy_endpoint_selection() {
         let prefix_suffix = Pattern::Concat(vec![b.clone(), repetition]);
         // Fixed-only forms have no variable middle, so neither has this shape.
         assert_eq!(
-            prefix_suffix
-                .analysis_summary()
-                .fixed_prefix_suffix_structure()
-                .is_some(),
+            prefix_suffix.fixed_prefix_suffix_structure().is_some(),
             prefix_suffix_shape
         );
     }
@@ -224,7 +221,6 @@ fn test_anchor_position_analysis() {
     ]);
     let meta3 = p3.structural_info();
     assert!(meta3.anchored_at_end());
-    assert_eq!(p3.analysis_summary().structural_info(), meta3);
 
     let sym_b = Pattern::Symbol(Symbol::Named("B".to_string()));
     let p4 = Pattern::Alternation(vec![
@@ -481,12 +477,11 @@ fn compact_shape_contracts_keep_complete_segments_and_single_symbol_eligibility(
             None,
         ),
     ] {
-        let summary = pattern.analysis_summary();
         assert_eq!(
-            summary.fixed_prefix_suffix_structure(),
-            expected.as_ref(),
+            pattern.fixed_prefix_suffix_structure(),
+            expected,
             "{pattern}"
         );
-        assert_eq!(summary.compact_single_symbol_name(), single, "{pattern}");
+        assert_eq!(pattern.single_symbol_name(), single, "{pattern}");
     }
 }

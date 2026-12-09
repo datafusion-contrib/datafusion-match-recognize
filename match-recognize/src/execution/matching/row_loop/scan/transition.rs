@@ -40,7 +40,6 @@ use crate::execution::matching::row_loop::predicate_decision::TransitionDecision
 use crate::execution::matching::row_loop::state::AcceptingCandidate;
 use crate::execution::matching::row_loop::state::ActiveContainerGeneration;
 use crate::execution::matching::row_loop::state::ActiveResumeIdentity;
-use crate::execution::matching::row_loop::state::BestMatch;
 use crate::execution::matching::row_loop::state::EpsilonSource;
 use crate::execution::matching::row_loop::state::TransitionLoopState;
 use crate::execution::matching::row_loop::state::WorkGovernor;
@@ -594,12 +593,12 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         )?;
         if let Some(path) = active.path()
             && let Some(current) = self.ctx.outputs.incumbent.as_mut()
-            && current.best_match.path_end == path
+            && current.path_end == path
         {
             // This thread is already the retained incumbent; refresh its
             // accepting state (e.g. when `$` resolves at EOF) while preserving
             // its original row coordinate.
-            current.best_match.state_id = accepting_state;
+            current.state_id = accepting_state;
         } else {
             let (candidate_node_idx, end_row) = if let Some(idx) = active.path() {
                 (idx, self.ctx.scratch.node_arena[idx as usize].step.row)
@@ -615,12 +614,10 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                 )
             };
             *self.ctx.outputs.incumbent = Some(AcceptingCandidate {
-                best_match: BestMatch {
-                    path_end: candidate_node_idx,
-                    state_id: accepting_state,
-                    row: absolute_row,
-                    match_start_row: active.match_start_row(),
-                },
+                path_end: candidate_node_idx,
+                state_id: accepting_state,
+                row: absolute_row,
+                match_start_row: active.match_start_row(),
                 end_row,
             });
         }

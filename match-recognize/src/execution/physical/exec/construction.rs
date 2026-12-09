@@ -40,7 +40,6 @@ use crate::execution::physical::properties::{
 };
 
 use crate::core::{NormalizedPattern, Pattern, SymbolId};
-use crate::nfa::display_pattern_or_clone;
 use crate::planning::logical::{LogicalMatchProgram, MatchRecognize};
 
 /// Display, normalized, and compiled forms of one prepared pattern.
@@ -147,8 +146,12 @@ pub(crate) fn prepare_pattern(
     pattern_input: PatternPreparationInput<'_>,
 ) -> Result<PreparedPattern> {
     let normalized_pattern = normalize_pattern_for_compilation(&pattern_input);
-    let display_pattern =
-        display_pattern_or_clone(&normalized_pattern, pattern_input.pattern);
+    let display_pattern = match &normalized_pattern {
+        NormalizedPattern::Ast(pattern) => pattern.clone(),
+        NormalizedPattern::Never | NormalizedPattern::Epsilon => {
+            pattern_input.pattern.clone()
+        }
+    };
     let compiled_automaton = Arc::new(CompiledAutomaton::compile_with_limits(
         &normalized_pattern,
         pattern_input.symbols,

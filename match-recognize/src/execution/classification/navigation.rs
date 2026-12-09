@@ -330,7 +330,7 @@ pub(crate) struct NavigationInput<'a> {
 
 impl NavigationInput<'_> {
     #[inline]
-    pub(super) fn partition_extent(&self, segment: usize) -> Range<usize> {
+    pub(crate) fn partition_extent(&self, segment: usize) -> Range<usize> {
         let span = &self.ranges[segment];
         let start = if segment == 0 {
             self.first_start

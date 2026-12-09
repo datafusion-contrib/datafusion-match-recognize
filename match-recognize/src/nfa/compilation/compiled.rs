@@ -21,7 +21,7 @@
 //! finished automaton.
 
 use super::cost::{self, PatternCompileLimits};
-use crate::core::{NormalizedPattern, Pattern, PatternAnalysisSummary, Symbol, SymbolId};
+use crate::core::{NormalizedPattern, Pattern, PatternStructuralInfo, Symbol, SymbolId};
 use crate::nfa::compiler::{
     DraftAutomaton, DraftLoopBackEdge, DraftPossessiveDecisionEdge, DraftState,
     DraftSymbolTransition, NfaBuilder,
@@ -272,8 +272,7 @@ impl CompiledAutomaton {
     ) -> Result<Self> {
         let num_symbols = symbol_mappings.id_to_symbol.len();
         cost::validate_pattern_compile_cost(pattern, num_symbols, limits)?;
-        let metadata = pattern.analysis_summary();
-        let structural = metadata.structural_info();
+        let structural = pattern.structural_info();
         let mut required = if structural.min_match_rows() > 0 {
             required::analyze(pattern, &symbol_mappings)
         } else {
@@ -291,7 +290,11 @@ impl CompiledAutomaton {
             has_end_anchor: pattern.has_end_anchor(),
             anchored_at_end: structural.anchored_at_end(),
             has_mandatory_start_anchor_prefix: has_mandatory_start_anchor_prefix(pattern),
-            compact_path_shape: analyze_compact_path_shape(&symbol_mappings, &metadata),
+            compact_path_shape: analyze_compact_path_shape(
+                &symbol_mappings,
+                pattern,
+                structural,
+            ),
         };
         let sealed = seal_draft_graph(
             NfaBuilder::build(pattern, limits)?,
@@ -1467,9 +1470,9 @@ fn analyze_nfa_graph(
 
 fn analyze_compact_path_shape(
     symbol_mappings: &SymbolMappings,
-    pattern_metadata: &PatternAnalysisSummary,
+    pattern: &Pattern,
+    structural_info: PatternStructuralInfo,
 ) -> Option<CompactPathShape> {
-    let structural_info = pattern_metadata.structural_info();
     if structural_info.has_anchors()
         || structural_info.has_exclusions()
         || structural_info.can_match_empty()
@@ -1477,14 +1480,14 @@ fn analyze_compact_path_shape(
         return None;
     }
 
-    if let Some(symbol) = pattern_metadata
-        .compact_single_symbol_name()
+    if let Some(symbol) = pattern
+        .single_symbol_name()
         .and_then(|name| resolve_symbol_id(name, symbol_mappings))
     {
         return Some(CompactPathShape::Single(symbol));
     }
 
-    let info = pattern_metadata.fixed_prefix_suffix_structure()?;
+    let info = pattern.fixed_prefix_suffix_structure()?;
     let resolve_segments = |segments: &[(String, usize)]| {
         let mut resolved = Vec::new();
         for (name, count) in segments {

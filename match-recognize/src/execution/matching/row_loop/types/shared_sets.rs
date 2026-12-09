@@ -14,7 +14,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use crate::core::{
-    AggregateId, AggregateValue, AggregationPositions, LabeledAggregationPositions,
+    AggregateId, AggregateValue, PositionHistory, PositionHistoryEntry,
     PositionHistoryError, PositionOffset,
 };
 use datafusion::arrow::array::ArrayRef;
@@ -302,8 +302,8 @@ const HISTORY_FINGERPRINT_HASHER: RandomState = RandomState::with_seed(0);
 /// The digest is only a filter for a later exact comparison. It folds each
 /// entry with its predecessor digest and logical position.
 #[derive(Debug, Clone)]
-struct TrackedHistory<H> {
-    history: H,
+struct TrackedHistory<E: PositionHistoryEntry> {
+    history: PositionHistory<E>,
     digest: u64,
 }
 
@@ -333,104 +333,25 @@ fn slot_digest(slot: usize, history_digest: u64) -> u64 {
 }
 
 #[inline]
-fn tracking_set_digest<H>(histories: &[Arc<TrackedHistory<H>>]) -> u64 {
+fn tracking_set_digest<E: PositionHistoryEntry>(
+    histories: &[Arc<TrackedHistory<E>>],
+) -> u64 {
     histories.iter().enumerate().fold(
         HISTORY_FINGERPRINT_HASHER.hash_one(histories.len()),
         |digest, (slot, history)| digest ^ slot_digest(slot, history.digest),
     )
 }
 
-/// Position histories use the same copy-on-write storage for bare rows and for
-/// rows paired with the classifier assigned to them.
-pub trait AggregateHistory: Clone {
-    type Entry: Copy + Hash;
-    const KIND: &'static str;
-
-    fn entries(&self) -> &[Self::Entry];
-    fn check_position(
-        &self,
-        position: PositionOffset,
-    ) -> Result<(), PositionHistoryError>;
-    fn push_entry(&mut self, entry: Self::Entry) -> Result<(), PositionHistoryError>;
-    fn try_equals(
-        &self,
-        other: &Self,
-        completed: &mut impl FnMut(usize) -> Result<()>,
-    ) -> Result<bool>;
-}
-
-impl AggregateHistory for AggregationPositions {
-    type Entry = PositionOffset;
-    const KIND: &'static str = "unlabeled";
-
-    fn entries(&self) -> &[Self::Entry] {
-        self.as_slice()
-    }
-
-    fn check_position(
-        &self,
-        position: PositionOffset,
-    ) -> Result<(), PositionHistoryError> {
-        self.validate_append(position)
-    }
-
-    fn push_entry(
-        &mut self,
-        position: PositionOffset,
-    ) -> Result<(), PositionHistoryError> {
-        self.try_push(position)
-    }
-
-    fn try_equals(
-        &self,
-        other: &Self,
-        completed: &mut impl FnMut(usize) -> Result<()>,
-    ) -> Result<bool> {
-        self.try_positions_eq(other, completed)
-    }
-}
-
-impl AggregateHistory for LabeledAggregationPositions {
-    type Entry = (PositionOffset, u16);
-    const KIND: &'static str = "labeled";
-
-    fn entries(&self) -> &[Self::Entry] {
-        self.as_slice()
-    }
-
-    fn check_position(
-        &self,
-        position: PositionOffset,
-    ) -> Result<(), PositionHistoryError> {
-        self.validate_append(position)
-    }
-
-    fn push_entry(
-        &mut self,
-        (position, label): Self::Entry,
-    ) -> Result<(), PositionHistoryError> {
-        self.try_push(position, label)
-    }
-
-    fn try_equals(
-        &self,
-        other: &Self,
-        completed: &mut impl FnMut(usize) -> Result<()>,
-    ) -> Result<bool> {
-        self.try_labeled_positions_eq(other, completed)
-    }
-}
-
 /// The outer table shares one history per aggregate. Updating one slot only
 /// detaches that history's payload and updates its contribution to the digest.
 #[derive(Debug, Clone)]
-pub struct HistoryTable<H>(Arc<[Arc<TrackedHistory<H>>]>, u64);
+pub struct HistoryTable<E: PositionHistoryEntry>(Arc<[Arc<TrackedHistory<E>>]>, u64);
 
 /// Rows included by each aggregate, used to detect equivalent NFA threads.
-pub type PositionTrackingSet = HistoryTable<AggregationPositions>;
+pub type PositionTrackingSet = HistoryTable<PositionOffset>;
 
 /// Included rows and their symbol assignments for classifier-dependent aggregates.
-pub type LabeledPositionTrackingSet = HistoryTable<LabeledAggregationPositions>;
+pub type LabeledPositionTrackingSet = HistoryTable<(PositionOffset, u16)>;
 
 fn history_slot_error(
     kind: &str,
@@ -452,15 +373,15 @@ fn history_append_error(
     ))
 }
 
-impl<H: AggregateHistory> HistoryTable<H> {
+impl<E: PositionHistoryEntry> HistoryTable<E> {
     /// Create a new position tracking set from a boxed slice.
-    pub fn new(data: Box<[H]>) -> Self {
+    pub fn new(data: Box<[PositionHistory<E>]>) -> Self {
         let histories = data
             .into_vec()
             .into_iter()
             .map(|history| {
                 Arc::new(TrackedHistory {
-                    digest: history_digest(history.entries()),
+                    digest: history_digest(history.as_slice()),
                     history,
                 })
             })
@@ -479,32 +400,27 @@ impl<H: AggregateHistory> HistoryTable<H> {
         let history = self
             .0
             .get(aggregate_id.index())
-            .ok_or_else(|| history_slot_error(H::KIND, aggregate_id, self.0.len()))?;
+            .ok_or_else(|| history_slot_error(E::KIND, aggregate_id, self.0.len()))?;
         history
             .history
-            .check_position(position)
-            .map_err(|error| history_append_error(H::KIND, aggregate_id, error))
+            .validate_append(position)
+            .map_err(|error| history_append_error(E::KIND, aggregate_id, error))
     }
 
-    /// Append one aggregate position using outer copy-on-write storage.
+    /// Append one aggregate entry using outer copy-on-write storage.
     #[inline]
-    fn append_entry(
-        &mut self,
-        aggregate_id: AggregateId,
-        position: PositionOffset,
-        entry: H::Entry,
-    ) -> Result<()> {
-        self.validate_append(aggregate_id, position)?;
+    fn append_entry(&mut self, aggregate_id: AggregateId, entry: E) -> Result<()> {
+        self.validate_append(aggregate_id, entry.position())?;
         let (history_table, set_digest) = (&mut self.0, &mut self.1);
         let histories = Arc::make_mut(history_table);
         let history = &mut histories[aggregate_id.index()];
         let history = Arc::make_mut(history);
         let old_slot_digest = slot_digest(aggregate_id.index(), history.digest);
-        let previous_len = history.history.entries().len();
+        let previous_len = history.history.as_slice().len();
         history
             .history
-            .push_entry(entry)
-            .map_err(|error| history_append_error(H::KIND, aggregate_id, error))?;
+            .try_push_entry(entry)
+            .map_err(|error| history_append_error(E::KIND, aggregate_id, error))?;
         history.digest = next_history_digest(history.digest, previous_len, entry);
         *set_digest ^=
             old_slot_digest ^ slot_digest(aggregate_id.index(), history.digest);
@@ -513,7 +429,7 @@ impl<H: AggregateHistory> HistoryTable<H> {
 
     /// Iterate over the positions.
     #[inline]
-    pub fn iter(&self) -> impl ExactSizeIterator<Item = &H> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &PositionHistory<E>> {
         self.0.iter().map(|history| &history.history)
     }
 
@@ -524,8 +440,8 @@ impl<H: AggregateHistory> HistoryTable<H> {
     }
 }
 
-impl<H> std::ops::Index<usize> for HistoryTable<H> {
-    type Output = H;
+impl<E: PositionHistoryEntry> std::ops::Index<usize> for HistoryTable<E> {
+    type Output = PositionHistory<E>;
     fn index(&self, idx: usize) -> &Self::Output {
         &self.0[idx].history
     }
@@ -538,7 +454,7 @@ impl PositionTrackingSet {
         aggregate_id: AggregateId,
         position: PositionOffset,
     ) -> Result<()> {
-        self.append_entry(aggregate_id, position, position)
+        self.append_entry(aggregate_id, position)
     }
 }
 
@@ -550,7 +466,7 @@ impl LabeledPositionTrackingSet {
         position: PositionOffset,
         symbol_id: u16,
     ) -> Result<()> {
-        self.append_entry(aggregate_id, position, (position, symbol_id))
+        self.append_entry(aggregate_id, (position, symbol_id))
     }
 }
 
@@ -1326,7 +1242,7 @@ mod tests {
         let first = offset(1);
         let second = offset(2);
         let third = offset(3);
-        let history = AggregationPositions::try_from_positions([first, second]).unwrap();
+        let history = AggregationPositions::try_from_entries([first, second]).unwrap();
         let mut tracking = PositionTrackingSet::new(vec![history].into_boxed_slice());
         let shared = tracking.clone();
         let before = tracking[0].clone();
@@ -1344,10 +1260,8 @@ mod tests {
         assert_eq!(shared.fingerprint(), before_fingerprint);
 
         let independently_constructed = PositionTrackingSet::new(
-            vec![
-                AggregationPositions::try_from_positions([first, second, third]).unwrap(),
-            ]
-            .into_boxed_slice(),
+            vec![AggregationPositions::try_from_entries([first, second, third]).unwrap()]
+                .into_boxed_slice(),
         );
         assert_eq!(tracking[0], independently_constructed[0]);
         assert_eq!(
@@ -1361,11 +1275,9 @@ mod tests {
         let first = offset(1);
         let second = offset(2);
         let third = offset(3);
-        let history = LabeledAggregationPositions::try_from_labeled_positions([
-            (first, 1),
-            (second, 2),
-        ])
-        .unwrap();
+        let history =
+            LabeledAggregationPositions::try_from_entries([(first, 1), (second, 2)])
+                .unwrap();
         let mut tracking =
             LabeledPositionTrackingSet::new(vec![history].into_boxed_slice());
         let shared = tracking.clone();
@@ -1383,7 +1295,7 @@ mod tests {
 
         let independently_constructed = LabeledPositionTrackingSet::new(
             vec![
-                LabeledAggregationPositions::try_from_labeled_positions([
+                LabeledAggregationPositions::try_from_entries([
                     (first, 1),
                     (second, 2),
                     (third, 3),
@@ -1403,7 +1315,7 @@ mod tests {
     fn sparse_shared_updates_detach_only_the_middle_aggregate_payload() {
         let histories = (0..3)
             .map(|_| {
-                AggregationPositions::try_from_positions([offset(0), offset(1)]).unwrap()
+                AggregationPositions::try_from_entries([offset(0), offset(1)]).unwrap()
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
@@ -1422,7 +1334,7 @@ mod tests {
         }
         let histories = (0..3)
             .map(|_| {
-                LabeledAggregationPositions::try_from_labeled_positions([
+                LabeledAggregationPositions::try_from_entries([
                     (offset(0), 1),
                     (offset(1), 1),
                 ])

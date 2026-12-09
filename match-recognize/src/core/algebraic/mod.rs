@@ -23,6 +23,7 @@ mod positions;
 mod values;
 
 pub use positions::{
-    AggregationPositions, LabeledAggregationPositions, PositionHistoryError,
+    AggregationPositions, LabeledAggregationPositions, PositionHistory,
+    PositionHistoryEntry, PositionHistoryError,
 };
 pub use values::AggregateValue;

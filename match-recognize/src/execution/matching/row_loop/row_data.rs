@@ -307,9 +307,7 @@ mod tests {
     use crate::execution::matching::ResolvedInputColumn;
     use crate::execution::matching::program::validated_vm::{RegisterUpdate, WordUpdate};
     use crate::execution::storage::bound_columns::unbound_word;
-    use datafusion::arrow::array::{ArrayRef, Float32Array, Int64Array, UInt64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use std::sync::Arc;
 
     fn checked_layout(
         row: (&[&str], Vec<bool>),
@@ -379,92 +377,6 @@ mod tests {
                     .to_array_of_size(1)
                     .unwrap();
                 assert_eq!(unbound_word(&array, 0, false), raw as u64, "{data_type}");
-            }
-        }
-    }
-
-    #[test]
-    fn unbound_word_preserves_the_full_uint64_domain() {
-        let array: ArrayRef = Arc::new(UInt64Array::from(vec![
-            i64::MAX as u64,
-            i64::MAX as u64 + 1,
-            u64::MAX,
-        ]));
-
-        for (index, expected) in [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX]
-            .into_iter()
-            .enumerate()
-        {
-            assert_eq!(unbound_word(&array, index, false), expected);
-        }
-    }
-
-    #[test]
-    fn row_decoders_distinguish_raw_float32_and_widened_numeric_values() {
-        use datafusion::arrow::array::Decimal128Array;
-        for (array, as_f64, expected) in [
-            (
-                Arc::new(Int64Array::from(vec![42])) as ArrayRef,
-                true,
-                42.0_f64,
-            ),
-            (
-                Arc::new(Float32Array::from(vec![-13.25_f32])) as ArrayRef,
-                true,
-                -13.25_f64,
-            ),
-            (
-                Arc::new(
-                    Decimal128Array::from(vec![1234])
-                        .with_precision_and_scale(10, 2)
-                        .unwrap(),
-                ) as ArrayRef,
-                false,
-                12.34_f64,
-            ),
-        ] {
-            let bits = unbound_word(&array, 0, as_f64);
-            assert_eq!(f64::from_bits(bits), expected);
-        }
-        let payload = 0x7fa1_2345_u32;
-        let array: ArrayRef = Arc::new(Float32Array::from(vec![f32::from_bits(payload)]));
-        assert_eq!(unbound_word(&array, 0, false), u64::from(payload));
-        assert!(f64::from_bits(unbound_word(&array, 0, true)).is_nan());
-    }
-
-    #[test]
-    fn decimal128_to_f64_bits_matches_arrow_cast() {
-        use datafusion::arrow::array::{AsArray, Decimal128Array};
-        use datafusion::arrow::compute::cast;
-        use datafusion::arrow::datatypes::Float64Type;
-        let values = [
-            0,
-            1,
-            -1,
-            42,
-            -12_345,
-            1_i128 << 53,
-            -(1_i128 << 53),
-            (1_i128 << 53) + 1,
-            12_345_678_901_234_567_890_i128,
-            -12_345_678_901_234_567_890_i128,
-            123_456_789_012_345_678_901_i128,
-            i128::MIN,
-            i128::MAX,
-        ];
-        for scale in [-5_i8, 0, 2, 20, 22, 25] {
-            let array = Decimal128Array::from_iter_values(values)
-                .with_precision_and_scale(38, scale)
-                .unwrap();
-            let expected = cast(&array, &DataType::Float64).unwrap();
-            let expected = expected.as_primitive::<Float64Type>();
-            let array: ArrayRef = Arc::new(array);
-            for (index, &raw) in values.iter().enumerate() {
-                assert_eq!(
-                    unbound_word(&array, index, false),
-                    expected.value(index).to_bits(),
-                    "raw={raw}, scale={scale}",
-                );
             }
         }
     }

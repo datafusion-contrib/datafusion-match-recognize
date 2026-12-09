@@ -179,10 +179,10 @@ fn candidate_signature(
 ) {
     let incumbent = ctx.scan_state.incumbent.map(|candidate| {
         (
-            candidate.best_match.path_end,
-            candidate.best_match.state_id,
-            candidate.best_match.row,
-            candidate.best_match.match_start_row,
+            candidate.path_end,
+            candidate.state_id,
+            candidate.row,
+            candidate.match_start_row,
             candidate.end_row,
         )
     });
@@ -334,7 +334,11 @@ fn active_accumulator_values(
     assert_eq!(buffers.active.len(), 1);
     let state = &mut buffers.active[0];
     let position_histories = state.position_tracking().unwrap();
-    assert!(position_histories.iter().all(|history| history.is_empty()));
+    assert!(
+        position_histories
+            .iter()
+            .all(|history| history.as_slice().is_empty())
+    );
     assert!(state.labeled_position_tracking().is_none());
     let mut accumulators = state
         .take_accumulators()

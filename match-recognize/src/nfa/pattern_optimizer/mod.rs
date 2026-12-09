@@ -39,4 +39,4 @@ mod tests_simplifications;
 mod tests_symbol_runs;
 
 pub use optimizer::PatternOptimizer;
-pub use types::{SymbolStatus, display_pattern_or_clone};
+pub use types::SymbolStatus;

@@ -184,7 +184,6 @@ pub(super) async fn prepare(
     try_reserve_accounted(&mut views, &memory, offsets.columns.len(), "offset views")?;
     let mut result = BatchCollection::empty(working_schema.clone());
     let mut batch_start = 0;
-    let partition_extent = first..last;
     let source_schema = collection.schema().clone();
     // Fixed-width/boolean defaulted offsets fill interior partition boundaries
     // in place via `zip` so thousands of short partitions still share one view.
@@ -199,18 +198,18 @@ pub(super) async fn prepare(
                         && &d.data_type() == source_schema.field(n.column).data_type())
             })
     });
+    let nav = NavigationInput {
+        origin,
+        ranges: &head.ranges,
+        first_start: first,
+        last_end: last,
+    };
     for batch in collection.into_batches() {
         let len = batch.num_rows();
         let range = batch_start..batch_start + len;
         let classified = if let Some(classifier) = &classifier {
-            let context = NavigationInput {
-                origin,
-                ranges: &head.ranges,
-                first_start: first,
-                last_end: last,
-            };
             classifier
-                .prepare(&batch, input, &memory, Some((batch_start, context)))
+                .prepare(&batch, input, &memory, Some((batch_start, nav)))
                 .await?
         } else {
             Vec::new()
@@ -240,26 +239,15 @@ pub(super) async fn prepare(
             // validity or fill fixed-width defaults; thousands of short
             // partitions still share one view.
             let mut run = max_len;
-            let local_extent = if split_on_partition && head.ranges.len() > 1 {
+            let local_extent = if split_on_partition && nav.ranges.len() > 1 {
                 // Non-primitive defaulted offsets split at a key boundary so a
                 // valid NULL stays a slice of the source and only missing
                 // targets are filled.
-                let index = head.ranges.partition_point(|r| r.end <= at);
-                let group = &head.ranges[index];
-                run = run.min(group.end - at);
-                let lower = if index == 0 {
-                    first
-                } else {
-                    origin + group.start
-                };
-                let upper = if index + 1 == head.ranges.len() {
-                    last
-                } else {
-                    origin + group.end
-                };
-                lower..upper
+                let index = nav.ranges.partition_point(|r| r.end <= at);
+                run = run.min(nav.ranges[index].end - at);
+                nav.partition_extent(index)
             } else {
-                partition_extent.clone()
+                first..last
             };
             for (slot, neighbor) in offsets.columns.iter().filter(|_| !skip_offsets) {
                 let (array, available) = offset_span(
@@ -286,9 +274,7 @@ pub(super) async fn prepare(
                             neighbor.shift,
                             neighbor.default.as_deref(),
                             at..at + run,
-                            head,
-                            origin,
-                            &partition_extent,
+                            nav,
                             &memory,
                         )
                         .await?
@@ -389,26 +375,20 @@ fn fill_missing(
     Ok(filled)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the selected head and its two absolute edge bounds delimit partition-safe offset reads"
-)]
 async fn apply_partition_validity(
     input: &mut PhysicalInput,
     array: ArrayRef,
     shift: i64,
     default: Option<&ScalarValue>,
     rows: Range<usize>,
-    head: &HeadPartitions,
-    origin: usize,
-    extent: &Range<usize>,
+    nav: NavigationInput<'_>,
     memory: &MemoryReservation,
 ) -> Result<ArrayRef> {
-    if head.ranges.len() <= 1 || shift == 0 || array.data_type() == &DataType::Null {
+    if nav.ranges.len() <= 1 || shift == 0 || array.data_type() == &DataType::Null {
         return Ok(array);
     }
     let distance = shift.unsigned_abs() as usize;
-    let mut index = head.ranges.partition_point(|r| r.end <= rows.start);
+    let mut index = nav.ranges.partition_point(|r| r.end <= rows.start);
     let mut at = rows.start;
     let mut missing = None;
 
@@ -418,24 +398,14 @@ async fn apply_partition_validity(
                 return Ok(Some(()));
             }
             for _ in 0..COARSE_WORK_BATCH_SIZE {
-                let span = &head.ranges[index];
-                let stop = rows.end.min(span.end);
-                let begin = origin + at;
-                let end = origin + stop;
-                let lower = if index == 0 {
-                    extent.start
-                } else {
-                    origin + span.start
-                };
-                let upper = if index + 1 == head.ranges.len() {
-                    extent.end
-                } else {
-                    origin + span.end
-                };
+                let stop = rows.end.min(nav.ranges[index].end);
+                let begin = nav.origin + at;
+                let end = nav.origin + stop;
+                let partition = nav.partition_extent(index);
                 let valid = if shift < 0 {
-                    begin.max(lower.saturating_add(distance)).min(end)..end
+                    begin.max(partition.start.saturating_add(distance)).min(end)..end
                 } else {
-                    begin..end.min(upper.saturating_sub(distance)).max(begin)
+                    begin..end.min(partition.end.saturating_sub(distance)).max(begin)
                 };
                 let before = valid.start - begin;
                 let after = end - valid.end;

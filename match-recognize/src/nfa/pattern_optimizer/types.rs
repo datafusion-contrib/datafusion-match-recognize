@@ -15,8 +15,6 @@
 
 //! Symbol evidence and internal helpers used during pattern normalization.
 
-use crate::core::{NormalizedPattern, Pattern};
-
 /// Known truth of a symbol over the input considered for optimization.
 ///
 /// Callers may establish facts from predicates, statistics, or complete input data.
@@ -29,20 +27,6 @@ pub enum SymbolStatus {
     True,
     /// Neither uniform result is known; also covers mixed results.
     Unknown,
-}
-
-/// Return the AST to display for this normalized outcome.
-///
-/// `Never` and `Epsilon` keep the caller-provided fallback pattern, while
-/// `Ast` returns the optimized pattern directly.
-pub fn display_pattern_or_clone(
-    normalized: &NormalizedPattern,
-    fallback: &Pattern,
-) -> Pattern {
-    match normalized {
-        NormalizedPattern::Ast(pattern) => pattern.clone(),
-        NormalizedPattern::Never | NormalizedPattern::Epsilon => fallback.clone(),
-    }
 }
 
 /// Whether a concatenation prefix must have consumed at least one row.

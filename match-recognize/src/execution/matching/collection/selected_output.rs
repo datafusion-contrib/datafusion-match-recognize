@@ -197,7 +197,7 @@ impl MatchAwareCandidates<'_, '_> {
             ScanWinner::Lane(candidate) => (candidate, true),
             ScanWinner::Nfa(candidate) => (candidate, false),
         };
-        let state_id = candidate.best_match.state_id;
+        let state_id = candidate.state_id;
         if self
             .variant()
             .automaton()
@@ -210,7 +210,6 @@ impl MatchAwareCandidates<'_, '_> {
                 self.variant().automaton().nfa().state_count()
             );
         }
-        let bm = candidate.best_match;
         let steps = if lane {
             let lane = self.scan_ctx.lane_scan.as_ref().ok_or_else(|| {
                 datafusion::common::internal_datafusion_err!("selected Lane disappeared")
@@ -235,7 +234,7 @@ impl MatchAwareCandidates<'_, '_> {
                     .can_skip_atomically(self.matcher.program.after_match_skip())?
             {
                 return self.prepare_compact_selected_output(
-                    bm.match_start_row,
+                    candidate.match_start_row,
                     candidate.end_row,
                     replay_free,
                     zero_history,
@@ -247,20 +246,23 @@ impl MatchAwareCandidates<'_, '_> {
                 )
             })?;
             SelectedSteps::lane(steps)?
-        } else if is_compact_path_node(bm.path_end) {
+        } else if is_compact_path_node(candidate.path_end) {
             SelectedSteps::compact(
                 self.variant().path_representation(),
-                bm.match_start_row,
+                candidate.match_start_row,
                 candidate.end_row,
             )?
         } else {
-            SelectedSteps::arena(&self.scan_ctx.thread_store.node_arena, bm.path_end)?
+            SelectedSteps::arena(
+                &self.scan_ctx.thread_store.node_arena,
+                candidate.path_end,
+            )?
         };
         self.prepare_selected_output(SelectedPathFill::new(
             steps,
-            bm.match_start_row,
+            candidate.match_start_row,
             candidate.end_row,
-            bm.row,
+            candidate.row,
         ))
     }
 

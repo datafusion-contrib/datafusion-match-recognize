@@ -18,6 +18,7 @@
 use super::super::statistical_state::VarianceState;
 use super::*;
 use crate::core::AbsoluteRow;
+use crate::core::vm::{i128_from_words, i128_to_words};
 use crate::execution::common::progress::CoarseWorkCounter;
 use crate::execution::matching::program::validated_vm::{
     BoundRegisterWriter, DecimalUpdate, ExecutableAccumulationProgram, RegisterUpdate,
@@ -123,24 +124,19 @@ fn apply_decimal(
     slot: RegisterId,
     (low, high): (u64, u64),
 ) {
-    let ordering = match kernel {
-        DecimalUpdate::Add => {
-            wrapping_add_i128_to_registers(&mut registers[slot.index()..], low, high);
-            return;
-        }
-        DecimalUpdate::Min => Ordering::Less,
-        DecimalUpdate::Max => Ordering::Greater,
-    };
-    if compare_i128(
-        low,
-        high,
+    let current = i128_from_words(
         read_register(registers, slot, 0),
-        read_register(registers, slot, 1) as i64,
-    ) == ordering
-    {
-        write_register(registers, slot, 0, low);
-        write_register(registers, slot, 1, high);
-    }
+        read_register(registers, slot, 1),
+    );
+    let value = i128_from_words(low, high);
+    let updated = match kernel {
+        DecimalUpdate::Add => current.wrapping_add(value),
+        DecimalUpdate::Min => current.min(value),
+        DecimalUpdate::Max => current.max(value),
+    };
+    let (low, high) = i128_to_words(updated);
+    write_register(registers, slot, 0, low);
+    write_register(registers, slot, 1, high);
 }
 
 #[inline]
@@ -335,12 +331,7 @@ pub(in crate::execution::matching::row_loop) fn apply_direct_updates<
                 } else {
                     row.decimal(column)?
                 };
-                apply_decimal(
-                    kernel,
-                    reg_slice,
-                    writer.slot,
-                    (raw as u64, (raw >> 64) as u64),
-                );
+                apply_decimal(kernel, reg_slice, writer.slot, i128_to_words(raw));
             }
             RegisterUpdate::RetainedRow(..) => return None,
         }
@@ -409,8 +400,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        RegisterId, WordUpdate, apply_variance_update, apply_word,
-        select_float32_min_max_bits, select_float64_min_max_bits,
+        DecimalUpdate, RegisterId, WordUpdate, apply_decimal, apply_variance_update,
+        apply_word, i128_from_words, i128_to_words, select_float32_min_max_bits,
+        select_float64_min_max_bits,
     };
 
     fn assert_f64_register(actual: u64, expected: f64) {
@@ -482,11 +474,37 @@ mod tests {
     }
 
     #[test]
+    fn decimal_updates_wrap_addition_and_compare_signed_128_bit_values() {
+        let slot = RegisterId::try_bind(0, 2, 2, "decimal destination").unwrap();
+        for (kernel, current, value, expected) in [
+            (DecimalUpdate::Add, i128::MAX, 1, i128::MIN),
+            (DecimalUpdate::Add, i128::MIN, -1, i128::MAX),
+            (DecimalUpdate::Min, 1_i128 << 64, -1, -1),
+            (
+                DecimalUpdate::Min,
+                -(1_i128 << 64),
+                -(1_i128 << 64) + 1,
+                -(1_i128 << 64),
+            ),
+            (DecimalUpdate::Max, -1, 1_i128 << 64, 1_i128 << 64),
+            (
+                DecimalUpdate::Max,
+                i128::from(u64::MAX) - 1,
+                i128::from(u64::MAX),
+                i128::from(u64::MAX),
+            ),
+        ] {
+            let (cur_low, cur_high) = i128_to_words(current);
+            let mut registers = [cur_low, cur_high];
+            apply_decimal(kernel, &mut registers, slot, i128_to_words(value));
+            assert_eq!(i128_from_words(registers[0], registers[1]), expected);
+        }
+    }
+
+    #[test]
     fn bound_writers_skip_both_value_and_tracker_on_null_inputs()
     -> datafusion::common::Result<()> {
-        use super::{
-            BoundRegisterWriter, DecimalUpdate, RegisterUpdate, apply_direct_updates,
-        };
+        use super::{BoundRegisterWriter, RegisterUpdate, apply_direct_updates};
         use crate::execution::common::memory::new_unbounded_state_memory;
         use crate::execution::storage::collection::BatchCollection;
         use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int64Array};

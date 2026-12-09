@@ -23,12 +23,10 @@
 
 use super::aggregate_engine::AggregateEngine;
 use super::types::ActiveThread;
-use crate::core::vm::{compare_i128, wrapping_add_i128_to_registers};
 use crate::execution::common::progress::CoarseWorkCounter;
 use crate::execution::matching::program::validated_vm::RegisterId;
 use crate::execution::matching::{ExecutableUserSymbolProgram, PatternMatcher};
 use datafusion::common::Result;
-use std::cmp::Ordering;
 
 mod accumulation;
 mod navigation;
@@ -808,10 +806,10 @@ mod tests {
             ctx.scan_state.resume.name(),
             ctx.scan_state.incumbent.map(|candidate| {
                 (
-                    candidate.best_match.path_end,
-                    candidate.best_match.state_id,
-                    candidate.best_match.row,
-                    candidate.best_match.match_start_row,
+                    candidate.path_end,
+                    candidate.state_id,
+                    candidate.row,
+                    candidate.match_start_row,
                     candidate.end_row,
                 )
             }),
@@ -1143,7 +1141,7 @@ mod tests {
             .incumbent
             .expect("updated values must accept A");
         assert_eq!(
-            (winner.best_match.match_start_row, winner.best_match.row),
+            (winner.match_start_row, winner.row),
             (AbsoluteRow::ZERO, AbsoluteRow::new(1))
         );
         assert_eq!(context.scan_state.current_row, 1);
@@ -1326,7 +1324,7 @@ mod tests {
                 .incumbent
                 .expect("row one must accept, row two must reject without reading AVG");
             assert_eq!(
-                (winner.best_match.match_start_row, winner.best_match.row),
+                (winner.match_start_row, winner.row),
                 (AbsoluteRow::ZERO, AbsoluteRow::new(1))
             );
         }

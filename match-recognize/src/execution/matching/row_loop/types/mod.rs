@@ -43,9 +43,9 @@ pub use shared_sets::{
 
 /// Fallible position-tracking comparison with completed-work accounting.
 #[inline]
-fn try_compare_position_tracking<H: shared_sets::AggregateHistory>(
-    a: Option<&shared_sets::HistoryTable<H>>,
-    b: Option<&shared_sets::HistoryTable<H>>,
+fn try_compare_position_tracking<E: crate::core::PositionHistoryEntry>(
+    a: Option<&shared_sets::HistoryTable<E>>,
+    b: Option<&shared_sets::HistoryTable<E>>,
     completed: &mut impl FnMut(usize) -> Result<()>,
 ) -> Result<bool> {
     match (a, b) {
@@ -59,7 +59,7 @@ fn try_compare_position_tracking<H: shared_sets::AggregateHistory>(
                 return Ok(true);
             }
             for (left, right) in pa.iter().zip(pb.iter()) {
-                if !left.try_equals(right, completed)? {
+                if !left.try_eq(right, completed)? {
                     return Ok(false);
                 }
             }

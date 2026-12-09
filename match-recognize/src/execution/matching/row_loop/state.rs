@@ -34,8 +34,8 @@ pub(crate) use contexts::{
     try_advance_generation,
 };
 pub(crate) use progress::{
-    AcceptingCandidate, ActiveContainerGeneration, ActiveResumeIdentity, BestMatch,
-    EpsilonSource, ResumeFrame, ScanState, TransitionLoopState, WorkGovernor,
+    AcceptingCandidate, ActiveContainerGeneration, ActiveResumeIdentity, EpsilonSource,
+    ResumeFrame, ScanState, TransitionLoopState, WorkGovernor,
 };
 pub(crate) use scan_context::{
     CollectionIdentity, CollectionWindow, PendingCollectionSetup, ScanContext,

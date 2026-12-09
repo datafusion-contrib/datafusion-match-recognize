@@ -20,7 +20,7 @@ use crate::nfa::{AnchorEnvironment, AutomatonStateId};
 use datafusion::common::{DataFusionError, Result};
 
 pub(crate) use crate::execution::common::work::WorkGovernor;
-pub(crate) use crate::execution::matching::selection::{AcceptingCandidate, BestMatch};
+pub(crate) use crate::execution::matching::selection::AcceptingCandidate;
 
 /// Version of the dense active-state container.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]

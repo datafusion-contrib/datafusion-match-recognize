@@ -13,7 +13,6 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-use super::BestMatch;
 use super::*;
 use super::{EpsilonSource, ResumeFrame, TransitionLoopState};
 use crate::config::MatchRecognizeConfig;
@@ -542,12 +541,10 @@ fn live_end_anchor_retains_candidate_representative() {
 
 fn test_incumbent(row: AbsoluteRow, start: AbsoluteRow) -> AcceptingCandidate {
     AcceptingCandidate {
-        best_match: BestMatch {
-            path_end: 0,
-            state_id: test_automaton_state_id(1),
-            row,
-            match_start_row: start,
-        },
+        path_end: 0,
+        state_id: test_automaton_state_id(1),
+        row,
+        match_start_row: start,
         end_row: row,
     }
 }

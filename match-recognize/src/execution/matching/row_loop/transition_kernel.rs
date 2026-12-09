@@ -17,8 +17,8 @@
 
 use super::policies::AnchorPolicy;
 use super::scan::transition::{TransitionDisposition, TransitionSource, TransitionStep};
+use super::state::AcceptingCandidate;
 use super::state::WorkGovernor;
-use super::state::{AcceptingCandidate, BestMatch};
 use super::types::ActiveThread;
 use crate::core::{AbsoluteRow, PhysicalRowCount, SymbolId};
 use crate::execution::common::coordinates::{
@@ -223,12 +223,10 @@ impl<'a> TransitionKernel<'a> {
                 .accepting_preference_rank(request.next_state_id, accept_env)
             {
                 let candidate = AcceptingCandidate {
-                    best_match: BestMatch {
-                        path_end: candidate_node_idx,
-                        state_id: request.next_state_id,
-                        row: acceptance_row,
-                        match_start_row: request.source.match_start_row,
-                    },
+                    path_end: candidate_node_idx,
+                    state_id: request.next_state_id,
+                    row: acceptance_row,
+                    match_start_row: request.source.match_start_row,
                     end_row: absolute_row,
                 };
                 // Only retain this state for the next row if higher-priority

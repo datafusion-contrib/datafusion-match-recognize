@@ -19,11 +19,13 @@ use super::path::PathNodeIndex;
 use crate::core::AbsoluteRow;
 use crate::nfa::AutomatonStateId;
 
-/// Best complete candidate retained without rebuilding its path.
+/// An accepting path retained for precedence selection without rebuilding its path.
 ///
-/// The path remains an arena index until selected output needs its steps.
-#[derive(Clone, Debug, Copy, PartialEq, Eq)]
-pub(crate) struct BestMatch {
+/// The path remains an arena index until selected output needs its steps. The
+/// incumbent survives provider heads and policy suspensions while
+/// higher-priority paths remain live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AcceptingCandidate {
     /// Path index in the arena, or the compact-path sentinel.
     pub(crate) path_end: PathNodeIndex,
     pub(crate) state_id: AutomatonStateId,
@@ -31,14 +33,5 @@ pub(crate) struct BestMatch {
     pub(crate) row: AbsoluteRow,
     /// Absolute start position of this candidate match.
     pub(crate) match_start_row: AbsoluteRow,
-}
-
-/// An accepting path retained for precedence selection and its physical end row.
-///
-/// The incumbent survives provider heads and policy suspensions while
-/// higher-priority paths remain live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AcceptingCandidate {
-    pub(crate) best_match: BestMatch,
     pub(crate) end_row: AbsoluteRow,
 }

@@ -13,7 +13,7 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Pattern queries for symbols, anchors, exclusions, and compact paths.
+//! Pattern queries for row bounds, symbols, anchors, exclusions, and compact paths.
 
 use std::collections::BTreeSet;
 
@@ -76,6 +76,32 @@ impl Pattern {
         let mut symbols = BTreeSet::new();
         collect(self, &mut symbols);
         symbols
+    }
+
+    /// Return a structural upper bound on matched rows, when representable.
+    ///
+    /// Returns `None` for unbounded repetitions or when the calculated bound
+    /// overflows `usize`.
+    ///
+    /// This is used to determine eligibility for parallel execution without
+    /// PARTITION BY, where bounded patterns allow safe chunk splitting.
+    pub fn max_match_rows(&self) -> Option<usize> {
+        self.structural_info().max_match_rows()
+    }
+
+    /// Returns the minimum number of rows this pattern can match.
+    ///
+    /// This is a conservative structural property derived from the pattern AST:
+    /// - Named symbols consume 1 row
+    /// - Anchors (`^`/`$`) consume 0 rows
+    /// - Concatenation sums minima
+    /// - Alternation takes the minimum across branches
+    /// - Repetition uses the lower bound of the quantifier (0 for `*`, `?`, `{,n}`)
+    ///
+    /// This is useful for determining if a pattern can match the empty string
+    /// (`min_match_rows() == 0`).
+    pub fn min_match_rows(&self) -> usize {
+        self.structural_info().min_match_rows()
     }
 
     /// Returns `true` if this pattern contains any anchors (^ or $).

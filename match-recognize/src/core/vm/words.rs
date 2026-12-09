@@ -105,6 +105,16 @@ pub fn temporal_scalar_from_bits(word: u64, data_type: &DataType) -> Option<Scal
     })
 }
 
+#[inline]
+pub(crate) fn i128_from_words(low: u64, high: u64) -> i128 {
+    (low as i128) | ((high as i64 as i128) << 64)
+}
+
+#[inline]
+pub(crate) fn i128_to_words(value: i128) -> (u64, u64) {
+    (value as u64, (value >> 64) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,66 +164,21 @@ mod tests {
             assert_eq!(temporal_scalar_from_bits(0, &invalid), None);
         }
     }
-}
-
-use std::cmp::Ordering;
-
-/// Add an i128 value to a register pair with DataFusion decimal-aggregate
-/// wrapping semantics.
-#[inline]
-pub fn wrapping_add_i128_to_registers(reg: &mut [u64], val_low: u64, val_high: u64) {
-    debug_assert!(reg.len() >= 2);
-    let current = i128_from_words(reg[0], reg[1]);
-    let value = i128_from_words(val_low, val_high);
-    let (low, high) = i128_to_words(current.wrapping_add(value));
-    reg[0] = low;
-    reg[1] = high;
-}
-
-#[inline]
-pub(crate) fn i128_from_words(low: u64, high: u64) -> i128 {
-    (low as i128) | ((high as i64 as i128) << 64)
-}
-
-#[inline]
-fn i128_to_words(value: i128) -> (u64, u64) {
-    (value as u64, (value >> 64) as u64)
-}
-
-/// Compare an i128 value in registers against a threshold.
-///
-/// The high words are interpreted as signed (i64) for correct comparison
-/// of negative values.
-///
-/// # Arguments
-/// * `reg_low` - Low 64 bits of register value
-/// * `reg_high` - High 64 bits of register value (as u64 bit pattern)
-/// * `thresh_low` - Low 64 bits of threshold
-/// * `thresh_high` - High 64 bits of threshold (as i64, signed)
-#[inline]
-pub fn compare_i128(
-    reg_low: u64,
-    reg_high: u64,
-    thresh_low: u64,
-    thresh_high: i64,
-) -> Ordering {
-    (reg_high as i64)
-        .cmp(&thresh_high)
-        .then_with(|| reg_low.cmp(&thresh_low))
-}
-
-#[cfg(test)]
-mod arithmetic_tests {
-    use super::*;
 
     #[test]
-    fn decimal128_register_add_wraps_at_the_signed_boundary() {
-        let mut registers = [0u64; 2];
-        let (max_low, max_high) = i128_to_words(i128::MAX);
-        registers.copy_from_slice(&[max_low, max_high]);
-
-        wrapping_add_i128_to_registers(&mut registers, 1, 0);
-
-        assert_eq!(i128_from_words(registers[0], registers[1]), i128::MIN);
+    fn i128_words_round_trip_across_signed_boundaries() {
+        for value in [
+            i128::MIN,
+            -(1_i128 << 64),
+            -1,
+            0,
+            1,
+            i128::from(u64::MAX),
+            1_i128 << 64,
+            i128::MAX,
+        ] {
+            let (low, high) = i128_to_words(value);
+            assert_eq!(i128_from_words(low, high), value);
+        }
     }
 }

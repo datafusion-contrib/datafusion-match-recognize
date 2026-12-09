@@ -50,8 +50,8 @@ pub mod test_support;
 pub mod vm;
 
 pub use algebraic::{
-    AggregateValue, AggregationPositions, LabeledAggregationPositions,
-    PositionHistoryError,
+    AggregateValue, AggregationPositions, LabeledAggregationPositions, PositionHistory,
+    PositionHistoryEntry, PositionHistoryError,
 };
 pub use coordinates::{
     AbsoluteRow, PhysicalEndExclusive, PhysicalExtent, PhysicalRowCount,
@@ -69,9 +69,8 @@ pub use output_spec::{
     NavigationOffsets, OutputSpecWithArrowSchema, OutputSpecWithDFSchema,
 };
 pub use pattern::{
-    AfterMatchSkip, EmptyMatchesMode, NormalizedPattern, Pattern, PatternAnalysisSummary,
-    PatternStructuralInfo, RepetitionPreference, RepetitionQuantifier, RowsPerMatch,
-    Symbol,
+    AfterMatchSkip, EmptyMatchesMode, NormalizedPattern, Pattern, PatternStructuralInfo,
+    RepetitionPreference, RepetitionQuantifier, RowsPerMatch, Symbol,
 };
 pub use spec::{
     MatchRecognizeDefinition, MatchRecognizeMeasure, MatchRecognizeNamedExpression,

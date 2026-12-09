@@ -19,13 +19,12 @@
 use std::fmt::{self, Display, Formatter};
 
 mod analysis;
-mod bounds;
 mod output;
 mod properties;
 
 #[cfg(test)]
 pub use analysis::FixedPrefixSuffixInfo;
-pub use analysis::{PatternAnalysisSummary, PatternStructuralInfo};
+pub use analysis::PatternStructuralInfo;
 pub use output::{AfterMatchSkip, EmptyMatchesMode, RowsPerMatch};
 
 /// A pattern for matching in MATCH_RECOGNIZE.
