@@ -357,7 +357,7 @@ fn should_keep_narrow_boolean_projection(
             return false;
         };
         if schema.field(out).data_type() != &DataType::Boolean
-            || !is_infallible_physical_expr(&projected.expr)
+            || !is_infallible_physical_expr(&projected.expr, &base_schema)
         {
             return false;
         }

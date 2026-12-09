@@ -24,6 +24,7 @@ mod windows;
 pub(super) use binding::bind_rule_excluding;
 #[cfg(test)]
 use binding::{bind_atom, bind_coalesce_comparison, bind_rule, coalesce_column_literal};
+use projection::is_wrapping_binary;
 pub(super) use projection::{flatten_projections, is_infallible_physical_expr};
 #[cfg(test)]
 use windows::literal_default_shift;
@@ -225,7 +226,17 @@ pub(super) fn expression_rule(
         let logical_schema = DFSchema::try_from(Arc::clone(&schema)).ok()?;
         let logical = logical(&predicate, &schema)?;
         if !allow_fallible
-            && !crate::planning::can_reorder_input_scalar(&logical, &logical_schema)
+            && (predicate
+                .exists(|n| {
+                    Ok(n.downcast_ref::<BinaryExpr>().is_some_and(|b| {
+                        matches!(
+                            b.op(),
+                            Operator::Plus | Operator::Minus | Operator::Multiply
+                        ) && !is_wrapping_binary(b)
+                    }))
+                })
+                .unwrap_or(true)
+                || !crate::planning::can_reorder_input_scalar(&logical, &logical_schema))
         {
             return None;
         }

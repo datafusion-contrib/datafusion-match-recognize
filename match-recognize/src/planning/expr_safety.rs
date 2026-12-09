@@ -1340,7 +1340,7 @@ fn input_cast_is_safe(expr: &Expr, from: &DataType, to: &DataType) -> bool {
             && value.cast_to(to).is_ok_and(|v| value.is_null() || !v.is_null()))
 }
 
-fn cast_is_safe(source: &DataType, target: &DataType) -> bool {
+pub(crate) fn cast_is_safe(source: &DataType, target: &DataType) -> bool {
     if source == target {
         return true;
     }

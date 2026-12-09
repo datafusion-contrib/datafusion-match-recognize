@@ -83,7 +83,7 @@ mod bound_expr_lowering;
 mod deferred_program;
 mod define;
 mod expr_safety;
-pub(crate) use expr_safety::boolean_transport_narrows;
+pub(crate) use expr_safety::{boolean_transport_narrows, cast_is_safe};
 mod expressions;
 pub(crate) mod extract;
 mod hybrid_guard;

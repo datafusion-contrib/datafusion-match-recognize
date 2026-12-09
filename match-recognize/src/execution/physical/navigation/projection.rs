@@ -15,12 +15,13 @@
 
 //! Safe composition of stacked `ProjectionExec` layers above a matcher input.
 
+use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::plan_err;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::expressions::{
-    BinaryExpr, CaseExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, LambdaExpr,
-    LambdaVariable, Literal, NotExpr,
+    BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr,
+    LambdaExpr, LambdaVariable, Literal, NotExpr,
 };
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr_common::physical_expr::is_volatile;
@@ -28,8 +29,23 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use std::sync::Arc;
 
+/// Returns `true` when `binary` uses DataFusion's default `fail_on_overflow = false`
+/// (wrapping) mode, checked in O(1) via `with_new_children` + `PartialEq`.
+pub(super) fn is_wrapping_binary(binary: &BinaryExpr) -> bool {
+    let dummy: Arc<dyn PhysicalExpr> = Arc::new(Column::new("", 0));
+    let expected: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::clone(&dummy),
+        *binary.op(),
+        Arc::clone(&dummy),
+    ));
+    Arc::new(binary.clone())
+        .with_new_children(vec![Arc::clone(&dummy), dummy])
+        .is_ok_and(|probe| probe.eq(&expected))
+}
+
 pub(in crate::execution::physical) fn is_infallible_physical_expr(
     expr: &Arc<dyn PhysicalExpr>,
+    schema: &Schema,
 ) -> bool {
     if is_volatile(expr) {
         return false;
@@ -37,34 +53,63 @@ pub(in crate::execution::physical) fn is_infallible_physical_expr(
     if expr.is::<Column>() || expr.is::<Literal>() {
         return true;
     }
+    if let Some(e) = expr.downcast_ref::<CastExpr>() {
+        return is_infallible_physical_expr(e.expr(), schema)
+            && (e.cast_options().safe
+                || e.expr().data_type(schema).ok().is_some_and(|src| {
+                    crate::planning::cast_is_safe(&src, e.cast_type())
+                }));
+    }
     if let Some(e) = expr.downcast_ref::<IsNullExpr>() {
-        return is_infallible_physical_expr(e.arg());
+        return is_infallible_physical_expr(e.arg(), schema);
     }
     if let Some(e) = expr.downcast_ref::<IsNotNullExpr>() {
-        return is_infallible_physical_expr(e.arg());
+        return is_infallible_physical_expr(e.arg(), schema);
     }
     if let Some(e) = expr.downcast_ref::<NotExpr>() {
-        return is_infallible_physical_expr(e.arg());
+        return is_infallible_physical_expr(e.arg(), schema);
     }
     if let Some(e) = expr.downcast_ref::<InListExpr>() {
-        return is_infallible_physical_expr(e.expr())
-            && e.list().iter().all(is_infallible_physical_expr);
+        return is_infallible_physical_expr(e.expr(), schema)
+            && e.list()
+                .iter()
+                .all(|item| is_infallible_physical_expr(item, schema));
     }
     if let Some(b) = expr.downcast_ref::<BinaryExpr>() {
-        return matches!(
-            b.op(),
+        if !is_infallible_physical_expr(b.left(), schema)
+            || !is_infallible_physical_expr(b.right(), schema)
+        {
+            return false;
+        }
+        return match b.op() {
             Operator::Eq
-                | Operator::NotEq
-                | Operator::Lt
-                | Operator::LtEq
-                | Operator::Gt
-                | Operator::GtEq
-                | Operator::IsDistinctFrom
-                | Operator::IsNotDistinctFrom
-                | Operator::And
-                | Operator::Or
-        ) && is_infallible_physical_expr(b.left())
-            && is_infallible_physical_expr(b.right());
+            | Operator::NotEq
+            | Operator::Lt
+            | Operator::LtEq
+            | Operator::Gt
+            | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
+            | Operator::And
+            | Operator::Or => true,
+            Operator::Plus
+            | Operator::Minus
+            | Operator::Multiply
+            | Operator::Divide
+            | Operator::Modulo => {
+                let (Ok(lt), Ok(rt)) =
+                    (b.left().data_type(schema), b.right().data_type(schema))
+                else {
+                    return false;
+                };
+                lt == rt
+                    && (matches!(lt, DataType::Float32 | DataType::Float64)
+                        || (lt.is_integer()
+                            && !matches!(b.op(), Operator::Divide | Operator::Modulo)
+                            && is_wrapping_binary(b)))
+            }
+            _ => false,
+        };
     }
     false
 }
@@ -73,7 +118,7 @@ fn collect_column_uses(
     expr: &Arc<dyn PhysicalExpr>,
     in_short_circuit: bool,
     ref_counts: &mut [usize],
-    short_circuited: &mut [bool],
+    unconditional: &mut [bool],
 ) -> bool {
     // DataFusion 56 `LambdaVariable` indices depend on `input_schema.fields().len()`,
     // and inlining into lambda bodies changes fallible/volatile evaluation cardinality.
@@ -86,8 +131,8 @@ fn collect_column_uses(
             return false;
         };
         *slot = slot.saturating_add(1);
-        if in_short_circuit {
-            short_circuited[idx] = true;
+        if !in_short_circuit {
+            unconditional[idx] = true;
         }
         return true;
     }
@@ -99,13 +144,13 @@ fn collect_column_uses(
             in_list.expr(),
             in_short_circuit,
             ref_counts,
-            short_circuited,
+            unconditional,
         ) && in_list.list().iter().enumerate().all(|(index, item)| {
             collect_column_uses(
                 item,
                 in_short_circuit || index > 0,
                 ref_counts,
-                short_circuited,
+                unconditional,
             )
         });
     }
@@ -115,7 +160,7 @@ fn collect_column_uses(
             .downcast_ref::<BinaryExpr>()
             .is_some_and(|b| matches!(b.op(), Operator::And | Operator::Or));
     for child in expr.children() {
-        if !collect_column_uses(child, child_short_circuit, ref_counts, short_circuited) {
+        if !collect_column_uses(child, child_short_circuit, ref_counts, unconditional) {
             return false;
         }
     }
@@ -139,18 +184,19 @@ pub(in crate::execution::physical) fn flatten_projections(
             break;
         };
         let child_exprs = child.expr();
+        let child_input_schema = child.input().schema();
         let mut ref_counts = vec![0usize; child_exprs.len()];
-        let mut short_circuited = vec![false; child_exprs.len()];
+        let mut unconditional = vec![false; child_exprs.len()];
         let valid_indices = exprs.iter().all(|expr| {
-            collect_column_uses(&expr.expr, false, &mut ref_counts, &mut short_circuited)
+            collect_column_uses(&expr.expr, false, &mut ref_counts, &mut unconditional)
         });
         if !valid_indices
             || ref_counts.iter().enumerate().any(|(i, &count)| {
                 let expr = &child_exprs[i].expr;
                 if is_volatile(expr) {
-                    count != 1 || short_circuited[i]
-                } else if !is_infallible_physical_expr(expr) {
-                    count == 0 || short_circuited[i]
+                    count != 1 || !unconditional[i]
+                } else if !is_infallible_physical_expr(expr, &child_input_schema) {
+                    !unconditional[i]
                 } else {
                     false
                 }
