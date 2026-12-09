@@ -27,7 +27,8 @@ mod transition_eval;
 pub(crate) use transition_eval::checked_position_offset;
 
 use crate::core::{AbsoluteRow, AggregateValue, SymbolId};
-use datafusion::arrow::array::ArrayRef;
+use datafusion::arrow::array::{ArrayRef, AsArray};
+use datafusion::arrow::datatypes::Decimal128Type;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -369,7 +370,12 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             return Ok((value as u64, (value >> 64) as u64));
         }
         let (batch, row) = self.input_row()?;
-        Ok(Self::extract_decimal128_words(batch.column(column), row))
+        let array = batch.column(column);
+        if array.is_null(row) {
+            return Ok((0, 0));
+        }
+        let raw = array.as_primitive::<Decimal128Type>().value(row) as u128;
+        Ok((raw as u64, (raw >> 64) as u64))
     }
 
     fn collection_row_idx(&self, partition_row_idx: usize) -> Result<usize> {

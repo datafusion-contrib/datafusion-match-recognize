@@ -32,8 +32,6 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::float_semantics::normalize_float;
 use datafusion::common::{Result, ScalarValue};
 use datafusion::logical_expr::Operator;
-#[cfg(test)]
-use std::ops::Range;
 use std::{cmp::Ordering, collections::BTreeMap};
 
 #[cfg(test)]
@@ -889,28 +887,6 @@ impl StaticClassification {
         }
         Ok(())
     }
-
-    #[cfg(test)]
-    pub(crate) fn column_count(&self) -> usize {
-        (self.columns.len() + self.navigation.as_ref().map_or(0, |nav| nav.group_count()))
-            .max(1)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn append(
-        &self,
-        batch: &RecordBatch,
-        range: Range<usize>,
-        rows: &mut Vec<u64>,
-    ) -> Result<()> {
-        let start = rows.len();
-        rows.resize(
-            start + range.len(),
-            self.navigation.as_ref().map_or(0, |nav| nav.always),
-        );
-        self.classify(batch, range.start, &mut rows[start..])
-            .inspect_err(|_| rows.truncate(start))
-    }
 }
 
 #[cfg(test)]
@@ -920,69 +896,160 @@ mod tests {
     };
     use super::*;
     use crate::execution::storage::history_buffer::SharedHistoryBuffer;
+    use crate::nfa::RequiredAnchor;
     use datafusion::arrow::array::{Decimal128Array, Float64Array, Int64Array};
+    use datafusion::arrow::datatypes::Int64Type;
     use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
+    use datafusion_hash_grouped_order::PartitionMaskExtractor;
     use std::cell::Cell;
+    use std::ops::Range;
     use std::sync::Arc;
+
+    impl ColumnPredicate {
+        fn and(self, rhs: Self) -> Self {
+            Self::And(Box::new(self), Box::new(rhs))
+        }
+        fn or(self, rhs: Self) -> Self {
+            Self::Or(Box::new(self), Box::new(rhs))
+        }
+    }
+
+    fn column_count(cls: &StaticClassification) -> usize {
+        (cls.columns.len() + cls.navigation.as_ref().map_or(0, |n| n.group_count()))
+            .max(1)
+    }
+
+    fn classify_masks(
+        cls: &StaticClassification,
+        batch: &RecordBatch,
+        range: Range<usize>,
+    ) -> Result<Vec<u64>> {
+        let always = cls.navigation.as_ref().map_or(0, |nav| nav.always);
+        let mut masks = vec![always; range.len()];
+        cls.classify(batch, range.start, &mut masks)?;
+        Ok(masks)
+    }
+
+    fn filter_groups(
+        filter: &Arc<dyn PartitionMaskExtractor>,
+        batch: &RecordBatch,
+        group_ids: &[usize],
+    ) -> Result<Vec<u64>> {
+        let mut groups = vec![0_u64; group_ids.iter().max().map_or(0, |m| m + 1)];
+        filter.accumulate_batch(batch, group_ids, &mut groups)?;
+        Ok(groups)
+    }
+
+    fn with_null<T: Copy>(before: &[T], after: &[T]) -> Vec<Option<T>> {
+        let mut out: Vec<_> = before.iter().copied().map(Some).collect();
+        out.push(None);
+        out.extend(after.iter().copied().map(Some));
+        out
+    }
+
+    fn neighbor(column: usize, shift: i64) -> Neighbor {
+        Neighbor {
+            column,
+            shift,
+            default: None,
+        }
+    }
+
+    fn anchor(mask: u64, max_before: Option<usize>) -> [RequiredAnchor; 1] {
+        [RequiredAnchor {
+            mask,
+            min_before: 0,
+            max_before,
+        }]
+    }
+
+    fn i64_val(v: i64) -> ScalarValue {
+        ScalarValue::Int64(Some(v))
+    }
+
+    fn f_lit(col: usize, op: Operator, val: ScalarValue) -> StaticFormula {
+        StaticFormula::Atom(StaticAtom::Literal(col, op, val))
+    }
+
+    fn f_cmp(col: usize, op: Operator, shift: i64) -> StaticFormula {
+        StaticFormula::Atom(StaticAtom::Compare(col, op, neighbor(col, shift)))
+    }
+
+    fn f_and(l: StaticFormula, r: StaticFormula) -> StaticFormula {
+        StaticFormula::And(Box::new(l), Box::new(r))
+    }
+
+    fn f_or(l: StaticFormula, r: StaticFormula) -> StaticFormula {
+        StaticFormula::Or(Box::new(l), Box::new(r))
+    }
+
+    fn classifier<const N: usize>(rules: [StaticRule; N]) -> Arc<StaticClassification> {
+        Arc::new(StaticClassification::for_predicates(Vec::from(rules)).unwrap())
+    }
+
+    fn batch_of<const N: usize>(cols: [ArrayRef; N]) -> Result<RecordBatch> {
+        Ok(RecordBatch::try_from_iter(
+            cols.into_iter()
+                .enumerate()
+                .map(|(i, c)| (format!("c{i}"), c)),
+        )?)
+    }
+
+    fn i64_col(vals: impl Into<Int64Array>) -> ArrayRef {
+        Arc::new(vals.into())
+    }
+
+    fn dec_col(vals: Vec<Option<i128>>, p: u8, s: i8) -> Result<ArrayRef> {
+        Ok(Arc::new(
+            Decimal128Array::from(vals).with_precision_and_scale(p, s)?,
+        ))
+    }
+
+    fn check_small_intervals<T: ArrowPrimitiveType>(
+        samples: &[Option<T::Native>],
+        cases: &[&[(T::Native, u64)]],
+        base: u64,
+    ) where
+        T::Native: Ord + std::fmt::Debug,
+    {
+        let arr = PrimitiveArray::<T>::from_iter(samples.iter().copied());
+        for &intervals in cases {
+            let mut out = vec![base; samples.len()];
+            classify_primitive(&arr, 0, &mut out, intervals, |x| x);
+            for (sample, &mask) in samples.iter().zip(&out) {
+                let expected = sample.map_or(0, |v| {
+                    intervals[intervals[1..].partition_point(|&(cut, _)| cut <= v)].1
+                });
+                assert_eq!(
+                    mask,
+                    base | expected,
+                    "sample={sample:?} intervals={intervals:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn shifted_formulas_share_literal_columns_across_batches_and_partition_edges()
     -> Result<()> {
         let qty = |n| ScalarValue::Decimal128(Some(n), 5, 0);
-        let previous = Neighbor {
-            column: 1,
-            shift: -1,
-            default: None,
-        };
-        let high = StaticAtom::Literal(0, Operator::GtEq, qty(42));
-        let rising = StaticAtom::Compare(1, Operator::Gt, previous);
-        let classifier = StaticClassification::for_predicates(vec![
+        let cls = classifier([
             StaticRule::Literal(0, Operator::LtEq, qty(20)),
-            StaticRule::Formula(StaticFormula::And(
-                Box::new(StaticFormula::Atom(high)),
-                Box::new(StaticFormula::Atom(rising)),
+            StaticRule::Formula(f_and(
+                f_lit(0, Operator::GtEq, qty(42)),
+                f_cmp(1, Operator::Gt, -1),
             )),
             StaticRule::Constant(true),
             StaticRule::Literal(0, Operator::GtEq, qty(42)),
-        ])
-        .unwrap();
-        assert!(classifier.columns.is_empty());
-        assert_eq!(classifier.column_count(), 2);
+        ]);
+        assert!(cls.columns.is_empty());
+        assert_eq!(column_count(&cls), 2);
 
-        let batch = RecordBatch::try_from_iter([
-            (
-                "qty",
-                Arc::new(
-                    Decimal128Array::from(vec![
-                        Some(20),
-                        Some(21),
-                        Some(41),
-                        Some(42),
-                        Some(43),
-                        None,
-                        Some(19),
-                        Some(42),
-                        Some(42),
-                    ])
-                    .with_precision_and_scale(5, 0)?,
-                ) as ArrayRef,
-            ),
-            (
-                "price",
-                Arc::new(Int64Array::from(vec![
-                    Some(115),
-                    Some(125),
-                    Some(105),
-                    Some(109),
-                    Some(500),
-                    Some(530),
-                    None,
-                    Some(100),
-                    Some(105),
-                ])),
-            ),
+        let batch = batch_of([
+            dec_col(with_null(&[20, 21, 41, 42, 43], &[19, 42, 42]), 5, 0)?,
+            i64_col(with_null(&[115, 125, 105, 109, 500, 530], &[100, 105])),
         ])?;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
         let memory = MemoryConsumer::new("shared-thresholds").register(&pool);
@@ -998,11 +1065,11 @@ mod tests {
             last_end: 9,
         };
         let mut masks = Vec::new();
-        let nav = classifier.navigation.as_ref().unwrap();
+        let nav = cls.navigation.as_ref().unwrap();
         for b in &batches {
-            let start = masks.len();
-            classifier.append(b, 0..b.num_rows(), &mut masks)?;
-            nav.classify(&history, input, (start, b), 0, &mut masks[start..], &memory)?;
+            let mut chunk = classify_masks(&cls, b, 0..b.num_rows())?;
+            nav.classify(&history, input, (masks.len(), b), 0, &mut chunk, &memory)?;
+            masks.extend(chunk);
         }
         // The first 42 sees its predecessor across batches. The 43 starts a new partition.
         assert_eq!(masks, [5, 4, 4, 14, 12, 4, 5, 12, 14]);
@@ -1011,45 +1078,21 @@ mod tests {
 
     #[test]
     fn row_local_and_full_formula_banks_keep_standalone_thresholds() -> Result<()> {
+        let batch = batch_of([i64_col(vec![20, 21])])?;
         for (shift, literals) in [(0, 1), (-1, 63)] {
-            let neighbor = Neighbor {
-                column: 1,
-                shift,
-                default: None,
-            };
-            let formula = (0..literals).fold(
-                StaticFormula::Atom(StaticAtom::Compare(1, Operator::Gt, neighbor)),
-                |acc, n| {
-                    StaticFormula::Or(
-                        Box::new(acc),
-                        Box::new(StaticFormula::Atom(StaticAtom::Literal(
-                            0,
-                            Operator::Eq,
-                            ScalarValue::Int64(Some(n)),
-                        ))),
-                    )
-                },
-            );
-            let classifier = Arc::new(
-                StaticClassification::for_predicates(vec![
-                    StaticRule::Literal(0, Operator::LtEq, ScalarValue::Int64(Some(20))),
-                    StaticRule::Formula(formula),
-                ])
-                .unwrap(),
-            );
-            assert_eq!(classifier.columns.len(), 1);
-            assert_eq!(classifier.column_count(), 3);
-            assert_eq!(classifier.literal_bits, 1);
-            let filter = classifier.partition_filter(1, &[]);
+            let formula = (0..literals).fold(f_cmp(1, Operator::Gt, shift), |acc, n| {
+                f_or(acc, f_lit(0, Operator::Eq, i64_val(n)))
+            });
+            let cls = classifier([
+                StaticRule::Literal(0, Operator::LtEq, i64_val(20)),
+                StaticRule::Formula(formula),
+            ]);
+            assert_eq!(cls.columns.len(), 1);
+            assert_eq!(column_count(&cls), 3);
+            assert_eq!(cls.literal_bits, 1);
+            let filter = cls.partition_filter(1, &[]);
             if shift == 0 {
-                let filter = filter.unwrap();
-                let batch = RecordBatch::try_from_iter([(
-                    "qty",
-                    Arc::new(Int64Array::from(vec![20, 21])) as ArrayRef,
-                )])?;
-                let mut groups = [0, 0];
-                filter.accumulate_batch(&batch, &[0, 1], &mut groups)?;
-                assert_eq!(groups, [1, 0]);
+                assert_eq!(filter_groups(&filter.unwrap(), &batch, &[0, 1])?, [1, 0]);
             } else {
                 assert!(filter.is_none());
             }
@@ -1060,82 +1103,34 @@ mod tests {
     #[test]
     fn pre_sort_filter_keeps_thresholds_when_row_only_rules_share_the_classifier()
     -> Result<()> {
-        use super::super::navigation::Neighbor;
-
+        let indexed = |rules: [(u64, StaticRule); 3]| {
+            Arc::new(StaticClassification::indexed_rules(rules.into_iter()).unwrap())
+        };
         let build = |shift| {
-            Arc::new(
-                StaticClassification::indexed_rules(
-                    [
-                        (
-                            1,
-                            StaticRule::Literal(
-                                0,
-                                Operator::Gt,
-                                ScalarValue::Int64(Some(2)),
-                            ),
-                        ),
-                        (2, StaticRule::Constant(true)),
-                        (
-                            4,
-                            StaticRule::IsNull(
-                                Neighbor {
-                                    column: 0,
-                                    shift,
-                                    default: None,
-                                },
-                                true,
-                            ),
-                        ),
-                    ]
-                    .into_iter(),
-                )
-                .unwrap(),
-            )
+            indexed([
+                (1, StaticRule::Literal(0, Operator::Gt, i64_val(2))),
+                (2, StaticRule::Constant(true)),
+                (4, StaticRule::IsNull(neighbor(0, shift), true)),
+            ])
         };
         let local = build(0);
         let filter = local.partition_filter(7, &[]).unwrap();
         assert_eq!(filter.required_mask(), 1);
-        let batch = RecordBatch::try_from_iter([(
-            "v",
-            Arc::new(Int64Array::from(vec![1, 3, 2])) as ArrayRef,
-        )])?;
-        let mut groups = [0, 0];
-        filter.accumulate_batch(&batch, &[0, 0, 1], &mut groups)?;
-        assert_eq!(groups, [1, 0]);
+        let batch = batch_of([i64_col(vec![1, 3, 2])])?;
+        assert_eq!(filter_groups(&filter, &batch, &[0, 0, 1])?, [1, 0]);
+
         // Both literal alternatives may satisfy one group bit. An unknown
         // (nonliteral) alternative prevents this early presence proof.
-        let mut clauses = [crate::nfa::RequiredAnchor {
-            mask: 1 | 8,
-            min_before: 0,
-            max_before: None,
-        }];
-        let literals = Arc::new(
-            StaticClassification::indexed_rules(
-                [
-                    (
-                        1,
-                        StaticRule::Literal(0, Operator::Lt, ScalarValue::Int64(Some(2))),
-                    ),
-                    (
-                        8,
-                        StaticRule::Literal(0, Operator::Gt, ScalarValue::Int64(Some(2))),
-                    ),
-                    (
-                        2,
-                        StaticRule::Literal(0, Operator::Gt, ScalarValue::Int64(Some(0))),
-                    ),
-                ]
-                .into_iter(),
-            )
-            .unwrap(),
-        );
-        let filter = literals.partition_filter(2, &clauses).unwrap();
-        let mut groups = [0; 3];
-        filter.accumulate_batch(&batch, &[0, 1, 2], &mut groups)?;
-        assert_eq!(groups, [filter.required_mask(), filter.required_mask(), 2]);
-        assert!(local.partition_filter(0, &clauses).is_none());
-        clauses[0].mask = 1 | 2;
-        assert!(local.partition_filter(0, &clauses).is_none());
+        let literals = indexed([
+            (1, StaticRule::Literal(0, Operator::Lt, i64_val(2))),
+            (8, StaticRule::Literal(0, Operator::Gt, i64_val(2))),
+            (2, StaticRule::Literal(0, Operator::Gt, i64_val(0))),
+        ]);
+        let filter = literals.partition_filter(2, &anchor(1 | 8, None)).unwrap();
+        let req = filter.required_mask();
+        assert_eq!(filter_groups(&filter, &batch, &[0, 1, 2])?, [req, req, 2]);
+        assert!(local.partition_filter(0, &anchor(1 | 8, None)).is_none());
+        assert!(local.partition_filter(0, &anchor(1 | 2, None)).is_none());
         assert!(local.partition_filter(6, &[]).is_none());
         assert!(build(1).partition_filter(7, &[]).is_none());
         Ok(())
@@ -1143,69 +1138,33 @@ mod tests {
 
     #[test]
     fn pre_sort_filter_evaluates_row_local_formula_banks() -> Result<()> {
-        let buy = StaticFormula::And(
-            Box::new(StaticFormula::Atom(StaticAtom::Literal(
-                0,
-                Operator::Eq,
-                ScalarValue::Int64(Some(0)),
-            ))),
-            Box::new(StaticFormula::Atom(StaticAtom::Literal(
-                1,
-                Operator::Gt,
-                ScalarValue::Float64(Some(100.0)),
-            ))),
+        let buy = f_and(
+            f_lit(0, Operator::Eq, i64_val(0)),
+            f_lit(1, Operator::Gt, ScalarValue::Float64(Some(100.0))),
         );
-        let classifier = Arc::new(
-            StaticClassification::for_predicates(vec![
-                StaticRule::Formula(buy),
-                StaticRule::Literal(0, Operator::Eq, ScalarValue::Int64(Some(1))),
-            ])
-            .unwrap(),
-        );
+        let cls = classifier([
+            StaticRule::Formula(buy),
+            StaticRule::Literal(0, Operator::Eq, i64_val(1)),
+        ]);
         // Bit 1 is BUY (formula bank), bit 2 is RET (standalone literal).
-        let filter = classifier.partition_filter(0b11, &[]).unwrap();
+        let filter = cls.partition_filter(0b11, &[]).unwrap();
         assert_eq!(filter.required_mask(), 0b11);
         assert_eq!(filter.referenced_columns(), vec![0, 1]);
-        let batch = RecordBatch::try_from_iter([
-            (
-                "is_ret",
-                Arc::new(Int64Array::from(vec![0, 1, 0, 1])) as ArrayRef,
-            ),
-            (
-                "amt",
-                Arc::new(Float64Array::from(vec![150.0, 20.0, 50.0, 200.0])) as ArrayRef,
-            ),
+        let batch = batch_of([
+            i64_col(vec![0, 1, 0, 1]),
+            Arc::new(Float64Array::from(vec![150.0, 20.0, 50.0, 200.0])),
         ])?;
-        let mut groups = [0, 0];
-        // Group 0 has BUY (150.0) + RET -> 0b11.
-        // Group 1 has small sale (50.0) + RET -> 0b10 (lacks BUY).
-        filter.accumulate_batch(&batch, &[0, 0, 1, 1], &mut groups)?;
-        assert_eq!(groups, [0b11, 0b10]);
+        // Group 0 has BUY (150.0) + RET -> 0b11; group 1 has small sale (50.0) + RET -> 0b10.
+        assert_eq!(filter_groups(&filter, &batch, &[0, 0, 1, 1])?, [0b11, 0b10]);
         Ok(())
     }
 
     #[test]
     fn stable_numeric_intervals_preserve_sliced_nulls_and_existing_masks() {
-        let lo = i64::MIN;
-        let hi = i64::MAX;
+        let (lo, hi, hi_m1) = (i64::MIN, i64::MAX, i64::MAX - 1);
         let intervals = [(lo, 1), (-5, 2), (2, 4), (hi, 8)];
         let raw = [
-            lo,
-            hi,
-            -6,
-            -17,
-            -99,
-            lo,
-            -6,
-            -14,
-            -8,
-            -5,
-            7,
-            190,
-            2,
-            hi - 1,
-            7,
-            hi,
+            lo, hi, -6, -17, -99, lo, -6, -14, -8, -5, 7, 190, 2, hi_m1, 7, hi,
         ];
         let values = Int64Array::from_iter(
             raw.into_iter()
@@ -1237,113 +1196,57 @@ mod tests {
         let values = Int64Array::from_iter_values(
             (0..64).map(|i| if i % 2 == 0 { -12 } else { 18 }),
         );
-        // 2-interval direct path evaluates every key exactly once with zero probes.
-        let two_intervals = [(i64::MIN, 1), (0, 2)];
-        let keys = Cell::new(0);
-        let mut masks = [0; 64];
-        classify_primitive(&values, 0, &mut masks, &two_intervals, |x| {
-            keys.set(keys.get() + 1);
-            x
-        });
-        for (i, bits) in masks.into_iter().enumerate() {
-            assert_eq!(bits, if i % 2 == 0 { 1 } else { 2 });
+        // 2-interval direct path uses zero probes; >=5 intervals use run detection and
+        // return to scalar search after two failed interval probes.
+        let cases = [
+            (&[(i64::MIN, 1_u64), (0, 2)][..], 2_u64, 0_usize),
+            (
+                &[(i64::MIN, 1), (-10, 2), (0, 4), (10, 8), (20, 16)][..],
+                8,
+                2,
+            ),
+        ];
+        for (intervals, odd_bits, extra_probes) in cases {
+            let keys = Cell::new(0);
+            let mut masks = [0; 64];
+            classify_primitive(&values, 0, &mut masks, intervals, |x| {
+                keys.set(keys.get() + 1);
+                x
+            });
+            for (i, bits) in masks.into_iter().enumerate() {
+                assert_eq!(bits, if i % 2 == 0 { 1 } else { odd_bits });
+            }
+            assert_eq!(keys.get(), values.len() + extra_probes);
         }
-        assert_eq!(keys.get(), values.len());
-
-        // >=5 intervals use run detection and return to scalar search after two
-        // failed interval probes.
-        let five_intervals = [(i64::MIN, 1), (-10, 2), (0, 4), (10, 8), (20, 16)];
-        let keys = Cell::new(0);
-        let mut masks = [0; 64];
-        classify_primitive(&values, 0, &mut masks, &five_intervals, |x| {
-            keys.set(keys.get() + 1);
-            x
-        });
-        for (i, bits) in masks.into_iter().enumerate() {
-            assert_eq!(bits, if i % 2 == 0 { 1 } else { 8 });
-        }
-        assert_eq!(keys.get(), values.len() + 2);
     }
 
     #[test]
     fn small_interval_fast_paths_match_binary_search_across_int64_and_decimal128() {
-        use datafusion::arrow::array::Decimal128Array;
-
-        let i64_samples = [
-            Some(i64::MIN),
-            Some(-11),
-            Some(-10),
-            Some(-9),
-            None,
-            Some(-1),
-            Some(0),
-            Some(1),
-            Some(9),
-            Some(10),
-            Some(11),
-            Some(i64::MAX),
-        ];
-        let i64_arr = Int64Array::from(i64_samples.to_vec());
-        let i64_cases: [&[(i64, u64)]; 5] = [
-            &[(i64::MIN, 1)],
-            &[(i64::MIN, 1), (0, 2)],
-            &[(i64::MIN, 1), (-10, 2), (10, 4)],
-            &[(i64::MIN, 1), (-10, 2), (0, 4), (10, 8)],
-            &[(i64::MIN, 1), (-10, 2), (0, 4), (10, 8), (11, 16)],
-        ];
-        for intervals in i64_cases {
-            let mut out = vec![32_u64; i64_samples.len()];
-            classify_primitive(&i64_arr, 0, &mut out, intervals, |x| x);
-            for (sample, &mask) in i64_samples.iter().zip(&out) {
-                let expected = sample.map_or(0, |v| {
-                    let idx = intervals[1..].partition_point(|&(cut, _)| cut <= v);
-                    intervals[idx].1
-                });
-                assert_eq!(
-                    mask,
-                    32 | expected,
-                    "i64 sample={sample:?} intervals={intervals:?}"
-                );
-            }
-        }
-
-        let i128_samples = [
-            Some(i128::MIN),
-            Some(-101),
-            Some(-100),
-            Some(-99),
-            None,
-            Some(-1),
-            Some(0),
-            Some(1),
-            Some(99),
-            Some(100),
-            Some(101),
-            Some(i128::MAX),
-        ];
-        let d128_arr = Decimal128Array::from(i128_samples.to_vec());
-        let i128_cases: [&[(i128, u64)]; 5] = [
-            &[(i128::MIN, 1)],
-            &[(i128::MIN, 1), (0, 2)],
-            &[(i128::MIN, 1), (-100, 2), (100, 4)],
-            &[(i128::MIN, 1), (-100, 2), (0, 4), (100, 8)],
-            &[(i128::MIN, 1), (-100, 2), (0, 4), (100, 8), (101, 16)],
-        ];
-        for intervals in i128_cases {
-            let mut out = vec![64_u64; i128_samples.len()];
-            classify_primitive(&d128_arr, 0, &mut out, intervals, |x| x);
-            for (sample, &mask) in i128_samples.iter().zip(&out) {
-                let expected = sample.map_or(0, |v| {
-                    let idx = intervals[1..].partition_point(|&(cut, _)| cut <= v);
-                    intervals[idx].1
-                });
-                assert_eq!(
-                    mask,
-                    64 | expected,
-                    "i128 sample={sample:?} intervals={intervals:?}"
-                );
-            }
-        }
+        check_small_intervals::<Int64Type>(
+            &with_null(&[i64::MIN, -11, -10, -9], &[-1, 0, 1, 9, 10, 11, i64::MAX]),
+            &[
+                &[(i64::MIN, 1)],
+                &[(i64::MIN, 1), (0, 2)],
+                &[(i64::MIN, 1), (-10, 2), (10, 4)],
+                &[(i64::MIN, 1), (-10, 2), (0, 4), (10, 8)],
+                &[(i64::MIN, 1), (-10, 2), (0, 4), (10, 8), (11, 16)],
+            ],
+            32,
+        );
+        check_small_intervals::<Decimal128Type>(
+            &with_null(
+                &[i128::MIN, -101, -100, -99],
+                &[-1, 0, 1, 99, 100, 101, i128::MAX],
+            ),
+            &[
+                &[(i128::MIN, 1)],
+                &[(i128::MIN, 1), (0, 2)],
+                &[(i128::MIN, 1), (-100, 2), (100, 4)],
+                &[(i128::MIN, 1), (-100, 2), (0, 4), (100, 8)],
+                &[(i128::MIN, 1), (-100, 2), (0, 4), (100, 8), (101, 16)],
+            ],
+            64,
+        );
     }
 
     #[test]
@@ -1408,118 +1311,60 @@ mod tests {
         use datafusion::physical_expr::PhysicalExpr;
         use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
 
-        let atom = |op, value| {
-            Box::new(StaticFormula::Atom(StaticAtom::Literal(
-                0,
-                op,
-                ScalarValue::Int64(Some(value)),
-            )))
-        };
+        let lit = |op, v| f_lit(0, op, i64_val(v));
         // (v >= 0 AND v = 1) OR v < 0 lowers to a 5-node formula tree.
-        let formula = StaticFormula::Or(
-            Box::new(StaticFormula::And(
-                atom(Operator::GtEq, 0),
-                atom(Operator::Eq, 1),
-            )),
-            atom(Operator::Lt, 0),
+        let formula = f_or(
+            f_and(lit(Operator::GtEq, 0), lit(Operator::Eq, 1)),
+            lit(Operator::Lt, 0),
         );
         let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
         let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             Arc::new(Column::new("v", 0)),
             Operator::Gt,
-            Arc::new(Literal::new(ScalarValue::Int64(Some(5)))),
+            Arc::new(Literal::new(i64_val(5))),
         ));
-        let inputs = vec![Neighbor {
-            column: 0,
-            shift: 0,
-            default: None,
-        }];
-        let expr = OffsetExpression::try_new(
-            Arc::clone(&predicate),
-            inputs.clone(),
-            Arc::clone(&schema),
-        )
-        .unwrap();
-        let classifier = StaticClassification::for_predicates(vec![
-            StaticRule::Formula(formula),
-            StaticRule::Expr(expr),
-        ])
-        .unwrap();
-        let nav = classifier.navigation.as_ref().unwrap();
-        let formula_work = nav.formula_work();
+        let expr = || {
+            OffsetExpression::try_new(
+                Arc::clone(&predicate),
+                vec![neighbor(0, 0)],
+                Arc::clone(&schema),
+            )
+            .unwrap()
+        };
+        let cls = classifier([StaticRule::Formula(formula), StaticRule::Expr(expr())]);
+        let formula_work = cls.navigation.as_ref().unwrap().formula_work();
         assert_eq!(formula_work, 5);
-        assert_eq!(
-            classifier.work_per_row,
-            classifier.column_count() + formula_work
-        );
-        assert!(classifier.work_per_row > classifier.column_count());
+        assert_eq!(cls.work_per_row, column_count(&cls) + formula_work);
+        assert!(cls.work_per_row > column_count(&cls));
 
         // Without formula banks, work_per_row matches column_count().
-        let offset_only = StaticClassification::for_predicates(vec![StaticRule::Expr(
-            OffsetExpression::try_new(predicate, inputs, schema).unwrap(),
-        )])
-        .unwrap();
+        let offset_only = classifier([StaticRule::Expr(expr())]);
         assert_eq!(offset_only.navigation.as_ref().unwrap().formula_work(), 0);
-        assert_eq!(offset_only.work_per_row, offset_only.column_count());
+        assert_eq!(offset_only.work_per_row, column_count(&offset_only));
     }
 
     #[test]
     fn column_formula_ranges_and_disjunctions_match_direct_evaluation() -> Result<()> {
-        let i64_cmp = |op, v| ColumnPredicate::Compare(op, ScalarValue::Int64(Some(v)));
-        let range = ColumnPredicate::And(
-            Box::new(i64_cmp(Operator::GtEq, 16)),
-            Box::new(i64_cmp(Operator::LtEq, 42)),
-        );
-        let disjoint = ColumnPredicate::Or(
-            Box::new(i64_cmp(Operator::Lt, 0)),
-            Box::new(i64_cmp(Operator::Gt, 100)),
-        );
-        let impossible = ColumnPredicate::And(
-            Box::new(i64_cmp(Operator::Gt, 20)),
-            Box::new(i64_cmp(Operator::Lt, 10)),
-        );
-        let tautology = ColumnPredicate::Or(
-            Box::new(i64_cmp(Operator::Eq, 5)),
-            Box::new(i64_cmp(Operator::NotEq, 5)),
-        );
-        let classifier = Arc::new(
-            StaticClassification::for_predicates(vec![
-                StaticRule::ColumnFormula(0, range),
-                StaticRule::Literal(0, Operator::GtEq, ScalarValue::Int64(Some(25))),
-                StaticRule::Literal(0, Operator::LtEq, ScalarValue::Int64(Some(24))),
-                StaticRule::ColumnFormula(0, disjoint),
-                StaticRule::ColumnFormula(0, impossible),
-                StaticRule::ColumnFormula(0, tautology),
-            ])
-            .unwrap(),
-        );
-        assert_eq!(classifier.columns.len(), 1);
-        assert!(classifier.navigation.is_none());
-        assert_eq!(classifier.literal_bits, 0b11_1111);
+        let i64_cmp = |op, v| ColumnPredicate::Compare(op, i64_val(v));
+        let col0 = |p| StaticRule::ColumnFormula(0, p);
+        let cls = classifier([
+            col0(i64_cmp(Operator::GtEq, 16).and(i64_cmp(Operator::LtEq, 42))),
+            StaticRule::Literal(0, Operator::GtEq, i64_val(25)),
+            StaticRule::Literal(0, Operator::LtEq, i64_val(24)),
+            col0(i64_cmp(Operator::Lt, 0).or(i64_cmp(Operator::Gt, 100))),
+            col0(i64_cmp(Operator::Gt, 20).and(i64_cmp(Operator::Lt, 10))),
+            col0(i64_cmp(Operator::Eq, 5).or(i64_cmp(Operator::NotEq, 5))),
+        ]);
+        assert_eq!(cls.columns.len(), 1);
+        assert!(cls.navigation.is_none());
+        assert_eq!(cls.literal_bits, 0b11_1111);
 
-        let samples = [
-            Some(i64::MIN),
-            Some(-1),
-            Some(0),
-            Some(5),
-            Some(15),
-            Some(16),
-            Some(24),
-            Some(25),
-            Some(42),
-            Some(43),
-            Some(100),
-            Some(101),
-            Some(i64::MAX),
-            None,
-        ];
-        let batch = RecordBatch::try_from_iter([(
-            "qty",
-            Arc::new(Int64Array::from(samples.to_vec())) as ArrayRef,
-        )])?;
-        let mut masks = Vec::new();
-        classifier.append(&batch, 0..samples.len(), &mut masks)?;
-        for (sample, &mask) in samples.iter().zip(&masks) {
+        let (lo, hi) = (i64::MIN, i64::MAX);
+        let samples =
+            with_null(&[lo, -1, 0, 5, 15, 16, 24, 25, 42, 43, 100, 101, hi], &[]);
+        let batch = batch_of([i64_col(samples.clone())])?;
+        let masks = classify_masks(&cls, &batch, 0..samples.len())?;
+        for (sample, mask) in samples.iter().zip(masks) {
             let expected = sample.map_or(0, |v| {
                 u64::from((16..=42).contains(&v))
                     | (u64::from(v >= 25) << 1)
@@ -1531,212 +1376,128 @@ mod tests {
         }
 
         // Pre-sort partition filter sees ColumnFormula bits identically to atomic literals.
-        let filter = classifier.partition_filter(0b111, &[]).unwrap();
+        let filter = cls.partition_filter(0b111, &[]).unwrap();
         assert_eq!(filter.required_mask(), 0b111);
-        let group_batch = RecordBatch::try_from_iter([(
-            "qty",
-            Arc::new(Int64Array::from(vec![Some(10), Some(30), Some(50), None]))
-                as ArrayRef,
-        )])?;
-        let mut groups = [0_u64; 2];
-        filter.accumulate_batch(&group_batch, &[0, 0, 1, 1], &mut groups)?;
-        // Group 0 has 10 (bit 2) and 30 (bits 0, 1) -> satisfies 0b111.
-        // Group 1 has 50 (bit 1 only) and NULL -> missing bits 0 and 2.
-        assert_eq!(groups, [0b111, 0b010]);
+        let groups = batch_of([i64_col(vec![Some(10), Some(30), Some(50), None])])?;
+        // Group 0 has 10 (bit 2) and 30 (bits 0, 1) -> 0b111; group 1 has 50 (bit 1) and NULL -> 0b010.
+        assert_eq!(
+            filter_groups(&filter, &groups, &[0, 0, 1, 1])?,
+            [0b111, 0b010]
+        );
 
         // Decimal128 range conjunction (C47 shape) compiles into one 3-interval search.
         let dec = |v| ScalarValue::Decimal128(Some(v), 15, 2);
-        let dec_range = ColumnPredicate::And(
-            Box::new(ColumnPredicate::Compare(Operator::GtEq, dec(10_000_000))),
-            Box::new(ColumnPredicate::Compare(Operator::Lt, dec(25_000_000))),
-        );
-        let dec_cls = StaticClassification::for_predicates(vec![
+        let dec_cmp = |op, v| ColumnPredicate::Compare(op, dec(v));
+        let dec_cls = classifier([
             StaticRule::Literal(0, Operator::Lt, dec(10_000_000)),
-            StaticRule::ColumnFormula(0, dec_range),
+            col0(
+                dec_cmp(Operator::GtEq, 10_000_000)
+                    .and(dec_cmp(Operator::Lt, 25_000_000)),
+            ),
             StaticRule::Literal(0, Operator::GtEq, dec(25_000_000)),
-        ])
-        .unwrap();
+        ]);
         assert_eq!(dec_cls.columns.len(), 1);
         assert!(dec_cls.navigation.is_none());
-        let dec_samples = [
-            Some(9_999_999_i128),
-            Some(10_000_000),
-            Some(24_999_999),
-            Some(25_000_000),
-            None,
-        ];
-        let dec_batch = RecordBatch::try_from_iter([(
-            "price",
-            Arc::new(
-                Decimal128Array::from(dec_samples.to_vec())
-                    .with_precision_and_scale(15, 2)?,
-            ) as ArrayRef,
-        )])?;
-        let mut dec_masks = Vec::new();
-        dec_cls.append(&dec_batch, 0..dec_samples.len(), &mut dec_masks)?;
-        assert_eq!(dec_masks, [0b001, 0b010, 0b010, 0b100, 0]);
+        let dec_raw = [9_999_999, 10_000_000, 24_999_999, 25_000_000];
+        let dec_batch = batch_of([dec_col(with_null(&dec_raw, &[]), 15, 2)?])?;
+        assert_eq!(
+            classify_masks(&dec_cls, &dec_batch, 0..5)?,
+            [0b001, 0b010, 0b010, 0b100, 0]
+        );
 
         // Float64 range preserves normalized -0.0 and total-order NaN/Inf/NULL.
-        let f_cmp = |op, v| ColumnPredicate::Compare(op, ScalarValue::Float64(Some(v)));
-        let f_cls = StaticClassification::for_predicates(vec![
-            StaticRule::ColumnFormula(
-                0,
-                ColumnPredicate::And(
-                    Box::new(f_cmp(Operator::GtEq, 0.0)),
-                    Box::new(f_cmp(Operator::LtEq, 1.0)),
-                ),
-            ),
+        let flt_cmp = |op, v| ColumnPredicate::Compare(op, ScalarValue::Float64(Some(v)));
+        let f_cls = classifier([
+            col0(flt_cmp(Operator::GtEq, 0.0).and(flt_cmp(Operator::LtEq, 1.0))),
             StaticRule::Literal(0, Operator::Gt, ScalarValue::Float64(Some(1.0))),
-        ])
-        .unwrap();
-        let f_samples = [
-            Some(f64::NEG_INFINITY),
-            Some(-0.0),
-            Some(0.0),
-            Some(0.5),
-            Some(1.0),
-            Some(f64::INFINITY),
-            Some(f64::NAN),
-            None,
-        ];
-        let f_batch = RecordBatch::try_from_iter([(
-            "v",
-            Arc::new(Float64Array::from(f_samples.to_vec())) as ArrayRef,
-        )])?;
-        let mut f_masks = Vec::new();
-        f_cls.append(&f_batch, 0..f_samples.len(), &mut f_masks)?;
-        assert_eq!(f_masks, [0, 1, 1, 1, 1, 2, 2, 0]);
+        ]);
+        let (neg_inf, inf, nan) = (f64::NEG_INFINITY, f64::INFINITY, f64::NAN);
+        let f_raw = [neg_inf, -0.0, 0.0, 0.5, 1.0, inf, nan];
+        let f_batch = batch_of([Arc::new(Float64Array::from(with_null(&f_raw, &[])))])?;
+        assert_eq!(
+            classify_masks(&f_cls, &f_batch, 0..8)?,
+            [0, 1, 1, 1, 1, 2, 2, 0]
+        );
 
         // Shifted FormulaBank + large (>32 leaf) non-homogeneous ColumnFormula must
         // keep standalone ColumnThresholds instead of failing classification.
-        let mut big_or = i64_cmp(Operator::Eq, 1);
-        for v in 2..=32 {
-            big_or =
-                ColumnPredicate::Or(Box::new(big_or), Box::new(i64_cmp(Operator::Eq, v)));
-        }
-        let big_mixed =
-            ColumnPredicate::And(Box::new(big_or), Box::new(i64_cmp(Operator::Lt, 100)));
+        let big_or = (2..=32).fold(i64_cmp(Operator::Eq, 1), |acc, v| {
+            acc.or(i64_cmp(Operator::Eq, v))
+        });
+        let big_mixed = big_or.and(i64_cmp(Operator::Lt, 100));
         assert_eq!(big_mixed.leaf_count(), 33);
         assert!(!big_mixed.is_homogeneous());
-        let shifted = StaticRule::Formula(StaticFormula::And(
-            Box::new(StaticFormula::Atom(StaticAtom::Literal(
-                0,
-                Operator::Gt,
-                ScalarValue::Int64(Some(0)),
-            ))),
-            Box::new(StaticFormula::Atom(StaticAtom::Compare(
-                1,
-                Operator::Gt,
-                Neighbor {
-                    column: 1,
-                    shift: -1,
-                    default: None,
-                },
-            ))),
+        let shifted = StaticRule::Formula(f_and(
+            f_lit(0, Operator::Gt, i64_val(0)),
+            f_cmp(1, Operator::Gt, -1),
         ));
         let mixed_cls = StaticClassification::for_predicates(vec![
             shifted,
-            StaticRule::ColumnFormula(0, big_mixed),
+            col0(big_mixed),
         ])
         .expect(
             "large non-homogeneous ColumnFormula should fall back to ColumnThresholds",
         );
         assert_eq!(mixed_cls.columns.len(), 1);
-        let check_batch = RecordBatch::try_from_iter([
-            (
-                "k",
-                Arc::new(Int64Array::from(vec![Some(1), Some(32), Some(33), None]))
-                    as ArrayRef,
-            ),
-            (
-                "p",
-                Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(3), Some(4)]))
-                    as ArrayRef,
-            ),
+        let check = batch_of([
+            i64_col(vec![Some(1), Some(32), Some(33), None]),
+            i64_col(vec![Some(1), Some(2), Some(3), Some(4)]),
         ])?;
-        let mut check_masks = Vec::new();
-        mixed_cls.append(&check_batch, 0..4, &mut check_masks)?;
-        assert_eq!(check_masks, [2, 2, 0, 0]);
+        assert_eq!(classify_masks(&mixed_cls, &check, 0..4)?, [2, 2, 0, 0]);
         Ok(())
     }
 
     #[test]
     fn boolean_threshold_search_and_all_of_vs_any_of_partition_filters() -> Result<()> {
-        use crate::nfa::RequiredAnchor;
-
         // Independent value (bit offset 3) and validity (bit offset 5) slices with set bits under NULLs.
-        let col0 = Arc::new(BooleanArray::new(
-            BooleanBuffer::from(vec![
-                false, true, false, true, false, true, false, true, true, false, true,
-                false,
-            ])
-            .slice(3, 9),
-            Some(NullBuffer::new(
+        let batch = batch_of([
+            Arc::new(BooleanArray::new(
                 BooleanBuffer::from(vec![
-                    true, false, true, true, false, true, true, false, true, false, true,
-                    false, true, true,
+                    false, true, false, true, false, true, false, true, true, false,
+                    true, false,
                 ])
-                .slice(5, 9),
+                .slice(3, 9),
+                Some(NullBuffer::new(
+                    BooleanBuffer::from(vec![
+                        true, false, true, true, false, true, true, false, true, false,
+                        true, false, true, true,
+                    ])
+                    .slice(5, 9),
+                )),
             )),
-        )) as ArrayRef;
-        let col1 = Arc::new(BooleanArray::from(vec![
-            Some(false),
-            Some(true),
-            Some(false),
-            None,
-            Some(true),
-            Some(false),
-            Some(false),
-            Some(true),
-            Some(false),
-        ])) as ArrayRef;
-        let batch = RecordBatch::try_from_iter([("b0", col0), ("b1", col1)])?;
+            Arc::new(BooleanArray::from(with_null(
+                &[false, true, false],
+                &[true, false, false, true, false],
+            ))),
+        ])?;
 
-        let cls = Arc::new(
-            StaticClassification::for_predicates(vec![
-                StaticRule::Literal(0, Operator::Eq, ScalarValue::Boolean(Some(true))),
-                StaticRule::Literal(0, Operator::Eq, ScalarValue::Boolean(Some(false))),
-                StaticRule::Literal(1, Operator::Eq, ScalarValue::Boolean(Some(true))),
-            ])
-            .unwrap(),
+        let bool_eq = |col, v| {
+            StaticRule::Literal(col, Operator::Eq, ScalarValue::Boolean(Some(v)))
+        };
+        let cls = classifier([bool_eq(0, true), bool_eq(0, false), bool_eq(1, true)]);
+        assert_eq!(
+            classify_masks(&cls, &batch, 1..8)?,
+            [0b110, 0, 0b010, 0b100, 0b001, 0, 0b101]
         );
-        let mut masks = Vec::new();
-        cls.append(&batch, 1..8, &mut masks)?;
-        assert_eq!(masks, [0b110, 0, 0b010, 0b100, 0b001, 0, 0b101]);
 
         let all_of = cls.partition_filter(0b101, &[]).expect("all-of");
         assert!(all_of.display_summary().starts_with("required_bool_cols=["));
         assert_eq!(all_of.referenced_columns(), vec![0, 1]);
 
         // Requiring `b0 == false` or disjunctive `any_of` stays on ClassifiedPartitionFilter.
-        let needs_false = cls.partition_filter(0b010, &[]).expect("false filter");
-        assert!(
-            needs_false
-                .display_summary()
-                .starts_with("packed_comparisons=")
-        );
+        let false_f = cls.partition_filter(0b010, &[]).expect("false filter");
+        assert!(false_f.display_summary().starts_with("packed_comparisons="));
 
         let any_of = cls
-            .partition_filter(
-                0,
-                &[RequiredAnchor {
-                    mask: 0b101,
-                    min_before: 0,
-                    max_before: Some(0),
-                }],
-            )
+            .partition_filter(0, &anchor(0b101, Some(0)))
             .expect("any-of");
         assert!(any_of.display_summary().contains("any_of=0x5"));
-        let b0_only = RecordBatch::try_from_iter([
-            ("b0", Arc::new(BooleanArray::from(vec![true])) as ArrayRef),
-            ("b1", Arc::new(BooleanArray::from(vec![false])) as ArrayRef),
+        let b0_only = batch_of([
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(BooleanArray::from(vec![false])),
         ])?;
-        let mut group_masks = [0_u64];
-        any_of.accumulate_batch(&b0_only, &[0], &mut group_masks)?;
-        assert_eq!(
-            group_masks[0] & any_of.required_mask(),
-            any_of.required_mask()
-        );
+        let groups = filter_groups(&any_of, &b0_only, &[0])?;
+        assert_eq!(groups[0] & any_of.required_mask(), any_of.required_mask());
         Ok(())
     }
 }

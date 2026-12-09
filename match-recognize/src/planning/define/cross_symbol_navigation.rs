@@ -609,6 +609,10 @@ mod tests {
         )))
     }
 
+    fn nav1(is_next: bool, value: Expr, default: Expr) -> Expr {
+        nav_expr(is_next, value, 1, default, mask_a(), None)
+    }
+
     fn mask_a() -> Expr {
         col(classifier_bits_col_name("A"))
     }
@@ -644,25 +648,92 @@ mod tests {
             Field::new("e", DataType::Decimal128(37, 0), true),
         ])
         .expect("schema");
-        let prev = Expr::WindowFunction(Box::new(WindowFunction {
-            fun: WindowFunctionDefinition::AggregateUDF(
-                crate::functions::udaf::mr_prev_udaf(),
-            ),
-            params: canonical_define_navigation_window_params(
-                partition_by,
-                vec![
-                    value,
-                    lit(depth),
-                    lit(-1_i64),
-                    valid_match_row_expr(),
-                    mask_a(),
-                ],
-            ),
-        }))
-        .gt(lit(0_i64));
+        let mut window = nav_window(false, value, depth, lit(-1_i64), mask_a(), None);
+        window
+            .params
+            .partition_by
+            .splice(0..0, partition_by.iter().cloned());
         fixture
-            .prepare(prev, partition_by, order_by, disable_managed)
+            .prepare(
+                Expr::WindowFunction(Box::new(window)).gt(lit(0_i64)),
+                partition_by,
+                order_by,
+                disable_managed,
+            )
             .expect("navigation preparation")
+    }
+
+    fn assert_deferred_prepare(fixture: &NavFixture, nav: Expr) -> Result<()> {
+        assert!(fixture.eligible(&nav, true).is_none(), "{nav}");
+        let prepared = fixture.prepare(nav.is_not_null(), &[], &[], false)?;
+        assert!(prepared.prepared_exprs.is_empty());
+        assert!(prepared.managed_aggregates.is_empty());
+        assert!(matches!(
+            prepared.symbol_plans[1].predicate.match_aware(),
+            Some(CandidatePredicate::History { local: None, .. })
+        ));
+        Ok(())
+    }
+
+    fn assert_unsafe_type_matrix(
+        data_type: DataType,
+        bool_default: ScalarValue,
+        check_prepare: bool,
+    ) -> Result<NavFixture> {
+        let fixture = NavFixture::new(vec![
+            Field::new("r", data_type.clone(), true),
+            Field::new("v", DataType::Int64, true),
+        ])?;
+        // The Boolean result is safe, but candidate evaluation would shift
+        // the unsafe input before selecting the target row.
+        let candidate = fallible_case("v", col("r").is_null(), Some(lit(false)));
+        assert_eq!(
+            candidate.get_type(fixture.schema.as_ref())?,
+            DataType::Boolean
+        );
+        assert!(!crate::planning::expr_safety::can_precompute(
+            &candidate,
+            &fixture.schema
+        ));
+        let typed_null = ScalarValue::try_from(&data_type)?;
+        for is_next in [false, true] {
+            // Five arguments represent qualified PREV/NEXT. Seven retain
+            // the FIRST/LAST anchor and its logical offset.
+            for anchor in [None, Some(true), Some(false)] {
+                for (value, default, eligible) in [
+                    (col("r"), ScalarValue::Null, false),
+                    (candidate.clone(), bool_default.clone(), false),
+                    (lit(ScalarValue::Null), typed_null.clone(), false),
+                    // Preparing IS NULL does not shift the unsafe column.
+                    (col("r").is_null(), bool_default.clone(), true),
+                ] {
+                    let nav = nav_expr(
+                        is_next,
+                        value,
+                        1,
+                        lit(default),
+                        mask_a(),
+                        anchor.map(|is_first| (lit(is_first), lit(0_u64))),
+                    );
+                    assert_eq!(
+                        fixture.eligible(&nav, true).is_some(),
+                        eligible,
+                        "{data_type}: {nav}"
+                    );
+                    if !eligible {
+                        let (input, bindings, rewritten) =
+                            fixture.materialize(nav.clone(), true)?;
+                        assert!(bindings.is_empty(), "{data_type}: {nav}");
+                        assert!(matches!(input, LogicalPlan::EmptyRelation(_)));
+                        assert_eq!(rewritten, nav);
+                        if check_prepare && anchor.is_none() {
+                            assert_deferred_prepare(&fixture, nav)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(fixture)
     }
 
     #[test]
@@ -673,10 +744,8 @@ mod tests {
             Arc::new(Field::new("run_ends", DataType::Int16, false)),
             Arc::new(Field::new("values", DataType::Int64, true)),
         );
-        let fixture = NavFixture::new(vec![
-            Field::new("r", ree.clone(), true),
-            Field::new("v", DataType::Int64, true),
-        ])?;
+        let fixture =
+            assert_unsafe_type_matrix(ree, ScalarValue::Boolean(Some(false)), true)?;
         for is_next in [false, true] {
             let plain =
                 nav_window(is_next, col("v"), 1, lit(ScalarValue::Null), mask_a(), None);
@@ -685,72 +754,25 @@ mod tests {
                     .eligible(&Expr::WindowFunction(Box::new(plain.clone())), true)
                     .is_some()
             );
-            let mut filtered = plain.clone();
-            filtered.params.filter = Some(Box::new(lit(false)));
-            let mut distinct = plain.clone();
-            distinct.params.distinct = true;
-            let mut ignore_nulls = plain.clone();
-            ignore_nulls.params.null_treatment = Some(NullTreatment::IgnoreNulls);
-            let mut respect_nulls = plain;
-            respect_nulls.params.null_treatment = Some(NullTreatment::RespectNulls);
-            // A safe Boolean expression can still be prepared without shifting
-            // its REE input or synthesizing an REE literal.
-            assert!(
-                fixture
-                    .eligible(
-                        &nav_expr(
-                            is_next,
-                            col("r").is_null(),
-                            1,
-                            lit(false),
-                            mask_a(),
-                            None
-                        ),
-                        true,
-                    )
-                    .is_some()
-            );
-            for window in [
-                nav_window(is_next, col("r"), 1, lit(ScalarValue::Null), mask_a(), None),
-                nav_window(
+            let decorated = |mutate: fn(&mut WindowFunction)| {
+                let mut window = plain.clone();
+                mutate(&mut window);
+                Expr::WindowFunction(Box::new(window))
+            };
+            for expr in [
+                nav1(
                     is_next,
                     fallible_case("v", col("r"), Some(col("r"))),
-                    1,
                     lit(ScalarValue::Null),
-                    mask_a(),
-                    None,
                 ),
-                // The result is Boolean, but shifting r still needs an unsafe NULL.
-                nav_window(
-                    is_next,
-                    fallible_case("v", col("r").is_null(), Some(col("r").is_null())),
-                    1,
-                    lit(false),
-                    mask_a(),
-                    None,
-                ),
-                nav_window(
-                    is_next,
-                    lit(ScalarValue::Null),
-                    1,
-                    lit(ScalarValue::try_from(&ree)?),
-                    mask_a(),
-                    None,
-                ),
-                filtered,
-                distinct,
-                ignore_nulls,
-                respect_nulls,
+                decorated(|w| w.params.filter = Some(Box::new(lit(false)))),
+                decorated(|w| w.params.distinct = true),
+                decorated(|w| w.params.null_treatment = Some(NullTreatment::IgnoreNulls)),
+                decorated(|w| {
+                    w.params.null_treatment = Some(NullTreatment::RespectNulls);
+                }),
             ] {
-                let expr = Expr::WindowFunction(Box::new(window));
-                assert!(fixture.eligible(&expr, true).is_none(), "{expr}");
-                let prepared = fixture.prepare(expr.is_not_null(), &[], &[], false)?;
-                assert!(prepared.prepared_exprs.is_empty());
-                assert!(prepared.managed_aggregates.is_empty());
-                assert!(matches!(
-                    prepared.symbol_plans[1].predicate.match_aware(),
-                    Some(CandidatePredicate::History { local: None, .. })
-                ));
+                assert_deferred_prepare(&fixture, expr)?;
             }
             for (first, offset) in [
                 (lit(ScalarValue::Boolean(None)), lit(1_u64)),
@@ -781,59 +803,7 @@ mod tests {
             dictionary.clone(),
             DataType::Struct(vec![Field::new("d", dictionary, true)].into()),
         ] {
-            let fixture = NavFixture::new(vec![
-                Field::new("v", data_type.clone(), true),
-                Field::new("n", DataType::Int64, true),
-            ])?;
-            // The Boolean result is safe, but candidate evaluation would shift
-            // the dictionary-bearing input before selecting the target row.
-            let candidate = fallible_case("n", col("v").is_null(), Some(lit(false)));
-            assert_eq!(
-                candidate.get_type(fixture.schema.as_ref())?,
-                DataType::Boolean
-            );
-            assert!(!crate::planning::expr_safety::can_precompute(
-                &candidate,
-                &fixture.schema
-            ));
-            for is_next in [false, true] {
-                // Five arguments represent qualified PREV/NEXT. Seven retain
-                // the FIRST/LAST anchor and its logical offset.
-                for anchor in [None, Some(true), Some(false)] {
-                    for (value, default, eligible) in [
-                        (col("v"), ScalarValue::Null, false),
-                        (candidate.clone(), ScalarValue::Boolean(None), false),
-                        (
-                            lit(ScalarValue::Null),
-                            ScalarValue::try_from(&data_type)?,
-                            false,
-                        ),
-                        // Preparing IS NULL does not materialize the dictionary.
-                        (col("v").is_null(), ScalarValue::Boolean(None), true),
-                    ] {
-                        let nav = nav_expr(
-                            is_next,
-                            value,
-                            1,
-                            lit(default),
-                            mask_a(),
-                            anchor.map(|is_first| (lit(is_first), lit(0_u64))),
-                        );
-                        assert_eq!(
-                            fixture.eligible(&nav, true).is_some(),
-                            eligible,
-                            "{data_type}: {nav}"
-                        );
-                        if !eligible {
-                            let (input, bindings, rewritten) =
-                                fixture.materialize(nav.clone(), true)?;
-                            assert!(bindings.is_empty(), "{data_type}: {nav}");
-                            assert!(matches!(input, LogicalPlan::EmptyRelation(_)));
-                            assert_eq!(rewritten, nav);
-                        }
-                    }
-                }
-            }
+            assert_unsafe_type_matrix(data_type, ScalarValue::Boolean(None), false)?;
         }
         Ok(())
     }
@@ -870,14 +840,7 @@ mod tests {
             ),
         ] {
             for default in [ScalarValue::Float64(Some(1.5)), ScalarValue::Null] {
-                let nav = nav_expr(
-                    false,
-                    value.clone(),
-                    1,
-                    lit(default.clone()),
-                    mask_a(),
-                    None,
-                );
+                let nav = nav1(false, value.clone(), lit(default.clone()));
                 let rewrite = fixture
                     .eligible(&nav, false)
                     .expect("mixed numeric branches must be eligible");
@@ -912,14 +875,7 @@ mod tests {
             datafusion::functions::core::coalesce().call(vec![col("i"), col("items")]),
             case_i(col("i").gt(lit(0_i64)), col("items")),
         ] {
-            let nav = nav_expr(
-                false,
-                value,
-                1,
-                lit(ScalarValue::Float64(Some(1.5))),
-                mask_a(),
-                None,
-            );
+            let nav = nav1(false, value, lit(ScalarValue::Float64(Some(1.5))));
             assert!(
                 fixture.eligible(&nav, false).is_none(),
                 "invalid branch coercion must decline the rewrite"
@@ -996,120 +952,48 @@ mod tests {
 
         // 3. Non-null defaults coerce to the value type; uncastable defaults fall back.
         let cast_s_i32 = cast_expr(col("s16"), DataType::Int32);
-        for (label, is_next, value, default, expected_default, expected_type) in [
-            (
-                "bare NEXT(i, 1, -1)",
-                true,
-                col("i"),
-                lit(-1_i64),
-                lit(-1_i64),
-                DataType::Int64,
-            ),
-            (
-                "PREV(v32, 1, 0.5)",
-                false,
-                col("v32"),
-                lit(0.5_f64),
-                lit(0_i32),
-                DataType::Int32,
-            ),
-            (
-                "NEXT(v32, 1, 0.5)",
-                true,
-                col("v32"),
-                lit(0.5_f64),
-                lit(0_i32),
-                DataType::Int32,
-            ),
-            (
-                "PREV(v32, 1, 1)",
-                false,
-                col("v32"),
-                lit(1_i64),
-                lit(1_i32),
-                DataType::Int32,
-            ),
-            (
-                "NEXT(v32, 1, 1)",
-                true,
-                col("v32"),
-                lit(1_i64),
-                lit(1_i32),
-                DataType::Int32,
-            ),
-            (
-                "PREV(v32, 1, '42')",
-                false,
-                col("v32"),
-                lit("42"),
-                lit(42_i32),
-                DataType::Int32,
-            ),
-            (
-                "compound PREV(CAST(s16 AS INT), 1, 0.5)",
-                false,
-                cast_s_i32.clone(),
-                lit(0.5_f64),
-                lit(0_i32),
-                DataType::Int32,
-            ),
-            (
-                "compound NEXT(CAST(s16 AS INT), 1, 0.5)",
-                true,
-                cast_s_i32.clone(),
-                lit(0.5_f64),
-                lit(0_i32),
-                DataType::Int32,
-            ),
-        ] {
-            let nav = nav_expr(is_next, value, 1, default, mask_a(), None);
-            let rewrite = fixture
-                .eligible(&nav, true)
-                .unwrap_or_else(|| panic!("{label} must be eligible"));
-            assert_eq!(lit(rewrite.default), expected_default, "{label}");
-            let NavigationValue::Prepared(Expr::WindowFunction(window)) = rewrite.value
-            else {
-                panic!("{label} must prepare a physical window");
-            };
-            assert_eq!(window.params.args[2], expected_default, "{label}");
-            assert_eq!(
-                Expr::WindowFunction(window).get_type(fixture.schema.as_ref())?,
-                expected_type,
-                "{label}"
-            );
-        }
-        for (label, is_next, value, default) in [
-            (
-                "bare PREV uncastable string",
-                false,
-                col("v32"),
-                lit("not_an_int"),
-            ),
-            (
-                "bare NEXT uncastable string",
-                true,
-                col("v32"),
-                lit("not_an_int"),
-            ),
-            ("bare PREV overflow", false, col("v32"), lit(i64::MAX)),
-            (
-                "compound PREV uncastable string",
-                false,
-                cast_s_i32,
-                lit("not_an_int"),
-            ),
-            (
-                "candidate PREV uncastable string",
-                false,
-                col("v32") + col("v32"),
-                lit("not_an_int"),
-            ),
-        ] {
-            let nav = nav_expr(is_next, value, 1, default, mask_a(), None);
-            assert!(
-                fixture.eligible(&nav, true).is_none(),
-                "{label} must fall back to Deferred"
-            );
+        for is_next in [false, true] {
+            for (value, default, expected_default, expected_type) in [
+                (col("i"), lit(-1_i64), lit(-1_i64), DataType::Int64),
+                (col("v32"), lit(0.5_f64), lit(0_i32), DataType::Int32),
+                (col("v32"), lit(1_i64), lit(1_i32), DataType::Int32),
+                (col("v32"), lit("42"), lit(42_i32), DataType::Int32),
+                (
+                    cast_s_i32.clone(),
+                    lit(0.5_f64),
+                    lit(0_i32),
+                    DataType::Int32,
+                ),
+            ] {
+                let nav = nav1(is_next, value, default);
+                let rewrite = fixture
+                    .eligible(&nav, true)
+                    .unwrap_or_else(|| panic!("{nav} must be eligible"));
+                assert_eq!(lit(rewrite.default), expected_default, "{nav}");
+                let NavigationValue::Prepared(Expr::WindowFunction(window)) =
+                    rewrite.value
+                else {
+                    panic!("{nav} must prepare a physical window");
+                };
+                assert_eq!(window.params.args[2], expected_default, "{nav}");
+                assert_eq!(
+                    Expr::WindowFunction(window).get_type(fixture.schema.as_ref())?,
+                    expected_type,
+                    "{nav}"
+                );
+            }
+            for (value, default) in [
+                (col("v32"), lit("not_an_int")),
+                (col("v32"), lit(i64::MAX)),
+                (cast_s_i32.clone(), lit("not_an_int")),
+                (col("v32") + col("v32"), lit("not_an_int")),
+            ] {
+                let nav = nav1(is_next, value, default);
+                assert!(
+                    fixture.eligible(&nav, true).is_none(),
+                    "{nav} must fall back to Deferred"
+                );
+            }
         }
         Ok(())
     }
@@ -1220,159 +1104,71 @@ mod tests {
         let fixture = NavFixture::new(vec![Field::new("v", DataType::Int64, true)])?;
         let classifier_is_not_null =
             col(MatchMetadataColumn::Classifier.as_ref()).is_not_null();
-        let cast_match_number = cast_expr(
-            col(MatchMetadataColumn::MatchNumber.as_ref()),
-            DataType::Int64,
-        );
-        let cast_v_plus_match_number = cast_expr(
-            col("v") + col(MatchMetadataColumn::MatchNumber.as_ref()),
-            DataType::Int64,
-        );
-        let cast_missing_column = cast_expr(col("missing"), DataType::Int64);
+        let match_number = col(MatchMetadataColumn::MatchNumber.as_ref());
+        let cast_match_number = cast_expr(match_number.clone(), DataType::Int64);
+        let cast_v_plus_match_number =
+            cast_expr(col("v") + match_number, DataType::Int64);
+        let unqualified = |value, default| {
+            nav_expr(true, value, 1, default, valid_match_row_expr(), None)
+        };
 
-        for (label, nav) in [
-            (
-                "unqualified NEXT(CLASSIFIER() IS NOT NULL)",
-                nav_expr(
-                    true,
-                    classifier_is_not_null.clone(),
-                    1,
-                    lit(false),
-                    valid_match_row_expr(),
-                    None,
-                ),
+        let next_classifier = unqualified(classifier_is_not_null.clone(), lit(false));
+        let next_match_number = unqualified(cast_match_number.clone(), lit(0_i64));
+        let prev_v_match_number = nav1(false, cast_v_plus_match_number, lit(0_i64));
+
+        for nav in [
+            next_classifier.clone(),
+            nav1(true, classifier_is_not_null, lit(false)),
+            next_match_number.clone(),
+            nav1(true, cast_match_number, lit(0_i64)),
+            prev_v_match_number.clone(),
+            unqualified(col("v"), lit(0_i64)),
+            nav_expr(
+                true,
+                col("v"),
+                1,
+                lit(0_i64),
+                col("__mr_classifier_unknown"),
+                None,
             ),
-            (
-                "scoped NEXT(CLASSIFIER() IS NOT NULL)",
-                nav_expr(
-                    true,
-                    classifier_is_not_null.clone(),
-                    1,
-                    lit(false),
-                    mask_a(),
-                    None,
-                ),
-            ),
-            (
-                "unqualified NEXT(CAST(MATCH_NUMBER() AS BIGINT))",
-                nav_expr(
-                    true,
-                    cast_match_number.clone(),
-                    1,
-                    lit(0_i64),
-                    valid_match_row_expr(),
-                    None,
-                ),
-            ),
-            (
-                "scoped NEXT(CAST(MATCH_NUMBER() AS BIGINT))",
-                nav_expr(
-                    true,
-                    cast_match_number.clone(),
-                    1,
-                    lit(0_i64),
-                    mask_a(),
-                    None,
-                ),
-            ),
-            (
-                "scoped PREV(CAST(v + MATCH_NUMBER() AS BIGINT))",
-                nav_expr(
-                    false,
-                    cast_v_plus_match_number.clone(),
-                    1,
-                    lit(0_i64),
-                    mask_a(),
-                    None,
-                ),
-            ),
-            (
-                "unqualified NEXT(v) with validity mask",
-                nav_expr(true, col("v"), 1, lit(0_i64), valid_match_row_expr(), None),
-            ),
-            (
-                "NEXT(v) with unknown classifier mask",
-                nav_expr(
-                    true,
-                    col("v"),
-                    1,
-                    lit(0_i64),
-                    col("__mr_classifier_unknown"),
-                    None,
-                ),
-            ),
-            (
-                "scoped PREV(CAST(missing AS BIGINT))",
-                nav_expr(false, cast_missing_column, 1, lit(0_i64), mask_a(), None),
+            nav1(
+                false,
+                cast_expr(col("missing"), DataType::Int64),
+                lit(0_i64),
             ),
         ] {
             assert!(
                 fixture.eligible(&nav, true).is_none(),
-                "{label} must remain Deferred"
+                "{nav} must remain Deferred"
             );
         }
 
         // Positive control: a static scoped NEXT over a table column is eligible.
         assert!(
             fixture
-                .eligible(
-                    &nav_expr(true, col("v"), 1, lit(0_i64), mask_a(), None),
-                    true
-                )
+                .eligible(&nav1(true, col("v"), lit(0_i64)), true)
                 .is_some()
         );
 
         // End-to-end input preparation keeps metadata navigation Deferred without FieldNotFound.
-        for (label, predicate) in [
-            (
-                "NEXT(CLASSIFIER() IS NOT NULL, 1, false)",
-                nav_expr(
-                    true,
-                    classifier_is_not_null,
-                    1,
-                    lit(false),
-                    valid_match_row_expr(),
-                    None,
-                ),
-            ),
-            (
-                "NEXT(CAST(MATCH_NUMBER() AS BIGINT), 1, 0) > 0",
-                nav_expr(
-                    true,
-                    cast_match_number,
-                    1,
-                    lit(0_i64),
-                    valid_match_row_expr(),
-                    None,
-                )
-                .gt(lit(0_i64)),
-            ),
-            (
-                "PREV(CAST(A.v + MATCH_NUMBER() AS BIGINT), 1, 0) > 0",
-                nav_expr(
-                    false,
-                    cast_v_plus_match_number,
-                    1,
-                    lit(0_i64),
-                    mask_a(),
-                    None,
-                )
-                .gt(lit(0_i64)),
-            ),
+        for predicate in [
+            next_classifier,
+            next_match_number.gt(lit(0_i64)),
+            prev_v_match_number.gt(lit(0_i64)),
         ] {
-            let prepared = fixture.prepare(predicate, &[], &[], false)?;
+            let prepared = fixture.prepare(predicate.clone(), &[], &[], false)?;
             let plan_text = prepared.input.display_indent().to_string();
             assert!(
                 !plan_text.contains("lag(") && !plan_text.contains("lead("),
-                "{label}: {plan_text}"
+                "{predicate}: {plan_text}"
             );
-            assert!(prepared.managed_aggregates.is_empty(), "{label}");
+            assert!(prepared.managed_aggregates.is_empty(), "{predicate}");
             assert!(
                 matches!(
                     prepared.symbol_plans[1].predicate.match_aware(),
                     Some(CandidatePredicate::History { local: None, .. })
                 ),
-                "{label}"
+                "{predicate}"
             );
         }
         Ok(())

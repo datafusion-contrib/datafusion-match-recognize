@@ -977,10 +977,197 @@ pub(super) fn reduce_summary_words(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{NormalizedPattern, Pattern, Symbol};
+    use crate::config::CancellationPolicy;
+    use crate::core::{
+        MatchSummaryField, NavigationOffsets, NormalizedPattern, Pattern,
+        RepetitionQuantifier, Symbol,
+    };
     use crate::execution::common::memory::new_unbounded_state_memory;
-    use datafusion::arrow::array::{Array, Int32Array};
+    use crate::execution::matching::ExecutableEdge;
+    use datafusion::arrow::array::{Array, Int32Array, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::ScalarValue;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type EdgeCase = (&'static str, bool, usize, i64, Option<i64>, Option<i64>);
+
+    const SHIFTED_EDGES: &[EdgeCase] = &[
+        // PREV(FIRST(v, 0), 2, -1) from row 3 -> row 1 (history / in-bounds) -> 20
+        ("prev_hist", false, 0, -2, Some(-1), Some(20)),
+        // PREV(FIRST(v, 1), 1, -1) from row 4 -> row 3 (in-bounds SQL NULL -> stays NULL)
+        ("prev_in_bounds_null", false, 1, -1, Some(-1), None),
+        // NEXT(LAST(v, 0), 1, -9) from row 7 -> out of bounds (partition 0..8) -> default -9
+        ("next_oob_default", true, 0, 1, Some(-9), Some(-9)),
+        // FIRST(v, 10) with default -7 -> anchor absent -> default -7
+        ("absent_default", false, 10, 0, Some(-7), Some(-7)),
+    ];
+
+    fn extent(start: u64, end: u64) -> Result<CompactSelection<'static>> {
+        CompactSelection::from_extent(
+            AbsoluteRow::new(start),
+            AbsoluteRow::new(end),
+            AbsoluteRow::new(end),
+        )
+    }
+
+    fn compile_a(one_or_more: bool) -> Result<Arc<CompiledAutomaton>> {
+        let sym = Pattern::Symbol(Symbol::Named("A".into()));
+        let pat = if one_or_more {
+            Pattern::Repetition(Box::new(sym), RepetitionQuantifier::OneOrMore)
+        } else {
+            sym
+        };
+        Ok(Arc::new(CompiledAutomaton::compile(
+            &NormalizedPattern::Ast(pat),
+            &["A".into()],
+        )?))
+    }
+
+    fn i64_batch(values: Vec<Option<i64>>) -> Result<(SchemaRef, RecordBatch)> {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(values))],
+        )?;
+        Ok((schema, batch))
+    }
+
+    fn new_acc(
+        compiled: &Arc<CompiledAutomaton>,
+        plan: &Arc<ExecutableOutputPlan>,
+        flush: usize,
+    ) -> Result<MatchAccumulator> {
+        MatchAccumulator::try_new_unbounded(Arc::clone(compiled), flush, Arc::clone(plan))
+    }
+
+    fn col_i64(batch: &RecordBatch, i: usize) -> &Int64Array {
+        batch.column(i).as_any().downcast_ref().unwrap()
+    }
+
+    fn emit_ctx<'a>(
+        partition: Range<usize>,
+        global_offset: usize,
+        batches: &'a BatchCollection,
+        pending_output: &'a mut PendingOutput,
+        history: Option<&'a SharedHistoryBuffer>,
+    ) -> MatchEmissionContext<'a> {
+        MatchEmissionContext {
+            partition,
+            global_offset,
+            batches,
+            pending_output,
+            history,
+        }
+    }
+
+    fn publish_compact(
+        acc: &mut MatchAccumulator,
+        selected: &CompactSelection<'_>,
+        mut ctx: MatchEmissionContext<'_>,
+        policy: YieldPolicy,
+    ) -> Result<PendingOutput> {
+        let mut progress = acc.begin_compact_match(1, selected, &ctx, &mut |_| Ok(()))?;
+        let mut governor = WorkGovernor::default();
+        let prepared = loop {
+            if let Some(done) = progress.advance(
+                acc,
+                selected,
+                ctx.reborrow(),
+                &mut governor,
+                policy,
+                || false,
+            )? {
+                break done;
+            }
+        };
+        let mut published = PendingOutput::default();
+        acc.prepare_match_publication(ctx.pending_output, &mut published)?;
+        acc.publish_prepared_match(prepared, ctx.pending_output, &mut published);
+        Ok(published)
+    }
+
+    fn edge_spec(
+        id: usize,
+        name: &str,
+        last: bool,
+        lo: usize,
+        shift: i64,
+        default: Option<i64>,
+    ) -> ExecutableDirectCountSummary {
+        ExecutableDirectCountSummary::new_edge_spec(
+            MatchSummaryField::new(id, Arc::new(Field::new(name, DataType::Int64, true))),
+            None,
+            ExecutableEdge {
+                input_column: 0,
+                last,
+                logical_offset: lo,
+                physical_shift: shift,
+                default_value: default.map(|v| ScalarValue::Int64(Some(v))),
+            },
+        )
+    }
+
+    fn assert_edge_row(batch: &RecordBatch, cases: &[EdgeCase]) {
+        assert_eq!((batch.num_rows(), batch.num_columns()), (1, cases.len()));
+        for (i, case) in cases.iter().enumerate() {
+            let col = col_i64(batch, i);
+            assert_eq!(
+                (!col.is_null(0)).then(|| col.value(0)),
+                case.5,
+                "column {i} ({})",
+                case.0,
+            );
+        }
+    }
+
+    struct ShiftedEdgeFixture {
+        schema: SchemaRef,
+        batch: RecordBatch,
+        compiled: Arc<CompiledAutomaton>,
+    }
+
+    impl ShiftedEdgeFixture {
+        fn new() -> Result<Self> {
+            // Partition rows 0..8: [10, 20, 30, NULL, 50, 60, 70, 80]
+            let rows = (1i64..=8).map(|i| (i != 4).then_some(i * 10)).collect();
+            let (schema, batch) = i64_batch(rows)?;
+            Ok(Self {
+                schema,
+                batch,
+                compiled: compile_a(true)?,
+            })
+        }
+
+        fn slice(&self, offset: usize, len: usize) -> Result<BatchCollection> {
+            BatchCollection::try_new(
+                vec![self.batch.slice(offset, len)],
+                Arc::clone(&self.schema),
+            )
+        }
+
+        fn plan(&self, cases: &[EdgeCase]) -> Result<Arc<ExecutableOutputPlan>> {
+            let summaries = cases
+                .iter()
+                .enumerate()
+                .map(|(id, &(n, last, lo, sh, def, _))| {
+                    edge_spec(id, n, last, lo, sh, def)
+                })
+                .collect();
+            let spec = MatchRecognizeOutputSpec::with_validated_navigation_offsets(
+                vec![],
+                vec![],
+                vec![],
+                NavigationOffsets::try_from_raw(2, 1).unwrap(),
+            );
+            ExecutableOutputPlan::try_direct_counts(
+                self.schema.as_ref(),
+                spec,
+                Arc::from([]),
+                summaries,
+                &self.compiled,
+            )
+        }
+    }
 
     #[test]
     fn cross_head_compact_winner_spans_history_into_current_batches() -> Result<()> {
@@ -997,8 +1184,7 @@ mod tests {
         history.append(full.slice(0, 2))?;
         history.append(full.slice(2, 1))?;
 
-        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
+        let compiled = compile_a(false)?;
         let plan = ExecutableOutputPlan::try_rows(
             schema.as_ref(),
             MatchRecognizeOutputSpec::new(vec![0], vec![], vec![]),
@@ -1006,127 +1192,50 @@ mod tests {
             RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
             &compiled,
         )?;
-
-        let selected = CompactSelection::from_extent(
-            AbsoluteRow::new(1),
-            AbsoluteRow::new(4),
-            AbsoluteRow::new(4),
-        )?;
-
-        // Without history, a cross-head winner is rejected against the current origin.
-        let mut without_history = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&compiled),
-            16,
-            Arc::clone(&plan),
-        )?;
-        let mut staged = PendingOutput::default();
-
-        let err = without_history
-            .begin_compact_match(
-                1,
-                &selected,
-                &MatchEmissionContext {
-                    partition: 0..6,
-                    global_offset: 3,
-                    batches: &tail,
-                    pending_output: &mut staged,
-                    history: None,
-                },
-                &mut |_| Ok(()),
-            )
-            .err()
-            .expect("cross-head compact winner without history must fail");
-        assert!(err.to_string().contains("invalid physical bounds"));
+        let selected = extent(1, 4)?;
 
         // With retained history, both in-batch and chunked compact paths emit rows
         // spanning history (rows 1..3) into the current head (rows 3..5).
         for flush_threshold in [16, 2] {
-            let mut acc = MatchAccumulator::try_new_unbounded(
-                Arc::clone(&compiled),
-                flush_threshold,
-                Arc::clone(&plan),
-            )?;
+            let mut acc = new_acc(&compiled, &plan, flush_threshold)?;
             let mut staged = PendingOutput::default();
-            let mut published = PendingOutput::default();
-            let mut progress = acc.begin_compact_match(
-                1,
+            let ctx = emit_ctx(0..6, 3, &tail, &mut staged, Some(&history));
+            let mut published = publish_compact(
+                &mut acc,
                 &selected,
-                &MatchEmissionContext {
-                    partition: 0..6,
-                    global_offset: 3,
-                    batches: &tail,
-                    pending_output: &mut staged,
-                    history: Some(&history),
-                },
-                &mut |_| Ok(()),
+                ctx,
+                YieldPolicy::from_test_budget(1),
             )?;
-            let mut governor = WorkGovernor::default();
-            let prepared = loop {
-                if let Some(done) = progress.advance(
-                    &mut acc,
-                    &selected,
-                    MatchEmissionContext {
-                        partition: 0..6,
-                        global_offset: 3,
-                        batches: &tail,
-                        pending_output: &mut staged,
-                        history: Some(&history),
-                    },
-                    &mut governor,
-                    YieldPolicy::from_test_budget(1),
-                    || false,
-                )? {
-                    break done;
-                }
-            };
-            acc.prepare_match_publication(&staged, &mut published)?;
-            acc.publish_prepared_match(prepared, &mut staged, &mut published);
             let mut emitted = Vec::new();
-            while let Some(batch) = published.pop_front() {
-                let values = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .unwrap();
-                emitted.extend(values.values().iter().copied());
-            }
-            if let Some(batch) = acc.flush_collection(&tail, 3, Some(&history), false)? {
-                let values = batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int32Array>()
-                    .unwrap();
-                emitted.extend(values.values().iter().copied());
+            for batch in std::iter::from_fn(|| published.pop_front())
+                .chain(acc.flush_collection(&tail, 3, Some(&history), false)?)
+            {
+                let a: &Int32Array = batch.column(0).as_any().downcast_ref().unwrap();
+                emitted.extend(a.values().iter().copied());
             }
             assert_eq!(emitted, vec![20, 30, 40, 50]);
         }
 
-        // Pruned history rows remain unreadable even with history attached.
+        // Without history, or after pruning past start, the winner is rejected.
         history.prune(2);
         assert_eq!(history.head_index(), 2);
-        let mut after_prune = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&compiled),
-            16,
-            Arc::clone(&plan),
-        )?;
-        let mut staged = PendingOutput::default();
-
-        let err = after_prune
-            .begin_compact_match(
-                1,
-                &selected,
-                &MatchEmissionContext {
-                    partition: 0..6,
-                    global_offset: 3,
-                    batches: &tail,
-                    pending_output: &mut staged,
-                    history: Some(&history),
-                },
-                &mut |_| Ok(()),
-            )
-            .err()
-            .expect("pruned history start must fail");
-        assert!(err.to_string().contains("invalid physical bounds"));
+        for (hist, msg) in [
+            (None, "cross-head compact winner without history must fail"),
+            (Some(&history), "pruned history start must fail"),
+        ] {
+            let mut acc = new_acc(&compiled, &plan, 16)?;
+            let mut staged = PendingOutput::default();
+            let err = acc
+                .begin_compact_match(
+                    1,
+                    &selected,
+                    &emit_ctx(0..6, 3, &tail, &mut staged, hist),
+                    &mut |_| Ok(()),
+                )
+                .err()
+                .expect(msg);
+            assert!(err.to_string().contains("invalid physical bounds"));
+        }
 
         Ok(())
     }
@@ -1134,40 +1243,20 @@ mod tests {
     #[test]
     fn wide_direct_counts_without_summary_history_yield_and_poll_cancellation_in_chunks()
     -> Result<()> {
-        use crate::config::CancellationPolicy;
-        use crate::core::MatchSummaryField;
-        use datafusion::arrow::array::Int64Array;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(vec![
-                Some(10),
-                Some(20),
-                Some(30),
-                Some(40),
-            ]))],
-        )?;
+        let (schema, batch) = i64_batch(vec![Some(10), Some(20), Some(30), Some(40)])?;
         let batches = BatchCollection::try_new(vec![batch], Arc::clone(&schema))?;
-
-        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
+        let compiled = compile_a(false)?;
         let summary_count = COARSE_WORK_BATCH_SIZE * 2 + 5;
         let summaries = (0..summary_count)
-            .map(|index| {
-                let field = MatchSummaryField::new(
-                    index,
-                    Arc::new(Field::new(
-                        format!("m{index}"),
-                        DataType::Int64,
-                        index % 3 != 0,
-                    )),
+            .map(|i| {
+                let f = MatchSummaryField::new(
+                    i,
+                    Arc::new(Field::new(format!("m{i}"), DataType::Int64, i % 3 != 0)),
                 );
-                if index % 3 == 0 {
-                    ExecutableDirectCountSummary::new(field, None)
+                if i % 3 == 0 {
+                    ExecutableDirectCountSummary::new(f, None)
                 } else {
-                    ExecutableDirectCountSummary::new_edge(field, None, 0, index % 3 == 2)
+                    ExecutableDirectCountSummary::new_edge(f, None, 0, i % 3 == 2)
                 }
             })
             .collect();
@@ -1178,56 +1267,33 @@ mod tests {
             summaries,
             &compiled,
         )?;
-        let selected = CompactSelection::from_extent(
-            AbsoluteRow::new(0),
-            AbsoluteRow::new(3),
-            AbsoluteRow::new(3),
-        )?;
+        let selected = extent(0, 3)?;
 
-        let mut acc = MatchAccumulator::try_new_unbounded(
-            Arc::clone(&compiled),
-            16,
-            Arc::clone(&plan),
-        )?;
+        let mut acc = new_acc(&compiled, &plan, 16)?;
         assert_eq!(acc.compact_demand(), ClassifierDemand::Symbols(0));
         let mut staged = PendingOutput::default();
         let mut published = PendingOutput::default();
-        let mut progress = acc.begin_compact_match(
-            1,
-            &selected,
-            &MatchEmissionContext {
-                partition: 0..4,
-                global_offset: 0,
-                batches: &batches,
-                pending_output: &mut staged,
-                history: None,
-            },
-            &mut |_| Ok(()),
-        )?;
-        assert!(matches!(progress.phase, Phase::Reductions(_)));
-
         let mut intermediate_work = Vec::new();
-        let prepared = loop {
-            let mut chunk_work = 0;
-            let step = acc.prepare_compact_match_chunk(
-                &mut progress,
-                &selected,
-                MatchEmissionContext {
-                    partition: 0..4,
-                    global_offset: 0,
-                    batches: &batches,
-                    pending_output: &mut staged,
-                    history: None,
-                },
-                &mut |units| {
-                    chunk_work += units;
-                    Ok(())
-                },
-            )?;
-            if let Some(done) = step {
-                break done;
+        let prepared = {
+            let mut ctx = emit_ctx(0..4, 0, &batches, &mut staged, None);
+            let mut progress =
+                acc.begin_compact_match(1, &selected, &ctx, &mut |_| Ok(()))?;
+            assert!(matches!(progress.phase, Phase::Reductions(_)));
+            loop {
+                let mut w = 0;
+                match acc.prepare_compact_match_chunk(
+                    &mut progress,
+                    &selected,
+                    ctx.reborrow(),
+                    &mut |u| {
+                        w += u;
+                        Ok(())
+                    },
+                )? {
+                    Some(done) => break done,
+                    None => intermediate_work.push(w),
+                }
             }
-            intermediate_work.push(chunk_work);
         };
         assert_eq!(
             intermediate_work,
@@ -1240,35 +1306,19 @@ mod tests {
             .expect("flushed wide direct-count summary row");
         assert_eq!(output.num_rows(), 1);
         assert_eq!(output.num_columns(), summary_count);
-        for index in 0..summary_count {
-            let values = output
-                .column(index)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let expected = match index % 3 {
-                0 => 4,
-                1 => 10,
-                _ => 40,
-            };
-            assert_eq!(values.value(0), expected, "summary column {index}");
+        for i in 0..summary_count {
+            assert_eq!(
+                col_i64(&output, i).value(0),
+                [4, 10, 40][i % 3],
+                "summary column {i}",
+            );
         }
 
-        let mut cancelling =
-            MatchAccumulator::try_new_unbounded(Arc::clone(&compiled), 16, plan)?;
+        let mut cancelling = new_acc(&compiled, &plan, 16)?;
         let mut staged = PendingOutput::default();
-        let mut preparation = cancelling.begin_compact_match(
-            1,
-            &selected,
-            &MatchEmissionContext {
-                partition: 0..4,
-                global_offset: 0,
-                batches: &batches,
-                pending_output: &mut staged,
-                history: None,
-            },
-            &mut |_| Ok(()),
-        )?;
+        let mut ctx = emit_ctx(0..4, 0, &batches, &mut staged, None);
+        let mut preparation =
+            cancelling.begin_compact_match(1, &selected, &ctx, &mut |_| Ok(()))?;
         let mut governor = WorkGovernor::default();
         governor.bind_cancellation_policy(CancellationPolicy::try_from_configured(
             COARSE_WORK_BATCH_SIZE,
@@ -1280,39 +1330,22 @@ mod tests {
             polls.fetch_add(1, Ordering::Relaxed);
             aborted.load(Ordering::Relaxed)
         };
-        let first = preparation.advance(
-            &mut cancelling,
-            &selected,
-            MatchEmissionContext {
-                partition: 0..4,
-                global_offset: 0,
-                batches: &batches,
-                pending_output: &mut staged,
-                history: None,
-            },
-            &mut governor,
-            YieldPolicy::from_test_budget(COARSE_WORK_BATCH_SIZE),
-            check_abort,
-        )?;
-        assert!(first.is_none());
+        let budget = YieldPolicy::from_test_budget(COARSE_WORK_BATCH_SIZE);
+        let mut step = || {
+            preparation.advance(
+                &mut cancelling,
+                &selected,
+                ctx.reborrow(),
+                &mut governor,
+                budget,
+                check_abort,
+            )
+        };
+        assert!(step()?.is_none());
         assert!(polls.load(Ordering::Relaxed) >= 1);
 
         aborted.store(true, Ordering::Relaxed);
-        let err = preparation
-            .advance(
-                &mut cancelling,
-                &selected,
-                MatchEmissionContext {
-                    partition: 0..4,
-                    global_offset: 0,
-                    batches: &batches,
-                    pending_output: &mut staged,
-                    history: None,
-                },
-                &mut governor,
-                YieldPolicy::from_test_budget(COARSE_WORK_BATCH_SIZE),
-                check_abort,
-            )
+        let err = step()
             .err()
             .expect("aborted wide summary preparation must fail during next chunk");
         assert!(err.to_string().contains("cancelled"), "{err}");
@@ -1322,308 +1355,52 @@ mod tests {
 
     #[test]
     fn direct_edge_offset_shift_defaults_and_history_floor() -> Result<()> {
-        use crate::core::{
-            MatchSummaryField, NavigationOffsets, NormalizedPattern, Pattern,
-            RepetitionQuantifier, Symbol,
-        };
-        use crate::execution::matching::ExecutableEdge;
-        use datafusion::arrow::array::Int64Array;
-        use datafusion::common::ScalarValue;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
-        // Partition rows 0..8: [10, 20, 30, NULL, 50, 60, 70, 80]
+        let fx = ShiftedEdgeFixture::new()?;
+        let tail = fx.slice(3, 5)?;
         // Split across history (0..3) and current head (3..8) so PREV from row 3
         // reaches into retained history and NEXT at end falls out of bounds.
-        let full = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(vec![
-                Some(10),
-                Some(20),
-                Some(30),
-                None,
-                Some(50),
-                Some(60),
-                Some(70),
-                Some(80),
-            ]))],
-        )?;
-        let tail = BatchCollection::try_new(vec![full.slice(3, 5)], Arc::clone(&schema))?;
         let mut history = SharedHistoryBuffer::new(
-            Arc::clone(&schema),
+            Arc::clone(&fx.schema),
             new_unbounded_state_memory().new_empty(),
         );
-        history.append(full.slice(0, 3))?;
+        history.append(fx.batch.slice(0, 3))?;
 
-        let pattern = NormalizedPattern::Ast(Pattern::Repetition(
-            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
-            RepetitionQuantifier::OneOrMore,
-        ));
-        let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-        let mk_field = |id: usize, name: &str| {
-            MatchSummaryField::new(id, Arc::new(Field::new(name, DataType::Int64, true)))
-        };
-        let summaries = vec![
-            // FIRST(v, 1) -> row 4 -> 50
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(0, "first_1"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: false,
-                    logical_offset: 1,
-                    physical_shift: 0,
-                    default_value: None,
-                },
-            ),
-            // LAST(v, 2) -> row 5 -> 60
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(1, "last_2"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: true,
-                    logical_offset: 2,
-                    physical_shift: 0,
-                    default_value: None,
-                },
-            ),
-            // PREV(FIRST(v, 0), 2, -1) from row 3 -> row 1 (in history!) -> 20
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(2, "prev_hist"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: false,
-                    logical_offset: 0,
-                    physical_shift: -2,
-                    default_value: Some(ScalarValue::Int64(Some(-1))),
-                },
-            ),
-            // PREV(FIRST(v, 1), 1, -1) from row 4 -> row 3 (in-bounds SQL NULL -> stays NULL!)
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(3, "prev_in_bounds_null"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: false,
-                    logical_offset: 1,
-                    physical_shift: -1,
-                    default_value: Some(ScalarValue::Int64(Some(-1))),
-                },
-            ),
-            // NEXT(LAST(v, 0), 1, -9) from row 7 -> out of bounds (partition 0..8) -> default -9
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(4, "next_oob_default"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: true,
-                    logical_offset: 0,
-                    physical_shift: 1,
-                    default_value: Some(ScalarValue::Int64(Some(-9))),
-                },
-            ),
-            // FIRST(v, 10) with default -7 -> anchor absent -> default -7
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(5, "absent_default"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: false,
-                    logical_offset: 10,
-                    physical_shift: 0,
-                    default_value: Some(ScalarValue::Int64(Some(-7))),
-                },
-            ),
+        let mut cases = vec![
+            // FIRST(v, 1) -> row 4 -> 50; LAST(v, 2) -> row 5 -> 60
+            ("first_1", false, 1, 0, None, Some(50)),
+            ("last_2", true, 2, 0, None, Some(60)),
         ];
-        let spec = MatchRecognizeOutputSpec::with_validated_navigation_offsets(
-            vec![],
-            vec![],
-            vec![],
-            NavigationOffsets::try_from_raw(2, 1).unwrap(),
-        );
-        let plan = ExecutableOutputPlan::try_direct_counts(
-            schema.as_ref(),
-            spec,
-            Arc::from([]),
-            summaries,
-            &compiled,
-        )?;
+        cases.extend_from_slice(SHIFTED_EDGES);
+
+        let plan = fx.plan(&cases)?;
         assert!(!plan.stream().emits_navigation_buffer_rows());
-        let mut acc =
-            MatchAccumulator::try_new_unbounded(Arc::clone(&compiled), 16, plan)?;
+        let mut acc = new_acc(&fx.compiled, &plan, 16)?;
         // Match covers rows 3..=7 (5 rows: [NULL, 50, 60, 70, 80]) inside partition 0..8.
-        let selected = CompactSelection::from_extent(
-            AbsoluteRow::new(3),
-            AbsoluteRow::new(7),
-            AbsoluteRow::new(7),
-        )?;
+        let selected = extent(3, 7)?;
         let mut staged = PendingOutput::default();
-        let mut published = PendingOutput::default();
-        let mut progress = acc.begin_compact_match(
-            1,
-            &selected,
-            &MatchEmissionContext {
-                partition: 0..8,
-                global_offset: 3,
-                batches: &tail,
-                pending_output: &mut staged,
-                history: Some(&history),
-            },
-            &mut |_| Ok(()),
-        )?;
-        let mut governor = WorkGovernor::default();
-        let prepared = loop {
-            if let Some(done) = progress.advance(
-                &mut acc,
-                &selected,
-                MatchEmissionContext {
-                    partition: 0..8,
-                    global_offset: 3,
-                    batches: &tail,
-                    pending_output: &mut staged,
-                    history: Some(&history),
-                },
-                &mut governor,
-                YieldPolicy::Disabled,
-                || false,
-            )? {
-                break done;
-            }
-        };
-        acc.prepare_match_publication(&staged, &mut published)?;
-        acc.publish_prepared_match(prepared, &mut staged, &mut published);
+        let ctx = emit_ctx(0..8, 3, &tail, &mut staged, Some(&history));
+        publish_compact(&mut acc, &selected, ctx, YieldPolicy::Disabled)?;
         // Retained source floor must pull back to row 1 for the history-resident PREV.
         assert_eq!(acc.min_buffered_row(), Some(1));
         let out = acc
             .flush_collection(&tail, 3, Some(&history), false)?
             .expect("flushed direct-edge batch");
-        assert_eq!(out.num_rows(), 1);
-        let col = |i: usize| {
-            let a = out.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
-            (!a.is_null(0)).then(|| a.value(0))
-        };
-        assert_eq!(col(0), Some(50));
-        assert_eq!(col(1), Some(60));
-        assert_eq!(col(2), Some(20));
-        assert_eq!(col(3), None);
-        assert_eq!(col(4), Some(-9));
-        assert_eq!(col(5), Some(-7));
+        assert_edge_row(&out, &cases);
         Ok(())
     }
 
     #[test]
     fn direct_winner_finalizes_shifted_edges_and_hands_off_evicted_history() -> Result<()>
     {
-        use crate::core::{
-            MatchSummaryField, NavigationOffsets, NormalizedPattern, Pattern,
-            RepetitionQuantifier, Symbol,
-        };
-        use crate::execution::matching::ExecutableEdge;
-        use datafusion::arrow::array::Int64Array;
-        use datafusion::common::ScalarValue;
-
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
-        let full_batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(vec![
-                Some(10),
-                Some(20),
-                Some(30),
-                None,
-                Some(50),
-                Some(60),
-                Some(70),
-                Some(80),
-            ]))],
-        )?;
-        let full =
-            BatchCollection::try_new(vec![full_batch.clone()], Arc::clone(&schema))?;
-        let tail =
-            BatchCollection::try_new(vec![full_batch.slice(3, 5)], Arc::clone(&schema))?;
-        let partial =
-            BatchCollection::try_new(vec![full_batch.slice(0, 7)], Arc::clone(&schema))?;
-
-        let pattern = NormalizedPattern::Ast(Pattern::Repetition(
-            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
-            RepetitionQuantifier::OneOrMore,
-        ));
-        let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-        let mk_field = |id: usize, name: &str| {
-            MatchSummaryField::new(id, Arc::new(Field::new(name, DataType::Int64, true)))
-        };
-        let summaries = vec![
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(0, "prev_in_bounds"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: false,
-                    logical_offset: 0,
-                    physical_shift: -2,
-                    default_value: Some(ScalarValue::Int64(Some(-1))),
-                },
-            ),
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(1, "prev_in_bounds_null"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: false,
-                    logical_offset: 1,
-                    physical_shift: -1,
-                    default_value: Some(ScalarValue::Int64(Some(-1))),
-                },
-            ),
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(2, "next_oob_default"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: true,
-                    logical_offset: 0,
-                    physical_shift: 1,
-                    default_value: Some(ScalarValue::Int64(Some(-9))),
-                },
-            ),
-            ExecutableDirectCountSummary::new_edge_spec(
-                mk_field(3, "absent_default"),
-                None,
-                ExecutableEdge {
-                    input_column: 0,
-                    last: false,
-                    logical_offset: 10,
-                    physical_shift: 0,
-                    default_value: Some(ScalarValue::Int64(Some(-7))),
-                },
-            ),
-        ];
-        let spec = MatchRecognizeOutputSpec::with_validated_navigation_offsets(
-            vec![],
-            vec![],
-            vec![],
-            NavigationOffsets::try_from_raw(2, 1).unwrap(),
-        );
-        let make_acc = || -> Result<MatchAccumulator> {
-            let plan = ExecutableOutputPlan::try_direct_counts(
-                schema.as_ref(),
-                spec.clone(),
-                Arc::from([]),
-                summaries.clone(),
-                &compiled,
-            )?;
-            MatchAccumulator::try_new_unbounded(Arc::clone(&compiled), 16, plan)
-        };
-        let selected = CompactSelection::from_extent(
-            AbsoluteRow::new(3),
-            AbsoluteRow::new(7),
-            AbsoluteRow::new(7),
-        )?;
+        let fx = ShiftedEdgeFixture::new()?;
+        let (full, tail, partial) = (fx.slice(0, 8)?, fx.slice(3, 5)?, fx.slice(0, 7)?);
+        let plan = fx.plan(SHIFTED_EDGES)?;
+        let selected = extent(3, 7)?;
+        let mut governor = WorkGovernor::default();
 
         // 1. Closed partition retained in BatchCollection: direct publication succeeds.
-        let mut acc = make_acc()?;
+        let mut acc = new_acc(&fx.compiled, &plan, 16)?;
         assert!(acc.can_append_direct_winner());
-        let mut governor = WorkGovernor::default();
         assert!(acc.try_publish_direct_winner(
             1,
             &selected,
@@ -1634,55 +1411,31 @@ mod tests {
             || false,
             |_, _| None,
         )?);
-        assert_eq!(acc.min_buffered_row(), Some(1));
-        assert_eq!(acc.len(), 1);
+        assert_eq!((acc.min_buffered_row(), acc.len()), (Some(1), 1));
         let out = acc
             .flush_collection(&full, 0, None, false)?
             .expect("flushed direct batch");
-        let col = |i: usize| {
-            let a = out.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
-            (!a.is_null(0)).then(|| a.value(0))
-        };
-        assert_eq!(col(0), Some(20));
-        assert_eq!(col(1), None);
-        assert_eq!(col(2), Some(-9));
-        assert_eq!(col(3), Some(-7));
+        assert_edge_row(&out, SHIFTED_EDGES);
 
         // 2. PREV reaches row 1 < global_offset 3 (evicted to history): clean handoff.
-        let mut handoff_prev = make_acc()?;
-        assert!(!handoff_prev.try_publish_direct_winner(
-            1,
-            &selected,
-            0..8,
-            3,
-            &tail,
-            &mut governor,
-            || false,
-            |_, _| None,
-        )?);
-        assert_eq!(handoff_prev.len(), 0);
-        assert_eq!(handoff_prev.matches_emitted, 0);
-        assert_eq!(handoff_prev.min_buffered_row(), None);
-
         // 3. Partition end exceeds currently readable rows: clean handoff before NEXT shift.
-        let shorter = CompactSelection::from_extent(
-            AbsoluteRow::new(3),
-            AbsoluteRow::new(6),
-            AbsoluteRow::new(6),
-        )?;
-        let mut handoff_next = make_acc()?;
-        assert!(!handoff_next.try_publish_direct_winner(
-            1,
-            &shorter,
-            0..8,
-            0,
-            &partial,
-            &mut governor,
-            || false,
-            |_, _| None,
-        )?);
-        assert_eq!(handoff_next.len(), 0);
-        assert_eq!(handoff_next.matches_emitted, 0);
+        let shorter = extent(3, 6)?;
+        for (sel, offset, src) in [(&selected, 3, &tail), (&shorter, 0, &partial)] {
+            let mut handoff = new_acc(&fx.compiled, &plan, 16)?;
+            assert!(!handoff.try_publish_direct_winner(
+                1,
+                sel,
+                0..8,
+                offset,
+                src,
+                &mut governor,
+                || false,
+                |_, _| None,
+            )?);
+            assert_eq!(handoff.len(), 0);
+            assert_eq!(handoff.matches_emitted, 0);
+            assert_eq!(handoff.min_buffered_row(), None);
+        }
         Ok(())
     }
 }
