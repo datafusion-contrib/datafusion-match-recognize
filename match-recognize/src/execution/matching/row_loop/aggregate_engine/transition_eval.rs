@@ -249,6 +249,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
 
         let mut provider = ValueProvider::Row {
             arguments: &mut self.state.scratch.pre_evaluated_aggs,
+            argument_bytes: &mut self.state.scratch.pre_evaluated_agg_bytes,
             argument_memory: &self.state.argument_memory,
             programs: self.matcher.program.aggregate_programs(),
             cached_batch: &mut self.cached_batch,

@@ -1208,6 +1208,7 @@ fn evaluate_wide_arguments(
     let programs = engine.matcher.program.aggregate_programs();
     let mut provider = ValueProvider::Row {
         arguments: &mut engine.state.scratch.pre_evaluated_aggs,
+        argument_bytes: &mut engine.state.scratch.pre_evaluated_agg_bytes,
         argument_memory: &engine.state.argument_memory,
         programs,
         cached_batch: &mut engine.cached_batch,
