@@ -73,7 +73,6 @@ fn case_with_values(
         OutputBatchBuilder::try_new(
             Arc::clone(resolved.stream()),
             16,
-            3,
             new_unbounded_state_memory().new_empty(),
         )
         .unwrap(),
@@ -404,7 +403,6 @@ fn selected_edges_resolve_retained_coordinates_and_release_denied_work() -> Resu
             Arc::clone(summaries),
             Arc::clone(&compiled),
             ROWS + 1,
-            ROWS + 1,
             memory,
         )?;
         let mut completed = |_| Ok(());
@@ -490,7 +488,6 @@ fn atomic_gather_merges_nested_dictionary_values_across_sources() {
     let mut builder = OutputBatchBuilder::try_new(
         Arc::clone(output.stream()),
         16,
-        0,
         new_unbounded_state_memory().new_empty(),
     )
     .unwrap();
@@ -884,7 +881,7 @@ fn projection_builder(
         RowsPerMatch::AllRows(EmptyMatchesMode::Show),
         &compiled,
     )?;
-    OutputBatchBuilder::try_new(Arc::clone(plan.stream()), rows, 0, memory)
+    OutputBatchBuilder::try_new(Arc::clone(plan.stream()), rows, memory)
 }
 
 fn edge_builder(
@@ -940,7 +937,6 @@ fn edge_builder(
         Arc::clone(summaries),
         compiled,
         rows,
-        0,
         memory,
     )
 }

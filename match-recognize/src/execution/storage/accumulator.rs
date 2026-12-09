@@ -204,7 +204,7 @@ impl MatchAccumulator {
         // can finish before filling a session-sized output batch.
         let (output, finalizer) = match output_plan.finalizer() {
             ExecutableOutputFinalizer::Rows => (
-                OutputBatchBuilder::try_new(stream, flush_threshold, 0, summary_memory)?,
+                OutputBatchBuilder::try_new(stream, flush_threshold, summary_memory)?,
                 OutputFinalizerRuntime::Rows,
             ),
             ExecutableOutputFinalizer::DirectCounts { summaries } => {
@@ -296,7 +296,6 @@ impl MatchAccumulator {
                         Arc::clone(summaries),
                         Arc::clone(&automaton),
                         flush_threshold,
-                        0,
                         scratch_memory.new_empty(),
                     )?,
                     OutputFinalizerRuntime::DirectCounts {
@@ -743,36 +742,9 @@ impl MatchAccumulator {
         Ok(PreparedMatchEmission { emitted })
     }
 
-    /// A sealed empty winner needs no path reconstruction. A boundary flush,
-    /// navigation halo or summary finalizer still uses resumable publication.
-    pub(crate) fn try_prepare_empty_in_batch(
-        &mut self,
-        match_id: u64,
-        position: usize,
-        partition: Range<usize>,
-        completed: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<Option<PreparedMatchEmission>> {
-        if !matches!(self.finalizer, OutputFinalizerRuntime::Rows)
-            || self.output.rows_until_flush() <= 1
-        {
-            return Ok(None);
-        }
-        debug_assert!(self.encoder.supports_compact_output());
-        debug_assert!((partition.start..partition.end).contains(&position));
-        #[cfg(test)]
-        self.fail_match_preparation_before_mutation()?;
-        completed(1)?;
-        self.prepare_empty_match(
-            checked_match_number(match_id)?,
-            position,
-            partition,
-            completed,
-        )
-        .map(Some)
-    }
-
     /// Publish an empty winner without allocating a candidate or selected path.
-    /// Flushes and summary finalization retain the resumable publication route.
+    /// Flushes, navigation halos, and summary finalization retain the resumable
+    /// publication route.
     pub(crate) fn try_publish_empty_in_batch(
         &mut self,
         match_id: u64,
@@ -780,13 +752,24 @@ impl MatchAccumulator {
         partition: Range<usize>,
         completed: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<bool> {
+        if !matches!(self.finalizer, OutputFinalizerRuntime::Rows)
+            || self.output.rows_until_flush() <= 1
+        {
+            return Ok(false);
+        }
+        debug_assert!(self.encoder.supports_compact_output());
+        debug_assert!((partition.start..partition.end).contains(&position));
         #[cfg(test)]
         self.check_publication_cancellation()?;
-        let Some(prepared) =
-            self.try_prepare_empty_in_batch(match_id, position, partition, completed)?
-        else {
-            return Ok(false);
-        };
+        #[cfg(test)]
+        self.fail_match_preparation_before_mutation()?;
+        completed(1)?;
+        let prepared = self.prepare_empty_match(
+            checked_match_number(match_id)?,
+            position,
+            partition,
+            completed,
+        )?;
         self.commit_prepared_match(prepared);
         Ok(true)
     }

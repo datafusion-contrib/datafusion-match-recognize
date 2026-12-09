@@ -243,7 +243,6 @@ mod tests {
         let mut builder = OutputBatchBuilder::try_new(
             Arc::clone(&template.stream),
             16,
-            0,
             MemoryConsumer::new("compact classifier").register(&pool),
         )?;
         let name = "A".repeat(1024);

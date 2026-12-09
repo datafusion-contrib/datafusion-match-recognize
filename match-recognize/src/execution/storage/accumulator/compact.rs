@@ -551,9 +551,8 @@ impl MatchAccumulator {
             }
         } else if self.output.needs_compact_classifier() {
             let history = selected.history()?;
-            let mut segments = [(0usize, 0usize, false); 16];
+            let mut segments = [(0usize, None, false); 16];
             let mut seg_count = 0usize;
-            let mut total_class_bytes = 0usize;
             for run_idx in 0..history.runs.len() {
                 let (edge, period) = history.edge_and_period(run_idx, 0)?;
                 if period != 1 {
@@ -563,53 +562,17 @@ impl MatchAccumulator {
                 let classifier = self
                     .encoder
                     .classifier(Sym::from_index(edge.symbol_id.index()))?;
-                let bytes = run_rows.checked_mul(classifier.name.len()).ok_or_else(|| {
-                    DataFusionError::ResourcesExhausted(
-                        "MATCH_RECOGNIZE classifier string buffer exceeds i32 offset limit"
-                            .into(),
-                    )
-                })?;
-                total_class_bytes =
-                    total_class_bytes.checked_add(bytes).ok_or_else(|| {
-                        DataFusionError::ResourcesExhausted(
-                            "MATCH_RECOGNIZE classifier byte count overflow".into(),
-                        )
-                    })?;
-                segments[seg_count] = (run_rows, edge.symbol_id.index(), edge.excluded);
+                segments[seg_count] = (run_rows, Some(classifier), edge.excluded);
                 seg_count += 1;
             }
-            if self.output.needs_input_gather() {
-                let end = floor.checked_add(rows).ok_or_else(|| {
-                    DataFusionError::ResourcesExhausted(
-                        "MATCH_RECOGNIZE compact source end exceeds usize".into(),
-                    )
-                })?;
-                let _ = absolute_row_from_usize(floor, "compact source start")?;
-                let _ = absolute_row_from_usize(end, "compact source end")?;
-            }
-            let class_before = self.output.class_bytes();
-            self.output.reserve_compact_rows(rows, total_class_bytes)?;
-            let estimated_work = self.output.compact_segment_work(rows);
-            if let Err(error) = record_work(estimated_work + 1) {
-                self.output.rollback_class_bytes(class_before);
-                return Err(error);
-            }
-            let mut emitted = 0usize;
-            let mut populated_work = 0usize;
-            for &(run_rows, sym_idx, excluded) in &segments[..seg_count] {
-                let classifier = self.encoder.classifier(Sym::from_index(sym_idx))?;
-                populated_work += self.output.append_reserved_compact_segment(
-                    run_rows,
-                    floor + emitted,
-                    Some(classifier),
-                    number,
-                    (emitted + 1) as i64,
-                    excluded,
-                );
-                emitted += run_rows;
-            }
-            debug_assert_eq!(emitted, rows);
-            debug_assert_eq!(populated_work, estimated_work);
+            self.output.append_compact_segments(
+                &segments[..seg_count],
+                rows,
+                floor,
+                number,
+                1,
+                &mut record_work,
+            )?;
         } else {
             self.output.append_compact_rows(
                 rows,

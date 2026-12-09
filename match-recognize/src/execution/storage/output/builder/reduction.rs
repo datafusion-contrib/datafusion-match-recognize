@@ -162,9 +162,13 @@ impl ReductionCarry {
         let range = first..first + rows;
         let op = spec.op;
         macro_rules! fold_p {
-            ($c:expr, $out:ty, $in:ty, $f:expr) => {
-                fold::<$out, $in>($c, op, source.as_primitive::<$in>(), range, $f)
-            };
+            ($c:expr, $out:ty, $in:ty, $f:expr) => {{
+                let accepted =
+                    fold::<$out, $in>($c, op, source.as_primitive::<$in>(), range, $f);
+                if op == Op::Avg {
+                    self.non_null += accepted;
+                }
+            }};
         }
         match (op, &mut self.value, source.data_type()) {
             (Op::Count, WinningValue::Int64(carry), _) => {
@@ -182,137 +186,98 @@ impl ReductionCarry {
                     },
                 )?);
             }
-            (_, WinningValue::Int64(c), DataType::Int32) => {
-                fold_p!(c, Int64Type, Int32Type, i64::from)
+            (Op::Count, _, _) => {
+                return internal_err!("incompatible selected reduction types");
             }
-            (_, WinningValue::Int64(c), DataType::Int64) => {
-                fold_p!(c, Int64Type, Int64Type, |v| v)
+            (Op::Sum | Op::Min | Op::Max, WinningValue::Int64(c), DataType::Int32) => {
+                fold_p!(c, Int64Type, Int32Type, i64::from);
             }
-            (_, WinningValue::Int32(c), DataType::Int32) => {
-                fold_p!(c, Int32Type, Int32Type, |v| v)
+            (Op::Sum | Op::Min | Op::Max, WinningValue::Int64(c), DataType::Int64) => {
+                fold_p!(c, Int64Type, Int64Type, |v| v);
             }
-            (Op::Min | Op::Max, WinningValue::Float64(c), DataType::Float64) => {
-                fold_p!(c, Float64Type, Float64Type, |v| v)
+            (Op::Min | Op::Max, WinningValue::Int32(c), DataType::Int32) => {
+                fold_p!(c, Int32Type, Int32Type, |v| v);
             }
-            (Op::Min | Op::Max, WinningValue::Float64(c), DataType::Float32) => {
-                fold_p!(c, Float64Type, Float32Type, f64::from)
+            // Fast finite-only path for exact integer and Decimal128 sources:
+            // converted values are strictly finite and bounded well below
+            // f64::MAX, so IEEE addition cannot synthesize NaN or +/-inf.
+            (_, WinningValue::Float64(c), DataType::Int32) => {
+                fold_p!(c, Float64Type, Int32Type, f64::from);
             }
-            (Op::Min | Op::Max, WinningValue::Float64(c), DataType::Int32) => {
-                fold_p!(c, Float64Type, Int32Type, f64::from)
+            (_, WinningValue::Float64(c), DataType::Int64) => {
+                fold_p!(c, Float64Type, Int64Type, |v| v as f64);
             }
-            (Op::Min | Op::Max, WinningValue::Float64(c), DataType::Int64) => {
-                fold_p!(c, Float64Type, Int64Type, |v| v as f64)
-            }
-            (Op::Min | Op::Max, WinningValue::Float64(c), DataType::Decimal128(_, s)) => {
+            (_, WinningValue::Float64(c), DataType::Decimal128(_, s)) => {
                 fold_p!(c, Float64Type, Decimal128Type, |v| {
                     f64::from_bits(decode_decimal128_to_f64_bits(v, *s))
-                })
+                });
             }
-            (Op::Min | Op::Max, WinningValue::Float64(_), _) => {
+            (Op::Min | Op::Max, WinningValue::Float64(c), DataType::Float64) => {
+                fold_p!(c, Float64Type, Float64Type, |v| v);
+            }
+            (Op::Min | Op::Max, WinningValue::Float64(c), DataType::Float32) => {
+                fold_p!(c, Float64Type, Float32Type, f64::from);
+            }
+            (
+                Op::Avg | Op::Sum,
+                WinningValue::Float64(out_carry),
+                DataType::Float64 | DataType::Float32,
+            ) => {
+                // Denial while evaluating a non-finite pair leaves the whole
+                // input span available for a retry at the same cursor.
+                let mut carry = *out_carry;
+                let mut accepted = 0;
+                let mut add = |value: f64| -> Result<()> {
+                    let previous = carry.unwrap_or(0.0);
+                    let sum = previous + value;
+                    // A single NaN supplies the only payload. Equal payloads
+                    // also agree after IEEE quieting. With infinity and finite
+                    // values the host add produces the ordinary signed infinity.
+                    let ambiguous = sum.is_nan()
+                        && ((previous.is_nan()
+                            && value.is_nan()
+                            && (previous.to_bits() | (1 << 51))
+                                != (value.to_bits() | (1 << 51)))
+                            || (previous.is_infinite() && value.is_infinite()));
+                    carry = Some(if ambiguous {
+                        exceptional_float_add(
+                            op,
+                            previous,
+                            value,
+                            field.field().arrow_field(),
+                            memory,
+                        )?
+                    } else {
+                        sum
+                    });
+                    accepted += 1;
+                    Ok(())
+                };
+                match source.data_type() {
+                    DataType::Float64 => {
+                        visit_valid(
+                            source.as_primitive::<Float64Type>(),
+                            range,
+                            &mut add,
+                        )?;
+                    }
+                    DataType::Float32 => {
+                        visit_valid(source.as_primitive::<Float32Type>(), range, |v| {
+                            add(f64::from(v))
+                        })?;
+                    }
+                    _ => unreachable!("matched Float64 or Float32 source"),
+                }
+                *out_carry = carry;
+                if op == Op::Avg {
+                    self.non_null += accepted;
+                }
+            }
+            (_, WinningValue::Float64(_), _) => {
                 return internal_err!("invalid selected Float64 reduction source");
             }
-            (Op::Avg | Op::Sum, WinningValue::Float64(out_carry), _) => {
-                // Fast finite-only path for exact integer and Decimal128 sources:
-                // converted values are strictly finite and bounded well below
-                // f64::MAX, so IEEE addition cannot synthesize NaN or +/-inf.
-                match source.data_type() {
-                    DataType::Int32 => {
-                        let accepted = sum_finite_float64(
-                            out_carry,
-                            source.as_primitive::<Int32Type>(),
-                            range,
-                            f64::from,
-                        );
-                        self.non_null += accepted;
-                    }
-                    DataType::Int64 => {
-                        let accepted = sum_finite_float64(
-                            out_carry,
-                            source.as_primitive::<Int64Type>(),
-                            range,
-                            |v| v as f64,
-                        );
-                        self.non_null += accepted;
-                    }
-                    DataType::Decimal128(_, scale) => {
-                        let accepted = sum_finite_float64(
-                            out_carry,
-                            source.as_primitive::<Decimal128Type>(),
-                            range,
-                            |v| f64::from_bits(decode_decimal128_to_f64_bits(v, *scale)),
-                        );
-                        self.non_null += accepted;
-                    }
-                    _ => {
-                        // Denial while evaluating a non-finite pair leaves the whole
-                        // input span available for a retry at the same cursor.
-                        let mut carry = *out_carry;
-                        let mut accepted = 0;
-                        let mut add = |value: f64| -> Result<()> {
-                            let previous = carry.unwrap_or(0.0);
-                            let sum = previous + value;
-                            // A single NaN supplies the only payload. Equal payloads
-                            // also agree after IEEE quieting. With infinity and finite
-                            // values the host add produces the ordinary signed infinity.
-                            let ambiguous = sum.is_nan()
-                                && ((previous.is_nan()
-                                    && value.is_nan()
-                                    && (previous.to_bits() | (1 << 51))
-                                        != (value.to_bits() | (1 << 51)))
-                                    || (previous.is_infinite() && value.is_infinite()));
-                            carry = Some(if ambiguous {
-                                exceptional_float_add(
-                                    op,
-                                    previous,
-                                    value,
-                                    field.field().arrow_field(),
-                                    memory,
-                                )?
-                            } else {
-                                sum
-                            });
-                            accepted += 1;
-                            Ok(())
-                        };
-                        match source.data_type() {
-                            DataType::Float64 => visit_valid(
-                                source.as_primitive::<Float64Type>(),
-                                range,
-                                &mut add,
-                            )?,
-                            DataType::Float32 => visit_valid(
-                                source.as_primitive::<Float32Type>(),
-                                range,
-                                |v| add(f64::from(v)),
-                            )?,
-                            _ => {
-                                return internal_err!(
-                                    "invalid selected Float64 reduction source"
-                                );
-                            }
-                        }
-                        *out_carry = carry;
-                        self.non_null += accepted;
-                    }
-                }
-            }
-            (_, WinningValue::Decimal128(carry), DataType::Decimal128(..)) => {
-                let input = source.as_primitive::<Decimal128Type>();
-                if op == Op::Avg {
-                    visit_valid(input, range, |value| {
-                        *carry = Some(carry.unwrap_or(0).wrapping_add(value));
-                        self.non_null += 1;
-                        Ok(())
-                    })?;
-                } else {
-                    fold::<Decimal128Type, Decimal128Type>(
-                        carry,
-                        op,
-                        input,
-                        range,
-                        |v| v,
-                    );
-                }
+            (_, WinningValue::Decimal128(c), DataType::Decimal128(..)) => {
+                fold_p!(c, Decimal128Type, Decimal128Type, |v| v);
             }
             _ => return internal_err!("incompatible selected reduction types"),
         }
@@ -518,72 +483,39 @@ fn visit_valid<T: ArrowPrimitiveType>(
     Ok(())
 }
 
-fn sum_finite_float64<I: ArrowPrimitiveType>(
-    carry: &mut Option<f64>,
-    input: &PrimitiveArray<I>,
-    range: std::ops::Range<usize>,
-    convert: impl Fn(I::Native) -> f64,
-) -> u64 {
-    let values = &input.values()[range.clone()];
-    if values.is_empty() {
-        return 0;
-    }
-    let mut sum = carry.unwrap_or(0.0);
-    let accepted = match input.nulls() {
-        None => {
-            for &raw in values {
-                sum += convert(raw);
-            }
-            values.len() as u64
-        }
-        Some(nulls) => {
-            let mut count = 0u64;
-            for (offset, &raw) in values.iter().enumerate() {
-                if nulls.is_valid(range.start + offset) {
-                    sum += convert(raw);
-                    count += 1;
-                }
-            }
-            count
-        }
-    };
-    if accepted != 0 {
-        *carry = Some(sum);
-    }
-    accepted
-}
-
 fn fold<T: ArrowPrimitiveType, I: ArrowPrimitiveType>(
     out_carry: &mut Option<T::Native>,
     op: Op,
     input: &PrimitiveArray<I>,
     range: std::ops::Range<usize>,
     convert: impl Fn(I::Native) -> T::Native,
-) {
+) -> u64 {
     let values = &input.values()[range.clone()];
     if values.is_empty() {
-        return;
+        return 0;
     }
     match (op, input.nulls()) {
-        (Op::Sum, None) => {
+        (Op::Sum | Op::Avg, None) => {
             let mut acc = out_carry.unwrap_or(T::Native::ZERO);
             for &raw in values {
                 acc = acc.add_wrapping(convert(raw));
             }
             *out_carry = Some(acc);
+            values.len() as u64
         }
-        (Op::Sum, Some(nulls)) => {
+        (Op::Sum | Op::Avg, Some(nulls)) => {
             let mut acc = out_carry.unwrap_or(T::Native::ZERO);
-            let mut any = out_carry.is_some();
+            let mut count = 0u64;
             for (offset, &raw) in values.iter().enumerate() {
                 if nulls.is_valid(range.start + offset) {
                     acc = acc.add_wrapping(convert(raw));
-                    any = true;
+                    count += 1;
                 }
             }
-            if any {
+            if count != 0 {
                 *out_carry = Some(acc);
             }
+            count
         }
         (Op::Min | Op::Max, None) => {
             let ordering = if op == Op::Min {
@@ -599,6 +531,7 @@ fn fold<T: ArrowPrimitiveType, I: ArrowPrimitiveType>(
                 }
             }
             *out_carry = Some(acc);
+            0
         }
         (Op::Min | Op::Max, Some(nulls)) => {
             let ordering = if op == Op::Min {
@@ -617,10 +550,9 @@ fn fold<T: ArrowPrimitiveType, I: ArrowPrimitiveType>(
                 }
             }
             *out_carry = carry;
+            0
         }
-        (Op::Count | Op::Avg, _) => {
-            unreachable!("fold only handles Sum, Min, and Max")
-        }
+        (Op::Count, _) => unreachable!("fold only handles Sum, Avg, Min, and Max"),
     }
 }
 
