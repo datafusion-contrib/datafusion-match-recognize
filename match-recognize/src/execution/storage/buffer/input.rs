@@ -21,39 +21,23 @@ use crate::execution::common::memory::{reserved_vec, try_reserve_accounted};
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::common::scheduling::SliceControl;
 use crate::execution::common::work::WorkGovernor;
-use crate::execution::matching::{
-    PartitionKeyBatch, PartitionKeyRows, PartitionKeySchema,
-};
+use crate::execution::matching::{PartitionKeyBatch, PartitionKeyRows};
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::datatypes::{FieldRef, Schema};
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::Result;
-use datafusion::common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use datafusion::execution::memory_pool::MemoryReservation;
 use std::sync::Arc;
 
-fn prepare_key_schema(
-    source: &PartitionedBuffer,
-    memory: &MemoryReservation,
-) -> Result<Arc<PartitionKeySchema>> {
-    let schema_memory = memory.new_empty();
-    let width = source.partition_by_sort_keys.len();
-    let mut fields = reserved_vec(width, &schema_memory, "replay-key")?;
-    for key in source.partition_by_sort_keys.iter() {
-        fields.push(key.expr.return_field(&source.schema)?);
-    }
-    let schema = Arc::new(Schema::new(fields));
-    let schema_bytes = size_of::<Schema>()
-        .checked_add(4 * size_of::<usize>())
-        .and_then(|bytes| bytes.checked_add(width.checked_mul(size_of::<FieldRef>())?))
-        .and_then(|bytes| {
-            bytes.checked_add(schema.fields().heap_size(&mut DFHeapSizeCtx::default()))
-        })
-        .ok_or_else(overflow)?;
-    schema_memory.try_resize(schema_bytes)?;
-    Ok(PartitionKeySchema::new(schema, schema_memory))
+fn prepare_key_schema(source: &PartitionedBuffer) -> Result<SchemaRef> {
+    let fields = source
+        .partition_by_sort_keys
+        .iter()
+        .map(|key| key.expr.return_field(&source.schema))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 struct StagingInput {
@@ -72,7 +56,7 @@ impl PartitionedBuffer {
         grouped: &mut Option<Box<GroupedRanges>>,
         width: usize,
         work: &mut CoopWork<'_, F>,
-    ) -> Result<Option<Arc<PartitionKeySchema>>> {
+    ) -> Result<Option<SchemaRef>> {
         if grouped
             .as_ref()
             .is_some_and(|groups| groups.open_row().is_none())
@@ -100,7 +84,7 @@ impl PartitionedBuffer {
         let batch = staging.batch.as_ref().expect("input batch present");
         let key_schema = match &self.key_schema {
             Some(schema) => Arc::clone(schema),
-            None => prepare_key_schema(self, &staging.memory)?,
+            None => prepare_key_schema(self)?,
         };
         let representative =
             if let Some(row) = grouped.as_ref().and_then(|groups| groups.open_row()) {
@@ -139,7 +123,7 @@ impl PartitionedBuffer {
         drop(counter);
         let columns_bytes = vector_bytes(&columns)?;
         let values = RecordBatch::try_new_with_options(
-            Arc::clone(&key_schema.schema),
+            Arc::clone(&key_schema),
             columns,
             &RecordBatchOptions::new().with_row_count(Some(
                 representative
@@ -187,10 +171,9 @@ impl PartitionedBuffer {
             .memory
             .try_resize(key_bytes.checked_add(source_bytes).ok_or_else(overflow)?)?;
         let key_memory = staging.memory.split(key_bytes);
-        staging.keys = Some(PartitionKeyRows::full(PartitionKeyBatch::new_with_schema(
+        staging.keys = Some(PartitionKeyRows::full(PartitionKeyBatch::admitted(
             values,
             key_memory,
-            Arc::clone(&key_schema),
             grouped.take(),
             key_shared_backing,
         )));
@@ -528,7 +511,7 @@ mod tests {
                 )
                 .await?;
 
-            let schema_owner = Arc::downgrade(buffer.key_schema.as_ref().unwrap());
+            let key_schema = Arc::downgrade(buffer.key_schema.as_ref().unwrap());
             let before_keys = pool.reserved();
             let first = buffer.partition_columns[0].key(0)?;
             let first_values = first.scalar_values()?;
@@ -539,7 +522,7 @@ mod tests {
             drop(buffer);
             drop(history);
             drop(memory);
-            assert!(schema_owner.upgrade().is_some());
+            assert!(key_schema.upgrade().is_some());
             let retained = pool.reserved();
             assert!(retained >= array_bytes);
             assert!(array_owner.upgrade().is_some());
@@ -559,7 +542,7 @@ mod tests {
                 assert!(values_owner.upgrade().is_none());
             }
             assert_eq!(pool.reserved(), 0);
-            assert!(schema_owner.upgrade().is_none());
+            assert!(key_schema.upgrade().is_none());
         }
         Ok(())
     }

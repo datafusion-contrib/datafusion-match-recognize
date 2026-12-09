@@ -59,8 +59,8 @@ pub(crate) use output_plan::{
 #[cfg(test)]
 pub(crate) use partition_key::owned_partition_key;
 pub(crate) use partition_key::{
-    PartitionKey, PartitionKeyBatch, PartitionKeyRows, PartitionKeySchema,
-    key_memory_overflow, shared_empty_partition_key,
+    PartitionKey, PartitionKeyBatch, PartitionKeyRows, key_memory_overflow,
+    shared_empty_partition_key,
 };
 #[cfg(test)]
 pub(crate) use program::contracts::AggregateProgram;

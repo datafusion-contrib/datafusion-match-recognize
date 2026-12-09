@@ -24,7 +24,7 @@ use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
 use crate::execution::matching::{
-    PartitionKey, PartitionKeyRows, PartitionKeySchema, shared_empty_partition_key,
+    PartitionKey, PartitionKeyRows, shared_empty_partition_key,
 };
 use crate::execution::storage::bound_columns::BoundBatchColumns;
 use crate::execution::storage::collection::BatchCollection;
@@ -201,7 +201,7 @@ pub struct PartitionedBuffer {
     schema: SchemaRef,
     /// Pre-computed sort expressions for PARTITION BY columns
     partition_by_sort_keys: Arc<[PhysicalSortExpr]>,
-    key_schema: Option<Arc<PartitionKeySchema>>,
+    key_schema: Option<SchemaRef>,
     /// Prefix already known to contain no partition boundary.
     guaranteed_safe_rows: usize,
     // Shared-buffer owner and replacement-tail metadata outlive selection.
