@@ -410,7 +410,7 @@ fn align_semantic_output(
         .is_empty()
         || !summary_output_fields.is_empty()
     {
-        let summary_schema = summary_wire_decode_schema(source_schema, &symbols)?;
+        let summary_schema = producer::summary_wire_schema(source_schema, &symbols)?;
         let planned_summaries = full
             .selected_match_summaries()
             .iter()
@@ -443,7 +443,9 @@ fn align_semantic_output(
             .map(|(position, summary)| {
                 Ok((
                     *position,
-                    normalize_decoded_summary(summary, &summary_schema)?,
+                    normalize_summary_aggregate(summary.clone(), |expr| {
+                        normalize_wire_expr(expr, &summary_schema)
+                    })?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -890,11 +892,11 @@ async fn decode_match_recognize_detail_from_payload(
             "MATCH_RECOGNIZE retained_passthrough_input_fields exceeds the output field count"
         );
     }
+    let valid_outputs = retained_prefix_len..output_count;
     let prepared_output_fields = decode_prepared_output_fields(
         consumer,
         input_schema,
-        output_count,
-        retained_prefix_len,
+        &valid_outputs,
         &payload.prepared_output_fields,
     )
     .await?;
@@ -952,7 +954,7 @@ async fn decode_match_recognize_detail_from_payload(
         consumer,
         input_schema,
         &spec.symbols,
-        retained_prefix_len..output_count,
+        &valid_outputs,
         &prepared_output_fields,
         &payload.summary_output_fields,
     )
@@ -969,41 +971,51 @@ async fn decode_match_recognize_detail_from_payload(
     })
 }
 
+fn validate_generated_output_field(
+    output_field: u32,
+    valid_outputs: &Range<usize>,
+    seen: &mut BTreeSet<usize>,
+    kind: &str,
+) -> Result<usize> {
+    let index = usize::try_from(output_field).map_err(|_| {
+        datafusion::common::DataFusionError::Plan(format!(
+            "MATCH_RECOGNIZE {kind} output_field exceeds the addressable output"
+        ))
+    })?;
+    if index >= valid_outputs.end {
+        return plan_err!(
+            "MATCH_RECOGNIZE {kind} output_field {index} is out of bounds for {} output fields",
+            valid_outputs.end
+        );
+    }
+    if index < valid_outputs.start {
+        return plan_err!(
+            "MATCH_RECOGNIZE {kind} output_field {index} overlaps the ordinary-source output prefix"
+        );
+    }
+    if !seen.insert(index) {
+        return plan_err!(
+            "MATCH_RECOGNIZE {kind}_output_fields contains duplicate output_field {index}"
+        );
+    }
+    Ok(index)
+}
+
 async fn decode_prepared_output_fields(
     consumer: &impl SubstraitConsumer,
     input_schema: &DFSchema,
-    output_count: usize,
-    retained_prefix_len: usize,
+    valid_outputs: &Range<usize>,
     fields: &[payload::PreparedOutputField],
 ) -> Result<Vec<(usize, Expr)>> {
     let mut seen = BTreeSet::new();
     let mut decoded = Vec::with_capacity(fields.len());
     for field in fields {
-        let index = usize::try_from(field.output_field).map_err(|_| {
-            datafusion::common::DataFusionError::Plan(
-                "MATCH_RECOGNIZE prepared output_field exceeds the addressable output"
-                    .into(),
-            )
-        })?;
-        if index >= output_count {
-            return plan_err!(
-                "MATCH_RECOGNIZE prepared output_field {} is out of bounds for {} output fields",
-                index,
-                output_count
-            );
-        }
-        if index < retained_prefix_len {
-            return plan_err!(
-                "MATCH_RECOGNIZE prepared output_field {} overlaps the ordinary-source output prefix",
-                index
-            );
-        }
-        if !seen.insert(index) {
-            return plan_err!(
-                "MATCH_RECOGNIZE prepared_output_fields contains duplicate output_field {}",
-                index
-            );
-        }
+        let index = validate_generated_output_field(
+            field.output_field,
+            valid_outputs,
+            &mut seen,
+            "prepared",
+        )?;
         let expression = field.expression.as_ref().ok_or_else(|| {
             datafusion::common::DataFusionError::Plan(
                 "MATCH_RECOGNIZE prepared output_field is missing expression".into(),
@@ -1026,14 +1038,14 @@ async fn decode_summary_output_fields(
     consumer: &impl SubstraitConsumer,
     input_schema: &DFSchema,
     symbols: &[String],
-    valid_outputs: Range<usize>,
+    valid_outputs: &Range<usize>,
     prepared_output_fields: &[(usize, Expr)],
     fields: &[payload::SummaryOutputField],
 ) -> Result<Vec<(usize, DecodedSummaryAggregate)>> {
     if fields.is_empty() {
         return Ok(Vec::new());
     }
-    let summary_schema = summary_wire_decode_schema(input_schema, symbols)?;
+    let summary_schema = producer::summary_wire_schema(input_schema, symbols)?;
     let prepared_positions = prepared_output_fields
         .iter()
         .map(|(index, _)| *index)
@@ -1041,34 +1053,15 @@ async fn decode_summary_output_fields(
     let mut seen = BTreeSet::new();
     let mut decoded = Vec::with_capacity(fields.len());
     for field in fields {
-        let index = usize::try_from(field.output_field).map_err(|_| {
-            datafusion::common::DataFusionError::Plan(
-                "MATCH_RECOGNIZE summary output_field exceeds the addressable output"
-                    .into(),
-            )
-        })?;
-        if index >= valid_outputs.end {
-            return plan_err!(
-                "MATCH_RECOGNIZE summary output_field {} is out of bounds for {} output fields",
-                index,
-                valid_outputs.end
-            );
-        }
-        if index < valid_outputs.start {
-            return plan_err!(
-                "MATCH_RECOGNIZE summary output_field {} overlaps the ordinary-source output prefix",
-                index
-            );
-        }
+        let index = validate_generated_output_field(
+            field.output_field,
+            valid_outputs,
+            &mut seen,
+            "summary",
+        )?;
         if prepared_positions.contains(&index) {
             return plan_err!(
                 "MATCH_RECOGNIZE summary output_field {} overlaps prepared_output_fields",
-                index
-            );
-        }
-        if !seen.insert(index) {
-            return plan_err!(
-                "MATCH_RECOGNIZE summary_output_fields contains duplicate output_field {}",
                 index
             );
         }
@@ -1123,35 +1116,25 @@ async fn decode_summary_output_fields(
     Ok(decoded)
 }
 
-fn summary_wire_decode_schema(
-    input_schema: &DFSchema,
-    symbols: &[String],
-) -> Result<DFSchemaRef> {
-    let input_schema_ref = Arc::new(input_schema.clone());
-    MatchRecognizeOutputSpec::full_from(&input_schema_ref, symbols)
-        .build_df_schema(input_schema)
-}
-
-fn normalize_decoded_summary(
-    summary: &DecodedSummaryAggregate,
-    summary_schema: &DFSchema,
+fn normalize_summary_aggregate(
+    summary: DecodedSummaryAggregate,
+    normalize: impl Fn(Expr) -> Result<Expr>,
 ) -> Result<DecodedSummaryAggregate> {
-    let normalize = |expr: &Expr| normalize_wire_expr(expr.clone(), summary_schema);
     Ok(DecodedSummaryAggregate {
-        function_name: summary.function_name.clone(),
+        function_name: summary.function_name,
         args: summary
             .args
-            .iter()
-            .map(normalize)
+            .into_iter()
+            .map(&normalize)
             .collect::<Result<Vec<_>>>()?,
         distinct: summary.distinct,
-        filter: summary.filter.as_ref().map(normalize).transpose()?,
+        filter: summary.filter.map(&normalize).transpose()?,
         order_by: summary
             .order_by
-            .iter()
+            .into_iter()
             .map(|sort| {
                 Ok(SortExpr::new(
-                    normalize(&sort.expr)?,
+                    normalize(sort.expr)?,
                     sort.asc,
                     sort.nulls_first,
                 ))
@@ -1167,35 +1150,23 @@ fn planned_summary_identity(
     source_schema: &DFSchema,
     summary_schema: &DFSchema,
 ) -> Result<DecodedSummaryAggregate> {
-    let normalize = |expr: &Expr| -> Result<Expr> {
-        let expanded =
-            producer::expand_prepared_source_exprs(expr.clone(), node, source_schema)?;
-        normalize_wire_expr(expanded, summary_schema)
-    };
     let aggregate = summary.aggregate();
     let params = &aggregate.params;
-    Ok(DecodedSummaryAggregate {
-        function_name: aggregate.func.name().to_string(),
-        args: params
-            .args
-            .iter()
-            .map(normalize)
-            .collect::<Result<Vec<_>>>()?,
-        distinct: params.distinct,
-        filter: params.filter.as_deref().map(normalize).transpose()?,
-        order_by: params
-            .order_by
-            .iter()
-            .map(|sort| {
-                Ok(SortExpr::new(
-                    normalize(&sort.expr)?,
-                    sort.asc,
-                    sort.nulls_first,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        null_treatment: params.null_treatment,
-    })
+    normalize_summary_aggregate(
+        DecodedSummaryAggregate {
+            function_name: aggregate.func.name().to_string(),
+            args: params.args.clone(),
+            distinct: params.distinct,
+            filter: params.filter.as_deref().cloned(),
+            order_by: params.order_by.clone(),
+            null_treatment: params.null_treatment,
+        },
+        |expr| {
+            let expanded =
+                producer::expand_prepared_source_exprs(expr, node, source_schema)?;
+            normalize_wire_expr(expanded, summary_schema)
+        },
+    )
 }
 
 fn typed_null_identity(data_type: &DataType) -> Result<Expr> {
@@ -1394,9 +1365,10 @@ fn strip_wire_ambiguous_null_base_guard(
     ) else {
         return Ok((case, false));
     };
-    if base.is_volatile() || !base.nullable(schema)? {
+    if base.is_volatile() {
         return Ok((case, false));
     }
+    let base_nullable = base.nullable(schema)?;
     let expected_guard_then = match &case.else_expr {
         Some(else_expr) => else_expr.as_ref().clone(),
         None => {
@@ -1415,14 +1387,16 @@ fn strip_wire_ambiguous_null_base_guard(
         if binary.op != Operator::Eq || binary.left.as_ref() != base.as_ref() {
             return Ok((case, false));
         }
-        let right = binary.right.as_ref();
-        if is_wire_rewritten_inert_when(right) {
-            has_wire_rewritten = true;
-        } else if !matches!(right, Expr::Literal(..) | Expr::Column(_)) {
-            return Ok((case, false));
+        if base_nullable {
+            let right = binary.right.as_ref();
+            if is_wire_rewritten_inert_when(right) {
+                has_wire_rewritten = true;
+            } else if !matches!(right, Expr::Literal(..) | Expr::Column(_)) {
+                return Ok((case, false));
+            }
         }
     }
-    if !has_wire_rewritten {
+    if base_nullable && !has_wire_rewritten {
         return Ok((case, false));
     }
     case.when_then_expr.remove(0);
@@ -1605,11 +1579,11 @@ pub(crate) fn normalize_wire_expr(expression: Expr, schema: &DFSchema) -> Result
                     Ok(Transformed::yes(Expr::Not(Box::new(Expr::Like(like)))))
                 }
                 Expr::Case(case) if case.expr.is_none() => {
-                    // Canonicalize a leading NULL-base guard when every WHEN
-                    // operand is inert after wire normalization and at least one
-                    // is a wire-rewritten typed NULL or Date64 millisecond cast.
-                    // Separate encoding of structured expressions vs wire output
-                    // fields can flip `when_operand_is_inert` on those two literal forms.
+                    // Canonicalize a leading NULL-base guard when `base` is
+                    // non-nullable (backward compatibility with legacy V0
+                    // summary payloads) or when every WHEN operand is inert
+                    // after wire normalization with a wire-rewritten typed NULL
+                    // or Date64 millisecond cast.
                     let (case, stripped) =
                         strip_wire_ambiguous_null_base_guard(case, schema)?;
                     Ok(if stripped || changed {

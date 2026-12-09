@@ -493,8 +493,7 @@ fn summary_output_fields(
     let summary_start = spec.passthrough_input_indices().len()
         + spec.metadata_columns().len()
         + spec.classifier_bitset_symbols().len();
-    let full_schema = MatchRecognizeOutputSpec::full_from(source_schema, symbols)
-        .build_df_schema(source_schema)?;
+    let full_schema = summary_wire_schema(source_schema, symbols)?;
     let wire_schema = summary_wire_encode_schema(&full_schema)?;
     let mut fields = Vec::with_capacity(summaries.len());
     for (offset, summary) in summaries.iter().enumerate() {
@@ -569,6 +568,26 @@ fn summary_output_fields(
         });
     }
     Ok(fields)
+}
+
+// Preserve source-column nullability alongside `full_from`'s generated fields so
+// Substrait `CASE` encoding/normalization matches `encode_source_expr`.
+pub(super) fn summary_wire_schema(
+    source_schema: &DFSchema,
+    symbols: &[String],
+) -> Result<DFSchemaRef> {
+    let source_ref = Arc::new(source_schema.clone());
+    let full = MatchRecognizeOutputSpec::full_from(&source_ref, symbols)
+        .build_df_schema(source_schema)?;
+    let fields = source_schema
+        .iter()
+        .chain(full.iter().skip(source_schema.fields().len()))
+        .map(|(qualifier, field)| (qualifier.cloned(), Arc::clone(field)))
+        .collect();
+    Ok(Arc::new(DFSchema::new_with_metadata(
+        fields,
+        source_schema.metadata().clone(),
+    )?))
 }
 
 fn summary_wire_encode_schema(full_schema: &DFSchema) -> Result<DFSchemaRef> {
