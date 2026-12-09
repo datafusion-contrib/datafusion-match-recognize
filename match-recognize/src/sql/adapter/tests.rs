@@ -1830,3 +1830,68 @@ fn first_last_and_compound_navigation_adaptation() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn define_windows_validate_user_child_expressions() -> Result<()> {
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionContext;
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_relation_planners(vec![Arc::new(crate::sql::MatchRecognizePlanner)])
+        .build();
+    let context = SessionContext::new_with_state(state);
+    let query = |table: &str, pred: &str| {
+        format!(
+            "WITH {table}(ts, v) AS (VALUES (1, 10), (2, 20))
+             SELECT m FROM {table} MATCH_RECOGNIZE (
+                 ORDER BY {table}.ts MEASURES 1 AS m PATTERN (a | x b)
+                 DEFINE a AS false, x AS v = 10, b AS {pred}
+             )"
+        )
+    };
+
+    for (pred, expected) in [
+        ("LAG(a.v) = 10", "window function 'lag'"),
+        ("LAG(PREV(v)) = 10", "window function 'lag'"),
+        ("LAG(CLASSIFIER()) = 'x'", "window function 'lag'"),
+        ("LAG(SUM(v)) = 10", "window function 'lag'"),
+        ("LAG((SELECT 1)) = 1", "cannot contain subqueries"),
+        ("LAG(__mr_x) = 10", "reserved internal column '__mr_x'"),
+        ("SUM(a.v) OVER () = 10", "window function 'sum'"),
+        ("COUNT(a.*) OVER () = 1", "window function 'count'"),
+        (
+            "SUM(v) FILTER (WHERE a.v > 0) OVER () = 10",
+            "window function 'sum'",
+        ),
+        ("SUM(v) OVER (ORDER BY a.ts) = 10", "window function 'sum'"),
+    ] {
+        let error = context
+            .sql(&query("a", pred))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{pred}: {error}");
+    }
+
+    for (table, pred) in [
+        ("a", "LAG(v) = 10"),
+        ("t", "LAG(t.v) = 10"),
+        ("t", "SUM(t.v) OVER () = 30"),
+        ("t", "COUNT(*) OVER () = 2"),
+        ("t", "ROW_NUMBER() OVER () = 2"),
+        ("t", "LAG(v, 1, 0) = 10"),
+    ] {
+        context.sql(&query(table, pred)).await?;
+    }
+
+    let subquery_arg = Parser::new(&SnowflakeDialect)
+        .try_with_sql("LAG(SELECT 1)")
+        .unwrap()
+        .parse_expr()
+        .unwrap();
+    let error = adapt_test_expr(subquery_arg).unwrap_err().to_string();
+    assert!(error.contains("cannot contain subqueries"), "{error}");
+    Ok(())
+}
