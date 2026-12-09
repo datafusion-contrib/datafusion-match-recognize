@@ -50,20 +50,15 @@ struct TestHarness {
 }
 
 impl TestHarness {
-    fn with_lookahead(mut self, rows: usize) -> Self {
-        let program =
-            Arc::get_mut(&mut self.factory.program).expect("unshared test program");
-        for predicate in program.predicates.iter_mut().flatten() {
-            predicate.max_lookahead_rows = NavigationOffset::try_new(rows).unwrap();
-        }
-        self
+    fn with_lookahead(self, rows: usize) -> Self {
+        self.with_halo(0, rows)
     }
 
-    fn with_lookbehind(mut self, rows: usize) -> Self {
-        let program =
-            Arc::get_mut(&mut self.factory.program).expect("unshared test program");
-        for predicate in program.predicates.iter_mut().flatten() {
-            predicate.max_lookbehind_rows = NavigationOffset::try_new(rows).unwrap();
+    fn with_halo(mut self, lookbehind: usize, lookahead: usize) -> Self {
+        let p = Arc::get_mut(&mut self.factory.program).expect("unshared test program");
+        for pred in p.predicates.iter_mut().flatten() {
+            pred.max_lookbehind_rows = NavigationOffset::try_new(lookbehind).unwrap();
+            pred.max_lookahead_rows = NavigationOffset::try_new(lookahead).unwrap();
         }
         self
     }
@@ -205,35 +200,28 @@ fn verdict(
     node: u32,
     end: usize,
 ) -> Result<bool> {
-    verdict_in_partition(history, test_case, arena, node, 0, end)
+    verdict_in(history, test_case, arena, node, 0..end)
 }
 
-fn verdict_in_partition(
-    history: &mut CandidateHistory,
-    test_case: &TestHarness,
+fn verdict_in(
+    h: &mut CandidateHistory,
+    tc: &TestHarness,
     arena: &[PathNode],
     node: u32,
-    partition_start: usize,
-    end: usize,
+    part: std::ops::Range<usize>,
 ) -> Result<bool> {
-    history.begin(node, SymbolId::try_new(1, 2).unwrap(), 1)?;
+    h.begin(node, SymbolId::try_new(1, 2).unwrap(), 1)?;
     let mut checkpoints = 0;
     loop {
         let mut work = 0;
-        let answer = history.advance(
-            &test_case.collection,
-            arena,
-            0,
-            partition_start,
-            end,
-            &mut |n| {
-                work += n;
-                Ok(())
-            },
-        )?;
+        let mut tick = |n: usize| -> Result<()> {
+            work += n;
+            Ok(())
+        };
+        let ans = h.advance(&tc.collection, arena, 0, part.start, part.end, &mut tick)?;
         assert!(work > 0);
         checkpoints += 1;
-        if let Some(accepted) = answer {
+        if let Some(accepted) = ans {
             assert!(checkpoints > 2);
             return Ok(accepted);
         }
@@ -628,33 +616,22 @@ fn deferred_preparation_checks_filters_and_argument_types() -> Result<()> {
 #[test]
 fn candidate_history_bounds_lookbehind_chunks_clamps_partition_and_skips_boundaries()
 -> Result<()> {
-    let prices = (1..=140).collect::<Vec<i64>>();
+    let prices: Vec<i64> = (1..=140).collect();
     let mut expected = vec![0; prices.len()];
-    // Partition spans 10..140; match spans 85..=90 (6 rows); lookbehind=80
-    // clamps to partition_start=10 (75 preceding rows); lookahead=10 adds
-    // 91..101 (10 following rows). Total rows = 10..101 -> values 11..=101.
+    // Partition 10..140, match 85..=90, lookbehind=80 clamps to 10 (75 rows), lookahead=10.
     expected[90] = prices[10..101].iter().sum();
+    let nodes: Vec<_> = (0..6)
+        .map(|i| path(85 + i, (i as u32).checked_sub(1), i as u32))
+        .collect();
     for volatile in [false, true] {
-        let f = test_case(prices.clone(), expected.clone(), volatile)?
-            .with_lookbehind(80)
-            .with_lookahead(10);
+        let f = test_case(prices.clone(), expected.clone(), volatile)?.with_halo(80, 10);
         let (pool, memory) = memory(16 << 20);
         let mut h = f.factory.candidate_history(&memory)?;
-        let nodes = (0..6)
-            .map(|i| path(85 + i, (i as u32).checked_sub(1), i as u32))
-            .collect::<Vec<_>>();
-        assert!(verdict_in_partition(&mut h, &f, &nodes, 5, 10, 140)?);
-        assert_eq!(h.gathered_rows(), 91);
-        assert_eq!(h.boundary_storage(), (0, 0));
+        assert!(verdict_in(&mut h, &f, &nodes, 5, 10..140)?);
+        assert_eq!((h.gathered_rows(), h.boundary_storage()), (91, (0, 0)));
         let calls = f.inputs.lock().unwrap();
-        assert_eq!(
-            calls.iter().map(Vec::len).collect::<Vec<_>>(),
-            vec![64, 11, 6, 10]
-        );
-        assert_eq!(
-            calls.iter().flatten().copied().collect::<Vec<_>>(),
-            (11..=101).collect::<Vec<_>>()
-        );
+        assert!(calls.iter().map(Vec::len).eq([64, 11, 6, 10]));
+        assert!(calls.iter().flatten().copied().eq(11..=101));
         drop(calls);
         drop(h);
         assert_eq!(pool.reserved(), 0);

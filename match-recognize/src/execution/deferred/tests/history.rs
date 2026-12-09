@@ -593,6 +593,8 @@ fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
     use crate::core::{AbsoluteRow, SymbolId, classifier_bits_col_name};
     use crate::execution::matching::path::{PathNode, PathStep, Sym};
     use crate::execution::storage::collection::BatchCollection;
+    use DeferredMetadataColumnOwner as Owner;
+    use HistorySource::{Encoded, Input};
     use datafusion::arrow::array::{
         ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray,
     };
@@ -601,130 +603,44 @@ fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
 
-    let source_schema =
-        Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, false)]));
-    let source = BatchCollection::try_new(
-        vec![RecordBatch::try_new(
-            Arc::clone(&source_schema),
-            vec![Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60]))],
-        )?],
-        source_schema,
-    )?;
-    let sym_a = SymbolId::try_new(1, 2).unwrap();
-    let schema = Arc::new(Schema::new(vec![
-        Arc::new(Field::new("v", DataType::Int32, false)),
-        MatchMetadataColumn::PathId.arrow_field(),
-        MatchMetadataColumn::MatchNumber.arrow_field(),
-        MatchMetadataColumn::MatchSequenceNumber.arrow_field(),
-        MatchMetadataColumn::Classifier.arrow_field(),
-        MatchMetadataColumn::Excluded.arrow_field(),
-        Arc::new(Field::new(
-            classifier_bits_col_name("A"),
-            DataType::Boolean,
-            true,
-        )),
-    ]));
-    let plan = DeferredSchemaColumnPlan::try_new_history(
-        Arc::clone(&schema),
-        vec![
-            HistorySource::Input(0),
-            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
-                MatchMetadataColumn::PathId,
-            )),
-            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
-                MatchMetadataColumn::MatchNumber,
-            )),
-            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
-                MatchMetadataColumn::MatchSequenceNumber,
-            )),
-            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
-                MatchMetadataColumn::Classifier,
-            )),
-            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
-                MatchMetadataColumn::Excluded,
-            )),
-            HistorySource::Encoded(DeferredMetadataColumnOwner::Classifier(sym_a)),
-        ],
-    )?;
+    let vf = Arc::new(Field::new("v", DataType::Int32, false));
+    let ss = Arc::new(Schema::new(vec![Arc::clone(&vf)]));
+    let v: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60]));
+    let batch = RecordBatch::try_new(Arc::clone(&ss), vec![v])?;
+    let source = BatchCollection::try_new(vec![batch], ss)?;
+    let (meta, sym_a) = (MatchMetadataColumn::all(), SymbolId::try_new(1, 2).unwrap());
+    let mut fields = vec![vf];
+    fields.extend(meta.map(MatchMetadataColumn::arrow_field));
+    let cf = Field::new(classifier_bits_col_name("A"), DataType::Boolean, true);
+    fields.push(Arc::new(cf));
+    let mut sources = vec![Input(0)];
+    sources.extend(meta.map(|c| Encoded(Owner::Metadata(c))));
+    sources.push(Encoded(Owner::Classifier(sym_a)));
+    let schema = Arc::new(Schema::new(fields));
+    let plan = DeferredSchemaColumnPlan::try_new_history(Arc::clone(&schema), sources)?;
     let encoder = MetadataEncoder::try_new(&plan, &[None, Some("A".into())])?;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let memory = MemoryConsumer::new("leading-halo-chunk").register(&pool);
-    // Collection head = 10, partition starts at 11 (row 10 belongs to an earlier
-    // partition), match occupies rows 13..15, trailing halo is row 15.
-    let arena = [
-        PathNode {
-            step: PathStep {
-                row: AbsoluteRow::new(13),
-                sym: Sym::from_index(1),
-                excluded: true,
-            },
-            prev: None,
-            depth: 0,
+    // head=10, partition=11..16 (row 10 is prior partition), match=13..15, trailing=15..16.
+    let pn = |r, excluded, prev, depth| PathNode {
+        step: PathStep {
+            row: AbsoluteRow::new(r),
+            sym: Sym::from_index(1),
+            excluded,
         },
-        PathNode {
-            step: PathStep {
-                row: AbsoluteRow::new(14),
-                sym: Sym::from_index(1),
-                excluded: false,
-            },
-            prev: Some(0),
-            depth: 1,
-        },
-    ];
-    let mut preparing = HistoryPreparation::candidate_chunk(
-        &plan,
-        &source,
-        &encoder,
-        &arena,
-        11..13,
-        &[1, 0],
-        15..16,
-        1,
-        7,
-        10,
-        11,
-        16,
-        &memory,
-        &mut |_| Ok(()),
-    )?;
-    let prepared = loop {
-        if let Some(batch) = preparing.advance(&plan, &source, &mut |_| Ok(()))? {
-            break batch;
-        }
+        prev,
+        depth,
     };
-    assert_eq!(prepared.predicate_row, Some(3));
-    let expected = RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int32Array::from(vec![20, 30, 40, 50, 60])) as ArrayRef,
-            Arc::new(Int64Array::from(vec![2, 2, 2, 2, 2])),
-            Arc::new(Int64Array::from(vec![7, 7, 7, 7, 7])),
-            Arc::new(Int64Array::from(vec![-1, -1, 1, 2, -1])),
-            Arc::new(StringArray::from(vec![
-                None,
-                None,
-                Some("A"),
-                Some("A"),
-                None,
-            ])),
-            Arc::new(BooleanArray::from(vec![false, false, true, false, false])),
-            Arc::new(BooleanArray::from(vec![false, false, true, true, false])),
-        ],
-    )?;
-    assert_eq!(prepared.batch, expected);
-    drop(preparing);
-    drop(prepared);
-    assert_eq!(pool.reserved(), 0);
-
-    for bad_preceding in [10..12, 12..14] {
-        let error = HistoryPreparation::candidate_chunk(
+    let arena = [pn(13, true, None, 0), pn(14, false, Some(0), 1)];
+    let chunk = |pre, post| {
+        HistoryPreparation::candidate_chunk(
             &plan,
             &source,
             &encoder,
             &arena,
-            bad_preceding,
+            pre,
             &[1, 0],
-            0..0,
+            post,
             1,
             7,
             10,
@@ -733,10 +649,36 @@ fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
             &memory,
             &mut |_| Ok(()),
         )
-        .expect_err("preceding halo outside partition or overlapping path must fail");
+    };
+    let mut prep = chunk(11..13, 15..16)?;
+    let got = loop {
+        if let Some(b) = prep.advance(&plan, &source, &mut |_| Ok(()))? {
+            break b;
+        }
+    };
+    assert_eq!(got.predicate_row, Some(3));
+    let a = Some("A");
+    let expected = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![20, 30, 40, 50, 60])) as ArrayRef,
+            Arc::new(StringArray::from(vec![None, None, a, a, None])),
+            Arc::new(Int64Array::from(vec![7; 5])),
+            Arc::new(Int64Array::from(vec![-1, -1, 1, 2, -1])),
+            Arc::new(BooleanArray::from(vec![false, false, true, false, false])),
+            Arc::new(Int64Array::from(vec![2; 5])),
+            Arc::new(BooleanArray::from(vec![false, false, true, true, false])),
+        ],
+    )?;
+    assert_eq!(got.batch, expected);
+    drop(prep);
+    drop(got);
+    assert_eq!(pool.reserved(), 0);
+    for bad in [10..12, 12..14] {
+        let err = chunk(bad, 0..0).expect_err("invalid preceding halo");
         assert!(
-            error.to_string().contains("outside logical partition"),
-            "{error}"
+            err.to_string().contains("outside logical partition"),
+            "{err}"
         );
         assert_eq!(pool.reserved(), 0);
     }

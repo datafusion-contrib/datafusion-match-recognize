@@ -1708,125 +1708,82 @@ mod tests {
 
     #[test]
     fn boolean_and_guard_on_high_symbol_id_preserves_nullable_validity() -> Result<()> {
-        use crate::execution::matching::program::contracts::ResolvedStaticExtraction;
         use crate::execution::matching::{
-            ResolvedBoolColumn, test_symbol_programs_for_automaton,
+            ResolvedBoolColumn, program::contracts::ResolvedStaticExtraction,
+            test_symbol_programs_for_automaton,
         };
         use datafusion::physical_expr::expressions::{
             CaseExpr, InListExpr, IsNotNullExpr,
         };
 
-        let source_schema = Arc::new(Schema::new(vec![
+        let schema = Arc::new(Schema::new(vec![
             Field::new("x", DataType::Int64, false),
             Field::new("y", DataType::Int64, true),
         ]));
-        let source: Arc<dyn ExecutionPlan> =
-            Arc::new(EmptyExec::new(Arc::clone(&source_schema)));
-        let declared_symbols: Vec<String> = (1..=64).map(|i| format!("S{i}")).collect();
-        let pattern =
-            NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("S64".into())));
-        let automaton =
-            Arc::new(CompiledAutomaton::compile(&pattern, &declared_symbols)?);
-        let s64_id = automaton
-            .symbols_iter()
-            .find(|(_, name)| *name == "S64")
-            .unwrap()
-            .0;
-        assert_eq!(s64_id.index(), 64);
+        let source: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema.clone()));
+        let syms: Vec<_> = (1..=64).map(|i| format!("S{i}")).collect();
+        let pat = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("S64".into())));
+        let aut = Arc::new(CompiledAutomaton::compile(&pat, &syms)?);
+        let (s64, _) = aut.symbols_iter().find(|(_, n)| *n == "S64").unwrap();
+        assert_eq!(s64.index(), 64);
+        let t: Arc<dyn PhysicalExpr> =
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
+        let locals: Vec<_> = aut.symbols_iter().map(|(id, _)| (id, t.clone())).collect();
         let protected = HashSet::from([0, 1]);
 
-        let bind_guard = |guard_expr: Arc<dyn PhysicalExpr>| -> Result<_> {
-            let projection = ProjectionExec::try_new(
+        let l =
+            |v| Arc::new(Literal::new(ScalarValue::Int64(v))) as Arc<dyn PhysicalExpr>;
+        let x: Arc<dyn PhysicalExpr> = Arc::new(Column::new("x", 0));
+        let y: Arc<dyn PhysicalExpr> = Arc::new(Column::new("y", 1));
+        let coalesce = Arc::new(CaseExpr::try_new(
+            None,
+            vec![(Arc::new(IsNotNullExpr::new(y.clone())), y.clone())],
+            Some(l(None)),
+        )?);
+        let cmp = |lhs: Arc<dyn PhysicalExpr>, v| -> Arc<dyn PhysicalExpr> {
+            Arc::new(BinaryExpr::new(lhs, Operator::Eq, l(Some(v))))
+        };
+        let in_null: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+            x.clone(),
+            vec![l(Some(1)), l(None)],
+            false,
+            &schema,
+        )?);
+        // Symbol 64 overflows `1u64.checked_shl(64)` -> 0; verify Column, NullBit, and IN-NULL rejection.
+        for (guard, expected) in [
+            (cmp(y.clone(), 1), Some(PredicateValidity::Column(1))),
+            (cmp(coalesce, 10), Some(PredicateValidity::NullBit(2))),
+            (in_null, None),
+        ] {
+            let proj = ProjectionExec::try_new(
                 vec![
-                    ProjectionExpr::new(Arc::new(Column::new("x", 0)), "x"),
-                    ProjectionExpr::new(Arc::new(Column::new("y", 1)), "y"),
-                    ProjectionExpr::new(guard_expr, "__mr_static_predicate_and_0"),
+                    ProjectionExpr::new(x.clone(), "x"),
+                    ProjectionExpr::new(y.clone(), "y"),
+                    ProjectionExpr::new(guard, "__mr_static_predicate_and_0"),
                 ],
-                Arc::clone(&source),
+                source.clone(),
             )?;
-            let local_predicates: Vec<(SymbolId, Arc<dyn PhysicalExpr>)> = automaton
-                .symbols_iter()
-                .map(|(id, _)| {
-                    (
-                        id,
-                        Arc::new(Literal::new(ScalarValue::Boolean(Some(true))))
-                            as Arc<dyn PhysicalExpr>,
-                    )
-                })
-                .collect();
-            let symbol_programs =
-                test_symbol_programs_for_automaton(&automaton, &local_predicates, 0);
-            let program = build_test_executable(
-                projection.schema(),
-                pattern.clone(),
-                Arc::clone(&automaton),
-                |input| {
-                    input.symbols.symbol_programs = symbol_programs;
-                    input.symbols.static_extractions = vec![ResolvedStaticExtraction {
-                        symbol_id: s64_id,
+            let prog =
+                build_test_executable(proj.schema(), pat.clone(), aut.clone(), |i| {
+                    i.symbols.symbol_programs =
+                        test_symbol_programs_for_automaton(&aut, &locals, 0);
+                    i.symbols.static_extractions = vec![ResolvedStaticExtraction {
+                        symbol_id: s64,
                         column: ResolvedBoolColumn::new_validated(2),
                         kind: StaticPredicateKind::BooleanAnd,
                         expr_display: "guard".into(),
                     }];
-                },
-            )?;
-            bind_projection(
-                ProjectionView::from_exec(&projection),
-                &program,
-                &[],
-                &protected,
-                &source,
-                &ShiftMap::new(),
-            )
-        };
-
-        // 1. Strict comparison on nullable `y` must inherit `Column(1)` validity,
-        //    not `NonNull`, even though `1u64.checked_shl(64)` overflows to 0.
-        let strict_cmp: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            Arc::new(Column::new("y", 1)),
-            Operator::Eq,
-            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
-        ));
-        let bound = bind_guard(strict_cmp)?
-            .expect("strict comparison guard on symbol 64 should bind");
-        let classification = bound.classification.expect("classification");
-        let pred = &classification.predicates[0];
-        assert_eq!(pred.and_guards, 0);
-        assert_eq!(pred.validity, PredicateValidity::Column(1));
-
-        // 2. Nullable COALESCE comparison must preserve `NullBit(2)` validity, not `NonNull`.
-        let y_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("y", 1));
-        let coalesce_null_cmp: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-            Arc::new(CaseExpr::try_new(
-                None,
-                vec![(Arc::new(IsNotNullExpr::new(Arc::clone(&y_col))), y_col)],
-                Some(Arc::new(Literal::new(ScalarValue::Int64(None)))),
-            )?),
-            Operator::Eq,
-            Arc::new(Literal::new(ScalarValue::Int64(Some(10)))),
-        ));
-        let bound = bind_guard(coalesce_null_cmp)?
-            .expect("nullable COALESCE guard on symbol 64 should bind");
-        let classification = bound.classification.expect("classification");
-        let pred = &classification.predicates[0];
-        assert_eq!(pred.and_guards, 0);
-        assert_eq!(pred.validity, PredicateValidity::NullBit(2));
-
-        // 3. Unreduced nullable `x IN (1, NULL)` must be rejected rather than
-        //    binding as `NonNull`.
-        let in_list_with_null: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
-            Arc::new(Column::new("x", 0)),
-            vec![
-                Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
-                Arc::new(Literal::new(ScalarValue::Int64(None))),
-            ],
-            false,
-            &source_schema,
-        )?);
-        assert!(
-            bind_guard(in_list_with_null)?.is_none(),
-            "nullable `x IN (1, NULL)` guard on symbol 64 must not bind as NonNull"
-        );
+                })?;
+            let view = ProjectionView::from_exec(&proj);
+            let bound =
+                bind_projection(view, &prog, &[], &protected, &source, &ShiftMap::new())?;
+            let got = bound.map(|b| {
+                let p = &b.classification.unwrap().predicates[0];
+                assert_eq!(p.and_guards, 0);
+                p.validity
+            });
+            assert_eq!(got, expected);
+        }
         Ok(())
     }
 }
