@@ -42,37 +42,8 @@ pub(crate) fn reserved_vec<T>(
     memory: &MemoryReservation,
     context: &str,
 ) -> Result<Vec<T>> {
-    let overflow = || {
-        DataFusionError::ResourcesExhausted(format!(
-            "MATCH_RECOGNIZE {context} size exceeds usize"
-        ))
-    };
-    let before = memory.size();
-    let requested = capacity.checked_mul(size_of::<T>()).ok_or_else(overflow)?;
-    before.checked_add(requested).ok_or_else(overflow)?;
-    memory.try_grow(requested)?;
     let mut result = Vec::new();
-    if let Err(error) = result.try_reserve_exact(capacity) {
-        drop(result);
-        memory.shrink(requested);
-        return Err(DataFusionError::ResourcesExhausted(format!(
-            "MATCH_RECOGNIZE {context} could not reserve {capacity} slots: {error}"
-        )));
-    }
-    let Some(target) = result
-        .capacity()
-        .checked_mul(size_of::<T>())
-        .and_then(|bytes| before.checked_add(bytes))
-    else {
-        drop(result);
-        memory.shrink(requested);
-        return Err(overflow());
-    };
-    if let Err(error) = memory.try_resize(target) {
-        drop(result);
-        memory.shrink(requested);
-        return Err(error);
-    }
+    try_reserve_accounted(&mut result, memory, capacity, context)?;
     Ok(result)
 }
 
@@ -124,6 +95,12 @@ fn try_reserve_slots_accounted<T>(
     })?;
     let previous_bytes = old_capacity.saturating_mul(size_of::<T>());
     let delta = target_bytes.saturating_sub(previous_bytes);
+    reservation.size().checked_add(delta).ok_or_else(|| {
+        resource_error(
+            label,
+            "reservation byte size cannot be represented as usize",
+        )
+    })?;
 
     reservation
         .try_grow(delta)
