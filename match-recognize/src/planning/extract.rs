@@ -41,14 +41,14 @@ use std::sync::Arc;
 
 /// Result of managed aggregate extraction from a DEFINE predicate.
 #[derive(Debug, Clone)]
-pub struct ManagedAggregateExtraction {
+pub(super) struct ManagedAggregateExtraction {
     /// Rewritten expression where extracted aggregates are replaced with
     /// `__mr_managed_agg_*` placeholder columns.
-    pub rewritten_expr: Expr,
+    pub(super) rewritten_expr: Expr,
     /// Managed aggregates extracted from the expression.
-    pub managed_aggregates: Vec<ManagedAggregate>,
+    pub(super) managed_aggregates: Vec<ManagedAggregate>,
     /// True when expression parts remain that require Deferred evaluation.
-    pub has_deferred_dependent_subexpr: bool,
+    pub(super) has_deferred_dependent_subexpr: bool,
 }
 
 fn managed_window_target(
@@ -242,8 +242,16 @@ pub(super) fn extract_managed_aggregates(
                         NavigationFunctionFamily::from_window_udf(udwf).is_some()
                     }
                 };
-            let scalar_inputs = are_args_scalar(&wf.params.args, &aggregates)
-                && are_sort_exprs_scalar(&wf.params.order_by, &aggregates)
+            let scalar_inputs = wf
+                .params
+                .args
+                .iter()
+                .all(|arg| is_expr_scalar(arg, &aggregates))
+                && wf
+                    .params
+                    .order_by
+                    .iter()
+                    .all(|sort| is_expr_scalar(&sort.expr, &aggregates))
                 && wf
                     .params
                     .filter
@@ -361,7 +369,7 @@ pub(crate) fn is_ordinary_aggregate_name(func_name: &str) -> bool {
     )
 }
 
-pub(super) fn is_expr_scalar(expr: &Expr, managed: &[ManagedAggregate]) -> bool {
+fn is_expr_scalar(expr: &Expr, managed: &[ManagedAggregate]) -> bool {
     !expr
         .exists(|node| {
             if matches!(
@@ -387,23 +395,10 @@ pub(super) fn is_expr_scalar(expr: &Expr, managed: &[ManagedAggregate]) -> bool 
         .unwrap_or(true)
 }
 
-pub(super) fn are_args_scalar(args: &[Expr], managed: &[ManagedAggregate]) -> bool {
-    args.iter().all(|arg| is_expr_scalar(arg, managed))
-}
-
-pub(super) fn are_sort_exprs_scalar(
-    order_by: &[SortExpr],
-    managed: &[ManagedAggregate],
-) -> bool {
-    order_by
-        .iter()
-        .all(|sort| is_expr_scalar(&sort.expr, managed))
-}
-
 /// Return whether a window partitions strictly by match scope (optionally
 /// prefixed by the `MATCH_RECOGNIZE` partition keys, which are constant within
 /// a match).
-pub(super) fn is_match_scoped_partition_by(
+fn is_match_scoped_partition_by(
     partition_by: &[Expr],
     match_partition_by: &[Expr],
 ) -> bool {
@@ -414,7 +409,7 @@ pub(super) fn is_match_scoped_partition_by(
         && (prefix.is_empty() || prefix == match_partition_by)
 }
 
-pub(super) fn is_causal_frame(frame: &datafusion::logical_expr::WindowFrame) -> bool {
+fn is_causal_frame(frame: &datafusion::logical_expr::WindowFrame) -> bool {
     use datafusion::logical_expr::{WindowFrameBound, WindowFrameUnits};
     matches!(
         frame.units,
@@ -433,7 +428,7 @@ pub(super) fn is_causal_frame(frame: &datafusion::logical_expr::WindowFrame) -> 
 /// synthetic ordering (and any matcher-internal `__mr_path_id` keys), while
 /// preserving user/data-column ordering decorators and never deleting
 /// `__mr_match_sequence_number` from a multi-key or non-canonical ordering.
-pub(super) fn strip_internal_match_ordering(order_by: &[SortExpr]) -> Vec<SortExpr> {
+fn strip_internal_match_ordering(order_by: &[SortExpr]) -> Vec<SortExpr> {
     if is_sole_internal_sequence_ordering(order_by) {
         return Vec::new();
     }
@@ -471,7 +466,7 @@ fn find_symbol_in_expr(
     symbol.cloned()
 }
 
-pub(super) fn find_symbol_in_filter_or_args(
+fn find_symbol_in_filter_or_args(
     filter: Option<&Expr>,
     args: &[Expr],
     classifier_symbols: &BTreeMap<String, String>,
@@ -579,103 +574,90 @@ impl ManagedAggregate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::MatchMetadataColumn;
+    use crate::functions::{udaf, udwf};
     use crate::planning::expressions::test_support::with_same_name_custom_aggregate;
+    use MatchMetadataColumn as Meta;
+    use WindowFunctionDefinition::{AggregateUDF, WindowUDF};
     use datafusion::arrow::datatypes::DataType;
-    use datafusion::common::ScalarValue;
+    use datafusion::common::Column;
     use datafusion::functions_aggregate::count::count_udaf;
+    use datafusion::functions_aggregate::first_last::first_value_udaf;
+    use datafusion::functions_aggregate::min_max::max;
+    use datafusion::functions_aggregate::sum::{sum, sum_udaf};
+    use datafusion::functions_window::lead_lag::lag_udwf;
+    use datafusion::functions_window::nth_value::{first_value_udwf, last_value_udwf};
     use datafusion::logical_expr::expr::{
-        NullTreatment, WindowFunction, WindowFunctionDefinition, WindowFunctionParams,
+        NullTreatment, WindowFunction, WindowFunctionParams,
     };
     use datafusion::logical_expr::{
-        AggregateUDF, SortExpr, WindowFrame, WindowFrameBound, WindowFrameUnits, col,
+        AccumulatorFactoryFunction, WindowFrame, WindowFrameBound, WindowFrameUnits, col,
+        create_udaf, lit,
     };
 
-    fn make_count_window_expr(
-        distinct: bool,
-        order_by: Vec<SortExpr>,
-        null_treatment: Option<NullTreatment>,
-    ) -> Expr {
-        Expr::WindowFunction(Box::new(WindowFunction {
-            fun: WindowFunctionDefinition::AggregateUDF(count_udaf()),
+    fn meta_col(column: MatchMetadataColumn) -> Expr {
+        col(column.as_ref())
+    }
+
+    fn seq_asc() -> SortExpr {
+        SortExpr::new(meta_col(Meta::MatchSequenceNumber), true, false)
+    }
+
+    fn window_with(configure: impl FnOnce(&mut WindowFunction)) -> Expr {
+        let mut window = WindowFunction {
+            fun: AggregateUDF(count_udaf()),
             params: WindowFunctionParams {
                 args: vec![col("x")],
                 partition_by: vec![col("__mr_match_number")],
-                order_by,
+                order_by: vec![],
                 window_frame: WindowFrame::new_bounds(
                     WindowFrameUnits::Rows,
                     WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
                     WindowFrameBound::CurrentRow,
                 ),
                 filter: Some(Box::new(col("__mr_classifier_a"))),
-                null_treatment,
-                distinct,
+                null_treatment: None,
+                distinct: false,
             },
-        }))
+        };
+        configure(&mut window);
+        Expr::WindowFunction(Box::new(window))
     }
 
-    #[test]
-    fn managed_windows_require_explicit_match_navigation_lowering() {
-        use crate::functions::udwf;
-        use datafusion::functions_window::nth_value::{
-            first_value_udwf, last_value_udwf,
-        };
+    fn nav_window(fun: WindowFunctionDefinition, args: Vec<Expr>) -> Expr {
+        window_with(|w| {
+            w.fun = fun;
+            w.params.args = args;
+            w.params.filter = None;
+        })
+    }
 
-        for udf in [
-            first_value_udwf(),
-            last_value_udwf(),
-            udwf::mr_prev_udwf(),
-            udwf::mr_next_udwf(),
-        ] {
-            assert!(
-                managed_window_target(
-                    &WindowFunctionDefinition::WindowUDF(udf),
-                    &[col("x")],
-                    None,
-                )
-                .is_none()
-            );
-        }
-        for udf in [udwf::mr_first_udwf(), udwf::mr_last_udwf()] {
-            assert!(
-                managed_window_target(
-                    &WindowFunctionDefinition::WindowUDF(udf),
-                    &[col("x")],
-                    None,
-                )
-                .is_some()
-            );
-        }
+    fn prev_compound_window(offset: u64, mask: Expr) -> Expr {
+        nav_window(
+            AggregateUDF(udaf::mr_prev_udaf()),
+            vec![
+                col("x"),
+                lit(offset),
+                lit(-1_i64),
+                valid_match_row_expr(),
+                mask,
+                lit(true),
+                lit(1_u64),
+            ],
+        )
     }
 
     fn match_window(aggregate: Expr) -> Expr {
-        let Expr::AggregateFunction(aggregate) = aggregate else {
+        let Expr::AggregateFunction(agg) = aggregate else {
             panic!("expected aggregate expression");
         };
-        Expr::WindowFunction(Box::new(WindowFunction {
-            fun: WindowFunctionDefinition::AggregateUDF(aggregate.func),
-            params: WindowFunctionParams {
-                args: aggregate.params.args,
-                partition_by: vec![col("__mr_match_number")],
-                order_by: aggregate.params.order_by,
-                window_frame: WindowFrame::new_bounds(
-                    WindowFrameUnits::Rows,
-                    WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
-                    WindowFrameBound::CurrentRow,
-                ),
-                filter: aggregate.params.filter,
-                null_treatment: aggregate.params.null_treatment,
-                distinct: aggregate.params.distinct,
-            },
-        }))
-    }
-
-    fn int_lit(value: i64) -> Expr {
-        Expr::Literal(ScalarValue::Int64(Some(value)), None)
-    }
-
-    fn bool_lit(value: bool) -> Expr {
-        Expr::Literal(ScalarValue::Boolean(Some(value)), None)
+        window_with(|w| {
+            w.fun = AggregateUDF(agg.func);
+            w.params.args = agg.params.args;
+            w.params.order_by = agg.params.order_by;
+            w.params.filter = agg.params.filter;
+            w.params.null_treatment = agg.params.null_treatment;
+            w.params.distinct = agg.params.distinct;
+        })
     }
 
     fn extract_with_partition_by(
@@ -698,23 +680,97 @@ mod tests {
         extract_with_partition_by(expr, next_id, &[])
     }
 
+    fn assert_deferred(expr: Expr, match_partition_by: &[Expr]) {
+        let mut next_id = 0;
+        let extraction =
+            extract_with_partition_by(expr.clone(), &mut next_id, match_partition_by)
+                .expect("extract succeeds");
+        assert!(extraction.managed_aggregates.is_empty(), "expr={expr}");
+        assert_eq!(extraction.rewritten_expr, expr);
+        assert!(extraction.has_deferred_dependent_subexpr, "expr={expr}");
+        assert_eq!(next_id, 0);
+    }
+
+    fn assert_single_managed(
+        expr: Expr,
+        match_partition_by: &[Expr],
+    ) -> ManagedAggregate {
+        let mut next_id = 0;
+        let extraction =
+            extract_with_partition_by(expr.clone(), &mut next_id, match_partition_by)
+                .expect("extract succeeds");
+        assert_eq!(next_id, 1, "expr={expr}");
+        assert_eq!(extraction.rewritten_expr, col("__mr_managed_agg_0"));
+        assert!(!extraction.has_deferred_dependent_subexpr, "expr={expr}");
+        let [managed]: [ManagedAggregate; 1] = extraction
+            .managed_aggregates
+            .try_into()
+            .unwrap_or_else(|aggs| panic!("expected 1 managed aggregate, got {aggs:?}"));
+        assert_eq!(managed.id, 0);
+        managed
+    }
+
+    #[test]
+    fn managed_window_target_rules() {
+        for (udf, expected) in [
+            (first_value_udwf(), false),
+            (last_value_udwf(), false),
+            (udwf::mr_prev_udwf(), false),
+            (udwf::mr_next_udwf(), false),
+            (udwf::mr_first_udwf(), true),
+            (udwf::mr_last_udwf(), true),
+        ] {
+            assert_eq!(
+                managed_window_target(&WindowUDF(udf), &[col("x")], None).is_some(),
+                expected
+            );
+        }
+
+        let args = vec![col("x"), col("__mr_classifier_a")];
+        let pkg = WindowUDF(udwf::mr_first_udwf());
+        let native = AggregateUDF(first_value_udaf());
+        for (fun, args, symbol, expected) in [
+            (&pkg, args.clone(), Some("A"), Some(vec![col("x")])),
+            (&pkg, vec![col("x")], None, Some(vec![col("x")])),
+            (
+                &pkg,
+                vec![col("x"), valid_match_row_expr()],
+                None,
+                Some(vec![col("x")]),
+            ),
+            (&pkg, vec![col("x"), col("arbitrary")], None, None),
+            (
+                &pkg,
+                vec![col("x"), col("__mr_classifier_b")],
+                Some("A"),
+                None,
+            ),
+            (&native, args.clone(), Some("A"), Some(args)),
+        ] {
+            assert_eq!(
+                managed_window_target(fun, &args, symbol).map(|(_, a)| a),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn managed_extraction_preserves_scalar_wrappers() {
         let product = Expr::Cast(expr::Cast::new(Box::new(col("x")), DataType::Int64))
-            * Expr::Cast(expr::Cast::new(Box::new(int_lit(0)), DataType::Int64));
+            * Expr::Cast(expr::Cast::new(Box::new(lit(0_i64)), DataType::Int64));
         let wrappers: [fn(Expr) -> Expr; 7] = [
-            |value| value.lt(int_lit(0)),
-            |value| value.gt_eq(int_lit(0)),
-            |value| value.lt_eq(int_lit(0)),
-            |value| value.gt_eq(Expr::Literal(ScalarValue::Int64(None), None)),
+            |v| v.lt(lit(0_i64)),
+            |v| v.gt_eq(lit(0_i64)),
+            |v| v.lt_eq(lit(0_i64)),
+            |v| v.gt_eq(lit(ScalarValue::Int64(None))),
             Expr::is_null,
             Expr::is_not_null,
-            |value| value.clone().is_null().or(value.gt_eq(int_lit(0))),
+            |v| v.clone().is_null().or(v.gt_eq(lit(0_i64))),
         ];
-        for aggregate in [
-            make_count_window_expr(false, vec![], None),
-            match_window(datafusion::functions_aggregate::sum::sum(product)),
-        ] {
+        for aggregate in [window_with(|_| {}), match_window(sum(product))] {
+            let Expr::WindowFunction(window) = &aggregate else {
+                unreachable!();
+            };
             for wrap in wrappers {
                 let mut next_id = 0;
                 let extraction = extract(wrap(aggregate.clone()), &mut next_id).unwrap();
@@ -723,9 +779,6 @@ mod tests {
                 };
                 assert_eq!((managed.id, next_id), (0, 1));
                 assert_eq!(extraction.rewritten_expr, wrap(col("__mr_managed_agg_0")));
-                let Expr::WindowFunction(window) = &aggregate else {
-                    unreachable!();
-                };
                 assert_eq!(managed.func.params.args, window.params.args);
                 assert!(!extraction.has_deferred_dependent_subexpr);
             }
@@ -733,41 +786,32 @@ mod tests {
     }
 
     #[test]
-    fn extract_managed_aggregate_reuses_duplicate_managed_aggregate() {
-        let agg = match_window(datafusion::functions_aggregate::sum::sum(col("x")));
-        let expr = agg.clone().gt(int_lit(10)).or(agg.lt(int_lit(20)));
+    fn managed_aggregate_dedup_and_identity_boundaries() {
+        let agg = match_window(sum(col("x")));
         let mut next_id = 0;
-
-        let extraction = extract(expr, &mut next_id).expect("extract succeeds");
-
-        assert_eq!(extraction.managed_aggregates.len(), 1);
-        assert_eq!(next_id, 1);
+        let extraction = extract(
+            agg.clone().gt(lit(10_i64)).or(agg.lt(lit(20_i64))),
+            &mut next_id,
+        )
+        .expect("extract succeeds");
+        assert_eq!((extraction.managed_aggregates.len(), next_id), (1, 1));
         assert_eq!(
             extraction.rewritten_expr,
             col("__mr_managed_agg_0")
-                .gt(int_lit(10))
-                .or(col("__mr_managed_agg_0").lt(int_lit(20)))
+                .gt(lit(10_i64))
+                .or(col("__mr_managed_agg_0").lt(lit(20_i64)))
         );
-        assert!(!are_args_scalar(
-            &[col(extraction.managed_aggregates[0].column_name())],
+        assert!(!is_expr_scalar(
+            &col(extraction.managed_aggregates[0].column_name()),
             &extraction.managed_aggregates,
         ));
-        assert!(are_args_scalar(
-            &[col("__mr_managed_agg_fake")],
+        assert!(is_expr_scalar(
+            &col("__mr_managed_agg_fake"),
             &extraction.managed_aggregates,
         ));
-    }
 
-    #[test]
-    fn distinct_equal_udafs_in_one_define_keep_separate_columns() {
-        let custom = || {
-            with_same_name_custom_aggregate(
-                make_count_window_expr(false, vec![], None),
-                "count",
-            )
-        };
-        let left = custom();
-        let right = custom();
+        let custom = || with_same_name_custom_aggregate(window_with(|_| {}), "count");
+        let (left, right) = (custom(), custom());
         assert_eq!(left, right);
         let mut next_id = 0;
         let extracted = extract(left.lt(right), &mut next_id).unwrap();
@@ -776,191 +820,12 @@ mod tests {
             extracted.rewritten_expr,
             col("__mr_managed_agg_0").lt(col("__mr_managed_agg_1"))
         );
-    }
-
-    #[test]
-    fn same_name_custom_navigation_stays_deferred_without_rewriting_args() {
-        for name in ["prev", "mr_prev"] {
-            let window = with_same_name_custom_aggregate(
-                make_count_window_expr(false, vec![], None),
-                name,
-            );
-            let mut next_id = 0;
-
-            let extraction =
-                extract(window.clone(), &mut next_id).expect("extract succeeds");
-
-            assert!(
-                extraction.managed_aggregates.is_empty(),
-                "custom aggregate `{name}` must not match built-in navigation"
-            );
-            assert!(extraction.has_deferred_dependent_subexpr);
-            assert_eq!(extraction.rewritten_expr, window);
-            assert_eq!(next_id, 0);
-        }
-    }
-
-    #[test]
-    fn only_package_edge_windows_drop_their_routing_mask() {
-        let args = vec![col("x"), col("__mr_classifier_a")];
-        let package =
-            WindowFunctionDefinition::WindowUDF(crate::functions::udwf::mr_first_udwf());
-
-        let native = WindowFunctionDefinition::AggregateUDF(
-            datafusion::functions_aggregate::first_last::first_value_udaf(),
-        );
-        for (function, args, symbol, expected) in [
-            (&package, args.clone(), Some("A"), Some(vec![col("x")])),
-            (&package, vec![col("x")], None, Some(vec![col("x")])),
-            (
-                &package,
-                vec![col("x"), valid_match_row_expr()],
-                None,
-                Some(vec![col("x")]),
-            ),
-            (&package, vec![col("x"), col("arbitrary")], None, None),
-            (
-                &package,
-                vec![col("x"), col("__mr_classifier_b")],
-                Some("A"),
-                None,
-            ),
-            (&native, args.clone(), Some("A"), Some(args)),
-        ] {
-            assert_eq!(
-                managed_window_target(function, &args, symbol).map(|(_, a)| a),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn native_edge_aggregate_keeps_its_arguments_for_validation() {
-        let Expr::WindowFunction(mut window) =
-            make_count_window_expr(false, vec![], None)
-        else {
-            unreachable!();
-        };
-        window.fun = WindowFunctionDefinition::AggregateUDF(
-            datafusion::functions_aggregate::first_last::first_value_udaf(),
-        );
-        window.params.args = vec![col("x"), int_lit(1)];
-        window.params.filter = None;
-        let mut next_id = 0;
-
-        let extraction = extract(Expr::WindowFunction(window), &mut next_id)
-            .expect("extraction preserves invalid arity for native validation");
-
-        assert_eq!(extraction.managed_aggregates.len(), 1);
-        assert_eq!(
-            extraction.managed_aggregates[0].func.params.args,
-            vec![col("x"), int_lit(1)]
-        );
-    }
-
-    #[test]
-    fn extract_managed_window_keeps_every_metadata_argument_deferred() {
-        for metadata in [
-            MatchMetadataColumn::Classifier,
-            MatchMetadataColumn::MatchNumber,
-            MatchMetadataColumn::MatchSequenceNumber,
-            MatchMetadataColumn::Excluded,
-        ] {
-            let mut expr = make_count_window_expr(false, vec![], None);
-            let Expr::WindowFunction(window) = &mut expr else {
-                panic!("expected window expression");
-            };
-            window.params.args = vec![col(metadata.as_ref())];
-            let mut next_id = 0;
-
-            let extraction =
-                extract(expr.clone(), &mut next_id).expect("extract succeeds");
-
-            assert_eq!(extraction.rewritten_expr, expr, "{metadata:?}");
-            assert!(extraction.managed_aggregates.is_empty(), "{metadata:?}");
-            assert!(extraction.has_deferred_dependent_subexpr, "{metadata:?}");
-            assert_eq!(next_id, 0);
-        }
-
-        // Decorators are semantic dependencies too, even when COUNT's argument is
-        // an ordinary input.
-        for (filter, decorator) in [
-            (true, col(MatchMetadataColumn::Excluded.as_ref())),
-            (
-                true,
-                col(MatchMetadataColumn::MatchNumber.as_ref()).gt(int_lit(0)),
-            ),
-            (false, col(MatchMetadataColumn::Excluded.as_ref())),
-            (false, col(MatchMetadataColumn::MatchNumber.as_ref())),
-        ] {
-            let mut expr = make_count_window_expr(false, vec![], None);
-            let Expr::WindowFunction(window) = &mut expr else {
-                unreachable!()
-            };
-            if filter {
-                window.params.filter = Some(Box::new(decorator));
-            } else {
-                window.params.order_by = vec![SortExpr::new(decorator, true, false)];
-            }
-            let mut next_id = 0;
-            let extraction = extract(expr.clone(), &mut next_id).unwrap();
-            assert_eq!(extraction.rewritten_expr, expr);
-            assert!(extraction.managed_aggregates.is_empty());
-            assert!(extraction.has_deferred_dependent_subexpr);
-            assert_eq!(next_id, 0);
-        }
-    }
-
-    #[test]
-    fn partial_extraction_keeps_classifier_window_deferred() {
-        let local = make_count_window_expr(false, vec![], None);
-        let mut deferred = make_count_window_expr(false, vec![], None);
-        let Expr::WindowFunction(window) = &mut deferred else {
-            panic!("expected window expression");
-        };
-        window.params.args = vec![col(MatchMetadataColumn::Classifier.as_ref())];
-        let expr = local.gt(int_lit(0)).and(deferred.gt(int_lit(0)));
-        let mut next_id = 0;
-
-        let extraction = extract(expr, &mut next_id).expect("extract succeeds");
-
-        assert_eq!(extraction.managed_aggregates.len(), 1);
-        assert!(extraction.has_deferred_dependent_subexpr);
-        assert_eq!(next_id, 1);
-    }
-
-    #[test]
-    fn extract_managed_window_aggregate_partitioned_by_path_id() {
-        let mut expr = make_count_window_expr(false, vec![], None);
-        let Expr::WindowFunction(window) = &mut expr else {
-            panic!("expected window expression");
-        };
-        window.params.partition_by = vec![col("__mr_path_id")];
-        window.params.filter = Some(Box::new(bool_lit(true)));
-        let mut next_id = 0;
-
-        let extraction = extract(expr, &mut next_id).expect("extract succeeds");
-
-        assert_eq!(extraction.managed_aggregates.len(), 1);
-        assert_eq!(extraction.managed_aggregates[0].symbol, None);
-        assert_eq!(extraction.managed_aggregates[0].func.params.filter, None);
-        assert_eq!(
-            extraction.managed_aggregates[0].func.params.args,
-            [col("x")]
-        );
-        assert_eq!(extraction.rewritten_expr, col("__mr_managed_agg_0"));
-    }
-
-    #[test]
-    fn within_predicate_managed_sharing_preserves_volatile_occurrences() {
-        use datafusion::functions_aggregate::min_max::max;
-        use datafusion::logical_expr::{AccumulatorFactoryFunction, create_udaf};
 
         let accumulator: AccumulatorFactoryFunction =
             Arc::new(|args| count_udaf().accumulator(args));
         // Keep a recognized family name while making the aggregate itself
         // volatile; argument volatility is an independent identity boundary.
-        let volatile_function = Arc::new(create_udaf(
+        let volatile_fn = Arc::new(create_udaf(
             "max",
             vec![DataType::Int32],
             Arc::new(DataType::Int64),
@@ -968,15 +833,7 @@ mod tests {
             accumulator,
             Arc::new(vec![DataType::Int64]),
         ));
-        let volatile_window = {
-            let Expr::WindowFunction(mut window) =
-                make_count_window_expr(false, vec![], None)
-            else {
-                unreachable!();
-            };
-            window.fun = WindowFunctionDefinition::AggregateUDF(volatile_function);
-            Expr::WindowFunction(window)
-        };
+        let volatile_window = window_with(|w| w.fun = AggregateUDF(volatile_fn));
         for (kind, expression, expected) in [
             ("ordinary", match_window(max(col("x"))), 1),
             (
@@ -989,13 +846,16 @@ mod tests {
             let mut next_id = 0;
             let extracted =
                 extract(expression.clone().lt(expression), &mut next_id).unwrap();
-            assert_eq!(extracted.managed_aggregates.len(), expected, "{kind}");
-            assert_eq!(next_id, expected);
+            assert_eq!(
+                (extracted.managed_aggregates.len(), next_id),
+                (expected, expected),
+                "{kind}"
+            );
             assert_eq!(
                 extracted
                     .managed_aggregates
                     .iter()
-                    .map(|aggregate| aggregate.id)
+                    .map(|a| a.id)
                     .collect::<Vec<_>>(),
                 (0..expected).collect::<Vec<_>>()
             );
@@ -1009,447 +869,263 @@ mod tests {
     }
 
     #[test]
-    fn managed_extraction_preserves_exact_window_decorators() {
-        let user_order = vec![SortExpr::new(col("x"), false, true)];
-        let internal_order = vec![SortExpr::new(
-            col("__mr_match_sequence_number"),
-            true,
-            false,
-        )];
-        for (expression, distinct, expected_order, treatment) in [
-            (
-                make_count_window_expr(true, vec![], None),
-                true,
-                vec![],
-                None,
+    fn deferred_extraction_rejects_unmanaged_windows() {
+        let multi_key = vec![seq_asc(), SortExpr::new(col("x"), false, true)];
+        let static_lag = lag_udwf().call(vec![col("y"), lit(1_u64), lit(0_i64)]);
+        let volatile = datafusion::functions::math::random()
+            .call(vec![])
+            .gt(lit(0_i64));
+
+        // Same-name custom navigation and non-causal / SUBSET compound PREV.
+        for expr in [
+            with_same_name_custom_aggregate(window_with(|_| {}), "prev"),
+            with_same_name_custom_aggregate(window_with(|_| {}), "mr_prev"),
+            prev_compound_window(1, valid_match_row_expr()),
+            prev_compound_window(
+                0,
+                col("__mr_classifier_a").or(col("__mr_classifier_b")),
             ),
+        ] {
+            assert_deferred(expr, &[]);
+        }
+        for metadata in [
+            Meta::Classifier,
+            Meta::MatchNumber,
+            Meta::MatchSequenceNumber,
+            Meta::Excluded,
+        ] {
+            assert_deferred(
+                window_with(|w| w.params.args = vec![meta_col(metadata)]),
+                &[],
+            );
+        }
+        // Metadata and remaining user filters must stay deferred.
+        for filter in [
+            meta_col(Meta::Excluded),
+            meta_col(Meta::MatchNumber).gt(lit(0_i64)),
+            lit(false),
+            col("x").gt(lit(0_i64)),
+            col("__mr_classifier_a").and(col("x").gt(lit(0_i64))),
+            Expr::Column(Column::new(Some("t"), "__mr_classifier_a")),
+            col("__mr_classifier_unknown"),
+            volatile,
+        ] {
+            assert_deferred(
+                window_with(|w| w.params.filter = Some(Box::new(filter))),
+                &[],
+            );
+        }
+        for order_expr in [meta_col(Meta::Excluded), meta_col(Meta::MatchNumber)] {
+            assert_deferred(
+                window_with(|w| {
+                    w.params.order_by = vec![SortExpr::new(order_expr, true, false)]
+                }),
+                &[],
+            );
+        }
+        for arg in [col("x"), meta_col(Meta::Classifier)] {
+            assert_deferred(
+                window_with(|w| {
+                    w.fun = AggregateUDF(first_value_udaf());
+                    w.params.args = vec![arg];
+                    w.params.order_by = multi_key.clone();
+                }),
+                &[],
+            );
+        }
+        for udaf in [sum_udaf(), first_value_udaf()] {
+            assert_deferred(
+                window_with(|w| {
+                    w.fun = AggregateUDF(udaf);
+                    w.params.filter = None;
+                    w.params.order_by =
+                        vec![SortExpr::new(static_lag.clone(), false, true)];
+                }),
+                &[],
+            );
+        }
+        for rejected_partition in [
+            vec![],
+            vec![meta_col(Meta::MatchSequenceNumber)],
+            vec![meta_col(Meta::Classifier)],
+            vec![meta_col(Meta::Excluded)],
+            vec![col("__mr_classifier_a")],
+            vec![meta_col(Meta::MatchNumber) + lit(1_i64)],
+            vec![col("extra")],
+            vec![col("extra"), meta_col(Meta::MatchNumber)],
+            vec![col("k"), col("extra"), meta_col(Meta::MatchNumber)],
+            vec![meta_col(Meta::MatchNumber), col("extra")],
+        ] {
+            assert_deferred(
+                window_with(|w| w.params.partition_by = rejected_partition),
+                &[col("k")],
+            );
+        }
+    }
+
+    #[test]
+    fn single_managed_extraction_rules() {
+        let managed = assert_single_managed(
+            nav_window(AggregateUDF(first_value_udaf()), vec![col("x"), lit(1_i64)]),
+            &[],
+        );
+        assert_eq!(managed.func.params.args, vec![col("x"), lit(1_i64)]);
+
+        let managed = assert_single_managed(
+            window_with(|w| {
+                w.params.partition_by = vec![meta_col(Meta::PathId)];
+                w.params.filter = Some(Box::new(lit(true)));
+            }),
+            &[],
+        );
+        assert_eq!((managed.symbol, managed.func.params.filter), (None, None));
+        assert_eq!(managed.func.params.args, [col("x")]);
+
+        let user_order = vec![SortExpr::new(col("x"), false, true)];
+        for (distinct, order_by, expected_order, null_treatment) in [
+            (true, vec![], vec![], None),
             (
-                make_count_window_expr(
-                    false,
-                    user_order.clone(),
-                    Some(NullTreatment::IgnoreNulls),
-                ),
                 false,
+                user_order.clone(),
                 user_order,
                 Some(NullTreatment::IgnoreNulls),
             ),
-            (
-                make_count_window_expr(false, vec![], None),
-                false,
-                vec![],
-                None,
-            ),
-            (
-                make_count_window_expr(false, internal_order, None),
-                false,
-                vec![],
-                None,
-            ),
+            (false, vec![], vec![], None),
+            (false, vec![seq_asc()], vec![], None),
         ] {
-            let mut next_id = 0;
-            let extraction = extract(expression, &mut next_id).unwrap();
-            let [aggregate] = extraction.managed_aggregates.as_slice() else {
-                panic!("one managed aggregate")
-            };
-            assert_eq!((aggregate.id, next_id), (0, 1));
-            assert_eq!(aggregate.symbol.as_deref(), Some("A"));
-            assert_eq!(aggregate.func.func.as_ref(), count_udaf().as_ref());
+            let managed = assert_single_managed(
+                window_with(|w| {
+                    w.params.distinct = distinct;
+                    w.params.order_by = order_by;
+                    w.params.null_treatment = null_treatment;
+                }),
+                &[],
+            );
+            assert_eq!(managed.symbol.as_deref(), Some("A"));
+            assert_eq!(managed.func.func.as_ref(), count_udaf().as_ref());
             assert_eq!(
-                aggregate.func.params,
+                managed.func.params,
                 expr::AggregateFunctionParams {
                     args: vec![col("x")],
                     distinct,
                     filter: None,
                     order_by: expected_order,
-                    null_treatment: treatment,
+                    null_treatment,
                 }
             );
-            assert_eq!(extraction.rewritten_expr, col("__mr_managed_agg_0"));
-            assert!(!extraction.has_deferred_dependent_subexpr);
         }
-    }
 
-    #[test]
-    fn remaining_user_filters_keep_window_calls_deferred() {
-        let volatile = datafusion::functions::math::random()
-            .call(vec![])
-            .gt(int_lit(0));
-        for filter in [
-            bool_lit(false),
-            col("x").gt(int_lit(0)),
-            col("__mr_classifier_a").and(col("x").gt(int_lit(0))),
-            Expr::Column(datafusion::common::Column::new(
-                Some("t"),
-                "__mr_classifier_a",
-            )),
-            col("__mr_classifier_unknown"),
-            volatile,
-        ] {
-            let mut expression = make_count_window_expr(false, vec![], None);
-            let Expr::WindowFunction(call) = &mut expression else {
-                unreachable!();
-            };
-            call.params.filter = Some(Box::new(filter.clone()));
-            let mut next_id = 0;
-            let extracted = extract(expression.clone(), &mut next_id).unwrap();
-            assert!(extracted.managed_aggregates.is_empty(), "filter={filter}");
-            assert_eq!(extracted.rewritten_expr, expression);
-            assert!(extracted.has_deferred_dependent_subexpr);
-            assert_eq!(next_id, 0);
-        }
-    }
-
-    #[test]
-    fn canonical_first_last_argument_masks_keep_navigation_managed() {
-        use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
-
-        for function in [mr_first_udwf(), mr_last_udwf()] {
+        for function in [udwf::mr_first_udwf(), udwf::mr_last_udwf()] {
             for symbol in [None, Some("A")] {
                 let mask = symbol
                     .map(crate::planning::bound_expr_lowering::classifier_mask_expr)
                     .unwrap_or_else(valid_match_row_expr);
-                let Expr::WindowFunction(mut call) =
-                    make_count_window_expr(false, vec![], None)
-                else {
-                    unreachable!();
-                };
-                call.fun = WindowFunctionDefinition::WindowUDF(function.clone());
-                call.params.args = vec![col("x"), mask];
-                call.params.filter = None;
-                let mut next_id = 0;
-                let extracted =
-                    extract(Expr::WindowFunction(call), &mut next_id).unwrap();
-                let [aggregate] = extracted.managed_aggregates.as_slice() else {
-                    panic!("canonical {} mask should stay managed", function.name());
-                };
-                assert_eq!(aggregate.symbol.as_deref(), symbol);
-                assert_eq!(aggregate.func.params.args, [col("x")]);
-                assert!(!extracted.has_deferred_dependent_subexpr);
+                let managed = assert_single_managed(
+                    nav_window(WindowUDF(function.clone()), vec![col("x"), mask]),
+                    &[],
+                );
+                assert_eq!(managed.symbol.as_deref(), symbol);
+                assert_eq!(managed.func.params.args, [col("x")]);
             }
         }
-    }
-
-    #[test]
-    fn extract_managed_window_validates_partition_keys_even_with_symbol_filter() {
-        let match_partition_by = vec![col("k")];
 
         for accepted_partition in [
-            vec![col("k"), col(MatchMetadataColumn::MatchNumber.as_ref())],
-            vec![col(MatchMetadataColumn::MatchNumber.as_ref())],
-            vec![col(MatchMetadataColumn::PathId.as_ref())],
+            vec![col("k"), meta_col(Meta::MatchNumber)],
+            vec![meta_col(Meta::MatchNumber)],
+            vec![meta_col(Meta::PathId)],
         ] {
-            let mut expr = make_count_window_expr(false, vec![], None);
-            let Expr::WindowFunction(window) = &mut expr else {
-                unreachable!();
-            };
-            window.params.partition_by = accepted_partition.clone();
-            let mut next_id = 0;
-            let extracted =
-                extract_with_partition_by(expr, &mut next_id, &match_partition_by)
-                    .expect("extract succeeds");
-            assert_eq!(
-                extracted.managed_aggregates.len(),
-                1,
-                "accepted partition {accepted_partition:?}"
+            let managed = assert_single_managed(
+                window_with(|w| w.params.partition_by = accepted_partition),
+                &[col("k")],
             );
-            assert_eq!(extracted.managed_aggregates[0].symbol.as_deref(), Some("A"));
-            assert!(!extracted.has_deferred_dependent_subexpr);
-            assert_eq!(next_id, 1);
+            assert_eq!(managed.symbol.as_deref(), Some("A"));
         }
 
-        for rejected_partition in [
-            vec![],
-            vec![col(MatchMetadataColumn::MatchSequenceNumber.as_ref())],
-            vec![col(MatchMetadataColumn::Classifier.as_ref())],
-            vec![col(MatchMetadataColumn::Excluded.as_ref())],
-            vec![col("__mr_classifier_a")],
-            vec![col(MatchMetadataColumn::MatchNumber.as_ref()) + int_lit(1)],
-            vec![col("extra")],
-            vec![col("extra"), col(MatchMetadataColumn::MatchNumber.as_ref())],
-            vec![
-                col("k"),
-                col("extra"),
-                col(MatchMetadataColumn::MatchNumber.as_ref()),
-            ],
-            vec![col(MatchMetadataColumn::MatchNumber.as_ref()), col("extra")],
-        ] {
-            let mut expr = make_count_window_expr(false, vec![], None);
-            let Expr::WindowFunction(window) = &mut expr else {
-                unreachable!();
-            };
-            window.params.partition_by = rejected_partition.clone();
-            let mut next_id = 0;
-            let extracted = extract_with_partition_by(
-                expr.clone(),
-                &mut next_id,
-                &match_partition_by,
-            )
-            .expect("extract succeeds");
-            assert!(
-                extracted.managed_aggregates.is_empty(),
-                "rejected partition {rejected_partition:?}"
+        for arg in [col("x"), meta_col(Meta::Classifier)] {
+            let managed = assert_single_managed(
+                window_with(|w| {
+                    w.fun = AggregateUDF(first_value_udaf());
+                    w.params.args = vec![arg];
+                    w.params.order_by = vec![seq_asc()];
+                }),
+                &[],
             );
-            assert_eq!(extracted.rewritten_expr, expr);
-            assert!(
-                extracted.has_deferred_dependent_subexpr,
-                "rejected partition {rejected_partition:?}"
-            );
-            assert_eq!(next_id, 0);
-        }
-    }
-
-    #[test]
-    fn multi_key_sequence_ordering_stays_deferred_for_values_and_classifier_navigation() {
-        let first_value = datafusion::functions_aggregate::first_last::first_value_udaf();
-        let seq_asc = SortExpr::new(
-            col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
-            true,
-            false,
-        );
-        let x_desc = SortExpr::new(col("x"), false, true);
-        let sole_internal = vec![seq_asc.clone()];
-        let multi_key = vec![seq_asc, x_desc];
-        let classifier = col(MatchMetadataColumn::Classifier.as_ref());
-
-        let make_window = |arg: Expr, order_by: Vec<SortExpr>| {
-            let Expr::WindowFunction(mut window) =
-                make_count_window_expr(false, order_by, None)
-            else {
-                unreachable!()
-            };
-            window.fun = WindowFunctionDefinition::AggregateUDF(first_value.clone());
-            window.params.args = vec![arg];
-            Expr::WindowFunction(window)
-        };
-
-        for arg in [col("x"), classifier] {
-            let expr = make_window(arg.clone(), multi_key.clone());
-            let mut next_id = 0;
-            let extracted = extract(expr.clone(), &mut next_id).unwrap();
-            assert!(
-                extracted.managed_aggregates.is_empty(),
-                "multi-key sequence ordering must stay deferred: {expr}"
-            );
-            assert_eq!(extracted.rewritten_expr, expr);
-            assert!(extracted.has_deferred_dependent_subexpr);
-            assert_eq!(next_id, 0);
-
-            let expr = make_window(arg, sole_internal.clone());
-            let mut next_id = 0;
-            let extracted = extract(expr.clone(), &mut next_id).unwrap();
-            let [managed] = extracted.managed_aggregates.as_slice() else {
-                panic!("sole internal sequence ordering should remain managed: {expr}");
-            };
             assert!(managed.func.params.order_by.is_empty());
-            assert!(!extracted.has_deferred_dependent_subexpr);
-            assert_eq!(next_id, 1);
         }
-    }
-
-    #[test]
-    fn non_scalar_order_by_keeps_window_calls_unextracted() {
-        use crate::functions::udwf::mr_first_udwf;
-        use datafusion::functions_aggregate::first_last::first_value_udaf;
-        use datafusion::functions_aggregate::sum::sum_udaf;
-        use datafusion::functions_window::lead_lag::lag_udwf;
-        use datafusion::logical_expr::lit;
-
-        let static_lag = lag_udwf().call(vec![col("y"), lit(1_u64), lit(0_i64)]);
-        let Expr::WindowFunction(mut first_window) =
-            make_count_window_expr(false, vec![], None)
-        else {
-            unreachable!();
-        };
-        first_window.fun = WindowFunctionDefinition::WindowUDF(mr_first_udwf());
-        first_window.params.args = vec![col("y"), valid_match_row_expr()];
-        first_window.params.filter = None;
-        let match_scoped_first_window = Expr::WindowFunction(first_window);
-
-        let make_window = |udaf: Arc<AggregateUDF>, order_by: Vec<SortExpr>| {
-            let Expr::WindowFunction(mut window) =
-                make_count_window_expr(false, order_by, None)
-            else {
-                unreachable!();
-            };
-            window.fun = WindowFunctionDefinition::AggregateUDF(udaf);
-            window.params.filter = None;
-            Expr::WindowFunction(window)
-        };
-
-        for udaf in [sum_udaf(), first_value_udaf()] {
-            // Static navigation (LAG) inside ORDER BY stays unextracted.
-            let static_order = vec![SortExpr::new(static_lag.clone(), false, true)];
-            let expr = make_window(udaf.clone(), static_order);
-            let mut next_id = 0;
-            let extracted = extract(expr.clone(), &mut next_id).unwrap();
-            assert!(
-                extracted.managed_aggregates.is_empty(),
-                "static navigation in ORDER BY must not extract outer call: {expr}"
-            );
-            assert_eq!(extracted.rewritten_expr, expr);
-            assert!(extracted.has_deferred_dependent_subexpr);
-            assert_eq!(next_id, 0);
-
-            // Match-scoped navigation (FIRST) inside ORDER BY must not allow
-            // the outer call to extract against a managed placeholder column.
-            let expr = make_window(
-                udaf,
-                vec![SortExpr::new(
-                    match_scoped_first_window.clone() + col("z"),
-                    false,
-                    true,
-                )],
-            );
-            let mut next_id = 0;
-            let extracted = extract(expr.clone(), &mut next_id).unwrap();
-            assert!(
-                extracted.has_deferred_dependent_subexpr,
-                "outer call must remain deferred: {expr}"
-            );
-            assert!(
-                matches!(extracted.rewritten_expr, Expr::WindowFunction(_)),
-                "outer call must stay unextracted, got {:?}",
-                extracted.rewritten_expr
-            );
-            assert_eq!(
-                extracted.managed_aggregates.len(),
-                1,
-                "only inner FIRST may partially extract: {expr}"
-            );
-            assert_eq!(next_id, 1);
-        }
-    }
-
-    #[test]
-    fn logical_offset_edges_and_zero_shift_compound_navigation_extract_as_managed() {
-        use crate::functions::{udaf, udwf};
-        use datafusion::logical_expr::lit;
-
-        let make_window = |fun: WindowFunctionDefinition, args: Vec<Expr>| {
-            let Expr::WindowFunction(mut window) =
-                make_count_window_expr(false, vec![], None)
-            else {
-                unreachable!()
-            };
-            window.fun = fun;
-            window.params.args = args;
-            window.params.filter = None;
-            Expr::WindowFunction(window)
-        };
 
         for expr in [
-            make_window(
-                WindowFunctionDefinition::WindowUDF(udwf::mr_first_udwf()),
+            nav_window(
+                WindowUDF(udwf::mr_first_udwf()),
                 vec![col("x"), lit(1_u64), valid_match_row_expr()],
             ),
-            make_window(
-                WindowFunctionDefinition::WindowUDF(udwf::mr_last_udwf()),
+            nav_window(
+                WindowUDF(udwf::mr_last_udwf()),
                 vec![col("x"), lit(2_u64), valid_match_row_expr()],
             ),
-            make_window(
-                WindowFunctionDefinition::AggregateUDF(udaf::mr_first_offset_udaf()),
+            nav_window(
+                AggregateUDF(udaf::mr_first_offset_udaf()),
                 vec![col("x"), lit(1_u64)],
             ),
-            make_window(
-                WindowFunctionDefinition::AggregateUDF(udaf::mr_last_offset_udaf()),
+            nav_window(
+                AggregateUDF(udaf::mr_last_offset_udaf()),
                 vec![col("x"), lit(1_u64)],
             ),
-            make_window(
-                WindowFunctionDefinition::AggregateUDF(udaf::mr_prev_udaf()),
-                vec![
-                    col("x"),
-                    lit(0_u64),
-                    lit(-1_i64),
-                    valid_match_row_expr(),
-                    valid_match_row_expr(),
-                    lit(true),
-                    lit(1_u64),
-                ],
-            ),
+            prev_compound_window(0, valid_match_row_expr()),
         ] {
-            let mut next_id = 0;
-            let extracted = extract(expr.clone(), &mut next_id).unwrap();
-            assert_eq!(
-                extracted.managed_aggregates.len(),
-                1,
-                "causal logical-offset / compound navigation should extract: {expr}"
-            );
-            assert!(!extracted.has_deferred_dependent_subexpr);
-            assert_eq!(next_id, 1);
-        }
-
-        // Unmaterialized physical offset (> 0) or SUBSET mask must stay deferred.
-        for expr in [
-            make_window(
-                WindowFunctionDefinition::AggregateUDF(udaf::mr_prev_udaf()),
-                vec![
-                    col("x"),
-                    lit(1_u64),
-                    lit(-1_i64),
-                    valid_match_row_expr(),
-                    valid_match_row_expr(),
-                    lit(true),
-                    lit(1_u64),
-                ],
-            ),
-            make_window(
-                WindowFunctionDefinition::AggregateUDF(udaf::mr_prev_udaf()),
-                vec![
-                    col("x"),
-                    lit(0_u64),
-                    lit(-1_i64),
-                    valid_match_row_expr(),
-                    col("__mr_classifier_a").or(col("__mr_classifier_b")),
-                    lit(true),
-                    lit(1_u64),
-                ],
-            ),
-        ] {
-            let mut next_id = 0;
-            let extracted = extract(expr.clone(), &mut next_id).unwrap();
-            assert!(
-                extracted.managed_aggregates.is_empty(),
-                "non-causal or subset compound navigation must stay deferred: {expr}"
-            );
-            assert_eq!(extracted.rewritten_expr, expr);
-            assert!(extracted.has_deferred_dependent_subexpr);
-            assert_eq!(next_id, 0);
+            assert_single_managed(expr, &[]);
         }
     }
-}
 
-#[cfg(test)]
-mod helpers_tests {
-    use datafusion::logical_expr::col;
+    #[test]
+    fn partial_extraction_keeps_deferred_subexpressions() {
+        let local = window_with(|_| {});
+        let deferred = window_with(|w| w.params.args = vec![meta_col(Meta::Classifier)]);
+        let mut next_id = 0;
+        let extraction = extract(
+            local.gt(lit(0_i64)).and(deferred.gt(lit(0_i64))),
+            &mut next_id,
+        )
+        .expect("extract succeeds");
+        assert_eq!((extraction.managed_aggregates.len(), next_id), (1, 1));
+        assert!(extraction.has_deferred_dependent_subexpr);
 
-    use super::*;
+        // Match-scoped navigation (FIRST) inside ORDER BY must not allow
+        // the outer call to extract against a managed placeholder column.
+        let inner_first = nav_window(
+            WindowUDF(udwf::mr_first_udwf()),
+            vec![col("y"), valid_match_row_expr()],
+        );
+        for udaf in [sum_udaf(), first_value_udaf()] {
+            let expr = window_with(|w| {
+                w.fun = AggregateUDF(udaf);
+                w.params.filter = None;
+                w.params.order_by =
+                    vec![SortExpr::new(inner_first.clone() + col("z"), false, true)];
+            });
+            let mut next_id = 0;
+            let extracted = extract(expr.clone(), &mut next_id).unwrap();
+            assert!(extracted.has_deferred_dependent_subexpr, "expr={expr}");
+            assert!(matches!(extracted.rewritten_expr, Expr::WindowFunction(_)));
+            assert_eq!((extracted.managed_aggregates.len(), next_id), (1, 1));
+        }
+    }
 
     #[test]
     fn strip_internal_match_ordering_only_drops_sole_sequence_key_or_path_id() {
-        let seq_asc = SortExpr::new(
-            col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
-            true,
-            false,
-        );
-        let path_asc =
-            SortExpr::new(col(MatchMetadataColumn::PathId.as_ref()), true, false);
+        let seq = seq_asc();
+        let path_asc = SortExpr::new(meta_col(Meta::PathId), true, false);
         let x_desc = SortExpr::new(col("x"), false, true);
 
-        assert!(strip_internal_match_ordering(std::slice::from_ref(&seq_asc)).is_empty());
+        assert!(strip_internal_match_ordering(std::slice::from_ref(&seq)).is_empty());
         assert_eq!(
-            strip_internal_match_ordering(&[seq_asc.clone(), x_desc.clone()]),
-            vec![seq_asc, x_desc.clone()]
+            strip_internal_match_ordering(&[seq.clone(), x_desc.clone()]),
+            vec![seq, x_desc.clone()]
         );
         assert_eq!(
             strip_internal_match_ordering(&[path_asc, x_desc.clone()]),
             vec![x_desc]
         );
     }
-}
-
-#[cfg(test)]
-mod aggregate_backend_set_tests {
-    use super::{ManagedAggregateBackend, ManagedAggregateBackendSet};
 
     #[test]
     fn aggregate_backend_sets_keep_empty_register_and_accumulator_policies() {

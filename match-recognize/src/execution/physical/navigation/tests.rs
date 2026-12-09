@@ -18,9 +18,12 @@ use crate::execution::classification::{StaticClassification, StaticRule};
 use crate::planning::logical::MatchRecognize;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::DFSchema;
 use datafusion::common::{Result, ScalarValue};
-use datafusion::logical_expr::{Expr, LogicalPlan, Operator, WindowFunctionDefinition};
+use datafusion::logical_expr::{
+    Expr, LogicalPlan, LogicalPlanBuilder, Operator, WindowFunctionDefinition,
+};
 use datafusion::physical_expr::ScalarFunctionExpr;
 use datafusion::physical_expr::expressions::{
     BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr,
@@ -28,8 +31,9 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr::simplifier::PhysicalExprSimplifier;
+use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::projection::ProjectionExec;
-use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
+use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr, displayable};
 use datafusion::prelude::SessionContext;
 use std::{collections::HashSet, sync::Arc};
 
@@ -169,294 +173,224 @@ async fn flatten_projections_preserves_fallible_in_list_item() -> Result<()> {
     Ok(())
 }
 
+fn flatten_case(
+    base: &Arc<dyn ExecutionPlan>,
+    inner_exprs: Vec<(&str, Arc<dyn PhysicalExpr>)>,
+    outer_exprs: Vec<(&str, Arc<dyn PhysicalExpr>)>,
+) -> Result<(bool, Vec<ProjectionExpr>)> {
+    let to_proj = |es: Vec<(&str, Arc<dyn PhysicalExpr>)>| {
+        es.into_iter()
+            .map(|(alias, expr)| ProjectionExpr::new(expr, alias))
+            .collect::<Vec<_>>()
+    };
+    let inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
+        to_proj(inner_exprs),
+        Arc::clone(base),
+    )?);
+    let outer = ProjectionExec::try_new(to_proj(outer_exprs), Arc::clone(&inner))?;
+    let (input, exprs) = flatten_projections(&outer);
+    let flattened = Arc::ptr_eq(input, base);
+    assert!(flattened || Arc::ptr_eq(input, &inner));
+    Ok((flattened, exprs))
+}
+
 #[test]
 fn flatten_projections_preserves_volatile_in_list_item() -> Result<()> {
-    use datafusion::physical_plan::empty::EmptyExec;
-
     let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, false)]));
     let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
     let ctx = SessionContext::new();
     let random = ctx
         .create_physical_expr(ctx.parse_sql_expr("random()", &df_schema)?, &df_schema)?;
-    let inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-        vec![
-            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a"),
-            ProjectionExpr::new(random, "r"),
-        ],
-        Arc::new(EmptyExec::new(schema)),
-    )?);
-    let in_list = Arc::new(InListExpr::try_new(
-        Arc::new(Column::new("a", 0)),
-        vec![Arc::new(Column::new("a", 0)), Arc::new(Column::new("r", 1))],
+    let inner_schema = Schema::new(vec![
+        Field::new("a", DataType::Float64, false),
+        Field::new("r", DataType::Float64, random.nullable(&schema)?),
+    ]);
+    let in_list: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
+        col_p("a", 0),
+        vec![col_p("a", 0), col_p("r", 1)],
         false,
-        &inner.schema(),
+        &inner_schema,
     )?);
-    let outer = ProjectionExec::try_new(
-        vec![ProjectionExpr::new(in_list, "found")],
-        Arc::clone(&inner),
-    )?;
-    let (input, _) = flatten_projections(&outer);
-    assert!(Arc::ptr_eq(input, &inner));
+    let base: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
+    assert!(
+        !flatten_case(
+            &base,
+            vec![("a", col_p("a", 0)), ("r", random)],
+            vec![("found", in_list)],
+        )?
+        .0
+    );
     Ok(())
 }
 
 #[test]
 fn flatten_projections_composes_cse_layers_and_guards_volatile_reuse() -> Result<()> {
-    use datafusion::physical_plan::empty::EmptyExec;
-
-    let base_schema = Arc::new(Schema::new(vec![
-        Field::new("a", DataType::Int64, false),
-        Field::new("prev_a", DataType::Int64, true),
-    ]));
-    let base: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&base_schema)));
-    let cmp_lt: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::new(Column::new("a", 0)),
-        Operator::Lt,
-        Arc::new(Column::new("prev_a", 1)),
-    ));
-    let inner = Arc::new(ProjectionExec::try_new(
-        vec![
-            ProjectionExpr::new(Arc::clone(&cmp_lt), "__common_expr_1"),
-            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a"),
-        ],
-        Arc::clone(&base),
-    )?);
-    let outer = ProjectionExec::try_new(
-        vec![
-            ProjectionExpr::new(Arc::new(Column::new("a", 1)), "a"),
-            ProjectionExpr::new(
-                Arc::new(Column::new("__common_expr_1", 0)),
-                "__mr_symbol_dip1",
-            ),
-            ProjectionExpr::new(
-                Arc::new(Column::new("__common_expr_1", 0)),
-                "__mr_symbol_dip2",
-            ),
-        ],
-        inner,
-    )?;
-    let (flat_input, flat_exprs) = flatten_projections(&outer);
-    assert!(Arc::ptr_eq(flat_input, &base));
-    assert_eq!(flat_exprs.len(), 3);
-    assert_eq!(flat_exprs[0].expr.as_ref().to_string(), "a@0");
-    assert_eq!(
-        flat_exprs[1].expr.as_ref().to_string(),
-        cmp_lt.as_ref().to_string()
-    );
-    assert_eq!(
-        flat_exprs[2].expr.as_ref().to_string(),
-        cmp_lt.as_ref().to_string()
-    );
-
-    // A volatile shared CSE column must not be duplicated by flattening.
-    let ctx = SessionContext::new();
-    let df_schema = DFSchema::try_from(base_schema.as_ref().clone())?;
-    let rand_expr = ctx.create_physical_expr(
-        ctx.parse_sql_expr("random() > 0.5", &df_schema)?,
-        &df_schema,
-    )?;
-    let volatile_inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-        vec![ProjectionExpr::new(rand_expr, "__common_expr_v")],
-        Arc::clone(&base),
-    )?);
-    let volatile_outer = ProjectionExec::try_new(
-        vec![
-            ProjectionExpr::new(
-                Arc::new(Column::new("__common_expr_v", 0)),
-                "__mr_symbol_a",
-            ),
-            ProjectionExpr::new(
-                Arc::new(Column::new("__common_expr_v", 0)),
-                "__mr_symbol_b",
-            ),
-        ],
-        Arc::clone(&volatile_inner),
-    )?;
-    let (kept_input, _) = flatten_projections(&volatile_outer);
-    assert!(Arc::ptr_eq(kept_input, &volatile_inner));
-
-    // Same-expression duplicate reference (`r - r`) to a volatile column must
-    // not be flattened even though only one outer projection mentions `r`.
-    let r_expr = ctx
-        .create_physical_expr(ctx.parse_sql_expr("random()", &df_schema)?, &df_schema)?;
-    let single_volatile_inner: Arc<dyn ExecutionPlan> =
-        Arc::new(ProjectionExec::try_new(
-            vec![ProjectionExpr::new(r_expr, "r")],
-            Arc::clone(&base),
-        )?);
-    let r_schema = DFSchema::try_from(single_volatile_inner.schema().as_ref().clone())?;
-    let r_minus_r =
-        ctx.create_physical_expr(ctx.parse_sql_expr("r - r", &r_schema)?, &r_schema)?;
-    let single_volatile_outer = ProjectionExec::try_new(
-        vec![ProjectionExpr::new(r_minus_r, "diff")],
-        Arc::clone(&single_volatile_inner),
-    )?;
-    let (kept_input, _) = flatten_projections(&single_volatile_outer);
-    assert!(Arc::ptr_eq(kept_input, &single_volatile_inner));
-
-    // Unused fallible expression (`1 / a` with count == 0) must not be dropped.
-    let fallible_schema = Arc::new(Schema::new(vec![
+    let schema = Arc::new(Schema::new(vec![
         Field::new("a", DataType::Int64, false),
         Field::new("prev_a", DataType::Int64, true),
         Field::new("flag", DataType::Boolean, false),
     ]));
-    let fallible_base: Arc<dyn ExecutionPlan> =
-        Arc::new(EmptyExec::new(Arc::clone(&fallible_schema)));
-    let fallible_df = DFSchema::try_from(fallible_schema.as_ref().clone())?;
-    let div_expr = ctx
-        .create_physical_expr(ctx.parse_sql_expr("1 / a", &fallible_df)?, &fallible_df)?;
-    let fallible_inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-        vec![
-            ProjectionExpr::new(div_expr, "inv"),
-            ProjectionExpr::new(Arc::new(Column::new("flag", 2)), "flag"),
-            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a"),
-        ],
-        Arc::clone(&fallible_base),
-    )?);
-    let drop_fallible_outer = ProjectionExec::try_new(
-        vec![ProjectionExpr::new(Arc::new(Column::new("a", 2)), "a")],
-        Arc::clone(&fallible_inner),
-    )?;
-    let (kept_input, _) = flatten_projections(&drop_fallible_outer);
-    assert!(Arc::ptr_eq(kept_input, &fallible_inner));
+    let base: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+    let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    let ctx = SessionContext::new();
+    let parse = |sql: &str| -> Result<Arc<dyn PhysicalExpr>> {
+        ctx.create_physical_expr(ctx.parse_sql_expr(sql, &df_schema)?, &df_schema)
+    };
+    let cmp_lt = bin_p(col_p("a", 0), Operator::Lt, col_p("prev_a", 1));
+    let cmp_s = cmp_lt.to_string();
+    let div = bin_p(
+        lit_p(ScalarValue::Int64(Some(1))),
+        Operator::Divide,
+        col_p("a", 0),
+    );
 
-    // Fallible expression referenced inside CASE short-circuit must not flatten.
-    let fallible_inner_df = DFSchema::try_from(fallible_inner.schema().as_ref().clone())?;
-    let case_inv = ctx.create_physical_expr(
-        ctx.parse_sql_expr("CASE WHEN flag THEN inv ELSE 0 END", &fallible_inner_df)?,
-        &fallible_inner_df,
-    )?;
-    let case_fallible_outer = ProjectionExec::try_new(
-        vec![ProjectionExpr::new(case_inv, "guarded")],
-        Arc::clone(&fallible_inner),
-    )?;
-    let (kept_input, _) = flatten_projections(&case_fallible_outer);
-    assert!(Arc::ptr_eq(kept_input, &fallible_inner));
-
-    // CSE-shared infallible comparison inside AND still flattens cleanly.
-    let safe_inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-        vec![
-            ProjectionExpr::new(Arc::clone(&cmp_lt), "__common_expr_1"),
-            ProjectionExpr::new(Arc::new(Column::new("flag", 2)), "flag"),
-            ProjectionExpr::new(Arc::new(Column::new("a", 0)), "a"),
-        ],
-        Arc::clone(&fallible_base),
+    let fallible_inner = vec![
+        ("inv", div),
+        ("flag", col_p("flag", 2)),
+        ("a", col_p("a", 0)),
+    ];
+    let case_inv: Arc<dyn PhysicalExpr> = Arc::new(CaseExpr::try_new(
+        None,
+        vec![(col_p("flag", 1), col_p("inv", 0))],
+        Some(lit_p(ScalarValue::Int64(Some(0)))),
     )?);
-    let safe_inner_df = DFSchema::try_from(safe_inner.schema().as_ref().clone())?;
-    let and_cmp = ctx.create_physical_expr(
-        ctx.parse_sql_expr("flag AND __common_expr_1", &safe_inner_df)?,
-        &safe_inner_df,
-    )?;
-    let safe_outer = ProjectionExec::try_new(
+
+    // Infallible CSE reuse flattens across shared outputs and inside AND.
+    let (flat, exprs) = flatten_case(
+        &base,
         vec![
-            ProjectionExpr::new(Arc::new(Column::new("a", 2)), "a"),
-            ProjectionExpr::new(and_cmp, "__mr_symbol_dip"),
+            ("__common_expr_1", Arc::clone(&cmp_lt)),
+            ("a", col_p("a", 0)),
         ],
-        Arc::clone(&safe_inner),
+        vec![
+            ("a", col_p("a", 1)),
+            ("__mr_symbol_dip1", col_p("__common_expr_1", 0)),
+            ("__mr_symbol_dip2", col_p("__common_expr_1", 0)),
+        ],
     )?;
-    let (flat_input, flat_exprs) = flatten_projections(&safe_outer);
-    assert!(Arc::ptr_eq(flat_input, &fallible_base));
-    assert_eq!(flat_exprs.len(), 2);
-    assert_eq!(flat_exprs[0].expr.as_ref().to_string(), "a@0");
-    let and_expr = flat_exprs[1]
+    assert!(flat);
+    let rendered: Vec<String> = exprs.iter().map(|e| e.expr.to_string()).collect();
+    assert_eq!(rendered, ["a@0", cmp_s.as_str(), cmp_s.as_str()]);
+
+    let (flat, exprs) = flatten_case(
+        &base,
+        vec![
+            ("__common_expr_1", cmp_lt),
+            ("flag", col_p("flag", 2)),
+            ("a", col_p("a", 0)),
+        ],
+        vec![
+            ("a", col_p("a", 2)),
+            (
+                "__mr_symbol_dip",
+                bin_p(col_p("flag", 1), Operator::And, col_p("__common_expr_1", 0)),
+            ),
+        ],
+    )?;
+    assert!(flat && exprs.len() == 2 && exprs[0].expr.to_string() == "a@0");
+    let and_expr = exprs[1]
         .expr
         .downcast_ref::<BinaryExpr>()
         .expect("flattened AND expression");
     assert_eq!(*and_expr.op(), Operator::And);
-    assert_eq!(and_expr.left().as_ref().to_string(), "flag@2");
-    assert_eq!(
-        and_expr.right().as_ref().to_string(),
-        cmp_lt.as_ref().to_string()
-    );
+    assert_eq!(and_expr.left().to_string(), "flag@2");
+    assert_eq!(and_expr.right().to_string(), cmp_s);
+
+    // Volatile reuse (cross-output or same-expression `r - r`), unused fallible
+    // (`1 / a`), and short-circuited fallible (`CASE WHEN flag THEN inv ELSE 0 END`)
+    // must keep the inner projection boundary.
+    for (label, inner, outer) in [
+        (
+            "volatile_cse",
+            vec![("__common_expr_v", parse("random() > 0.5")?)],
+            vec![
+                ("__mr_symbol_a", col_p("__common_expr_v", 0)),
+                ("__mr_symbol_b", col_p("__common_expr_v", 0)),
+            ],
+        ),
+        (
+            "volatile_same_expr",
+            vec![("r", parse("random()")?)],
+            vec![("diff", bin_p(col_p("r", 0), Operator::Minus, col_p("r", 0)))],
+        ),
+        (
+            "unused_fallible",
+            fallible_inner.clone(),
+            vec![("a", col_p("a", 2))],
+        ),
+        ("case_fallible", fallible_inner, vec![("guarded", case_inv)]),
+    ] {
+        assert!(!flatten_case(&base, inner, outer)?.0, "{label}");
+    }
     Ok(())
 }
 
 #[test]
 fn flatten_projections_allows_unconditional_fallible_and_infallible_casts_or_wrapping_ops()
 -> Result<()> {
-    use datafusion::physical_plan::empty::EmptyExec;
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("i32_col", DataType::Int32, false),
         Field::new("i64_col", DataType::Int64, false),
         Field::new("flag", DataType::Boolean, false),
     ]));
     let base: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
-    let col_i32: Arc<dyn PhysicalExpr> = Arc::new(Column::new("i32_col", 0));
-    let col_i64: Arc<dyn PhysicalExpr> = Arc::new(Column::new("i64_col", 1));
-    let col_flag: Arc<dyn PhysicalExpr> = Arc::new(Column::new("flag", 2));
-    let lit1: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::Int64(Some(1))));
-    let c_non_null: Arc<dyn PhysicalExpr> =
-        Arc::new(IsNotNullExpr::new(Arc::new(Column::new("c", 0))));
-    let flag_and_c: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::new(Column::new("flag", 1)),
-        Operator::And,
-        Arc::clone(&c_non_null),
-    ));
-    let flattens = |expr, outs: Vec<ProjectionExpr>| -> Result<bool> {
-        let inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
-            vec![
-                ProjectionExpr::new(expr, "c"),
-                ProjectionExpr::new(Arc::clone(&col_flag), "flag"),
-            ],
-            Arc::clone(&base),
-        )?);
-        let outer = ProjectionExec::try_new(outs, inner)?;
-        Ok(Arc::ptr_eq(flatten_projections(&outer).0, &base))
-    };
+    let (i32_c, i64_c, flag) =
+        (col_p("i32_col", 0), col_p("i64_col", 1), col_p("flag", 2));
+    let lit1 = lit_p(ScalarValue::Int64(Some(1)));
+    let c_non_null: Arc<dyn PhysicalExpr> = Arc::new(IsNotNullExpr::new(col_p("c", 0)));
+    let flag_and_c = bin_p(col_p("flag", 1), Operator::And, Arc::clone(&c_non_null));
 
-    // Fallible CSE (`1 / i64_col`) flattens when another output evaluates it unconditionally.
-    let div: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::clone(&lit1),
-        Operator::Divide,
-        Arc::clone(&col_i64),
-    ));
-    assert!(flattens(
-        div,
-        vec![
-            ProjectionExpr::new(Arc::clone(&flag_and_c), "short_circuited"),
-            ProjectionExpr::new(c_non_null, "unconditional"),
-        ],
-    )?);
-
-    // Lossless widening CastExpr and wrapping integer BinaryExpr flatten even inside AND;
-    // narrowing CastExpr and checked BinaryExpr (`fail_on_overflow = true`) do not.
+    // Fallible CSE (`1 / i64_col`) flattens when another output evaluates it
+    // unconditionally; lossless widening CastExpr and wrapping BinaryExpr flatten
+    // inside AND, whereas narrowing CastExpr and checked BinaryExpr do not.
     let checked_sub: Arc<dyn PhysicalExpr> = Arc::new(
-        BinaryExpr::new(Arc::clone(&col_i64), Operator::Minus, Arc::clone(&lit1))
+        BinaryExpr::new(Arc::clone(&i64_c), Operator::Minus, Arc::clone(&lit1))
             .with_fail_on_overflow(true),
     );
-    for (expr, expected) in [
+    let cases: [(&str, Arc<dyn PhysicalExpr>, bool, bool); 5] = [
         (
-            Arc::new(CastExpr::new(col_i32, DataType::Int64, None))
-                as Arc<dyn PhysicalExpr>,
+            "unconditional_div",
+            bin_p(Arc::clone(&lit1), Operator::Divide, Arc::clone(&i64_c)),
+            true,
             true,
         ),
         (
-            Arc::new(CastExpr::new(Arc::clone(&col_i64), DataType::Int32, None)),
+            "widen_cast",
+            Arc::new(CastExpr::new(i32_c, DataType::Int64, None)),
+            false,
+            true,
+        ),
+        (
+            "narrow_cast",
+            Arc::new(CastExpr::new(Arc::clone(&i64_c), DataType::Int32, None)),
+            false,
             false,
         ),
         (
-            Arc::new(BinaryExpr::new(Arc::clone(&col_i64), Operator::Minus, lit1)),
+            "wrapping_sub",
+            bin_p(Arc::clone(&i64_c), Operator::Minus, lit1),
+            false,
             true,
         ),
-        (Arc::clone(&checked_sub), false),
-    ] {
-        assert_eq!(
-            flattens(
-                expr,
-                vec![ProjectionExpr::new(Arc::clone(&flag_and_c), "g")]
-            )?,
-            expected
-        );
+        ("checked_sub", Arc::clone(&checked_sub), false, false),
+    ];
+    for (label, expr, with_uncond, expected) in cases {
+        let mut outs = vec![("g", Arc::clone(&flag_and_c))];
+        if with_uncond {
+            outs.push(("unconditional", Arc::clone(&c_non_null)));
+        }
+        let (flat, _) =
+            flatten_case(&base, vec![("c", expr), ("flag", Arc::clone(&flag))], outs)?;
+        assert_eq!(flat, expected, "{label}");
     }
 
     // Checked physical BinaryExpr (`fail_on_overflow = true`) is also rejected by expression_rule.
-    let checked_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+    let checked_pred = bin_p(
         checked_sub,
         Operator::Gt,
-        Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
-    ));
-    let mut raw = vec![ProjectionExpr::new(col_i64, "i64_col")];
+        lit_p(ScalarValue::Int64(Some(0))),
+    );
+    let mut raw = vec![ProjectionExpr::new(i64_c, "i64_col")];
     assert!(
         expression_rule(&checked_pred, &ShiftMap::new(), 3, &mut raw, &schema, false)
             .is_none()
@@ -597,12 +531,17 @@ bool_not: inf=true"
     Ok(())
 }
 
-#[tokio::test]
-async fn infallible_static_navigation_rejects_nested_and_encoded_partition_keys()
--> Result<()> {
+async fn plan_window_mr(
+    ctx: &SessionContext,
+    base: LogicalPlan,
+    partition_by: Vec<Expr>,
+    is_lead: bool,
+    window_args: Vec<Expr>,
+    predicate: Expr,
+) -> Result<Arc<dyn ExecutionPlan>> {
     use crate::core::{
-        AfterMatchSkip, EmptyMatchesMode, MatchRecognizeOutputSpec, NavigationOffsets,
-        Pattern, RowsPerMatch, Symbol, symbol_col_name,
+        AfterMatchSkip, EmptyMatchesMode, MatchRecognizeOutputSpec, Pattern,
+        RowsPerMatch, Symbol, symbol_col_name,
     };
     use crate::execution::physical::MatchRecognizeQueryPlanner;
     use crate::planning::SymbolRelationships;
@@ -610,135 +549,214 @@ async fn infallible_static_navigation_rejects_nested_and_encoded_partition_keys(
         LogicalMatchOutput, LogicalMatchProgramInput, LogicalSymbolInput,
     };
     use datafusion::execution::context::QueryPlanner;
-    use datafusion::functions_window::lead_lag::lead_udwf;
+    use datafusion::functions_window::lead_lag::{lag_udwf, lead_udwf};
     use datafusion::logical_expr::{
-        EmptyRelation, Extension, LogicalPlanBuilder, WindowFrame, WindowFrameBound,
-        WindowFrameUnits, col,
+        Extension, WindowFrame, WindowFrameBound as Bound, WindowFrameUnits,
         expr::{WindowFunction, WindowFunctionParams},
-        lit,
     };
-    use datafusion::physical_plan::displayable;
 
-    async fn plan_for_key_type(
-        ctx: &SessionContext,
-        planner: &MatchRecognizeQueryPlanner,
-        key_type: DataType,
-    ) -> Result<String> {
+    let one = ScalarValue::UInt64(Some(1));
+    let (udwf, start, end) = if is_lead {
+        (lead_udwf(), Bound::CurrentRow, Bound::Following(one))
+    } else {
+        (lag_udwf(), Bound::Preceding(one), Bound::CurrentRow)
+    };
+    let order_by = vec![col("seq").sort(true, false)];
+    let fields = base.schema().fields();
+    let passthrough = (0..fields.len()).collect();
+    let proj: Vec<Expr> = fields
+        .iter()
+        .map(|f| col(f.name().as_str()))
+        .chain([predicate.alias(symbol_col_name("A"))])
+        .collect();
+    let win = Expr::WindowFunction(Box::new(WindowFunction {
+        fun: WindowFunctionDefinition::WindowUDF(udwf),
+        params: WindowFunctionParams {
+            args: window_args,
+            partition_by: partition_by.clone(),
+            order_by: order_by.clone(),
+            window_frame: WindowFrame::new_bounds(WindowFrameUnits::Rows, start, end),
+            filter: None,
+            distinct: false,
+            null_treatment: None,
+        },
+    }))
+    .alias("__mr_expr_0");
+    let input = LogicalPlanBuilder::from(base)
+        .window(vec![win])?
+        .project(proj)?
+        .build()?;
+    let mr = MatchRecognize::try_new(
+        input,
+        LogicalMatchProgramInput {
+            partition_by,
+            order_by,
+            after_skip: AfterMatchSkip::PastLastRow,
+            pattern: Pattern::Symbol(Symbol::Named("A".into())),
+            symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
+            match_aware: None,
+            output: LogicalMatchOutput::rows(
+                RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
+                MatchRecognizeOutputSpec::new(passthrough, vec![], vec![]),
+            ),
+            symbol_relationships: SymbolRelationships::default(),
+        },
+    )?;
+    let logical = LogicalPlan::Extension(Extension { node: Arc::new(mr) });
+    MatchRecognizeQueryPlanner::new()
+        .create_physical_plan(&logical, &ctx.state())
+        .await
+}
+
+#[tokio::test]
+async fn infallible_static_navigation_rejects_nested_and_encoded_partition_keys()
+-> Result<()> {
+    use DataType::*;
+    use datafusion::logical_expr::EmptyRelation;
+
+    let ctx = SessionContext::new();
+    for (label, key_type, absorbed) in [
+        ("Int64", Int64, true),
+        (
+            "List",
+            List(Arc::new(Field::new("item", Int64, true))),
+            false,
+        ),
+        (
+            "Dictionary",
+            Dictionary(Box::new(Int32), Box::new(Int64)),
+            false,
+        ),
+        (
+            "RunEndEncoded",
+            RunEndEncoded(
+                Arc::new(Field::new("run_ends", Int32, false)),
+                Arc::new(Field::new("values", Int64, true)),
+            ),
+            false,
+        ),
+    ] {
         let base = LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
             schema: Arc::new(DFSchema::try_from(Schema::new(vec![
                 Field::new("p", key_type, true),
-                Field::new("seq", DataType::Int64, false),
-                Field::new("x", DataType::Int64, false),
+                Field::new("seq", Int64, false),
+                Field::new("x", Int64, false),
             ]))?),
         });
-        let next_x = Expr::WindowFunction(Box::new(WindowFunction {
-            fun: WindowFunctionDefinition::WindowUDF(lead_udwf()),
-            params: WindowFunctionParams {
-                args: vec![col("x")],
-                partition_by: vec![col("p")],
-                order_by: vec![col("seq").sort(true, false)],
-                window_frame: WindowFrame::new_bounds(
-                    WindowFrameUnits::Rows,
-                    WindowFrameBound::CurrentRow,
-                    WindowFrameBound::Following(ScalarValue::UInt64(Some(1))),
-                ),
-                filter: None,
-                distinct: false,
-                null_treatment: None,
-            },
-        }))
-        .alias("__mr_expr_0");
-        let windowed = LogicalPlanBuilder::from(base)
-            .window(vec![next_x])?
-            .build()?;
-        let projected = LogicalPlanBuilder::from(windowed)
-            .project(vec![
-                col("p"),
-                col("seq"),
-                col("x"),
-                Expr::IsTrue(Box::new(col("__mr_expr_0").gt(col("x"))))
-                    .alias(symbol_col_name("A")),
-            ])?
-            .build()?;
-        let mr = MatchRecognize::try_new(
-            projected,
-            LogicalMatchProgramInput {
-                partition_by: vec![col("p")],
-                order_by: vec![col("seq").sort(true, false)],
-                after_skip: AfterMatchSkip::PastLastRow,
-                pattern: Pattern::Symbol(Symbol::Named("A".into())),
-                symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
-                match_aware: None,
-                output: LogicalMatchOutput::rows(
-                    RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                    MatchRecognizeOutputSpec::with_validated_navigation_offsets(
-                        vec![0, 1, 2],
-                        vec![],
-                        vec![],
-                        NavigationOffsets::ZERO,
-                    ),
-                ),
-                symbol_relationships: SymbolRelationships::default(),
-            },
-        )?;
-        let logical = LogicalPlan::Extension(Extension { node: Arc::new(mr) });
-        let physical = planner.create_physical_plan(&logical, &ctx.state()).await?;
-        Ok(displayable(physical.as_ref()).indent(true).to_string())
-    }
-
-    let ctx = SessionContext::new();
-    let planner = MatchRecognizeQueryPlanner::new();
-    let primitive = plan_for_key_type(&ctx, &planner, DataType::Int64).await?;
-    assert!(
-        primitive.contains("static_input=PackedNavigation")
-            && !primitive.contains("WindowAggExec"),
-        "primitive PARTITION BY key should absorb NEXT window:\n{primitive}"
-    );
-
-    for (label, key_type) in [
-        (
-            "List",
-            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
-        ),
-        (
-            "Dictionary",
-            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Int64)),
-        ),
-        (
-            "RunEndEncoded",
-            DataType::RunEndEncoded(
-                Arc::new(Field::new("run_ends", DataType::Int32, false)),
-                Arc::new(Field::new("values", DataType::Int64, true)),
-            ),
-        ),
-    ] {
-        let plan = plan_for_key_type(&ctx, &planner, key_type).await?;
-        assert!(
-            plan.contains("WindowAggExec") && !plan.contains("PackedNavigation"),
-            "{label} PARTITION BY key must keep WindowAggExec instead of PackedNavigation:\n{plan}"
-        );
+        let physical = plan_window_mr(
+            &ctx,
+            base,
+            vec![col("p")],
+            true,
+            vec![col("x")],
+            Expr::IsTrue(Box::new(col("__mr_expr_0").gt(col("x")))),
+        )
+        .await?;
+        let plan = displayable(physical.as_ref()).indent(true).to_string();
+        if absorbed {
+            assert!(
+                plan.contains("static_input=PackedNavigation")
+                    && !plan.contains("WindowAggExec"),
+                "{label} PARTITION BY key should absorb NEXT window:\n{plan}"
+            );
+        } else {
+            assert!(
+                plan.contains("WindowAggExec") && !plan.contains("PackedNavigation"),
+                "{label} PARTITION BY key must keep WindowAggExec instead of PackedNavigation:\n{plan}"
+            );
+        }
     }
     Ok(())
 }
 
+fn bind_native_sql(
+    ctx: &SessionContext,
+    sqls: &[&str],
+    shifts: &ShiftMap,
+    width: usize,
+    schema: &Schema,
+) -> Result<Vec<StaticRule>> {
+    let df_schema = DFSchema::try_from(schema.clone())?;
+    let mut raw = Vec::new();
+    sqls.iter()
+        .map(|&sql| {
+            let logical = ctx.parse_sql_expr(sql, &df_schema)?;
+            let physical = ctx.create_physical_expr(logical, &df_schema)?;
+            let simplified = PhysicalExprSimplifier::new(schema).simplify(physical)?;
+            let rule = bind_rule(&simplified, shifts, width, &mut raw, schema)
+                .unwrap_or_else(|| {
+                    panic!("expected native rule for {sql}: {simplified}")
+                });
+            assert!(
+                !matches!(rule, StaticRule::Expr(_)),
+                "expected native non-expression rule for {sql}, got {rule:?}"
+            );
+            Ok(rule)
+        })
+        .collect()
+}
+
+fn classify_nav(
+    rules: Vec<StaticRule>,
+    batches: &[&RecordBatch],
+    ranges: &[std::ops::Range<usize>],
+) -> Result<Vec<u64>> {
+    use crate::execution::classification::NavigationInput;
+    use crate::execution::common::memory::new_unbounded_state_memory;
+    use crate::execution::storage::history_buffer::SharedHistoryBuffer;
+
+    let cls = StaticClassification::for_predicates(rules).expect("valid static rules");
+    let mem = new_unbounded_state_memory();
+    let mut history = SharedHistoryBuffer::new(batches[0].schema(), mem.new_empty());
+    let mut last_end = 0;
+    for &b in batches {
+        history.append(b.clone())?;
+        last_end += b.num_rows();
+    }
+    let nav_input = NavigationInput {
+        origin: 0,
+        ranges,
+        first_start: 0,
+        last_end,
+    };
+    let nav = cls.navigation.as_ref().expect("navigation rules");
+    let mut masks = vec![nav.always; last_end];
+    let mut offset = 0;
+    for &b in batches {
+        let n = b.num_rows();
+        cls.classify(b, 0, &mut masks[offset..offset + n])?;
+        nav.classify(
+            &history,
+            nav_input,
+            (offset, b),
+            0,
+            &mut masks[offset..offset + n],
+            &mem,
+        )?;
+        offset += n;
+    }
+    Ok(masks)
+}
+
+fn classify_nav_one(rules: Vec<StaticRule>, batch: &RecordBatch) -> Result<Vec<u64>> {
+    classify_nav(
+        rules,
+        &[batch],
+        std::slice::from_ref(&(0..batch.num_rows())),
+    )
+}
+
 #[test]
 fn coalesce_shifted_comparison_binds_exact_3vl_formula() -> Result<()> {
-    use crate::execution::classification::NavigationInput;
-    use crate::execution::storage::history_buffer::SharedHistoryBuffer;
     use datafusion::arrow::array::{ArrayRef, Int64Array};
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
 
     let ctx = SessionContext::new();
-    let schema = Arc::new(Schema::new(vec![
+    let schema = Schema::new(vec![
         Field::new("x", DataType::Int64, true),
         Field::new("prev_x", DataType::Int64, true),
         Field::new("next_x", DataType::Int64, true),
-    ]));
-    let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    ]);
     let shifts = ShiftMap::from([
         (1, (Column::new("x", 0), -1, None)),
         (2, (Column::new("x", 0), 1, None)),
@@ -754,22 +772,7 @@ fn coalesce_shifted_comparison_binds_exact_3vl_formula() -> Result<()> {
         "COALESCE(prev_x, 5) IS NOT NULL",
         "COALESCE(prev_x, CAST(NULL AS BIGINT)) IS NULL",
     ];
-    let mut raw = Vec::new();
-    let mut rules = Vec::new();
-    for sql in sql_cases {
-        let logical = ctx.parse_sql_expr(sql, &df_schema)?;
-        let physical = ctx.create_physical_expr(logical, &df_schema)?;
-        let simplified = PhysicalExprSimplifier::new(&schema).simplify(physical)?;
-        let rule = bind_rule(&simplified, &shifts, 1, &mut raw, &schema)
-            .unwrap_or_else(|| panic!("expected native rule for {sql}: {simplified}"));
-        assert!(
-            !matches!(rule, StaticRule::Expr(_)),
-            "expected native non-expression rule for {sql}, got {rule:?}"
-        );
-        rules.push(rule);
-    }
-    let classification =
-        StaticClassification::for_predicates(rules).expect("valid static rules");
+    let rules = bind_native_sql(&ctx, &sql_cases, &shifts, 1, &schema)?;
     // Partition values: [Some(10), Some(10), None, Some(5), Some(100), Some(-1)]
     // Covers: partition start (prev=NULL), tie with prev & default (10),
     // current NULL, post-NULL in-partition prev=NULL, partition end (next=NULL), negative x.
@@ -780,24 +783,7 @@ fn coalesce_shifted_comparison_binds_exact_3vl_formula() -> Result<()> {
         Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
         vec![Arc::new(Int64Array::from(xs.clone())) as ArrayRef],
     )?;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-    let memory = MemoryConsumer::new("coalesce-3vl").register(&pool);
-    let mut history = SharedHistoryBuffer::new(batch.schema(), memory.new_empty());
-    history.append(batch.clone())?;
-    let range = 0..n;
-    let nav_input = NavigationInput {
-        origin: 0,
-        ranges: std::slice::from_ref(&range),
-        first_start: 0,
-        last_end: n,
-    };
-    let mut masks = Vec::new();
-    classification.append(&batch, 0..n, &mut masks)?;
-    classification
-        .navigation
-        .as_ref()
-        .expect("shifted coalesce rules require navigation")
-        .classify(&history, nav_input, (0, &batch), 0, &mut masks, &memory)?;
+    let masks = classify_nav_one(rules, &batch)?;
     for i in 0..n {
         let x = xs[i];
         let prev = if i == 0 { None } else { xs[i - 1] };
@@ -835,22 +821,15 @@ fn coalesce_shifted_comparison_binds_exact_3vl_formula() -> Result<()> {
 #[test]
 fn shifted_literal_comparisons_absorb_defaults_and_nulls_across_partitions() -> Result<()>
 {
-    use crate::execution::classification::NavigationInput;
-    use crate::execution::storage::history_buffer::SharedHistoryBuffer;
     use datafusion::arrow::array::{ArrayRef, Int32Array};
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
 
     let ctx = SessionContext::new();
-    let schema = Arc::new(Schema::new(vec![
+    let schema = Schema::new(vec![
         Field::new("qty", DataType::Int32, true),
         Field::new("prev2_def", DataType::Int32, true),
         Field::new("next1_def", DataType::Int32, true),
         Field::new("prev1_null", DataType::Int32, true),
-    ]));
-    let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    ]);
     let shifts = ShiftMap::from([
         (
             1,
@@ -879,14 +858,8 @@ fn shifted_literal_comparisons_absorb_defaults_and_nulls_across_partitions() -> 
         "qty > 600 AND next1_def >= 0",
         "prev2_def < 0",
     ];
-    let mut raw = Vec::new();
-    let mut rules = Vec::new();
-    for sql in sql_cases {
-        let logical = ctx.parse_sql_expr(sql, &df_schema)?;
-        let physical = ctx.create_physical_expr(logical, &df_schema)?;
-        let simplified = PhysicalExprSimplifier::new(&schema).simplify(physical)?;
-        let rule = bind_rule(&simplified, &shifts, 1, &mut raw, &schema)
-            .unwrap_or_else(|| panic!("expected native rule for {sql}: {simplified}"));
+    let rules = bind_native_sql(&ctx, &sql_cases, &shifts, 1, &schema)?;
+    for (sql, rule) in sql_cases.iter().zip(&rules) {
         assert!(
             matches!(
                 rule,
@@ -894,10 +867,7 @@ fn shifted_literal_comparisons_absorb_defaults_and_nulls_across_partitions() -> 
             ),
             "expected native NeighborLiteral/Formula for {sql}, got {rule:?}"
         );
-        rules.push(rule);
     }
-    let classification =
-        StaticClassification::for_predicates(rules).expect("valid static rules");
     // Three partitions of lengths 1, 2, and 5 split across two batches to test
     // edge defaults, in-partition NULLs, and cross-batch shifts.
     let qtys: Vec<Option<i32>> = vec![
@@ -921,23 +891,8 @@ fn shifted_literal_comparisons_absorb_defaults_and_nulls_across_partitions() -> 
         Arc::new(Schema::new(vec![Field::new("qty", DataType::Int32, true)])),
         vec![Arc::new(Int32Array::from(qtys[4..8].to_vec())) as ArrayRef],
     )?;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-    let memory = MemoryConsumer::new("shifted-literal-3vl").register(&pool);
-    let mut history = SharedHistoryBuffer::new(b0.schema(), memory.new_empty());
-    history.append(b0.clone())?;
-    history.append(b1.clone())?;
-
     let partitions = [0..1, 1..3, 3..8];
-    let nav_input = NavigationInput {
-        origin: 0,
-        ranges: &partitions,
-        first_start: 0,
-        last_end: qtys.len(),
-    };
-    let nav = classification.navigation.as_ref().expect("navigation");
-    let mut masks = vec![0_u64; qtys.len()];
-    nav.classify(&history, nav_input, (0, &b0), 0, &mut masks[0..4], &memory)?;
-    nav.classify(&history, nav_input, (4, &b1), 0, &mut masks[4..8], &memory)?;
+    let masks = classify_nav(rules, &[&b0, &b1], &partitions)?;
 
     for (i, &qty) in qtys.iter().enumerate() {
         let p = &partitions[partitions.partition_point(|r| r.end <= i)];
@@ -1161,24 +1116,7 @@ fn coalesce_column_literal_requires_builtin_coalesce_func_identity() {
 
 #[tokio::test]
 async fn null_defaults_preserve_window_cast_errors() -> Result<()> {
-    use crate::core::{
-        AfterMatchSkip, EmptyMatchesMode, MatchRecognizeOutputSpec, Pattern,
-        RowsPerMatch, Symbol, symbol_col_name,
-    };
-    use crate::execution::physical::MatchRecognizeQueryPlanner;
-    use crate::planning::SymbolRelationships;
-    use crate::planning::logical::{
-        LogicalMatchOutput, LogicalMatchProgramInput, LogicalSymbolInput,
-    };
-    use datafusion::execution::context::QueryPlanner;
-    use datafusion::functions_window::lead_lag::lag_udwf;
-    use datafusion::logical_expr::{
-        Extension, LogicalPlanBuilder, WindowFrame, WindowFrameBound, WindowFrameUnits,
-        col,
-        expr::{WindowFunction, WindowFunctionParams},
-        lit,
-    };
-    use datafusion::physical_plan::{collect, displayable};
+    use datafusion::physical_plan::collect;
 
     let ctx = SessionContext::new();
     for (source, default_null, absorbed) in [
@@ -1196,10 +1134,10 @@ async fn null_defaults_preserve_window_cast_errors() -> Result<()> {
         // Exercise the same admission check used by window_shift. DataFusion
         // rejects uncastable defaults before a physical WindowExpr exists.
         let schema = Schema::new(vec![Field::new("v", source.data_type(), true)]);
-        let args: Vec<Arc<dyn PhysicalExpr>> = vec![
-            Arc::new(Column::new("v", 0)),
-            Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
-            Arc::new(Literal::new(default_null.clone())),
+        let args = vec![
+            col_p("v", 0),
+            lit_p(ScalarValue::Int64(Some(1))),
+            lit_p(default_null.clone()),
         ];
         assert_eq!(
             literal_default_shift(&args, &source.data_type(), false, &schema).is_some(),
@@ -1213,51 +1151,15 @@ async fn null_defaults_preserve_window_cast_errors() -> Result<()> {
         .project(vec![col("column1").alias("seq"), col("column2").alias("v")])?
         .build()?;
         // Use a typed literal, as after SQL constant folding of CAST(NULL AS ...).
-        let prev = Expr::WindowFunction(Box::new(WindowFunction {
-            fun: WindowFunctionDefinition::WindowUDF(lag_udwf()),
-            params: WindowFunctionParams {
-                args: vec![col("v"), lit(1_i64), lit(default_null)],
-                partition_by: vec![],
-                order_by: vec![col("seq").sort(true, false)],
-                window_frame: WindowFrame::new_bounds(
-                    WindowFrameUnits::Rows,
-                    WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
-                    WindowFrameBound::CurrentRow,
-                ),
-                filter: None,
-                distinct: false,
-                null_treatment: None,
-            },
-        }))
-        .alias("__mr_expr_0");
-        let input = LogicalPlanBuilder::from(base)
-            .window(vec![prev])?
-            .project(vec![
-                col("seq"),
-                col("v"),
-                col("__mr_expr_0").is_null().alias(symbol_col_name("A")),
-            ])?
-            .build()?;
-        let mr = MatchRecognize::try_new(
-            input,
-            LogicalMatchProgramInput {
-                partition_by: vec![],
-                order_by: vec![col("seq").sort(true, false)],
-                after_skip: AfterMatchSkip::PastLastRow,
-                pattern: Pattern::Symbol(Symbol::Named("A".into())),
-                symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
-                match_aware: None,
-                output: LogicalMatchOutput::rows(
-                    RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                    MatchRecognizeOutputSpec::new(vec![0, 1], vec![], vec![]),
-                ),
-                symbol_relationships: SymbolRelationships::default(),
-            },
-        )?;
-        let logical = LogicalPlan::Extension(Extension { node: Arc::new(mr) });
-        let physical = MatchRecognizeQueryPlanner::new()
-            .create_physical_plan(&logical, &ctx.state())
-            .await;
+        let physical = plan_window_mr(
+            &ctx,
+            base,
+            vec![],
+            false,
+            vec![col("v"), lit(1_i64), lit(default_null)],
+            col("__mr_expr_0").is_null(),
+        )
+        .await;
         if !absorbed {
             let expected = cast_result.expect_err("Boolean NULL cannot cast to Date32");
             let error =
@@ -1295,95 +1197,15 @@ async fn null_defaults_preserve_window_cast_errors() -> Result<()> {
 
 #[tokio::test]
 async fn null_source_window_with_typed_null_default_is_not_absorbed() -> Result<()> {
-    use crate::core::{
-        AfterMatchSkip, EmptyMatchesMode, MatchRecognizeOutputSpec, NavigationOffsets,
-        Pattern, RowsPerMatch, Symbol, symbol_col_name,
-    };
-    use crate::execution::physical::MatchRecognizeQueryPlanner;
-    use crate::planning::SymbolRelationships;
-    use crate::planning::logical::{
-        LogicalMatchOutput, LogicalMatchProgramInput, LogicalSymbolInput,
-    };
-    use datafusion::execution::context::QueryPlanner;
-    use datafusion::functions_window::lead_lag::lag_udwf;
-    use datafusion::logical_expr::{
-        Extension, LogicalPlanBuilder, WindowFrame, WindowFrameBound, WindowFrameUnits,
-        col,
-        expr::{WindowFunction, WindowFunctionParams},
-        lit,
-    };
-    use datafusion::physical_plan::{collect, displayable};
-
-    async fn run_case(
-        ctx: &SessionContext,
-        planner: &MatchRecognizeQueryPlanner,
-        default_null: ScalarValue,
-        predicate: Expr,
-    ) -> Result<(String, usize)> {
-        let base = LogicalPlanBuilder::values(vec![
-            vec![lit(1_i64), lit(ScalarValue::Null)],
-            vec![lit(2_i64), lit(ScalarValue::Null)],
-        ])?
-        .project(vec![col("column1").alias("seq"), col("column2").alias("n")])?
-        .build()?;
-        let prev_n = Expr::WindowFunction(Box::new(WindowFunction {
-            fun: WindowFunctionDefinition::WindowUDF(lag_udwf()),
-            params: WindowFunctionParams {
-                args: vec![col("n"), lit(1_i64), lit(default_null)],
-                partition_by: vec![],
-                order_by: vec![col("seq").sort(true, false)],
-                window_frame: WindowFrame::new_bounds(
-                    WindowFrameUnits::Rows,
-                    WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
-                    WindowFrameBound::CurrentRow,
-                ),
-                filter: None,
-                distinct: false,
-                null_treatment: None,
-            },
-        }))
-        .alias("__mr_expr_0");
-        let windowed = LogicalPlanBuilder::from(base)
-            .window(vec![prev_n])?
-            .build()?;
-        let projected = LogicalPlanBuilder::from(windowed)
-            .project(vec![
-                col("seq"),
-                col("n"),
-                predicate.alias(symbol_col_name("A")),
-            ])?
-            .build()?;
-        let mr = MatchRecognize::try_new(
-            projected,
-            LogicalMatchProgramInput {
-                partition_by: vec![],
-                order_by: vec![col("seq").sort(true, false)],
-                after_skip: AfterMatchSkip::PastLastRow,
-                pattern: Pattern::Symbol(Symbol::Named("A".into())),
-                symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
-                match_aware: None,
-                output: LogicalMatchOutput::rows(
-                    RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                    MatchRecognizeOutputSpec::with_validated_navigation_offsets(
-                        vec![0, 1],
-                        vec![],
-                        vec![],
-                        NavigationOffsets::ZERO,
-                    ),
-                ),
-                symbol_relationships: SymbolRelationships::default(),
-            },
-        )?;
-        let logical = LogicalPlan::Extension(Extension { node: Arc::new(mr) });
-        let physical = planner.create_physical_plan(&logical, &ctx.state()).await?;
-        let plan = displayable(physical.as_ref()).indent(true).to_string();
-        let batches = collect(physical, ctx.task_ctx()).await?;
-        let total_rows = batches.iter().map(|b| b.num_rows()).sum();
-        Ok((plan, total_rows))
-    }
+    use datafusion::physical_plan::collect;
 
     let ctx = SessionContext::new();
-    let planner = MatchRecognizeQueryPlanner::new();
+    let base = LogicalPlanBuilder::values(vec![
+        vec![lit(1_i64), lit(ScalarValue::Null)],
+        vec![lit(2_i64), lit(ScalarValue::Null)],
+    ])?
+    .project(vec![col("column1").alias("seq"), col("column2").alias("n")])?
+    .build()?;
     for (label, default_null, predicate) in [
         (
             "CAST(NULL AS BIGINT)",
@@ -1396,7 +1218,21 @@ async fn null_source_window_with_typed_null_default_is_not_absorbed() -> Result<
             Expr::IsTrue(Box::new(col("__mr_expr_0"))),
         ),
     ] {
-        let (plan, rows) = run_case(&ctx, &planner, default_null, predicate).await?;
+        let physical = plan_window_mr(
+            &ctx,
+            base.clone(),
+            vec![],
+            false,
+            vec![col("n"), lit(1_i64), lit(default_null)],
+            predicate,
+        )
+        .await?;
+        let plan = displayable(physical.as_ref()).indent(true).to_string();
+        let rows: usize = collect(physical, ctx.task_ctx())
+            .await?
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
         assert!(
             plan.contains("WindowAggExec") && !plan.contains("PackedNavigation"),
             "LAG(null_col, 1, {label}) must keep WindowAggExec instead of PackedNavigation:\n{plan}"
@@ -1415,12 +1251,12 @@ async fn null_source_window_with_typed_null_default_is_not_absorbed() -> Result<
         (1, (Column::new("n", 0), -1, None)),
         (2, (Column::new("n", 0), -1, None)),
     ]);
-    let bool_col: Arc<dyn PhysicalExpr> = Arc::new(Column::new("prev_bool", 2));
-    let cmp_i64: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::new(Column::new("prev_i64", 1)),
+    let bool_col = col_p("prev_bool", 2);
+    let cmp_i64 = bin_p(
+        col_p("prev_i64", 1),
         Operator::Gt,
-        Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
-    ));
+        lit_p(ScalarValue::Int64(Some(0))),
+    );
     let mut raw = Vec::new();
     assert!(
         bind_atom(&bool_col, &shifts, 1, &mut raw, &schema, &HashSet::new()).is_none()
@@ -1921,11 +1757,7 @@ fn flatten_projections_stops_at_lambda_expr() -> Result<()> {
 
 #[test]
 fn expression_rule_rejects_non_boolean_root_expressions() -> Result<()> {
-    use crate::execution::classification::NavigationInput;
-    use crate::execution::common::memory::new_unbounded_state_memory;
-    use crate::execution::storage::history_buffer::SharedHistoryBuffer;
     use datafusion::arrow::array::{ArrayRef, Int64Array};
-    use datafusion::arrow::record_batch::RecordBatch;
 
     let schema = Schema::new(vec![
         Field::new("n", DataType::Null, true),
@@ -1958,98 +1790,22 @@ fn expression_rule_rejects_non_boolean_root_expressions() -> Result<()> {
     )));
     let rule = expression_rule(&pred, &shifts, 2, &mut Vec::new(), &schema, false)
         .expect("Boolean shift-0 expression must bind");
-    let cls = StaticClassification::for_predicates(vec![rule]).expect("valid rule");
     let batch = RecordBatch::try_from_iter([(
         "x",
         Arc::new(Int64Array::from(vec![Some(1), None, Some(0)])) as ArrayRef,
     )])?;
-    let mem = new_unbounded_state_memory();
-    let mut history = SharedHistoryBuffer::new(batch.schema(), mem.new_empty());
-    history.append(batch.clone())?;
-    let range = 0..3;
-    let nav = NavigationInput {
-        origin: 0,
-        ranges: std::slice::from_ref(&range),
-        first_start: 0,
-        last_end: 3,
-    };
-    let mut masks = vec![0; 3];
-    cls.navigation.as_ref().expect("nav").classify(
-        &history,
-        nav,
-        (0, &batch),
-        0,
-        &mut masks,
-        &mem,
-    )?;
-    assert_eq!(masks, [1, 0, 0]);
+    assert_eq!(classify_nav_one(vec![rule], &batch)?, [1, 0, 0]);
     Ok(())
 }
 
 #[test]
 fn coalesce_literal_in_list_and_boolean_bind_exact_3vl() -> Result<()> {
-    use crate::execution::classification::NavigationInput;
-    use crate::execution::common::memory::new_unbounded_state_memory;
-    use crate::execution::storage::history_buffer::SharedHistoryBuffer;
     use datafusion::arrow::array::{
         Array, ArrayRef, AsArray, BooleanArray, Float64Array, Int64Array, StringArray,
         StringViewArray,
     };
-    use datafusion::arrow::record_batch::RecordBatch;
 
     let ctx = SessionContext::new();
-    let mem = new_unbounded_state_memory();
-
-    let bind_native_sql = |sqls: &[&str],
-                           shifts: &ShiftMap,
-                           width: usize,
-                           schema: &Arc<Schema>|
-     -> Result<Vec<StaticRule>> {
-        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-        let mut raw = Vec::new();
-        let mut rules = Vec::new();
-        for &sql in sqls {
-            let logical = ctx.parse_sql_expr(sql, &df_schema)?;
-            let physical = ctx.create_physical_expr(logical, &df_schema)?;
-            let simplified = PhysicalExprSimplifier::new(schema).simplify(physical)?;
-            let rule = bind_rule(&simplified, shifts, width, &mut raw, schema)
-                .unwrap_or_else(|| {
-                    panic!("expected native rule for {sql}: {simplified}")
-                });
-            assert!(
-                !matches!(rule, StaticRule::Expr(_)),
-                "expected native non-expression rule for {sql}, got {rule:?}"
-            );
-            rules.push(rule);
-        }
-        Ok(rules)
-    };
-
-    let classify = |rules: Vec<StaticRule>,
-                    batch: &RecordBatch,
-                    ranges: &[std::ops::Range<usize>]|
-     -> Result<Vec<u64>> {
-        let cls = StaticClassification::for_predicates(rules).expect("valid rules");
-        let mut history = SharedHistoryBuffer::new(batch.schema(), mem.new_empty());
-        history.append(batch.clone())?;
-        let nav_input = NavigationInput {
-            origin: 0,
-            ranges,
-            first_start: 0,
-            last_end: batch.num_rows(),
-        };
-        let mut masks = Vec::new();
-        cls.append(batch, 0..batch.num_rows(), &mut masks)?;
-        cls.navigation.as_ref().expect("nav").classify(
-            &history,
-            nav_input,
-            (0, batch),
-            0,
-            &mut masks,
-            &mem,
-        )?;
-        Ok(masks)
-    };
 
     // 1. Utf8 & Utf8View: COALESCE <op> lit, swapped, CASE/CoalesceFunc, IN / NOT IN,
     //    nested 3-arg defaults, unshifted shift==0, and Boolean COALESCE(cmp, true/false).
@@ -2093,7 +1849,7 @@ fn coalesce_literal_in_list_and_boolean_bind_exact_3vl() -> Result<()> {
             "COALESCE(next_s = 'O', false)",
             "COALESCE(next_s = s, true)",
         ];
-        let mut rules = bind_native_sql(&sql_cases, &shifts, 1, &schema)?;
+        let mut rules = bind_native_sql(&ctx, &sql_cases, &shifts, 1, &schema)?;
         assert!(matches!(rules[2], StaticRule::NeighborLiteral(..)));
         assert!(matches!(rules[16], StaticRule::Literal(..)));
         assert!(matches!(rules[17], StaticRule::ColumnFormula(..)));
@@ -2136,7 +1892,7 @@ fn coalesce_literal_in_list_and_boolean_bind_exact_3vl() -> Result<()> {
             vec![col_arr],
         )?;
         let ranges = [0..3, 3..5];
-        let masks = classify(rules, &batch, &ranges)?;
+        let masks = classify_nav(rules, &[&batch], &ranges)?;
         for (i, &s) in vals.iter().enumerate() {
             let p = &ranges[ranges.partition_point(|r| r.end <= i)];
             let next_s = if i + 1 < p.end { vals[i + 1] } else { None };
@@ -2258,13 +2014,13 @@ fn coalesce_literal_in_list_and_boolean_bind_exact_3vl() -> Result<()> {
             "prev_x > COALESCE(x, 0)",
             "prev_x NOT IN (5, 10, 15, 20)",
         ];
-        let rules = bind_native_sql(&sql_cases, &shifts, 1, &schema)?;
+        let rules = bind_native_sql(&ctx, &sql_cases, &shifts, 1, &schema)?;
         let xs = [Some(5), None, Some(150), Some(-10), Some(50)];
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, true)])),
             vec![Arc::new(Int64Array::from(xs.to_vec())) as ArrayRef],
         )?;
-        let masks = classify(rules, &batch, std::slice::from_ref(&(0..xs.len())))?;
+        let masks = classify_nav_one(rules, &batch)?;
         for (i, &x) in xs.iter().enumerate() {
             let prev = if i == 0 { None } else { xs[i - 1] };
             let expected = [
@@ -2328,7 +2084,7 @@ fn coalesce_literal_in_list_and_boolean_bind_exact_3vl() -> Result<()> {
             Arc::new(Schema::new(vec![Field::new("b", DataType::Boolean, true)])),
             vec![Arc::new(BooleanArray::from(bs.to_vec())) as ArrayRef],
         )?;
-        let masks = classify(rules, &batch, std::slice::from_ref(&(0..bs.len())))?;
+        let masks = classify_nav_one(rules, &batch)?;
         for (i, &mask) in masks.iter().enumerate() {
             let next_b = if i + 1 < bs.len() { bs[i + 1] } else { None };
             let expected = [
@@ -2398,11 +2154,7 @@ fn coalesce_literal_in_list_and_boolean_bind_exact_3vl() -> Result<()> {
                     let rule = bind_rule(&expr, &shifts, 1, &mut Vec::new(), &schema)
                         .expect("float coalesce must bind");
                     assert!(!matches!(rule, StaticRule::Expr(_)));
-                    let masks = classify(
-                        vec![rule],
-                        &base_batch,
-                        std::slice::from_ref(&(0..fs.len())),
-                    )?;
+                    let masks = classify_nav_one(vec![rule], &base_batch)?;
                     let expected_arr =
                         expr.evaluate(&eval_batch)?.into_array(fs.len())?;
                     let expected_bools = expected_arr.as_boolean();

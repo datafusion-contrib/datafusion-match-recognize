@@ -27,8 +27,6 @@ use crate::core::vm::{compare_i128, wrapping_add_i128_to_registers};
 use crate::execution::common::progress::CoarseWorkCounter;
 use crate::execution::matching::program::validated_vm::RegisterId;
 use crate::execution::matching::{ExecutableUserSymbolProgram, PatternMatcher};
-use datafusion::arrow::array::{ArrayRef, AsArray};
-use datafusion::arrow::datatypes::Decimal128Type;
 use datafusion::common::Result;
 use std::cmp::Ordering;
 
@@ -100,64 +98,79 @@ where
     work.finish_result(navigation_result, report_completed_work)
 }
 
-impl<'a, 'state> AggregateEngine<'a, 'state> {
-    #[inline]
-    pub(super) fn extract_decimal128_words(array: &ArrayRef, idx: usize) -> (u64, u64) {
-        if array.is_null(idx) {
-            return (0, 0);
-        }
-        let raw = array.as_primitive::<Decimal128Type>().value(idx) as u128;
-        (raw as u64, (raw >> 64) as u64)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::execute_transition_vm_ops;
+    use super::{CoarseWorkCounter, execute_transition_vm_ops, execute_vm_accumulation};
     use crate::config::{CancellationPolicy, MatchRecognizeConfig, YieldPolicy};
-    use crate::core::vm::NavigationSource;
     use crate::core::vm::{
-        AggregateLayout, AggregateValueSource, NavSlotInfo, NavigationLayout,
-        NavigationLocation, NavigationValueDomain, RegisterLayout, RegisterWriter,
-        SlotInfo, VmTier,
+        AggregateKind, AggregateLayout, AggregateValueSource, MAX_INLINE_REGISTERS,
+        NavSlotInfo, NavigationKind, NavigationLayout, NavigationLocation,
+        NavigationSource, NavigationUpdate, NavigationValueDomain, RegisterLayout,
+        RegisterWriter, SlotInfo, SlotValueType, VmTier,
     };
     use crate::core::{
-        AbsoluteRow, NormalizedPattern, Pattern, Symbol, SymbolEvalMode, SymbolId,
+        AbsoluteRow, NormalizedPattern, Pattern, RepetitionQuantifier, Symbol,
+        SymbolEvalMode, SymbolId,
     };
+    use crate::execution::common::memory::new_unbounded_state_memory;
     use crate::execution::common::progress::ComputeStep;
     use crate::execution::identity::{ExecutionPartitionId, MatchPartitionId};
-    use crate::execution::matching::program::contracts::SymbolProgramTable;
+    use crate::execution::matching::program::contracts::{
+        AggregateProgram, SymbolProgramTable,
+    };
+    use crate::execution::matching::program::validated_vm::bind_test_update_program;
     use crate::execution::matching::row_loop::aggregate_engine::{
         AggregateEngine, AggregateEngineState,
     };
+    use crate::execution::matching::row_loop::continuation::ActiveVariant;
+    use crate::execution::matching::row_loop::direct_predicate::{
+        BoundPredicate, VmError, evaluate_bound_predicate,
+    };
+    use crate::execution::matching::row_loop::lane_scan::direct_payload::{
+        DirectRow, direct_payload_work, evaluate_direct_payload,
+    };
+    use crate::execution::matching::row_loop::row_data::ResolvedRowBindings;
     use crate::execution::matching::row_loop::scan::{
         RowLoopSession, ScanRange, ScanSource,
     };
-    use crate::execution::matching::row_loop::state::{ScanContext, WorkGovernor};
-    use crate::execution::matching::row_loop::types::ActiveNFAState;
-    use crate::execution::matching::row_loop::types::ActiveThread;
-    use crate::execution::matching::row_loop::types::NavigationReadView;
+    use crate::execution::matching::row_loop::state::{
+        LogicalPartitionBinding, ScanContext, WorkGovernor,
+    };
+    use crate::execution::matching::row_loop::types::{
+        AccountedCowSlice, ActiveNFAState, ActiveThread, NavigationDatum,
+        NavigationLookup, NavigationReadView, PackedNavigationLayout,
+        SharedRegisterFrame,
+    };
     use crate::execution::matching::static_test_support::CountingBoolExpr;
     use crate::execution::matching::symbol_columns::MultiBatchBoolColumns;
     use crate::execution::matching::{
-        ExecutableAggregateStateProgram, PatternMatcher, add_count_register,
+        ExecutableIncrementalEvaluator, ExecutableSymbolEvaluator,
+        ExecutableUserSymbolProgram, PatternMatcher, add_count_register,
         add_count_register_at, add_nav_register_at, build_test_matcher,
-        predicate_test_helper, test_symbol_programs_with_vm_for_automaton,
-        test_user_symbol_program,
+        predicate_test_helper, shared_empty_partition_key, test_user_symbol_program,
     };
     use crate::execution::storage::collection::BatchCollection;
-    use crate::nfa::CompiledAutomaton;
+    use crate::nfa::{AutomatonStateId, CompiledAutomaton};
     use crate::planning::predicate::{
         DirectPredicatePlan, VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
-        VmType,
+        VmTriBool, VmType,
     };
-    use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array};
+    use datafusion::arrow::array::{
+        ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int64Array,
+    };
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::ScalarValue;
+    use datafusion::common::{DataFusionError, Result, ScalarValue};
+    use datafusion::execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+    };
+    use datafusion::functions_aggregate::average::avg_udaf;
+    use datafusion::functions_aggregate::first_last::last_value_udaf;
     use datafusion::logical_expr::{col, lit};
+    use datafusion::physical_expr::PhysicalExpr;
+    use datafusion::physical_expr::expressions::Literal;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const ACCUMULATION_VISITS: usize = 64 + 3;
 
@@ -176,193 +189,127 @@ mod tests {
         }
     }
 
+    fn nav_slot(
+        nav_slot: usize,
+        value_idx: usize,
+        domain: NavigationValueDomain,
+    ) -> NavSlotInfo {
+        NavSlotInfo {
+            symbol_idx: Some(0),
+            nav_slot,
+            value_idx,
+            domain,
+        }
+    }
+
     fn test_navigation_layout() -> NavigationLayout {
         NavigationLayout {
             num_nav_slots: 1,
-            last_slots: vec![NavSlotInfo {
-                symbol_idx: Some(0),
-                nav_slot: 0,
-                value_idx: 0,
-                domain: NavigationValueDomain::Primitive,
-            }],
+            last_slots: vec![nav_slot(0, 0, NavigationValueDomain::Primitive)],
             ..Default::default()
         }
     }
 
-    struct LongVmHarness {
+    fn symbol_a() -> Pattern {
+        Pattern::Symbol(Symbol::Named("A".into()))
+    }
+
+    fn single_id_batch(values: ArrayRef) -> RecordBatch {
+        let rows = values.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", values.data_type().clone(), false),
+            Field::new("__mr_symbol_a", DataType::Boolean, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![values, Arc::new(BooleanArray::from(vec![true; rows]))],
+        )
+        .unwrap()
+    }
+
+    struct VmHarness {
         schema: Arc<Schema>,
         batch: RecordBatch,
         compiled: Arc<CompiledAutomaton>,
         matcher: PatternMatcher,
     }
 
-    fn long_vm_harness(
-        predicate: Option<Arc<dyn datafusion::physical_expr::PhysicalExpr>>,
-        optional: bool,
-    ) -> LongVmHarness {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new("value", DataType::Int64, false),
-            Field::new("__mr_symbol_a", DataType::Boolean, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(vec![None])) as ArrayRef,
-                Arc::new(Int64Array::from(vec![41])) as ArrayRef,
-                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
-            ],
-        )
-        .unwrap();
-        let mut pattern = Pattern::Symbol(Symbol::Named("A".into()));
-        if optional {
-            pattern = Pattern::Repetition(
-                Box::new(pattern),
-                crate::core::RepetitionQuantifier::AtMostOne,
-            );
+    impl VmHarness {
+        fn symbol_program(&self) -> &ExecutableUserSymbolProgram {
+            self.matcher.symbol_programs()[1].user().unwrap()
         }
-        let normalized_pattern = NormalizedPattern::Ast(pattern);
-        let compiled = Arc::new(
-            CompiledAutomaton::compile(&normalized_pattern, &["A".into()]).unwrap(),
-        );
-        // Each NULL guard costs one visit. The final present input also increments COUNT.
-        let mut writers = vec![count(Some(0)); ACCUMULATION_VISITS - 2];
-        writers.push(count(Some(1)));
-        let row_inputs = vec!["id".into(), "value".into()];
-        let navigation_inputs = vec!["value".into()];
-        let navigation_layout = Some(test_navigation_layout());
-        let runtime_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let (batch, aggregate, _) = add_count_register(batch, runtime_a);
-        let schema = batch.schema();
-        let predicate = predicate.unwrap_or_else(|| {
-            Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                ScalarValue::Boolean(Some(true)),
-            ))
-        });
-        let symbol_programs = test_symbol_programs_with_vm_for_automaton(
-            compiled.as_ref(),
-            &[(runtime_a, predicate)],
-            &[],
-            vec![writers],
-            RegisterLayout::builder(1, vec![count_layout()])
-                .row_inputs(row_inputs, vec![false, false])
-                .navigation_inputs(navigation_inputs, vec![], navigation_layout)
-                .try_build()
-                .unwrap(),
-        );
-        let matcher = build_test_matcher(
-            Arc::clone(&schema),
-            normalized_pattern,
-            Arc::clone(&compiled),
-            &MatchRecognizeConfig::default(),
-            move |program| {
-                program.symbols.symbol_programs = symbol_programs;
-                program.aggregate_programs = vec![aggregate];
-            },
-        )
-        .unwrap();
-        LongVmHarness {
-            schema,
-            batch,
-            compiled,
-            matcher,
+
+        fn program_with(
+            &self,
+            writers: Vec<RegisterWriter>,
+            has_navigation: bool,
+        ) -> ExecutableUserSymbolProgram {
+            let mut program = self.symbol_program().clone();
+            program.aggregate_state =
+                bind_test_update_program(&writers, &long_vm_layout(has_navigation))
+                    .unwrap();
+            program
+        }
+
+        fn input(&self) -> BatchCollection {
+            BatchCollection::try_new(vec![self.batch.clone()], Arc::clone(&self.schema))
+                .unwrap()
+        }
+
+        fn with_single_row_engine<R>(
+            &self,
+            f: impl FnOnce(&mut AggregateEngine<'_, '_>) -> R,
+        ) -> R {
+            let input = self.input();
+            let mut state = AggregateEngineState::default();
+            let mut engine = single_row_engine(&self.matcher, &input, &mut state);
+            engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
+            f(&mut engine)
         }
     }
 
-    fn bind_test_aggregate_state(
-        writers: Vec<RegisterWriter>,
-        has_navigation: bool,
-    ) -> ExecutableAggregateStateProgram {
-        use crate::execution::matching::program::validated_vm::bind_test_update_program;
-
-        let navigation_layout = has_navigation.then(test_navigation_layout);
-        let nav_column_names =
-            has_navigation.then(|| "value".into()).into_iter().collect();
-        let layout = RegisterLayout::builder(1, vec![count_layout()])
-            .row_inputs(vec!["id".into(), "value".into()], vec![false, false])
-            .navigation_inputs(nav_column_names, vec![], navigation_layout)
-            .vm_tier(VmTier::Standard)
-            .try_build()
-            .unwrap();
-        bind_test_update_program(&writers, &layout).unwrap()
-    }
-
-    fn managed_register_predicate_test_helper(
-        pattern: Pattern,
-        values: ArrayRef,
-        function: Arc<datafusion::logical_expr::AggregateUDF>,
-        layout: RegisterLayout,
+    #[derive(Default)]
+    struct SymbolASpec {
+        pattern: Option<Pattern>,
         update_ops: Vec<RegisterWriter>,
-        predicate_plan: DirectPredicatePlan,
-    ) -> LongVmHarness {
-        use crate::core::{AggregateId, managed_aggregate_col_name};
-        use crate::execution::matching::ResolvedInputColumn;
-        use crate::execution::matching::program::contracts::AggregateProgram;
-        use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
-        let rows = values.len();
-        let base_schema = Arc::new(Schema::new(vec![
-            Field::new("id", values.data_type().clone(), false),
-            Field::new("__mr_symbol_a", DataType::Boolean, false),
-        ]));
-        let name = managed_aggregate_col_name(0);
-        let expression = Arc::new(
-            datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
-                Arc::clone(&function),
-                vec![
-                    Arc::new(datafusion::physical_expr::expressions::Column::new("id", 0))
-                        as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
-                ],
-            )
-            .schema(Arc::clone(&base_schema))
-            .alias(&name)
-            .build()
-            .unwrap(),
-        );
-        let output_type = expression.field().data_type().clone();
-        let mut fields = base_schema.fields().to_vec();
-        fields.push(Arc::new(Field::new(&name, output_type.clone(), true)));
-        let schema = Arc::new(Schema::new(fields));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                values,
-                Arc::new(BooleanArray::from(vec![true; rows])),
-                ScalarValue::try_from(&output_type)
-                    .unwrap()
-                    .to_array_of_size(rows)
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
-        let normalized_pattern = NormalizedPattern::Ast(pattern);
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        direct_predicate: Option<DirectPredicatePlan>,
+    }
+
+    fn no_aggregates(
+        batch: RecordBatch,
+        _: SymbolId,
+    ) -> (RecordBatch, Vec<AggregateProgram>) {
+        (batch, Vec::new())
+    }
+
+    fn build_a_harness(
+        batch: RecordBatch,
+        layout: RegisterLayout,
+        spec: SymbolASpec,
+        attach_aggregates: impl FnOnce(
+            RecordBatch,
+            SymbolId,
+        ) -> (RecordBatch, Vec<AggregateProgram>),
+    ) -> VmHarness {
+        let normalized_pattern =
+            NormalizedPattern::Ast(spec.pattern.unwrap_or_else(symbol_a));
         let compiled = Arc::new(
             CompiledAutomaton::compile(&normalized_pattern, &["A".into()]).unwrap(),
         );
         let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let counts_every_row = function.name() == "count";
-        let function_display = format!("{}(id)", function.name());
-        let aggregate = AggregateProgram::try_new(
-            AggregateId::try_new(0, 1).unwrap(),
-            expression,
-            function_display,
-            ManagedAggregateBackend::Registers,
-            AccumulatorInputMode::Batch,
-            counts_every_row,
-            ResolvedInputColumn::new_validated(2),
-            Some(symbol),
-            &schema,
-        )
-        .unwrap();
-        let source_expr = Arc::new(datafusion::physical_expr::expressions::Literal::new(
-            ScalarValue::Boolean(Some(true)),
-        ));
+        let (batch, aggregates) = attach_aggregates(batch, symbol);
+        let schema = batch.schema();
+        let predicate = spec
+            .predicate
+            .unwrap_or_else(|| Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
         let program = test_user_symbol_program(
             symbol,
             SymbolEvalMode::Incremental,
-            Some(source_expr),
+            Some(predicate),
             None,
-            update_ops,
-            Some(predicate_plan),
+            spec.update_ops,
+            spec.direct_predicate,
         );
         let programs = SymbolProgramTable::try_new(vec![program], layout).unwrap();
         let matcher = build_test_matcher(
@@ -371,12 +318,12 @@ mod tests {
             Arc::clone(&compiled),
             &MatchRecognizeConfig::default(),
             move |input| {
-                input.aggregate_programs = vec![aggregate];
+                input.aggregate_programs = aggregates;
                 input.symbols.symbol_programs = programs;
             },
         )
         .unwrap();
-        LongVmHarness {
+        VmHarness {
             schema,
             batch,
             compiled,
@@ -384,7 +331,61 @@ mod tests {
         }
     }
 
-    fn fresh_state_predicate_test_helper() -> LongVmHarness {
+    fn long_vm_layout(has_navigation: bool) -> RegisterLayout {
+        let navigation_layout = has_navigation.then(test_navigation_layout);
+        let nav_column_names =
+            has_navigation.then(|| "value".into()).into_iter().collect();
+        RegisterLayout::builder(1, vec![count_layout()])
+            .row_inputs(vec!["id".into(), "value".into()], vec![false, false])
+            .navigation_inputs(nav_column_names, vec![], navigation_layout)
+            .vm_tier(VmTier::Standard)
+            .try_build()
+            .unwrap()
+    }
+
+    fn long_vm_harness(
+        predicate: Option<Arc<dyn PhysicalExpr>>,
+        optional: bool,
+    ) -> VmHarness {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("value", DataType::Int64, false),
+            Field::new("__mr_symbol_a", DataType::Boolean, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![None])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![41])) as ArrayRef,
+                Arc::new(BooleanArray::from(vec![true])) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        // Each NULL guard costs one visit. The final present input also increments COUNT.
+        let mut writers = vec![count(Some(0)); ACCUMULATION_VISITS - 2];
+        writers.push(count(Some(1)));
+        build_a_harness(
+            batch,
+            long_vm_layout(true),
+            SymbolASpec {
+                pattern: optional.then(|| {
+                    Pattern::Repetition(
+                        Box::new(symbol_a()),
+                        RepetitionQuantifier::AtMostOne,
+                    )
+                }),
+                update_ops: writers,
+                predicate,
+                direct_predicate: None,
+            },
+            |batch, sym| {
+                let (batch, aggregate, _) = add_count_register(batch, sym);
+                (batch, vec![aggregate])
+            },
+        )
+    }
+
+    fn fresh_state_harness() -> VmHarness {
         let predicate_plan = predicate_test_helper::compile(
             col("__mr_managed_agg_0")
                 .eq(lit(1_i64))
@@ -392,24 +393,10 @@ mod tests {
             &[VmScalarType::Int64, VmScalarType::Int64],
             vec![],
         );
-        let navigation_layout = NavigationLayout {
-            num_nav_slots: 1,
-            last_slots: vec![NavSlotInfo {
-                symbol_idx: Some(0),
-                nav_slot: 0,
-                value_idx: 0,
-                domain: NavigationValueDomain::Primitive,
-            }],
-            ..Default::default()
-        };
         let layout = RegisterLayout::builder(
             1,
             vec![
-                AggregateLayout {
-                    slot: Some(SlotInfo::int64(0)),
-                    value_source: AggregateValueSource::Register { slot: 0 },
-                    ..AggregateLayout::default()
-                },
+                count_layout(),
                 AggregateLayout {
                     value_source: AggregateValueSource::Navigation(NavigationSource {
                         location: NavigationLocation::Last(0),
@@ -420,67 +407,25 @@ mod tests {
                 },
             ],
         )
-        .navigation_inputs(vec!["id".into()], vec![], Some(navigation_layout))
+        .navigation_inputs(vec!["id".into()], vec![], Some(test_navigation_layout()))
         .vm_tier(VmTier::Standard)
         .try_build()
         .unwrap();
-        let base_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("__mr_symbol_a", DataType::Boolean, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&base_schema),
-            vec![
-                Arc::new(Int64Array::from(vec![41])),
-                Arc::new(BooleanArray::from(vec![true])),
-            ],
-        )
-        .unwrap();
-        let normalized_pattern =
-            NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let compiled = Arc::new(
-            CompiledAutomaton::compile(&normalized_pattern, &["A".into()]).unwrap(),
-        );
-        let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let (batch, count_agg, _) = add_count_register_at(batch, Some(symbol), 0, 2);
-        let (batch, last_agg, _) = add_nav_register_at(
-            batch,
-            "id",
-            datafusion::functions_aggregate::first_last::last_value_udaf(),
-            Some(symbol),
-            1,
-            2,
-        );
-        let schema = batch.schema();
-        let source_expr = Arc::new(datafusion::physical_expr::expressions::Literal::new(
-            ScalarValue::Boolean(Some(true)),
-        ));
-        let program = test_user_symbol_program(
-            symbol,
-            SymbolEvalMode::Incremental,
-            Some(source_expr),
-            None,
-            vec![count(None)],
-            Some(predicate_plan),
-        );
-        let programs = SymbolProgramTable::try_new(vec![program], layout).unwrap();
-        let matcher = build_test_matcher(
-            Arc::clone(&schema),
-            normalized_pattern,
-            Arc::clone(&compiled),
-            &MatchRecognizeConfig::default(),
-            move |input| {
-                input.aggregate_programs = vec![count_agg, last_agg];
-                input.symbols.symbol_programs = programs;
+        build_a_harness(
+            single_id_batch(Arc::new(Int64Array::from(vec![41]))),
+            layout,
+            SymbolASpec {
+                update_ops: vec![count(None)],
+                direct_predicate: Some(predicate_plan),
+                ..Default::default()
+            },
+            |batch, sym| {
+                let (batch, count_agg, _) = add_count_register_at(batch, Some(sym), 0, 2);
+                let (batch, last_agg, _) =
+                    add_nav_register_at(batch, "id", last_value_udaf(), Some(sym), 1, 2);
+                (batch, vec![count_agg, last_agg])
             },
         )
-        .unwrap();
-        LongVmHarness {
-            schema,
-            batch,
-            compiled,
-            matcher,
-        }
     }
 
     fn single_row_engine<'a, 'state>(
@@ -501,28 +446,70 @@ mod tests {
         )
     }
 
+    fn run_vm_ops_with<Report>(
+        engine: &mut AggregateEngine<'_, '_>,
+        memory: &MemoryReservation,
+        state: &mut ActiveThread,
+        program: &ExecutableUserSymbolProgram,
+        report: &mut Report,
+    ) -> Result<()>
+    where
+        Report: FnMut(usize) -> Result<()>,
+    {
+        let matcher = engine.matcher;
+        execute_transition_vm_ops(engine, matcher, memory, state, program, report)
+    }
+
+    fn run_vm_ops(
+        engine: &mut AggregateEngine<'_, '_>,
+        memory: &MemoryReservation,
+        state: &mut ActiveThread,
+        program: &ExecutableUserSymbolProgram,
+    ) -> Vec<usize> {
+        let mut reports = Vec::new();
+        run_vm_ops_with(engine, memory, state, program, &mut |units| {
+            reports.push(units);
+            Ok(())
+        })
+        .unwrap();
+        reports
+    }
+
+    fn bounded_memory(
+        limit: usize,
+        name: &str,
+    ) -> (Arc<dyn MemoryPool>, MemoryReservation) {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let memory = MemoryConsumer::new(name).register(&pool);
+        (pool, memory)
+    }
+
+    fn bool_provider(rows: usize) -> MultiBatchBoolColumns {
+        MultiBatchBoolColumns::with_offsets(
+            vec![
+                vec![BooleanArray::from(vec![false; rows])],
+                vec![BooleanArray::from(vec![true; rows])],
+            ],
+            vec![],
+            vec![],
+            vec![rows],
+            vec![0],
+        )
+    }
+
     #[test]
     fn unsigned_dispatch_charges_only_visited_operations() {
-        use crate::execution::matching::row_loop::direct_predicate::{
-            BoundPredicate, evaluate_bound_predicate,
-        };
-        use crate::execution::matching::row_loop::row_data::ResolvedRowBindings;
-        let LongVmHarness {
-            schema,
-            batch,
-            matcher,
-            ..
-        } = fresh_state_predicate_test_helper();
-        let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
+        let harness = fresh_state_harness();
+        let input = harness.input();
         let mut state = AggregateEngineState::default();
-        let engine = single_row_engine(&matcher, &input, &mut state);
+        let engine = single_row_engine(&harness.matcher, &input, &mut state);
         let source_plan = predicate_test_helper::compile(
             (lit(7_u64) + lit(3_u64)).gt(lit(9_u64)),
             &[],
             vec![],
         );
         let predicate_plan = BoundPredicate::bind_direct_predicate(
-            &schema,
+            &harness.schema,
             &RegisterLayout::default(),
             &[],
             &ResolvedRowBindings::default(),
@@ -535,22 +522,12 @@ mod tests {
             NavigationReadView::Empty,
             &predicate_plan,
         );
-        assert_eq!(
-            evaluation.result.unwrap(),
-            crate::planning::predicate::VmTriBool::True
-        );
+        assert_eq!(evaluation.result.unwrap(), VmTriBool::True);
         assert_eq!(evaluation.stats.visited_ops, 6);
     }
 
     #[test]
     fn arrow_row_preparation_preserves_navigation_and_global_decimal_indices() {
-        use crate::execution::matching::program::contracts::SymbolProgramTable;
-        use crate::execution::matching::row_loop::direct_predicate::evaluate_bound_predicate;
-        use crate::execution::matching::{
-            ExecutableIncrementalEvaluator, ExecutableSymbolEvaluator,
-        };
-        use crate::planning::predicate::VmTriBool;
-        use datafusion::arrow::array::{Decimal128Array, Float32Array};
         let payload = 0x7fa1_2345_u32;
         let coefficient = (1_i128 << 76) + 42;
         let float_words = [
@@ -590,27 +567,11 @@ mod tests {
             ),
         ])
         .unwrap();
-        let schema = batch.schema();
-        let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
-        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let compiled =
-            Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()]).unwrap());
-        let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
         let navigation = NavigationLayout {
             num_nav_slots: 4,
             last_slots: vec![
-                NavSlotInfo {
-                    symbol_idx: Some(0),
-                    nav_slot: 0,
-                    value_idx: 0,
-                    domain: NavigationValueDomain::Primitive,
-                },
-                NavSlotInfo {
-                    symbol_idx: Some(0),
-                    nav_slot: 2,
-                    value_idx: 0,
-                    domain: NavigationValueDomain::Decimal128,
-                },
+                nav_slot(0, 0, NavigationValueDomain::Primitive),
+                nav_slot(2, 0, NavigationValueDomain::Decimal128),
             ],
             ..Default::default()
         };
@@ -644,30 +605,16 @@ mod tests {
                 VmPredicateInputRole::RowValue,
             )],
         );
-        let predicate = Arc::new(datafusion::physical_expr::expressions::Literal::new(
-            ScalarValue::Boolean(Some(true)),
-        )) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
-        let programs = SymbolProgramTable::try_new(
-            vec![test_user_symbol_program(
-                symbol,
-                SymbolEvalMode::Incremental,
-                Some(predicate),
-                None,
-                vec![],
-                Some(source_plan),
-            )],
+        let harness = build_a_harness(
+            batch,
             layout,
-        )
-        .unwrap();
-        let matcher = build_test_matcher(
-            Arc::clone(&schema),
-            pattern,
-            compiled,
-            &MatchRecognizeConfig::default(),
-            move |program| program.symbols.symbol_programs = programs,
-        )
-        .unwrap();
-        let program = matcher.symbol_programs()[symbol.index()].user().unwrap();
+            SymbolASpec {
+                direct_predicate: Some(source_plan),
+                ..Default::default()
+            },
+            no_aggregates,
+        );
+        let program = harness.symbol_program();
         let ExecutableSymbolEvaluator::Incremental(
             ExecutableIncrementalEvaluator::Direct { predicate, .. },
         ) = program.evaluator()
@@ -675,16 +622,12 @@ mod tests {
             panic!("row predicate must remain typed");
         };
         for bound in 0..3 {
-            let mut input = BatchCollection::try_new(
-                vec![input.batch(0).clone()],
-                input.batch(0).schema(),
-            )
-            .unwrap();
-            let memory = crate::execution::common::memory::new_unbounded_state_memory();
+            let mut input = harness.input();
+            let memory = new_unbounded_state_memory();
             let columns = if bound == 1 {
                 vec![0]
             } else {
-                matcher.bound_input_slots()
+                harness.matcher.bound_input_slots()
             };
             if bound != 0 {
                 while !input
@@ -693,9 +636,9 @@ mod tests {
                 {}
             }
             let mut state = AggregateEngineState::default();
-            let mut engine = single_row_engine(&matcher, &input, &mut state);
-            let arena = crate::execution::common::memory::new_unbounded_state_memory();
-            let mut candidate = source_state(&matcher, &arena);
+            let mut engine = single_row_engine(&harness.matcher, &input, &mut state);
+            let arena = new_unbounded_state_memory();
+            let mut candidate = source_state(&harness.matcher, &arena);
             for (row, expected_predicate) in
                 [VmTriBool::Unknown, VmTriBool::True, VmTriBool::False]
                     .into_iter()
@@ -705,25 +648,32 @@ mod tests {
                     .update_row(row, 3, row as u32 + 1, &mut |_| Ok(()))
                     .unwrap();
                 engine.bound_row = input.bound_row(0, row);
-                execute_transition_vm_ops(
-                    &mut engine,
-                    &matcher,
-                    &arena,
-                    &mut candidate,
-                    program,
-                    &mut |_| Ok(()),
-                )
-                .unwrap();
-                let layout = source_layout(&matcher);
+                run_vm_ops(&mut engine, &arena, &mut candidate, program);
+                let layout = source_layout(&harness.matcher);
                 let stored = candidate.nav(&layout);
-                assert_eq!(!matches!(stored.primitive(crate::execution::matching::row_loop::types::NavigationLookup::Last { nav_slot: 0 }), crate::execution::matching::row_loop::types::NavigationDatum::Value(_)), float_words[row].is_none());
-                assert_eq!(!matches!(stored.decimal128(crate::execution::matching::row_loop::types::NavigationLookup::Last { nav_slot: 2 }), crate::execution::matching::row_loop::types::NavigationDatum::Value(_)), decimal_values[row].is_none());
+                assert_eq!(
+                    !matches!(
+                        stored.primitive(NavigationLookup::Last { nav_slot: 0 }),
+                        NavigationDatum::Value(_)
+                    ),
+                    float_words[row].is_none()
+                );
+                assert_eq!(
+                    !matches!(
+                        stored.decimal128(NavigationLookup::Last { nav_slot: 2 }),
+                        NavigationDatum::Value(_)
+                    ),
+                    decimal_values[row].is_none()
+                );
                 if let Some(word) = float_words[row] {
                     assert_eq!(last_word(stored, 0), word);
                 }
                 if let Some(value) = decimal_values[row] {
                     let words = (value as u64, (value >> 64) as u64);
-                    assert_eq!(stored.decimal128(crate::execution::matching::row_loop::types::NavigationLookup::Last { nav_slot: 2 }), crate::execution::matching::row_loop::types::NavigationDatum::Value(words));
+                    assert_eq!(
+                        stored.decimal128(NavigationLookup::Last { nav_slot: 2 }),
+                        NavigationDatum::Value(words)
+                    );
                     assert_eq!(engine.input_decimal(3).unwrap(), words);
                 }
                 let evaluated = evaluate_bound_predicate(
@@ -743,39 +693,27 @@ mod tests {
     }
 
     fn last_word(view: NavigationReadView<'_>, nav_slot: usize) -> u64 {
-        match view.primitive(
-            crate::execution::matching::row_loop::types::NavigationLookup::Last {
-                nav_slot,
-            },
-        ) {
-            crate::execution::matching::row_loop::types::NavigationDatum::Value(word) => {
-                word
-            }
+        match view.primitive(NavigationLookup::Last { nav_slot }) {
+            NavigationDatum::Value(word) => word,
             _ => 0,
         }
     }
 
-    fn source_layout(
-        matcher: &PatternMatcher,
-    ) -> Arc<crate::execution::matching::row_loop::types::PackedNavigationLayout> {
+    fn source_layout(matcher: &PatternMatcher) -> Arc<PackedNavigationLayout> {
         let packed = matcher.program.vm_program().packed_navigation_layout();
         if packed.frame_words() == 0 {
-            Arc::new(crate::execution::matching::row_loop::types::PackedNavigationLayout::try_new(&test_navigation_layout()).unwrap())
+            Arc::new(PackedNavigationLayout::try_new(&test_navigation_layout()).unwrap())
         } else {
             Arc::clone(packed)
         }
     }
 
-    fn source_state(
-        matcher: &PatternMatcher,
-        memory: &datafusion::execution::memory_pool::MemoryReservation,
-    ) -> ActiveThread {
-        let mut state = ActiveThread::new(
+    fn fresh_thread(matcher: &PatternMatcher) -> ActiveThread {
+        ActiveThread::new(
             ActiveNFAState {
                 state_id: matcher.automaton().nfa().start_state(),
                 path: None,
                 match_start_row: AbsoluteRow::ZERO,
-
                 registers: matcher.runtime_vm_layout().initial_inline_registers(),
                 deferred_history_fingerprint: 0,
             },
@@ -783,13 +721,20 @@ mod tests {
             None,
             None,
             None,
-        );
+        )
+    }
+
+    fn source_state(
+        matcher: &PatternMatcher,
+        memory: &MemoryReservation,
+    ) -> ActiveThread {
+        let mut state = fresh_thread(matcher);
         state
             .nav_mut(&source_layout(matcher), memory)
             .unwrap()
             .apply_update(
-                crate::core::vm::NavigationUpdate {
-                    kind: crate::core::vm::NavigationKind::Last,
+                NavigationUpdate {
+                    kind: NavigationKind::Last,
                     storage_idx: 0,
                     value_idx: 0,
                     first_offset: 0,
@@ -807,7 +752,7 @@ mod tests {
     }
 
     fn scan_session<'a, 'ctx>(
-        test_case: &'a LongVmHarness,
+        test_case: &'a VmHarness,
         provider: &'a MultiBatchBoolColumns,
         input: &'a BatchCollection,
         ctx: &'ctx mut ScanContext,
@@ -831,29 +776,24 @@ mod tests {
         }
     }
 
-    fn scan_context(test_case: &LongVmHarness) -> ScanContext {
+    fn scan_context(test_case: &VmHarness) -> ScanContext {
         let mut ctx = ScanContext::new(
             test_case.compiled.nfa().state_count(),
             test_case.compiled.num_symbols(),
             1,
         );
-        ctx.partition.logical = Some(
-            crate::execution::matching::row_loop::state::LogicalPartitionBinding {
-                partition_id: MatchPartitionId::new(0),
-
-                key: crate::execution::matching::shared_empty_partition_key().into(),
-            },
-        );
+        ctx.partition.logical = Some(LogicalPartitionBinding {
+            partition_id: MatchPartitionId::new(0),
+            key: shared_empty_partition_key().into(),
+        });
         ctx.bind_execution_identity(
             ExecutionPartitionId::new(0),
             test_case.matcher.program_id(),
         )
         .unwrap();
-        ctx.install_active_variant(
-            crate::execution::matching::row_loop::continuation::ActiveVariant::base(
-                test_case.matcher.program.base_variant(),
-            ),
-        );
+        ctx.install_active_variant(ActiveVariant::base(
+            test_case.matcher.program.base_variant(),
+        ));
         ctx
     }
 
@@ -862,13 +802,7 @@ mod tests {
         ctx: &ScanContext,
     ) -> (
         &'static str,
-        Option<(
-            u32,
-            crate::nfa::AutomatonStateId,
-            AbsoluteRow,
-            AbsoluteRow,
-            AbsoluteRow,
-        )>,
+        Option<(u32, AutomatonStateId, AbsoluteRow, AbsoluteRow, AbsoluteRow)>,
     ) {
         (
             ctx.scan_state.resume.name(),
@@ -886,125 +820,83 @@ mod tests {
 
     #[test]
     fn long_vm_update_program_reports_visited_ops_and_retries_disposable_successor() {
-        let LongVmHarness {
-            schema,
-            batch,
-            compiled,
-            matcher,
-        } = long_vm_harness(None, false);
-        let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
-        let sym_id = SymbolId::try_new(1, compiled.id_to_symbol().len()).unwrap();
-        let symbol_program = matcher.symbol_programs()[sym_id.index()].user().unwrap();
-        let mut engine_state = AggregateEngineState::default();
-        let mut engine = single_row_engine(&matcher, &input, &mut engine_state);
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
+        let harness = long_vm_harness(None, false);
+        let matcher = &harness.matcher;
+        let symbol_program = harness.symbol_program();
+        harness.with_single_row_engine(|engine| {
+            let (pool, memory) = bounded_memory(4096, "VM cancellation");
+            let mut active = source_state(matcher, &memory);
+            let source_bytes = pool.reserved();
+            assert!(source_bytes > 0);
+            let mut baseline = active.clone_fork();
+            let baseline_reports =
+                run_vm_ops(engine, &memory, &mut baseline, symbol_program);
+            assert_eq!(baseline_reports, [64, 3, 1]);
+            assert_eq!(last_word(baseline.nav(&source_layout(matcher)), 0), 41_u64);
+            let baseline_registers = baseline.inner.registers;
+            assert_eq!(baseline_registers[0], 1);
+            drop(baseline);
+            assert_eq!(pool.reserved(), source_bytes);
 
-        let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> = Arc::new(
-            datafusion::execution::memory_pool::GreedyMemoryPool::new(4096),
-        );
-        let memory =
-            datafusion::execution::memory_pool::MemoryConsumer::new("VM cancellation")
-                .register(&pool);
-        let mut active = source_state(&matcher, &memory);
-        let source_bytes = pool.reserved();
-        assert!(source_bytes > 0);
-        let mut baseline = active.clone_fork();
-        let mut baseline_reports = Vec::new();
-        execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &memory,
-            &mut baseline,
-            symbol_program,
-            &mut |units| {
-                baseline_reports.push(units);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(baseline_reports, [64, 3, 1]);
-        assert_eq!(last_word(baseline.nav(&source_layout(&matcher)), 0), 41_u64);
-        let baseline_registers = baseline.inner.registers;
-        assert_eq!(baseline_registers[0], 1);
-        drop(baseline);
-        assert_eq!(pool.reserved(), source_bytes);
+            assert_source_navigation(&active, matcher);
 
-        assert_source_navigation(&active, &matcher);
+            let abort = AtomicBool::new(true);
+            let mut accumulation_governor = WorkGovernor::default();
+            accumulation_governor
+                .bind_cancellation_policy(
+                    CancellationPolicy::try_from_configured(64, 0).unwrap(),
+                )
+                .unwrap();
+            let mut run_governed = |state: &mut ActiveThread| {
+                let mut reports = Vec::new();
+                let result = run_vm_ops_with(
+                    engine,
+                    &memory,
+                    state,
+                    symbol_program,
+                    &mut |units| {
+                        reports.push(units);
+                        accumulation_governor
+                            .record_completed(units, || abort.load(Ordering::SeqCst))
+                    },
+                );
+                (result, reports)
+            };
 
-        let abort = AtomicBool::new(true);
-        let mut accumulation_governor = WorkGovernor::default();
-        accumulation_governor
-            .bind_cancellation_policy(
-                CancellationPolicy::try_from_configured(64, 0).unwrap(),
-            )
-            .unwrap();
-        let mut accumulation_attempt = active.clone_fork();
-        let mut accumulation_reports = Vec::new();
-        let error = execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &memory,
-            &mut accumulation_attempt,
-            symbol_program,
-            &mut |units| {
-                accumulation_reports.push(units);
-                accumulation_governor
-                    .record_completed(units, || abort.load(Ordering::SeqCst))
-            },
-        )
-        .expect_err("the first accumulation batch must observe cancellation");
-        assert!(error.to_string().contains("cancelled"), "{error}");
-        assert_eq!(accumulation_reports, [64]);
+            let mut accumulation_attempt = active.clone_fork();
+            let (attempt_result, accumulation_reports) =
+                run_governed(&mut accumulation_attempt);
+            let error = attempt_result
+                .expect_err("the first accumulation batch must observe cancellation");
+            assert!(error.to_string().contains("cancelled"), "{error}");
+            assert_eq!(accumulation_reports, [64]);
+            assert_eq!(
+                accumulation_attempt.navigation_words().as_ptr(),
+                active.navigation_words().as_ptr()
+            );
+            drop(accumulation_attempt);
+            assert_eq!(pool.reserved(), source_bytes);
+            assert_source_navigation(&active, matcher);
 
-        assert_eq!(
-            accumulation_attempt.navigation_words().as_ptr(),
-            active.navigation_words().as_ptr()
-        );
-        drop(accumulation_attempt);
-        assert_eq!(pool.reserved(), source_bytes);
-
-        assert_source_navigation(&active, &matcher);
-
-        abort.store(false, Ordering::SeqCst);
-        let mut retry = active.clone_fork();
-        let mut retry_reports = Vec::new();
-        execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &memory,
-            &mut retry,
-            symbol_program,
-            &mut |units| {
-                retry_reports.push(units);
-                accumulation_governor
-                    .record_completed(units, || abort.load(Ordering::SeqCst))
-            },
-        )
-        .unwrap();
-        assert_eq!(retry_reports, [64, 3, 1]);
-        assert_eq!(retry.inner.registers, baseline_registers);
-        assert_eq!(last_word(retry.nav(&source_layout(&matcher)), 0), 41_u64);
-        assert_eq!(accumulation_governor.progress_epoch_for_observation(), 132);
-        assert_source_navigation(&active, &matcher);
-        drop(retry);
-        assert_eq!(pool.reserved(), source_bytes);
-        drop(active);
-        assert_eq!(pool.reserved(), 0);
+            abort.store(false, Ordering::SeqCst);
+            let mut retry = active.clone_fork();
+            let (retry_result, retry_reports) = run_governed(&mut retry);
+            retry_result.unwrap();
+            assert_eq!(retry_reports, [64, 3, 1]);
+            assert_eq!(retry.inner.registers, baseline_registers);
+            assert_eq!(last_word(retry.nav(&source_layout(matcher)), 0), 41_u64);
+            assert_eq!(accumulation_governor.progress_epoch_for_observation(), 132);
+            assert_source_navigation(&active, matcher);
+            drop(retry);
+            assert_eq!(pool.reserved(), source_bytes);
+            drop(active);
+            assert_eq!(pool.reserved(), 0);
+        });
     }
 
     #[test]
     fn nullable_sum_checks_work_between_its_value_and_nonnull_count() {
-        use super::{CoarseWorkCounter, execute_vm_accumulation};
-        use crate::execution::matching::program::validated_vm::bind_test_update_program;
-        use datafusion::common::DataFusionError;
-
-        let test_case = long_vm_harness(None, false);
-        let input =
-            BatchCollection::try_new(vec![test_case.batch], test_case.schema).unwrap();
-        let mut engine_state = AggregateEngineState::default();
-        let mut engine = single_row_engine(&test_case.matcher, &input, &mut engine_state);
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
-
+        let harness = long_vm_harness(None, false);
         let layout = RegisterLayout::builder(
             3,
             vec![
@@ -1028,241 +920,159 @@ mod tests {
             nullable: true,
         });
         let program = bind_test_update_program(&writers, &layout).unwrap();
-        for stop in [true, false] {
-            let mut regs = [0; 3];
-            let mut work = CoarseWorkCounter::new();
-            let mut reports = Vec::new();
-            let mut report = |units| {
-                reports.push(units);
+        harness.with_single_row_engine(|engine| {
+            for stop in [true, false] {
+                let mut regs = [0; 3];
+                let mut work = CoarseWorkCounter::new();
+                let mut reports = Vec::new();
+                let mut report = |units| {
+                    reports.push(units);
+                    if stop {
+                        Err(DataFusionError::Execution("stop after value".into()))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let updated = execute_vm_accumulation(
+                    engine,
+                    &mut regs,
+                    &program.accumulation,
+                    &mut work,
+                    &mut report,
+                );
+                let result = work.finish_result(updated, &mut report);
                 if stop {
-                    Err(DataFusionError::Execution("stop after value".into()))
+                    assert!(result.unwrap_err().to_string().contains("stop after value"));
+                    assert_eq!(reports, [64]);
+                    assert_eq!(regs, [0, 41, 0]);
                 } else {
-                    Ok(())
+                    result.unwrap();
+                    assert_eq!(reports, [64, 1]);
+                    assert_eq!(regs, [0, 41, 1]);
                 }
-            };
-            let updated = execute_vm_accumulation(
-                &mut engine,
-                &mut regs,
-                &program.accumulation,
-                &mut work,
-                &mut report,
-            );
-            let result = work.finish_result(updated, &mut report);
-            if stop {
-                assert!(result.unwrap_err().to_string().contains("stop after value"));
-                assert_eq!(reports, [64]);
-                assert_eq!(regs, [0, 41, 0]);
-            } else {
-                result.unwrap();
-                assert_eq!(reports, [64, 1]);
-                assert_eq!(regs, [0, 41, 1]);
             }
-        }
+        });
     }
 
     #[test]
-    fn present_vm_families_execute_once_without_phantom_work() {
-        let LongVmHarness {
-            schema,
-            batch,
-            compiled,
-            matcher,
-        } = long_vm_harness(None, false);
-        let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
-        let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let base_symbol_program =
-            matcher.symbol_programs()[symbol.index()].user().unwrap();
-        let mut engine_state = AggregateEngineState::default();
-        let mut engine = single_row_engine(&matcher, &input, &mut engine_state);
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
-
-        for (label, writers, navigation, expected_register, expected_navigation) in [
-            ("accumulation", vec![count(None)], false, 1, 7),
-            ("navigation", vec![], true, 0, 41),
-        ] {
-            let mut symbol_program = base_symbol_program.clone();
-            symbol_program.aggregate_state =
-                bind_test_aggregate_state(writers, navigation);
-
-            let memory = crate::execution::common::memory::new_unbounded_state_memory();
-            let mut state = source_state(&matcher, &memory);
-            let mut reports = Vec::new();
-            execute_transition_vm_ops(
-                &mut engine,
-                &matcher,
-                &memory,
-                &mut state,
-                &symbol_program,
-                &mut |units| {
-                    reports.push(units);
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-            assert_eq!(reports, [1], "{label}");
-            assert_eq!(state.inner.registers[0], expected_register, "{label}");
-            assert_eq!(
-                last_word(state.nav(&source_layout(&matcher)), 0),
+    fn vm_families_and_nullable_writers_charge_only_visited_work() {
+        let harness = long_vm_harness(None, false);
+        let matcher = &harness.matcher;
+        harness.with_single_row_engine(|engine| {
+            for (
+                label,
+                writers,
+                navigation,
+                expected_reports,
+                expected_register,
                 expected_navigation,
-                "{label}"
-            );
-            drop(state);
-        }
-    }
-
-    #[test]
-    fn nullable_writers_charge_their_own_guard_and_leave_navigation_independent() {
-        let LongVmHarness {
-            schema,
-            batch,
-            compiled,
-            matcher,
-        } = long_vm_harness(None, false);
-        let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
-        let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let base_symbol_program =
-            matcher.symbol_programs()[symbol.index()].user().unwrap();
-        let mut engine_state = AggregateEngineState::default();
-        let mut engine = single_row_engine(&matcher, &input, &mut engine_state);
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
-
-        for (label, writers, expected_reports, expected_register) in [
-            (
-                "null then unconditional",
-                vec![count(Some(0)), count(None)],
-                vec![2, 1],
-                1,
-            ),
-            (
-                "null then present",
-                vec![count(Some(0)), count(Some(1))],
-                vec![3, 1],
-                1,
-            ),
-            ("only null", vec![count(Some(0))], vec![1, 1], 0),
-        ] {
-            let mut symbol_program = base_symbol_program.clone();
-            symbol_program.aggregate_state = bind_test_aggregate_state(writers, true);
-            let memory = crate::execution::common::memory::new_unbounded_state_memory();
-            let mut state = source_state(&matcher, &memory);
-            let mut reports = Vec::new();
-            execute_transition_vm_ops(
-                &mut engine,
-                &matcher,
-                &memory,
-                &mut state,
-                &symbol_program,
-                &mut |units| {
-                    reports.push(units);
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-            assert_eq!(reports, expected_reports, "{label}");
-            assert_eq!(state.inner.registers[0], expected_register, "{label}");
-            assert_eq!(
-                last_word(state.nav(&source_layout(&matcher)), 0),
-                41,
-                "{label}"
-            );
-            drop(state);
-        }
+            ) in [
+                ("accumulation", vec![count(None)], false, &[1][..], 1, 7),
+                ("navigation", vec![], true, &[1][..], 0, 41),
+                (
+                    "null then unconditional",
+                    vec![count(Some(0)), count(None)],
+                    true,
+                    &[2, 1][..],
+                    1,
+                    41,
+                ),
+                (
+                    "null then present",
+                    vec![count(Some(0)), count(Some(1))],
+                    true,
+                    &[3, 1][..],
+                    1,
+                    41,
+                ),
+                ("only null", vec![count(Some(0))], true, &[1, 1][..], 0, 41),
+            ] {
+                let symbol_program = harness.program_with(writers, navigation);
+                let memory = new_unbounded_state_memory();
+                let mut state = source_state(matcher, &memory);
+                let reports = run_vm_ops(engine, &memory, &mut state, &symbol_program);
+                assert_eq!(reports.as_slice(), expected_reports, "{label}");
+                assert_eq!(state.inner.registers[0], expected_register, "{label}");
+                assert_eq!(
+                    last_word(state.nav(&source_layout(matcher)), 0),
+                    expected_navigation,
+                    "{label}"
+                );
+                drop(state);
+            }
+        });
     }
 
     #[test]
     fn family_boundaries_stop_later_work_and_keep_operation_errors_primary() {
-        let LongVmHarness {
-            schema,
-            batch,
-            compiled,
-            matcher,
-        } = long_vm_harness(None, false);
-        let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
-        let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let mut symbol_program = matcher.symbol_programs()[symbol.index()]
-            .user()
-            .unwrap()
-            .clone();
-        symbol_program.aggregate_state =
-            bind_test_aggregate_state(vec![count(None)], true);
-        let mut engine_state = AggregateEngineState::default();
-        let mut engine = single_row_engine(&matcher, &input, &mut engine_state);
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
-        let memory = crate::execution::common::memory::new_unbounded_state_memory();
+        let harness = long_vm_harness(None, false);
+        let matcher = &harness.matcher;
+        let symbol_program = harness.program_with(vec![count(None)], true);
+        let memory = new_unbounded_state_memory();
+        harness.with_single_row_engine(|engine| {
+            for (stop_after, expected_navigation) in [(1, 7), (2, 41)] {
+                let mut state = source_state(matcher, &memory);
+                let mut reports = Vec::new();
+                let error = run_vm_ops_with(
+                    engine,
+                    &memory,
+                    &mut state,
+                    &symbol_program,
+                    &mut |units| {
+                        reports.push(units);
+                        if reports.len() == stop_after {
+                            Err(DataFusionError::Execution(
+                                "VM family boundary failure".into(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+                assert!(
+                    error.to_string().contains("VM family boundary failure"),
+                    "{error}"
+                );
+                assert_eq!(reports, vec![1; stop_after]);
+                assert_eq!(state.inner.registers[0], 1);
+                assert_eq!(
+                    last_word(state.nav(&source_layout(matcher)), 0),
+                    expected_navigation
+                );
+                drop(state);
+            }
 
-        for (stop_after, expected_navigation) in [(1, 7), (2, 41)] {
-            let mut state = source_state(&matcher, &memory);
-            let mut reports = Vec::new();
-            let error = execute_transition_vm_ops(
-                &mut engine,
-                &matcher,
-                &memory,
-                &mut state,
+            let mut invalid_navigation = source_state(matcher, &memory);
+            let _shared = invalid_navigation.clone_fork();
+            let (_denied_pool, denied_memory) = bounded_memory(0, "denied navigation");
+            invalid_navigation.navigation = None;
+            let mut arbitration_reports = 0usize;
+            let error = run_vm_ops_with(
+                engine,
+                &denied_memory,
+                &mut invalid_navigation,
                 &symbol_program,
-                &mut |units| {
-                    reports.push(units);
-                    if reports.len() == stop_after {
-                        Err(datafusion::common::DataFusionError::Execution(
-                            "VM family boundary failure".into(),
+                &mut |_| {
+                    arbitration_reports += 1;
+                    if arbitration_reports == 2 {
+                        Err(DataFusionError::Execution(
+                            "same-boundary accounting failure".into(),
                         ))
                     } else {
                         Ok(())
                     }
                 },
             )
-            .unwrap_err();
+            .expect_err("pool denial must fail the navigation store op");
+            assert_eq!(arbitration_reports, 2);
             assert!(
-                error.to_string().contains("VM family boundary failure"),
-                "{error}"
+                !error
+                    .to_string()
+                    .contains("same-boundary accounting failure")
             );
-            assert_eq!(reports, vec![1; stop_after]);
-            assert_eq!(state.inner.registers[0], 1);
-            assert_eq!(
-                last_word(state.nav(&source_layout(&matcher)), 0),
-                expected_navigation
-            );
-            drop(state);
-        }
-
-        let mut invalid_navigation = source_state(&matcher, &memory);
-        let _shared = invalid_navigation.clone_fork();
-        let denied_pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-            Arc::new(datafusion::execution::memory_pool::GreedyMemoryPool::new(0));
-        let denied_memory =
-            datafusion::execution::memory_pool::MemoryConsumer::new("denied navigation")
-                .register(&denied_pool);
-        invalid_navigation.navigation = None;
-        let mut arbitration_reports = 0usize;
-        let error = execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &denied_memory,
-            &mut invalid_navigation,
-            &symbol_program,
-            &mut |_| {
-                arbitration_reports += 1;
-                if arbitration_reports == 2 {
-                    Err(datafusion::common::DataFusionError::Execution(
-                        "same-boundary accounting failure".into(),
-                    ))
-                } else {
-                    Ok(())
-                }
-            },
-        )
-        .expect_err("pool denial must fail the navigation store op");
-        assert_eq!(arbitration_reports, 2);
-        assert!(
-            !error
-                .to_string()
-                .contains("same-boundary accounting failure")
-        );
-        assert!(matches!(
-            error,
-            datafusion::common::DataFusionError::ResourcesExhausted(_)
-        ));
+            assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
+        });
     }
 
     #[test]
@@ -1272,18 +1082,13 @@ mod tests {
     }
 
     fn check_continuous_payload<const NO_NULLS: bool>() {
-        use crate::execution::common::memory::new_unbounded_state_memory;
-        use crate::execution::matching::row_loop::lane_scan::direct_payload::{
-            DirectRow, direct_payload_work, evaluate_direct_payload,
-        };
-        let test_case = fresh_state_predicate_test_helper();
+        let test_case = fresh_state_harness();
         let matcher = &test_case.matcher;
         let variant = matcher.program.base_variant();
         let lane = variant.lane_scan_program().expect("register and LAST lane");
         let symbol = variant.symbol_programs()[1].user().unwrap();
         assert!(direct_payload_work(symbol).is_some());
-        let mut input =
-            BatchCollection::try_new(vec![test_case.batch], test_case.schema).unwrap();
+        let mut input = test_case.input();
         let slots = matcher.bound_input_slots();
         let memory = new_unbounded_state_memory();
         assert!(
@@ -1297,61 +1102,29 @@ mod tests {
             sequence: 1,
             match_number: 1,
         };
+        let eval = |or_passes, regs: &mut [u64], nav: &mut [u64]| {
+            evaluate_direct_payload::<NO_NULLS>(lane, symbol, row, or_passes, regs, nav)
+                .unwrap()
+        };
         let mut regs = [0; 1];
         let mut nav = [0; 2];
-        assert_eq!(
-            evaluate_direct_payload::<NO_NULLS>(
-                lane, symbol, row, false, &mut regs, &mut nav
-            )
-            .unwrap(),
-            Some(true)
-        );
+        assert_eq!(eval(false, &mut regs, &mut nav), Some(true));
         assert_eq!(regs[0], 1);
         // `evaluate_direct_payload` applies state updates into the caller's scratch
         // buffers before checking DEFINE, so a rejected tentative edge still advances
         // scratch and the cursor must discard it rather than mutating the source frame.
         let mut scratch = (regs, nav);
-        assert_eq!(
-            evaluate_direct_payload::<NO_NULLS>(
-                lane,
-                symbol,
-                row,
-                false,
-                &mut scratch.0,
-                &mut scratch.1
-            )
-            .unwrap(),
-            Some(false)
-        );
+        assert_eq!(eval(false, &mut scratch.0, &mut scratch.1), Some(false));
         assert_eq!(scratch.0[0], 2);
-        assert_eq!(
-            evaluate_direct_payload::<NO_NULLS>(
-                lane, symbol, row, true, &mut regs, &mut nav
-            )
-            .unwrap(),
-            Some(true)
-        );
+        assert_eq!(eval(true, &mut regs, &mut nav), Some(true));
         assert_eq!(regs[0], 2);
     }
 
     #[test]
     fn actual_matcher_predicate_observes_fresh_register_and_navigation_updates() {
-        let test_case = fresh_state_predicate_test_helper();
-        let input = BatchCollection::try_new(
-            vec![test_case.batch.clone()],
-            Arc::clone(&test_case.schema),
-        )
-        .unwrap();
-        let provider = MultiBatchBoolColumns::with_offsets(
-            vec![
-                vec![BooleanArray::from(vec![false])],
-                vec![BooleanArray::from(vec![true])],
-            ],
-            vec![],
-            vec![],
-            vec![1],
-            vec![0],
-        );
+        let test_case = fresh_state_harness();
+        let input = test_case.input();
+        let provider = bool_provider(1);
         let mut context = scan_context(&test_case);
         let step = test_case
             .matcher
@@ -1378,27 +1151,19 @@ mod tests {
 
     #[test]
     fn actual_decimal_avg_transition_skips_overflow_behind_runtime_false_guard() {
-        use crate::core::RepetitionQuantifier;
-        use crate::core::vm::{AggregateKind, SlotValueType};
-        use crate::execution::matching::row_loop::direct_predicate::{
-            BoundPredicate, VmError, evaluate_bound_predicate,
-        };
-        use datafusion::arrow::array::Decimal128Array;
         for (coefficient, decimal, overflow) in [
             (9 * 10_i128.pow(33), true, true),
             (-9 * 10_i128.pow(33), true, true),
             (7, true, false),
             (41, false, false),
         ] {
-            let (values, function, slot, source, update_ops, scalar, literal) = if decimal
-            {
+            let (values, slot, source, update_ops, scalar, literal) = if decimal {
                 (
                     Arc::new(
                         Decimal128Array::from(vec![coefficient; 2])
                             .with_precision_and_scale(34, 0)
                             .unwrap(),
                     ) as ArrayRef,
-                    datafusion::functions_aggregate::average::avg_udaf(),
                     SlotInfo::with_kind(
                         0,
                         SlotValueType::Decimal128,
@@ -1424,7 +1189,6 @@ mod tests {
             } else {
                 (
                     Arc::new(Int64Array::from(vec![41; 2])) as ArrayRef,
-                    datafusion::functions_aggregate::count::count_udaf(),
                     SlotInfo::int64(0),
                     AggregateValueSource::Register { slot: 0 },
                     vec![count(None)],
@@ -1458,16 +1222,26 @@ mod tests {
                 &[scalar],
                 vec![],
             );
-            let test_case = managed_register_predicate_test_helper(
-                Pattern::Repetition(
-                    Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
-                    RepetitionQuantifier::OneOrMore,
-                ),
-                values,
-                function,
+            let test_case = build_a_harness(
+                single_id_batch(values),
                 layout.clone(),
-                update_ops,
-                predicate_plan,
+                SymbolASpec {
+                    pattern: Some(Pattern::Repetition(
+                        Box::new(symbol_a()),
+                        RepetitionQuantifier::OneOrMore,
+                    )),
+                    update_ops,
+                    direct_predicate: Some(predicate_plan),
+                    ..Default::default()
+                },
+                |batch, sym| {
+                    let (batch, aggregate, _) = if decimal {
+                        add_nav_register_at(batch, "id", avg_udaf(), Some(sym), 0, 1)
+                    } else {
+                        add_count_register(batch, sym)
+                    };
+                    (batch, vec![aggregate])
+                },
             );
             if decimal {
                 let symbol = test_case.matcher.program.base_variant().symbol_programs()
@@ -1475,8 +1249,7 @@ mod tests {
                 .user()
                 .unwrap();
                 assert!(
-                    super::super::lane_scan::direct_payload::direct_payload_work(symbol)
-                        .is_some(),
+                    direct_payload_work(symbol).is_some(),
                     "demand-driven Decimal AVG can use the direct payload"
                 );
             }
@@ -1488,11 +1261,7 @@ mod tests {
                     DataType::Int64
                 }
             );
-            let input = BatchCollection::try_new(
-                vec![test_case.batch.clone()],
-                Arc::clone(&test_case.schema),
-            )
-            .unwrap();
+            let input = test_case.input();
             if overflow || !decimal {
                 // Retain an earlier AND skip when the dispatcher returns an
                 // error. Both numeric domains now use the same stack.
@@ -1546,16 +1315,7 @@ mod tests {
                 assert_eq!(evaluation.stats.and_short_circuits, 1);
                 assert_eq!(evaluation.stats.or_short_circuits, 0);
             }
-            let provider = MultiBatchBoolColumns::with_offsets(
-                vec![
-                    vec![BooleanArray::from(vec![false; 2])],
-                    vec![BooleanArray::from(vec![true; 2])],
-                ],
-                vec![],
-                vec![],
-                vec![2],
-                vec![0],
-            );
+            let provider = bool_provider(2);
             let mut context = scan_context(&test_case);
             let mut session = scan_session(&test_case, &provider, &input, &mut context);
             session.range.read_end_row = 2;
@@ -1574,35 +1334,27 @@ mod tests {
 
     #[test]
     fn navigation_pass_cancellation_discards_successor_and_suppresses_predicate() {
-        let predicate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let predicate: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(
-            CountingBoolExpr::returning(Arc::clone(&predicate_calls), true),
-        );
+        let predicate_calls = Arc::new(AtomicUsize::new(0));
+        let predicate: Arc<dyn PhysicalExpr> = Arc::new(CountingBoolExpr::returning(
+            Arc::clone(&predicate_calls),
+            true,
+        ));
         let mut test_case = long_vm_harness(Some(predicate), true);
         let abort = Arc::new(AtomicBool::new(false));
         test_case.matcher = test_case.matcher.with_abort_signal(Arc::clone(&abort));
-        let input = BatchCollection::try_new(
-            vec![test_case.batch.clone()],
-            Arc::clone(&test_case.schema),
-        )
-        .unwrap();
-        let provider = MultiBatchBoolColumns::with_offsets(
-            vec![
-                vec![BooleanArray::from(vec![false])],
-                vec![BooleanArray::from(vec![true])],
-            ],
-            vec![],
-            vec![],
-            vec![1],
-            vec![0],
-        );
-        let mut ctx = scan_context(&test_case);
-        ctx.scan_state
-            .governor
-            .bind_cancellation_policy(
-                CancellationPolicy::try_from_configured(1_000_000, 0).unwrap(),
-            )
-            .unwrap();
+        let input = test_case.input();
+        let provider = bool_provider(1);
+        let fresh_ctx = || {
+            let mut ctx = scan_context(&test_case);
+            ctx.scan_state
+                .governor
+                .bind_cancellation_policy(
+                    CancellationPolicy::try_from_configured(1_000_000, 0).unwrap(),
+                )
+                .unwrap();
+            ctx
+        };
+        let mut ctx = fresh_ctx();
         let mut first = scan_session(&test_case, &provider, &input, &mut ctx);
         first.yield_policy = YieldPolicy::from_test_budget(1);
         let step = test_case.matcher.start_candidate_scan(first).unwrap();
@@ -1610,9 +1362,11 @@ mod tests {
         assert!(ctx.scan_state.resume.is_transitions());
         assert_eq!(predicate_calls.load(Ordering::SeqCst), 0);
         let source_words = {
-            let Some(buffers) = &ctx.thread_store.buffers else {
-                panic!("long VM test_case must select the standard tier");
-            };
+            let buffers = ctx
+                .thread_store
+                .buffers
+                .as_ref()
+                .expect("long VM test_case must select the standard tier");
             assert_eq!(buffers.active.len(), 1);
             buffers.active[0].navigation_words().to_vec()
         };
@@ -1638,9 +1392,11 @@ mod tests {
         assert_eq!(predicate_calls.load(Ordering::SeqCst), 0);
         assert!(ctx.scan_state.resume.is_transitions());
         assert_eq!(ctx.thread_store.navigation_frame_count(), 0);
-        let Some(buffers) = &ctx.thread_store.buffers else {
-            panic!("long VM test_case must retain the standard tier");
-        };
+        let buffers = ctx
+            .thread_store
+            .buffers
+            .as_ref()
+            .expect("long VM test_case must retain the standard tier");
         assert_eq!(buffers.active.len(), 1);
         assert_eq!(buffers.active[0].navigation_words(), source_words);
 
@@ -1653,14 +1409,7 @@ mod tests {
 
         // Reuse the immutable program/provider with a genuinely fresh context.
         predicate_calls.store(0, Ordering::SeqCst);
-        let mut baseline_ctx = scan_context(&test_case);
-        baseline_ctx
-            .scan_state
-            .governor
-            .bind_cancellation_policy(
-                CancellationPolicy::try_from_configured(1_000_000, 0).unwrap(),
-            )
-            .unwrap();
+        let mut baseline_ctx = fresh_ctx();
         let baseline_step = test_case
             .matcher
             .start_candidate_scan(scan_session(
@@ -1681,8 +1430,6 @@ mod tests {
 
     #[test]
     fn repeated_first_navigation_stores_preserve_shared_frame_without_cow() {
-        use datafusion::arrow::array::Decimal128Array;
-
         let batch = RecordBatch::try_from_iter([
             (
                 "value",
@@ -1706,33 +1453,12 @@ mod tests {
             ),
         ])
         .unwrap();
-        let schema = batch.schema();
-        let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
-        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
-        let compiled =
-            Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()]).unwrap());
-        let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
         let navigation = NavigationLayout {
             num_nav_slots: 4,
             first_slots: vec![
-                NavSlotInfo {
-                    symbol_idx: Some(0),
-                    nav_slot: 0,
-                    value_idx: 0,
-                    domain: NavigationValueDomain::Primitive,
-                },
-                NavSlotInfo {
-                    symbol_idx: Some(0),
-                    nav_slot: 1,
-                    value_idx: 1,
-                    domain: NavigationValueDomain::Primitive,
-                },
-                NavSlotInfo {
-                    symbol_idx: Some(0),
-                    nav_slot: 2,
-                    value_idx: 0,
-                    domain: NavigationValueDomain::Decimal128,
-                },
+                nav_slot(0, 0, NavigationValueDomain::Primitive),
+                nav_slot(1, 1, NavigationValueDomain::Primitive),
+                nav_slot(2, 0, NavigationValueDomain::Decimal128),
             ],
             ..Default::default()
         };
@@ -1744,133 +1470,46 @@ mod tests {
             )
             .try_build()
             .unwrap();
-        let predicate = Arc::new(datafusion::physical_expr::expressions::Literal::new(
-            ScalarValue::Boolean(Some(true)),
-        )) as Arc<dyn datafusion::physical_expr::PhysicalExpr>;
-        let programs = SymbolProgramTable::try_new(
-            vec![test_user_symbol_program(
-                symbol,
-                SymbolEvalMode::Incremental,
-                Some(predicate),
-                None,
-                vec![],
-                None,
-            )],
-            layout,
-        )
-        .unwrap();
-        let matcher = build_test_matcher(
-            Arc::clone(&schema),
-            pattern,
-            compiled,
-            &MatchRecognizeConfig::default(),
-            move |program| program.symbols.symbol_programs = programs,
-        )
-        .unwrap();
-        let program = matcher.symbol_programs()[symbol.index()].user().unwrap();
+        let harness =
+            build_a_harness(batch, layout, SymbolASpec::default(), no_aggregates);
+        let matcher = &harness.matcher;
+        let program = harness.symbol_program();
+        let input = harness.input();
         let mut engine_state = AggregateEngineState::default();
-        let mut engine = single_row_engine(&matcher, &input, &mut engine_state);
-        let arena = crate::execution::common::memory::new_unbounded_state_memory();
-        let mut parent = ActiveThread {
-            navigation: None,
-            register_spill: None,
-            accumulators: None,
-            inner: ActiveNFAState {
-                state_id: matcher.automaton().nfa().start_state(),
-                path: None,
-                match_start_row: AbsoluteRow::ZERO,
-
-                registers: matcher.runtime_vm_layout().initial_inline_registers(),
-                deferred_history_fingerprint: 0,
-            },
-            position_tracking: None,
-            labeled_position_tracking: None,
-            primitive_values: None,
-            is_consumed: false,
-        };
+        let mut engine = single_row_engine(matcher, &input, &mut engine_state);
+        let arena = new_unbounded_state_memory();
+        let mut parent = fresh_thread(matcher);
 
         engine.update_row(0, 2, 1, &mut |_| Ok(())).unwrap();
-        execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &arena,
-            &mut parent,
-            program,
-            &mut |_| Ok(()),
-        )
-        .unwrap();
+        run_vm_ops(&mut engine, &arena, &mut parent, program);
         let initial_words = parent.navigation_words().as_ptr();
 
         let mut child = parent.clone_fork();
         assert_eq!(child.navigation_words().as_ptr(), initial_words);
 
         engine.update_row(1, 2, 2, &mut |_| Ok(())).unwrap();
-        execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &arena,
-            &mut child,
-            program,
-            &mut |_| Ok(()),
-        )
-        .unwrap();
+        run_vm_ops(&mut engine, &arena, &mut child, program);
 
         assert_eq!(child.navigation_words().as_ptr(), initial_words);
         assert_eq!(parent.navigation_words().as_ptr(), initial_words);
 
         let stored = parent.nav(matcher.program.vm_program().packed_navigation_layout());
         assert_eq!(
-            stored.primitive(
-                crate::execution::matching::row_loop::types::NavigationLookup::First {
-                    nav_slot: 0
-                }
-            ),
-            crate::execution::matching::row_loop::types::NavigationDatum::Value(10)
+            stored.primitive(NavigationLookup::First { nav_slot: 0 }),
+            NavigationDatum::Value(10)
         );
         assert!(stored.is_first_set(1));
         assert_eq!(
-            stored.primitive(
-                crate::execution::matching::row_loop::types::NavigationLookup::First {
-                    nav_slot: 1
-                }
-            ),
-            crate::execution::matching::row_loop::types::NavigationDatum::Null
+            stored.primitive(NavigationLookup::First { nav_slot: 1 }),
+            NavigationDatum::Null
         );
         assert_eq!(
-            stored.decimal128(
-                crate::execution::matching::row_loop::types::NavigationLookup::First {
-                    nav_slot: 2
-                }
-            ),
-            crate::execution::matching::row_loop::types::NavigationDatum::Value((100, 0))
+            stored.decimal128(NavigationLookup::First { nav_slot: 2 }),
+            NavigationDatum::Value((100, 0))
         );
 
-        let mut lazy = ActiveThread {
-            navigation: None,
-            register_spill: None,
-            accumulators: None,
-            inner: ActiveNFAState {
-                state_id: matcher.automaton().nfa().start_state(),
-                path: None,
-                match_start_row: AbsoluteRow::ZERO,
-
-                registers: matcher.runtime_vm_layout().initial_inline_registers(),
-                deferred_history_fingerprint: 0,
-            },
-            position_tracking: None,
-            labeled_position_tracking: None,
-            primitive_values: None,
-            is_consumed: false,
-        };
-        execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &arena,
-            &mut lazy,
-            program,
-            &mut |_| Ok(()),
-        )
-        .unwrap();
+        let mut lazy = fresh_thread(matcher);
+        run_vm_ops(&mut engine, &arena, &mut lazy, program);
         assert!(!lazy.navigation_words().is_empty());
 
         drop(parent);
@@ -1879,35 +1518,13 @@ mod tests {
 
     #[test]
     fn navigation_only_transition_preserves_shared_register_spill_without_cow() {
-        use crate::core::vm::MAX_INLINE_REGISTERS;
-        use crate::execution::matching::row_loop::types::{
-            AccountedCowSlice, SharedRegisterFrame,
-        };
-        use datafusion::common::DataFusionError;
-        use datafusion::execution::memory_pool::{
-            GreedyMemoryPool, MemoryConsumer, MemoryPool,
-        };
-
-        let LongVmHarness {
-            schema,
-            batch,
-            compiled,
-            matcher,
-        } = long_vm_harness(None, false);
-        let input = BatchCollection::try_new(vec![batch], schema).unwrap();
-        let symbol = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let base_symbol_program =
-            matcher.symbol_programs()[symbol.index()].user().unwrap();
-        let mut nav_only_program = base_symbol_program.clone();
-        nav_only_program.aggregate_state = bind_test_aggregate_state(vec![], true);
+        let harness = long_vm_harness(None, false);
+        let matcher = &harness.matcher;
+        let nav_only_program = harness.program_with(vec![], true);
         assert!(nav_only_program.accumulation_program().ops().is_empty());
         assert!(!nav_only_program.navigation_program().ops().is_empty());
 
-        let mut engine_state = AggregateEngineState::default();
-        let mut engine = single_row_engine(&matcher, &input, &mut engine_state);
-        engine.update_row(0, 1, 0, &mut |_| Ok(())).unwrap();
-
-        let nav_layout = source_layout(&matcher);
+        let nav_layout = source_layout(matcher);
         let nav_bytes = nav_layout.frame_words() * size_of::<u64>();
         let spill_words = MAX_INLINE_REGISTERS + 4;
         let spill_bytes = spill_words * size_of::<u64>();
@@ -1915,104 +1532,67 @@ mod tests {
 
         // Capacity fits the spilled register frame plus two navigation frames
         // (original and fork), leaving no headroom to detach `register_spill`.
-        let pool: Arc<dyn MemoryPool> =
-            Arc::new(GreedyMemoryPool::new(spill_bytes + 2 * nav_bytes));
-        let memory =
-            MemoryConsumer::new("navigation-only spilled registers").register(&pool);
+        let (pool, memory) = bounded_memory(
+            spill_bytes + 2 * nav_bytes,
+            "navigation-only spilled registers",
+        );
 
         let initial_registers: Vec<u64> = (1..=spill_words as u64).collect();
         let spill = SharedRegisterFrame(
             AccountedCowSlice::try_from_slice(&initial_registers, &memory).unwrap(),
         );
         let mut original =
-            source_state(&matcher, &memory).with_register_spill(Some(spill));
+            source_state(matcher, &memory).with_register_spill(Some(spill));
         assert_eq!(pool.reserved(), spill_bytes + nav_bytes);
+
+        let same_regs = |a: &ActiveThread, b: &ActiveThread| {
+            std::ptr::eq(a.registers().as_ptr(), b.registers().as_ptr())
+        };
+        let same_nav = |a: &ActiveThread, b: &ActiveThread| {
+            std::ptr::eq(a.navigation_words().as_ptr(), b.navigation_words().as_ptr())
+        };
 
         let mut fork = original.clone_fork();
-        assert!(std::ptr::eq(
-            fork.registers().as_ptr(),
-            original.registers().as_ptr()
-        ));
-        assert!(std::ptr::eq(
-            fork.navigation_words().as_ptr(),
-            original.navigation_words().as_ptr()
-        ));
+        assert!(same_regs(&fork, &original));
+        assert!(same_nav(&fork, &original));
         assert_eq!(pool.reserved(), spill_bytes + nav_bytes);
 
-        // First navigation-only transition detaches only navigation and fills the pool.
-        let mut reports = Vec::new();
-        execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &memory,
-            &mut fork,
-            &nav_only_program,
-            &mut |units| {
-                reports.push(units);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(reports, [1]);
-        assert!(std::ptr::eq(
-            fork.registers().as_ptr(),
-            original.registers().as_ptr()
-        ));
-        assert_eq!(fork.registers(), initial_registers.as_slice());
-        assert!(!std::ptr::eq(
-            fork.navigation_words().as_ptr(),
-            original.navigation_words().as_ptr()
-        ));
-        assert_source_navigation(&original, &matcher);
-        assert_eq!(last_word(fork.nav(&nav_layout), 0), 41);
-        assert_eq!(pool.reserved(), spill_bytes + 2 * nav_bytes);
+        harness.with_single_row_engine(|engine| {
+            // First navigation-only transition detaches only navigation and fills the pool.
+            let reports = run_vm_ops(engine, &memory, &mut fork, &nav_only_program);
+            assert_eq!(reports, [1]);
+            assert!(same_regs(&fork, &original));
+            assert_eq!(fork.registers(), initial_registers.as_slice());
+            assert!(!same_nav(&fork, &original));
+            assert_source_navigation(&original, matcher);
+            assert_eq!(last_word(fork.nav(&nav_layout), 0), 41);
+            assert_eq!(pool.reserved(), spill_bytes + 2 * nav_bytes);
 
-        // With the pool completely full and `register_spill` still shared, another
-        // navigation-only transition succeeds and charges zero extra memory.
-        reports.clear();
-        execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &memory,
-            &mut fork,
-            &nav_only_program,
-            &mut |units| {
-                reports.push(units);
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(reports, [1]);
-        assert!(std::ptr::eq(
-            fork.registers().as_ptr(),
-            original.registers().as_ptr()
-        ));
-        assert_eq!(last_word(fork.nav(&nav_layout), 0), 41);
-        assert_eq!(pool.reserved(), spill_bytes + 2 * nav_bytes);
+            // With the pool completely full and `register_spill` still shared, another
+            // navigation-only transition succeeds and charges zero extra memory.
+            let reports = run_vm_ops(engine, &memory, &mut fork, &nav_only_program);
+            assert_eq!(reports, [1]);
+            assert!(same_regs(&fork, &original));
+            assert_eq!(last_word(fork.nav(&nav_layout), 0), 41);
+            assert_eq!(pool.reserved(), spill_bytes + 2 * nav_bytes);
 
-        // An accumulation transition on the same full pool must still attempt COW
-        // detachment and surface `ResourcesExhausted` without mutating state.
-        let mut accum_program = base_symbol_program.clone();
-        accum_program.aggregate_state =
-            bind_test_aggregate_state(vec![count(None)], false);
-        let err = execute_transition_vm_ops(
-            &mut engine,
-            &matcher,
-            &memory,
-            &mut fork,
-            &accum_program,
-            &mut |_| Ok(()),
-        )
-        .expect_err("accumulation on a shared spill frame must respect full pool");
-        assert!(
-            matches!(err, DataFusionError::ResourcesExhausted(_)),
-            "{err}"
-        );
-        assert!(std::ptr::eq(
-            fork.registers().as_ptr(),
-            original.registers().as_ptr()
-        ));
-        assert_eq!(pool.reserved(), spill_bytes + 2 * nav_bytes);
+            // An accumulation transition on the same full pool must still attempt COW
+            // detachment and surface `ResourcesExhausted` without mutating state.
+            let accum_program = harness.program_with(vec![count(None)], false);
+            let err =
+                run_vm_ops_with(engine, &memory, &mut fork, &accum_program, &mut |_| {
+                    Ok(())
+                })
+                .expect_err(
+                    "accumulation on a shared spill frame must respect full pool",
+                );
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "{err}"
+            );
+            assert!(same_regs(&fork, &original));
+            assert_eq!(pool.reserved(), spill_bytes + 2 * nav_bytes);
+        });
 
         drop(fork);
         assert_eq!(pool.reserved(), spill_bytes + nav_bytes);
