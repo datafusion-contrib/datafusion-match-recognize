@@ -42,11 +42,11 @@ use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use fixed_keys::extract_single;
 use fixed_keys::{
     FixedColSpec, MAX_FIXED_MULTI_COLS, MultiPackMode, PreparedFixedCol,
-    SingleColumnKind, build_packed_nullable_spec, build_packed_u64_spec,
-    build_word_enc_specs, cap_bytes, checked_scratch_bytes, extract_packed,
-    extract_packed_u64, extract_packed_u128_non_null, extract_packed_u128_nullable,
-    extract_per_word_u64, i128_to_sortable_u128, order_column, prepared_null_mask,
-    select_multi_pack_mode, sort_scratch, sort_single_scratch, try_sort_scratch,
+    SingleColumnKind, build_packed_nullable_spec, build_packed_u64_spec, cap_bytes,
+    checked_scratch_bytes, extract_packed, extract_packed_u64,
+    extract_packed_u128_non_null, i128_to_sortable_u128, order_column,
+    prepared_null_mask, select_multi_pack_mode, sort_scratch, sort_single_scratch,
+    try_sort_scratch,
 };
 use row_format::{estimated_row_encoded_bytes, sort_bytes, sort_with_row_converter};
 
@@ -391,21 +391,13 @@ impl PartitionSorter {
                 "HashGroupedOrder prepared column handle accounting overflow".to_string(),
             )
         })?;
-        if let Some(memory) = memory
+        // Refund admission on allocation/downcast failure or cancellation at a yield.
+        let mut refund = memory.map(crate::gather::ScratchReservation::new);
+        if let Some(refund) = &mut refund
             && growth > 0
         {
-            memory.try_grow(growth)?;
+            refund.try_grow(growth)?;
         }
-        // Refund admission on allocation/downcast failure or cancellation at a yield.
-        struct RefundOnDrop<'a>(Option<&'a MemoryReservation>, usize);
-        impl Drop for RefundOnDrop<'_> {
-            fn drop(&mut self) {
-                if let Some(memory) = self.0 {
-                    memory.shrink(self.1);
-                }
-            }
-        }
-        let mut refund = RefundOnDrop(memory, growth);
         let mut prepared = std::mem::take(&mut self.prepared_cols);
         prepared
             .try_reserve_exact(planned_cols.len())
@@ -427,7 +419,9 @@ impl PartitionSorter {
             );
         }
         self.prepared_cols = prepared;
-        refund.0 = None;
+        if let Some(refund) = &mut refund {
+            refund.disarm();
+        }
         Ok(())
     }
 
@@ -475,10 +469,10 @@ impl PartitionSorter {
                     MultiPackMode::PackedU128 => {
                         self.scratch.reserve_vec(rows, memory, SortScratch::U128)
                     }
-                    MultiPackMode::PerWordU192 | MultiPackMode::PackedU192 => {
+                    MultiPackMode::PackedU192 => {
                         self.scratch.reserve_vec(rows, memory, SortScratch::U192)
                     }
-                    MultiPackMode::PerWordU256 | MultiPackMode::PackedU256 => {
+                    MultiPackMode::PackedU256 => {
                         self.scratch.reserve_vec(rows, memory, SortScratch::U256)
                     }
                     MultiPackMode::PackedU320 => {
@@ -563,25 +557,16 @@ impl PartitionSorter {
                 }
             }
             SortStrategy::FixedMultiColumn { cols } => {
-                let mut total_bits = 0u32;
-                for (i, spec) in cols.iter().enumerate() {
-                    let col_nullable = (order_col_null_mask & (1u8 << i)) != 0;
-                    total_bits += spec.width + u32::from(col_nullable);
-                }
-                if total_bits <= 64 {
-                    Some(PreKeyWidth::U64)
-                } else if total_bits <= 128 {
-                    Some(PreKeyWidth::U128)
-                } else if total_bits <= 192 {
-                    Some(PreKeyWidth::U192)
-                } else if total_bits <= 256 {
-                    Some(PreKeyWidth::U256)
-                } else if total_bits <= 320 {
-                    Some(PreKeyWidth::U320)
-                } else if total_bits <= 384 {
-                    Some(PreKeyWidth::U384)
-                } else {
-                    None
+                match select_multi_pack_mode(cols, order_col_null_mask) {
+                    MultiPackMode::PackedU64 => Some(PreKeyWidth::U64),
+                    MultiPackMode::PackedU128 => Some(PreKeyWidth::U128),
+                    MultiPackMode::PackedU192 => Some(PreKeyWidth::U192),
+                    MultiPackMode::PackedU256 => Some(PreKeyWidth::U256),
+                    MultiPackMode::PackedU320 => Some(PreKeyWidth::U320),
+                    MultiPackMode::PackedU384 => Some(PreKeyWidth::U384),
+                    MultiPackMode::PackedU448
+                    | MultiPackMode::PackedU512
+                    | MultiPackMode::FullNullable => None,
                 }
             }
             SortStrategy::None | SortStrategy::RowFormat { .. } => None,
@@ -723,38 +708,13 @@ impl PartitionSorter {
                     extract_packed_u64(prepared, &enc[..n_cols], chunk, out);
                 }))
             }
-            MultiPackMode::PackedU128 => {
+            MultiPackMode::PackedU128 if null_mask == 0 => {
                 let prepared = &self.prepared_cols;
-                if null_mask == 0 {
-                    Ok(sort_scratch(rows, self.scratch.u128_mut(), |chunk, out| {
-                        extract_packed_u128_non_null(prepared, cols, chunk, out);
-                    }))
-                } else {
-                    let enc = build_packed_nullable_spec(cols, null_mask);
-                    Ok(sort_scratch(rows, self.scratch.u128_mut(), |chunk, out| {
-                        extract_packed_u128_nullable(
-                            prepared,
-                            &enc[..n_cols],
-                            chunk,
-                            out,
-                        );
-                    }))
-                }
-            }
-            MultiPackMode::PerWordU192 => {
-                let prepared = &self.prepared_cols;
-                let specs = build_word_enc_specs(cols, null_mask);
-                Ok(sort_scratch(rows, self.scratch.u192_mut(), |chunk, out| {
-                    extract_per_word_u64(prepared, &specs, chunk, out)
+                Ok(sort_scratch(rows, self.scratch.u128_mut(), |chunk, out| {
+                    extract_packed_u128_non_null(prepared, cols, chunk, out);
                 }))
             }
-            MultiPackMode::PerWordU256 => {
-                let prepared = &self.prepared_cols;
-                let specs = build_word_enc_specs(cols, null_mask);
-                Ok(sort_scratch(rows, self.scratch.u256_mut(), |chunk, out| {
-                    extract_per_word_u64(prepared, &specs, chunk, out)
-                }))
-            }
+            MultiPackMode::PackedU128 => sort_packed!(u128_mut),
             MultiPackMode::PackedU192 => sort_packed!(u192_mut),
             MultiPackMode::PackedU256 => sort_packed!(u256_mut),
             MultiPackMode::PackedU320 => sort_packed!(u320_mut),

@@ -19,12 +19,12 @@ use std::time::Instant;
 
 use super::bounded;
 use super::fixed_keys::{
-    BatchFixedCol, FixedValues, MultiPackMode, build_packed_nullable_spec,
-    build_packed_u64_spec, build_word_enc_specs, encode_word, extract_packed,
-    extract_packed_u64, extract_packed_u128_non_null, extract_packed_u128_nullable,
-    extract_per_word_u64, extract_single, f32_to_sortable_u32, f64_to_sortable_u64,
-    i64_to_sortable_u64, i128_to_sortable_u128, load_batch_cols, order_column,
-    packed_field_value, packed_key, prepared_null_mask, select_multi_pack_mode,
+    BatchFixedCol, FixedValues, MultiPackMode, PackedU128Sink,
+    build_packed_nullable_spec, build_packed_u64_spec, encode_word, extract_packed,
+    extract_packed_u64, extract_packed_u128_non_null, extract_single,
+    f32_to_sortable_u32, f64_to_sortable_u64, i64_to_sortable_u64, i128_to_sortable_u128,
+    load_batch_cols, order_column, pack_u128_non_null, packed_key, prepared_null_mask,
+    select_multi_pack_mode,
 };
 use super::{PartitionSorter, RowRef, SingleColumnKind, SortOutcome, SortStrategy};
 use crate::config::CooperativeBudget;
@@ -54,6 +54,13 @@ impl<K> ScatterTarget<'_, K> {
                 *dst += 1;
             }
         }
+    }
+}
+
+impl PackedU128Sink<usize> for ScatterTarget<'_, [u64; 2]> {
+    #[inline(always)]
+    fn drive<F: FnMut(usize) -> [u64; 2]>(&mut self, key: F) {
+        self.scatter(key);
     }
 }
 
@@ -158,11 +165,14 @@ impl PartitionSorter {
         order_col_null_mask: u8,
     ) -> Result<()> {
         if matches!(
-            self.strategy,
-            SortStrategy::SingleColumn {
-                kind: SingleColumnKind::Decimal128,
-                ..
-            }
+            (&self.strategy, order_col_null_mask),
+            (
+                SortStrategy::SingleColumn {
+                    kind: SingleColumnKind::Decimal128,
+                    ..
+                },
+                _,
+            ) | (SortStrategy::FixedMultiColumn { .. }, 1..)
         ) {
             return self.scatter_batch_packed(
                 ord_arrays,
@@ -202,58 +212,8 @@ impl PartitionSorter {
             }
             SortStrategy::FixedMultiColumn { cols } => {
                 let batch_cols = load_batch_cols(cols, ord_arrays)?;
-                let mut total_bits = 0u32;
-                let mut any_col_nulls = false;
-                for (i, spec) in cols.iter().enumerate() {
-                    let col_nullable = (order_col_null_mask & (1u8 << i)) != 0;
-                    any_col_nulls |= col_nullable;
-                    total_bits += spec.width + u32::from(col_nullable);
-                }
-                if total_bits <= 128 && !any_col_nulls {
-                    match cols.len() {
-                        2 => {
-                            let (c0, c1) = (&batch_cols[0], &batch_cols[1]);
-                            let (f0, s0, f1) =
-                                (cols[0].flip, cols[0].u128_shift, cols[1].flip);
-                            target.scatter(|row| {
-                                let raw = (u128::from(c0.sortable_key(row, f0)) << s0)
-                                    | u128::from(c1.sortable_key(row, f1));
-                                [(raw >> 64) as u64, raw as u64]
-                            });
-                        }
-                        3 => {
-                            let (c0, c1, c2) =
-                                (&batch_cols[0], &batch_cols[1], &batch_cols[2]);
-                            let (f0, s0) = (cols[0].flip, cols[0].u128_shift);
-                            let (f1, s1) = (cols[1].flip, cols[1].u128_shift);
-                            let f2 = cols[2].flip;
-                            target.scatter(|row| {
-                                let raw = (u128::from(c0.sortable_key(row, f0)) << s0)
-                                    | (u128::from(c1.sortable_key(row, f1)) << s1)
-                                    | u128::from(c2.sortable_key(row, f2));
-                                [(raw >> 64) as u64, raw as u64]
-                            });
-                        }
-                        _ => target.scatter(|row| {
-                            let mut raw = 0_u128;
-                            for (col, spec) in batch_cols.iter().zip(cols.iter()) {
-                                raw |= u128::from(col.sortable_key(row, spec.flip))
-                                    << spec.u128_shift;
-                            }
-                            [(raw >> 64) as u64, raw as u64]
-                        }),
-                    }
-                } else {
-                    debug_assert!(total_bits <= 128);
-                    let enc = build_packed_nullable_spec(cols, order_col_null_mask);
-                    target.scatter(|row| {
-                        let mut raw = 0_u128;
-                        for (col, spec) in batch_cols.iter().zip(&enc[..cols.len()]) {
-                            raw |= packed_field_value(col, spec, row) << spec.lsb_shift;
-                        }
-                        [(raw >> 64) as u64, raw as u64]
-                    });
-                }
+                debug_assert!(cols.iter().map(|spec| spec.width).sum::<u32>() <= 128);
+                pack_u128_non_null(&batch_cols, cols, &mut target);
                 Ok(())
             }
             _ => internal_err!("scatter_batch_u128 called for unsupported strategy"),
@@ -429,50 +389,17 @@ impl PartitionSorter {
                             );
                         })
                     }
-                    MultiPackMode::PackedU128 => {
-                        if null_mask == 0 {
-                            sort_keyed!(|chunk, out| {
-                                extract_packed_u128_non_null(
-                                    &self.prepared_cols,
-                                    cols,
-                                    chunk,
-                                    out,
-                                );
-                            })
-                        } else {
-                            let enc = build_packed_nullable_spec(cols, null_mask);
-                            sort_keyed!(|chunk, out| {
-                                extract_packed_u128_nullable(
-                                    &self.prepared_cols,
-                                    &enc[..n_cols],
-                                    chunk,
-                                    out,
-                                );
-                            })
-                        }
-                    }
-                    MultiPackMode::PerWordU192 => {
-                        let specs = build_word_enc_specs(cols, null_mask);
+                    MultiPackMode::PackedU128 if null_mask == 0 => {
                         sort_keyed!(|chunk, out| {
-                            extract_per_word_u64::<3>(
+                            extract_packed_u128_non_null(
                                 &self.prepared_cols,
-                                &specs,
+                                cols,
                                 chunk,
                                 out,
-                            )
+                            );
                         })
                     }
-                    MultiPackMode::PerWordU256 => {
-                        let specs = build_word_enc_specs(cols, null_mask);
-                        sort_keyed!(|chunk, out| {
-                            extract_per_word_u64::<4>(
-                                &self.prepared_cols,
-                                &specs,
-                                chunk,
-                                out,
-                            )
-                        })
-                    }
+                    MultiPackMode::PackedU128 => sort_packed!(2),
                     MultiPackMode::PackedU192 => sort_packed!(3),
                     MultiPackMode::PackedU256 => sort_packed!(4),
                     MultiPackMode::PackedU320 => sort_packed!(5),
