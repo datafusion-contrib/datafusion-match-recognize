@@ -51,7 +51,6 @@ const LANE_ADMISSION_DENSE_ROW_WEIGHT_BYTES: usize = 3 * size_of::<usize>();
 mod required;
 use required::RequiredSymbols;
 pub use required::{MAX_REQUIRED_ANCHORS, RequiredAnchor};
-mod retained;
 
 mod reachability;
 use reachability::compute_reachable_symbols;
@@ -552,6 +551,47 @@ impl CompiledAutomaton {
         &self,
     ) -> &Arc<[Option<AutomatonStateId>]> {
         &self.unconditional_first_accepting_state
+    }
+
+    /// Approximate retained bytes for runtime memory-pool accounting.
+    pub(crate) fn approx_memory_bytes(&self) -> usize {
+        // Per-state NFA/closure/bitmap tables plus at most one symbol transition target.
+        const PER_STATE: usize = size_of::<StateDescriptor>()
+            + size_of::<LoopBackEdge>()
+            + size_of::<Option<AutomatonStateId>>()
+            + size_of::<Option<usize>>()
+            + 2 * size_of::<u64>()
+            + 4 * size_of::<usize>();
+        let states = self.nfa.state_count();
+        let dense = states
+            .saturating_mul(self.num_symbols())
+            .saturating_mul(size_of::<usize>());
+        let mut bytes = size_of::<Self>()
+            .saturating_add(states.saturating_mul(PER_STATE))
+            .saturating_add(dense)
+            .saturating_add(size_of_val(self.id_to_symbol.as_slice()));
+        for s in self.nfa.states() {
+            bytes = bytes
+                .saturating_add(size_of_val(s.epsilon_transitions()))
+                .saturating_add(size_of_val(s.unconditional_dispatch()))
+                .saturating_add(size_of_val(s.possessive_transition_controls()));
+        }
+        for name in self.id_to_symbol.iter().flatten() {
+            bytes = bytes.saturating_add(name.len());
+        }
+        if let Some(CompactPathShape::PrefixSuffix(s)) = &self.compact_path_shape {
+            bytes = bytes
+                .saturating_add(size_of_val(s.prefix.as_slice()))
+                .saturating_add(size_of_val(s.suffix.as_slice()));
+        }
+        if let Some(program) = &self.anchor_program {
+            for t in &program.0 {
+                bytes = bytes
+                    .saturating_add(size_of_val(t.states.as_ref()))
+                    .saturating_add(size_of_val(t.dispatch.as_ref()));
+            }
+        }
+        bytes
     }
 }
 

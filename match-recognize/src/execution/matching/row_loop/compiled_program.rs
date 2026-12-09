@@ -841,46 +841,13 @@ impl ExecutablePatternVariant {
                 "runtime variant was shared before retained memory admission"
             )
         })?;
-        let mut bytes = size_of::<Self>();
-        let mut add = |extra: usize| -> Result<()> {
-            bytes = bytes.checked_add(extra).ok_or_else(|| {
-                DataFusionError::ResourcesExhausted(
-                    "MATCH_RECOGNIZE retained executable variant exceeds usize".into(),
-                )
-            })?;
-            Ok(())
-        };
-        add(variant.automaton.retained_size_bytes()?)?;
-        add(variant.start_symbol_plan.retained_size_bytes()?)?;
-        if let Some(symbols) = &variant.final_symbols {
-            add(size_of_val(symbols.as_ref()))?;
-        }
-        add(variant.active_symbol_columns.columns.capacity() * size_of::<SymbolColumn>())?;
-        let symbols = &variant.symbol_execution_plan;
-        add(symbols.physical_symbols.capacity() * size_of::<PhysicalSymbol>())?;
-        add(symbols.eager_incremental_ids.capacity() * size_of::<SymbolId>())?;
-        add(symbols.static_precheck_ids.capacity() * size_of::<SymbolId>())?;
-        add(symbols.static_precheck_columns.capacity() * size_of::<ResolvedBoolColumn>())?;
-        add(size_of_val(symbols.static_precheck_slots.as_ref()))?;
-        let lane = variant.lane_outcome.program();
-        if let Some(lane) = lane {
-            add(lane.capacity.encoded_program_bytes)?;
-        }
-
-        if let PathRepresentation::CompactPrefixSuffix(shape) =
-            &variant.path_representation
-        {
-            add(shape.retained_heap_bytes()?)?;
-        }
-        if let AggregateHistory::Tracked { positions, labeled } =
-            &variant.aggregate_history
-        {
-            add(positions.empty_template_retained_heap_bytes()?)?;
-            if let Some(labeled) = labeled {
-                add(labeled.empty_template_retained_heap_bytes()?)?;
-            }
-        }
-
+        let lane_encoded_bytes = variant
+            .lane_outcome
+            .program()
+            .map_or(0, |lane| lane.capacity.encoded_program_bytes);
+        let bytes = size_of::<Self>()
+            .saturating_add(variant.automaton.approx_memory_bytes())
+            .saturating_add(lane_encoded_bytes);
         reservation.try_resize(bytes)?;
         variant.runtime_memory = Some(Arc::new(reservation));
         Ok(self)

@@ -811,7 +811,7 @@ fn runtime_absence_variant_lease_survives_cache_and_configured_aliases() {
         assert!(pool.reserved() >= scan_bytes + variant_bytes);
         drop(variant);
         drop(matcher);
-        assert!(pool.reserved() > configured.automaton().retained_size_bytes().unwrap());
+        assert!(pool.reserved() > configured.automaton().approx_memory_bytes());
         drop(configured);
         drop(memory);
         assert_eq!(pool.reserved(), scan_bytes + variant_bytes);
