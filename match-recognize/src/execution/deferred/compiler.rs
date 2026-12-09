@@ -20,22 +20,23 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::Session;
+#[cfg(test)]
+use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{DFSchema, DFSchemaRef, Result, internal_err, plan_err};
+use datafusion::common::{DFSchemaRef, Result, internal_err};
 use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{
     Expr, Volatility, physical_planning_context::PhysicalPlanningContext,
 };
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::ScalarFunctionExpr;
-use datafusion::physical_expr::aggregate::{
-    AggregateFunctionExpr, LoweredAggregate, LoweredAggregateBuilder,
-};
+use datafusion::physical_expr::aggregate::{LoweredAggregate, LoweredAggregateBuilder};
 use datafusion::physical_planner::PhysicalPlanner;
 
 use crate::core::{MatchMetadataColumn, NavigationOffset, SymbolId};
 use crate::execution::common::expression::{
-    plan_predicate_expr, validate_predicate_type,
+    normalize_unordered_aggregate_ordering, physical_backed_schema, plan_predicate_expr,
+    validate_predicate_type,
 };
 use crate::planning::{
     DeferredHistorySlotOwner, DeferredOperationSpec, DeferredProgramSpec,
@@ -578,7 +579,8 @@ fn plan_operation(
     )
     .with_name(operation.result_field().name())
     .build()?;
-    lowered.aggregate = normalize_deferred_aggregate_ordering(lowered.aggregate)?;
+    lowered.aggregate =
+        normalize_unordered_aggregate_ordering(lowered.aggregate, "Deferred")?;
     let result_field = lowered.aggregate.field();
     let expected = operation.result_field();
     // Physical inputs may conservatively widen nullability or carry Arrow
@@ -597,22 +599,6 @@ fn plan_operation(
         DeferredAggregateOperation::new(lowered),
         result_field.as_ref().clone(),
     ))
-}
-
-/// Scalar UDFs cache their return field from the DFSchema during lowering.
-/// Preserve qualifiers, but bind against the actual Arrow fields and metadata.
-fn physical_backed_schema(logical: &DFSchema, physical: &Schema) -> Result<DFSchema> {
-    if logical.fields().len() != physical.fields().len() {
-        return internal_err!("Deferred logical and physical schema widths disagree");
-    }
-    DFSchema::new_with_metadata(
-        logical
-            .iter()
-            .zip(physical.fields())
-            .map(|((qualifier, _), field)| (qualifier.cloned(), Arc::clone(field)))
-            .collect(),
-        physical.metadata().clone(),
-    )
 }
 
 fn plan_operations(
@@ -697,35 +683,6 @@ fn plan_predicates(
             });
     }
     Ok(predicates)
-}
-
-/// Normalize an aggregate's ordering requirement for deferred evaluation.
-///
-/// Path deltas arrive chronologically, so reject accumulators that strictly
-/// require presorted input and tell beneficial-ordering accumulators to sort
-/// internally using the separately evaluated sort keys.
-pub(crate) fn normalize_deferred_aggregate_ordering(
-    aggregate: Arc<AggregateFunctionExpr>,
-) -> Result<Arc<AggregateFunctionExpr>> {
-    let sensitivity = aggregate.order_sensitivity();
-    if sensitivity.hard_requires() {
-        return plan_err!(
-            "MATCH_RECOGNIZE Deferred aggregate '{}' cannot apply ORDER BY because its accumulator requires presorted input",
-            aggregate.fun().name()
-        );
-    }
-    if sensitivity.is_beneficial() {
-        return Arc::clone(&aggregate)
-            .with_beneficial_ordering(false)?
-            .map(Arc::new)
-            .ok_or_else(|| {
-                datafusion::common::plan_datafusion_err!(
-                    "MATCH_RECOGNIZE Deferred aggregate '{}' cannot accept unordered input for ORDER BY",
-                    aggregate.fun().name()
-                )
-            });
-    }
-    Ok(aggregate)
 }
 
 impl DeferredEvaluatorFactory {

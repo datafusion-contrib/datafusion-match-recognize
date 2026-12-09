@@ -25,10 +25,10 @@ use serde::{Deserialize, Serialize};
 use super::decode_symbol_id;
 use super::output::WireMatchMetadataColumn;
 use crate::core::NavigationOffset;
+use crate::execution::common::expression::normalize_unordered_aggregate_ordering;
 use crate::execution::deferred::{
     DeferredAggregateOperation, DeferredEvaluatorFactory, DeferredMetadataColumnOwner,
     DeferredSchemaColumnPlan, DeferredSymbolPredicateProgram,
-    normalize_deferred_aggregate_ordering,
 };
 use crate::nfa::CompiledAutomaton;
 use crate::proto::{
@@ -194,11 +194,14 @@ pub(super) fn decode_deferred_factory(
         .operations
         .into_iter()
         .map(|op| {
-            let aggregate = normalize_deferred_aggregate_ordering(tables.aggregate(
-                op.aggregate,
-                &history_schema,
-                "DeferredAggregateOperation.aggregate",
-            )?)?;
+            let aggregate = normalize_unordered_aggregate_ordering(
+                tables.aggregate(
+                    op.aggregate,
+                    &history_schema,
+                    "DeferredAggregateOperation.aggregate",
+                )?,
+                "Deferred",
+            )?;
             let filter = op
                 .filter
                 .map(|id| {
