@@ -488,16 +488,12 @@ impl LogicalSelectedMatchSummary {
 
     /// Return whether this summary can be finalized directly by the matcher
     /// without expanding to DataFusion grouped aggregation.
-    ///
-    /// `allow_input_columns` is `false` when unprepared floating-point
-    /// partition keys prevent direct input column gathering.
     pub fn qualifies_for_direct(
         &self,
         program: &super::LogicalMatchProgram,
         input_spec: &MatchRecognizeOutputSpec,
         private_schema: &DFSchema,
         input_schema: &DFSchema,
-        allow_input_columns: bool,
     ) -> bool {
         let passthrough = input_spec.passthrough_input_indices();
         let arrow_field = self.field.arrow_field();
@@ -517,7 +513,7 @@ impl LogicalSelectedMatchSummary {
                     && arrow_field.is_nullable();
             }
             if let Some(edge) = path.edge {
-                if !allow_input_columns || edge.logical_offset > MAX_DIRECT_EDGE_OFFSET {
+                if edge.logical_offset > MAX_DIRECT_EDGE_OFFSET {
                     return false;
                 }
                 let nav = input_spec.navigation_offsets();
@@ -554,10 +550,9 @@ impl LogicalSelectedMatchSummary {
         let Some(reduction) = self.selected_reduction(private_schema) else {
             return false;
         };
-        if !allow_input_columns
-            || reduction
-                .classifier
-                .is_some_and(|name| !symbol_exists(name))
+        if reduction
+            .classifier
+            .is_some_and(|name| !symbol_exists(name))
         {
             return false;
         }

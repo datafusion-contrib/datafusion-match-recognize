@@ -332,28 +332,6 @@ impl ExecutableMatchProgram {
         Ok(cloned)
     }
 
-    /// Clone this sealed program with one planner-owned input column carried
-    /// through the match output.
-    ///
-    /// Physical halo partitioning uses this to retain its private chunk key
-    /// across the ordinary partitioned matcher. All existing input bindings
-    /// keep their indices because the private column is appended to the input.
-    pub(crate) fn with_appended_passthrough(
-        &self,
-        input_schema: &SchemaRef,
-        input_index: usize,
-    ) -> Result<Self> {
-        let output = self.output_plan().with_appended_passthrough(
-            input_schema.as_ref(),
-            input_index,
-            self.compiled_automaton().as_ref(),
-        )?;
-
-        let mut cloned = self.with_filtered_output(output)?;
-        cloned.input_schema = Arc::clone(input_schema);
-        Ok(cloned)
-    }
-
     /// Clone this sealed program with additional planner-owned input columns
     /// carried through the match output (e.g., hidden `PARTITION BY` keys and
     /// `HALO_CHUNK_ID` for parallel keyed Halo finalization).
