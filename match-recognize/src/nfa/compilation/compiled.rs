@@ -828,7 +828,6 @@ fn seal_draft_graph(
     let reachable_symbols = if num_symbols <= u64::BITS as usize {
         Some(compute_reachable_symbols(
             &nfa,
-            num_symbols,
             closures.unconditional,
             has_row_transition,
         ))

@@ -221,15 +221,6 @@ impl<'a> CompiledStateRef<'a> {
         })
     }
 
-    /// Dense transition rows for compiler-owned graph analysis.
-    #[inline]
-    pub(crate) fn transition_slots(
-        self,
-    ) -> impl ExactSizeIterator<Item = &'a [AutomatonStateId]> + Clone + 'a {
-        (0..self.nfa.symbol_slot_count)
-            .map(move |index| self.nfa.transition_row(self.id, index))
-    }
-
     /// Epsilon transitions in compiler-defined encounter order.
     #[inline]
     pub fn epsilon_transitions(self) -> &'a [EpsilonTransition] {
