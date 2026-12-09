@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
-use datafusion::common::{DataFusionError, Result, plan_datafusion_err};
+use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 use datafusion::physical_expr::aggregate::LoweredAggregate;
 use serde::{Deserialize, Serialize};
 
@@ -162,8 +162,16 @@ pub(super) fn encode_deferred_factory(
 pub(super) fn decode_deferred_factory(
     wire: WireDeferredEvaluatorFactory,
     automaton: &CompiledAutomaton,
+    input_width: usize,
     tables: &DecodeTables<'_>,
 ) -> Result<DeferredEvaluatorFactory> {
+    for &ordinal in &wire.history.input_ordinals {
+        if ordinal >= input_width {
+            return plan_err!(
+                "MATCH_RECOGNIZE proto DeferredSchemaColumnPlan.input_ordinals column index {ordinal} out of bounds for schema width {input_width}"
+            );
+        }
+    }
     let num_symbols = automaton.num_symbols();
     let history_schema = wire.history.schema;
     let metadata: Arc<[(usize, DeferredMetadataColumnOwner)]> = wire

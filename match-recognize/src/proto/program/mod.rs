@@ -339,6 +339,7 @@ pub(super) fn encode_program(
 
 pub(super) fn decode_program(
     wire: WireExecutableMatchProgram,
+    raw_width: usize,
     limits: PatternCompileLimits,
     tables: &DecodeTables<'_>,
 ) -> Result<ExecutableMatchProgram> {
@@ -528,7 +529,9 @@ pub(super) fn decode_program(
     let after_match_skip = decode_after_match_skip(wire.after_match_skip, &automaton)?;
     let deferred_evaluator_factory = wire
         .deferred_evaluator_factory
-        .map(|f| decode_deferred_factory(f, &automaton, tables).map(Arc::new))
+        .map(|f| {
+            decode_deferred_factory(f, &automaton, schema_width, tables).map(Arc::new)
+        })
         .transpose()?;
 
     let mut program = ExecutableMatchProgram::try_new(ExecutableMatchProgramInput {
@@ -554,9 +557,22 @@ pub(super) fn decode_program(
     program.non_overlapping_starts &= program.can_skip_candidate_evaluation;
     program.virtual_input = wire.virtual_input.map(Arc::new);
     program.offset_columns = wire.offset_columns.map(Arc::new);
+    let working_width = program
+        .virtual_input
+        .as_ref()
+        .map_or(raw_width, |v| v.working_schema.fields().len());
     program.classification = wire
         .classification
-        .map(|c| decode_match_aware_classification(c, num_symbols, tables).map(Arc::new))
+        .map(|c| {
+            decode_match_aware_classification(
+                c,
+                num_symbols,
+                raw_width,
+                working_width,
+                tables,
+            )
+            .map(Arc::new)
+        })
         .transpose()?;
     if program.can_skip_candidate_evaluation {
         program.packed_anchors = program

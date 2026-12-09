@@ -19,7 +19,7 @@
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
-use datafusion::common::{Result, plan_datafusion_err};
+use datafusion::common::{Result, plan_datafusion_err, plan_err};
 use datafusion::physical_plan::proto::{ExecutionPlanDecodeCtx, ExecutionPlanEncodeCtx};
 use datafusion_hash_grouped_order::PartitionMaskExtractor;
 use datafusion_hash_grouped_order::proto::{
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::SymbolId;
 use crate::execution::classification::{
     ClassifiedPartitionFilter, ClassifiedPredicate, ColumnPredicate, DemandedPredicate,
-    MatchAwareClassification, Neighbor, OffsetExpression, StaticAtom,
+    MatchAwareClassification, Neighbor, OffsetExpression, PredicateValidity, StaticAtom,
     StaticClassification, StaticFormula, StaticRule,
 };
 use crate::proto::{DecodeTables, EncodeTables, ExprRef, serde_proto};
@@ -117,11 +117,72 @@ fn encode_static_rule(
     })
 }
 
+fn check_column(col: usize, width: usize, field: &str) -> Result<()> {
+    if col >= width {
+        return plan_err!(
+            "MATCH_RECOGNIZE proto {field} column index {col} out of bounds for schema width {width}"
+        );
+    }
+    Ok(())
+}
+
+fn validate_static_rule(rule: &StaticRule, width: usize) -> Result<()> {
+    match rule {
+        StaticRule::Constant(_) => Ok(()),
+        StaticRule::Literal(c, ..) | StaticRule::ColumnFormula(c, _) => {
+            check_column(*c, width, "StaticRule")
+        }
+        StaticRule::NeighborLiteral(n, ..) | StaticRule::IsNull(n, _) => {
+            check_column(n.column, width, "StaticRule.neighbor")
+        }
+        StaticRule::Compare(c, _, n) => {
+            check_column(*c, width, "StaticRule::Compare.left")?;
+            check_column(n.column, width, "StaticRule::Compare.right")
+        }
+        StaticRule::Formula(formula) => {
+            let mut stack = vec![formula];
+            while let Some(node) = stack.pop() {
+                match node {
+                    StaticFormula::Atom(StaticAtom::Constant(_)) => {}
+                    StaticFormula::Atom(StaticAtom::Literal(c, ..)) => {
+                        check_column(*c, width, "StaticFormula")?;
+                    }
+                    StaticFormula::Atom(
+                        StaticAtom::NeighborLiteral(n, ..) | StaticAtom::IsNull(n, _),
+                    ) => check_column(n.column, width, "StaticFormula.neighbor")?,
+                    StaticFormula::Atom(StaticAtom::Compare(c, _, n)) => {
+                        check_column(*c, width, "StaticFormula::Compare.left")?;
+                        check_column(n.column, width, "StaticFormula::Compare.right")?;
+                    }
+                    StaticFormula::And(l, r) | StaticFormula::Or(l, r) => {
+                        stack.extend([r.as_ref(), l.as_ref()]);
+                    }
+                }
+            }
+            Ok(())
+        }
+        StaticRule::Expr(expr) => {
+            if expr.schema().fields().len() != expr.inputs().len() {
+                return plan_err!(
+                    "MATCH_RECOGNIZE proto OffsetExpression schema width {} does not match {} inputs",
+                    expr.schema().fields().len(),
+                    expr.inputs().len()
+                );
+            }
+            for input in expr.inputs() {
+                check_column(input.column, width, "OffsetExpression.inputs")?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn decode_static_rule(
     wire: WireStaticRule,
+    input_width: usize,
     tables: &DecodeTables<'_>,
 ) -> Result<StaticRule> {
-    Ok(match wire {
+    let rule = match wire {
         WireStaticRule::Atom(atom) => match atom {
             StaticAtom::Constant(v) => StaticRule::Constant(v),
             StaticAtom::Literal(c, op, lit) => StaticRule::Literal(c, op, lit),
@@ -149,7 +210,9 @@ fn decode_static_rule(
                 )?,
             )
         }
-    })
+    };
+    validate_static_rule(&rule, input_width)?;
+    Ok(rule)
 }
 
 fn encode_static_classification(
@@ -166,12 +229,15 @@ fn encode_static_classification(
 
 fn decode_static_classification(
     wire: WireStaticClassification,
+    input_width: usize,
     tables: &DecodeTables<'_>,
 ) -> Result<Arc<StaticClassification>> {
     let indexed = wire
         .rules
         .into_iter()
-        .map(|(bit, wire_rule)| Ok((bit, decode_static_rule(wire_rule, tables)?)))
+        .map(|(bit, wire_rule)| {
+            Ok((bit, decode_static_rule(wire_rule, input_width, tables)?))
+        })
         .collect::<Result<Vec<_>>>()?;
     StaticClassification::from_indexed_rules(indexed)
         .map(Arc::new)
@@ -216,29 +282,69 @@ pub(super) fn encode_match_aware_classification(
     })
 }
 
+fn decode_demanded_symbol_id(
+    symbol_index: usize,
+    num_symbols: usize,
+) -> Result<SymbolId> {
+    let limit = num_symbols.min(u64::BITS as usize);
+    SymbolId::try_new(symbol_index, limit).ok_or_else(|| {
+        plan_datafusion_err!(
+            "DemandedPredicate symbol index {symbol_index} out of bounds for {limit} lane symbols"
+        )
+    })
+}
+
+fn validate_classified_predicates(
+    predicates: &[ClassifiedPredicate],
+    lane_column: Option<usize>,
+    raw_width: usize,
+    working_width: usize,
+) -> Result<()> {
+    for p in predicates {
+        if let PredicateValidity::Column(col) = p.validity {
+            check_column(col, raw_width, "ClassifiedPredicate.validity")?;
+        }
+        if !p.passthrough {
+            check_column(p.output, working_width, "ClassifiedPredicate.output")?;
+        }
+    }
+    if let Some(col) = lane_column {
+        check_column(col, working_width, "MatchAwareClassification.lane_column")?;
+    }
+    Ok(())
+}
+
 pub(super) fn decode_match_aware_classification(
     wire: WireMatchAwareClassification,
     num_symbols: usize,
+    raw_width: usize,
+    working_width: usize,
     tables: &DecodeTables<'_>,
 ) -> Result<MatchAwareClassification> {
     let demanded = wire
         .demanded
         .into_iter()
         .map(|d| {
-            let symbol = SymbolId::try_new(d.symbol_index, num_symbols).ok_or_else(|| {
-                plan_datafusion_err!(
-                    "DemandedPredicate symbol index {} out of bounds for {num_symbols} symbols",
-                    d.symbol_index
-                )
-            })?;
+            let symbol = decode_demanded_symbol_id(d.symbol_index, num_symbols)?;
+            check_column(d.output, working_width, "DemandedPredicate.output")?;
             Ok(DemandedPredicate {
-                classifier: decode_static_classification(d.classifier, tables)?,
+                classifier: decode_static_classification(
+                    d.classifier,
+                    raw_width,
+                    tables,
+                )?,
                 symbol,
                 output: d.output,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let classifier = decode_static_classification(wire.classifier, tables)?;
+    let classifier = decode_static_classification(wire.classifier, raw_width, tables)?;
+    validate_classified_predicates(
+        &wire.predicates,
+        wire.lane_column,
+        raw_width,
+        working_width,
+    )?;
     Ok(MatchAwareClassification {
         demanded,
         offsets_only_demanded: wire.offsets_only_demanded,
@@ -268,9 +374,53 @@ pub(crate) fn encode_classified_partition_filter<const ANY: bool>(
     })
 }
 
+fn validate_partition_filter<const ANY: bool>(
+    classifier: &StaticClassification,
+    required: u64,
+    alternatives: u64,
+) -> Result<()> {
+    if classifier
+        .navigation
+        .as_ref()
+        .is_some_and(|nav| nav.previous != 0 || nav.following != 0)
+    {
+        return plan_err!(
+            "MATCH_RECOGNIZE proto ClassifiedPartitionFilter classifier cannot require neighbors"
+        );
+    }
+    let filterable = classifier
+        .source_rules()
+        .iter()
+        .filter(|(_, rule)| {
+            matches!(
+                rule,
+                StaticRule::Literal(..)
+                    | StaticRule::ColumnFormula(..)
+                    | StaticRule::Formula(..)
+            )
+        })
+        .fold(0_u64, |bits, (bit, _)| bits | *bit);
+    if required == 0 || (required & !filterable) != 0 {
+        return plan_err!(
+            "MATCH_RECOGNIZE proto ClassifiedPartitionFilter required mask 0x{required:x} is invalid for filterable bits 0x{filterable:x}"
+        );
+    }
+    let valid_alternatives = if ANY {
+        alternatives != 0 && (alternatives & !required) == 0
+    } else {
+        alternatives == 0
+    };
+    if !valid_alternatives {
+        return plan_err!(
+            "MATCH_RECOGNIZE proto ClassifiedPartitionFilter alternatives mask 0x{alternatives:x} is invalid for ANY={ANY}, required=0x{required:x}"
+        );
+    }
+    Ok(())
+}
+
 fn decode_classified_partition_filter<const ANY: bool>(
     payload: &[u8],
-    _input_schema: &Schema,
+    input_schema: &Schema,
     ctx: &ExecutionPlanDecodeCtx<'_>,
 ) -> Result<Arc<dyn PartitionMaskExtractor>> {
     let (wire, tables) = DecodeTables::decode_bytes::<WireClassifiedPartitionFilter>(
@@ -278,7 +428,12 @@ fn decode_classified_partition_filter<const ANY: bool>(
         ctx,
         "ClassifiedPartitionFilter",
     )?;
-    let classifier = decode_static_classification(wire.classifier, &tables)?;
+    let classifier = decode_static_classification(
+        wire.classifier,
+        input_schema.fields().len(),
+        &tables,
+    )?;
+    validate_partition_filter::<ANY>(&classifier, wire.required, wire.alternatives)?;
     let filter = ClassifiedPartitionFilter::<ANY>::from_proto_parts(
         classifier,
         wire.required,
@@ -308,5 +463,116 @@ impl ExtensionPartitionMaskExtractorFromProto for ClassifiedPartitionFilter<fals
         ctx: &ExecutionPlanDecodeCtx<'_>,
     ) -> Result<Arc<dyn PartitionMaskExtractor>> {
         decode_classified_partition_filter::<false>(payload, input_schema, ctx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::arrow::datatypes::{DataType, Field};
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::Literal;
+
+    #[test]
+    fn rejects_invalid_classification_and_filter_bounds() {
+        let (lit, eq) = (ScalarValue::Int32(Some(1)), Operator::Eq);
+        let nb = |column, shift| Neighbor {
+            column,
+            shift,
+            default: None,
+        };
+        let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)]));
+        let expr = OffsetExpression::try_new(
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+            vec![nb(2, -1)],
+            schema,
+        )
+        .unwrap();
+        for rule in [
+            StaticRule::Literal(2, eq, lit.clone()),
+            StaticRule::NeighborLiteral(nb(2, -1), eq, lit.clone()),
+            StaticRule::ColumnFormula(2, ColumnPredicate::Compare(eq, lit.clone())),
+            StaticRule::Compare(0, eq, nb(2, 0)),
+            StaticRule::Compare(2, eq, nb(0, 0)),
+            StaticRule::IsNull(nb(2, 0), false),
+            StaticRule::Formula(StaticFormula::Atom(StaticAtom::Literal(
+                2,
+                eq,
+                lit.clone(),
+            ))),
+            StaticRule::Expr(expr),
+        ] {
+            assert!(validate_static_rule(&rule, 2).is_err());
+        }
+        assert!(
+            validate_static_rule(&StaticRule::Literal(1, eq, lit.clone()), 2).is_ok()
+        );
+        assert!(decode_demanded_symbol_id(0, 8).is_err());
+        assert!(decode_demanded_symbol_id(64, 100).is_err());
+        assert!(decode_demanded_symbol_id(63, 100).is_ok());
+
+        let p = |passthrough, output, validity| ClassifiedPredicate {
+            passthrough,
+            output,
+            validity,
+            ..Default::default()
+        };
+        assert!(
+            validate_classified_predicates(
+                &[p(false, 0, PredicateValidity::Column(2))],
+                None,
+                2,
+                3
+            )
+            .is_err()
+        );
+        assert!(
+            validate_classified_predicates(
+                &[p(false, 3, PredicateValidity::NonNull)],
+                None,
+                2,
+                3
+            )
+            .is_err()
+        );
+        assert!(validate_classified_predicates(&[], Some(3), 2, 3).is_err());
+        assert!(
+            validate_classified_predicates(
+                &[p(true, 99, PredicateValidity::NonNull)],
+                Some(2),
+                2,
+                3
+            )
+            .is_ok()
+        );
+
+        let local = StaticClassification::from_indexed_rules(vec![
+            (1, StaticRule::Literal(0, eq, lit.clone())),
+            (2, StaticRule::Constant(true)),
+        ])
+        .unwrap();
+        for (req, alt, ok_all, ok_any) in [
+            (1, 0, true, false),
+            (0, 0, false, false),
+            (3, 0, false, false),
+            (1, 1, false, true),
+            (1, 2, false, false),
+        ] {
+            assert_eq!(
+                validate_partition_filter::<false>(&local, req, alt).is_ok(),
+                ok_all
+            );
+            assert_eq!(
+                validate_partition_filter::<true>(&local, req, alt).is_ok(),
+                ok_any
+            );
+        }
+        let shifted = StaticClassification::from_indexed_rules(vec![
+            (1, StaticRule::Literal(0, eq, lit.clone())),
+            (2, StaticRule::NeighborLiteral(nb(0, -1), eq, lit)),
+        ])
+        .unwrap();
+        assert!(validate_partition_filter::<false>(&shifted, 1, 0).is_err());
     }
 }
