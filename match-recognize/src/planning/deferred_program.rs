@@ -541,7 +541,9 @@ fn operation_lookbehind_rows(
     let AggregateUDF(udaf) = &window.fun else {
         return Ok(NavigationOffset::ZERO);
     };
-    if udaf.as_ref() != mr_prev_udaf().as_ref() {
+    if udaf.as_ref() != mr_prev_udaf().as_ref()
+        || crate::planning::semantic_metadata::window_references_semantic_metadata(window)
+    {
         return Ok(NavigationOffset::ZERO);
     }
     let offset = match window.params.args.get(1) {
