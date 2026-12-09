@@ -612,15 +612,7 @@ fn sim_dom_does_not_displace_direct_metadata_near_capacity_limit() -> Result<()>
         &NormalizedPattern::Ast(pat),
         &["A".into(), "B".into(), "C".into()],
     )?;
-    let lag = analyze_replay_lag(
-        &compiled,
-        &SymbolRelationships::default(),
-        0,
-        true,
-        true,
-        true,
-        None,
-    )?;
+    let lag = analyze_replay_lag(&compiled, &SymbolRelationships::default(), 0, true)?;
     assert!(!lag.sim_dom.is_empty());
     assert_eq!(lag.bounded_replay_lag, Some(0));
 
@@ -638,15 +630,8 @@ fn sim_dom_does_not_displace_direct_metadata_near_capacity_limit() -> Result<()>
     assert_eq!(program.bounded_replay_lag, None);
     assert_eq!(program.capacity.encoded_program_bytes, direct_only_bytes);
 
-    let lag_fits = analyze_replay_lag(
-        &compiled,
-        &SymbolRelationships::default(),
-        0,
-        true,
-        true,
-        true,
-        None,
-    )?;
+    let lag_fits =
+        analyze_replay_lag(&compiled, &SymbolRelationships::default(), 0, true)?;
     let expected_with_sim = direct_only_bytes + size_of_val(lag_fits.sim_dom.as_ref());
     program.attach_replay_lag(lag_fits, expected_with_sim);
     assert!(program.supports_direct_loop());

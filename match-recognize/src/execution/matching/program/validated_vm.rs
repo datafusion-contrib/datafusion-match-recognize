@@ -478,7 +478,7 @@ pub(super) fn bind_register_writer(
         input: input.unwrap_or(0),
         force_float: binding.is_some_and(|binding| binding.force_float),
         slot,
-        nullable: writer.null_input().is_some(),
+        nullable: writer.is_nullable(),
         update,
         nonnull_count: count.map(RegisterId::from_validated),
     })

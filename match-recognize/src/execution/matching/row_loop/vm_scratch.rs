@@ -438,20 +438,14 @@ impl BoundStateSource {
                 slot: register(*slot, 2, "Decimal128 register source")?,
             },
             AggregateValueSource::AccumulatorOwned => Self::AccumulatorOwned,
-            AggregateValueSource::Navigation(_) => {
-                let input = source
-                    .navigation_input(register_layout)
-                    .map_err(|message| invalid_source(aggregate_idx, message))?
-                    .ok_or_else(|| {
-                        invalid_source(
-                            aggregate_idx,
-                            format!("unsupported source {source:?}"),
-                        )
-                    })?;
+            AggregateValueSource::Navigation(nav) => {
+                let column_name = nav
+                    .resolve_column_name(register_layout)
+                    .map_err(|message| invalid_source(aggregate_idx, message))?;
                 let layout = register_layout
                     .navigation_layout()
                     .expect("resolved navigation input requires a layout");
-                match input.domain {
+                match nav.domain {
                     NavigationValueDomain::Classifier => require_exact_output_type(
                         source,
                         output_type,
@@ -459,19 +453,19 @@ impl BoundStateSource {
                         aggregate_idx,
                     )?,
                     _ => {
-                        column(input.column_name)?;
+                        column(column_name)?;
                     }
                 }
                 let slot = |index| {
                     NavigationSlotId::try_bind(
                         index,
-                        input.domain.storage_width(),
+                        nav.domain.storage_width(),
                         layout.num_nav_slots,
                         "navigation slot",
                     )
                     .map(|slot| slot.index())
                 };
-                let location = match input.location {
+                let location = match nav.location {
                     NavigationLocation::First(index) => NavigationLookup::First {
                         nav_slot: slot(index)?,
                     },
@@ -485,7 +479,7 @@ impl BoundStateSource {
                         NavigationLookup::PrevBuffer {
                             buffer_idx: PreviousBufferId::try_bind(
                                 index,
-                                input.domain.storage_width(),
+                                nav.domain.storage_width(),
                                 layout.num_prev_buffers,
                                 "PREV buffer",
                             )?
@@ -497,8 +491,8 @@ impl BoundStateSource {
                 };
                 Self::Navigation(BoundNavigation {
                     location,
-                    domain: input.domain,
-                    default_value: input.default_value.cloned(),
+                    domain: nav.domain,
+                    default_value: nav.default_value.clone(),
                 })
             }
         };

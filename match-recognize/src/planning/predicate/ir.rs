@@ -17,47 +17,19 @@
 
 use datafusion::arrow::datatypes::{DataType, TimeUnit};
 #[cfg(feature = "proto")]
-mod serde_time_unit {
-    use datafusion::arrow::datatypes::TimeUnit;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    #[derive(Serialize, Deserialize)]
-    enum WireTimeUnit {
-        Second,
-        Millisecond,
-        Microsecond,
-        Nanosecond,
-    }
-
-    pub(super) fn serialize<S: Serializer>(
-        unit: &TimeUnit,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        match unit {
-            TimeUnit::Second => WireTimeUnit::Second,
-            TimeUnit::Millisecond => WireTimeUnit::Millisecond,
-            TimeUnit::Microsecond => WireTimeUnit::Microsecond,
-            TimeUnit::Nanosecond => WireTimeUnit::Nanosecond,
-        }
-        .serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<TimeUnit, D::Error> {
-        Ok(match WireTimeUnit::deserialize(deserializer)? {
-            WireTimeUnit::Second => TimeUnit::Second,
-            WireTimeUnit::Millisecond => TimeUnit::Millisecond,
-            WireTimeUnit::Microsecond => TimeUnit::Microsecond,
-            WireTimeUnit::Nanosecond => TimeUnit::Nanosecond,
-        })
-    }
+#[allow(dead_code)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "TimeUnit")]
+enum WireTimeUnit {
+    Second,
+    Millisecond,
+    Microsecond,
+    Nanosecond,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 /// Exact source domains; timestamp zones compare stored instants within a unit.
-/// Decimal256 and fixed binary descriptors also serve aggregate storage planning.
 pub enum VmScalarType {
     Bool,
     Int8,
@@ -73,22 +45,17 @@ pub enum VmScalarType {
     Utf8,
     LargeUtf8,
     Utf8View,
-    FixedSizeBinary(u8),
     Date32,
     Date64,
-    Time32(#[cfg_attr(feature = "proto", serde(with = "serde_time_unit"))] TimeUnit),
-    Time64(#[cfg_attr(feature = "proto", serde(with = "serde_time_unit"))] TimeUnit),
-    Duration(#[cfg_attr(feature = "proto", serde(with = "serde_time_unit"))] TimeUnit),
+    Time32(#[cfg_attr(feature = "proto", serde(with = "WireTimeUnit"))] TimeUnit),
+    Time64(#[cfg_attr(feature = "proto", serde(with = "WireTimeUnit"))] TimeUnit),
+    Duration(#[cfg_attr(feature = "proto", serde(with = "WireTimeUnit"))] TimeUnit),
     Timestamp {
-        #[cfg_attr(feature = "proto", serde(with = "serde_time_unit"))]
+        #[cfg_attr(feature = "proto", serde(with = "WireTimeUnit"))]
         unit: TimeUnit,
         timezone_aware: bool,
     },
     Decimal128 {
-        precision: u8,
-        scale: i8,
-    },
-    Decimal256 {
         precision: u8,
         scale: i8,
     },
@@ -113,7 +80,6 @@ impl VmScalarType {
             Self::Utf8 => DataType::Utf8,
             Self::LargeUtf8 => DataType::LargeUtf8,
             Self::Utf8View => DataType::Utf8View,
-            Self::FixedSizeBinary(width) => DataType::FixedSizeBinary(i32::from(width)),
             Self::Date32 => DataType::Date32,
             Self::Date64 => DataType::Date64,
             Self::Time32(unit) => DataType::Time32(unit),
@@ -125,9 +91,6 @@ impl VmScalarType {
             } => DataType::Timestamp(unit, timezone_aware.then(|| "UTC".into())),
             Self::Decimal128 { precision, scale } => {
                 DataType::Decimal128(precision, scale)
-            }
-            Self::Decimal256 { precision, scale } => {
-                DataType::Decimal256(precision, scale)
             }
         }
     }

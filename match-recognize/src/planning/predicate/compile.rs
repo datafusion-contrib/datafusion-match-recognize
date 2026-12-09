@@ -80,14 +80,6 @@ pub fn vm_type_from_data_type(ty: &DataType, nullable: bool) -> Option<VmType> {
                 scale: *s,
             }
         }
-        DataType::Decimal256(p, s) => {
-            validate_decimal_precision_and_scale::<Decimal256Type>(*p, *s).ok()?;
-            V::Decimal256 {
-                precision: *p,
-                scale: *s,
-            }
-        }
-        DataType::FixedSizeBinary(width @ 1..=16) => V::FixedSizeBinary(*width as u8),
         _ => return None,
     };
     Some(VmType { scalar, nullable })
@@ -622,11 +614,6 @@ impl Compiler<'_> {
             Expr::ScalarFunction(_) => return Err(UnsupportedFunctionSignature),
             _ => return Err(EmissionFailure),
         };
-        // This type mapper also serves aggregate storage admission. Predicate
-        // admission is narrower and must not disable retained FIRST storage.
-        if matches!(ty.scalar, T::Decimal256 { .. } | T::FixedSizeBinary(_)) {
-            return Err(UnsupportedSourceDomain);
-        }
         if self.nodes.len() >= self.context.limits.max_ir_nodes {
             return Err(ExpressionTooLarge);
         }

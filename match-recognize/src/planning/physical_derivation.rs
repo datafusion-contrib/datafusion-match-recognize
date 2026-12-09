@@ -1206,7 +1206,7 @@ mod predicate_compilation_tests {
     use crate::planning::predicate::{
         VmCompileContext, VmCompileError, VmManagedPredicateColumn,
         VmPredicateInputColumn, VmPredicateInputRole, VmScalarType, VmType,
-        compile_direct_predicate,
+        compile_direct_predicate, vm_type_from_data_type,
     };
     use datafusion::common::ScalarValue;
     use datafusion::functions::math;
@@ -1322,36 +1322,29 @@ mod predicate_compilation_tests {
 
     #[test]
     fn managed_values_compile_while_raw_navigation_calls_fall_back() {
-        for (scalar, threshold) in [
+        for (threshold, should_compile) in [
             (
-                VmScalarType::Decimal256 {
-                    precision: 50,
-                    scale: 2,
-                },
                 ScalarValue::Decimal256(
                     Some(datafusion::arrow::datatypes::i256::from_i128(0)),
                     50,
                     2,
                 ),
+                false,
             ),
             (
-                VmScalarType::FixedSizeBinary(4),
                 ScalarValue::FixedSizeBinary(4, Some(vec![1, 2, 3, 4])),
+                false,
             ),
-            (VmScalarType::Utf8, ScalarValue::Utf8(Some("anchor".into()))),
-            (
-                VmScalarType::LargeUtf8,
-                ScalarValue::LargeUtf8(Some("anchor".into())),
-            ),
-            (
-                VmScalarType::Utf8View,
-                ScalarValue::Utf8View(Some("anchor".into())),
-            ),
+            (ScalarValue::Utf8(Some("anchor".into())), true),
+            (ScalarValue::LargeUtf8(Some("anchor".into())), true),
+            (ScalarValue::Utf8View(Some("anchor".into())), true),
         ] {
+            let ty = vm_type_from_data_type(&threshold.data_type(), true);
+            assert_eq!(ty.is_some(), should_compile);
             let input_columns = vec![
                 VmPredicateInputColumn::new(
                     "x".to_string(),
-                    Some(VmType::nullable(scalar)),
+                    ty,
                     VmPredicateInputRole::RowValue,
                 ),
                 VmPredicateInputColumn::new(
@@ -1364,21 +1357,14 @@ mod predicate_compilation_tests {
                 vec![VmManagedPredicateColumn::new(
                     0,
                     "managed".to_string(),
-                    Some(scalar),
+                    ty.map(|ty| ty.scalar),
                 )],
                 input_columns,
             );
             let threshold = lit(threshold);
             let result =
                 compile_direct_predicate(&col("managed").eq(threshold.clone()), &context);
-            if matches!(
-                scalar,
-                VmScalarType::Decimal256 { .. } | VmScalarType::FixedSizeBinary(_)
-            ) {
-                assert!(result.is_err());
-            } else {
-                assert!(result.is_ok());
-            }
+            assert_eq!(result.is_ok(), should_compile);
             let direct = direct_prev("x", "__mr_classifier_a").eq(threshold);
             assert!(compile_direct_predicate(&direct, &context).is_err());
         }
