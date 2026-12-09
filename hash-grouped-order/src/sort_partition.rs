@@ -48,7 +48,7 @@ use fixed_keys::{
     prepared_null_mask, select_multi_pack_mode, sort_scratch, sort_single_scratch,
     try_sort_scratch,
 };
-use row_format::{estimated_row_encoded_bytes, sort_bytes, sort_with_row_converter};
+use row_format::{sort_bytes, sort_with_row_converter};
 
 /// Compact 8-byte reference to a row in a retained [`RecordBatch`](datafusion::arrow::record_batch::RecordBatch).
 ///

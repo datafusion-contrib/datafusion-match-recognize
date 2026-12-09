@@ -329,7 +329,8 @@ fn gather_compacts_untouched_dictionaries_even_for_dense_selections() -> Result<
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
     let memory = MemoryConsumer::new("only touched dictionaries").register(&pool);
     let mut scratch = ScratchReservation::new(&memory);
-    let gathered = bounded::gather(&rows, &columns, &mut scratch)?;
+    let gathered = bounded::gather(&rows, &columns)?;
+    scratch.try_grow(gathered.size())?;
     assert_eq!(
         gathered.0[0][0].as_dictionary::<Int32Type>().values().len(),
         1
@@ -427,7 +428,7 @@ async fn dictionary_row_format_charges_expanded_values_after_conversion() -> Res
         bounded::sort(
             &mut rows,
             vec![SortField::new(dict_type.clone())],
-            |chunk, scratch| bounded::gather(chunk, &columns, scratch),
+            |chunk| bounded::gather(chunk, &columns),
             CooperativeBudget::default(),
             &mut Instant::now(),
             &memory,
@@ -460,7 +461,7 @@ async fn dictionary_row_format_charges_expanded_values_after_conversion() -> Res
         bounded::sort(
             &mut rows,
             vec![SortField::new(dict_type)],
-            |chunk, scratch| bounded::gather(chunk, &columns, scratch),
+            |chunk| bounded::gather(chunk, &columns),
             CooperativeBudget::default(),
             &mut Instant::now(),
             &generous_mem,
@@ -1255,7 +1256,7 @@ async fn narrow_dictionary_sort_keys_span_batches() -> Result<()> {
     };
     let mut rows = original;
     let fields = vec![SortField::new(dtype)];
-    let gather = |r: &[_], s: &mut ScratchReservation<'_>| bounded::gather(r, &cols, s);
+    let gather = |r: &[_]| bounded::gather(r, &cols);
     let mut clock = Instant::now();
     bounded::sort(&mut rows, fields, gather, budget, &mut clock, &memory).await?;
     assert_eq!(rows, expected);
