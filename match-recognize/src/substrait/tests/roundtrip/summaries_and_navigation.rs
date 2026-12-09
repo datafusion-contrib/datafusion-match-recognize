@@ -1670,3 +1670,56 @@ async fn pre_window_factored_whole_and_partial_predicates_preserve_caller_window
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn normalize_wire_expr_handles_empty_and_mixed_non_nullable_map_literals()
+-> Result<()> {
+    use datafusion::arrow::array::{ListArray, MapArray, StructArray};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::Fields;
+    use datafusion::common::ScalarValue;
+    use datafusion::logical_expr::ExprSchemable;
+
+    let (state, schema) = (test_state(), Arc::new(DFSchema::empty()));
+    let kv = Fields::from(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]);
+    let entries = Arc::new(Field::new_struct("entries", kv.clone(), false));
+    let cols: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec!["a"])),
+        Arc::new(Int64Array::from(vec![1_i64])),
+    ];
+    let maps = MapArray::new(
+        Arc::clone(&entries),
+        OffsetBuffer::new(vec![0_i32, 0, 1].into()),
+        StructArray::new(kv, cols, None),
+        None,
+        false,
+    );
+    let empty_map = ScalarValue::try_from_array(&maps, 0)?;
+    let list_field = Arc::new(Field::new("item", DataType::Map(entries, false), true));
+    let mixed_list = ScalarValue::List(Arc::new(ListArray::new(
+        list_field,
+        OffsetBuffer::new(vec![0_i32, 2].into()),
+        Arc::new(maps),
+        None,
+    )));
+    for scalar in [empty_map, mixed_list] {
+        let expected_type = schema::bare_decoded_type(&scalar.data_type());
+        let expr = lit(scalar);
+        let mut producer = MatchRecognizeSubstraitProducer::new(&state);
+        let encoded = producer.handle_expr(&expr, &schema)?;
+        let extensions = producer.get_extensions();
+        let decoded = MatchRecognizeSubstraitConsumer::new(&extensions, &state)
+            .consume_expression(&encoded, schema.as_ref())
+            .await?;
+        let normalized = consumer::normalize_wire_expr(expr, schema.as_ref())?;
+        assert_eq!(
+            normalized,
+            consumer::normalize_wire_expr(decoded, schema.as_ref())?
+        );
+        assert_eq!(normalized.get_type(schema.as_ref())?, expected_type);
+    }
+    Ok(())
+}
