@@ -1573,6 +1573,44 @@ mod expr_rebasing_tests {
                 datafusion::common::assert_batches_eq!(expected, &compound);
             }
         }
+        // PREV/NEXT(MATCH_SEQUENCE_NUMBER(), 1) must mask internal halo
+        // sentinels (-1 / MAX_VALID_MATCH_SEQUENCE_NUMBER + 1) to SQL NULL.
+        let define_batches = ctx
+            .sql(
+                "SELECT seq FROM prev_t MATCH_RECOGNIZE (ORDER BY seq \
+                 ALL ROWS PER MATCH PATTERN (A) \
+                 DEFINE A AS seq = 2 AND NEXT(MATCH_SEQUENCE_NUMBER(), 1) IS NULL \
+                 AND NEXT(MATCH_SEQUENCE_NUMBER() * 2, 1) IS NULL)",
+            )
+            .await?
+            .collect()
+            .await?;
+        datafusion::common::assert_batches_eq!(
+            ["+-----+", "| seq |", "+-----+", "| 2   |", "+-----+"],
+            &define_batches
+        );
+        for rows in ["ONE ROW PER MATCH", "ALL ROWS PER MATCH"] {
+            let m = ctx
+                .sql(&format!(
+                    "SELECT p, n FROM prev_t MATCH_RECOGNIZE (ORDER BY seq \
+                     MEASURES PREV(MATCH_SEQUENCE_NUMBER(), 1) AS p, \
+                              NEXT(MATCH_SEQUENCE_NUMBER(), 1) AS n \
+                     {rows} PATTERN (A) DEFINE A AS seq = 2)"
+                ))
+                .await?
+                .collect()
+                .await?;
+            datafusion::common::assert_batches_eq!(
+                [
+                    "+---+---+",
+                    "| p | n |",
+                    "+---+---+",
+                    "|   |   |",
+                    "+---+---+"
+                ],
+                &m
+            );
+        }
         Ok(())
     }
 }
