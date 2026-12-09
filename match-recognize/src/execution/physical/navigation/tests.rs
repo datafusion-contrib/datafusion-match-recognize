@@ -2486,7 +2486,7 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
             .is_none()
     );
 
-    // Programmatic uncoerced physical CASE and COALESCE branches must be rejected.
+    // Programmatic uncoerced physical CASE, COALESCE, and binary trees must be rejected.
     let bad_case: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         Arc::new(CaseExpr::try_new(
             None,
@@ -2508,11 +2508,41 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
         Operator::Gt,
         lit_p(ScalarValue::Int64(Some(0))),
     );
-    for expr in [bad_case, bad_coalesce] {
-        assert!(
-            expression_rule(&expr, &shifts, 3, &mut Vec::new(), &schema, true).is_none(),
-            "uncoerced branch must be rejected: {expr}"
-        );
+    let i32_1 = || lit_p(ScalarValue::Int32(Some(1)));
+    let i64_0 = || lit_p(ScalarValue::Int64(Some(0)));
+    let null = || lit_p(ScalarValue::Null);
+    let bad_binaries = [
+        bin_p(i32_1(), Operator::Eq, col_p("x", 1)),
+        bin_p(
+            bin_p(i32_1(), Operator::Plus, col_p("x", 1)),
+            Operator::Gt,
+            i64_0(),
+        ),
+        bin_p(col_p("x", 1), Operator::Eq, null()),
+        bin_p(
+            bin_p(col_p("x", 1), Operator::Gt, i64_0()),
+            Operator::And,
+            null(),
+        ),
+        bin_p(
+            bin_p(
+                lit_p(ScalarValue::Decimal128(Some(100), 10, 2)),
+                Operator::Plus,
+                col_p("x", 1),
+            ),
+            Operator::Gt,
+            lit_p(ScalarValue::Decimal128(Some(0), 23, 2)),
+        ),
+    ];
+    for expr in [bad_case, bad_coalesce].into_iter().chain(bad_binaries) {
+        for allow_fallible in [false, true] {
+            let mut raw = Vec::new();
+            assert!(
+                expression_rule(&expr, &shifts, 3, &mut raw, &schema, allow_fallible)
+                    .is_none(),
+                "uncoerced expr must be rejected (allow_fallible={allow_fallible}): {expr}"
+            );
+        }
     }
     Ok(())
 }
