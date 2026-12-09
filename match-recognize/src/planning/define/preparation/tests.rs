@@ -2057,6 +2057,45 @@ mod input_tests {
         assert!(err.contains("must be Boolean, got Float64"), "{err}");
         Ok(())
     }
+
+    #[test]
+    fn aggregate_preparation_coerces_udf_arguments_before_widening() -> Result<()> {
+        use datafusion::functions::core::{coalesce, greatest, least, nullif, nvl};
+
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("i", DataType::Int32, true),
+            Field::new("f", DataType::Float64, true),
+            Field::new("d", DataType::Decimal128(10, 2), true),
+        ]))?;
+        let dec = DataType::Decimal128(12, 2);
+        let null_i32 =
+            Expr::Cast(Cast::new(Box::new(lit(ScalarValue::Null)), DataType::Int32));
+        let mut cases = vec![
+            (
+                sum(coalesce().call(vec![col("i"), col("f")])),
+                DataType::Float64,
+            ),
+            (avg(coalesce().call(vec![null_i32, col("d")])), dec.clone()),
+        ];
+        for f in [greatest(), least(), nvl(), nullif()] {
+            cases.push((avg(f.call(vec![col("i"), col("d")])), dec.clone()));
+        }
+        for (call, expected) in cases {
+            let mut aggs = [managed_aggregate(0, call, "A")];
+            let orig = aggs[0].func.params.args[0].clone();
+            let mut bindings = ExprBindings::new(&schema, []);
+            prepare_aggregate_args(&mut aggs, &mut bindings, &schema);
+            let projs = bindings.into_named_exprs();
+            assert_eq!(projs.len(), 1, "{orig}");
+            assert_eq!(projs[0].expr, orig);
+            assert_eq!(aggs[0].func.params.args, [col(&projs[0].name)]);
+            assert_eq!(
+                probe_coerced_field(&projs[0].expr, &schema)?.1.data_type(),
+                &expected
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2479,6 +2518,27 @@ mod aggregate_demand_tests {
             let batches = ctx.sql(&sql).await?.collect().await?;
             let count: usize = batches.iter().map(|b| b.num_rows()).sum();
             assert_eq!(count, expected, "{sql}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coerced_udf_avg_preserves_exact_decimal_precision() -> Result<()> {
+        let ctx = crate::new_match_recognize_context(
+            SessionStateBuilder::new().with_default_features(),
+        )?;
+        for rhs in ["CAST(0.20 AS DECIMAL(10, 2))", "0.2"] {
+            let sql = format!(
+                "WITH r(id, d) AS (VALUES (1, CAST(0.10 AS DECIMAL(10, 2))), \
+                 (2, CAST(0.20 AS DECIMAL(10, 2))), (3, CAST(0.30 AS DECIMAL(10, 2)))) \
+                 SELECT id FROM r MATCH_RECOGNIZE (ORDER BY id ALL ROWS PER MATCH \
+                 PATTERN (A+ B) DEFINE B AS AVG(COALESCE(CAST(NULL AS INT), d)) = {rhs})"
+            );
+            let df = ctx.sql(&sql).await?;
+            let plan = df.logical_plan().display_indent().to_string();
+            assert!(!plan.contains("AS Float64"), "{plan}");
+            let rows: usize = df.collect().await?.iter().map(|b| b.num_rows()).sum();
+            assert_eq!(rows, 3, "{sql}");
         }
         Ok(())
     }

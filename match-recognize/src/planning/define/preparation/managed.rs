@@ -32,16 +32,15 @@ use crate::planning::{ManagedAggregate, NamedExpr, extract};
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
 use datafusion::common::config::ConfigOptions;
-use datafusion::common::tree_node::{
-    Transformed, TreeNode, TreeNodeRecursion, TreeNodeRewriter,
-};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{Column, DFSchema, Result};
-use datafusion::logical_expr::expr::{AggregateFunction, BinaryExpr, NullTreatment};
+use datafusion::logical_expr::expr::{
+    AggregateFunction, BinaryExpr, Cast, NullTreatment,
+};
 use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
     DistinctHandling, Expr, Operator, Volatility, WindowFunctionDefinition,
 };
-use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_expr::aggregate::AggregateExprBuilder;
 use datafusion::physical_expr::expressions::{Column as PhysicalColumn, Literal};
 use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
@@ -172,18 +171,29 @@ pub(super) fn prepare_aggregate_args(
             continue;
         }
         if is_sum || is_avg {
-            // Resolve aggregate widening before preparing its input. Any outer
-            // cast preserves the scalar expression's own evaluation width.
-            let Ok(Expr::AggregateFunction(coerced)) =
-                TypeCoercionRewriter::new(base_schema)
-                    .f_up(Expr::AggregateFunction(aggregate.func.clone()))
-                    .map(|rewritten| rewritten.data)
-            else {
+            // Resolve aggregate widening against the argument's post-coercion
+            // type before preparing its input. Any outer cast preserves the
+            // scalar expression's own evaluation width.
+            let Ok((_, arg_field)) = probe_coerced_field(&arg, base_schema) else {
                 continue;
             };
-            arg = coerced.params.args[0].clone();
-            if !is_safe_input_expr(&arg, base_schema) {
+            let Ok(coerced_fields) = fields_with_udf(
+                std::slice::from_ref(&arg_field),
+                aggregate.func.func.as_ref(),
+            ) else {
                 continue;
+            };
+            let [target_field] = coerced_fields.as_slice() else {
+                continue;
+            };
+            if target_field.data_type() != arg_field.data_type() {
+                arg = Expr::Cast(Cast::new(
+                    Box::new(arg),
+                    target_field.data_type().clone(),
+                ));
+                if !is_safe_input_expr(&arg, base_schema) {
+                    continue;
+                }
             }
         }
         if matches!(arg.clone().unalias(), Expr::Column(_)) {
