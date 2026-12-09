@@ -34,7 +34,7 @@ pub(crate) use input_keys::{
     partition_float_key_udf, volatile_key_udf,
 };
 pub(crate) use node_assembly::{
-    MatcherNodeSpec, MatcherOutputMode, NodeOutputSpec, assemble_node_from_logical_parts,
+    MatcherNodeSpec, MatcherOutputMode, assemble_node_from_logical_parts,
 };
 pub(crate) use output_finalization::finalize_output_with_navigation_offsets;
 
@@ -114,8 +114,6 @@ pub struct AssembledNode {
     pub matcher: MatchRecognize,
     /// Lowered `MEASURES` expressions and their output names.
     pub measures_exprs: Vec<NamedExpr>,
-    /// Prepared partition keys used by downstream ONE ROW grouping.
-    pub logical_partition_by: Vec<Expr>,
     /// Whether the pattern has exclusions (for filtering).
     pub has_exclusions: bool,
 }
