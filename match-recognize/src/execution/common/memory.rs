@@ -15,12 +15,12 @@
 
 //! Transactional memory-pool accounting for retained state containers.
 
-use datafusion::common::utils::proxy::VecAllocExt;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, UnboundedMemoryPool,
 };
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -91,6 +91,69 @@ fn next_vec_capacity(
     }
 }
 
+enum SlotContainer<'a, T> {
+    Vec(&'a mut Vec<T>),
+    Deque(&'a mut VecDeque<T>),
+}
+
+fn try_reserve_slots_accounted<T>(
+    mut container: SlotContainer<'_, T>,
+    reservation: &MemoryReservation,
+    additional: usize,
+    label: &str,
+) -> Result<usize> {
+    let (len, old_capacity, power_of_two) = match &container {
+        SlotContainer::Vec(v) => (v.len(), v.capacity(), false),
+        SlotContainer::Deque(d) => (d.len(), d.capacity(), true),
+    };
+    let required_len = len.checked_add(additional).ok_or_else(|| {
+        resource_error(label, "requested length cannot be represented as usize")
+    })?;
+    if required_len <= old_capacity {
+        return Ok(0);
+    }
+
+    let mut target_capacity = next_vec_capacity(old_capacity, required_len, label)?;
+    if power_of_two {
+        target_capacity = target_capacity
+            .checked_next_power_of_two()
+            .ok_or_else(|| resource_error(label, "capacity growth overflow"))?;
+    }
+    let target_bytes = target_capacity.checked_mul(size_of::<T>()).ok_or_else(|| {
+        resource_error(label, "capacity byte size cannot be represented as usize")
+    })?;
+    let previous_bytes = old_capacity.saturating_mul(size_of::<T>());
+    let delta = target_bytes.saturating_sub(previous_bytes);
+
+    reservation
+        .try_grow(delta)
+        .map_err(|error| resource_error(label, error))?;
+
+    let extra = target_capacity.saturating_sub(len);
+    let reserved = match &mut container {
+        SlotContainer::Vec(v) => v.try_reserve_exact(extra),
+        SlotContainer::Deque(d) => d.try_reserve_exact(extra),
+    };
+    if let Err(error) = reserved {
+        reservation.shrink(delta);
+        return Err(resource_error(label, error));
+    }
+
+    let new_capacity = match &container {
+        SlotContainer::Vec(v) => v.capacity(),
+        SlotContainer::Deque(d) => d.capacity(),
+    };
+    let actual_delta = new_capacity
+        .saturating_mul(size_of::<T>())
+        .saturating_sub(previous_bytes);
+    if actual_delta > delta {
+        reservation.grow(actual_delta - delta);
+    } else if delta > actual_delta {
+        reservation.shrink(delta - actual_delta);
+    }
+    Ok(if new_capacity > old_capacity { len } else { 0 })
+}
+
 /// Grow a retained vector in place, charging its capacity to `reservation`.
 ///
 /// Enforces the memory-pool limit before growing the vector. On pool or
@@ -101,42 +164,38 @@ pub(crate) fn try_reserve_accounted<T>(
     additional: usize,
     label: &str,
 ) -> Result<()> {
-    let required_len = values.len().checked_add(additional).ok_or_else(|| {
-        resource_error(label, "requested length cannot be represented as usize")
-    })?;
-    if required_len <= values.capacity() {
-        return Ok(());
-    }
-
-    let target_capacity = next_vec_capacity(values.capacity(), required_len, label)?;
-    let target_bytes = target_capacity.checked_mul(size_of::<T>()).ok_or_else(|| {
-        resource_error(label, "capacity byte size cannot be represented as usize")
-    })?;
-    let previous_bytes = values.allocated_size();
-    let delta = target_bytes.saturating_sub(previous_bytes);
-
-    reservation
-        .try_grow(delta)
-        .map_err(|error| resource_error(label, error))?;
-
-    let reserve_additional = target_capacity.saturating_sub(values.len());
-    if let Err(error) = values.try_reserve_exact(reserve_additional) {
-        reservation.shrink(delta);
-        return Err(resource_error(label, error));
-    }
-
-    let actual_delta = values.allocated_size().saturating_sub(previous_bytes);
-    if actual_delta > delta {
-        reservation.grow(actual_delta - delta);
-    } else if delta > actual_delta {
-        reservation.shrink(delta - actual_delta);
-    }
+    try_reserve_slots_accounted(
+        SlotContainer::Vec(values),
+        reservation,
+        additional,
+        label,
+    )?;
     Ok(())
+}
+
+/// Grow a retained deque in place, charging its capacity to `reservation`.
+///
+/// Enforces the memory-pool limit before growing the deque and returns the
+/// number of existing elements moved if capacity grew. On pool or allocator
+/// failure, the deque and reservation are left unchanged.
+pub(crate) fn try_reserve_deque_accounted<T>(
+    deque: &mut VecDeque<T>,
+    reservation: &MemoryReservation,
+    additional: usize,
+    label: &str,
+) -> Result<usize> {
+    try_reserve_slots_accounted(
+        SlotContainer::Deque(deque),
+        reservation,
+        additional,
+        label,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::common::utils::proxy::VecAllocExt;
     use datafusion::execution::memory_pool::GreedyMemoryPool;
 
     fn reservation(pool: &Arc<dyn MemoryPool>) -> MemoryReservation {
@@ -248,6 +307,75 @@ mod tests {
         assert_eq!(memory.size(), before);
         assert_eq!(pool.reserved(), before);
         drop(memory);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn deque_accounted_growth_tracks_moves_denials_and_allocator_rollback() {
+        let initial_bytes = 4 * size_of::<u64>();
+        let pool: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(2 * initial_bytes - 1));
+        let reservation = reservation(&pool);
+        let mut deque = VecDeque::<u64>::new();
+
+        assert_eq!(
+            try_reserve_deque_accounted(&mut deque, &reservation, 3, "test").unwrap(),
+            0
+        );
+        assert_eq!(deque.capacity(), 4);
+        assert_eq!(reservation.size(), initial_bytes);
+        deque.extend([1, 2, 3, 4]);
+        assert_eq!(deque.pop_front(), Some(1));
+        deque.push_back(5);
+        assert_eq!(
+            try_reserve_deque_accounted(&mut deque, &reservation, 0, "test").unwrap(),
+            0
+        );
+
+        let denied = try_reserve_deque_accounted(&mut deque, &reservation, 1, "test")
+            .expect_err("the pool cannot admit the doubled deque capacity");
+        assert!(matches!(denied, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(deque, VecDeque::from([2, 3, 4, 5]));
+        assert_eq!(deque.capacity(), 4);
+        assert_eq!(reservation.size(), initial_bytes);
+        assert_eq!(pool.reserved(), initial_bytes);
+        drop(deque);
+        drop(reservation);
+        assert_eq!(pool.reserved(), 0);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let reservation = self::reservation(&pool);
+        let mut deque = VecDeque::<u64>::new();
+        try_reserve_deque_accounted(&mut deque, &reservation, 4, "test").unwrap();
+        deque.extend([1, 2, 3, 4]);
+        assert_eq!(deque.pop_front(), Some(1));
+        deque.push_back(5);
+        assert_eq!(
+            try_reserve_deque_accounted(&mut deque, &reservation, 1, "test").unwrap(),
+            4
+        );
+        assert_eq!(deque, VecDeque::from([2, 3, 4, 5]));
+        assert_eq!(deque.capacity(), 8);
+        assert_eq!(reservation.size(), deque.capacity() * size_of::<u64>());
+        assert_eq!(pool.reserved(), reservation.size());
+        drop(deque);
+        drop(reservation);
+        assert_eq!(pool.reserved(), 0);
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+        let reservation = self::reservation(&pool);
+        let mut bytes = VecDeque::<u8>::new();
+        let error = try_reserve_deque_accounted(
+            &mut bytes,
+            &reservation,
+            1usize << (usize::BITS - 1),
+            "test",
+        )
+        .expect_err("an impossible VecDeque capacity must fail");
+        assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
+        assert!(bytes.is_empty());
+        assert_eq!(bytes.capacity(), 0);
+        assert_eq!(reservation.size(), 0);
         assert_eq!(pool.reserved(), 0);
     }
 }
