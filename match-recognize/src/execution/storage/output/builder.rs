@@ -538,9 +538,13 @@ impl OutputBatchBuilder {
         &mut self,
         match_number: i64,
     ) {
+        debug_assert!(!self.needs_compact_classifier());
         *self.rows_without_input.as_mut().expect("no-input output") += 1;
         if let Some(builder) = &mut self.match_num_builder {
             builder.append_value(match_number);
+        }
+        if let Some(builder) = &mut self.seq_builder {
+            builder.append_value(1);
         }
     }
 
@@ -1654,6 +1658,58 @@ mod tests {
         assert_eq!(flush_pool.reserved(), row_ref_bytes);
         drop(flush_builder);
         assert_eq!(flush_pool.reserved(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn no_history_direct_count_row_populates_sequence_number() -> Result<()> {
+        use MatchMetadataColumn::{MatchNumber, MatchSequenceNumber};
+        use datafusion::execution::memory_pool::{
+            GreedyMemoryPool, MemoryConsumer, MemoryPool,
+        };
+
+        let schema = Arc::new(Schema::empty());
+        let batches = BatchCollection::try_new(vec![], Arc::clone(&schema))?;
+        let pattern = NormalizedPattern::Ast(Pattern::Symbol(Symbol::Named("A".into())));
+        let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
+        let spec = MatchRecognizeOutputSpec::new(
+            vec![],
+            vec![MatchNumber, MatchSequenceNumber],
+            vec![],
+        );
+        let resolved = ExecutableOutputPlan::try_direct_counts(
+            &schema,
+            spec,
+            Arc::from([]),
+            vec![],
+            &compiled,
+        )?;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
+        let memory = MemoryConsumer::new("no-history-seq-test").register(&pool);
+        let mut builder = OutputBatchBuilder::try_new_direct_counts(
+            Arc::clone(resolved.stream()),
+            Arc::from([]),
+            compiled,
+            16,
+            memory,
+        )?;
+        assert!(!builder.needs_input_gather() && !builder.needs_compact_classifier());
+
+        for match_num in [3, 7] {
+            builder.reserve_rows(1, "zero-history output")?;
+            builder.begin_reserved_row_without_history(match_num);
+        }
+        assert_eq!(builder.min_buffered_row(), None);
+        let batch = builder
+            .flush_collection(&batches, 0, None, &mut |_| Ok(()))?
+            .expect("flushed batch");
+        assert_eq!((batch.num_rows(), batch.num_columns()), (2, 2));
+        assert_eq!(batch.column(0).as_ref(), &Int64Array::from(vec![3, 7]));
+        assert_eq!(batch.column(1).as_ref(), &Int64Array::from(vec![1, 1]));
+        builder.validate_no_pending_builder_tail()?;
+        assert_eq!(pool.reserved(), 0);
+        drop(builder);
+        assert_eq!(pool.reserved(), 0);
         Ok(())
     }
 }
