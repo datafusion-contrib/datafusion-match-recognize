@@ -467,171 +467,133 @@ fn flatten_projections_allows_unconditional_fallible_and_infallible_casts_or_wra
 #[test]
 fn infallible_physical_expr_rejects_unsafe_comparisons_in_list_and_safe_casts()
 -> Result<()> {
+    use DataType::*;
     use datafusion::arrow::compute::CastOptions;
     use datafusion::physical_plan::empty::EmptyExec;
 
-    let nested_dict = DataType::Dictionary(
-        Box::new(DataType::Int8),
-        Box::new(DataType::Dictionary(
-            Box::new(DataType::Int8),
-            Box::new(DataType::Utf8),
-        )),
-    );
-    let ree_type = DataType::RunEndEncoded(
-        Arc::new(Field::new("run_ends", DataType::Int32, false)),
-        Arc::new(Field::new("values", DataType::Int64, true)),
+    let dict = |v| Dictionary(Box::new(Int8), Box::new(v));
+    let ree = RunEndEncoded(
+        Arc::new(Field::new("run_ends", Int32, false)),
+        Arc::new(Field::new("values", Int64, true)),
     );
     let schema = Arc::new(Schema::new(vec![
-        Field::new("dict_a", nested_dict.clone(), true),
-        Field::new("dict_b", nested_dict, true),
-        Field::new("ree_a", ree_type.clone(), true),
-        Field::new("ree_b", ree_type, true),
-        Field::new("dec", DataType::Decimal128(10, 0), true),
-        Field::new("i64_col", DataType::Int64, false),
-        Field::new("flag", DataType::Boolean, false),
+        Field::new("da", dict(dict(Utf8)), true),
+        Field::new("db", dict(dict(Utf8)), true),
+        Field::new("ra", ree.clone(), true),
+        Field::new("rb", ree, true),
+        Field::new("dec", Decimal128(10, 0), true),
+        Field::new("i64", Int64, false),
+        Field::new("flag", Boolean, false),
     ]));
     let base: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
-    let col_dict_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("dict_a", 0));
-    let col_dict_b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("dict_b", 1));
-    let col_ree_a: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ree_a", 2));
-    let col_ree_b: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ree_b", 3));
-    let col_dec: Arc<dyn PhysicalExpr> = Arc::new(Column::new("dec", 4));
-    let col_i64: Arc<dyn PhysicalExpr> = Arc::new(Column::new("i64_col", 5));
-    let col_flag: Arc<dyn PhysicalExpr> = Arc::new(Column::new("flag", 6));
-
-    let safe_cast_opts = CastOptions {
-        safe: true,
-        ..Default::default()
+    let (da, db) = (col_p("da", 0), col_p("db", 1));
+    let (ra, rb) = (col_p("ra", 2), col_p("rb", 3));
+    let (dec, i64_c, flag) = (col_p("dec", 4), col_p("i64", 5), col_p("flag", 6));
+    let safe_cast = |e: Arc<dyn PhysicalExpr>, ty| -> Arc<dyn PhysicalExpr> {
+        Arc::new(CastExpr::new(
+            e,
+            ty,
+            Some(CastOptions {
+                safe: true,
+                ..Default::default()
+            }),
+        ))
     };
-
-    let nested_dict_eq: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::clone(&col_dict_a),
-        Operator::Eq,
-        Arc::clone(&col_dict_b),
-    ));
-    let nested_dict_lt: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::clone(&col_dict_a),
-        Operator::Lt,
-        Arc::clone(&col_dict_b),
-    ));
-    let nested_dict_in_list: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
-        col_dict_a,
-        vec![col_dict_b],
-        false,
-        &schema,
-    )?);
-    let ree_in_list: Arc<dyn PhysicalExpr> = Arc::new(InListExpr::try_new(
-        col_ree_a,
-        vec![col_ree_b],
-        false,
-        &schema,
-    )?);
-    let safe_decimal_overflow_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
-        Arc::clone(&col_dec),
-        DataType::Decimal128(10, 5),
-        Some(safe_cast_opts.clone()),
-    ));
-    let safe_unsupported_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
-        Arc::clone(&col_flag),
-        DataType::Date32,
-        Some(safe_cast_opts.clone()),
-    ));
-
-    let short_circuited_and: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::new(Column::new("flag", 1)),
+    let and_guard = bin_p(
+        col_p("flag", 1),
         Operator::And,
-        Arc::new(IsNotNullExpr::new(Arc::new(Column::new("c", 0)))),
-    ));
-    let check_not_infallible_and_no_flatten =
-        |label: &str, expr: Arc<dyn PhysicalExpr>| -> Result<()> {
-            assert!(
-                !is_infallible_physical_expr(&expr, &schema),
-                "{label} must not be treated as infallible"
-            );
+        Arc::new(IsNotNullExpr::new(col_p("c", 0))),
+    );
+    let cases: [(&str, Arc<dyn PhysicalExpr>, bool); 11] = [
+        (
+            "nested_dict_eq",
+            bin_p(Arc::clone(&da), Operator::Eq, Arc::clone(&db)),
+            true,
+        ),
+        (
+            "nested_dict_lt",
+            bin_p(Arc::clone(&da), Operator::Lt, Arc::clone(&db)),
+            true,
+        ),
+        (
+            "nested_dict_in",
+            Arc::new(InListExpr::try_new(da, vec![db], false, &schema)?),
+            true,
+        ),
+        (
+            "ree_in",
+            Arc::new(InListExpr::try_new(ra, vec![rb], false, &schema)?),
+            true,
+        ),
+        (
+            "safe_dec_overflow",
+            safe_cast(Arc::clone(&dec), Decimal128(10, 5)),
+            true,
+        ),
+        ("safe_bad_cast", safe_cast(Arc::clone(&flag), Date32), true),
+        (
+            "non_bool_not",
+            Arc::new(NotExpr::new(Arc::clone(&i64_c))),
+            false,
+        ),
+        (
+            "non_bool_and",
+            bin_p(Arc::clone(&i64_c), Operator::And, Arc::clone(&flag)),
+            false,
+        ),
+        (
+            "non_bool_or",
+            bin_p(Arc::clone(&flag), Operator::Or, i64_c),
+            false,
+        ),
+        ("safe_dec_widen", safe_cast(dec, Decimal128(15, 5)), false),
+        ("bool_not", Arc::new(NotExpr::new(Arc::clone(&flag))), false),
+    ];
+    let transcript = cases
+        .into_iter()
+        .map(|(label, expr, check_flatten)| -> Result<String> {
+            let inf = is_infallible_physical_expr(&expr, &schema);
+            if !check_flatten {
+                return Ok(format!("{label}: inf={inf}"));
+            }
             let inner: Arc<dyn ExecutionPlan> = Arc::new(ProjectionExec::try_new(
                 vec![
                     ProjectionExpr::new(expr, "c"),
-                    ProjectionExpr::new(Arc::clone(&col_flag), "flag"),
+                    ProjectionExpr::new(Arc::clone(&flag), "flag"),
                 ],
                 Arc::clone(&base),
             )?);
-            // Must not flatten behind a short-circuiting AND.
-            let short_circuit_outer = ProjectionExec::try_new(
-                vec![ProjectionExpr::new(
-                    Arc::clone(&short_circuited_and),
-                    "guarded",
-                )],
+            let outer_and = ProjectionExec::try_new(
+                vec![ProjectionExpr::new(Arc::clone(&and_guard), "g")],
                 Arc::clone(&inner),
             )?;
-            assert!(
-                Arc::ptr_eq(flatten_projections(&short_circuit_outer).0, &inner),
-                "{label} must not flatten behind short-circuiting AND"
-            );
-            // Must not flatten when dropped by the outer projection.
-            let drop_outer = ProjectionExec::try_new(
-                vec![ProjectionExpr::new(
-                    Arc::new(Column::new("flag", 1)),
-                    "flag",
-                )],
+            let outer_drop = ProjectionExec::try_new(
+                vec![ProjectionExpr::new(col_p("flag", 1), "flag")],
                 Arc::clone(&inner),
             )?;
-            assert!(
-                Arc::ptr_eq(flatten_projections(&drop_outer).0, &inner),
-                "{label} must not flatten when dropped by outer projection"
-            );
-            Ok(())
-        };
-
-    for (label, expr) in [
-        ("nested Dictionary Eq", nested_dict_eq),
-        ("nested Dictionary Lt", nested_dict_lt),
-        ("nested Dictionary InList", nested_dict_in_list),
-        ("RunEndEncoded InList", ree_in_list),
-        (
-            "safe CastExpr decimal scale-increase overflow",
-            safe_decimal_overflow_cast,
-        ),
-        ("safe CastExpr unsupported pair", safe_unsupported_cast),
-    ] {
-        check_not_infallible_and_no_flatten(label, expr)?;
-    }
-
-    // Non-Boolean NotExpr and And/Or operands must not be treated as infallible.
-    let non_bool_not: Arc<dyn PhysicalExpr> =
-        Arc::new(NotExpr::new(Arc::clone(&col_i64)));
-    let non_bool_and: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::clone(&col_i64),
-        Operator::And,
-        Arc::clone(&col_flag),
-    ));
-    let non_bool_or: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::clone(&col_flag),
-        Operator::Or,
-        col_i64,
-    ));
-    for (label, expr) in [
-        ("non-Boolean NotExpr", non_bool_not),
-        ("non-Boolean And", non_bool_and),
-        ("non-Boolean Or", non_bool_or),
-    ] {
-        assert!(
-            !is_infallible_physical_expr(&expr, &schema),
-            "{label} must not be treated as infallible"
-        );
-    }
-
-    // Safe widening decimal cast and Boolean NotExpr remain infallible.
-    let safe_widening_decimal_cast: Arc<dyn PhysicalExpr> = Arc::new(CastExpr::new(
-        col_dec,
-        DataType::Decimal128(15, 5),
-        Some(safe_cast_opts),
-    ));
-    let bool_not: Arc<dyn PhysicalExpr> = Arc::new(NotExpr::new(col_flag));
-    assert!(is_infallible_physical_expr(
-        &safe_widening_decimal_cast,
-        &schema
-    ));
-    assert!(is_infallible_physical_expr(&bool_not, &schema));
+            let flat_and = !Arc::ptr_eq(flatten_projections(&outer_and).0, &inner);
+            let flat_drop = !Arc::ptr_eq(flatten_projections(&outer_drop).0, &inner);
+            Ok(format!(
+                "{label}: inf={inf} flat_and={flat_and} flat_drop={flat_drop}"
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .join("\n");
+    assert_eq!(
+        transcript,
+        "\
+nested_dict_eq: inf=false flat_and=false flat_drop=false
+nested_dict_lt: inf=false flat_and=false flat_drop=false
+nested_dict_in: inf=false flat_and=false flat_drop=false
+ree_in: inf=false flat_and=false flat_drop=false
+safe_dec_overflow: inf=false flat_and=false flat_drop=false
+safe_bad_cast: inf=false flat_and=false flat_drop=false
+non_bool_not: inf=false
+non_bool_and: inf=false
+non_bool_or: inf=false
+safe_dec_widen: inf=true
+bool_not: inf=true"
+    );
     Ok(())
 }
 
@@ -2785,5 +2747,114 @@ async fn coalesce_navigation_absorbs_windows_and_preserves_and_guard_3vl() -> Re
         .map(RecordBatch::num_rows)
         .sum();
     assert!(rows > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_comparison_null_test_validates_arrow_leaf_types() -> Result<()> {
+    use super::binding::bind_strict_comparison_null_test;
+    use DataType::*;
+
+    let d = |v| Dictionary(Box::new(Int8), Box::new(v));
+    let r = |v| {
+        let ends = Arc::new(Field::new("run_ends", Int32, false));
+        RunEndEncoded(ends, Arc::new(Field::new("values", v, true)))
+    };
+    let (sh, ex) = (ShiftMap::new(), HashSet::new());
+    for (lt, rt, ok) in [
+        (d(d(Utf8)), d(d(Utf8)), false),
+        (r(r(Int64)), r(r(Int64)), false),
+        (d(r(Int64)), d(r(Int64)), false),
+        (Int32, Int64, false),
+        (Utf8, Utf8View, false),
+        (Decimal128(10, 2), Decimal128(10, 3), false),
+        (Decimal128(0, 0), Decimal128(0, 0), false),
+        (d(Utf8), Utf8, true),
+    ] {
+        let s = Schema::new(vec![Field::new("a", lt, true), Field::new("b", rt, true)]);
+        let cmp = bin_p(col_p("a", 0), Operator::Eq, col_p("b", 1));
+        for null in [true, false] {
+            let mut raw = Vec::new();
+            let got =
+                bind_strict_comparison_null_test(&cmp, null, &sh, 2, &mut raw, &s, &ex);
+            assert_eq!(got.is_some(), ok, "{s} (null={null})");
+            assert!(ok || raw.is_empty(), "{s}");
+        }
+        if ok {
+            let is_null: Arc<dyn PhysicalExpr> = Arc::new(IsNullExpr::new(cmp));
+            let rule = bind_rule(&is_null, &sh, 2, &mut Vec::new(), &s);
+            assert!(
+                matches!(rule, Some(StaticRule::Formula(_))),
+                "{s}: {rule:?}"
+            );
+        }
+    }
+
+    let bad_s = Schema::new(vec![
+        Field::new("x", Int64, true),
+        Field::new("p", Int32, true),
+    ]);
+    let bad_sh = ShiftMap::from([(1, (Column::new("x", 0), -1, None))]);
+    for e in [
+        Arc::new(IsNullExpr::new(col_p("p", 1))) as Arc<dyn PhysicalExpr>,
+        bin_p(col_p("x", 0), Operator::Eq, col_p("p", 1)),
+    ] {
+        assert!(bind_atom(&e, &bad_sh, 1, &mut Vec::new(), &bad_s, &ex).is_none());
+    }
+
+    #[cfg(feature = "sql")]
+    {
+        use datafusion::arrow::array::{
+            ArrayRef, DictionaryArray, Int8Array, Int32Array, Int64Array, RunArray,
+            StringArray,
+        };
+        use datafusion::arrow::datatypes::{Int8Type, Int32Type};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::SessionStateBuilder;
+
+        let inner_d = DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0)]),
+            Arc::new(StringArray::from(vec!["a"])),
+        )?;
+        let dict_a: ArrayRef = Arc::new(DictionaryArray::<Int8Type>::try_new(
+            Int8Array::from(vec![Some(0), None]),
+            Arc::new(inner_d),
+        )?);
+        let ends = Int32Array::from(vec![1, 2]);
+        let inner_r = RunArray::<Int32Type>::try_new(
+            &ends,
+            &Int64Array::from(vec![Some(10), None]),
+        )?;
+        let ree_a: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(&ends, &inner_r)?);
+        let seq: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("seq", seq, false),
+            ("dict_a", Arc::clone(&dict_a), true),
+            ("dict_b", dict_a, true),
+            ("ree_a", Arc::clone(&ree_a), true),
+            ("ree_b", ree_a, true),
+        ])?;
+        let ctx = crate::new_match_recognize_context(
+            SessionStateBuilder::new().with_default_features(),
+        )?;
+        ctx.register_batch("t", batch)?;
+        for pred in [
+            "(dict_a = dict_b) IS NULL",
+            "(dict_a = dict_b) IS NOT NULL",
+            "(ree_a = ree_b) IS NULL",
+            "(ree_a = ree_b) IS NOT NULL",
+        ] {
+            let sql = format!(
+                "WITH s AS (SELECT seq, {pred} AS f FROM t) SELECT seq FROM s \
+                 MATCH_RECOGNIZE (ORDER BY seq MEASURES FIRST(A.seq) AS seq \
+                 ONE ROW PER MATCH PATTERN (A) DEFINE A AS f)"
+            );
+            let err = ctx.sql(&sql).await?.collect().await.expect_err(pred);
+            assert!(
+                err.to_string().contains("Invalid comparison operation"),
+                "{err}"
+            );
+        }
+    }
     Ok(())
 }

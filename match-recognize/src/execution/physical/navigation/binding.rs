@@ -414,6 +414,12 @@ fn bind_null_atom(
         });
     }
     if let Some(col) = arg.downcast_ref::<Column>() {
+        let source = shifts.get(&col.index()).map_or(col, |(src, ..)| src);
+        if original.fields().get(col.index())?.data_type()
+            != original.fields().get(source.index())?.data_type()
+        {
+            return None;
+        }
         return Some(StaticAtom::IsNull(
             bind_neighbor(col, shifts, width, raw)?,
             null,
@@ -430,11 +436,42 @@ fn bind_null_atom(
     ))
 }
 
+/// Mirror `arrow_ord::cmp::compare_op` (`arrow-ord 60.2.0`): unwrap at most one
+/// `RunEndEncoded` layer and then at most one `Dictionary` layer over a safe
+/// non-nested scalar leaf.
+fn strict_comparison_leaf_type(ty: &DataType) -> Option<&DataType> {
+    if ty.is_nested() {
+        return None;
+    }
+    let ty = match ty {
+        DataType::RunEndEncoded(run_ends, field)
+            if matches!(
+                run_ends.data_type(),
+                DataType::Int16 | DataType::Int32 | DataType::Int64
+            ) =>
+        {
+            field.data_type()
+        }
+        _ => ty,
+    };
+    let leaf = match ty {
+        DataType::Dictionary(key, value) if key.is_integer() => value.as_ref(),
+        _ => ty,
+    };
+    (!leaf.is_nested()
+        && !matches!(
+            leaf,
+            DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _)
+        )
+        && crate::planning::scalar_ordering_type_is_safe(leaf))
+    .then_some(leaf)
+}
+
 /// Strict SQL comparisons over non-nested columns or literals return NULL iff
 /// either operand is NULL. Desugar `IS [NOT] NULL(a op b)` into a Boolean
 /// formula over operand nullability so mixed programs can absorb shifted
 /// nullable comparisons without materializing their window columns.
-fn bind_strict_comparison_null_test(
+pub(super) fn bind_strict_comparison_null_test(
     arg: &Arc<dyn PhysicalExpr>,
     null: bool,
     shifts: &ShiftMap,
@@ -449,7 +486,7 @@ fn bind_strict_comparison_null_test(
     }
     let left_ty = binary.left().data_type(original).ok()?;
     let right_ty = binary.right().data_type(original).ok()?;
-    if left_ty.is_nested() || right_ty.is_nested() {
+    if strict_comparison_leaf_type(&left_ty)? != strict_comparison_leaf_type(&right_ty)? {
         return None;
     }
     let left =
@@ -555,7 +592,9 @@ pub(super) fn bind_atom(
             .map_or(shifted, |(src, ..)| src);
         let ty = original.fields().get(current.index())?.data_type();
         comparison_type(ty)?;
-        if ty != original.fields().get(source.index())?.data_type() {
+        if original.fields().get(shifted.index())?.data_type() != ty
+            || original.fields().get(source.index())?.data_type() != ty
+        {
             return None;
         }
         StaticAtom::Compare(
