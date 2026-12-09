@@ -65,22 +65,8 @@ impl<'a> Value<'a> {
             S::Boolean(Some(v)) => Self::Bool(*v),
             S::Int8(Some(v)) => Self::I64((*v).into()),
             S::Int16(Some(v)) => Self::I64((*v).into()),
-            S::Int32(Some(v))
-            | S::Date32(Some(v))
-            | S::Time32Second(Some(v))
-            | S::Time32Millisecond(Some(v)) => Self::I64((*v).into()),
-            S::Int64(Some(v))
-            | S::Date64(Some(v))
-            | S::Time64Microsecond(Some(v))
-            | S::Time64Nanosecond(Some(v))
-            | S::DurationSecond(Some(v))
-            | S::DurationMillisecond(Some(v))
-            | S::DurationMicrosecond(Some(v))
-            | S::DurationNanosecond(Some(v))
-            | S::TimestampSecond(Some(v), _)
-            | S::TimestampMillisecond(Some(v), _)
-            | S::TimestampMicrosecond(Some(v), _)
-            | S::TimestampNanosecond(Some(v), _) => Self::I64(*v),
+            S::Int32(Some(v)) => Self::I64((*v).into()),
+            S::Int64(Some(v)) => Self::I64(*v),
             S::UInt8(Some(v)) => Self::U64((*v).into()),
             S::UInt16(Some(v)) => Self::U64((*v).into()),
             S::UInt32(Some(v)) => Self::U64((*v).into()),

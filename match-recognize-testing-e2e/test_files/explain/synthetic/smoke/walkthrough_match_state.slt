@@ -90,11 +90,10 @@ logical_plan
 07)------------Values: (Utf8("ok"), Int64(1), Utf8("A"), Int64(18)), (Utf8("ok"), Int64(2), Utf8("B"), Int64(23)), (Utf8("ok"), Int64(3), Utf8("B"), Int64(24)), (Utf8("ok"), Int64(4), Utf8("C"), Int64(25)), (Utf8("low"), Int64(1), Utf8("A"), Int64(0))...
 physical_plan
 01)ProjectionExec: expr=[sensor@0 as sensor, __mr_match_number@1 as match_no, __mr_count_summary_0@2 as first_seq, __mr_count_summary_1@3 as last_seq, __mr_count_summary_2@4 as b_rows]
-02)--SortExec: expr=[sensor@0 ASC NULLS LAST, __mr_match_number@1 ASC NULLS LAST], preserve_partitioning=[false]
-03)----MatchRecognizePatternExec: pattern=[A B++ C], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], input_mode=HashGrouped, defines=[A: Deferred +static_predicate:and(__mr_static_predicate_and_0=events.phase = Utf8("A")), B: Deferred +static_predicate:and(__mr_static_predicate_and_1=events.phase = Utf8("B")), C: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.seq):DirectEdge, __mr_count_summary_1=LAST(C.seq):DirectEdge, __mr_count_summary_2=COUNT(B.*):DirectCount] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64]]}
-04)------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=unordered, input=unsorted
-05)--------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 = A as __mr_static_predicate_and_0, column3@2 = B as __mr_static_predicate_and_1, column3@2 as column3]
-06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+02)--MatchRecognizePatternExec: pattern=[A B++ C], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], input_mode=HashGrouped, defines=[A: Deferred +static_predicate:and(__mr_static_predicate_and_0=events.phase = Utf8("A")), B: Deferred +static_predicate:and(__mr_static_predicate_and_1=events.phase = Utf8("B")), C: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.seq):DirectEdge, __mr_count_summary_1=LAST(C.seq):DirectEdge, __mr_count_summary_2=COUNT(B.*):DirectCount] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64]]}
+03)----HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+04)------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column3@2 = A as __mr_static_predicate_and_0, column3@2 = B as __mr_static_predicate_and_1, column3@2 as column3]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-009
 # QUERY_FROM_CASE: EXS-SMK-WALK-STATE-009
@@ -112,11 +111,10 @@ logical_plan
 07)------------Values: (Utf8("ok"), Int64(1), Utf8("A"), Int64(18)), (Utf8("ok"), Int64(2), Utf8("B"), Int64(23)), (Utf8("ok"), Int64(3), Utf8("B"), Int64(24)), (Utf8("ok"), Int64(4), Utf8("C"), Int64(25)), (Utf8("low"), Int64(1), Utf8("A"), Int64(0))...
 physical_plan
 01)ProjectionExec: expr=[sensor@0 as sensor, __mr_match_number@1 as match_no, __mr_count_summary_0@2 as first_seq, __mr_count_summary_1@3 as last_seq, __mr_count_summary_2@4 as b_rows]
-02)--SortExec: expr=[sensor@0 ASC NULLS LAST, __mr_match_number@1 ASC NULLS LAST], preserve_partitioning=[false]
-03)----MatchRecognizePatternExec: pattern=[A B++ C], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], input_mode=HashGrouped, defines=[A: Deferred +static_predicate:and(__mr_static_predicate_and_0=events.phase = Utf8("A")), B: Hybrid [__mr_static_predicate_and_1@4 AND __mr_managed_agg_0@11 >= 1] +static_predicate:and(__mr_static_predicate_and_1=events.phase = Utf8("B")), C: Static], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=sum(events.temperature)@A:Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(A.seq):DirectEdge, __mr_count_summary_1=LAST(C.seq):DirectEdge, __mr_count_summary_2=COUNT(B.*):DirectCount], register_writers=[A[Add r0 <- value[0], count r1]] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64]]}
-04)------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=unordered, input=unsorted
-05)--------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column4@3 as temperature, column3@2 = A as __mr_static_predicate_and_0, column3@2 = B as __mr_static_predicate_and_1, column3@2 as column3]
-06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+02)--MatchRecognizePatternExec: pattern=[A B++ C], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], input_mode=HashGrouped, defines=[A: Deferred +static_predicate:and(__mr_static_predicate_and_0=events.phase = Utf8("A")), B: Hybrid [__mr_static_predicate_and_1@4 AND __mr_managed_agg_0@11 >= 1] +static_predicate:and(__mr_static_predicate_and_1=events.phase = Utf8("B")), C: Static], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=sum(events.temperature)@A:Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(A.seq):DirectEdge, __mr_count_summary_1=LAST(C.seq):DirectEdge, __mr_count_summary_2=COUNT(B.*):DirectCount], register_writers=[A[Add r0 <- value[0], count r1]] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64]]}
+03)----HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+04)------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column4@3 as temperature, column3@2 = A as __mr_static_predicate_and_0, column3@2 = B as __mr_static_predicate_and_1, column3@2 as column3]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-011
 # QUERY_FROM_CASE: EXS-SMK-WALK-STATE-011
@@ -134,11 +132,10 @@ logical_plan
 07)------------Values: (Utf8("ok"), Int64(1), Utf8("A"), Int64(18)), (Utf8("ok"), Int64(2), Utf8("B"), Int64(23)), (Utf8("ok"), Int64(3), Utf8("B"), Int64(24)), (Utf8("ok"), Int64(4), Utf8("C"), Int64(25)), (Utf8("bad"), Int64(1), Utf8("A"), Int64(18))...
 physical_plan
 01)ProjectionExec: expr=[sensor@0 as sensor, __mr_match_number@1 as match_no, __mr_count_summary_0@2 as first_seq, __mr_count_summary_1@3 as last_seq, __mr_count_summary_2@4 as b_rows]
-02)--SortExec: expr=[sensor@0 ASC NULLS LAST, __mr_match_number@1 ASC NULLS LAST], preserve_partitioning=[false]
-03)----MatchRecognizePatternExec: pattern=[A B++ C], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], input_mode=HashGrouped, defines=[A: Deferred +static_predicate:and(__mr_static_predicate_and_0=events.phase = Utf8("A")), B: Hybrid [__mr_static_predicate_and_1@4 AND (temperature@2 >= 20 AND temperature@2 < 24 OR temperature@2 >= 24 AND __mr_managed_agg_0@11 >= 1)] +static_predicate:and(__mr_static_predicate_and_1=events.phase = Utf8("B")), C: Static], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=sum(events.temperature)@A:Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(A.seq):DirectEdge, __mr_count_summary_1=LAST(C.seq):DirectEdge, __mr_count_summary_2=COUNT(B.*):DirectCount], register_writers=[A[Add r0 <- value[0], count r1]] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64]]}
-04)------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=unordered, input=unsorted
-05)--------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column4@3 as temperature, column3@2 = A as __mr_static_predicate_and_0, column3@2 = B as __mr_static_predicate_and_1, column3@2 as column3]
-06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+02)--MatchRecognizePatternExec: pattern=[A B++ C], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], input_mode=HashGrouped, defines=[A: Deferred +static_predicate:and(__mr_static_predicate_and_0=events.phase = Utf8("A")), B: Hybrid [__mr_static_predicate_and_1@4 AND (temperature@2 >= 20 AND temperature@2 < 24 OR temperature@2 >= 24 AND __mr_managed_agg_0@11 >= 1)] +static_predicate:and(__mr_static_predicate_and_1=events.phase = Utf8("B")), C: Static], static_input=PackedComparisons, aggregates=[__mr_managed_agg_0=sum(events.temperature)@A:Registers[Compact]], selected_summaries=[__mr_count_summary_0=FIRST(A.seq):DirectEdge, __mr_count_summary_1=LAST(C.seq):DirectEdge, __mr_count_summary_2=COUNT(B.*):DirectCount], register_writers=[A[Add r0 <- value[0], count r1]] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64]]}
+03)----HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+04)------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column4@3 as temperature, column3@2 = A as __mr_static_predicate_and_0, column3@2 = B as __mr_static_predicate_and_1, column3@2 as column3]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-014
 # QUERY_FROM_CASE: EXS-SMK-WALK-STATE-014
@@ -196,11 +193,10 @@ logical_plan
 07)------------Values: (Utf8("ok"), Int64(1), Utf8("fund"), Int64(3)), (Utf8("ok"), Int64(2), Utf8("fund"), Int64(3)), (Utf8("ok"), Int64(3), Utf8("spend"), Int64(5)), (Utf8("ok"), Int64(4), Utf8("close"), Int64(0)), (Utf8("over"), Int64(1), Utf8("fund"), Int64(3))...
 physical_plan
 01)ProjectionExec: expr=[sensor@0 as sensor, __mr_match_number@1 as match_no, __mr_count_summary_0@2 as first_seq, __mr_count_summary_1@3 as last_seq, __mr_count_summary_2@4 as b_rows, __mr_count_summary_3@5 as funded, __mr_count_summary_4@6 as spent]
-02)--SortExec: expr=[sensor@0 ASC NULLS LAST, __mr_match_number@1 ASC NULLS LAST], preserve_partitioning=[false]
-03)----MatchRecognizePatternExec: pattern=[A++ B++ C], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], input_mode=HashGrouped, defines=[A: Static, B: Deferred +static_predicate:and(__mr_static_predicate_and_0=events.phase = Utf8("spend")), C: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.seq):DirectEdge, __mr_count_summary_1=LAST(C.seq):DirectEdge, __mr_count_summary_2=COUNT(B.*):DirectCount, __mr_count_summary_3=SUM(A.amount):DirectSliceAgg, __mr_count_summary_4=SUM(B.amount):DirectSliceAgg] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64,__mr_count_summary_3:Int64?,__mr_count_summary_4:Int64?]]}
-04)------HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=unordered, input=unsorted
-05)--------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column4@3 as amount, column3@2 = spend as __mr_static_predicate_and_0, column3@2 as column3]
-06)----------DataSourceExec: partitions=1, partition_sizes=[1]
+02)--MatchRecognizePatternExec: pattern=[A++ B++ C], deferred_evaluator=[stateful], lane_scan=[generic:evaluator], input_mode=HashGrouped, defines=[A: Static, B: Deferred +static_predicate:and(__mr_static_predicate_and_0=events.phase = Utf8("spend")), C: Static], static_input=PackedComparisons, selected_summaries=[__mr_count_summary_0=FIRST(A.seq):DirectEdge, __mr_count_summary_1=LAST(C.seq):DirectEdge, __mr_count_summary_2=COUNT(B.*):DirectCount, __mr_count_summary_3=SUM(A.amount):DirectSliceAgg, __mr_count_summary_4=SUM(B.amount):DirectSliceAgg] output={passthrough_columns=[sensor], metadata=[__mr_match_number], native_one_row=[summaries=[__mr_count_summary_0:Int64?,__mr_count_summary_1:Int64?,__mr_count_summary_2:Int64,__mr_count_summary_3:Int64?,__mr_count_summary_4:Int64?]]}
+03)----HashGroupedOrderExec: partition=[sensor@0], order=[seq@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+04)------ProjectionExec: expr=[column1@0 as sensor, column2@1 as seq, column4@3 as amount, column3@2 = spend as __mr_static_predicate_and_0, column3@2 as column3]
+05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-017
 # QUERY_FROM_CASE: EXS-SMK-WALK-STATE-017

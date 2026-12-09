@@ -604,47 +604,47 @@ fn scalar_function_type(
     }
     if func.func == datafusion::functions::unicode::character_length()
         || func.func == datafusion::functions::string::bit_length()
-    {
-        return character_length_type(&func.args, schema, proven_types);
-    }
-    if func.func == datafusion::functions::string::octet_length() {
-        return octet_length_type(&func.args, schema, proven_types);
-    }
-    if func.func == datafusion::functions::string::ascii()
+        || func.func == datafusion::functions::string::ascii()
         || func.func == datafusion::functions::unicode::strpos()
         || func.func == datafusion::functions::unicode::translate()
+        || func.func == datafusion::functions::string::lower()
+        || func.func == datafusion::functions::string::upper()
+        || func.func == datafusion::functions::unicode::reverse()
+        || func.func == datafusion::functions::unicode::initcap()
     {
         return coerced_udf_type(func, schema, proven_types, |coerced, _| {
             coerced.iter().all(is_plain_string)
         });
     }
-    if func.func == datafusion::functions::string::lower()
-        || func.func == datafusion::functions::string::upper()
-        || func.func == datafusion::functions::unicode::reverse()
-        || func.func == datafusion::functions::unicode::initcap()
-    {
-        return unary_string_type(&func.args, schema, proven_types);
+    if func.func == datafusion::functions::string::octet_length() {
+        return coerced_udf_type(func, schema, proven_types, |coerced, _| {
+            coerced.iter().all(|t| {
+                scalar_value_type_is_safe(t)
+                    && (is_plain_string(t)
+                        || matches!(
+                            t,
+                            DataType::Binary
+                                | DataType::LargeBinary
+                                | DataType::BinaryView
+                                | DataType::FixedSizeBinary(_)
+                        ))
+            })
+        });
     }
     if func.func == datafusion::functions::string::btrim()
         || func.func == datafusion::functions::string::ltrim()
         || func.func == datafusion::functions::string::rtrim()
     {
-        return trim_type(&func.args, schema, proven_types);
+        return coerced_udf_type(func, schema, proven_types, |coerced, ret| {
+            is_plain_string(ret)
+                && coerced
+                    .iter()
+                    .all(|t| is_plain_string(t) && cast_is_safe(t, ret))
+        });
     }
     if func.func == datafusion::functions::string::replace() {
         return coerced_udf_type(func, schema, proven_types, |coerced, _| {
-            coerced
-                .split_first()
-                .and_then(|(first, rest)| {
-                    rest.iter()
-                        .try_fold(first.clone(), |acc, dt| string_coercion(&acc, dt))
-                })
-                .is_some_and(|target| {
-                    is_plain_string(&target)
-                        && coerced
-                            .iter()
-                            .all(|t| is_plain_string(t) && cast_is_safe(t, &target))
-                })
+            plain_strings_coercible(coerced)
         });
     }
     let is_concat_ws = func.func == datafusion::functions::string::concat_ws();
@@ -669,16 +669,27 @@ fn scalar_function_type(
             |coerced, _| matches!(coerced, [s, DataType::Int64] if is_plain_string(s)),
         );
     }
-    if func.func == datafusion::functions::string::starts_with() {
-        return binary_string_predicate_type(&func.args, schema, proven_types, true);
-    }
-    if func.func == datafusion::functions::string::ends_with()
+    let is_starts_with = func.func == datafusion::functions::string::starts_with();
+    if is_starts_with
+        || func.func == datafusion::functions::string::ends_with()
         || func.func == datafusion::functions::string::contains()
     {
-        return binary_string_predicate_type(&func.args, schema, proven_types, false);
+        if is_starts_with && !func.args.get(1).is_some_and(starts_with_literal_is_safe) {
+            return None;
+        }
+        return coerced_udf_type(func, schema, proven_types, |coerced, _| {
+            plain_strings_coercible(coerced)
+        });
     }
     if func.func == datafusion::functions::math::abs() {
-        return abs_type(&func.args, schema, proven_types);
+        // Signed integers can overflow on `abs(MIN)` and remain candidate-local.
+        // Floats, unsigned integers, and valid decimals (`wrapping_abs` in
+        // DataFusion's `AbsFunc`) cannot error; untyped NULL coerces to Float64.
+        return coerced_udf_type(func, schema, proven_types, |coerced, _| {
+            coerced
+                .iter()
+                .all(|t| !t.is_signed_integer() && t.is_numeric())
+        });
     }
     if func.func == datafusion::functions::math::signum()
         || func.func == datafusion::functions::math::nanvl()
@@ -697,25 +708,11 @@ fn scalar_function_type(
         });
     }
     if func.func == datafusion::functions::core::nullif() {
-        let [left, right] = func.args.as_slice() else {
-            return None;
-        };
-        let left_type = scalar_type(left, schema, proven_types).ok()?;
-        let right_type = scalar_type(right, schema, proven_types).ok()?;
-        let target =
-            comparison_coercion_with_session_timezone(&left_type, &right_type, None)?;
-        // DataFusion's Comparable signature coerces all-NULL inputs to Utf8View.
-        let target = if target.is_null() {
-            DataType::Utf8View
-        } else {
-            target
-        };
         // NULLIF compares the coerced arrays, then replaces equal values with
         // NULL. Encoded/container values require additional kernel guarantees.
-        return (scalar_ordering_type_is_safe(&target)
-            && input_cast_is_safe(left, &left_type, &target)
-            && input_cast_is_safe(right, &right_type, &target))
-        .then_some(target);
+        return coerced_udf_type(func, schema, proven_types, |_, ret| {
+            scalar_ordering_type_is_safe(ret)
+        });
     }
     if func.func == datafusion::functions::core::coalesce()
         || func.func == datafusion::functions::core::nvl()
@@ -842,89 +839,19 @@ fn concat_args_are_safe(args: &[Expr], is_concat_ws: bool) -> bool {
     }
 }
 
-fn character_length_type(
-    args: &[Expr],
-    schema: &DFSchema,
-    proven_types: &ProvenTypes,
-) -> Option<DataType> {
-    let [arg] = args else {
-        return None;
-    };
-    match scalar_type(arg, schema, proven_types).ok()? {
-        DataType::Utf8 | DataType::Utf8View => Some(DataType::Int32),
-        DataType::LargeUtf8 => Some(DataType::Int64),
-        _ => None,
-    }
-}
-
-fn octet_length_type(
-    args: &[Expr],
-    schema: &DFSchema,
-    proven_types: &ProvenTypes,
-) -> Option<DataType> {
-    let [arg] = args else {
-        return None;
-    };
-    match scalar_type(arg, schema, proven_types).ok()? {
-        DataType::Utf8 | DataType::Utf8View | DataType::Binary | DataType::BinaryView => {
-            Some(DataType::Int32)
-        }
-        DataType::FixedSizeBinary(len) if len >= 0 => Some(DataType::Int32),
-        DataType::LargeUtf8 | DataType::LargeBinary => Some(DataType::Int64),
-        _ => None,
-    }
-}
-
-fn unary_string_type(
-    args: &[Expr],
-    schema: &DFSchema,
-    proven_types: &ProvenTypes,
-) -> Option<DataType> {
-    let [arg] = args else {
-        return None;
-    };
-    let str_type = scalar_type(arg, schema, proven_types).ok()?;
-    is_plain_string(&str_type).then_some(str_type)
-}
-
-fn trim_type(
-    args: &[Expr],
-    schema: &DFSchema,
-    proven_types: &ProvenTypes,
-) -> Option<DataType> {
-    if !(1..=2).contains(&args.len()) {
-        return None;
-    }
-    let str_type = scalar_type(&args[0], schema, proven_types).ok()?;
-    if !is_plain_string(&str_type) {
-        return None;
-    }
-    if let Some(chars) = args.get(1) {
-        let chars_type = scalar_type(chars, schema, proven_types).ok()?;
-        if !is_plain_string(&chars_type) || !cast_is_safe(&chars_type, &str_type) {
-            return None;
-        }
-    }
-    Some(str_type)
-}
-
-fn binary_string_predicate_type(
-    args: &[Expr],
-    schema: &DFSchema,
-    proven_types: &ProvenTypes,
-    probe_starts_with_like: bool,
-) -> Option<DataType> {
-    let [left, right] = args else {
-        return None;
-    };
-    let left_type = scalar_type(left, schema, proven_types).ok()?;
-    let right_type = scalar_type(right, schema, proven_types).ok()?;
-    let target = string_coercion(&left_type, &right_type)?;
-    (is_plain_string(&target)
-        && cast_is_safe(&left_type, &target)
-        && cast_is_safe(&right_type, &target)
-        && (!probe_starts_with_like || starts_with_literal_is_safe(right)))
-    .then_some(DataType::Boolean)
+fn plain_strings_coercible(coerced: &[DataType]) -> bool {
+    coerced
+        .split_first()
+        .and_then(|(first, rest)| {
+            rest.iter()
+                .try_fold(first.clone(), |acc, dt| string_coercion(&acc, dt))
+        })
+        .is_some_and(|target| {
+            is_plain_string(&target)
+                && coerced
+                    .iter()
+                    .all(|t| is_plain_string(t) && cast_is_safe(t, &target))
+        })
 }
 
 fn starts_with_literal_is_safe(mut expr: &Expr) -> bool {
@@ -966,40 +893,6 @@ fn starts_with_literal_is_safe(mut expr: &Expr) -> bool {
         // rewrite into a failing `LIKE` regex.
         _ => false,
     }
-}
-
-fn abs_type(
-    args: &[Expr],
-    schema: &DFSchema,
-    proven_types: &ProvenTypes,
-) -> Option<DataType> {
-    let [arg] = args else {
-        return None;
-    };
-    let arg_type = scalar_type(arg, schema, proven_types).ok()?;
-    // DataFusion's Numeric signature coerces an untyped NULL to Float64.
-    // Cache that result type so enclosing expressions see their implicit casts.
-    if arg_type.is_null() {
-        return Some(DataType::Float64);
-    }
-    // Signed integers can overflow on `abs(MIN)` and remain candidate-local.
-    // Floats, unsigned integers, and valid decimals (`wrapping_abs` in
-    // DataFusion's `AbsFunc`) cannot error.
-    (matches!(
-        arg_type,
-        DataType::Float16
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Decimal32(_, _)
-            | DataType::Decimal64(_, _)
-            | DataType::Decimal128(_, _)
-            | DataType::Decimal256(_, _)
-    ) && scalar_value_type_is_safe(&arg_type))
-    .then_some(arg_type)
 }
 
 fn substr_type(

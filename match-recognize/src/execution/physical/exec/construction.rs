@@ -267,9 +267,6 @@ impl MatchPlanLayout {
                 && skips_past_last_row
                 && has_zero_navigation_offsets,
             preserves_input_uniqueness,
-            interleaves_logical_partitions: program
-                .stream_requirements()
-                .interleaves_logical_partitions,
             ordered_unmatched: program.emits_ordered_unmatched(),
             rows_per_match: program.rows_per_match(),
             retention: super::PartitionRetention::for_program(program),

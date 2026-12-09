@@ -33,7 +33,6 @@ pub(crate) mod program;
 pub(crate) mod row_loop;
 pub(crate) mod selection;
 pub(crate) mod state_set;
-mod stream_requirements;
 pub(crate) mod symbol_columns;
 mod symbol_program;
 pub(crate) mod symbols;
