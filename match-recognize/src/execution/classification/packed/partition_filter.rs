@@ -69,7 +69,7 @@ impl StaticClassification {
         if self
             .navigation
             .as_ref()
-            .is_some_and(|n| n.previous != 0 || n.following != 0)
+            .is_some_and(|n| n.needs_neighbors())
         {
             return None;
         }

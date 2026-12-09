@@ -40,7 +40,6 @@ use formula::{
     FormulaBank, FormulaPlan, NeighborThresholds, PendingNeighborLiterals, add_group,
     compare_flags, push_pending_neighbor_literal,
 };
-use int64_compare::Int64ComparisonShape;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -329,7 +328,43 @@ pub(crate) struct NavigationInput<'a> {
     pub(crate) last_end: usize,
 }
 
+impl NavigationInput<'_> {
+    #[inline]
+    pub(super) fn partition_extent(&self, segment: usize) -> Range<usize> {
+        let span = &self.ranges[segment];
+        let start = if segment == 0 {
+            self.first_start
+        } else {
+            self.origin + span.start
+        };
+        let end = if segment + 1 == self.ranges.len() {
+            self.last_end
+        } else {
+            self.origin + span.end
+        };
+        start..end
+    }
+}
+
+fn track_offset(
+    previous: &mut usize,
+    following: &mut usize,
+    neighbor: &Neighbor,
+) -> Option<()> {
+    let offset = usize::try_from(neighbor.shift.unsigned_abs()).ok()?;
+    if neighbor.shift < 0 {
+        *previous = (*previous).max(offset);
+    } else {
+        *following = (*following).max(offset);
+    }
+    Some(())
+}
+
 impl StaticNavigation {
+    pub(super) fn needs_neighbors(&self) -> bool {
+        self.previous != 0 || self.following != 0
+    }
+
     pub(super) fn mark_referenced_input_columns(&self, needed: &mut [bool]) {
         for (expr, _) in &self.expressions {
             expr.mark_referenced_input_columns(needed);
@@ -398,7 +433,7 @@ impl StaticNavigation {
                 .all(|(pred, _)| pred.is_homogeneous() || pred.leaf_count() <= 32);
             // Shifted navigation already precludes pre-sort partition pruning.
             // A bank reading this column can compute these symbols in the same pass.
-            if (self.previous != 0 || self.following != 0)
+            if self.needs_neighbors()
                 && fits_formula_tree
                 && let Some(bank) = self.formula_banks.iter_mut().find(|bank| {
                     bank.pending_literals.contains_key(&input)
@@ -464,18 +499,10 @@ impl StaticNavigation {
                     self.formula_banks.push(FormulaBank::default());
                 }
                 let bank = self.formula_banks.last_mut().expect("pushed bank");
-                let mut previous = self.previous;
-                let mut following = self.following;
-                let mut track = |neighbor: &Neighbor| -> Option<()> {
-                    let offset = usize::try_from(neighbor.shift.unsigned_abs()).ok()?;
-                    if neighbor.shift < 0 {
-                        previous = previous.max(offset);
-                    } else {
-                        following = following.max(offset);
-                    }
-                    Some(())
-                };
-                bank.add_formula(formula, bit, &mut track)?;
+                let (mut previous, mut following) = (self.previous, self.following);
+                bank.add_formula(formula, bit, &mut |neighbor| {
+                    track_offset(&mut previous, &mut following, neighbor)
+                })?;
                 self.previous = previous;
                 self.following = following;
                 return Some(());
@@ -495,13 +522,7 @@ impl StaticNavigation {
     }
 
     fn track_offset(&mut self, neighbor: &Neighbor) -> Option<()> {
-        let offset = usize::try_from(neighbor.shift.unsigned_abs()).ok()?;
-        if neighbor.shift < 0 {
-            self.previous = self.previous.max(offset);
-        } else {
-            self.following = self.following.max(offset);
-        }
-        Some(())
+        track_offset(&mut self.previous, &mut self.following, neighbor)
     }
 
     pub(super) fn formula_bits(&self) -> u64 {
@@ -559,9 +580,10 @@ impl StaticNavigation {
     ) -> Result<()> {
         debug_assert_eq!((self.previous, self.following), (0, 0));
         for (expr, bit) in &self.expressions {
-            let chunk_rows = match expr.int64_compare.as_ref().map(|cmp| cmp.shape) {
-                Some(Int64ComparisonShape::Offset) => COARSE_WORK_BATCH_SIZE,
-                _ => PACKED_CLASSIFY_CHUNK_ROWS,
+            let chunk_rows = if expr.int64_compare.is_some() {
+                COARSE_WORK_BATCH_SIZE
+            } else {
+                PACKED_CLASSIFY_CHUNK_ROWS
             };
             for (i, out) in masks.chunks_mut(chunk_rows).enumerate() {
                 let offset = i * chunk_rows;
@@ -621,9 +643,10 @@ impl StaticNavigation {
             .partition_point(|r| r.end <= batch_start + local);
         let mut segmented = 0;
         for (expr, bit) in &self.expressions {
-            let chunk_rows = match expr.int64_compare.as_ref().map(|cmp| cmp.shape) {
-                Some(Int64ComparisonShape::Offset) => COARSE_WORK_BATCH_SIZE,
-                _ => PACKED_CLASSIFY_CHUNK_ROWS,
+            let chunk_rows = if expr.int64_compare.is_some() {
+                COARSE_WORK_BATCH_SIZE
+            } else {
+                PACKED_CLASSIFY_CHUNK_ROWS
             };
             for (i, out) in masks.chunks_mut(chunk_rows).enumerate() {
                 let offset = i * chunk_rows;
@@ -634,8 +657,7 @@ impl StaticNavigation {
                         start + offset,
                         out,
                         *bit,
-                        matches!(cmp.shape, Int64ComparisonShape::Arithmetic)
-                            .then_some((history, input, batch_start)),
+                        Some((history, input, batch_start)),
                     )?
                 {
                     continue;
@@ -669,25 +691,16 @@ impl StaticNavigation {
             &mut atom_buf_storage
         };
         while local < range.end {
-            let span = &input.ranges[segment];
-            let len = (span.end - batch_start - local).min(range.end - local);
+            let len =
+                (input.ranges[segment].end - batch_start - local).min(range.end - local);
             let absolute = input.origin + batch_start + local;
-            let first = if segment == 0 {
-                input.first_start
-            } else {
-                input.origin + span.start
-            };
-            let end = if segment + 1 == input.ranges.len() {
-                input.last_end
-            } else {
-                input.origin + span.end
-            };
+            let partition = input.partition_extent(segment);
             let out = &mut masks[local - range.start..local - range.start + len];
             for (expr, bit) in &self.expressions {
                 if segmented & bit == 0 {
                     continue;
                 }
-                expr.classify(history, &(first..end), absolute, out, *bit, memory)?;
+                expr.classify(history, &partition, absolute, out, *bit, memory)?;
             }
             for neighbor in &self.neighbor_columns {
                 neighbor.classify_span(
@@ -695,7 +708,7 @@ impl StaticNavigation {
                     batch,
                     local,
                     absolute,
-                    first..end,
+                    partition.clone(),
                     out,
                 )?;
             }
@@ -705,7 +718,7 @@ impl StaticNavigation {
                     batch,
                     local,
                     absolute,
-                    first..end,
+                    partition.clone(),
                     *column,
                     neighbor,
                     bits,
@@ -728,7 +741,7 @@ impl StaticNavigation {
                             batch,
                             local + offset,
                             absolute + offset,
-                            first..end,
+                            partition.clone(),
                             atoms,
                         )?;
                     }
@@ -738,7 +751,7 @@ impl StaticNavigation {
                             batch,
                             local + offset,
                             absolute + offset,
-                            first..end,
+                            partition.clone(),
                             *column,
                             neighbor,
                             bits,
