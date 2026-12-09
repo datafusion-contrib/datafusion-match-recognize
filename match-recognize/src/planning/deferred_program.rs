@@ -134,7 +134,6 @@ pub struct DeferredProgramSpec {
     operations: Vec<DeferredOperationSpec>,
     predicates: Vec<Option<DeferredPredicateSpec>>,
     max_lookahead_rows: NavigationOffset,
-    max_lookbehind_rows: NavigationOffset,
 }
 
 impl DeferredProgramSpec {
@@ -169,8 +168,14 @@ impl DeferredProgramSpec {
     }
 
     /// Return the greatest number of preceding rows required by a Deferred operation.
-    pub const fn max_lookbehind_rows(&self) -> NavigationOffset {
-        self.max_lookbehind_rows
+    #[cfg(test)]
+    pub(crate) fn max_lookbehind_rows(&self) -> NavigationOffset {
+        self.predicates
+            .iter()
+            .flatten()
+            .map(DeferredPredicateSpec::max_lookbehind_rows)
+            .max()
+            .unwrap_or(NavigationOffset::ZERO)
     }
 
     /// Return whether Deferred evaluation owns a history-backed operation.
@@ -756,7 +761,6 @@ pub(crate) fn compile_deferred_program(
         operations,
         predicates,
         max_lookahead_rows,
-        max_lookbehind_rows,
     }))
 }
 
