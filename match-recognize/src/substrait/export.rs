@@ -107,7 +107,20 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
             }
             LogicalPlan::Window(window) => {
                 let source_schema = source.input().schema();
-                let (window_exprs, window_input) = match window.input.as_ref() {
+                // Collect consecutive non-boundary windows so a shared CSE
+                // projection beneath the deepest layer inlines into every layer.
+                let mut windows = vec![window];
+                let mut below = &window.input;
+                while let LogicalPlan::Window(inner) = below.as_ref() {
+                    if has_columns(below.schema(), &required)
+                        && source_fields_only(below.schema(), source_schema)
+                    {
+                        break;
+                    }
+                    windows.push(inner);
+                    below = &inner.input;
+                }
+                let (cse, window_input) = match below.as_ref() {
                     LogicalPlan::Projection(cse_proj)
                         if is_cse_projection(cse_proj, source_schema) =>
                     {
@@ -123,33 +136,59 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                                 "MATCH_RECOGNIZE Substrait export cannot preserve rewritten CSE projection below prepared window"
                             );
                         };
-                        (
-                            Cow::Owned(inline_projection_exprs(
-                                window.window_expr.clone(),
-                                &cse_proj.schema,
-                                &cse_exprs,
-                            )?),
-                            child_plan,
-                        )
+                        (Some((cse_proj.schema.as_ref(), cse_exprs)), child_plan)
                     }
-                    _ => (Cow::Borrowed(window.window_expr.as_slice()), &window.input),
+                    _ => (None, below),
                 };
                 // Source windows remain above the boundary checked earlier.
-                // Every expression in a peeled window must be reproducible from preparation.
-                for expr in window_exprs.as_ref() {
-                    let (_, name) = expr.qualified_name();
-                    let unchanged = match node.prepared_expr(&name) {
-                        Some(expected) => same_prepared_expression(
-                            &expr.clone().unalias(),
-                            expected,
-                            window_input.schema(),
-                        )?,
-                        None => false,
+                // Validate peeled windows bottom-up against the schema below them.
+                let mut current_schema = Cow::Borrowed(window_input.schema().as_ref());
+                let total = windows.len();
+                for (layer_idx, layer) in windows.into_iter().rev().enumerate() {
+                    let window_exprs = match &cse {
+                        Some((cse_schema, cse_exprs)) => {
+                            Cow::Owned(inline_projection_exprs(
+                                layer.window_expr.clone(),
+                                cse_schema,
+                                cse_exprs,
+                            )?)
+                        }
+                        None => Cow::Borrowed(layer.window_expr.as_slice()),
                     };
-                    if !unchanged {
-                        return plan_err!(
-                            "MATCH_RECOGNIZE Substrait export cannot preserve rewritten prepared window '{name}'"
-                        );
+                    for expr in window_exprs.as_ref() {
+                        let (_, name) = expr.qualified_name();
+                        let unchanged = match node.prepared_expr(&name) {
+                            Some(expected) => {
+                                let expected = inline_missing_prepared_exprs(
+                                    expected.clone(),
+                                    current_schema.as_ref(),
+                                    node,
+                                )?;
+                                same_prepared_expression(
+                                    &expr.clone().unalias(),
+                                    &expected,
+                                    current_schema.as_ref(),
+                                )?
+                            }
+                            None => false,
+                        };
+                        if !unchanged {
+                            return plan_err!(
+                                "MATCH_RECOGNIZE Substrait export cannot preserve rewritten prepared window '{name}'"
+                            );
+                        }
+                    }
+                    if layer_idx + 1 < total {
+                        let added_start = layer.input.schema().fields().len();
+                        let fields = current_schema
+                            .iter()
+                            .chain(layer.schema.iter().skip(added_start))
+                            .map(|(q, f)| (q.cloned(), Arc::clone(f)))
+                            .collect();
+                        current_schema = Cow::Owned(DFSchema::new_with_metadata(
+                            fields,
+                            current_schema.metadata().clone(),
+                        )?);
                     }
                 }
                 window_input
@@ -339,12 +378,16 @@ fn validate_prepared_projection(
         {
             let expected = match symbol.predicate().static_expr() {
                 _ if symbol.demanded_expr().is_some() => lit(true),
-                Some(expr) => crate::planning::static_define_predicate_expr(expr, child)?,
+                Some(expr) => {
+                    let expr = inline_missing_prepared_exprs(expr.clone(), child, node)?;
+                    crate::planning::static_define_predicate_expr(&expr, child)?
+                }
                 None => lit(true),
             };
             same_prepared_expression(&actual, &expected, child)?
         } else if let Some(expected) = prepared_expression(node, field.name()) {
-            same_prepared_expression(&actual, expected, child)?
+            let expected = inline_missing_prepared_exprs(expected.clone(), child, node)?;
+            same_prepared_expression(&actual, &expected, child)?
         } else {
             // Initial preparation also introduces runtime-owned literal placeholders.
             is_runtime_placeholder_column(node, field.name())
@@ -722,6 +765,34 @@ fn lossless_integer_widening(source: &DataType, target: &DataType) -> bool {
         (false, true) => source_bits < target_bits,
         (true, false) => false,
     }
+}
+
+fn inline_missing_prepared_exprs(
+    mut expr: Expr,
+    schema: &DFSchema,
+    node: &MatchRecognize,
+) -> Result<Expr> {
+    const MAX_DEPTH: usize = 8;
+    for _ in 0..MAX_DEPTH {
+        let transformed = expr.transform_up(|sub| {
+            if let Expr::Column(col) = &sub
+                && col.relation.is_none()
+                && schema.index_of_column(col).is_err()
+                && let Some(prepared) = prepared_expression(node, &col.name)
+                && !matches!(prepared, Expr::WindowFunction(_))
+            {
+                return Ok(Transformed::yes(prepared.clone()));
+            }
+            Ok(Transformed::no(sub))
+        })?;
+        expr = transformed.data;
+        if !transformed.transformed {
+            return Ok(expr);
+        }
+    }
+    plan_err!(
+        "MATCH_RECOGNIZE Substrait export exceeded maximum prepared expression expansion depth"
+    )
 }
 
 fn prepared_expression<'a>(node: &'a MatchRecognize, name: &str) -> Option<&'a Expr> {

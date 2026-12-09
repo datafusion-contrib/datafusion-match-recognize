@@ -1090,6 +1090,55 @@ async fn prepared_window_desugared_exprs_roundtrip() -> Result<()> {
 }
 
 #[tokio::test]
+async fn optimized_stacked_windows_and_merged_cse_keys_roundtrip() -> Result<()> {
+    let ctx = export_context().await?;
+    let state = ctx.state();
+    for (sql, stacked_windows) in [
+        (
+            "SELECT ts FROM export_input MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH
+                PATTERN (A+) DEFINE A AS SUM(price + 1) OVER (ORDER BY ts ASC) > 0
+                AND SUM(price + 1) OVER (ORDER BY ts DESC) > 0) ORDER BY ts",
+            true,
+        ),
+        (
+            "SELECT k, ts FROM export_input MATCH_RECOGNIZE (PARTITION BY k + 1 ORDER BY ts
+                ALL ROWS PER MATCH PATTERN (A+ B*)
+                DEFINE A AS (k + 1) > 0 AND (price + 1) > 0, B AS (price + 1) < 10) ORDER BY k, ts",
+            false,
+        ),
+        (
+            "SELECT k, ts FROM export_input MATCH_RECOGNIZE (PARTITION BY k + 1 ORDER BY ts
+                ALL ROWS PER MATCH PATTERN (A+)
+                DEFINE A AS PREV(A.price + 1, 1) > 0 AND PREV(A.price + 1, 2) > 0) ORDER BY k, ts",
+            false,
+        ),
+    ] {
+        let direct = sql_plan(&ctx, sql).await?;
+        let optimized = state.optimize(&direct)?;
+        let display = optimized.display_indent().to_string();
+        assert!(display.contains("__common_expr_"), "{display}");
+        assert!(
+            optimized.exists(|p| Ok(match (stacked_windows, p) {
+                (true, LogicalPlan::Window(w)) => {
+                    matches!(w.input.as_ref(), LogicalPlan::Window(_))
+                }
+                (false, LogicalPlan::Projection(p)) => {
+                    matches!(p.input.as_ref(), LogicalPlan::TableScan(_))
+                        && p.schema.fields().iter().any(|f| f.name().starts_with("__mr_expr_"))
+                        && p.schema.fields().iter().any(|f| f.name().starts_with("__common_expr_"))
+                }
+                _ => false,
+            }))?,
+            "{display}"
+        );
+        for plan in [direct, optimized] {
+            assert_eq!(roundtrip_rows(&ctx, &plan).await?, plan_rows(&ctx, plan).await?, "{sql}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn logical_offset_and_compound_navigation_roundtrip_sql_execution() -> Result<()> {
     let ctx = export_context().await?;
     for sql in [
