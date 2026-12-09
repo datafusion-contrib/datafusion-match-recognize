@@ -217,11 +217,13 @@ fn decode_static_rule(
 
 fn encode_static_classification(
     classifier: &StaticClassification,
+    keep_bits: Option<u64>,
     tables: &mut EncodeTables<'_>,
 ) -> Result<WireStaticClassification> {
     let rules = classifier
         .source_rules()
         .iter()
+        .filter(|(bit, _)| keep_bits.is_none_or(|mask| (*bit & mask) != 0))
         .map(|(bit, rule)| Ok((*bit, encode_static_rule(rule, tables)?)))
         .collect::<Result<Vec<_>>>()?;
     Ok(WireStaticClassification { rules })
@@ -265,7 +267,11 @@ pub(super) fn encode_match_aware_classification(
         .iter()
         .map(|d| {
             Ok(WireDemandedPredicate {
-                classifier: encode_static_classification(d.classifier.as_ref(), tables)?,
+                classifier: encode_static_classification(
+                    d.classifier.as_ref(),
+                    None,
+                    tables,
+                )?,
                 symbol_index: d.symbol.index(),
                 output: d.output,
             })
@@ -274,7 +280,7 @@ pub(super) fn encode_match_aware_classification(
     Ok(WireMatchAwareClassification {
         demanded,
         offsets_only_demanded: *offsets_only_demanded,
-        classifier: encode_static_classification(classifier.as_ref(), tables)?,
+        classifier: encode_static_classification(classifier.as_ref(), None, tables)?,
         predicates: predicates.clone(),
         eager: *eager,
         lane_column: *lane_column,
@@ -285,11 +291,17 @@ pub(super) fn encode_match_aware_classification(
 fn decode_demanded_symbol_id(
     symbol_index: usize,
     num_symbols: usize,
+    has_lane: bool,
 ) -> Result<SymbolId> {
-    let limit = num_symbols.min(u64::BITS as usize);
+    let limit = if has_lane {
+        num_symbols.min(u64::BITS as usize)
+    } else {
+        num_symbols
+    };
     SymbolId::try_new(symbol_index, limit).ok_or_else(|| {
         plan_datafusion_err!(
-            "DemandedPredicate symbol index {symbol_index} out of bounds for {limit} lane symbols"
+            "DemandedPredicate symbol index {symbol_index} out of bounds for {limit} {}symbols",
+            if has_lane { "lane " } else { "" }
         )
     })
 }
@@ -321,11 +333,13 @@ pub(super) fn decode_match_aware_classification(
     working_width: usize,
     tables: &DecodeTables<'_>,
 ) -> Result<MatchAwareClassification> {
+    let has_lane = wire.lane_column.is_some();
     let demanded = wire
         .demanded
         .into_iter()
         .map(|d| {
-            let symbol = decode_demanded_symbol_id(d.symbol_index, num_symbols)?;
+            let symbol =
+                decode_demanded_symbol_id(d.symbol_index, num_symbols, has_lane)?;
             check_column(d.output, working_width, "DemandedPredicate.output")?;
             Ok(DemandedPredicate {
                 classifier: decode_static_classification(
@@ -361,8 +375,15 @@ pub(crate) fn encode_classified_partition_filter<const ANY: bool>(
     ctx: &ExecutionPlanEncodeCtx<'_>,
 ) -> Result<EncodedPartitionMaskExtractor> {
     let mut tables = EncodeTables::new(ctx);
+    // Omit non-required rules: `ClassifiedPartitionFilter::referenced_columns()`
+    // intentionally excludes them, so payload narrowing may drop their columns.
+    // `filter.alternatives()` is always a subset of `filter.required()`.
     let wire = WireClassifiedPartitionFilter {
-        classifier: encode_static_classification(filter.classifier(), &mut tables)?,
+        classifier: encode_static_classification(
+            filter.classifier(),
+            Some(filter.required()),
+            &mut tables,
+        )?,
         required: filter.required(),
         alternatives: filter.alternatives(),
     };
@@ -508,9 +529,12 @@ mod tests {
         assert!(
             validate_static_rule(&StaticRule::Literal(1, eq, lit.clone()), 2).is_ok()
         );
-        assert!(decode_demanded_symbol_id(0, 8).is_err());
-        assert!(decode_demanded_symbol_id(64, 100).is_err());
-        assert!(decode_demanded_symbol_id(63, 100).is_ok());
+        assert!(decode_demanded_symbol_id(0, 8, true).is_err());
+        assert!(decode_demanded_symbol_id(0, 8, false).is_err());
+        assert!(decode_demanded_symbol_id(64, 100, true).is_err());
+        assert!(decode_demanded_symbol_id(64, 100, false).is_ok());
+        assert!(decode_demanded_symbol_id(100, 100, false).is_err());
+        assert!(decode_demanded_symbol_id(63, 100, true).is_ok());
 
         let p = |passthrough, output, validity| ClassifiedPredicate {
             passthrough,
