@@ -52,7 +52,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 
 use crate::sql::conversions::{convert_after_match_skip, convert_rows_per_match};
-use crate::sql::parser::pattern::{
+use crate::sql::pattern::{
     dismantle_sql_pattern, sql_pattern_to_df, validate_sql_pattern,
 };
 

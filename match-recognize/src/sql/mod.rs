@@ -15,10 +15,10 @@
 
 //! Adapts SQL `MATCH_RECOGNIZE` table expressions for DataFusion planning.
 //!
-//! This crate connects DataFusion's parsed SQL to the SQL-independent planning
-//! crate:
+//! This internal module connects DataFusion's parsed SQL to the
+//! SQL-independent [`crate::planning`] module:
 //!
-//! - [`parser`] validates row patterns and converts them to the shared pattern
+//! - [`pattern`] validates row patterns and converts them to the shared pattern
 //!   type;
 //! - [`adapter`] binds input expressions, column references, and cast types, and
 //!   supplies DataFusion function lookup for shared lowering of structured calls; and
@@ -27,20 +27,16 @@
 //!
 //! ## Integration
 //!
-//! Applications normally use the [facade installer]. It registers this SQL
-//! adapter together with the functions, physical query planner, and optimizer
-//! rules needed to execute the resulting plans.
+//! Applications normally use [`crate::new_match_recognize_context`], which
+//! installs this SQL adapter together with the functions, physical query
+//! planner, and optimizer rules needed to execute the resulting plans.
 //!
-//! [`MatchRecognizePlanner`] is the component-level entry point for hosts that
-//! perform that complete registration themselves. Registering the relation
-//! planner alone enables the SQL-to-logical-plan step, but the resulting plans
-//! still need the execution components to run.
-//!
-//! [facade installer]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/README.md#quick-start
+//! Hosts performing manual registration install [`MatchRecognizePlanner`] via
+//! [`crate::advanced::register_state`] when the `sql` feature is enabled.
 
 pub mod adapter;
 pub mod conversions;
-pub mod parser;
+mod pattern;
 pub mod planning;
 
 pub use planning::MatchRecognizePlanner;
