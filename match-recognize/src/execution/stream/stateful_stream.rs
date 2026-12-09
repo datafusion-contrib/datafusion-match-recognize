@@ -621,12 +621,12 @@ impl AwareEngine {
             self.input
                 .chunks(|ordered, work| {
                     #[cfg(test)]
-                    let was_copying = pin_prep.is_copying();
+                    let was_admitted = pin_prep.is_admitted();
                     let done = ordered
                         .history
                         .advance_sync_pinned_chunk(&mut pin_prep, work)?;
                     #[cfg(test)]
-                    if was_copying {
+                    if was_admitted {
                         pin_copy_chunks.add(1);
                     } else {
                         pin_sizing_chunks.add(1);
@@ -646,14 +646,6 @@ impl AwareEngine {
 
 #[cfg(test)]
 impl AwareEngine {
-    #[cfg(feature = "sql")]
-    pub(crate) fn set_max_pinned_i32_offset_bytes(&mut self, limit: usize) {
-        self.input
-            .ordered
-            .history
-            .set_max_pinned_i32_offset_bytes(limit);
-    }
-
     fn observe_head(
         &self,
         phase: Phase,

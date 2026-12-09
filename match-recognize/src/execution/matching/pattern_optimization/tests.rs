@@ -775,9 +775,7 @@ fn runtime_absence_variant_lease_survives_cache_and_configured_aliases() {
         // collection boundary while the idle lane still owns its encoded tables.
         let mut context = ScanContext::new(variant.automaton().nfa().state_count(), 4, 1);
         context.lane_state_memory = Arc::new(memory.new_empty());
-        context
-            .install_active_variant(ActiveVariant::Pruned(Arc::clone(&variant)))
-            .unwrap();
+        context.install_active_variant(ActiveVariant::Pruned(Arc::clone(&variant)));
         if inline_lane {
             // Mirror the direct window driver's construction without prepare_lane_scan.
             let mut lane = LaneScanState::try_new(Arc::clone(program), &memory).unwrap();
@@ -791,11 +789,9 @@ fn runtime_absence_variant_lease_survives_cache_and_configured_aliases() {
         assert!(context.lane_scan.as_ref().unwrap().candidate_is_live());
         if replace_variant {
             context.discard_candidate_scan();
-            context
-                .install_active_variant(ActiveVariant::base(
-                    matcher.program.base_variant(),
-                ))
-                .unwrap();
+            context.install_active_variant(ActiveVariant::base(
+                matcher.program.base_variant(),
+            ));
         }
         context.prepare_collection_start(0);
         assert!(context.active_variant.is_none());

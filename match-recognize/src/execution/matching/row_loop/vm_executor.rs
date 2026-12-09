@@ -854,8 +854,7 @@ mod tests {
             crate::execution::matching::row_loop::continuation::ActiveVariant::base(
                 test_case.matcher.program.base_variant(),
             ),
-        )
-        .unwrap();
+        );
         ctx
     }
 

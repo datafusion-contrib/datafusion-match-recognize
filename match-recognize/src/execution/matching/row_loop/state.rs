@@ -22,8 +22,7 @@
 use crate::core::{AbsoluteRow, SymbolId};
 pub(crate) use crate::execution::identity::MatchProgramId;
 pub(crate) use crate::execution::identity::{
-    ActiveProgramGeneration, CollectionHeadGeneration, ExecutionPartitionId,
-    MatchPartitionId,
+    CollectionHeadGeneration, ExecutionPartitionId, MatchPartitionId,
 };
 
 mod contexts;

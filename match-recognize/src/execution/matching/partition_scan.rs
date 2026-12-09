@@ -36,7 +36,6 @@ use crate::execution::identity::{
 use crate::execution::matching::collection::{
     ClosedDirectDriver, ClosedSegmentOutcome, SkipDirect,
 };
-use crate::execution::matching::partition_key::OpenKeyCompaction;
 use crate::execution::matching::row_loop::continuation::{
     ActiveVariant, NextMatchCursor,
 };
@@ -85,13 +84,6 @@ enum PendingPartitionOutput {
     Flush { then_stage: Option<(usize, bool)> },
 }
 
-/// In-flight resumable 3-stage compaction (`Plan -> Pre-admit -> Chunked Fill`)
-/// for detaching a fresh open partition key across cooperative yields.
-struct PendingOpenKeyCompaction {
-    descriptor: PartitionDescriptor,
-    compaction: OpenKeyCompaction,
-}
-
 /// A head keeps its physical ranges. Only the open tail needs a canonical key before scanning.
 pub(in crate::execution) struct PreparedPartitions {
     generation: CollectionHeadGeneration,
@@ -99,7 +91,6 @@ pub(in crate::execution) struct PreparedPartitions {
     cursor: SegmentCursor,
     suspended_partition: Option<MatchPartitionId>,
     pending_output: Option<PendingPartitionOutput>,
-    pending_open_key: Option<PendingOpenKeyCompaction>,
     first_new_id: usize,
     bool_columns: Arc<MultiBatchBoolColumnsBacking>,
 }
@@ -580,7 +571,7 @@ impl BoundHead<'_> {
         scan_ctx.partition.next_match_number = match_number;
         scan_ctx.install_active_variant(ActiveVariant::base(
             pattern_matcher.program.base_variant(),
-        ))?;
+        ));
         let binding = scan_ctx.prepare_collection_binding(
             CollectionWindow {
                 head_generation: partitions.generation,
@@ -611,7 +602,6 @@ impl BoundHead<'_> {
         batched_routes: &mut DirectRouteCounters,
     ) -> Result<ClosedDirectStop> {
         if partitions.pending_output.is_some()
-            || partitions.pending_open_key.is_some()
             || partitions.suspended_partition.is_some()
             || scan.candidate_start_core_rows.is_some()
             || scan.current_scan().is_some()
@@ -936,14 +926,9 @@ impl BoundHead<'_> {
                                         if let Some(id) = partitions.suspended_partition {
                                             id
                                         } else {
-                                            let mut pending_key =
-                                                partitions.pending_open_key.take();
-                                            let descriptor = match pending_key.as_ref() {
-                                                Some(p) => p.descriptor.clone(),
-                                                None => partitions
-                                                    .descriptor(&segment, scan)?,
-                                            };
-                                            let compacted = if scan
+                                            let descriptor =
+                                                partitions.descriptor(&segment, scan)?;
+                                            let fresh_open_key_cols = if scan
                                                 .current_scan()
                                                 .is_none()
                                                 && !descriptor.ends_partition
@@ -951,60 +936,41 @@ impl BoundHead<'_> {
                                                 && let PartitionKeyBinding::Canonical(
                                                     ref key,
                                                 ) = descriptor.key
-                                                && key.compaction_source().is_some()
                                             {
-                                                let mut compaction =
-                                                    match pending_key.take() {
-                                                        Some(p) => p.compaction,
-                                                        None => OpenKeyCompaction::new(
-                                                            Arc::clone(key),
-                                                            &scan.state_memory,
-                                                        )?,
-                                                    };
+                                                key.len()
+                                            } else {
+                                                0
+                                            };
+                                            let partition_id = scan.activate_partition(
+                                                &descriptor,
+                                                global_offset,
+                                                partitions.generation,
+                                                pattern_matcher,
+                                            )?;
+                                            if fresh_open_key_cols > 0 {
                                                 let yield_policy = scan.yield_policy;
                                                 let scratch = scan
                                                     .ensure_governed_scratch(
                                                         pattern_matcher,
                                                     )?;
-                                                while !compaction.advance_chunk(
-                                                    &mut |units| {
-                                                        scratch
-                                                            .scan_state
-                                                            .governor
-                                                            .record_completed(
-                                                                units,
-                                                                || {
-                                                                    pattern_matcher
-                                                                        .is_aborted()
-                                                                },
-                                                            )
-                                                    },
-                                                )? {
-                                                    if scratch
-                                                        .scan_state
-                                                        .governor
-                                                        .take_yield_if_due(yield_policy)
-                                                    {
-                                                        partitions.pending_open_key = Some(
-                                                            PendingOpenKeyCompaction {
-                                                                descriptor,
-                                                                compaction,
-                                                            },
-                                                        );
-                                                        return Ok(ComputeStep::Yield);
-                                                    }
+                                                scratch
+                                                    .scan_state
+                                                    .governor
+                                                    .record_completed(
+                                                        fresh_open_key_cols,
+                                                        || pattern_matcher.is_aborted(),
+                                                    )?;
+                                                if scratch
+                                                    .scan_state
+                                                    .governor
+                                                    .take_yield_if_due(yield_policy)
+                                                {
+                                                    partitions.suspended_partition =
+                                                        Some(partition_id);
+                                                    return Ok(ComputeStep::Yield);
                                                 }
-                                                Some(compaction.finish()?)
-                                            } else {
-                                                None
-                                            };
-                                            scan.activate_partition_with_compacted_key(
-                                                &descriptor,
-                                                global_offset,
-                                                partitions.generation,
-                                                pattern_matcher,
-                                                compacted,
-                                            )?
+                                            }
+                                            partition_id
                                         };
                                     let scratch = scan
                                         .scratch
@@ -1361,23 +1327,6 @@ impl PartitionScan {
         head: CollectionHeadGeneration,
         matcher: &PatternMatcher,
     ) -> Result<MatchPartitionId> {
-        self.activate_partition_with_compacted_key(
-            descriptor,
-            global_offset,
-            head,
-            matcher,
-            None,
-        )
-    }
-
-    fn activate_partition_with_compacted_key(
-        &mut self,
-        descriptor: &PartitionDescriptor,
-        global_offset: usize,
-        head: CollectionHeadGeneration,
-        matcher: &PatternMatcher,
-        compacted_open_key: Option<PartitionKey>,
-    ) -> Result<MatchPartitionId> {
         if let PartitionKeyBinding::HeadLocal(owner) = &descriptor.key
             && (*owner != head || !descriptor.ends_partition)
         {
@@ -1439,11 +1388,9 @@ impl PartitionScan {
                 PartitionKeyBinding::Canonical(key)
                     if !descriptor.ends_partition && self.replay_free_pruning =>
                 {
-                    let compacted = match compacted_open_key {
-                        Some(k) => k,
-                        None => key.compact_single_row(&self.state_memory)?,
-                    };
-                    PartitionKeyBinding::Canonical(compacted)
+                    PartitionKeyBinding::Canonical(
+                        key.compact_single_row(&self.state_memory)?,
+                    )
                 }
                 other => other.clone(),
             };
@@ -1570,7 +1517,6 @@ impl PartitionScan {
             bool_columns,
             suspended_partition: None,
             pending_output: None,
-            pending_open_key: None,
         })
     }
 }

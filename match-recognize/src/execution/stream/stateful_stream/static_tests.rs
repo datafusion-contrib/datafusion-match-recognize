@@ -516,22 +516,6 @@ mod replay_free_coop_tests {
         Arc<dyn MemoryPool>,
         PatternMetrics,
     )> {
-        budget_stream_with_offset_limit(sql, schema, batches, rows, pool_bytes, None)
-            .await
-    }
-
-    async fn budget_stream_with_offset_limit(
-        sql: &str,
-        schema: Arc<Schema>,
-        batches: Vec<RecordBatch>,
-        rows: usize,
-        pool_bytes: usize,
-        max_pinned_i32_offset_bytes: Option<usize>,
-    ) -> Result<(
-        MatchRecognizeStream<impl futures::Stream<Item = Result<RecordBatch>> + Send>,
-        Arc<dyn MemoryPool>,
-        PatternMetrics,
-    )> {
         let ctx = sql_ctx(false, schema, batches, rows)?;
         let plan = ctx.sql(sql).await?.create_physical_plan().await?;
         let mut found = None;
@@ -581,9 +565,6 @@ mod replay_free_coop_tests {
             state_mem,
         )?;
         drv.enable_replay_free_pruning();
-        if let Some(limit) = max_pinned_i32_offset_bytes {
-            drv.set_max_pinned_i32_offset_bytes(limit);
-        }
         let st = matcher_stream(
             drv,
             None,
@@ -785,9 +766,7 @@ missing_z/drop => live>0=true post_drop=0"
     }
 
     #[tokio::test]
-    async fn eviction_pin_wide_value_chunked_copy_cancel_and_i32_offset_split()
-    -> Result<()> {
-        const COPY_CHUNK: usize = 64 * 1024;
+    async fn eviction_pin_compaction_yield_cancel_and_multi_batch_parity() -> Result<()> {
         let total_b = 2usize << 20;
         let big_str = "P".repeat(total_b);
         let first_sql = "SELECT fs, cnt FROM t MATCH_RECOGNIZE (\
@@ -842,37 +821,29 @@ missing_z/drop => live>0=true post_drop=0"
         };
         let (st, pool, probe) =
             budget_stream(first_sql, Arc::clone(&sc), mk_bs(false)?, 2, 32 << 20).await?;
-        let (out, yields, chunks, rep, post) =
+        let (out, _, chunks, rep, post) =
             drain_counting(st, pool, probe, |p| p.eviction_pin_copy_chunks.value())
                 .await?;
-        let min_c = total_b / COPY_CHUNK;
         let cnt = out[0].column(1).as_primitive::<Int64Type>().value(0);
         tr.push(format!(
-            "utf8view_2mib/complete => chunks>=min={} yields>=min-1={} replay={}/{} batches={} eq={} cnt={cnt} post_drop={post}",
-            chunks >= min_c,
-            yields >= min_c - 1,
+            "utf8view_2mib/complete => chunks>=1={} replay={}/{} batches={} eq={} cnt={cnt} post_drop={post}",
+            chunks >= 1,
             rep.0,
             rep.1,
             out.len(),
             out[0].column(0).as_ref() == exp.as_ref()
         ));
 
-        // Mid-value cancel during pin replacement while previous pins remain charged.
+        // Cancel during pin replacement right after pre-admitting >= 2 MiB while old pins remain charged.
         let (st, pool, probe) =
             budget_stream(replace_sql, Arc::clone(&sc), mk_bs(true)?, 2, 32 << 20)
                 .await?;
-        let mut ev2 = 0usize;
         let (live, post) = cancel_mid_phase(
             st,
             pool,
             probe,
-            |p| p.eviction_pin_copy_chunks.value(),
-            |a, b, p| {
-                if b > a && p.eviction_pin_sizing_chunks.value() >= 2 {
-                    ev2 += 1;
-                }
-                ev2 >= 4
-            },
+            |p| p.eviction_pin_sizing_chunks.value(),
+            |a, b, _| b >= 2 && b > a,
         )
         .await?;
         tr.push(format!(
@@ -880,33 +851,92 @@ missing_z/drop => live>0=true post_drop=0"
             live >= total_b
         ));
 
-        // 5-row `A A A A C` SQL pattern with small injected i32 offset rollover threshold (16 B)
-        // on both plain Binary and Utf8: exact fit (8+8=16) and split (9+8=17) match replay-off.
-        let split_sql = "SELECT f, l, n \
-                         FROM t MATCH_RECOGNIZE (\
-                         ORDER BY ts MEASURES FIRST(A.s) AS f, LAST(A.s) AS l, COUNT(*) AS n \
-                         ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW \
-                         PATTERN (^ A+ C) DEFINE A AS v = 1, C AS v = 2)";
-        let row_lens = |b: &RecordBatch, is_bin: bool| {
-            let byte_len = |col: &ArrayRef| {
-                if is_bin {
-                    col.as_binary::<i32>().value(0).len()
-                } else {
-                    col.as_string::<i32>().value(0).len()
+        // Multi-column Utf8View pinned compaction yields across COARSE_WORK_BATCH_SIZE chunks
+        // and cancels cleanly mid-compaction.
+        let wide_cols =
+            crate::execution::common::progress::COARSE_WORK_BATCH_SIZE * 2 + 2;
+        let mut wide_fields = vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("v", DataType::Int64, false),
+        ];
+        for i in 0..wide_cols {
+            wide_fields.push(Field::new(format!("s{i}"), DataType::Utf8View, false));
+        }
+        let wide_sc = Arc::new(Schema::new(wide_fields));
+        let wide_bs: Vec<_> = (0..3usize)
+            .map(|b| {
+                let r = b * 2..(b + 1) * 2;
+                let mut cols = vec![
+                    i64a(r.clone().map(|i| i as i64)),
+                    i64a(r.map(|i| if i == 5 { 2 } else { 1 })),
+                ];
+                for c in 0..wide_cols {
+                    let v0 = format!("wide-pin-col-{c:04}-batch-{b:02}");
+                    cols.push(Arc::new(StringViewArray::from(vec![v0.as_str(), "tail"])));
                 }
-            };
-            (
-                byte_len(b.column(0)),
-                byte_len(b.column(1)),
-                b.column(2).as_primitive::<Int64Type>().value(0),
-            )
-        };
-        for (lbl, is_bin, len0, len1) in [
-            ("split_bin_fit", true, 8usize, 8usize),
-            ("split_bin_over", true, 9, 8),
-            ("split_utf8_fit", false, 8, 8),
-            ("split_utf8_over", false, 9, 8),
-        ] {
+                Ok(RecordBatch::try_new(Arc::clone(&wide_sc), cols)?)
+            })
+            .collect::<Result<_>>()?;
+        let sel_cols = (0..wide_cols)
+            .map(|i| format!("f{i}"))
+            .chain(std::iter::once("cnt".to_string()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msr_cols = (0..wide_cols)
+            .map(|i| format!("FIRST(A.s{i}) AS f{i}"))
+            .chain(std::iter::once("COUNT(*) AS cnt".to_string()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let wide_sql = format!(
+            "SELECT {sel_cols} FROM t MATCH_RECOGNIZE (\
+             ORDER BY ts MEASURES {msr_cols} \
+             ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW \
+             PATTERN (^ A+ C) DEFINE A AS v = 1, C AS v = 2)"
+        );
+        let (st, pool, probe) =
+            budget_stream(&wide_sql, Arc::clone(&wide_sc), wide_bs.clone(), 2, 4 << 20)
+                .await?;
+        let (out, yields, chunks, rep, post) =
+            drain_counting(st, pool, probe, |p| p.eviction_pin_copy_chunks.value())
+                .await?;
+        let wide_ok = out.len() == 1
+            && out[0]
+                .column(wide_cols)
+                .as_primitive::<Int64Type>()
+                .value(0)
+                == 6
+            && out[0].column(0).as_string_view().value(0) == "wide-pin-col-0000-batch-00"
+            && out[0].column(wide_cols - 1).as_string_view().value(0)
+                == format!("wide-pin-col-{:04}-batch-00", wide_cols - 1);
+        tr.push(format!(
+            "wide_cols/complete => chunks>=3={} yields>=2={} replay={}/{} ok={wide_ok} post_drop={post}",
+            chunks >= 3,
+            yields >= 2,
+            rep.0,
+            rep.1
+        ));
+        let (st, pool, probe) =
+            budget_stream(&wide_sql, wide_sc, wide_bs, 2, 4 << 20).await?;
+        let (live, post) = cancel_mid_phase(
+            st,
+            pool,
+            probe,
+            |p| p.eviction_pin_copy_chunks.value(),
+            |a, b, _| b >= 2 && b > a,
+        )
+        .await?;
+        tr.push(format!(
+            "wide_cols/drop_copy => live>0={} post_drop={post}",
+            live > 0
+        ));
+
+        // Multi-batch pinned Binary and Utf8 (including NULL) match replay-off parity.
+        let pin_sql = "SELECT f, l, n \
+                       FROM t MATCH_RECOGNIZE (\
+                       ORDER BY ts MEASURES FIRST(A.s) AS f, LAST(A.s) AS l, COUNT(*) AS n \
+                       ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW \
+                       PATTERN (^ A+ C) DEFINE A AS v = 1, C AS v = 2)";
+        for (lbl, is_bin) in [("multi_batch_bin", true), ("multi_batch_utf8", false)] {
             let dt = if is_bin {
                 DataType::Binary
             } else {
@@ -915,23 +945,24 @@ missing_z/drop => live>0=true post_drop=0"
             let s_sc = Arc::new(Schema::new(vec![
                 Field::new("ts", DataType::Int64, false),
                 Field::new("v", DataType::Int64, false),
-                Field::new("s", dt, false),
+                Field::new("s", dt, true),
             ]));
-            let payloads = [
-                vec![b'a'; len0],
-                vec![b'b'; len1],
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
+            let payloads: [Option<&[u8]>; 5] = [
+                Some(b"first-payload".as_slice()),
+                None,
+                Some(b"mid-payload".as_slice()),
+                Some(b"last-a-payload".as_slice()),
+                Some(b"end-c".as_slice()),
             ];
             let s_bs: Vec<_> = payloads
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
                     let col: ArrayRef = if is_bin {
-                        Arc::new(BinaryArray::from_vec(vec![p.as_slice()]))
+                        Arc::new(BinaryArray::from_opt_vec(vec![*p]))
                     } else {
-                        Arc::new(StringArray::from(vec![std::str::from_utf8(p).unwrap()]))
+                        let s = p.map(|b| std::str::from_utf8(b).unwrap());
+                        Arc::new(StringArray::from(vec![s]))
                     };
                     Ok(RecordBatch::try_new(
                         Arc::clone(&s_sc),
@@ -941,28 +972,18 @@ missing_z/drop => live>0=true post_drop=0"
                 .collect::<Result<_>>()?;
             let ref_ctx = sql_ctx(true, Arc::clone(&s_sc), s_bs.clone(), 1)?;
             let exp_out = collect(
-                ref_ctx.sql(split_sql).await?.create_physical_plan().await?,
+                ref_ctx.sql(pin_sql).await?.create_physical_plan().await?,
                 ref_ctx.task_ctx(),
             )
             .await?;
-            let exp_row = row_lens(&exp_out[0], is_bin);
-            let (st, pool, probe) = budget_stream_with_offset_limit(
-                split_sql,
-                s_sc,
-                s_bs,
-                1,
-                4 << 20,
-                Some(16),
-            )
-            .await?;
+            let (st, pool, probe) =
+                budget_stream(pin_sql, s_sc, s_bs, 1, 4 << 20).await?;
             let (out, _, _, rep, post) =
                 drain_counting(st, pool, probe, |p| p.eviction_pin_copy_chunks.value())
                     .await?;
-            let got_row = row_lens(&out[0], is_bin);
             assert_eq!(out[0].columns(), exp_out[0].columns());
             tr.push(format!(
-                "{lbl} => got={got_row:?} parity={} replay={}/{} floor>0={} post_drop={post}",
-                got_row == exp_row,
+                "{lbl} => parity=true replay={}/{} floor>0={} post_drop={post}",
                 rep.0,
                 rep.1,
                 rep.2 > 0
@@ -972,12 +993,12 @@ missing_z/drop => live>0=true post_drop=0"
         assert_eq!(
             tr.join("\n"),
             "\
-utf8view_2mib/complete => chunks>=min=true yields>=min-1=true replay=0/0 batches=1 eq=true cnt=10 post_drop=0
+utf8view_2mib/complete => chunks>=1=true replay=0/0 batches=1 eq=true cnt=10 post_drop=0
 utf8view_2mib/replace_cancel => live>=size=true post_drop=0
-split_bin_fit => got=(8, 0, 5) parity=true replay=0/0 floor>0=true post_drop=0
-split_bin_over => got=(9, 0, 5) parity=true replay=0/0 floor>0=true post_drop=0
-split_utf8_fit => got=(8, 0, 5) parity=true replay=0/0 floor>0=true post_drop=0
-split_utf8_over => got=(9, 0, 5) parity=true replay=0/0 floor>0=true post_drop=0"
+wide_cols/complete => chunks>=3=true yields>=2=true replay=0/0 ok=true post_drop=0
+wide_cols/drop_copy => live>0=true post_drop=0
+multi_batch_bin => parity=true replay=0/0 floor>0=true post_drop=0
+multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
         );
         Ok(())
     }

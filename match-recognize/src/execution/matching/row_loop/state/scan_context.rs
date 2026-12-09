@@ -27,6 +27,7 @@ use crate::execution::matching::PartitionKey;
 use crate::execution::matching::PatternMatcher;
 use crate::execution::matching::pattern_optimization::PrunedPatternPreparation;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
+use crate::execution::matching::row_loop::continuation::ActiveVariant;
 use crate::execution::matching::row_loop::continuation::ScanContinuation;
 use crate::execution::matching::row_loop::continuation::ScanFrontiers;
 use crate::execution::matching::row_loop::continuation::ScanResources;
@@ -72,8 +73,6 @@ pub(crate) struct ScanContext {
     resources: ScanResources,
     continuation: Option<ScanContinuation>,
     _stable_resource_memory: MemoryReservation,
-    next_active_program_generation: ActiveProgramGeneration,
-    active_program_generation: Option<ActiveProgramGeneration>,
     pub(crate) collection: CollectionLifecycle,
     #[cfg(test)]
     pub(crate) candidate_discard_count: usize,
@@ -193,22 +192,9 @@ impl ScanContext {
         Ok(())
     }
 
-    pub(crate) fn install_active_variant(
-        &mut self,
-        variant: super::super::continuation::ActiveVariant,
-    ) -> Result<ActiveProgramGeneration> {
-        let generation = self.next_active_program_generation;
-        self.next_active_program_generation = ActiveProgramGeneration::new(
-            generation.get().checked_add(1).ok_or_else(|| {
-                DataFusionError::ResourcesExhausted(format!(
-                    "MATCH_RECOGNIZE active variant generation space exhausted at generation {generation}"
-                ))
-            })?,
-        );
+    pub(crate) fn install_active_variant(&mut self, variant: ActiveVariant) {
         self.retain_lane_variant_memory();
         self.active_variant = Some(variant);
-        self.active_program_generation = Some(generation);
-        Ok(generation)
     }
 
     pub(crate) fn resources_mut(&mut self) -> &mut ScanResources {
@@ -459,8 +445,6 @@ impl ScanContext {
             resources,
             continuation: None,
             _stable_resource_memory: stable_resource_memory,
-            next_active_program_generation: ActiveProgramGeneration::new(1),
-            active_program_generation: None,
             collection: CollectionLifecycle::new(),
             #[cfg(test)]
             candidate_discard_count: 0,
@@ -692,7 +676,6 @@ impl ScanContext {
         self.collection.clear();
         self.retain_lane_variant_memory();
         self.active_variant = None;
-        self.active_program_generation = None;
     }
 
     /// Clear logical state before reusing this allocation for another partition.
@@ -748,7 +731,7 @@ mod collection_operation_tests {
 
     fn bound_context() -> ScanContext {
         let mut context = context();
-        context.active_program_generation = Some(ActiveProgramGeneration::new(2));
+        context.install_active_variant(ActiveVariant::Base);
         context
             .publish_collection_binding(HEAD, 100, 120, false)
             .unwrap();
@@ -832,10 +815,9 @@ mod collection_operation_tests {
             ),
             (
                 (|context: &mut ScanContext| {
-                    context.active_program_generation =
-                        Some(ActiveProgramGeneration::new(9))
+                    context.active_variant = None;
                 }) as fn(&mut ScanContext),
-                vec!["expected 2", "supplied 9"],
+                vec!["no active executable variant"],
             ),
         ] {
             let mut context = bound_context();
@@ -850,6 +832,13 @@ mod collection_operation_tests {
                 "{error}"
             );
         }
+        let error = context()
+            .publish_collection_binding(HEAD, 100, 120, false)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no active executable variant"),
+            "{error}"
+        );
         let mut residual = context();
         residual.cursor.row_idx = 1;
         let error = residual.validate_collection_start(PARTITION).unwrap_err();
@@ -961,7 +950,6 @@ pub(crate) struct CollectionWindow {
 #[derive(Debug, Clone)]
 struct CollectionBinding {
     identity: CollectionIdentity,
-    active_program_generation: ActiveProgramGeneration,
     window: CollectionWindow,
     provider_backing: Arc<MultiBatchBoolColumnsBacking>,
 }
@@ -1115,7 +1103,6 @@ impl CollectionLifecycle {
             || scan.selection_is_open()
             || scan.cursor != Default::default()
             || scan.active_variant.is_some()
-            || scan.active_program_generation.is_some()
             || self.is_preparing()
         {
             return datafusion::common::internal_err!(
@@ -1161,18 +1148,9 @@ impl CollectionLifecycle {
                 supplied_identity
             );
         }
-        let supplied_program_generation =
-            scan.active_program_generation.ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "MATCH_RECOGNIZE collection variant generation mismatch: expected {}, supplied <none>",
-                    expected.active_program_generation
-                ))
-            })?;
-        if supplied_program_generation != expected.active_program_generation {
+        if scan.active_variant.is_none() {
             return datafusion::common::internal_err!(
-                "MATCH_RECOGNIZE collection variant generation mismatch: expected {}, supplied {}",
-                expected.active_program_generation,
-                supplied_program_generation
+                "MATCH_RECOGNIZE collection Resume has no active executable variant"
             );
         }
         if scan.selected_output.is_some()
@@ -1277,16 +1255,13 @@ impl ScanContext {
         provider_backing: Arc<MultiBatchBoolColumnsBacking>,
     ) -> Result<PreparedCollectionBinding> {
         let identity = self.required_partition_identity("collection continuation")?;
-        let active_program_generation =
-            self.active_program_generation.ok_or_else(|| {
-                DataFusionError::Internal(
-                    "MATCH_RECOGNIZE collection has no active variant generation"
-                        .to_string(),
-                )
-            })?;
+        if self.active_variant.is_none() {
+            return datafusion::common::internal_err!(
+                "MATCH_RECOGNIZE collection has no active executable variant"
+            );
+        }
         let binding = CollectionBinding {
             identity,
-            active_program_generation,
             window,
             provider_backing,
         };

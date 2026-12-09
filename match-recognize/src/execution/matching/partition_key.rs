@@ -213,19 +213,6 @@ impl OwnedPartitionKey {
         }))
     }
 
-    /// Return the single source row and column arrays for compaction, or `None`
-    /// when this key carries no value columns.
-    pub(crate) fn compaction_source(
-        &self,
-    ) -> Option<(usize, &[datafusion::arrow::array::ArrayRef])> {
-        let batch = self.batch.as_ref()?;
-        if batch.values.num_columns() == 0 {
-            return None;
-        }
-        let source_row = if batch.grouped.is_some() { 0 } else { self.row };
-        Some((source_row, batch.values.columns()))
-    }
-
     /// Compact into an owned 1-row `PartitionKeyBatch` with its own persistent
     /// `MemoryReservation` (`_shared_backing: None`), detaching flat byte views.
     pub(crate) fn compact_single_row(
@@ -236,7 +223,7 @@ impl OwnedPartitionKey {
             return Ok(shared_empty_partition_key());
         };
         let compacted_group_start = self.group_start();
-        let Some((source_row, src_columns)) = self.compaction_source() else {
+        if batch.values.num_columns() == 0 {
             return Ok(match compacted_group_start {
                 None => shared_empty_partition_key(),
                 Some(_) => Arc::new(Self {
@@ -245,24 +232,37 @@ impl OwnedPartitionKey {
                     compacted_group_start,
                 }),
             });
-        };
+        }
+        let source_row = if batch.grouped.is_some() { 0 } else { self.row };
+        let src_columns = batch.values.columns();
+        // Bind `memory` first so partial compacted arrays drop before releasing
+        // the lease on error.
         let memory = state_memory.new_empty();
-        let planning_bytes =
-            crate::execution::common::compaction::plan_storage_bytes(src_columns.len())?;
-        memory.try_grow(planning_bytes)?;
-        let extra_peak = open_key_peak_bytes(src_columns.len())?;
-        let mut job = crate::execution::common::compaction::FlatCompactionJob::new(
-            src_columns.len(),
-        );
-        let indices = [(0, source_row)];
-        while !job.advance_chunk(
-            &indices,
-            |col, _| Ok(Arc::clone(&src_columns[col])),
-            &memory,
-            extra_peak,
-            &mut |_| Ok(()),
-        )? {}
-        finish_compacted_key(batch, compacted_group_start, job.finish()?, memory)
+        let estimated = crate::execution::common::compaction::estimate_single_row_bytes(
+            src_columns,
+            source_row,
+        )?;
+        memory.try_grow(estimated)?;
+        let columns = crate::execution::common::compaction::compact_single_row_columns(
+            src_columns,
+            source_row,
+        )?;
+        let opts = datafusion::arrow::record_batch::RecordBatchOptions::new()
+            .with_row_count(Some(1));
+        let values =
+            RecordBatch::try_new_with_options(batch.values.schema(), columns, &opts)?;
+        memory.try_resize(values.get_array_memory_size())?;
+        Ok(Arc::new(Self {
+            batch: Some(Arc::new(PartitionKeyBatch {
+                values,
+                grouped: None,
+                schema_owner: batch.schema_owner.clone(),
+                _memory: memory,
+                _shared_backing: None,
+            })),
+            row: 0,
+            compacted_group_start,
+        }))
     }
 
     pub(crate) fn group_start(&self) -> Option<usize> {
@@ -369,125 +369,6 @@ pub(crate) fn key_memory_overflow() -> DataFusionError {
     DataFusionError::ResourcesExhausted(
         "MATCH_RECOGNIZE partition-key memory exceeds usize".into(),
     )
-}
-
-fn open_key_peak_bytes(num_cols: usize) -> Result<usize> {
-    num_cols
-        .checked_mul(size_of::<datafusion::arrow::array::ArrayRef>())
-        .and_then(|b| b.checked_add(size_of::<PartitionKeyBatch>()))
-        .ok_or_else(key_memory_overflow)
-}
-
-fn finish_compacted_key(
-    batch: &PartitionKeyBatch,
-    compacted_group_start: Option<usize>,
-    columns: Vec<datafusion::arrow::array::ArrayRef>,
-    memory: MemoryReservation,
-) -> Result<PartitionKey> {
-    let vec_bytes = columns
-        .capacity()
-        .checked_mul(size_of::<datafusion::arrow::array::ArrayRef>())
-        .ok_or_else(key_memory_overflow)?;
-    let opts = datafusion::arrow::record_batch::RecordBatchOptions::new()
-        .with_row_count(Some(1));
-    let values =
-        RecordBatch::try_new_with_options(batch.values.schema(), columns, &opts)?;
-    let retained =
-        crate::execution::common::compaction::flat_batch_memory_bytes(&values)?
-            .checked_add(vec_bytes)
-            .and_then(|b| b.checked_add(size_of::<PartitionKeyBatch>()))
-            .ok_or_else(key_memory_overflow)?;
-    memory.try_resize(retained)?;
-    Ok(Arc::new(OwnedPartitionKey {
-        batch: Some(Arc::new(PartitionKeyBatch {
-            values,
-            grouped: None,
-            schema_owner: batch.schema_owner.clone(),
-            _memory: memory,
-            _shared_backing: None,
-        })),
-        row: 0,
-        compacted_group_start,
-    }))
-}
-
-/// Resumable 3-stage (`Plan -> Pre-admit -> Chunked Fill`) open partition-key
-/// compaction state kept private and charged across cooperative yields.
-pub(crate) struct OpenKeyCompaction {
-    key: PartitionKey,
-    source_row: usize,
-    job: crate::execution::common::compaction::FlatCompactionJob,
-    // Declared last so partial output buffers in `job` drop before releasing the lease.
-    memory: MemoryReservation,
-}
-
-impl OpenKeyCompaction {
-    pub(crate) fn new(
-        key: PartitionKey,
-        state_memory: &MemoryReservation,
-    ) -> Result<Self> {
-        let (source_row, cols) = key.compaction_source().ok_or_else(|| {
-            DataFusionError::Internal(
-                "MATCH_RECOGNIZE OpenKeyCompaction started on empty partition key".into(),
-            )
-        })?;
-        let memory = state_memory.new_empty();
-        let planning_bytes =
-            crate::execution::common::compaction::plan_storage_bytes(cols.len())?;
-        memory.try_grow(planning_bytes)?;
-        Ok(Self {
-            source_row,
-            job: crate::execution::common::compaction::FlatCompactionJob::new(cols.len()),
-            key,
-            memory,
-        })
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn is_copying(&self) -> bool {
-        self.job.is_filling()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn is_mid_value(&self) -> bool {
-        self.job.is_mid_value()
-    }
-
-    /// Advance open-key compaction by at most one cooperative chunk across
-    /// `Plan`, `Pre-admit`, and `Chunked Fill`.
-    pub(crate) fn advance_chunk(
-        &mut self,
-        completed: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<bool> {
-        let (_, src_cols) = self
-            .key
-            .compaction_source()
-            .expect("OpenKeyCompaction holds non-empty key");
-        let indices = [(0, self.source_row)];
-        let extra_peak = open_key_peak_bytes(src_cols.len())?;
-        self.job.advance_chunk(
-            &indices,
-            |col, _| Ok(Arc::clone(&src_cols[col])),
-            &self.memory,
-            extra_peak,
-            completed,
-        )
-    }
-
-    /// Assemble the compacted 1-row `PartitionKey` and reconcile the reservation.
-    pub(crate) fn finish(self) -> Result<PartitionKey> {
-        // Bind `memory` first so locals drop before releasing the lease on error.
-        let Self {
-            memory, key, job, ..
-        } = self;
-        let batch = key
-            .batch
-            .as_ref()
-            .expect("OpenKeyCompaction holds non-empty key");
-        finish_compacted_key(batch, key.group_start(), job.finish()?, memory)
-    }
 }
 
 #[cfg(test)]

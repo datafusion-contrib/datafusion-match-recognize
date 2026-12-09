@@ -172,7 +172,7 @@ impl PatternMatcher {
         if !reused_provider || starting {
             if starting {
                 scan_ctx.prepare_collection_start(provider_origin);
-                scan_ctx.install_active_variant(variant.clone())?;
+                scan_ctx.install_active_variant(variant.clone());
                 if !variant.is_base()
                     && let Some(metrics) = &self.services.metrics
                 {

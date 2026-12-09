@@ -1699,19 +1699,20 @@ mod tests {
             Ok(driver)
         };
 
-        let run_open_head = |driver: &mut CollectionTestDriver| -> Result<()> {
-            driver.scratch.as_mut().unwrap().install_active_variant(
-                ActiveVariant::base(driver.matcher.program.base_variant()),
-            )?;
-            let mut scan = candidates(driver);
-            scan.setup.final_flush = false;
-            scan.setup.total_rows = scan.end_row;
-            scan.min_match_rows = 2;
-            scan.yield_policy = YieldPolicy::Disabled;
-            let (step, _) = scan.run()?;
-            assert_eq!(step, ComputeStep::Complete);
-            Ok(())
-        };
+        let run_open_head =
+            |driver: &mut CollectionTestDriver| -> Result<()> {
+                driver.scratch.as_mut().unwrap().install_active_variant(
+                    ActiveVariant::base(driver.matcher.program.base_variant()),
+                );
+                let mut scan = candidates(driver);
+                scan.setup.final_flush = false;
+                scan.setup.total_rows = scan.end_row;
+                scan.min_match_rows = 2;
+                scan.yield_policy = YieldPolicy::Disabled;
+                let (step, _) = scan.run()?;
+                assert_eq!(step, ComputeStep::Complete);
+                Ok(())
+            };
 
         // 1. Disjoint in-batch matches ending cleanly at batch boundary (B8-shape):
         //    all 16 four-row matches execute on DirectLinear with zero Lane starts.
