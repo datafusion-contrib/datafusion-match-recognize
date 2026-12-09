@@ -122,6 +122,31 @@ pub(crate) fn rows_projection_expr(
 }
 
 fn is_null_on_unmatched_row(expr: &Expr, plan: &LogicalPlan) -> bool {
+    match expr {
+        // Identity metadata-preserving casts keep NULLs NULL on unmatched rows.
+        Expr::Cast(cast)
+            if cast
+                .expr
+                .get_type(plan.schema())
+                .is_ok_and(|dt| dt == *cast.field.data_type()) =>
+        {
+            return is_null_on_unmatched_row(&cast.expr, plan);
+        }
+        // Single-branch `CASE WHEN __mr_classifier IS NOT NULL THEN x END` is
+        // already NULL on every unmatched row; avoid redundant outer CASE
+        // nesting that pushes custom-named REE arrays off `InfallibleExprOrNull`.
+        Expr::Case(case)
+            if case.expr.is_none()
+                && case.else_expr.is_none()
+                && matches!(
+                    case.when_then_expr.as_slice(),
+                    [(when, _)] if **when == super::is_matched_expr()
+                ) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
     let Expr::Column(c) = expr else {
         return false;
     };
@@ -1507,7 +1532,7 @@ mod expr_rebasing_tests {
     #[cfg(feature = "sql")]
     #[tokio::test]
     async fn sibling_navigation_measures_skip_unreachable_halo_rows() -> Result<()> {
-        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::array::{Array, ArrayRef, Int64Array};
         use datafusion::arrow::record_batch::RecordBatch;
         use datafusion::execution::SessionStateBuilder;
 
@@ -1611,6 +1636,53 @@ mod expr_rebasing_tests {
                 &m
             );
         }
+        // Bare measure over custom-named REE column in ALL ROWS WITH
+        // UNMATCHED ROWS avoids nested CASE -> filter_run_end_array schema error.
+        let ree_type = DataType::RunEndEncoded(
+            Arc::new(Field::new("custom_runs", DataType::Int32, false)),
+            Arc::new(Field::new("custom_vals", DataType::Int64, true)),
+        );
+        let ree = datafusion::arrow::array::RunArray::try_new(
+            &datafusion::arrow::array::Int32Array::from(vec![1_i32, 3]),
+            &Int64Array::from(vec![Some(10_i64), Some(20)]),
+        )?
+        .into_data()
+        .into_builder()
+        .data_type(ree_type.clone())
+        .build()?;
+        let ree_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("seq", DataType::Int64, false),
+                Field::new("r", ree_type.clone(), true),
+            ])),
+            vec![Arc::clone(&seqs), datafusion::arrow::array::make_array(ree)],
+        )?;
+        ctx.register_batch("ree_t", ree_batch)?;
+        // Drop outer `ORDER BY` so DataFusion does not add a multi-partition
+        // `SortPreservingMergeExec` (upstream Arrow 60 REE interleave resets
+        // custom child field names); `MatchRecognize` already preserves `seq`.
+        let ree_out = ctx
+            .sql(
+                "SELECT seq, m FROM ree_t MATCH_RECOGNIZE (ORDER BY seq \
+                 MEASURES r AS m ALL ROWS PER MATCH WITH UNMATCHED ROWS \
+                 PATTERN (A) DEFINE A AS seq = 2)",
+            )
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(ree_out[0].schema().field(1).data_type(), &ree_type);
+        datafusion::common::assert_batches_eq!(
+            [
+                "+-----+----+",
+                "| seq | m  |",
+                "+-----+----+",
+                "| 1   |    |",
+                "| 2   | 20 |",
+                "| 3   |    |",
+                "+-----+----+"
+            ],
+            &ree_out
+        );
         Ok(())
     }
 }
