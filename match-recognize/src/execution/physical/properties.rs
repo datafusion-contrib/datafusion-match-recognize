@@ -261,8 +261,6 @@ pub(super) struct PhysicalPropertiesInput<'a> {
     /// Every emitted row comes from a distinct input row, without synthetic rows.
     /// This guarantee is independent of whether those rows retain their order.
     pub(super) preserves_input_uniqueness: bool,
-    /// The selected runtime can advance several logical partitions out of order.
-    pub(super) interleaves_logical_partitions: bool,
     pub(super) ordered_unmatched: bool,
     pub(super) rows_per_match: &'a RowsPerMatch,
     pub(super) retention: PartitionRetention,
@@ -296,8 +294,7 @@ impl<'a> PropertiesBuilder<'a> {
                 || !matches!(
                     input.rows_per_match,
                     RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched)
-                ))
-            && (input.partition_by.is_empty() || !input.interleaves_logical_partitions);
+                ));
         let projection = OutputProjectionContext::new(
             input.schema,
             input.input,
@@ -398,8 +395,8 @@ impl<'a> PropertiesBuilder<'a> {
             self.preserves_input_uniqueness,
         )?;
 
-        // Unmatched rows and a runtime that interleaves logical partitions can
-        // place later partitions' matches before earlier partitions finish.
+        // Unordered unmatched rows and bypassed Never plans do not preserve
+        // partition ordering.
         if !self.preserves_partition_order {
             return Ok(eq_properties);
         }
@@ -606,7 +603,6 @@ mod tests {
             zero_output_navigation: spec.navigation_offsets().is_zero(),
             maintains_input_order: true,
             preserves_input_uniqueness: true,
-            interleaves_logical_partitions: false,
             ordered_unmatched: false,
             rows_per_match: &mode,
             retention: PartitionRetention::ThresholdSafe,
@@ -1432,7 +1428,6 @@ mod tests {
                     zero_output_navigation: spec.navigation_offsets().is_zero(),
                     maintains_input_order: true,
                     preserves_input_uniqueness: true,
-                    interleaves_logical_partitions: false,
                     ordered_unmatched: false,
                     rows_per_match: &rows_per_match,
                     retention,
@@ -1479,22 +1474,15 @@ mod tests {
             vec![],
         );
         let order_by = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&b))]);
-        for (mode, partitioned, interleaved, ordered) in [
-            (RowsPerMatch::OneRow, true, false, true),
+        let partition_by = vec![Arc::clone(&a)];
+        let ordered_indices = ordered_partition_by_indices(&partition_by, &input)?;
+        for (mode, ordered) in [
+            (RowsPerMatch::OneRow, true),
             (
                 RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched),
-                true,
-                false,
                 false,
             ),
-            (RowsPerMatch::OneRow, true, true, false),
-            (RowsPerMatch::OneRow, false, true, true),
         ] {
-            let partition_by = partitioned
-                .then(|| Arc::clone(&a))
-                .into_iter()
-                .collect::<Vec<_>>();
-            let ordered_indices = ordered_partition_by_indices(&partition_by, &input)?;
             let builder = PropertiesBuilder::try_new(PhysicalPropertiesInput {
                 input: &input,
                 schema: &schema,
@@ -1505,7 +1493,6 @@ mod tests {
                 zero_output_navigation: spec.navigation_offsets().is_zero(),
                 maintains_input_order: true,
                 preserves_input_uniqueness: true,
-                interleaves_logical_partitions: interleaved,
                 ordered_unmatched: false,
                 rows_per_match: &mode,
                 retention: PartitionRetention::ThresholdSafe,

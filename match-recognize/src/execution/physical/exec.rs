@@ -1091,13 +1091,6 @@ impl ExecutionPlan for MatchRecognizePatternExec {
             ),
         };
 
-        log::debug!(
-            "Calling execute_pattern with interleaves_logical_partitions={}",
-            self.program()
-                .stream_requirements()
-                .interleaves_logical_partitions
-        );
-
         // Small cores need session-sized batches; large cores must not shrink
         // their output batches and stall workers behind the ordered merge.
         // When `fetch` is set, clamp coalescing to `fetch` so we flush and stop early.
@@ -1234,9 +1227,8 @@ impl ExecutionPlan for MatchRecognizePatternExec {
     ///
     /// Order is preserved only if:
     /// - `AFTER MATCH SKIP` is `PastLastRow`, so matches do not overlap;
-    /// - PREV/NEXT output offsets are zero, so no navigation context can reorder rows;
-    /// - the rows-per-match mode does not emit unmatched rows; and
-    /// - Deferred evaluation cannot interleave multiple logical partitions.
+    /// - PREV/NEXT output offsets are zero, so no navigation context can reorder rows; and
+    /// - the rows-per-match mode does not emit unordered unmatched rows.
     ///
     /// Navigation context invalidates inherited input ordering, while valid
     /// match-number/sequence orderings remain available in the plan properties.

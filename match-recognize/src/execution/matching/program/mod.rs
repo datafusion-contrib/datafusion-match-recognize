@@ -143,7 +143,14 @@ impl ExecutableMatchProgram {
             RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::WithUnmatched)
         ) && matches!(self.after_match_skip(), ResolvedAfterMatchSkip::PastLastRow)
             && !self.output_plan().stream().emits_navigation_buffer_rows()
-            && !self.stream_requirements().interleaves_logical_partitions
+    }
+
+    pub(crate) fn stream_requirements(&self) -> StreamRequirements {
+        StreamRequirements {
+            independent_candidate_starts: self.match_aware_symbols().is_empty()
+                && !self.has_global_match_number_predicate(),
+            needs_complete_partition: self.has_deferred_history_operations(),
+        }
     }
 
     /// Grouped input can avoid gathering unused columns. Derived fields are
@@ -533,5 +540,4 @@ impl PreparedMatcherProgram {
 pub(crate) struct StreamRequirements {
     pub(crate) independent_candidate_starts: bool,
     pub(crate) needs_complete_partition: bool,
-    pub(crate) interleaves_logical_partitions: bool,
 }
