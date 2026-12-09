@@ -1894,3 +1894,24 @@ async fn normalize_wire_expr_handles_empty_and_mixed_non_nullable_map_literals()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn filtered_dual_registered_window_measure_preserves_filter_on_roundtrip()
+-> Result<()> {
+    use datafusion::common::ScalarValue;
+
+    let ctx = context_with_input().await?;
+    let sql = "SELECT ts, nv FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES NTH_VALUE(B.price, 1) AS nv ALL ROWS PER MATCH PATTERN (A+ B+) DEFINE A AS price < 14, B AS price >= 14)";
+    let direct = sql_plan(&ctx, sql).await?;
+    let expected_columns = [("ts", DataType::Int64, true), ("nv", DataType::Int64, true)];
+    let expected_rows = [
+        vec![1_i64.into(), ScalarValue::Int64(None)],
+        vec![2_i64.into(), ScalarValue::Int64(None)],
+        vec![3_i64.into(), 14_i64.into()],
+    ];
+    let state = ctx.state();
+    for plan in [direct.clone(), state.optimize(&direct)?] {
+        assert_roundtrip_output(&ctx, plan, &expected_columns, &expected_rows).await?;
+    }
+    Ok(())
+}

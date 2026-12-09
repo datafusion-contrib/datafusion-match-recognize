@@ -1027,7 +1027,7 @@ async fn nested_window_output_types_preserve_inferred_field_properties() -> Resu
             Field::new("keep", DataType::Boolean, false),
         ]))?);
         let mut window = test_window(true, None, false);
-        window.fun = WindowFunctionDefinition::WindowUDF(state.udwf("first_value")?);
+        window.fun = WindowFunctionDefinition::AggregateUDF(state.udaf("first_value")?);
         window.params.filter = Some(Box::new(col("keep")));
         let original = Expr::WindowFunction(Box::new(window.clone()));
 
@@ -1150,14 +1150,15 @@ async fn window_modifiers_reject_malformed_envelopes() -> Result<()> {
     let state = test_state();
     let schema = Arc::new(test_schema());
     let window = test_window(true, Some(NullTreatment::IgnoreNulls), true);
-    let (encoded, extensions) = encode_test_window(&state, &schema, &window)?;
-    let signature = &extensions.functions[&encoded.function_reference];
+    let (encoded, mut extensions) = encode_test_window(&state, &schema, &window)?;
+    let signature = extensions.functions[&encoded.function_reference].clone();
     let original_signature = signature.strip_prefix(WINDOW_WRAPPER_PREFIX_V1).unwrap();
     let original_anchor = extensions
         .functions
         .iter()
         .find_map(|(anchor, name)| (name == original_signature).then_some(*anchor))
         .unwrap();
+    let udwf_envelope = encoded.clone();
     let consumer = MatchRecognizeSubstraitConsumer::new(&extensions, &state);
 
     // Each malformed envelope changes one field on the valid wrapper.
@@ -1228,6 +1229,95 @@ async fn window_modifiers_reject_malformed_envelopes() -> Result<()> {
             "expected {reason}: {error}"
         );
     }
+
+    let mut udwf_filtered = test_window(true, None, false);
+    udwf_filtered.fun = WindowFunctionDefinition::WindowUDF(state.udwf("first_value")?);
+    let err = encode_test_window(&state, &schema, &udwf_filtered).unwrap_err();
+    assert!(
+        err.to_string().contains("aggregate window function"),
+        "{err}"
+    );
+    extensions.functions.insert(original_anchor, "lag".into());
+    extensions.functions.insert(
+        udwf_envelope.function_reference,
+        format!("{WINDOW_WRAPPER_PREFIX_V1}lag"),
+    );
+    let err = MatchRecognizeSubstraitConsumer::new(&extensions, &state)
+        .consume_window_function(&udwf_envelope, &schema)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("aggregate window function"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unwrapped_distinct_dual_registered_window_rebinds_to_aggregate_udf() -> Result<()>
+{
+    let state = test_state();
+    let schema = Arc::new(test_schema());
+    for name in ["first_value", "last_value"] {
+        assert!(state.udwf(name).is_ok());
+        let mut window = test_window(false, None, true);
+        window.fun = WindowFunctionDefinition::AggregateUDF(state.udaf(name)?);
+
+        let (encoded, extensions) = encode_test_window(&state, &schema, &window)?;
+        assert!(
+            !extensions.functions[&encoded.function_reference]
+                .starts_with(WINDOW_WRAPPER_PREFIX_V1)
+        );
+        assert_eq!(encoded.invocation, AggregationInvocation::Distinct as i32);
+
+        let consumer = MatchRecognizeSubstraitConsumer::new(&extensions, &state);
+        let decoded = consumer.consume_window_function(&encoded, &schema).await?;
+        assert_eq!(decoded, Expr::WindowFunction(Box::new(window)));
+        assert!(matches!(
+            &decoded,
+            Expr::WindowFunction(wf)
+                if matches!(wf.fun, WindowFunctionDefinition::AggregateUDF(_))
+                    && wf.params.distinct
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn distinct_window_rejects_non_aggregate_udwf_on_encode_and_decode() -> Result<()> {
+    let state = test_state();
+    let schema = Arc::new(test_schema());
+    let lag = WindowFunctionDefinition::WindowUDF(state.udwf("lag")?);
+
+    for null_treatment in [None, Some(NullTreatment::IgnoreNulls)] {
+        let mut window = test_window(false, null_treatment, true);
+        window.fun = lag.clone();
+        let err = encode_test_window(&state, &schema, &window).unwrap_err();
+        assert!(
+            err.to_string().contains("FILTER or DISTINCT")
+                && err.to_string().contains("aggregate window function"),
+            "{err}"
+        );
+    }
+
+    let mut plain_lag = test_window(false, None, false);
+    plain_lag.fun = lag;
+    let (mut encoded, extensions) = encode_test_window(&state, &schema, &plain_lag)?;
+    assert!(
+        !extensions.functions[&encoded.function_reference]
+            .starts_with(WINDOW_WRAPPER_PREFIX_V1)
+    );
+    encoded.invocation = AggregationInvocation::Distinct as i32;
+    let consumer = MatchRecognizeSubstraitConsumer::new(&extensions, &state);
+    let err = consumer
+        .consume_window_function(&encoded, &schema)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("aggregate window function")
+            && err.to_string().contains("FILTER or DISTINCT"),
+        "{err}"
+    );
     Ok(())
 }
 
