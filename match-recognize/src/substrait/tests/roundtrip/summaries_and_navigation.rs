@@ -1009,7 +1009,6 @@ async fn prepared_window_desugared_exprs_roundtrip() -> Result<()> {
                 DEFINE A AS PREV(A.price BETWEEN 10 AND 20)
             )",
             1_usize,
-            true,
             vec![vec![2_i64.into()], vec![3_i64.into()]],
         ),
         (
@@ -1018,7 +1017,6 @@ async fn prepared_window_desugared_exprs_roundtrip() -> Result<()> {
                 DEFINE A AS PREV(A.price NOT BETWEEN 12 AND 14)
             )",
             1_usize,
-            true,
             vec![vec![2_i64.into()]],
         ),
         (
@@ -1027,7 +1025,6 @@ async fn prepared_window_desugared_exprs_roundtrip() -> Result<()> {
                 DEFINE A AS PREV(CASE A.price WHEN 10 THEN 1 ELSE 0 END) = 1
             )",
             1_usize,
-            true,
             vec![vec![2_i64.into()]],
         ),
         (
@@ -1036,14 +1033,11 @@ async fn prepared_window_desugared_exprs_roundtrip() -> Result<()> {
                 DEFINE A AS PREV(A.price NOT IN (12, 14))
             )",
             1_usize,
-            true,
             vec![vec![2_i64.into()]],
         ),
         // Two distinct non-volatile prepared windows whose ASTs normalize to
-        // the same wire expression. Note: DataFusion's optimizer CSE lifts the
-        // shared subexpression under the Window into `__common_expr_1`, so we
-        // round-trip the unoptimized plan here to exercise prepared-window
-        // collision disambiguation in `align_semantic_output`.
+        // the same wire expression; unoptimized exercises `align_semantic_output`
+        // disambiguation and optimized exercises CSE under `Window`.
         (
             "SELECT ts FROM t MATCH_RECOGNIZE (
                 ORDER BY ts ALL ROWS PER MATCH PATTERN (A+)
@@ -1051,12 +1045,21 @@ async fn prepared_window_desugared_exprs_roundtrip() -> Result<()> {
                     AND PREV(10 <= A.price AND A.price <= 20)
             )",
             2_usize,
-            false,
             vec![vec![2_i64.into()], vec![3_i64.into()]],
+        ),
+        // Two distinct prepared windows sharing a subexpression lifted into
+        // a CSE `__common_expr_*` projection below `Window`.
+        (
+            "SELECT ts FROM t MATCH_RECOGNIZE (
+                ORDER BY ts ALL ROWS PER MATCH PATTERN (A+)
+                DEFINE A AS PREV(A.price + 1, 1) > 0 AND PREV(A.price + 1, 2) > 0
+            )",
+            2_usize,
+            vec![vec![3_i64.into()]],
         ),
     ];
 
-    for (sql, expected_prepared_count, test_optimized, expected_rows) in cases {
+    for (sql, expected_prepared_count, expected_rows) in cases {
         let direct = sql_plan(&ctx, sql).await?;
         let exported = to_substrait_plan_with_match_recognize(&direct, &ctx.state())?;
         let semantic = root_payload(&exported)?;
@@ -1064,11 +1067,16 @@ async fn prepared_window_desugared_exprs_roundtrip() -> Result<()> {
             semantic.prepared_output_fields.len(),
             expected_prepared_count
         );
-        let mut plans = vec![direct.clone()];
-        if test_optimized {
-            plans.push(ctx.state().optimize(&direct)?);
+        let optimized = ctx.state().optimize(&direct)?;
+        if expected_prepared_count == 2 {
+            assert!(
+                optimized
+                    .display_indent()
+                    .to_string()
+                    .contains("__common_expr_")
+            );
         }
-        for plan in plans {
+        for plan in [direct, optimized] {
             assert_roundtrip_output(
                 &ctx,
                 plan,
