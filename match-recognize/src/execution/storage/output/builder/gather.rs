@@ -999,7 +999,6 @@ mod tests {
             Arc::clone(summaries),
             Arc::clone(&compiled),
             16,
-            0,
             new_unbounded_state_memory().new_empty(),
         )?;
         let mut noop = |_| Ok(());
@@ -1072,7 +1071,6 @@ mod tests {
         let mut builder = OutputBatchBuilder::try_new(
             Arc::clone(plan.stream()),
             FLUSH_THRESHOLD,
-            0,
             MemoryConsumer::new("unmatched-prefix-staging-test").register(&pool),
         )?;
 

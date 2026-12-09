@@ -18,11 +18,11 @@
 use super::candidates::ScanWinner;
 use super::*;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
-use crate::execution::matching::ResolvedAfterMatchSkip;
 use crate::execution::matching::path::{
     PathStep, SelectedStepSources, SelectedSteps, is_compact_path_node,
 };
 use crate::execution::matching::row_loop::lane_scan::LaneSelectedRuns;
+use crate::execution::matching::{ResolvedAfterMatchSkip, WinningValue};
 use crate::execution::storage::accumulator::{
     CompactMatchPreparation, ExpandedMatchPreparation, PreparedMatchEmission,
     SelectedPathFill,
@@ -77,6 +77,23 @@ impl SelectedEncodingInput {
             Self::Path(progress) => progress.path.semantic_start(),
             Self::Compact { start, .. } => *start,
         }
+    }
+}
+
+fn winning_register_reader<'a>(
+    matcher: &'a PatternMatcher,
+    lane: &'a lane_scan::LaneScanState,
+    forwarded: &'a mut usize,
+) -> impl FnMut(usize, &datafusion::arrow::datatypes::DataType) -> Option<WinningValue> + 'a
+{
+    move |id: usize, output_type: &datafusion::arrow::datatypes::DataType| {
+        let cell = matcher.bound_state_cells().get(id)?;
+        // Reborrow on each preparation slice. Rejected siblings and
+        // later speculative rows can still occupy the active registers.
+        let winner = lane.incumbent_view().expect("checked selected Lane");
+        let value = cell.winning_value(winner.registers, output_type);
+        *forwarded += usize::from(value.is_some());
+        value
     }
 }
 
@@ -275,7 +292,7 @@ impl MatchAwareCandidates<'_, '_> {
             let partition =
                 self.scan_ctx.partition.absolute_partition_start..self.read_end_row;
             let matcher = &*self.matcher;
-            if let Some(prepared) = self.out.try_prepare_empty_in_batch(
+            if self.out.try_publish_empty_in_batch(
                 self.scan_ctx.partition.next_match_number,
                 at,
                 partition,
@@ -286,18 +303,10 @@ impl MatchAwareCandidates<'_, '_> {
                         .record_completed(units, || matcher.is_aborted())
                 },
             )? {
-                let mut staged = self.pending_output.new_empty();
-                self.out
-                    .prepare_match_publication(&staged, self.pending_output)?;
                 // History retirement can yield or fail; only empty winners with
                 // no deferred history can publish directly.
                 self.scan_ctx.discard_candidate_scan();
                 self.candidate_cleanup_finalized = true;
-                self.out.publish_prepared_match(
-                    prepared,
-                    &mut staged,
-                    self.pending_output,
-                );
                 self.scan_ctx.partition.next_match_number = next_match_number;
                 self.metrics.output_compact_matches.add(1);
                 self.metrics.output_materializations.add(1);
@@ -403,13 +412,7 @@ impl MatchAwareCandidates<'_, '_> {
                 self.setup.input_buffer,
                 &mut resources.scan_state.governor,
                 || matcher.is_aborted(),
-                |id, output_type| {
-                    let cell = matcher.bound_state_cells().get(id)?;
-                    let winner = lane.incumbent_view().expect("checked selected Lane");
-                    let value = cell.winning_value(winner.registers, output_type);
-                    forwarded += usize::from(value.is_some());
-                    value
-                },
+                winning_register_reader(matcher, lane, &mut forwarded),
             )? {
                 self.scan_ctx.discard_candidate_scan();
                 self.candidate_cleanup_finalized = true;
@@ -622,16 +625,7 @@ impl MatchAwareCandidates<'_, '_> {
                         governor,
                         self.yield_policy,
                         || matcher.is_aborted(),
-                        &mut |id, output_type| {
-                            let cell = matcher.bound_state_cells().get(id)?;
-                            // Reborrow on each preparation slice. Rejected siblings and
-                            // later speculative rows can still occupy the active registers.
-                            let winner =
-                                lane.incumbent_view().expect("checked selected Lane");
-                            let value = cell.winning_value(winner.registers, output_type);
-                            forwarded += usize::from(value.is_some());
-                            value
-                        },
+                        &mut winning_register_reader(matcher, lane, &mut forwarded),
                     )?;
                     if forwarded != 0 {
                         self.metrics.output_winning_register_values.add(forwarded);

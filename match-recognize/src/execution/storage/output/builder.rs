@@ -106,17 +106,6 @@ impl OutputBatchBuilder {
             || !self.classifier_bits_builders.is_empty()
     }
 
-    pub(in crate::execution::storage) fn reserve_compact_rows(
-        &mut self,
-        rows: usize,
-        total_class_bytes: usize,
-    ) -> Result<()> {
-        let before = self.class_bytes;
-        self.reserve_classifier_bytes_total(rows, total_class_bytes)?;
-        self.reserve_rows(rows, "compact matched rows")
-            .inspect_err(|_| self.rollback_class_bytes(before))
-    }
-
     /// One unit per row in each populated column; cardinality alone is constant work.
     pub(in crate::execution::storage) fn compact_segment_work(
         &self,
@@ -131,8 +120,7 @@ impl OutputBatchBuilder {
         rows.saturating_mul(columns)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::execution::storage) fn append_reserved_compact_segment(
+    fn append_reserved_compact_segment(
         &mut self,
         rows: usize,
         source_floor: usize,
@@ -180,6 +168,72 @@ impl OutputBatchBuilder {
         work
     }
 
+    /// Append contiguous, already checked symbol segments under one reservation
+    /// and work checkpoint. Gathered input retains sequential row references;
+    /// metadata uses the ordinary builders.
+    pub(in crate::execution::storage) fn append_compact_segments(
+        &mut self,
+        segments: &[(usize, Option<EncodedClassifier<'_>>, bool)],
+        total_rows: usize,
+        source_floor: usize,
+        match_number: i64,
+        first_sequence: i64,
+        completed: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        if self.rows_without_input.is_none() {
+            let end = source_floor.checked_add(total_rows).ok_or_else(|| {
+                DataFusionError::ResourcesExhausted(
+                    "MATCH_RECOGNIZE compact source end exceeds usize".into(),
+                )
+            })?;
+            let _ = absolute_row_from_usize(source_floor, "compact source start")?;
+            let _ = absolute_row_from_usize(end, "compact source end")?;
+        }
+        let mut total_class_bytes = 0usize;
+        if self.class_builder.is_some() {
+            for &(run_rows, classifier, _) in segments {
+                let name_len = classifier.map_or(0, |c| c.name.len());
+                let bytes = run_rows.checked_mul(name_len).ok_or_else(|| {
+                    DataFusionError::ResourcesExhausted(
+                        "MATCH_RECOGNIZE classifier string buffer exceeds i32 offset limit"
+                            .into(),
+                    )
+                })?;
+                total_class_bytes =
+                    total_class_bytes.checked_add(bytes).ok_or_else(|| {
+                        DataFusionError::ResourcesExhausted(
+                            "MATCH_RECOGNIZE classifier byte count overflow".into(),
+                        )
+                    })?;
+            }
+        }
+        let class_before = self.class_bytes;
+        self.reserve_classifier_bytes_total(total_rows, total_class_bytes)?;
+        self.reserve_rows(total_rows, "compact matched rows")
+            .inspect_err(|_| self.rollback_class_bytes(class_before))?;
+        let estimated_work = self.compact_segment_work(total_rows);
+        if let Err(error) = completed(estimated_work + 1) {
+            self.rollback_class_bytes(class_before);
+            return Err(error);
+        }
+        let mut emitted = 0usize;
+        let mut populated_work = 0usize;
+        for &(run_rows, classifier, excluded) in segments {
+            populated_work += self.append_reserved_compact_segment(
+                run_rows,
+                source_floor + emitted,
+                classifier,
+                match_number,
+                first_sequence + emitted as i64,
+                excluded,
+            );
+            emitted += run_rows;
+        }
+        debug_assert_eq!(emitted, total_rows);
+        debug_assert_eq!(populated_work, estimated_work);
+        Ok(())
+    }
+
     /// Append a contiguous, already checked symbol segment. Gathered input
     /// retains sequential row references; metadata uses the ordinary builders.
     #[allow(clippy::too_many_arguments)]
@@ -193,45 +247,25 @@ impl OutputBatchBuilder {
         excluded: bool,
         completed: &mut dyn FnMut(usize) -> Result<()>,
     ) -> Result<()> {
-        if self.rows_without_input.is_none() {
-            let end = source_floor.checked_add(rows).ok_or_else(|| {
-                DataFusionError::ResourcesExhausted(
-                    "MATCH_RECOGNIZE compact source end exceeds usize".into(),
-                )
-            })?;
-            let _ = absolute_row_from_usize(source_floor, "compact source start")?;
-            let _ = absolute_row_from_usize(end, "compact source end")?;
-        }
-        let class_before = self.class_bytes;
-        self.reserve_classified_rows(rows, classifier, "compact matched rows")?;
-        let estimated_work = self.compact_segment_work(rows);
-        if let Err(error) = completed(estimated_work + 1) {
-            self.rollback_class_bytes(class_before);
-            return Err(error);
-        }
-        let work = self.append_reserved_compact_segment(
+        self.append_compact_segments(
+            &[(rows, classifier, excluded)],
             rows,
             source_floor,
-            classifier,
             match_number,
             first_sequence,
-            excluded,
-        );
-        debug_assert_eq!(work, estimated_work);
-        Ok(())
+            completed,
+        )
     }
 
     pub(in crate::execution::storage) fn try_new(
         stream: Arc<ExecutableRowStreamPlan>,
         flush_threshold: usize,
-        pending_row_capacity: usize,
         memory: MemoryReservation,
     ) -> Result<Self> {
         Self::try_new_inner(
             stream,
             SummaryOutputStorage::Ordinary,
             flush_threshold,
-            pending_row_capacity,
             memory,
         )
     }
@@ -241,7 +275,6 @@ impl OutputBatchBuilder {
         summaries: Arc<[ExecutableDirectCountSummary]>,
         automaton: Arc<crate::nfa::CompiledAutomaton>,
         flush_threshold: usize,
-        pending_row_capacity: usize,
         mut memory: MemoryReservation,
     ) -> Result<Self> {
         let mut columns = Vec::new();
@@ -276,7 +309,6 @@ impl OutputBatchBuilder {
                 row_capacity: 0,
             },
             flush_threshold,
-            pending_row_capacity,
             memory,
         )
     }
@@ -285,24 +317,14 @@ impl OutputBatchBuilder {
         stream: Arc<ExecutableRowStreamPlan>,
         summary_output: SummaryOutputStorage,
         flush_threshold: usize,
-        pending_row_capacity: usize,
         memory: MemoryReservation,
     ) -> Result<Self> {
         let layout = &stream;
-        let mut row_refs = Vec::new();
         let rows_without_input = stream
             .spec()
             .passthrough_input_indices()
             .is_empty()
             .then_some(0);
-        if rows_without_input.is_none() {
-            try_reserve_accounted(
-                &mut row_refs,
-                &memory,
-                pending_row_capacity,
-                "pending output row references",
-            )?;
-        }
 
         let has_classifier = layout.has_classifier();
         let has_match_number = layout.match_number_column().is_some();
@@ -331,7 +353,7 @@ impl OutputBatchBuilder {
             classifier_bits_builders,
             summary_output,
             stream,
-            row_refs,
+            row_refs: Vec::new(),
             rows_without_input,
             min_buffered_row: None,
             flush_threshold,
@@ -985,7 +1007,6 @@ mod tests {
         let builder = OutputBatchBuilder::try_new(
             Arc::clone(resolved.stream()),
             16,
-            17,
             new_unbounded_state_memory().new_empty(),
         )
         .unwrap();
@@ -1255,7 +1276,6 @@ mod tests {
                 Arc::clone(summaries),
                 Arc::clone(&compiled),
                 1024,
-                1025,
                 memory.new_empty(),
             )?;
             let baseline = pool.reserved();
@@ -1330,8 +1350,7 @@ mod tests {
             MemoryConsumer::new("visible-output-row-refs-test").register(&pool);
         let blocker = reservation.new_empty();
         blocker.try_grow(LIMIT).unwrap();
-        let mut builder =
-            OutputBatchBuilder::try_new(stream, 16, 0, reservation).unwrap();
+        let mut builder = OutputBatchBuilder::try_new(stream, 16, reservation).unwrap();
 
         let row = representative(0);
         let error = builder.reserve_row(row).unwrap_err();
@@ -1395,17 +1414,17 @@ mod tests {
             let batch =
                 RecordBatch::try_new(Arc::clone(&schema), vec![input, flag]).unwrap();
             let batches = BatchCollection::try_new(vec![batch], schema).unwrap();
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
-                slice_bytes + input_column_slot + headroom,
-            ));
-            builder.memory =
-                MemoryConsumer::new("flush-slice-copy-fallback").register(&pool);
             for (index, sequence) in [(1, 7), (2, 8)] {
                 let mut row = representative(index);
                 row.sequence_number = sequence;
                 builder.reserve_row(row).unwrap();
                 builder.begin_reserved_row(row);
             }
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(
+                slice_bytes + input_column_slot + headroom,
+            ));
+            builder.memory =
+                MemoryConsumer::new("flush-slice-copy-fallback").register(&pool);
 
             let output = builder
                 .flush_collection(&batches, 0, None, &mut |_| Ok(()))
@@ -1439,15 +1458,15 @@ mod tests {
                 ],
                 false,
             );
-            let limit = 1 << 20;
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-            builder.memory = MemoryConsumer::new("assembly-discard-test").register(&pool);
             let row = representative(0);
             builder.reserve_row(row).unwrap();
             let mut completed = |_| Ok(());
             let mut work = CoarseWorkBatch::new(&mut completed);
             builder.append_reserved_row(row, &mut work).unwrap();
             work.finish().unwrap();
+            let limit = 1 << 20;
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+            builder.memory = MemoryConsumer::new("assembly-discard-test").register(&pool);
 
             let columns = vec![batches.batch(0).column(0).slice(0, 1)];
             let memory = builder.memory.new_empty();
@@ -1557,7 +1576,6 @@ mod tests {
         let mut builder = OutputBatchBuilder::try_new(
             Arc::clone(&stream),
             16,
-            0,
             MemoryConsumer::new("classifier-credit-reuse").register(&generous_pool),
         )?;
         builder.reserve_classifier_bytes(1, 3)?;
@@ -1582,7 +1600,6 @@ mod tests {
         let mut tight_builder = OutputBatchBuilder::try_new(
             Arc::clone(&stream),
             16,
-            0,
             MemoryConsumer::new("classifier-tight-pool").register(&tight_pool),
         )?;
         tight_builder.reserve_classifier_bytes(1, 3)?;
@@ -1606,20 +1623,21 @@ mod tests {
         let mut flush_builder = OutputBatchBuilder::try_new(
             stream,
             16,
-            16,
             MemoryConsumer::new("classifier-flush-release").register(&flush_pool),
         )?;
-        let row_ref_bytes = flush_builder.memory.size();
         let classifier = Some(EncodedClassifier {
             symbol: Sym::from_index(1),
             name: "A",
         });
-        for index in 0..3 {
+        // Four rows let `row_refs` grow to capacity 4 on row 3 so row 4 has spare
+        // capacity and keeps `CLASSIFIER_RESERVATION_CHUNK` reserved until flush.
+        for index in [0, 1, 2, 0] {
             let mut row = representative(index);
             row.classifier = classifier;
             flush_builder.reserve_row(row)?;
             flush_builder.begin_reserved_row(row);
         }
+        let row_ref_bytes = flush_builder.row_refs.capacity() * size_of::<AbsoluteRow>();
         assert!(flush_builder.class_bytes > 0);
         assert_eq!(flush_builder.class_reserved, CLASSIFIER_RESERVATION_CHUNK);
         assert_eq!(
@@ -1629,7 +1647,7 @@ mod tests {
         let batch = flush_builder
             .flush_collection(&batches, 0, None, &mut |_| Ok(()))?
             .expect("flushed batch");
-        assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.num_rows(), 4);
         assert_eq!(flush_builder.class_bytes, 0);
         assert_eq!(flush_builder.class_reserved, 0);
         assert_eq!(flush_builder.memory.size(), row_ref_bytes);
