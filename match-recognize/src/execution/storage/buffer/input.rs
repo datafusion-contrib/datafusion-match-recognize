@@ -24,10 +24,9 @@ use crate::execution::common::work::WorkGovernor;
 use crate::execution::matching::{
     PartitionKeyBatch, PartitionKeyRows, PartitionKeySchema,
 };
-use crate::execution::storage::collection::gathered_schema_bytes;
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::datatypes::Schema;
+use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::Result;
 use datafusion::common::heap_size::{DFHeapSize, DFHeapSizeCtx};
@@ -46,8 +45,12 @@ fn prepare_key_schema(
         fields.push(key.expr.return_field(&source.schema)?);
     }
     let schema = Arc::new(Schema::new(fields));
-    let schema_bytes = gathered_schema_bytes(&schema)?
-        .checked_add(schema.fields().heap_size(&mut DFHeapSizeCtx::default()))
+    let schema_bytes = size_of::<Schema>()
+        .checked_add(4 * size_of::<usize>())
+        .and_then(|bytes| bytes.checked_add(width.checked_mul(size_of::<FieldRef>())?))
+        .and_then(|bytes| {
+            bytes.checked_add(schema.fields().heap_size(&mut DFHeapSizeCtx::default()))
+        })
         .ok_or_else(overflow)?;
     schema_memory.try_resize(schema_bytes)?;
     Ok(PartitionKeySchema::new(schema, schema_memory))

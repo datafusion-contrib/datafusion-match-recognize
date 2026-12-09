@@ -43,69 +43,33 @@ pub struct SymbolRelationships {
     pub implies: Vec<(String, String)>,
 }
 
-/// Result of analyzing relationships between two predicates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PredicateRelationship {
-    /// The predicates cannot both be true.
-    Disjoint,
-    /// The left predicate implies the right predicate.
-    Implies,
-    /// The right predicate implies the left predicate.
-    ImpliedBy,
-    /// The predicates imply each other.
-    Equivalent,
-    /// No supported relationship was detected.
-    Unknown,
-}
-
-/// Simplified condition facts reused by implication and disjointness checks.
-struct PredicatePairAnalysis<'a> {
-    simplifier: &'a ExprSimplifier,
-    lhs: &'a Expr,
-    rhs: &'a Expr,
-    lhs_conjuncts: Vec<&'a Expr>,
-    rhs_conjuncts: Vec<&'a Expr>,
-    rhs_disjuncts: Vec<&'a Expr>,
-}
-
-impl<'a> PredicatePairAnalysis<'a> {
-    fn new(lhs: &'a Expr, rhs: &'a Expr, simplifier: &'a ExprSimplifier) -> Self {
-        Self {
+fn is_subset(lhs: &Expr, rhs: &Expr, simplifier: &ExprSimplifier) -> bool {
+    if !expr_uses_symbol_dependent_metadata(lhs)
+        && !expr_uses_symbol_dependent_metadata(rhs)
+        && simplifies_to(
+            lhs.clone().and(Expr::Not(Box::new(rhs.clone()))),
+            false,
             simplifier,
-            lhs,
-            rhs,
-            lhs_conjuncts: split_and(lhs),
-            rhs_conjuncts: split_and(rhs),
-            rhs_disjuncts: split_or(rhs),
-        }
+        )
+    {
+        return true;
     }
 
-    fn is_subset(&self) -> bool {
-        if !expr_uses_symbol_dependent_metadata(self.lhs)
-            && !expr_uses_symbol_dependent_metadata(self.rhs)
-            && simplifies_to(
-                self.lhs.clone().and(Expr::Not(Box::new(self.rhs.clone()))),
-                false,
-                self.simplifier,
-            )
-        {
-            return true;
-        }
-
-        if self.rhs_disjuncts.len() > 1 {
-            return self.rhs_disjuncts.iter().any(|&predicate| {
-                Self::new(self.lhs, predicate, self.simplifier).is_subset()
-            });
-        }
-
-        self.rhs_conjuncts.iter().all(|rhs_conjunct| {
-            !expr_uses_symbol_dependent_metadata(rhs_conjunct)
-                && self.lhs_conjuncts.iter().any(|lhs_conjunct| {
-                    !expr_uses_symbol_dependent_metadata(lhs_conjunct)
-                        && is_pair_subset(lhs_conjunct, rhs_conjunct, self.simplifier)
-                })
-        })
+    let rhs_disjuncts = split_or(rhs);
+    if rhs_disjuncts.len() > 1 {
+        return rhs_disjuncts
+            .into_iter()
+            .any(|predicate| is_subset(lhs, predicate, simplifier));
     }
+
+    let lhs_conjuncts = split_and(lhs);
+    split_and(rhs).into_iter().all(|rhs_conjunct| {
+        !expr_uses_symbol_dependent_metadata(rhs_conjunct)
+            && lhs_conjuncts.iter().any(|&lhs_conjunct| {
+                !expr_uses_symbol_dependent_metadata(lhs_conjunct)
+                    && is_pair_subset(lhs_conjunct, rhs_conjunct, simplifier)
+            })
+    })
 }
 
 /// Safe facts extracted from one `DEFINE` predicate for relationship proofs.
@@ -178,30 +142,6 @@ fn are_leading_prefixes_disjoint(
             .iter()
             .any(|rhs_conjunct| is_pair_disjoint(lhs_conjunct, rhs_conjunct, simplifier))
     })
-}
-
-fn analyze_predicate_relationship(
-    lhs: &AnalyzedPredicate,
-    rhs: &AnalyzedPredicate,
-    simplifier: &ExprSimplifier,
-) -> PredicateRelationship {
-    let (a_implies_b, b_implies_a) = match (&lhs.whole_safe, &rhs.whole_safe) {
-        (Some(expr_a), Some(expr_b)) => (
-            PredicatePairAnalysis::new(expr_a, expr_b, simplifier).is_subset(),
-            PredicatePairAnalysis::new(expr_b, expr_a, simplifier).is_subset(),
-        ),
-        _ => (false, false),
-    };
-
-    match (a_implies_b, b_implies_a) {
-        (true, true) => PredicateRelationship::Equivalent,
-        (true, false) => PredicateRelationship::Implies,
-        (false, true) => PredicateRelationship::ImpliedBy,
-        (false, false) if are_leading_prefixes_disjoint(lhs, rhs, simplifier) => {
-            PredicateRelationship::Disjoint
-        }
-        (false, false) => PredicateRelationship::Unknown,
-    }
 }
 
 /// Analyze predicates using their input types; unsupported proofs remain unknown.
@@ -278,25 +218,29 @@ pub fn analyze_all_symbol_relationships(
 
     for (i, def1) in defines.iter().enumerate() {
         for (j, def2) in defines.iter().enumerate().skip(i + 1) {
-            match analyze_predicate_relationship(
-                &predicates[i],
-                &predicates[j],
-                &simplifier,
-            ) {
-                PredicateRelationship::Disjoint => {
-                    result.disjoint.push((def1.name.clone(), def2.name.clone()));
-                }
-                PredicateRelationship::Implies => {
-                    result.implies.push((def1.name.clone(), def2.name.clone()));
-                }
-                PredicateRelationship::ImpliedBy => {
-                    result.implies.push((def2.name.clone(), def1.name.clone()));
-                }
-                PredicateRelationship::Equivalent => {
-                    result.implies.push((def1.name.clone(), def2.name.clone()));
-                    result.implies.push((def2.name.clone(), def1.name.clone()));
-                }
-                PredicateRelationship::Unknown => {}
+            let (a_implies_b, b_implies_a) =
+                match (&predicates[i].whole_safe, &predicates[j].whole_safe) {
+                    (Some(expr_a), Some(expr_b)) => (
+                        is_subset(expr_a, expr_b, &simplifier),
+                        is_subset(expr_b, expr_a, &simplifier),
+                    ),
+                    _ => (false, false),
+                };
+            if a_implies_b {
+                result.implies.push((def1.name.clone(), def2.name.clone()));
+            }
+            if b_implies_a {
+                result.implies.push((def2.name.clone(), def1.name.clone()));
+            }
+            if !a_implies_b
+                && !b_implies_a
+                && are_leading_prefixes_disjoint(
+                    &predicates[i],
+                    &predicates[j],
+                    &simplifier,
+                )
+            {
+                result.disjoint.push((def1.name.clone(), def2.name.clone()));
             }
         }
     }
@@ -313,11 +257,7 @@ fn simplifies_to(expr: Expr, value: bool, simplifier: &ExprSimplifier) -> bool {
 
 type NormalizedComparison<'a> = (&'a Expr, Operator, &'a Expr);
 
-pub(super) fn is_pair_disjoint(
-    expr1: &Expr,
-    expr2: &Expr,
-    simplifier: &ExprSimplifier,
-) -> bool {
+fn is_pair_disjoint(expr1: &Expr, expr2: &Expr, simplifier: &ExprSimplifier) -> bool {
     let Some((left1, op1, right1)) = normalized_binary_comparison(expr1) else {
         return false;
     };
@@ -348,11 +288,7 @@ pub(super) fn is_pair_disjoint(
     compare_literals(right1, comparison, right2, simplifier)
 }
 
-pub(super) fn is_pair_subset(
-    expr_a: &Expr,
-    expr_b: &Expr,
-    simplifier: &ExprSimplifier,
-) -> bool {
+fn is_pair_subset(expr_a: &Expr, expr_b: &Expr, simplifier: &ExprSimplifier) -> bool {
     if expr_a == expr_b {
         return true;
     }
@@ -472,7 +408,7 @@ fn compare_literals(
         )
 }
 
-pub(super) fn strip_alias(expr: &Expr) -> &Expr {
+fn strip_alias(expr: &Expr) -> &Expr {
     if let Expr::Alias(alias) = expr {
         strip_alias(&alias.expr)
     } else {
@@ -480,11 +416,11 @@ pub(super) fn strip_alias(expr: &Expr) -> &Expr {
     }
 }
 
-pub(super) fn split_and(expr: &Expr) -> Vec<&Expr> {
+fn split_and(expr: &Expr) -> Vec<&Expr> {
     split_by_operator(expr, Operator::And)
 }
 
-pub(super) fn split_or(expr: &Expr) -> Vec<&Expr> {
+fn split_or(expr: &Expr) -> Vec<&Expr> {
     split_by_operator(expr, Operator::Or)
 }
 

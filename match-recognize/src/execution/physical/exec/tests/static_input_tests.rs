@@ -22,7 +22,7 @@ use crate::core::{
     EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeOutputSpec, NavigationOffsets,
     Pattern, RepetitionQuantifier, RowsPerMatch, Symbol,
 };
-use crate::execution::classification::StaticClassification;
+use crate::execution::classification::{StaticClassification, StaticRule};
 use crate::execution::common::scheduling::SliceControl;
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::MatchRecognizeStream;
@@ -239,20 +239,16 @@ fn observed_stream(
         // Classify the same nullable Boolean field as the unpacked control.
         let mut static_program = exec.program().as_ref().clone();
         let column = schema.index_of("__mr_symbol_a")?;
-        let rule = (column, Operator::Eq, ScalarValue::Boolean(Some(true)));
         static_program.classification = Some(Arc::new(
             crate::execution::classification::MatchAwareClassification {
                 demanded: Vec::new(),
                 offsets_only_demanded: false,
                 classifier: Arc::new(
-                    StaticClassification::try_new(
+                    StaticClassification::for_predicates(vec![StaticRule::Literal(
                         column,
-                        static_program
-                            .base_variant()
-                            .active_symbol_columns()
-                            .columns(),
-                        &[rule],
-                    )
+                        Operator::Eq,
+                        ScalarValue::Boolean(Some(true)),
+                    )])
                     .unwrap(),
                 ),
                 predicates: vec![crate::execution::classification::ClassifiedPredicate {

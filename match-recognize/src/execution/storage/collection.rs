@@ -23,9 +23,8 @@ use crate::execution::common::memory::{reserved_vec, try_reserve_accounted};
 use crate::execution::common::progress::CoarseWorkBatch;
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use datafusion::arrow::array::ArrayRef;
-use datafusion::arrow::datatypes::{FieldRef, Schema, SchemaRef};
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::heap_size::{DFHeapSize, DFHeapSizeCtx};
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 use std::mem::size_of;
@@ -44,31 +43,10 @@ pub struct BatchCollection {
     schema: SchemaRef,
 }
 
-pub(in crate::execution) fn gather_size_overflow() -> DataFusionError {
+fn collection_size_overflow() -> DataFusionError {
     DataFusionError::ResourcesExhausted(
-        "MATCH_RECOGNIZE history gather memory size exceeds usize".into(),
+        "MATCH_RECOGNIZE collection size exceeds usize".into(),
     )
-}
-
-pub(crate) fn projected_schema_bytes(schema: &Schema, num_cols: usize) -> Result<usize> {
-    // The projected Schema and Fields slice own their Arc allocations and
-    // field handles. Field contents and schema metadata remain shared with
-    // the source schema; account for referenced metadata conservatively.
-    size_of::<Schema>()
-        .checked_add(4 * size_of::<usize>())
-        .and_then(|bytes| {
-            num_cols
-                .checked_mul(size_of::<FieldRef>())
-                .and_then(|handles| bytes.checked_add(handles))
-        })
-        .and_then(|bytes| {
-            bytes.checked_add(schema.metadata().heap_size(&mut DFHeapSizeCtx::default()))
-        })
-        .ok_or_else(gather_size_overflow)
-}
-
-pub(crate) fn gathered_schema_bytes(schema: &Schema) -> Result<usize> {
-    projected_schema_bytes(schema, schema.fields().len())
 }
 
 /// Exact history replay assembled while its source remains unchanged.
@@ -129,13 +107,8 @@ impl PreparingReplayCollection {
         let handles = batch_count
             .checked_mul(collection.schema.fields().len())
             .and_then(|count| count.checked_mul(size_of::<ArrayRef>()))
-            .ok_or_else(replay_metadata_overflow)?;
-        memory.try_resize(
-            memory
-                .size()
-                .checked_add(handles)
-                .ok_or_else(replay_metadata_overflow)?,
-        )?;
+            .ok_or_else(collection_size_overflow)?;
+        memory.try_grow(handles)?;
         collection.batches = reserved_vec(batch_count, &memory, "replay metadata")?;
         collection.cumulative_rows =
             reserved_vec(batch_count, &memory, "replay metadata")?;
@@ -225,12 +198,6 @@ impl PreparingReplayCollection {
         debug_assert_eq!(self.collection.num_rows(), self.expected_rows);
         (self.collection, self.key_rows, self.memory)
     }
-}
-
-fn replay_metadata_overflow() -> DataFusionError {
-    DataFusionError::ResourcesExhausted(
-        "MATCH_RECOGNIZE replay collection metadata exceeds usize".into(),
-    )
 }
 
 impl BatchCollection {
@@ -431,7 +398,7 @@ impl BatchCollection {
             memory.try_grow(
                 width
                     .checked_mul(size_of::<ArrayRef>())
-                    .ok_or_else(gather_size_overflow)?,
+                    .ok_or_else(collection_size_overflow)?,
             )?;
             columns
                 .try_reserve_exact(width - columns.len())
@@ -481,7 +448,7 @@ impl BatchCollection {
         self.cumulative_rows.push(
             self.num_rows()
                 .checked_add(batch.num_rows())
-                .ok_or_else(gather_size_overflow)?,
+                .ok_or_else(collection_size_overflow)?,
         );
         self.batches.push(batch);
         Ok(())
