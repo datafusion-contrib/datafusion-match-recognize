@@ -38,6 +38,7 @@ use datafusion::common::plan_err;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::functions::core::coalesce;
 use datafusion::functions::core::coalesce::CoalesceFunc;
+use datafusion::logical_expr::type_coercion::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{
     Case, Expr, Operator, binary_expr, col, expr::ScalarFunction, lit,
 };
@@ -93,6 +94,18 @@ pub(super) fn expression_rule(
                     | Operator::Divide
                     | Operator::Modulo
             ) {
+                return None;
+            }
+            // Physical binary kernels do not coerce operands at runtime; reject
+            // uncoerced trees before logical safety analysis or binding.
+            let (lt, rt) = (
+                b.left().data_type(schema).ok()?,
+                b.right().data_type(schema).ok()?,
+            );
+            let coerced = BinaryTypeCoercer::new(&lt, b.op(), &rt)
+                .get_input_types()
+                .ok()?;
+            if coerced != (lt, rt) {
                 return None;
             }
             return Some(binary_expr(
