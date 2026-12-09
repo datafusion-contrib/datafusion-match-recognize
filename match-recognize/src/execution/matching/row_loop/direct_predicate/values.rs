@@ -111,7 +111,7 @@ impl<'a> Value<'a> {
             T::Int8 => Self::I64(word as i8 as i64),
             T::Int16 => Self::I64(word as i16 as i64),
             T::Int32 | T::Date32 | T::Time32(_) => Self::I64(word as i32 as i64),
-            T::Int64 | T::MetadataI64 => Self::I64(word as i64),
+            T::Int64 => Self::I64(word as i64),
             ty if ty.is_temporal() => Self::I64(word as i64),
             _ => return Err(VmError::TypeMismatch),
         })
@@ -306,7 +306,7 @@ impl<'a> Value<'a> {
                 VmScalarType::Int8 => i64::from(wrapping!(a as i8, b as i8)),
                 VmScalarType::Int16 => i64::from(wrapping!(a as i16, b as i16)),
                 VmScalarType::Int32 => i64::from(wrapping!(a as i32, b as i32)),
-                VmScalarType::Int64 | VmScalarType::MetadataI64 => wrapping!(a, b),
+                VmScalarType::Int64 => wrapping!(a, b),
                 _ => check_signed_width(checked!(a, b), ty)?,
             }),
             (Self::U64(a), Self::U64(b)) => Self::U64(match ty {
