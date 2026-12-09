@@ -392,7 +392,6 @@ impl Compiler<'_> {
                                     | T::Int16
                                     | T::Int32
                                     | T::Int64
-                                    | T::MetadataI64
                                     | T::Float64
                                     | T::Decimal128 { .. }
                             ) {
@@ -572,7 +571,6 @@ impl Compiler<'_> {
                         | T::Int16
                         | T::Int32
                         | T::Int64
-                        | T::MetadataI64
                         | T::Float64
                         | T::Decimal128 { .. }
                 ) {
@@ -748,14 +746,6 @@ fn fixed_temporal_interval_delta(
     }
 }
 
-fn normalize(t: VmScalarType) -> VmScalarType {
-    if t == VmScalarType::MetadataI64 {
-        VmScalarType::Int64
-    } else {
-        t
-    }
-}
-
 fn signed_rank(t: VmScalarType) -> Option<u8> {
     use VmScalarType as T;
     match t {
@@ -790,10 +780,8 @@ fn widen_unsigned(a: VmScalarType, b: VmScalarType) -> Option<VmScalarType> {
 
 fn coalesce_scalar_type(a: VmScalarType, b: VmScalarType) -> Option<VmScalarType> {
     use VmScalarType as T;
-    let na = normalize(a);
-    let nb = normalize(b);
-    if na == nb {
-        return Some(if a == b { a } else { na });
+    if a == b {
+        return Some(a);
     }
     if let (
         T::Decimal128 {
@@ -804,7 +792,7 @@ fn coalesce_scalar_type(a: VmScalarType, b: VmScalarType) -> Option<VmScalarType
             precision: p2,
             scale: s2,
         },
-    ) = (na, nb)
+    ) = (a, b)
         && s1 == s2
     {
         return Some(T::Decimal128 {
@@ -812,19 +800,17 @@ fn coalesce_scalar_type(a: VmScalarType, b: VmScalarType) -> Option<VmScalarType
             scale: s1,
         });
     }
-    if let Some(widened) = widen_signed(na, nb).or_else(|| widen_unsigned(na, nb)) {
+    if let Some(widened) = widen_signed(a, b).or_else(|| widen_unsigned(a, b)) {
         return Some(widened);
     }
-    if na.is_string() && nb.is_string() {
-        return Some(na);
+    if a.is_string() && b.is_string() {
+        return Some(a);
     }
     None
 }
 
 fn safe_cast(a: VmScalarType, b: VmScalarType) -> bool {
     use VmScalarType::*;
-    let a = normalize(a);
-    let b = normalize(b);
     a == b
         || signed_rank(a)
             .zip(signed_rank(b))
@@ -857,8 +843,6 @@ fn binary_type(
 ) -> Option<(VmBinaryOp, VmScalarType)> {
     use VmBinaryOp as O;
     use VmScalarType as T;
-    let a = normalize(a);
-    let b = normalize(b);
     let cmp = match op {
         Operator::Eq => Some(O::Eq),
         Operator::NotEq => Some(O::Ne),

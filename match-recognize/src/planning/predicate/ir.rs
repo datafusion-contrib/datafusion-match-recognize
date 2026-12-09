@@ -59,7 +59,6 @@ pub enum VmScalarType {
         precision: u8,
         scale: i8,
     },
-    MetadataI64,
 }
 
 impl VmScalarType {
@@ -70,7 +69,7 @@ impl VmScalarType {
             Self::Int8 => DataType::Int8,
             Self::Int16 => DataType::Int16,
             Self::Int32 => DataType::Int32,
-            Self::Int64 | Self::MetadataI64 => DataType::Int64,
+            Self::Int64 => DataType::Int64,
             Self::UInt8 => DataType::UInt8,
             Self::UInt16 => DataType::UInt16,
             Self::UInt32 => DataType::UInt32,
@@ -151,7 +150,7 @@ impl VmSourceRef {
             | Self::RowValue { ty, .. }
             | Self::StaticScalar { ty, .. } => *ty,
             Self::StaticPredicate { .. } => VmScalarType::Bool,
-            Self::MatchNumber | Self::MatchSequenceNumber => VmScalarType::MetadataI64,
+            Self::MatchNumber | Self::MatchSequenceNumber => VmScalarType::Int64,
         }
     }
 }
