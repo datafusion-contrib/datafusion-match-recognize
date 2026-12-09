@@ -136,8 +136,8 @@ use sql::MatchRecognizePlanner;
 /// Function registration uses the following names:
 ///
 /// - scalar: `match_number`, `match_sequence_number`, `classifier`, `excluded`,
-///   and internal partition-key helpers `__mr_partition_float_key`,
-///   `__mr_volatile_key`, and `__mr_raw_group_key`;
+///   and internal partition-key helpers `__mr_partition_float_key` and
+///   `__mr_volatile_key`;
 /// - window: `first`, `last`, `prev`, and `next`;
 /// - aggregate: `__mr_first_agg`, `__mr_last_agg`, `__mr_prev_agg`, and
 ///   `__mr_next_agg`. Zero-offset match-level `FIRST` and `LAST` continue to

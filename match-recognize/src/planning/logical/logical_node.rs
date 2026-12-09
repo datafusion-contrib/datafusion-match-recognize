@@ -21,7 +21,7 @@ use super::{
     ExecutableMatchProgramInput, LogicalManagedAggregate, LogicalSymbolId,
     LogicalSymbolInput, ManagedAggregateInput, utils,
 };
-#[cfg(any(test, feature = "internal-bench"))]
+#[cfg(test)]
 use crate::core::classifier_bits_col_name;
 use crate::core::{
     EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeOutputSpec, MatchSummaryField,
@@ -42,23 +42,19 @@ use crate::planning::source::{
     canonicalize_bound_match_spec,
 };
 use crate::planning::{MatchRecognizePlanningContext, NamedExpr};
-use datafusion::arrow::array::BinaryViewBuilder;
 use datafusion::arrow::datatypes::DataType;
-use datafusion::arrow::row::{RowConverter, SortField};
-use datafusion::common::float_semantics::has_float_leaf;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, plan_err};
 use datafusion::logical_expr::Extension;
 use datafusion::logical_expr::expr::Cast;
 use datafusion::logical_expr::{
-    ColumnarValue, Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, Projection,
-    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility, col, lit,
+    Expr, ExprFunctionExt, ExprSchemable, LogicalPlan, Projection, col, lit,
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 /// DataFusion's logical-plan node for matching patterns in ordered rows.
 #[derive(Clone, Debug)]
@@ -278,7 +274,7 @@ impl MatchRecognize {
     /// possessive variants are reserved for proven internal optimizations.
     /// Program structure and static predicate dependencies are checked before
     /// resolving static predicate types against the input schema.
-    #[cfg(any(test, feature = "internal-bench"))]
+    #[cfg(test)]
     #[doc(hidden)]
     pub fn try_new(
         input: LogicalPlan,
@@ -459,7 +455,7 @@ impl MatchRecognize {
     }
 }
 
-#[cfg(any(test, feature = "internal-bench"))]
+#[cfg(test)]
 fn validate_programmatic_input(
     schema: &DFSchema,
     program: &LogicalMatchProgramInput,
@@ -826,15 +822,12 @@ impl MatchRecognize {
         };
         let input = self.input().schema();
         let private = input_spec.build_df_schema(input)?;
-        let raw_float_key =
-            self.bound_source().is_none() && program.has_float_partition_keys(input)?;
         if summaries.iter().all(|summary| {
             summary.qualifies_for_direct(
                 program,
                 input_spec,
                 private.as_ref(),
                 input.as_ref(),
-                !raw_float_key,
             )
         }) {
             return Ok(None);
@@ -885,15 +878,6 @@ impl MatchRecognize {
         let mut keys = one_row_group_exprs(program.partition_by());
         for key in &mut keys {
             *key = qualify_columns(key.clone(), rows.schema())?;
-        }
-        if raw_float_key {
-            // Without SQL's prepared key, the matcher uses Arrow total-order
-            // equality. DataFusion GROUP BY normalizes signed zeros and NaNs.
-            for key in &mut keys {
-                if has_float_leaf(&key.get_type(rows.schema())?) {
-                    *key = RAW_GROUP_KEY.call(vec![key.clone()]);
-                }
-            }
         }
         let mut groups = Vec::with_capacity(keys.len());
         for key in keys {
@@ -961,53 +945,6 @@ fn qualify_columns(expr: Expr, schema: &DFSchema) -> Result<Expr> {
         Ok(Transformed::no(node))
     })
     .data()
-}
-
-// Used only for source-less programmatic nodes, which cannot be exported to Substrait.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct RawGroupKey;
-
-static RAW_GROUP_KEY: LazyLock<Arc<ScalarUDF>> =
-    LazyLock::new(|| Arc::new(ScalarUDF::new_from_impl(RawGroupKey)));
-static RAW_KEY_SIGNATURE: LazyLock<Signature> =
-    LazyLock::new(|| Signature::any(1, Volatility::Immutable));
-
-pub(crate) fn raw_group_key_udf() -> Arc<ScalarUDF> {
-    Arc::clone(&RAW_GROUP_KEY)
-}
-
-impl ScalarUDFImpl for RawGroupKey {
-    fn name(&self) -> &str {
-        "__mr_raw_group_key"
-    }
-    fn signature(&self) -> &Signature {
-        &RAW_KEY_SIGNATURE
-    }
-    fn return_type(&self, arg_types: &[DataType]) -> Result<DataType> {
-        if arg_types.len() != 1 {
-            return datafusion::common::internal_err!(
-                "__mr_raw_group_key expects 1 argument, got {}",
-                arg_types.len()
-            );
-        }
-        Ok(DataType::BinaryView)
-    }
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> Result<ColumnarValue> {
-        let [arg] = args.args.as_slice() else {
-            return datafusion::common::internal_err!(
-                "__mr_raw_group_key expects 1 argument, got {}",
-                args.args.len()
-            );
-        };
-        let array = arg.clone().into_array(args.number_rows)?;
-        let encoder = RowConverter::new(vec![SortField::new(array.data_type().clone())])?;
-        let rows = encoder.convert_columns(&[array])?;
-        let mut keys = BinaryViewBuilder::with_capacity(rows.num_rows());
-        for row in rows.iter() {
-            keys.try_append_value(row.as_ref())?;
-        }
-        Ok(ColumnarValue::Array(Arc::new(keys.finish())))
-    }
 }
 
 enum RewriteSlot<'a> {
@@ -1680,7 +1617,6 @@ mod grouped_output_tests {
             &input_spec,
             private.as_ref(),
             input.schema().as_ref(),
-            true,
         ));
 
         let non_nullable = LogicalSelectedMatchSummary::new(
@@ -1692,37 +1628,7 @@ mod grouped_output_tests {
             &input_spec,
             private.as_ref(),
             input.schema().as_ref(),
-            true,
         ));
         Ok(())
-    }
-
-    #[test]
-    fn raw_group_key_rejects_wrong_arity_without_panicking() {
-        use datafusion::arrow::datatypes::Field;
-        use datafusion::common::ScalarValue;
-        use datafusion::common::config::ConfigOptions;
-
-        let f64_field = Arc::new(Field::new("a", DataType::Float64, true));
-        let arg = ColumnarValue::Scalar(ScalarValue::Float64(Some(1.0)));
-        for count in [0, 2] {
-            let types = vec![DataType::Float64; count];
-            assert!(RAW_GROUP_KEY.return_type(&types).is_err());
-            assert!(
-                RAW_GROUP_KEY
-                    .invoke_with_args(ScalarFunctionArgs {
-                        args: vec![arg.clone(); count],
-                        arg_fields: vec![Arc::clone(&f64_field); count],
-                        number_rows: 1,
-                        return_field: Arc::new(Field::new(
-                            "out",
-                            DataType::BinaryView,
-                            true,
-                        )),
-                        config_options: Arc::new(ConfigOptions::default()),
-                    })
-                    .is_err()
-            );
-        }
     }
 }

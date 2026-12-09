@@ -103,11 +103,10 @@ mod vm_assembly;
 /// Internal scalar UDFs emitted into physical plans (for canonical float
 /// partitioning and volatile partition-key tagging) that must be present in
 /// session `FunctionRegistry` so physical protobuf decoding resolves them.
-pub(crate) fn internal_scalar_udfs() -> [Arc<ScalarUDF>; 3] {
+pub(crate) fn internal_scalar_udfs() -> [Arc<ScalarUDF>; 2] {
     [
         phases::partition_float_key_udf(),
         phases::volatile_key_udf(),
-        logical::logical_node::raw_group_key_udf(),
     ]
 }
 

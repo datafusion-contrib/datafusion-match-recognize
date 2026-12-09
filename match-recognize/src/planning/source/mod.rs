@@ -37,7 +37,7 @@ pub use expr::{
 pub use spec::{BoundMatchSpec, CanonicalBoundMatchSpec};
 #[allow(deprecated)]
 pub use validate::validate_pattern_qualifiers;
-#[cfg(any(test, feature = "internal-bench"))]
+#[cfg(test)]
 pub(crate) use validate::validate_source_pattern_quantifiers;
 
 #[cfg(test)]

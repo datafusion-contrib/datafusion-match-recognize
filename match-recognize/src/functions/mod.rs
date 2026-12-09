@@ -97,11 +97,7 @@ mod tests {
         for name in ["first", "last", "prev", "next"] {
             assert_eq!(registry.udwf(name).unwrap().name(), name);
         }
-        for name in [
-            "__mr_partition_float_key",
-            "__mr_volatile_key",
-            "__mr_raw_group_key",
-        ] {
+        for name in ["__mr_partition_float_key", "__mr_volatile_key"] {
             assert_eq!(registry.udf(name).unwrap().name(), name);
         }
         for name in [

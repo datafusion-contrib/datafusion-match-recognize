@@ -1403,7 +1403,7 @@ fn supports_streaming_compaction(dt: &DataType) -> bool {
 
 // `take` copies nested offsets and fixed-width buffers, but byte views still
 // share their old backing buffers. Collect them recursively before retention.
-pub(super) fn compact_array(array: &ArrayRef) -> Result<ArrayRef> {
+fn compact_array(array: &ArrayRef) -> Result<ArrayRef> {
     Ok(match array.data_type() {
         DataType::Utf8View => Arc::new(array.as_string_view().gc()),
         DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
@@ -1974,8 +1974,7 @@ fn string_min_max_loop<'a>(
 // Nested ScalarValue variants can retain their source buffers. Compact the
 // selected row before retaining it across batches, including nested children.
 fn compact_scalar(array: &ArrayRef, row: usize) -> Result<ScalarValue> {
-    let compact = take(array.as_ref(), &UInt64Array::from(vec![row as u64]), None)?;
-    ScalarValue::try_from_array(&compact_array(&compact)?, 0)
+    Ok(ScalarValue::try_from_array(array.as_ref(), row)?.compacted())
 }
 
 #[cfg(test)]

@@ -159,7 +159,6 @@ pub(crate) struct PlannedRuntimePolicy {
     pattern_compile_limits: PatternCompileLimits,
     compact_paths_disabled: bool,
     replay_free_disabled: bool,
-    raw_float_groups: bool,
     retention: PartitionRetention,
     parallel_qualification: Option<HaloQualification>,
     replay_free_pruning: bool,
@@ -171,7 +170,6 @@ fn replay_free_pruning_eligible(
     retention: PartitionRetention,
     compact_paths_disabled: bool,
     replay_free_disabled: bool,
-    raw_float_groups: bool,
 ) -> bool {
     use crate::execution::common::compaction::supports_flat_compaction;
     use crate::execution::matching::SelectedValue;
@@ -188,7 +186,6 @@ fn replay_free_pruning_eligible(
     };
     !replay_free_disabled
         && !compact_paths_disabled
-        && !raw_float_groups
         && retention == PartitionRetention::ThresholdSafe
         && matches!(
             program.after_match_skip(),
@@ -243,7 +240,6 @@ impl PlannedRuntimePolicy {
         pattern_compile_limits: PatternCompileLimits,
         compact_paths_disabled: bool,
         replay_free_disabled: bool,
-        raw_float_groups: bool,
     ) -> Self {
         let program = bound.program.as_ref();
         let retention = PartitionRetention::for_program(program);
@@ -252,7 +248,6 @@ impl PlannedRuntimePolicy {
             retention,
             compact_paths_disabled,
             replay_free_disabled,
-            raw_float_groups,
         );
         let bounded_streaming_memory = replay_free_pruning
             && bound
@@ -264,7 +259,6 @@ impl PlannedRuntimePolicy {
             pattern_compile_limits,
             compact_paths_disabled,
             replay_free_disabled,
-            raw_float_groups,
             retention,
             parallel_qualification: HaloQualification::for_program(program),
             replay_free_pruning,
@@ -391,8 +385,6 @@ pub struct MatchRecognizePatternExec {
     bound: BoundMatchPlan,
     /// Planning decisions applied to each runtime session configuration.
     policy: PlannedRuntimePolicy,
-    /// Programmatic floating keys can retain Arrow's raw total-order identity.
-    raw_float_groups: bool,
     /// Rows where a match may start within each physical halo partition.
     candidate_start_core_rows: Option<NonZeroUsize>,
     /// Optional per-partition row limit pushed down by `LimitPushdown`.
@@ -471,10 +463,9 @@ impl MatchRecognizePatternExec {
         }
         let mapping = if let Some(compact) = compact {
             if let Some((logical, full)) = compact.rebound {
-                // A fresh binding must not restore bypass after raw float groups
-                // or halo planning required ordered, partitioned input.
-                let bypass =
-                    self.bound.layout.bypass_never_ordering && !self.raw_float_groups;
+                // A fresh binding must not restore bypass after halo planning
+                // required ordered, partitioned input.
+                let bypass = self.bound.layout.bypass_never_ordering;
                 self.bound = binder.bind(&logical, &[full])?;
                 self.bound.layout = self
                     .bound
@@ -525,7 +516,6 @@ impl MatchRecognizePatternExec {
             self.policy.pattern_compile_limits,
             self.policy.compact_paths_disabled,
             self.policy.replay_free_disabled,
-            self.raw_float_groups,
         );
         self.policy = if self.candidate_start_core_rows.is_some() {
             refreshed.for_halo()
@@ -572,7 +562,6 @@ impl MatchRecognizePatternExec {
         Ok(Self {
             bound,
             policy: self.policy,
-            raw_float_groups: self.raw_float_groups,
             candidate_start_core_rows: self.candidate_start_core_rows,
             fetch: self.fetch,
             single_partition_fetch: self.single_partition_fetch,
@@ -586,7 +575,6 @@ impl MatchRecognizePatternExec {
         Self {
             bound,
             policy,
-            raw_float_groups: false,
             candidate_start_core_rows: None,
             fetch: None,
             single_partition_fetch: false,
@@ -598,7 +586,6 @@ impl MatchRecognizePatternExec {
     pub(crate) fn from_proto_parts(
         mut bound: BoundMatchPlan,
         policy: PlannedRuntimePolicy,
-        raw_float_groups: bool,
         candidate_start_core_rows: Option<NonZeroUsize>,
         fetch: Option<usize>,
         single_partition_fetch: bool,
@@ -608,7 +595,6 @@ impl MatchRecognizePatternExec {
         Self {
             bound,
             policy,
-            raw_float_groups,
             candidate_start_core_rows,
             fetch,
             single_partition_fetch,
@@ -624,7 +610,6 @@ impl MatchRecognizePatternExec {
         let Self {
             bound,
             policy,
-            raw_float_groups,
             candidate_start_core_rows,
             fetch,
             single_partition_fetch,
@@ -633,33 +618,11 @@ impl MatchRecognizePatternExec {
         crate::proto::pattern_exec::encode_pattern_exec(
             bound,
             *policy,
-            *raw_float_groups,
             *candidate_start_core_rows,
             *fetch,
             *single_partition_fetch,
             ctx,
         )
-    }
-
-    pub(super) fn with_raw_float_groups(mut self, raw_float_groups: bool) -> Self {
-        self.raw_float_groups = raw_float_groups;
-        if raw_float_groups && self.bound.layout.bypass_never_ordering {
-            self.bound.layout = self
-                .bound
-                .layout
-                .rebuild_with_bypass(false, self.program().as_ref())
-                .expect("recomputing layout for raw float groups");
-        }
-        if self.policy.raw_float_groups != raw_float_groups {
-            self.refresh_policy();
-        } else {
-            sync_cache_for_policy_and_fetch(&mut self.bound, self.policy, self.fetch);
-        }
-        self
-    }
-
-    pub(crate) const fn raw_float_groups(&self) -> bool {
-        self.raw_float_groups
     }
 
     pub(crate) fn with_candidate_start_core_rows(
@@ -724,14 +687,13 @@ impl MatchRecognizePatternExec {
         } else {
             original_ordering.clone()
         };
-        // For keyed Halo without raw float grouping and with column partition
-        // keys, omit the synthetic HALO_GROUP_ID and key chunks directly by
-        // `[partition_by..., HALO_CHUNK_ID]`. This keeps chunk IDs collision-free
-        // across multiple partitions/workers (`parallel_keyed = true`), preserves
-        // Hash partitioning for single-stage private_chunk aggregates, and lets
-        // HaloFinalizeExec renumber MATCH_NUMBER() in parallel by key.
+        // For keyed Halo with column partition keys, omit the synthetic
+        // HALO_GROUP_ID and key chunks directly by `[partition_by..., HALO_CHUNK_ID]`.
+        // This keeps chunk IDs collision-free across multiple partitions/workers
+        // (`parallel_keyed = true`), preserves Hash partitioning for single-stage
+        // private_chunk aggregates, and lets HaloFinalizeExec renumber
+        // MATCH_NUMBER() in parallel by key.
         let parallel_keyed = keyed
-            && !self.raw_float_groups
             && partition_by
                 .iter()
                 .all(|expr| expr.downcast_ref::<Column>().is_some())
@@ -750,7 +712,6 @@ impl MatchRecognizePatternExec {
         )?;
         let group_input_index = halo.group_column_index();
         let chunk_input_index = halo.chunk_column_index();
-        let schema_without_chunk = halo.schema_without_chunk();
         let halo: Arc<dyn ExecutionPlan> = Arc::new(halo);
         let group_input_expr = group_input_index.map(|index| {
             Arc::new(Column::new(HALO_GROUP_ID, index)) as Arc<dyn PhysicalExpr>
@@ -787,7 +748,7 @@ impl MatchRecognizePatternExec {
         let mut parallel_finalize_plan: Option<ParallelFinalizePlan> = None;
         let halo_program = Arc::new(if private_chunk {
             original_program
-                .with_appended_passthrough(&repartition.schema(), chunk_input_index)?
+                .with_appended_passthroughs(&repartition.schema(), &[chunk_input_index])?
         } else if needs_match_numbers && parallel_keyed {
             let orig_passthrough =
                 original_program.output_spec().passthrough_input_indices();
@@ -822,15 +783,16 @@ impl MatchRecognizePatternExec {
             original_program
                 .with_appended_passthroughs(&repartition.schema(), &extra_input_indices)?
         } else if needs_match_numbers {
-            let with_group = match group_input_index {
-                Some(group_input_index) => original_program.with_appended_passthrough(
-                    &schema_without_chunk,
-                    group_input_index,
+            match group_input_index {
+                Some(group_input_index) => original_program.with_appended_passthroughs(
+                    &repartition.schema(),
+                    &[group_input_index, chunk_input_index],
                 )?,
-                None => original_program.as_ref().clone(),
-            };
-            with_group
-                .with_appended_passthrough(&repartition.schema(), chunk_input_index)?
+                None => original_program.with_appended_passthroughs(
+                    &repartition.schema(),
+                    &[chunk_input_index],
+                )?,
+            }
         } else {
             // Private keys still partition input and bound core-owned starts.
             // Only global match-number finalization needs them in output.
@@ -988,7 +950,6 @@ impl MatchRecognizePatternExec {
     fn can_bypass_ordering_for_never(&self) -> bool {
         self.bound.layout.bypass_never_ordering
             && self.candidate_start_core_rows.is_none()
-            && !self.raw_float_groups
     }
 }
 
@@ -1065,7 +1026,6 @@ impl ExecutionPlan for MatchRecognizePatternExec {
         Some(Arc::new(Self {
             bound,
             policy: self.policy,
-            raw_float_groups: self.raw_float_groups,
             candidate_start_core_rows: self.candidate_start_core_rows,
             fetch: limit,
             single_partition_fetch,
@@ -1480,7 +1440,7 @@ struct MatcherConsumer {
 
 impl GroupedOrderConsumer for MatcherConsumer {
     fn partition_zeros_normalized(&self) -> bool {
-        // match_consumer excludes raw programmatic floating partition keys.
+        // SQL partition keys normalize floating-point zeros and NaNs before grouping.
         true
     }
 
@@ -1490,10 +1450,7 @@ impl GroupedOrderConsumer for MatcherConsumer {
         let sort = layout.input.downcast_ref::<SortExec>()?;
         // Halo core selection is in physical chunk coordinates. Its logical
         // partition key is not a certificate for grouping complete SQL partitions.
-        // Raw programmatic floating keys distinguish signed zeros and NaN
-        // payloads. The grouped engine uses SQL grouping equality instead.
         if matcher.candidate_start_core_rows.is_some()
-            || matcher.raw_float_groups
             || !within_key_order(
                 layout.partition_by.as_slice(),
                 layout.order_by.as_ref(),
@@ -1549,10 +1506,7 @@ fn compatible_group(
 
 impl MatchRecognizePatternExec {
     fn grouped_input(&self) -> Option<&HashGroupedOrderExec> {
-        if self.bound.layout.grouped_input
-            && self.candidate_start_core_rows.is_none()
-            && !self.raw_float_groups
-        {
+        if self.bound.layout.grouped_input && self.candidate_start_core_rows.is_none() {
             self.bound
                 .layout
                 .input

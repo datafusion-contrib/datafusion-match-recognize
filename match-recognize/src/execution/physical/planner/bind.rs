@@ -1063,8 +1063,6 @@ fn build_executable_output_plan(
             summaries,
         } => {
             let logical_row_schema = input_spec.build_df_schema(mr.input().schema())?;
-            let unprepared_float_keys = mr.bound_source().is_none()
-                && mr.program().has_float_partition_keys(mr.input().schema())?;
             let direct = summaries
                 .iter()
                 .map(|summary| {
@@ -1086,9 +1084,6 @@ fn build_executable_output_plan(
                     };
                     let field = summary.field().clone();
                     let input_index = |column| {
-                        if unprepared_float_keys {
-                            return None;
-                        }
                         let index = logical_row_schema.maybe_index_of_column(column)?;
                         input_spec.passthrough_input_indices().get(index).copied()
                     };

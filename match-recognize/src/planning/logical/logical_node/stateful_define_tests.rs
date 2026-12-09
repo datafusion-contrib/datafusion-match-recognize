@@ -735,49 +735,6 @@ fn necessary_children_exprs_keeps_managed_aggregate_order_by_columns() -> Result
 }
 
 #[test]
-fn unprepared_float_keys_keep_unbounded_edge_summaries_downstream() -> Result<()> {
-    let input = LogicalPlanBuilder::empty(false)
-        .project(vec![lit(0.0_f64).alias("value")])?
-        .build()?;
-    let rows = MatchRecognizeOutputSpec::new(
-        vec![0],
-        MatchMetadataColumn::public_output().to_vec(),
-        vec![],
-    );
-    let Expr::AggregateFunction(mut edge) =
-        datafusion::functions_aggregate::first_last::first_value(
-            col("value"),
-            vec![sequence_sort_expr()],
-        )
-    else {
-        unreachable!()
-    };
-    edge.params.filter = Some(Box::new(
-        crate::planning::logical::selected_row_filter_expr(),
-    ));
-    let schema = rows.build_df_schema(input.schema())?;
-    let (_, field) = Expr::AggregateFunction(edge.clone()).to_field(schema.as_ref())?;
-    let mut program = program_input();
-    program.partition_by = vec![col("value")];
-    program.pattern =
-        Pattern::Repetition(Box::new(named_symbol("A")), RepetitionQuantifier::OneOrMore);
-    program.output = LogicalMatchOutput::selected_summaries(
-        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-        rows,
-        vec![LogicalSelectedMatchSummary::new(
-            MatchSummaryField::new(0, field),
-            edge,
-        )],
-    );
-    assert!(
-        prepared_node(input, program)?
-            .grouped_output_plan()?
-            .is_some()
-    );
-    Ok(())
-}
-
-#[test]
 fn unbounded_distinct_programmatic_aggregates_use_datafusion() -> Result<()> {
     let input = LogicalPlanBuilder::empty(false)
         .project(vec![lit(1_i64).alias("value")])?

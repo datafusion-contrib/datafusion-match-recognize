@@ -61,7 +61,6 @@ struct WireMatchRecognizePatternExec {
     compact_paths_disabled: bool,
     replay_free_disabled: bool,
     requires_bounded_streaming_memory: bool,
-    raw_float_groups: bool,
     candidate_start_core_rows: Option<NonZeroUsize>,
     fetch: Option<usize>,
     single_partition_fetch: bool,
@@ -86,7 +85,6 @@ fn clamp_limits(
 pub(crate) fn encode_pattern_exec(
     bound: &BoundMatchPlan,
     policy: PlannedRuntimePolicy,
-    raw_float_groups: bool,
     candidate_start_core_rows: Option<NonZeroUsize>,
     fetch: Option<usize>,
     single_partition_fetch: bool,
@@ -114,7 +112,6 @@ pub(crate) fn encode_pattern_exec(
         compact_paths_disabled: policy.compact_paths_disabled(),
         replay_free_disabled: policy.replay_free_disabled(),
         requires_bounded_streaming_memory: policy.bounded_streaming_memory(),
-        raw_float_groups,
         candidate_start_core_rows,
         fetch,
         single_partition_fetch,
@@ -199,7 +196,6 @@ impl ExtensionPlanFromProto for MatchRecognizePatternExec {
             limits,
             effective_compact_paths_disabled,
             effective_replay_free_disabled,
-            wire.raw_float_groups,
         );
         if wire.candidate_start_core_rows.is_some() {
             policy = policy.for_halo();
@@ -217,7 +213,6 @@ impl ExtensionPlanFromProto for MatchRecognizePatternExec {
         Ok(Arc::new(MatchRecognizePatternExec::from_proto_parts(
             bound,
             policy,
-            wire.raw_float_groups,
             wire.candidate_start_core_rows,
             wire.fetch,
             wire.single_partition_fetch,

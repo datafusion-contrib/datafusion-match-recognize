@@ -514,7 +514,6 @@ fn fold_one_row_aggregate(plan: &LogicalPlan) -> Result<Option<LogicalPlan>> {
             input_spec,
             private_schema.as_ref(),
             input_schema.as_ref(),
-            true,
         ) {
             return Ok(None);
         }
@@ -817,18 +816,14 @@ pub(crate) fn plan_match_recognize_extension(
     let mut binder =
         PhysicalMatchBinder::new(planner, session_state, planning_ctx, &mr_config);
     let bound = binder.bind(mr, physical_inputs)?;
-    let raw_float_groups = mr.bound_source().is_none()
-        && mr.program().has_float_partition_keys(mr.input().schema())?;
     let policy = PlannedRuntimePolicy::new(
         &bound,
         mr_config.limits.pattern_compile_limits(),
         mr_config.diagnostics.disable_compact_paths,
         mr_config.diagnostics.disable_replay_free_advance,
-        raw_float_groups,
     );
     let halo_bound = bound.clone();
-    let pattern_exec = MatchRecognizePatternExec::new(bound, policy)
-        .with_raw_float_groups(raw_float_groups);
+    let pattern_exec = MatchRecognizePatternExec::new(bound, policy);
     // Static navigation belongs to the ordered input adapter. Bind it before
     // Halo qualification so neighbor requirements cannot be hidden upstream.
     // Stateful programs with upstream windows (for example localized
@@ -884,7 +879,6 @@ pub(crate) fn plan_match_recognize_extension(
             // Keep derived slots in that schema, and leave SQL windows before
             // chunking, instead of reusing the compact ordinary-input mapping.
             let pattern_exec = MatchRecognizePatternExec::new(halo_bound, policy)
-                .with_raw_float_groups(raw_float_groups)
                 .with_match_aware_input(mr, false, &mut binder)?;
             return Ok(Some(pattern_exec.into_halo_pipeline(
                 core_rows,
@@ -953,8 +947,6 @@ fn keyed_halo_is_profitable(
     let input = Arc::clone(matcher.children()[0]);
     if keys.is_empty()
         || workers < 2
-        || (matcher.raw_float_groups()
-            && input.output_partitioning().partition_count() != 1)
         || input.boundedness() != Boundedness::Bounded
         || !matcher
             .partition_by_sort_keys()

@@ -153,7 +153,6 @@ pub(super) fn assemble_test_exec(
         prepared.spec.pattern_compile_limits,
         false,
         false,
-        false,
     );
     Ok(MatchRecognizePatternExec::new(bound, policy))
 }
@@ -1222,10 +1221,7 @@ async fn infallible_never_relaxes_ordering_drains_errors_and_preserves_unmatched
 
 // Put an unused metadata slot before the keys so compacting the prepared input
 // must permute ordinals and exercise PhysicalMatchBinder::bind again.
-async fn never_with_compact_input(
-    prev_define: bool,
-    raw_float_groups: bool,
-) -> Result<MatchRecognizePatternExec> {
+async fn never_with_compact_input() -> Result<MatchRecognizePatternExec> {
     use crate::core::{AfterMatchSkip, symbol_col_name};
     use crate::execution::physical::planner::bind::PhysicalMatchBinder;
     use crate::planning::SymbolRelationships;
@@ -1259,43 +1255,36 @@ async fn never_with_compact_input(
         ],
     )?;
     ctx.register_table("t", Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))?;
-    let mut input =
-        LogicalPlanBuilder::from(ctx.table("t").await?.into_unoptimized_plan())
-            .sort(vec![
-                col("x").sort(true, false),
-                col("ord").sort(true, false),
-            ])?
-            .build()?;
-    let predicate = if prev_define {
-        let mut prev = WindowFunction::new(
-            WindowFunctionDefinition::WindowUDF(lag_udwf()),
-            vec![col("ord")],
-        );
-        prev.params.partition_by = vec![col("x")];
-        prev.params.order_by = vec![col("ord").sort(true, false)];
-        prev.params.window_frame = WindowFrame::new_bounds(
-            WindowFrameUnits::Rows,
-            WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
-            WindowFrameBound::CurrentRow,
-        );
-        input = LogicalPlanBuilder::from(input)
-            .window(vec![
-                Expr::WindowFunction(Box::new(prev)).alias("__mr_expr_0"),
-            ])?
-            .build()?;
-        col("__mr_expr_0").gt(lit(0_i32))
-    } else {
-        lit(true)
-    };
-    let mut projected = vec![
+    let input = LogicalPlanBuilder::from(ctx.table("t").await?.into_unoptimized_plan())
+        .sort(vec![
+            col("x").sort(true, false),
+            col("ord").sort(true, false),
+        ])?
+        .build()?;
+    let mut prev = WindowFunction::new(
+        WindowFunctionDefinition::WindowUDF(lag_udwf()),
+        vec![col("ord")],
+    );
+    prev.params.partition_by = vec![col("x")];
+    prev.params.order_by = vec![col("ord").sort(true, false)];
+    prev.params.window_frame = WindowFrame::new_bounds(
+        WindowFrameUnits::Rows,
+        WindowFrameBound::Preceding(ScalarValue::UInt64(Some(1))),
+        WindowFrameBound::CurrentRow,
+    );
+    let input = LogicalPlanBuilder::from(input)
+        .window(vec![
+            Expr::WindowFunction(Box::new(prev)).alias("__mr_expr_0"),
+        ])?
+        .build()?;
+    let predicate = col("__mr_expr_0").gt(lit(0_i32));
+    let projected = vec![
         lit(ScalarValue::Int64(None)).alias("__mr_match_number"),
         col("x"),
         col("ord"),
         col(symbol_col_name("A")),
+        col("__mr_expr_0"),
     ];
-    if prev_define {
-        projected.push(col("__mr_expr_0"));
-    }
     let prepared_input = LogicalPlanBuilder::from(input.clone())
         .project(projected)?
         .build()?;
@@ -1309,11 +1298,7 @@ async fn never_with_compact_input(
                 Pattern::Symbol(Symbol::Named("A".into())),
                 Pattern::Symbol(Symbol::Start),
             ]),
-            symbols: vec![if prev_define {
-                LogicalSymbolInput::incremental("A", predicate)
-            } else {
-                LogicalSymbolInput::static_("A", predicate)
-            }],
+            symbols: vec![LogicalSymbolInput::incremental("A", predicate)],
             match_aware: None,
             output: LogicalMatchOutput::rows(
                 RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
@@ -1334,16 +1319,10 @@ async fn never_with_compact_input(
     let bound = binder.bind(&mr, &[physical])?;
     assert!(bound.program.is_infallible_never());
     assert!(bound.layout.bypass_never_ordering);
-    let policy = PlannedRuntimePolicy::new(
-        &bound,
-        PatternCompileLimits::default(),
-        false,
-        false,
-        raw_float_groups,
-    );
-    let exec = MatchRecognizePatternExec::new(bound, policy)
-        .with_raw_float_groups(raw_float_groups);
-    assert_eq!(exec.bound.layout.bypass_never_ordering, !raw_float_groups);
+    let policy =
+        PlannedRuntimePolicy::new(&bound, PatternCompileLimits::default(), false, false);
+    let exec = MatchRecognizePatternExec::new(bound, policy);
+    assert!(exec.bound.layout.bypass_never_ordering);
     let exec = exec.with_match_aware_input(&mr, true, &mut binder)?;
     assert!(exec.program().virtual_input.is_some());
     assert_eq!(
@@ -1361,7 +1340,7 @@ async fn never_with_compact_input(
 async fn never_ordering_bypass_is_cleared_after_binding_prev_input() -> Result<()> {
     use datafusion::physical_expr::Distribution;
 
-    let exec = never_with_compact_input(true, false).await?;
+    let exec = never_with_compact_input().await?;
     assert!(!exec.program().is_infallible_never());
     assert!(exec.program().offset_columns.is_some());
     assert!(!exec.bound.layout.bypass_never_ordering);
@@ -1375,46 +1354,32 @@ async fn never_ordering_bypass_is_cleared_after_binding_prev_input() -> Result<(
     Ok(())
 }
 
-#[tokio::test]
-async fn raw_float_ordering_survives_compact_rebinding() -> Result<()> {
-    for prev_define in [false, true] {
-        let exec = never_with_compact_input(prev_define, true).await?;
-        assert!(exec.raw_float_groups);
-        assert_eq!(exec.program().is_infallible_never(), !prev_define);
-        assert!(!exec.bound.layout.bypass_never_ordering);
-        assert!(exec.required_input_ordering()[0].is_some());
-        assert_eq!(exec.maintains_input_order(), vec![true]);
-        assert!(exec.properties().output_ordering().is_some());
-    }
-    Ok(())
-}
+#[test]
+fn halo_core_rows_gates_off_replay_free_pruning_and_bounded_memory() -> Result<()> {
+    use datafusion::arrow::array::{ArrayRef, Float64Array};
+    use datafusion::physical_plan::{
+        ExecutionPlanProperties, execution_plan::Boundedness as B,
+        streaming::StreamingTableExec as Ste, test::TestPartitionStream as Tps,
+    };
 
-#[tokio::test]
-async fn raw_float_groups_gates_off_replay_free_pruning_locally_and_in_proto()
--> Result<()> {
-    use datafusion::arrow::array::{ArrayRef, AsArray, Float64Array};
-    use datafusion::arrow::datatypes::Int64Type;
-    use datafusion::execution::SessionStateBuilder;
-    use datafusion::physical_plan::collect;
-
-    let mut bs = Vec::new();
-    for (g, kv) in [-0.0_f64, 0.0_f64].into_iter().enumerate() {
-        for b in 0..4usize {
-            let (base, last) = ((b * 4 + g * 100) as i32, b == 3);
-            let kf: ArrayRef = Arc::new(Float64Array::from(vec![kv; 4]));
-            let ord: ArrayRef = Arc::new(Int32Array::from_iter_values(base..base + 4));
-            let a: ArrayRef = Arc::new(BooleanArray::from(vec![true, true, true, !last]));
-            let s: ArrayRef =
-                Arc::new(BooleanArray::from(vec![false, false, false, last]));
-            let cs = [
-                ("kf", kf),
-                ("ord", ord),
-                ("__mr_symbol_a", a),
-                ("__mr_symbol_b", s),
-            ];
-            bs.push(RecordBatch::try_from_iter(cs)?);
-        }
-    }
+    let bs = vec![RecordBatch::try_from_iter([
+        (
+            "kf",
+            Arc::new(Float64Array::from(vec![1.0_f64; 4])) as ArrayRef,
+        ),
+        (
+            "ord",
+            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+        ),
+        (
+            "__mr_symbol_a",
+            Arc::new(BooleanArray::from(vec![true, true, true, false])) as ArrayRef,
+        ),
+        (
+            "__mr_symbol_b",
+            Arc::new(BooleanArray::from(vec![false, false, false, true])) as ArrayRef,
+        ),
+    ])?];
     let kf_c: Arc<dyn PhysicalExpr> = Arc::new(Column::new("kf", 0));
     let ord_c: Arc<dyn PhysicalExpr> = Arc::new(Column::new("ord", 1));
     let sort = LexOrdering::new([
@@ -1440,103 +1405,69 @@ async fn raw_float_groups_gates_off_replay_free_pruning_locally_and_in_proto()
     let mut ok = build_test_exec(spec)?;
     let (sy, st) = (vec!["A".into(), "B".into()], vec!["Static".into(); 2]);
     ok.bound.display = MatchPlanDisplay::new(pat, sy, st, ok.bound.program.as_ref());
+    let core = NonZeroUsize::new(4).unwrap();
     let halo = MatchRecognizePatternExec::new(ok.bound.clone(), ok.policy)
-        .with_candidate_start_core_rows(NonZeroUsize::new(4).unwrap());
-    let lim = PatternCompileLimits::default();
-    let pol_raw = PlannedRuntimePolicy::new(&ok.bound, lim, false, false, true);
+        .with_candidate_start_core_rows(core);
     assert!(ok.policy.replay_free_pruning && !halo.policy.replay_free_pruning);
-    assert!(!pol_raw.replay_free_pruning);
 
-    {
-        use datafusion::physical_plan::{
-            ExecutionPlanProperties, execution_plan::Boundedness as B,
-            streaming::StreamingTableExec as Ste, test::TestPartitionStream as Tps,
-        };
-        let sc = ok.bound.layout.input.schema();
-        let ps = Arc::new(Tps::new_with_batches(vec![RecordBatch::new_empty(
-            sc.clone(),
-        )]));
-        let leaf: Arc<dyn ExecutionPlan> =
-            Arc::new(Ste::try_new(sc, vec![ps], None, [], true, None)?);
-        let fin = B::Unbounded {
-            requires_infinite_memory: false,
-        };
-        let inf = B::Unbounded {
-            requires_infinite_memory: true,
-        };
-        let u = ok.rebuild_with_child(leaf, ChildrenPropertiesMode::Recompute)?;
-        let f5 = u.with_fetch(Some(5)).unwrap();
-        assert!(u.policy.bounded_streaming_memory() && u.properties().boundedness == fin);
-        assert_eq!(
-            (f5.boundedness(), f5.with_fetch(None).unwrap().boundedness()),
-            (B::Bounded, fin)
-        );
-        let core = NonZeroUsize::new(4).unwrap();
-        let copy = |fetch| {
-            let mut c = MatchRecognizePatternExec::new(u.bound.clone(), u.policy);
-            c.fetch = fetch;
-            super::sync_cache_for_policy_and_fetch(&mut c.bound, c.policy, fetch);
-            c
-        };
-        for m in [
-            copy(None).with_raw_float_groups(true),
-            copy(None).with_candidate_start_core_rows(core),
-        ] {
-            assert!(
-                !m.policy.bounded_streaming_memory() && m.properties().boundedness == inf
-            );
-            assert_eq!(m.with_fetch(Some(5)).unwrap().boundedness(), inf);
-        }
-        assert_eq!(
-            copy(Some(5))
-                .with_raw_float_groups(true)
-                .properties()
-                .boundedness,
-            inf
-        );
-        assert_eq!(
-            copy(Some(5))
-                .with_candidate_start_core_rows(core)
-                .properties()
-                .boundedness,
-            inf
-        );
-    }
-
-    let chk = |out: &[RecordBatch], p: &Arc<dyn ExecutionPlan>| {
-        let mut got = Vec::new();
-        for b in out {
-            got.extend_from_slice(b.column(0).as_primitive::<Int64Type>().values());
-        }
-        let r = p.metrics().and_then(|m| m.sum_by_name("replay_batches"));
-        assert!(got == vec![16, 16] && r.is_some_and(|v| v.as_usize() > 0));
+    let sc = ok.bound.layout.input.schema();
+    let ps = Arc::new(Tps::new_with_batches(vec![RecordBatch::new_empty(
+        sc.clone(),
+    )]));
+    let leaf: Arc<dyn ExecutionPlan> =
+        Arc::new(Ste::try_new(sc, vec![ps], None, [], true, None)?);
+    let fin = B::Unbounded {
+        requires_infinite_memory: false,
     };
-    let cfg = SessionConfig::new()
-        .with_target_partitions(1)
-        .with_batch_size(4);
-    let exec: Arc<dyn ExecutionPlan> = Arc::new(
-        MatchRecognizePatternExec::new(ok.bound, pol_raw).with_raw_float_groups(true),
+    let inf = B::Unbounded {
+        requires_infinite_memory: true,
+    };
+    let u = ok.rebuild_with_child(leaf, ChildrenPropertiesMode::Recompute)?;
+    let f5 = u.with_fetch(Some(5)).unwrap();
+    assert!(u.policy.bounded_streaming_memory() && u.properties().boundedness == fin);
+    assert_eq!(
+        (f5.boundedness(), f5.with_fetch(None).unwrap().boundedness()),
+        (B::Bounded, fin)
     );
-    let ws = SessionStateBuilder::new()
-        .with_default_features()
-        .with_config(cfg)
-        .build();
-    chk(&collect(Arc::clone(&exec), ws.task_ctx()).await?, &exec);
+    let copy = |fetch| {
+        let mut c = MatchRecognizePatternExec::new(u.bound.clone(), u.policy);
+        c.fetch = fetch;
+        super::sync_cache_for_policy_and_fetch(&mut c.bound, c.policy, fetch);
+        c
+    };
+    let m = copy(None).with_candidate_start_core_rows(core);
+    assert!(!m.policy.bounded_streaming_memory() && m.properties().boundedness == inf);
+    assert_eq!(m.with_fetch(Some(5)).unwrap().boundedness(), inf);
+    assert_eq!(
+        copy(Some(5))
+            .with_candidate_start_core_rows(core)
+            .properties()
+            .boundedness,
+        inf
+    );
 
     #[cfg(feature = "proto")]
     {
+        use datafusion::execution::SessionStateBuilder;
         use datafusion_proto::bytes::{
             physical_plan_from_bytes_with_extension_codec as dec_plan,
             physical_plan_to_bytes_with_extension_codec as enc_plan,
         };
         use datafusion_proto::physical_plan::DefaultPhysicalExtensionCodec;
-        let mut ws = ws;
+        let cfg = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(4);
+        let mut ws = SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(cfg)
+            .build();
         crate::advanced::register_worker_state(&mut ws)?;
         let codec = DefaultPhysicalExtensionCodec {};
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(halo);
         let dec = dec_plan(&enc_plan(exec, &codec)?, ws.task_ctx().as_ref(), &codec)?;
         let d_exec = dec.downcast_ref::<MatchRecognizePatternExec>().unwrap();
-        assert!(d_exec.raw_float_groups && !d_exec.policy.replay_free_pruning);
-        chk(&collect(Arc::clone(&dec), ws.task_ctx()).await?, &dec);
+        assert_eq!(d_exec.candidate_start_core_rows, Some(core));
+        assert!(!d_exec.policy.replay_free_pruning);
     }
     Ok(())
 }

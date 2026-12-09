@@ -269,14 +269,6 @@ impl HaloChunkExec {
         self.emit_group_id().then(|| self.schema.fields().len() - 2)
     }
 
-    pub(super) fn schema_without_chunk(&self) -> SchemaRef {
-        let fields = self.schema.fields()[..self.schema.fields().len() - 1].to_vec();
-        Arc::new(Schema::new_with_metadata(
-            fields,
-            self.schema.metadata().clone(),
-        ))
-    }
-
     #[cfg(feature = "proto")]
     pub(crate) fn required_input_ordering_ref(&self) -> Option<&LexOrdering> {
         self.required_input_ordering.as_ref()
@@ -967,7 +959,7 @@ impl RecordBatchStream for HaloChunkStream {
 
 #[derive(Debug, Clone)]
 pub(crate) enum HaloFinalizeKeyMode {
-    /// Legacy single-partition finalizer (unpartitioned Halo or `raw_float_groups`).
+    /// Legacy single-partition finalizer (unpartitioned Halo or non-column partition keys).
     SinglePartition { group_column: Option<usize> },
     /// Parallel keyed finalizer: each partition owns complete logical keys
     /// ordered by `[partition_by_sort_keys..., chunk_column ASC]`.
@@ -1889,15 +1881,9 @@ fn input_satisfies_match_number(
 }
 
 fn copy_single_key_row(values: &ArrayRef, row: usize) -> Result<ArrayRef> {
-    // `ScalarValue::try_from_array` slices nested arrays (`Struct`/`Map`/`List*`),
-    // pinning the full source batch buffer. `take` copies only the single row's
-    // nested buffers and `compact_array` collects any nested byte-view buffers.
-    if values.data_type().is_nested() {
-        let idx = UInt64Array::from_value(row as u64, 1);
-        let taken = datafusion::arrow::compute::take(values.as_ref(), &idx, None)?;
-        return super::running_window::compact_array(&taken);
-    }
-    ScalarValue::try_from_array(values.as_ref(), row)?.to_array_of_size(1)
+    ScalarValue::try_from_array(values.as_ref(), row)?
+        .compacted()
+        .to_array_of_size(1)
 }
 
 #[cfg(test)]
