@@ -18,7 +18,9 @@
 use super::*;
 use crate::core::{MatchMetadataColumn, classifier_bits_col_name, symbol_col_name};
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{
+    Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
+};
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{ExprSchemable, Operator, Projection, Volatility, lit};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
@@ -88,15 +90,17 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
             return Ok(input.clone());
         }
         let child = match input {
-            LogicalPlan::Projection(projection)
-                if can_peel_projection(
+            LogicalPlan::Projection(projection) => {
+                let Some(peeled) = try_peel_projection(
                     projection,
                     &required,
                     node,
                     source.input().schema(),
-                )? =>
-            {
-                &projection.input
+                )?
+                else {
+                    break;
+                };
+                peeled
             }
             LogicalPlan::Window(window) => {
                 // Source windows remain above the boundary checked earlier.
@@ -181,50 +185,94 @@ fn source_fields_only(schema: &DFSchema, source: &DFSchema) -> bool {
     })
 }
 
-fn can_peel_projection(
-    projection: &Projection,
+/// Inline DataFusion's `__common_expr_*` CSE helper projections into `projection`
+/// so rewritten prepared predicates validate against the underlying schema.
+fn compose_cse_projections<'a>(
+    projection: &'a Projection,
+    source: &DFSchema,
+) -> Result<(Vec<Expr>, &'a Arc<LogicalPlan>)> {
+    let mut exprs = projection.expr.clone();
+    let mut child = &projection.input;
+    while let LogicalPlan::Projection(inner) = child.as_ref() {
+        let is_cse = inner.schema.iter().any(|(q, f)| {
+            q.is_none()
+                && f.name().starts_with("__common_expr_")
+                && source
+                    .qualified_field_from_column(&Column::new(
+                        None::<TableReference>,
+                        f.name(),
+                    ))
+                    .is_err()
+        });
+        if !is_cse {
+            break;
+        }
+        exprs = exprs
+            .into_iter()
+            .map(|expr| {
+                expr.transform_up(|sub| match sub {
+                    Expr::Column(col) => match inner.schema.index_of_column(&col) {
+                        Ok(idx) => {
+                            Ok(Transformed::yes(inner.expr[idx].clone().unalias()))
+                        }
+                        Err(_) => Ok(Transformed::no(Expr::Column(col))),
+                    },
+                    other => Ok(Transformed::no(other)),
+                })
+                .data()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        child = &inner.input;
+    }
+    Ok((exprs, child))
+}
+
+fn try_peel_projection<'a>(
+    projection: &'a Projection,
     required: &BTreeSet<Column>,
     node: &MatchRecognize,
     source: &DFSchema,
-) -> Result<bool> {
-    let child = projection.input.schema();
+) -> Result<Option<&'a Arc<LogicalPlan>>> {
+    let (exprs, child_plan) = compose_cse_projections(projection, source)?;
+    let child = child_plan.schema();
     // Required source columns can be pruned across several preparation layers.
     // Validate each layer, then require those columns at the recovered boundary.
-    validate_prepared_projection(projection, node, source)?;
+    validate_prepared_projection(&projection.schema, &exprs, child, node, source)?;
     for column in required {
         // Optimizer pruning can remove a DEFINE input here while its child still
         // supplies it to a static predicate. Recover it by peeling this layer.
         let Ok(index) = projection.schema.index_of_column(column) else {
             continue;
         };
-        let Expr::Column(projected) = projection.expr[index].clone().unalias() else {
-            return Ok(false);
+        let Expr::Column(projected) = exprs[index].clone().unalias() else {
+            return Ok(None);
         };
         let (Ok(projected_field), Ok(required_field)) = (
             child.qualified_field_from_column(&projected),
             child.qualified_field_from_column(column),
         ) else {
-            return Ok(false);
+            return Ok(None);
         };
         if projected_field != required_field {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(child_plan))
 }
 
 fn validate_prepared_projection(
-    projection: &Projection,
+    schema: &DFSchema,
+    exprs: &[Expr],
+    child: &DFSchema,
     node: &MatchRecognize,
     source: &DFSchema,
 ) -> Result<()> {
-    let child = projection.input.schema();
-    for (index, (qualifier, field)) in projection.schema.iter().enumerate() {
+    for (index, (qualifier, field)) in schema.iter().enumerate() {
         let column = Column::new(qualifier.cloned(), field.name());
         if source.qualified_field_from_column(&column).is_ok() {
             continue;
         }
-        let actual = projection.expr[index].clone().unalias();
+        let actual = exprs[index].clone().unalias();
         let unchanged = if let Ok(original) = child.qualified_field_from_column(&column) {
             matches!(&actual, Expr::Column(projected)
                 if child.qualified_field_from_column(projected)? == original)
