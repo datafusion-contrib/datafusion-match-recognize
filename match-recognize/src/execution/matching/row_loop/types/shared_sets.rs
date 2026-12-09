@@ -453,34 +453,6 @@ fn history_append_error(
 }
 
 impl<H: AggregateHistory> HistoryTable<H> {
-    /// Retained heap owners for immutable, empty executable templates. These
-    /// histories keep their inline position storage and share through COW.
-    pub(crate) fn empty_template_retained_heap_bytes(&self) -> Result<usize> {
-        if self
-            .0
-            .iter()
-            .any(|entry| !entry.history.entries().is_empty())
-        {
-            return datafusion::common::internal_err!(
-                "nonempty history used as executable template"
-            );
-        }
-        let arc = 2 * size_of::<usize>();
-        size_of_val(self.0.as_ref())
-            .checked_add(arc)
-            .and_then(|outer| {
-                self.0
-                    .len()
-                    .checked_mul(size_of::<TrackedHistory<H>>() + arc)
-                    .and_then(|inner| outer.checked_add(inner))
-            })
-            .ok_or_else(|| {
-                DataFusionError::ResourcesExhausted(
-                    "MATCH_RECOGNIZE empty history template size exceeds usize".into(),
-                )
-            })
-    }
-
     /// Create a new position tracking set from a boxed slice.
     pub fn new(data: Box<[H]>) -> Self {
         let histories = data

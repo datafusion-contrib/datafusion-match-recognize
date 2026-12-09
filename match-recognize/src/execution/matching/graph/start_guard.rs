@@ -35,23 +35,6 @@ pub(crate) enum StartCondition {
 }
 
 impl StaticStartWindow {
-    pub(crate) fn retained_size_bytes(&self) -> Result<usize> {
-        let mut total = Some(size_of::<Self>() + 2 * size_of::<usize>());
-        for conditions in self.first.iter().chain(&self.second) {
-            total = total.and_then(|n| n.checked_add(size_of_val(conditions.as_ref())));
-            for condition in conditions.iter() {
-                if let StartCondition::NecessaryAnd(columns) = condition {
-                    total =
-                        total.and_then(|n| n.checked_add(size_of_val(columns.as_ref())));
-                }
-            }
-        }
-        total.ok_or_else(|| {
-            DataFusionError::ResourcesExhausted(
-                "MATCH_RECOGNIZE retained start-symbol plan exceeds usize".into(),
-            )
-        })
-    }
     fn build_conditions<'a>(
         symbol_ids: &[SymbolId],
         has_static_column: &[bool],

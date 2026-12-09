@@ -357,19 +357,6 @@ impl NFA {
         self.states.len()
     }
 
-    /// Retained graph allocation bytes, excluding this inline owner.
-    pub(crate) fn retained_heap_bytes(&self) -> Option<usize> {
-        fn packed_bytes<T>(rows: &PackedRows<T>) -> Option<usize> {
-            size_of_val(rows.offsets.as_ref())
-                .checked_add(size_of_val(rows.values.as_ref()))
-        }
-        size_of_val(self.states.as_ref())
-            .checked_add(packed_bytes(&self.transitions)?)?
-            .checked_add(packed_bytes(&self.epsilon_transitions)?)?
-            .checked_add(packed_bytes(&self.unconditional_dispatch)?)?
-            .checked_add(packed_bytes(&self.possessive_transition_controls)?)
-    }
-
     /// Stable source-payload floor used by lane-program capacity admission.
     #[inline]
     pub const fn source_payload_floor_bytes(&self) -> usize {
