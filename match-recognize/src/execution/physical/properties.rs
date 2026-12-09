@@ -422,7 +422,7 @@ impl<'a> PropertiesBuilder<'a> {
         };
 
         // Add each output ordering the matcher can guarantee after that prefix.
-        let mut suffix_orderings = self.compute_suffix_orderings()?;
+        let mut suffix_orderings = self.compute_suffix_orderings(&partition_prefix_in)?;
 
         // The partition prefix alone is still useful when there is no suffix.
         if suffix_orderings.is_empty() && !partition_prefix.is_empty() {
@@ -444,12 +444,27 @@ impl<'a> PropertiesBuilder<'a> {
     }
 
     /// Return orderings guaranteed within each ordered partition prefix.
-    fn compute_suffix_orderings(&self) -> Result<Vec<Vec<PhysicalSortExpr>>> {
+    fn compute_suffix_orderings(
+        &self,
+        partition_prefix_in: &[PhysicalSortExpr],
+    ) -> Result<Vec<Vec<PhysicalSortExpr>>> {
         let mut suffix_orderings: Vec<Vec<PhysicalSortExpr>> = Vec::new();
+        let satisfied_order_by = if let Some(lex) = self.order_by
+            && self
+                .projection
+                .input
+                .equivalence_properties()
+                .ordering_satisfy(partition_prefix_in.iter().chain(lex.iter()).cloned())?
+        {
+            Some(lex)
+        } else {
+            None
+        };
 
-        // Input `ORDER BY` remains valid only when matching preserves row order.
+        // Input `ORDER BY` remains valid only when the input satisfies it
+        // after the partition prefix and matching preserves row order.
         if self.maintains_input_order
-            && let Some(lex) = self.order_by
+            && let Some(lex) = satisfied_order_by
             && let Some(projected) = self.projection.project_sort_exprs(lex.as_ref())
         {
             suffix_orderings.push(projected);
@@ -461,13 +476,14 @@ impl<'a> PropertiesBuilder<'a> {
             self.metadata_columns,
             self.rows_per_match,
         )? {
-            // Inside a match, physical rows follow the declared input order.
-            // A virtual empty row has its own match number, so its NULL-padded
-            // values cannot break ties within a match. Navigation context rows
-            // and unmatched rows do not have this guarantee.
+            // Inside a match, physical rows follow the declared input order when
+            // the input satisfies it after the partition prefix. A virtual empty
+            // row has its own match number, so its NULL-padded values cannot break
+            // ties within a match. Navigation context rows and unmatched rows do
+            // not have this guarantee.
             if self.zero_output_navigation
                 && matches!(self.rows_per_match, RowsPerMatch::AllRows(_))
-                && let Some(order) = self.order_by
+                && let Some(order) = satisfied_order_by
             {
                 let mut within_match = vec![meta_suffix[0].clone()];
                 for key in order.iter() {
@@ -1087,6 +1103,62 @@ mod tests {
             }
             expected.push(with_key(vec![timestamp]));
             assert_eq!(ordering_catalogue(&properties), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn order_by_suffixes_require_satisfied_partition_and_order_by() -> Result<()> {
+        let schema = input_schema();
+        let source: Arc<dyn ExecutionPlan> =
+            Arc::new(PlaceholderRowExec::new(Arc::clone(&schema)));
+        let a_in = PhysicalSortExpr::new_default(col("a", &schema)?);
+        let ts_asc = PhysicalSortExpr::new_default(col("ts", &schema)?);
+        let ts_desc = ts_asc.clone().desc().nulls_last();
+        let sort = |exprs: &[&PhysicalSortExpr]| -> Arc<dyn ExecutionPlan> {
+            let lex = LexOrdering::new(exprs.iter().map(|e| (*e).clone())).unwrap();
+            Arc::new(SortExec::new(lex, Arc::clone(&source)))
+        };
+        let a: (String, usize, bool, bool) = ("a".into(), 0, false, true);
+        let desc = ("ts".into(), 1, true, false);
+        let meta = [
+            ("__mr_match_number".into(), 2, false, false),
+            ("__mr_match_sequence_number".into(), 3, false, false),
+        ];
+        let with_a = |tail: &[_]| [std::slice::from_ref(&a), tail].concat();
+        let cols = [
+            MatchMetadataColumn::MatchNumber,
+            MatchMetadataColumn::MatchSequenceNumber,
+        ];
+        let order = LexOrdering::new([ts_asc]);
+        for (input, keys, expected) in [
+            (Arc::clone(&source), &[][..], vec![meta.to_vec()]),
+            (sort(&[&a_in]), &[0][..], vec![with_a(&meta)]),
+            (
+                sort(&[&ts_desc]),
+                &[][..],
+                vec![meta.to_vec(), vec![desc.clone()]],
+            ),
+            (
+                sort(&[&a_in, &ts_desc]),
+                &[0][..],
+                vec![with_a(&meta), with_a(&[desc])],
+            ),
+        ] {
+            for mode in [
+                RowsPerMatch::OneRow,
+                RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
+            ] {
+                let props = output_properties(
+                    &input,
+                    keys,
+                    &[0, 2],
+                    order.clone(),
+                    cols.to_vec(),
+                    mode,
+                )?;
+                assert_eq!(ordering_catalogue(&props), expected);
+            }
         }
         Ok(())
     }
