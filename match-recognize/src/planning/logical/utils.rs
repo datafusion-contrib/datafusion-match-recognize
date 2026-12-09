@@ -696,25 +696,44 @@ pub(crate) fn guard_navigation_value(
     previous: bool,
     schema: &DFSchema,
 ) -> Result<()> {
-    use crate::core::MAX_VALID_MATCH_SEQUENCE_NUMBER;
+    use crate::core::{MAX_VALID_MATCH_SEQUENCE_NUMBER, MIN_VALID_MATCH_SEQUENCE_NUMBER};
+    use crate::functions::navigation_common::scalar_to_usize;
     use crate::planning::logical::is_matched_expr;
     use datafusion::logical_expr::{col, lit};
 
     if crate::planning::expr_safety::can_discard_scalar(&args[0], Some(schema)) {
         return Ok(());
     }
-    let guard = if matches!(&args[1], Expr::Literal(ScalarValue::UInt64(Some(0)), _)) {
+    let literal_offset = match args.get(1) {
+        Some(Expr::Literal(scalar, _)) => scalar_to_usize(scalar).ok(),
+        _ => None,
+    };
+    let guard = if literal_offset == Some(0) {
         // At offset zero the target is the symbol's logical anchor itself.
         mask_index.map_or_else(is_matched_expr, |index| args[index].clone())
     } else {
         // Empty markers have sequence 1 but no classifier. Halo rows also lack
-        // classifiers, but belong to a match and use directional sentinels.
-        // A positive shift can read any symbol, including the relevant halo.
+        // classifiers, but belong to a match and use directional sentinels:
+        // `-d` for leading `PREV` rows and `MAX_VALID_MATCH_SEQUENCE_NUMBER + d`
+        // for trailing `NEXT` rows at distance `d >= 1`. Bound the halo to this
+        // call's own offset so sibling measures with deeper halos cannot force
+        // evaluation on unreachable rows.
         let sequence = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
+        let halo_depth = literal_offset.and_then(|offset| i64::try_from(offset).ok());
         let halo = if previous {
-            sequence.lt(lit(1_i64))
+            let base = sequence.clone().lt(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER));
+            match halo_depth.and_then(i64::checked_neg) {
+                Some(min_halo) => base.and(sequence.gt_eq(lit(min_halo))),
+                None => base,
+            }
         } else {
-            sequence.gt(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER))
+            let base = sequence.clone().gt(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER));
+            match halo_depth
+                .and_then(|depth| MAX_VALID_MATCH_SEQUENCE_NUMBER.checked_add(depth))
+            {
+                Some(max_halo) => base.and(sequence.lt_eq(lit(max_halo))),
+                None => base,
+            }
         };
         is_matched_expr().or(col(MatchMetadataColumn::MatchNumber.as_ref())
             .is_not_null()
@@ -1113,7 +1132,9 @@ mod expr_rebasing_tests {
 
     #[test]
     fn masked_match_navigation_guards_values_and_preserves_metadata() -> Result<()> {
-        use crate::core::MAX_VALID_MATCH_SEQUENCE_NUMBER;
+        use crate::core::{
+            MAX_VALID_MATCH_SEQUENCE_NUMBER, MIN_VALID_MATCH_SEQUENCE_NUMBER,
+        };
         use crate::functions::udwf::{
             mr_first_udwf, mr_last_udwf, mr_next_udwf, mr_prev_udwf,
         };
@@ -1216,12 +1237,15 @@ mod expr_rebasing_tests {
                             other => other,
                         };
                         let guard = if shift && with_offset {
-                            let sequence =
+                            let seq =
                                 col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
                             let halo = if function == mr_prev_udwf() {
-                                sequence.lt(lit(1_i64))
+                                seq.clone()
+                                    .lt(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER))
+                                    .and(seq.gt_eq(lit(-1_i64)))
                             } else {
-                                sequence.gt(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER))
+                                let hi = MAX_VALID_MATCH_SEQUENCE_NUMBER;
+                                seq.clone().gt(lit(hi)).and(seq.lt_eq(lit(hi + 1)))
                             };
                             is_matched_expr().or(col(
                                 MatchMetadataColumn::MatchNumber.as_ref()
@@ -1346,6 +1370,96 @@ mod expr_rebasing_tests {
             bindings.rebase_non_literal(&(computed + lit("a")))?,
             Expr::Column(computed_col) + lit("a")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn guard_navigation_value_bounds_halo_depth_to_call_offset() -> Result<()> {
+        use crate::core::{
+            MAX_VALID_MATCH_SEQUENCE_NUMBER as HI, MIN_VALID_MATCH_SEQUENCE_NUMBER as LO,
+        };
+        use crate::planning::logical::is_matched_expr;
+
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("denom", DataType::Int64, false),
+            Field::new("mask", DataType::Boolean, true),
+        ]))?;
+        let val = lit(1_i64) / col("denom");
+        let seq = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
+        let in_match = |halo: Expr| {
+            is_matched_expr().or(col(MatchMetadataColumn::MatchNumber.as_ref())
+                .is_not_null()
+                .and(halo))
+        };
+        let cases = [
+            (lit(0_i64), true, col("mask")),
+            (
+                lit(2_u64),
+                true,
+                in_match(seq.clone().lt(lit(LO)).and(seq.clone().gt_eq(lit(-2_i64)))),
+            ),
+            (
+                lit(2_i64),
+                false,
+                in_match(seq.clone().gt(lit(HI)).and(seq.clone().lt_eq(lit(HI + 2)))),
+            ),
+            (col("denom"), true, in_match(seq.clone().lt(lit(LO)))),
+            (lit((HI as u64) + 2), false, in_match(seq.gt(lit(HI)))),
+        ];
+        for (offset, previous, expected) in cases {
+            let mut args = vec![val.clone(), offset, lit(ScalarValue::Null), col("mask")];
+            guard_navigation_value(&mut args, Some(3), previous, &schema)?;
+            assert_eq!(
+                args[0],
+                Expr::Case(Case::new(
+                    None,
+                    vec![(Box::new(expected), Box::new(val.clone()))],
+                    None
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "sql")]
+    #[tokio::test]
+    async fn sibling_navigation_measures_skip_unreachable_halo_rows() -> Result<()> {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::SessionStateBuilder;
+
+        let ctx = crate::new_match_recognize_context(
+            SessionStateBuilder::new().with_default_features(),
+        )?;
+        let seqs = Arc::new(Int64Array::from(vec![1_i64, 2, 3])) as ArrayRef;
+        for (table, denoms, match_seq, dir, expected_row) in [
+            ("prev_t", vec![0_i64, 1, 1], 3, "PREV", "| 1 | 1   |"),
+            ("next_t", vec![1_i64, 1, 0], 1, "NEXT", "| 1 | 3   |"),
+        ] {
+            let batch = RecordBatch::try_from_iter(vec![
+                ("seq", Arc::clone(&seqs)),
+                ("denom", Arc::new(Int64Array::from(denoms)) as ArrayRef),
+            ])?;
+            ctx.register_batch(table, batch)?;
+            for rows in ["ONE ROW PER MATCH", "ALL ROWS PER MATCH"] {
+                let sql = format!(
+                    "SELECT v, ctx FROM {table} MATCH_RECOGNIZE (ORDER BY seq \
+                     MEASURES {dir}(1 / denom, 1) AS v, {dir}(seq, 2) AS ctx \
+                     {rows} PATTERN (A) DEFINE A AS seq = {match_seq})"
+                );
+                let batches = ctx.sql(&sql).await?.collect().await?;
+                datafusion::common::assert_batches_eq!(
+                    [
+                        "+---+-----+",
+                        "| v | ctx |",
+                        "+---+-----+",
+                        expected_row,
+                        "+---+-----+"
+                    ],
+                    &batches
+                );
+            }
+        }
         Ok(())
     }
 }

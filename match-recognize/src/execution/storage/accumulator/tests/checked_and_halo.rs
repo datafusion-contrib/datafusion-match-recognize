@@ -734,7 +734,9 @@ fn halo_phases_flush_incrementally_at_flush_threshold() {
     let expected_sequences = (0..PREV_OFFSET)
         .map(|row| Some(-((PREV_OFFSET - row) as i64)))
         .chain((1..=MATCH_ROWS as i64).map(Some))
-        .chain((0..NEXT_OFFSET).map(|rel| Some(i64::MAX - (NEXT_OFFSET - rel) as i64)))
+        .chain((0..NEXT_OFFSET).map(|rel| {
+            Some(crate::core::MAX_VALID_MATCH_SEQUENCE_NUMBER + 1 + rel as i64)
+        }))
         .collect::<Vec<_>>();
     assert_eq!(sequences, expected_sequences);
 

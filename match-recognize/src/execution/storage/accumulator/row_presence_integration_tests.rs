@@ -412,7 +412,12 @@ fn presence_survives_retained_prev_next_history() {
             physical_rows(&[
                 (1, None, Some(1), Some(-1)),
                 (2, Some("A"), Some(1), Some(1)),
-                (3, None, Some(1), Some(i64::MAX - 1)),
+                (
+                    3,
+                    None,
+                    Some(1),
+                    Some(crate::core::MAX_VALID_MATCH_SEQUENCE_NUMBER + 1)
+                ),
                 (0, None, None, None),
                 (1, None, None, None),
                 (3, None, None, None),
