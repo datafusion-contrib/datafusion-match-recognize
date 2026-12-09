@@ -799,14 +799,28 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use datafusion::common::Result;
 
+    fn reg_agg(
+        slot: usize,
+        ty: SlotValueType,
+        kind: AggregateKind,
+        nonnull: Option<usize>,
+    ) -> AggregateLayout {
+        AggregateLayout {
+            slot: Some(SlotInfo::with_kind(slot, ty, 0, kind)),
+            value_source: AggregateValueSource::Register { slot },
+            nonnull_count_slot: nonnull,
+        }
+    }
+
     fn additive_layout(track_nonnull: bool) -> RegisterLayout {
         RegisterLayout::builder(
             1 + usize::from(track_nonnull),
-            vec![AggregateLayout {
-                slot: Some(SlotInfo::int64(0)),
-                value_source: AggregateValueSource::Register { slot: 0 },
-                nonnull_count_slot: track_nonnull.then_some(1),
-            }],
+            vec![reg_agg(
+                0,
+                SlotValueType::Int64,
+                AggregateKind::Additive,
+                track_nonnull.then_some(1),
+            )],
         )
         .row_inputs(vec!["value".to_string()], vec![false])
         .try_build()
@@ -817,16 +831,8 @@ mod tests {
         RegisterLayout::builder(
             4,
             vec![
-                AggregateLayout {
-                    slot: Some(SlotInfo::with_kind(0, value_type, 0, AggregateKind::Min)),
-                    value_source: AggregateValueSource::Register { slot: 0 },
-                    nonnull_count_slot: Some(1),
-                },
-                AggregateLayout {
-                    slot: Some(SlotInfo::with_kind(2, value_type, 0, AggregateKind::Max)),
-                    value_source: AggregateValueSource::Register { slot: 2 },
-                    nonnull_count_slot: Some(3),
-                },
+                reg_agg(0, value_type, AggregateKind::Min, Some(1)),
+                reg_agg(2, value_type, AggregateKind::Max, Some(3)),
             ],
         )
         .row_inputs(vec!["value".to_string()], vec![false])
@@ -842,19 +848,13 @@ mod tests {
             "{error}"
         );
         let error = try_program(
-            vec![SymbolProgram::User(
-                UserSymbolProgram::try_new(
-                    SymbolId::try_new(1, 2).unwrap(),
-                    SymbolEvalMode::Static,
-                    None,
-                    None,
-                    vec![RegisterWriter::Count {
-                        aggregate: 0,
-                        input: None,
-                    }],
-                    None,
-                )
-                .unwrap(),
+            vec![static_symbol(
+                1,
+                2,
+                vec![RegisterWriter::Count {
+                    aggregate: 0,
+                    input: None,
+                }],
             )],
             &Schema::empty(),
             RegisterLayout::builder(1, Vec::new()).try_build().unwrap(),
@@ -923,26 +923,15 @@ mod tests {
                 true,
             )]);
             let program = try_program(
-                vec![
-                    SymbolProgram::Empty,
-                    SymbolProgram::User(
-                        UserSymbolProgram::try_new(
-                            SymbolId::try_new(1, 2).unwrap(),
-                            SymbolEvalMode::Static,
-                            None,
-                            None,
-                            (0..2)
-                                .map(|aggregate| RegisterWriter::Accumulate {
-                                    aggregate,
-                                    input: 0,
-                                    nullable: false,
-                                })
-                                .collect(),
-                            None,
-                        )
-                        .unwrap(),
-                    ),
-                ],
+                single_static_symbol_programs(
+                    (0..2)
+                        .map(|aggregate| RegisterWriter::Accumulate {
+                            aggregate,
+                            input: 0,
+                            nullable: false,
+                        })
+                        .collect(),
+                ),
                 &schema,
                 layout,
                 &[
@@ -974,19 +963,16 @@ mod tests {
 
     #[test]
     fn variance_binding_preserves_distinct_state_and_input_indices() {
-        let slot =
-            SlotInfo::with_kind(1, SlotValueType::Float64, 0, AggregateKind::Variance);
         let layout = RegisterLayout::builder(
             4,
             vec![AggregateLayout {
-                slot: Some(slot),
                 value_source: AggregateValueSource::Variance {
                     state_slot: 1,
                     projection: VarianceProjection::Variance(
                         StatisticalPopulation::Sample,
                     ),
                 },
-                nonnull_count_slot: None,
+                ..reg_agg(1, SlotValueType::Float64, AggregateKind::Variance, None)
             }],
         )
         .row_inputs(vec!["value".into()], vec![true])
@@ -1125,11 +1111,12 @@ mod tests {
         };
         let layout = RegisterLayout::builder(
             1,
-            vec![AggregateLayout {
-                slot: Some(SlotInfo::int64(0)),
-                value_source: AggregateValueSource::Register { slot: 0 },
-                nonnull_count_slot: None,
-            }],
+            vec![reg_agg(
+                0,
+                SlotValueType::Int64,
+                AggregateKind::Additive,
+                None,
+            )],
         )
         .row_inputs(vec!["value".into()], vec![false])
         .navigation_inputs(vec!["value".into()], vec![], Some(navigation_layout))
@@ -1178,23 +1165,32 @@ mod tests {
         )
     }
 
-    fn static_source_programs(symbol_count: usize) -> Vec<SymbolProgram> {
-        let mut programs = Vec::with_capacity(symbol_count);
-        programs.push(SymbolProgram::Empty);
-        programs.extend((1..symbol_count).map(|dense_index| {
-            SymbolProgram::User(
-                UserSymbolProgram::try_new(
-                    SymbolId::try_new(dense_index, symbol_count).unwrap(),
-                    SymbolEvalMode::Static,
-                    None,
-                    None,
-                    Vec::new(),
-                    None,
-                )
-                .unwrap(),
+    fn static_symbol(
+        dense_index: usize,
+        symbol_count: usize,
+        writers: Vec<RegisterWriter>,
+    ) -> SymbolProgram {
+        SymbolProgram::User(
+            UserSymbolProgram::try_new(
+                SymbolId::try_new(dense_index, symbol_count).unwrap(),
+                SymbolEvalMode::Static,
+                None,
+                None,
+                writers,
+                None,
             )
-        }));
-        programs
+            .unwrap(),
+        )
+    }
+
+    fn single_static_symbol_programs(writers: Vec<RegisterWriter>) -> Vec<SymbolProgram> {
+        vec![SymbolProgram::Empty, static_symbol(1, 2, writers)]
+    }
+
+    fn static_source_programs(symbol_count: usize) -> Vec<SymbolProgram> {
+        std::iter::once(SymbolProgram::Empty)
+            .chain((1..symbol_count).map(|i| static_symbol(i, symbol_count, Vec::new())))
+            .collect()
     }
 
     fn check_int64_layout(
@@ -1232,35 +1228,17 @@ mod tests {
         let state_width = slot_type.slot_count();
         let layout = RegisterLayout::builder(
             state_width + 1,
-            vec![AggregateLayout {
-                slot: Some(SlotInfo::with_kind(0, slot_type, 0, kind)),
-                value_source: AggregateValueSource::Register { slot: 0 },
-                nonnull_count_slot: Some(state_width),
-            }],
+            vec![reg_agg(0, slot_type, kind, Some(state_width))],
         )
         .row_inputs(vec!["VALUE".into()], vec![false])
         .try_build()
         .unwrap();
-        let programs = vec![
-            SymbolProgram::Empty,
-            SymbolProgram::User(
-                UserSymbolProgram::try_new(
-                    SymbolId::try_new(1, 2).unwrap(),
-                    SymbolEvalMode::Static,
-                    None,
-                    None,
-                    vec![RegisterWriter::Accumulate {
-                        aggregate: 0,
-                        input: 0,
-                        nullable: true,
-                    }],
-                    None,
-                )
-                .unwrap(),
-            ),
-        ];
         try_program(
-            programs,
+            single_static_symbol_programs(vec![RegisterWriter::Accumulate {
+                aggregate: 0,
+                input: 0,
+                nullable: true,
+            }]),
             &Schema::new(vec![Field::new("value", input_type, true)]),
             layout,
             &[output_type],
@@ -1362,16 +1340,12 @@ mod tests {
         let schema = Schema::new(vec![Field::new("value", DataType::Int64, true)]);
         let register_layout = RegisterLayout::builder(
             2,
-            vec![AggregateLayout {
-                slot: Some(SlotInfo::with_kind(
-                    0,
-                    SlotValueType::Int64,
-                    0,
-                    AggregateKind::Min,
-                )),
-                value_source: AggregateValueSource::Register { slot: 0 },
-                nonnull_count_slot: Some(1),
-            }],
+            vec![reg_agg(
+                0,
+                SlotValueType::Int64,
+                AggregateKind::Min,
+                Some(1),
+            )],
         )
         .row_inputs(vec!["value".to_string()], vec![false])
         .vm_tier(VmTier::Standard)
@@ -1448,21 +1422,8 @@ mod tests {
             let layout = RegisterLayout::builder(
                 3,
                 vec![
-                    AggregateLayout {
-                        slot: Some(SlotInfo::with_kind(
-                            0,
-                            SlotValueType::Float64,
-                            0,
-                            AggregateKind::Additive,
-                        )),
-                        value_source: AggregateValueSource::Register { slot: 0 },
-                        nonnull_count_slot: Some(1),
-                    },
-                    AggregateLayout {
-                        slot: Some(SlotInfo::int64(2)),
-                        value_source: AggregateValueSource::Register { slot: 2 },
-                        nonnull_count_slot: None,
-                    },
+                    reg_agg(0, SlotValueType::Float64, AggregateKind::Additive, Some(1)),
+                    reg_agg(2, SlotValueType::Int64, AggregateKind::Additive, None),
                 ],
             )
             .row_inputs(
@@ -1471,34 +1432,21 @@ mod tests {
             )
             .try_build()
             .unwrap();
-            let symbols = vec![
-                SymbolProgram::Empty,
-                SymbolProgram::User(
-                    UserSymbolProgram::try_new(
-                        SymbolId::try_new(1, 2).unwrap(),
-                        SymbolEvalMode::Static,
-                        None,
-                        None,
-                        vec![
-                            RegisterWriter::Accumulate {
-                                aggregate: 0,
-                                input: 0,
-                                nullable: true,
-                            },
-                            RegisterWriter::Count {
-                                aggregate: 1,
-                                input: Some(1),
-                            },
-                            RegisterWriter::Count {
-                                aggregate: 1,
-                                input: None,
-                            },
-                        ],
-                        None,
-                    )
-                    .unwrap(),
-                ),
-            ];
+            let symbols = single_static_symbol_programs(vec![
+                RegisterWriter::Accumulate {
+                    aggregate: 0,
+                    input: 0,
+                    nullable: true,
+                },
+                RegisterWriter::Count {
+                    aggregate: 1,
+                    input: Some(1),
+                },
+                RegisterWriter::Count {
+                    aggregate: 1,
+                    input: None,
+                },
+            ]);
             let result = try_program(
                 symbols,
                 &schema,
@@ -1575,11 +1523,7 @@ mod tests {
         let layout = RegisterLayout::builder(
             1,
             vec![
-                AggregateLayout {
-                    slot: Some(SlotInfo::int64(0)),
-                    value_source: AggregateValueSource::Register { slot: 0 },
-                    nonnull_count_slot: None,
-                },
+                reg_agg(0, SlotValueType::Int64, AggregateKind::Additive, None),
                 AggregateLayout::default(),
             ],
         )
@@ -1611,42 +1555,22 @@ mod tests {
                 let layout = RegisterLayout::builder(
                     2,
                     vec![AggregateLayout {
-                        slot: Some(SlotInfo::with_kind(
-                            0,
-                            SlotValueType::RetainedRow,
-                            0,
-                            kind,
-                        )),
                         value_source: AggregateValueSource::RetainedRow {
                             slot: 0,
                             column: reader_col.into(),
                         },
-                        nonnull_count_slot: Some(1),
+                        ..reg_agg(0, SlotValueType::RetainedRow, kind, Some(1))
                     }],
                 )
                 .row_inputs(vec!["value".into()], vec![false])
                 .try_build()
                 .unwrap();
-                let programs = vec![
-                    SymbolProgram::Empty,
-                    SymbolProgram::User(
-                        UserSymbolProgram::try_new(
-                            SymbolId::try_new(1, 2).unwrap(),
-                            SymbolEvalMode::Static,
-                            None,
-                            None,
-                            vec![RegisterWriter::Accumulate {
-                                aggregate: 0,
-                                input: 0,
-                                nullable: true,
-                            }],
-                            None,
-                        )
-                        .unwrap(),
-                    ),
-                ];
                 let result = try_program(
-                    programs,
+                    single_static_symbol_programs(vec![RegisterWriter::Accumulate {
+                        aggregate: 0,
+                        input: 0,
+                        nullable: true,
+                    }]),
                     &schema,
                     layout,
                     &[DataType::Utf8],
@@ -1685,60 +1609,43 @@ mod tests {
         )]);
         let true_local: Arc<dyn PhysicalExpr> =
             Arc::new(Literal::new(ScalarValue::Boolean(Some(true))));
-        let hybrid_with_excluded = UserSymbolProgram::try_new(
-            SymbolId::try_new(1, 2).unwrap(),
-            SymbolEvalMode::Hybrid,
-            Some(Arc::clone(&true_local)),
-            Some(PhysicalHybridGuardExpr::And(
-                Box::new(PhysicalHybridGuardExpr::Local(Arc::new(Column::new(
-                    MatchMetadataColumn::Excluded.as_ref(),
-                    0,
-                )))),
-                Box::new(PhysicalHybridGuardExpr::Unknown),
-            )),
-            vec![],
-            None,
-        )
-        .unwrap();
-        let bound = try_program(
-            vec![
-                SymbolProgram::Empty,
-                SymbolProgram::User(hybrid_with_excluded),
-            ],
-            &schema,
-            RegisterLayout::default(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        assert_eq!(
-            bound
-                .row_bindings()
-                .excluded_column
-                .map(|column| column.index()),
-            Some(0)
-        );
-
-        let hybrid_without_excluded = UserSymbolProgram::try_new(
-            SymbolId::try_new(1, 2).unwrap(),
-            SymbolEvalMode::Hybrid,
-            Some(true_local),
-            Some(PhysicalHybridGuardExpr::Unknown),
-            vec![],
-            None,
-        )
-        .unwrap();
-        let unbound = try_program(
-            vec![
-                SymbolProgram::Empty,
-                SymbolProgram::User(hybrid_without_excluded),
-            ],
-            &schema,
-            RegisterLayout::default(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        assert!(unbound.row_bindings().excluded_column.is_none());
+        for (guard, expected_col) in [
+            (
+                PhysicalHybridGuardExpr::And(
+                    Box::new(PhysicalHybridGuardExpr::Local(Arc::new(Column::new(
+                        MatchMetadataColumn::Excluded.as_ref(),
+                        0,
+                    )))),
+                    Box::new(PhysicalHybridGuardExpr::Unknown),
+                ),
+                Some(0),
+            ),
+            (PhysicalHybridGuardExpr::Unknown, None),
+        ] {
+            let hybrid = UserSymbolProgram::try_new(
+                SymbolId::try_new(1, 2).unwrap(),
+                SymbolEvalMode::Hybrid,
+                Some(Arc::clone(&true_local)),
+                Some(guard),
+                vec![],
+                None,
+            )
+            .unwrap();
+            let program = try_program(
+                vec![SymbolProgram::Empty, SymbolProgram::User(hybrid)],
+                &schema,
+                RegisterLayout::default(),
+                &[],
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                program
+                    .row_bindings()
+                    .excluded_column
+                    .map(|column| column.index()),
+                expected_col
+            );
+        }
     }
 }

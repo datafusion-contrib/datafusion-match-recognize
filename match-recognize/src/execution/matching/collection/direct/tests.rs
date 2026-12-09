@@ -20,8 +20,8 @@ use crate::core::vm::{
     VmTier,
 };
 use crate::core::{
-    MatchRecognizeOutputSpec, MatchSummaryField, NormalizedPattern, Pattern, Symbol,
-    SymbolEvalMode, SymbolId,
+    EmptyMatchesMode, MatchRecognizeOutputSpec, MatchSummaryField, NormalizedPattern,
+    Pattern, RepetitionQuantifier, RowsPerMatch, Symbol, SymbolEvalMode, SymbolId,
 };
 use crate::execution::common::memory::new_unbounded_state_memory;
 use crate::execution::matching::program::contracts::{
@@ -29,10 +29,11 @@ use crate::execution::matching::program::contracts::{
 };
 use crate::execution::matching::row_loop::lane_scan::DirectLinearStep;
 use crate::execution::matching::{
-    ExecutableDirectCountSummary, ExecutableMatchProgram, ExecutableOutputPlan,
-    add_count_register, build_test_executable, predicate_test_helper,
-    test_symbol_programs_with_vm_for_automaton, test_user_symbol_program,
+    CollectionTestDriver, ExecutableDirectCountSummary, ExecutableMatchProgram,
+    ExecutableOutputPlan, RowOutputHarness, add_count_register, build_test_executable,
+    predicate_test_helper, test_user_symbol_program,
 };
+use crate::execution::metrics::PatternMetrics;
 use crate::nfa::CompiledAutomaton;
 use crate::planning::predicate::{
     DirectPredicatePlan, VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
@@ -52,9 +53,7 @@ use datafusion::physical_expr::expressions::{
 
 #[test]
 fn packed_windows_preserve_skip_past_a_match_crossing_candidate_end() -> Result<()> {
-    use crate::core::{RepetitionQuantifier, RowsPerMatch};
     use crate::execution::classification::PackedAnchors;
-    use crate::execution::matching::{CollectionTestDriver, RowOutputHarness};
     use crate::nfa::RequiredAnchor;
 
     let rows = 512;
@@ -65,64 +64,32 @@ fn packed_windows_preserve_skip_past_a_match_crossing_candidate_end() -> Result<
             RepetitionQuantifier::OneOrMore,
         ),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into()],
-    )?);
-    let b_flags = (0..rows)
-        .map(|row| (100..104).contains(&row) || (300..303).contains(&row))
-        .collect::<Vec<_>>();
-    let batch = RecordBatch::try_from_iter([
-        (
-            "__mr_symbol_a",
-            Arc::new(BooleanArray::from(vec![true; rows])) as ArrayRef,
-        ),
-        (
-            "__mr_symbol_b",
-            Arc::new(BooleanArray::from(b_flags.clone())),
-        ),
-        (
-            "packed",
-            Arc::new(UInt64Array::from_iter_values(
-                b_flags.iter().map(|&b| 2 | (u64::from(b) << 2)),
-            )),
-        ),
-    ])?;
-    let output =
-        direct_counts_output(batch.schema().as_ref(), &compiled, &[("n", None)])?;
+    let words: Vec<u64> = (0..rows)
+        .map(|row| {
+            let b = (100..104).contains(&row) || (300..303).contains(&row);
+            2 | (u64::from(b) << 2)
+        })
+        .collect();
     for pruning in [false, true] {
         for policy in [
             YieldPolicy::Disabled,
             YieldPolicy::from_test_budget(1),
             YieldPolicy::from_test_budget(7),
         ] {
-            let executable = build_test_executable(
-                batch.schema(),
+            let mut fixture = static_packed_fixture(
                 pattern.clone(),
-                Arc::clone(&compiled),
-                |input| {
+                &["A", "B"],
+                &[&words],
+                |input, config| {
                     input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
-                    // Lane admission requires a compact layout for these
-                    // static symbols; the generic test helper uses Standard.
-                    input.symbols.symbol_programs =
-                        test_symbol_programs_with_vm_for_automaton(
-                            &compiled,
-                            &[],
-                            &[],
-                            vec![vec![], vec![]],
-                            RegisterLayout::empty_compact(0),
-                        );
-                    input.output = Arc::clone(&output);
+                    config.diagnostics.disable_pattern_optimizer = true;
                 },
             )?;
-            let mut config = MatchRecognizeConfig::default();
-            config.diagnostics.disable_pattern_optimizer = true;
-            let mut matcher = PatternMatcher::from_executable(&executable, &config);
-            matcher.program.packed_lane_column = Some(2);
             if pruning {
-                matcher.program.packed_anchors = Some(Arc::new(PackedAnchors {
-                    column: 2,
-                    clauses: compiled
+                fixture.matcher.program.packed_anchors = Some(Arc::new(PackedAnchors {
+                    column: fixture.matcher.program.packed_lane_column.unwrap(),
+                    clauses: fixture
+                        .compiled
                         .required_anchors()
                         .iter()
                         .map(|clause| RequiredAnchor {
@@ -134,40 +101,8 @@ fn packed_windows_preserve_skip_past_a_match_crossing_candidate_end() -> Result<
                     bounded_jump: true,
                 }));
             }
-            let harness = RowOutputHarness::new(
-                MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-                Arc::from([]),
-                RowsPerMatch::OneRow,
-            );
-            let mut driver = CollectionTestDriver::try_new_with_matcher(
-                batch.clone(),
-                rows,
-                harness,
-                matcher,
-            )?;
-            driver.accumulator = MatchAccumulator::try_new_unbounded(
-                Arc::clone(&compiled),
-                rows,
-                Arc::clone(&output),
-            )?;
-            assert!(
-                ClosedDirectDriver::try_new(
-                    &driver.matcher,
-                    &driver.collection,
-                    0,
-                    &driver.accumulator,
-                    policy
-                )
-                .is_some()
-            );
-            driver.enable_matcher_metrics();
-            let mut steps = 0;
-            while driver.step(policy, None)? != ComputeStep::Complete {
-                steps += 1;
-                assert!(steps < 10_000, "packed windows must make progress");
-            }
-            driver.flush_output(rows, true, None)?;
-            let out = driver.concat_output();
+            let (driver, out) =
+                drive_collection_to_completion(&mut fixture, rows, policy, 10_000, true)?;
             // Each sparse B run belongs to exactly one match, even though
             // its first anchor admits only the preceding A start.
             assert_eq!(i64_values(&out, 0), &[5, 4]);
@@ -186,7 +121,6 @@ fn packed_windows_preserve_skip_past_a_match_crossing_candidate_end() -> Result<
 
 #[test]
 fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<()> {
-    use crate::core::RepetitionQuantifier;
     use std::cell::Cell;
     let pattern = NormalizedPattern::Ast(Pattern::Repetition(
         Box::new(Pattern::Alternation(vec![
@@ -225,7 +159,7 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
         |input| input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow,
         |_| {},
     )?;
-    let (collection, memory) = bind_single_batch_collection(batch, &matcher)?;
+    let (collection, memory) = bind_collection(vec![batch], &matcher)?;
     let mut runner = DirectDriverRunner::new(
         &matcher,
         &collection,
@@ -309,7 +243,6 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
 
 #[test]
 fn packed_single_symbol_budget_exhaustion_makes_progress() -> Result<()> {
-    use crate::core::RepetitionQuantifier;
     for (rows, budget, matching_rows, prior_work) in
         [(1, 1, 1, 0), (256, 256, 1, 0), (256, 256, 256, 255)]
     {
@@ -317,53 +250,11 @@ fn packed_single_symbol_budget_exhaustion_makes_progress() -> Result<()> {
             Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
             RepetitionQuantifier::OneOrMore,
         ));
-        let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-        let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let batch = RecordBatch::try_from_iter([
-            (
-                "id",
-                Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef,
-            ),
-            (
-                "__mr_symbol_a",
-                Arc::new(BooleanArray::from(
-                    (0..rows).map(|r| r < matching_rows).collect::<Vec<_>>(),
-                )),
-            ),
-            (
-                "packed",
-                Arc::new(UInt64Array::from(
-                    (0..rows)
-                        .map(|r| if r < matching_rows { 2 } else { 0 })
-                        .collect::<Vec<_>>(),
-                )),
-            ),
-        ])?;
-        let output =
-            direct_counts_output(batch.schema().as_ref(), &compiled, &[("n", None)])?;
-        let programs = SymbolProgramTable::try_new(
-            vec![static_symbol(a)],
-            RegisterLayout::empty_compact(0),
-        )?;
-        let executable =
-            build_test_executable(batch.schema(), pattern, compiled.clone(), |input| {
-                input.symbols.symbol_programs = programs;
-                input.output = output.clone();
-            })?;
-        let mut matcher = PatternMatcher::from_executable(
-            &executable,
-            &MatchRecognizeConfig::default(),
-        );
-        matcher.program.packed_lane_column = Some(2);
-        let (collection, memory) = bind_single_batch_collection(batch, &matcher)?;
-        let mut runner = DirectDriverRunner::new(
-            &matcher,
-            &collection,
-            &compiled,
-            &output,
-            1024,
-            YieldPolicy::from_test_budget(budget),
-        )?;
+        let words: Vec<u64> = (0..rows)
+            .map(|r| if r < matching_rows { 2 } else { 0 })
+            .collect();
+        let fixture = static_packed_fixture(pattern, &["A"], &[&words], |_, _| {})?;
+        let mut runner = fixture.runner(1024, YieldPolicy::from_test_budget(budget))?;
         assert_ne!(runner.driver.required_packed_mask, 0);
         // Include work carried over from the previous batch. A successful
         // backwards proof must not yield at the unchanged candidate start.
@@ -382,7 +273,7 @@ fn packed_single_symbol_budget_exhaustion_makes_progress() -> Result<()> {
             &mut runner.match_number,
             &mut runner.accumulator,
             &mut None,
-            &memory,
+            &fixture.memory,
             &mut runner.governor,
             &mut runner.work,
         )?;
@@ -541,16 +432,253 @@ fn build_direct_matcher(
     Ok(matcher)
 }
 
-fn bind_single_batch_collection(
-    batch: RecordBatch,
+fn bind_collection(
+    batches: Vec<RecordBatch>,
     matcher: &PatternMatcher,
 ) -> Result<(BatchCollection, Arc<MemoryReservation>)> {
-    let schema = batch.schema();
-    let mut collection = BatchCollection::try_new(vec![batch], schema)?;
+    let schema = batches[0].schema();
+    let mut collection = BatchCollection::try_new(batches, schema)?;
     let slots = matcher.bound_input_slots();
     let memory = new_unbounded_state_memory();
-    while !collection.bind_input_chunk(0, &slots, &memory, &mut |_| Ok(()))? {}
+    for batch_idx in 0..collection.num_batches() {
+        while !collection.bind_input_chunk(batch_idx, &slots, &memory, &mut |_| Ok(()))? {
+        }
+    }
     Ok((collection, memory))
+}
+
+struct DirectFixture {
+    compiled: Arc<CompiledAutomaton>,
+    output: Arc<ExecutableOutputPlan>,
+    matcher: PatternMatcher,
+    collection: BatchCollection,
+    memory: Arc<MemoryReservation>,
+}
+
+impl DirectFixture {
+    fn runner(
+        &self,
+        flush_threshold: usize,
+        yield_policy: YieldPolicy,
+    ) -> Result<DirectDriverRunner<'_>> {
+        DirectDriverRunner::new(
+            &self.matcher,
+            &self.collection,
+            &self.compiled,
+            &self.output,
+            flush_threshold,
+            yield_policy,
+        )
+    }
+
+    fn symbol_id(&self, index: usize) -> SymbolId {
+        SymbolId::try_new(index, self.compiled.num_symbols()).unwrap()
+    }
+
+    fn attach_metrics(&mut self) -> PatternMetrics {
+        let metrics = PatternMetrics::new_stateful(
+            &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
+            0,
+        );
+        self.matcher.services.metrics = Some(Box::new(metrics.clone()));
+        metrics
+    }
+}
+
+fn packed_symbol_batch(
+    symbols: &[&str],
+    skip_symbols: &[&str],
+    words: &[u64],
+    extra_cols: Vec<(&'static str, ArrayRef)>,
+) -> Result<RecordBatch> {
+    let mut columns = vec![(
+        "packed".to_string(),
+        Arc::new(UInt64Array::from(words.to_vec())) as ArrayRef,
+    )];
+    for (index, &name) in symbols.iter().enumerate() {
+        if !skip_symbols.contains(&name) {
+            columns.push((
+                crate::core::symbol_col_name(name),
+                Arc::new(BooleanArray::from(
+                    words
+                        .iter()
+                        .map(|&word| word & (2u64 << index) != 0)
+                        .collect::<Vec<_>>(),
+                )),
+            ));
+        }
+    }
+    for (name, array) in extra_cols {
+        columns.push((name.to_string(), array));
+    }
+    Ok(RecordBatch::try_from_iter(columns)?)
+}
+
+fn static_packed_fixture(
+    pattern: NormalizedPattern,
+    symbols: &[&str],
+    batches: &[&[u64]],
+    configure: impl FnOnce(&mut ExecutableMatchProgramInput, &mut MatchRecognizeConfig),
+) -> Result<DirectFixture> {
+    let names: Vec<String> = symbols.iter().map(|&s| s.into()).collect();
+    let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &names)?);
+    let batches = batches
+        .iter()
+        .map(|words| packed_symbol_batch(symbols, &[], words, vec![]))
+        .collect::<Result<Vec<_>>>()?;
+    let schema = batches[0].schema();
+    let mut output = direct_counts_output(schema.as_ref(), &compiled, &[("n", None)])?;
+    let programs = SymbolProgramTable::try_new(
+        (1..=symbols.len())
+            .map(|i| static_symbol(SymbolId::try_new(i, compiled.num_symbols()).unwrap()))
+            .collect(),
+        RegisterLayout::empty_compact(0),
+    )?;
+    let mut config = MatchRecognizeConfig::default();
+    let executable =
+        build_test_executable(schema, pattern, Arc::clone(&compiled), |input| {
+            input.symbols.symbol_programs = programs;
+            input.output = Arc::clone(&output);
+            configure(input, &mut config);
+            output = Arc::clone(&input.output);
+        })?;
+    let mut matcher = PatternMatcher::from_executable(&executable, &config);
+    matcher.program.packed_lane_column = Some(0);
+    let (collection, memory) = bind_collection(batches, &matcher)?;
+    Ok(DirectFixture {
+        compiled,
+        output,
+        matcher,
+        collection,
+        memory,
+    })
+}
+
+enum IncrementalBatch<'a> {
+    Packed(&'a [u64]),
+    PackedWith(&'a [u64], Vec<(&'static str, ArrayRef)>),
+    Physical(RecordBatch),
+}
+
+fn incremental_count_fixture(
+    pattern: NormalizedPattern,
+    symbols: &[&str],
+    incremental_symbols: &[&str],
+    input_batch: IncrementalBatch<'_>,
+    configure_input: impl FnOnce(&mut ExecutableMatchProgramInput),
+) -> Result<DirectFixture> {
+    let names: Vec<String> = symbols.iter().map(|&s| s.into()).collect();
+    let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &names)?);
+    let (base_batch, packed_lane_col) = match input_batch {
+        IncrementalBatch::Physical(batch) => (batch, None),
+        IncrementalBatch::Packed(words) => (
+            packed_symbol_batch(symbols, incremental_symbols, words, vec![])?,
+            Some("packed"),
+        ),
+        IncrementalBatch::PackedWith(words, extra_cols) => (
+            packed_symbol_batch(symbols, incremental_symbols, words, extra_cols)?,
+            Some("packed"),
+        ),
+    };
+    let count_sym_name = incremental_symbols[0];
+    let count_sym_idx = symbols
+        .iter()
+        .position(|&name| name == count_sym_name)
+        .expect("count symbol must appear in symbols")
+        + 1;
+    let count_sym = SymbolId::try_new(count_sym_idx, compiled.num_symbols()).unwrap();
+    let (batch, agg, agg_col_name) = add_count_register(base_batch, count_sym);
+    let schema = batch.schema();
+    let local = count_ge_one_physical_expr(schema.as_ref(), &agg_col_name)?;
+    let programs = symbols
+        .iter()
+        .enumerate()
+        .map(|(index, &name)| {
+            let id = SymbolId::try_new(index + 1, compiled.num_symbols()).unwrap();
+            if incremental_symbols.contains(&name) {
+                incremental_count_symbol(
+                    id,
+                    Arc::clone(&local),
+                    count_ge_one_direct_plan(),
+                    name == count_sym_name,
+                )
+            } else {
+                static_symbol(id)
+            }
+        })
+        .collect();
+    let mut output = direct_counts_output(schema.as_ref(), &compiled, &[("n", None)])?;
+    let matcher = build_direct_matcher(
+        DirectMatcherSpec {
+            schema,
+            pattern,
+            compiled: Arc::clone(&compiled),
+            programs,
+            agg,
+            output: Arc::clone(&output),
+            packed_lane_col,
+        },
+        |input| {
+            configure_input(input);
+            output = Arc::clone(&input.output);
+        },
+        |_| {},
+    )?;
+    let (collection, memory) = bind_collection(vec![batch], &matcher)?;
+    Ok(DirectFixture {
+        compiled,
+        output,
+        matcher,
+        collection,
+        memory,
+    })
+}
+
+fn drive_collection_to_completion(
+    fixture: &mut DirectFixture,
+    flush_threshold: usize,
+    policy: YieldPolicy,
+    max_steps: usize,
+    assert_direct_admitted: bool,
+) -> Result<(CollectionTestDriver<&mut PatternMatcher>, RecordBatch)> {
+    let batch = fixture.collection.batch(0).clone();
+    let rows = batch.num_rows();
+    let compiled = Arc::clone(&fixture.compiled);
+    let output = Arc::clone(&fixture.output);
+    let harness = RowOutputHarness::new(
+        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+        Arc::from([]),
+        RowsPerMatch::OneRow,
+    );
+    let mut driver = CollectionTestDriver::try_new_with_matcher(
+        batch,
+        flush_threshold,
+        harness,
+        &mut fixture.matcher,
+    )?;
+    driver.accumulator =
+        MatchAccumulator::try_new_unbounded(compiled, flush_threshold, output)?;
+    if assert_direct_admitted {
+        assert!(
+            ClosedDirectDriver::try_new(
+                driver.matcher,
+                &driver.collection,
+                0,
+                &driver.accumulator,
+                policy,
+            )
+            .is_some()
+        );
+    }
+    driver.enable_matcher_metrics();
+    let mut steps = 0;
+    while driver.step(policy, None)? != ComputeStep::Complete {
+        steps += 1;
+        assert!(steps < max_steps, "collection driver must make progress");
+    }
+    driver.flush_output(rows, true, None)?;
+    let out = driver.concat_output();
+    Ok((driver, out))
 }
 
 struct DirectDriverRunner<'a> {
@@ -772,8 +900,7 @@ fn closed_direct_driver_hands_off_short_and_trailing_tails_when_skip_disallowed(
                     executable.can_skip_candidate_evaluation = allow_skip;
                 },
             )?;
-            let (collection, memory) =
-                bind_single_batch_collection(batch.clone(), &matcher)?;
+            let (collection, memory) = bind_collection(vec![batch.clone()], &matcher)?;
             let mut runner = DirectDriverRunner::new(
                 &matcher,
                 &collection,
@@ -814,7 +941,7 @@ fn closed_direct_driver_hands_off_short_and_trailing_tails_when_skip_disallowed(
 #[test]
 fn closed_direct_driver_rows_output_with_physical_bools_flushes_at_multi_row_boundary()
 -> Result<()> {
-    use crate::core::{EmptyMatchesMode, MatchMetadataColumn, RowsPerMatch};
+    use crate::core::MatchMetadataColumn;
 
     // Two matches of length 2 (`A B`) with a physical BooleanArray symbol `A`
     // (no packed lane mask), a direct payload symbol `B` (like R31/R10),
@@ -827,21 +954,14 @@ fn closed_direct_driver_rows_output_with_physical_bools_flushes_at_multi_row_bou
         Pattern::Symbol(Symbol::Named("A".into())),
         Pattern::Symbol(Symbol::Named("B".into())),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into()],
-    )?);
-    let sym_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let sym_b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-    let base_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("__mr_symbol_a", DataType::Boolean, true),
-    ]));
     // Rows: 0=A, 1=B (match 1), 2=neither (NULL), 3=A, 4=B (match 2)
-    let base_batch = RecordBatch::try_new(
-        base_schema,
-        vec![
+    let base_batch = RecordBatch::try_from_iter([
+        (
+            "id",
             Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+        ),
+        (
+            "__mr_symbol_a",
             Arc::new(BooleanArray::from(vec![
                 Some(true),
                 Some(false),
@@ -849,59 +969,30 @@ fn closed_direct_driver_rows_output_with_physical_bools_flushes_at_multi_row_bou
                 Some(true),
                 Some(false),
             ])),
-        ],
-    )?;
-    let (batch, count_agg, agg_col_name) = add_count_register(base_batch, sym_b);
-    let schema = batch.schema();
-    let local_b = count_ge_one_physical_expr(schema.as_ref(), &agg_col_name)?;
-    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
-    let output = ExecutableOutputPlan::try_rows(
-        schema.as_ref(),
-        MatchRecognizeOutputSpec::new(
-            vec![0],
-            vec![MatchMetadataColumn::MatchNumber],
-            vec![],
         ),
-        Arc::from([]),
-        rows_per_match.clone(),
-        compiled.as_ref(),
-    )?;
-    let matcher = build_direct_matcher(
-        DirectMatcherSpec {
-            schema,
-            pattern,
-            compiled: Arc::clone(&compiled),
-            programs: vec![
-                static_symbol(sym_a),
-                incremental_count_symbol(
-                    sym_b,
-                    local_b,
-                    count_ge_one_direct_plan(),
-                    true,
+    ])?;
+    let fixture = incremental_count_fixture(
+        pattern,
+        &["A", "B"],
+        &["B"],
+        IncrementalBatch::Physical(base_batch),
+        |input| {
+            input.replace_output_rows(
+                MatchRecognizeOutputSpec::new(
+                    vec![0],
+                    vec![MatchMetadataColumn::MatchNumber],
+                    vec![],
                 ),
-            ],
-            agg: count_agg,
-            output: Arc::clone(&output),
-            packed_lane_col: None,
+                Arc::from([]),
+                RowsPerMatch::AllRows(EmptyMatchesMode::Show),
+            );
         },
-        move |input| {
-            input.set_rows_per_match(rows_per_match);
-        },
-        |_| {},
     )?;
-    assert!(matcher.program.packed_lane_column.is_none());
+    assert!(fixture.matcher.program.packed_lane_column.is_none());
 
-    let (collection, memory) = bind_single_batch_collection(batch, &matcher)?;
-    let mut runner = DirectDriverRunner::new(
-        &matcher,
-        &collection,
-        &compiled,
-        &output,
-        4,
-        YieldPolicy::Disabled,
-    )?;
+    let mut runner = fixture.runner(4, YieldPolicy::Disabled)?;
 
-    let first = runner.drive(0..5, &memory)?;
+    let first = runner.drive(0..5, &fixture.memory)?;
     assert!(
         matches!(first, ClosedSegmentOutcome::Handoff { row_idx: 3, .. }),
         "expected resumable output handoff at second match start row 3"
@@ -915,7 +1006,7 @@ fn closed_direct_driver_rows_output_with_physical_bools_flushes_at_multi_row_bou
     assert_eq!(i64_values(&flushed1, 0), &[10, 20]);
     assert_eq!(i64_values(&flushed1, 1), &[1, 1]);
 
-    let second = runner.drive(3..5, &memory)?;
+    let second = runner.drive(3..5, &fixture.memory)?;
     assert!(matches!(second, ClosedSegmentOutcome::Complete(_)));
     assert_eq!(runner.match_number, 3);
     let flushed2 = runner.flush_batch()?;
@@ -927,7 +1018,6 @@ fn closed_direct_driver_rows_output_with_physical_bools_flushes_at_multi_row_bou
 
 #[test]
 fn coalesced_self_loop_prefix_seeds_inline_lane_without_capacity_miss() -> Result<()> {
-    use crate::core::RepetitionQuantifier;
     let symbol = |name: &str| Pattern::Symbol(Symbol::Named(name.into()));
     let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
         symbol("A"),
@@ -935,57 +1025,15 @@ fn coalesced_self_loop_prefix_seeds_inline_lane_without_capacity_miss() -> Resul
         Pattern::Repetition(Box::new(symbol("C")), RepetitionQuantifier::OneOrMore),
         symbol("D"),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into(), "C".into(), "D".into()],
-    )?);
     let masks = [2, 4, 4, 4, 4, 4 | 8, 8, 16];
-    let mut columns = vec![(
-        "packed".to_string(),
-        Arc::new(UInt64Array::from(masks.to_vec())) as ArrayRef,
-    )];
-    for (index, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
-        columns.push((
-            format!("__mr_symbol_{name}"),
-            Arc::new(BooleanArray::from(
-                masks
-                    .iter()
-                    .map(|word| word & (2 << index) != 0)
-                    .collect::<Vec<_>>(),
-            )),
-        ));
-    }
-    let batch = RecordBatch::try_from_iter(columns)?;
-    let output =
-        direct_counts_output(batch.schema().as_ref(), &compiled, &[("n", None)])?;
-    let programs = SymbolProgramTable::try_new(
-        (1..=4)
-            .map(|i| static_symbol(SymbolId::try_new(i, compiled.num_symbols()).unwrap()))
-            .collect(),
-        RegisterLayout::empty_compact(0),
-    )?;
-    let executable =
-        build_test_executable(batch.schema(), pattern, Arc::clone(&compiled), |input| {
-            input.symbols.symbol_programs = programs;
-            input.output = Arc::clone(&output);
-        })?;
-    let mut matcher =
-        PatternMatcher::from_executable(&executable, &MatchRecognizeConfig::default());
-    matcher.program.packed_lane_column = Some(0);
-    let (collection, memory) = bind_single_batch_collection(batch, &matcher)?;
-    let mut runner = DirectDriverRunner::new(
-        &matcher,
-        &collection,
-        &compiled,
-        &output,
-        16,
-        YieldPolicy::Disabled,
-    )?;
+    let fixture =
+        static_packed_fixture(pattern, &["A", "B", "C", "D"], &[&masks], |_, _| {})?;
+    let mut runner = fixture.runner(16, YieldPolicy::Disabled)?;
     let program = runner.driver.program;
     runner
         .driver
         .cursor
-        .configure_history(ClassifierDemand::All, &memory)?;
+        .configure_history(ClassifierDemand::All, &fixture.memory)?;
     assert!(matches!(
         runner.driver.cursor.step_static_packed::<true>(
             program,
@@ -1000,8 +1048,15 @@ fn coalesced_self_loop_prefix_seeds_inline_lane_without_capacity_miss() -> Resul
     ));
     assert_eq!(runner.driver.cursor.next_row(), 5);
     let mut lane = LaneScanState::try_new(
-        Arc::clone(matcher.program.base_variant().lane_scan_program().unwrap()),
-        &memory,
+        Arc::clone(
+            fixture
+                .matcher
+                .program
+                .base_variant()
+                .lane_scan_program()
+                .unwrap(),
+        ),
+        &fixture.memory,
     )?;
     assert_eq!(
         runner
@@ -1017,7 +1072,7 @@ fn coalesced_self_loop_prefix_seeds_inline_lane_without_capacity_miss() -> Resul
     );
     let outcome = runner.driver.run_ambiguous_lane::<true, true>(
         &mut lane,
-        collection.batch(0),
+        fixture.collection.batch(0),
         0,
         masks.len(),
         true,
@@ -1037,7 +1092,7 @@ fn coalesced_self_loop_prefix_seeds_inline_lane_without_capacity_miss() -> Resul
     assert_eq!(lane.active_len(), 0);
     assert_eq!(lane.incumbent().unwrap().end_row, AbsoluteRow::new(7));
     let selected = lane.selected_runs()?;
-    let b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
+    let b = fixture.symbol_id(2);
     assert_eq!(
         selected
             .skip_target_row(&ResolvedAfterMatchSkip::ToLast {
@@ -1052,8 +1107,6 @@ fn coalesced_self_loop_prefix_seeds_inline_lane_without_capacity_miss() -> Resul
 
 #[test]
 fn closed_direct_driver_resolves_ambiguous_candidate_inline() -> Result<()> {
-    use crate::core::RepetitionQuantifier;
-
     // Pattern `A B+ C+ D`: row 2 matches both `B` and `C`, hitting
     // `DirectLinearStep::Ambiguous` after `A` (row 0) and `B` (row 1).
     // Greedy lexical order prefers `A B B C D` (b_cnt=2, c_cnt=1) over `A B C C D`.
@@ -1069,87 +1122,26 @@ fn closed_direct_driver_resolves_ambiguous_candidate_inline() -> Result<()> {
         ),
         Pattern::Symbol(Symbol::Named("D".into())),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into(), "C".into(), "D".into()],
-    )?);
-    let sym_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let sym_b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-    let sym_c = SymbolId::try_new(3, compiled.num_symbols()).unwrap();
-    let sym_d = SymbolId::try_new(4, compiled.num_symbols()).unwrap();
-    let mask_a = 1u64 << sym_a.index();
-    let mask_b = 1u64 << sym_b.index();
-    let mask_c = 1u64 << sym_c.index();
-    let mask_d = 1u64 << sym_d.index();
-
-    let base_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("__mr_symbol_a", DataType::Boolean, false),
-        Field::new("__mr_symbol_d", DataType::Boolean, false),
-        Field::new("__mr_packed_lane", DataType::UInt64, false),
-    ]));
-    let base_batch = RecordBatch::try_new(
-        base_schema,
-        vec![
-            Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
-            Arc::new(BooleanArray::from(vec![true, false, false, false, false])),
-            Arc::new(BooleanArray::from(vec![false, false, false, false, true])),
-            Arc::new(UInt64Array::from(vec![
-                mask_a,
-                mask_b,
-                mask_b | mask_c,
-                mask_c,
-                mask_d,
-            ])),
-        ],
-    )?;
-    let (batch, agg_b, col_b) = add_count_register(base_batch, sym_b);
-    let schema = batch.schema();
-    let local_b = count_ge_one_physical_expr(schema.as_ref(), &col_b)?;
-    let output = direct_counts_output(
-        schema.as_ref(),
-        compiled.as_ref(),
-        &[("b_cnt", Some(sym_b)), ("c_cnt", Some(sym_c))],
-    )?;
-    let mut matcher = build_direct_matcher(
-        DirectMatcherSpec {
-            schema,
-            pattern,
-            compiled: Arc::clone(&compiled),
-            programs: vec![
-                static_symbol(sym_a),
-                incremental_count_symbol(
-                    sym_b,
-                    Arc::clone(&local_b),
-                    count_ge_one_direct_plan(),
-                    true,
-                ),
-                incremental_count_symbol(
-                    sym_c,
-                    local_b,
-                    count_ge_one_direct_plan(),
-                    false,
-                ),
-                static_symbol(sym_d),
-            ],
-            agg: agg_b,
-            output: Arc::clone(&output),
-            packed_lane_col: Some("__mr_packed_lane"),
+    let mut fixture = incremental_count_fixture(
+        pattern,
+        &["A", "B", "C", "D"],
+        &["B", "C"],
+        IncrementalBatch::Packed(&[2, 4, 4 | 8, 8, 16]),
+        |input| {
+            let n = input.symbols.automaton.num_symbols();
+            let sym_b = SymbolId::try_new(2, n).unwrap();
+            let sym_c = SymbolId::try_new(3, n).unwrap();
+            input.output = direct_counts_output(
+                input.input_schema.as_ref(),
+                input.symbols.automaton.as_ref(),
+                &[("b_cnt", Some(sym_b)), ("c_cnt", Some(sym_c))],
+            )
+            .unwrap();
         },
-        |_| {},
-        |_| {},
     )?;
-    let (collection, bind_mem) = bind_single_batch_collection(batch, &matcher)?;
 
-    let mut runner = DirectDriverRunner::new(
-        &matcher,
-        &collection,
-        &compiled,
-        &output,
-        16,
-        YieldPolicy::Disabled,
-    )?;
-    let outcome = runner.drive(0..5, &bind_mem)?;
+    let mut runner = fixture.runner(16, YieldPolicy::Disabled)?;
+    let outcome = runner.drive(0..5, &fixture.memory)?;
     assert!(matches!(outcome, ClosedSegmentOutcome::Complete(_)));
     assert_eq!(runner.match_number, 2);
     let flushed = runner.flush_batch()?;
@@ -1157,15 +1149,8 @@ fn closed_direct_driver_resolves_ambiguous_candidate_inline() -> Result<()> {
     assert_eq!(i64_values(&flushed, 0), &[2]);
     assert_eq!(i64_values(&flushed, 1), &[1]);
     for budget in 1..=7 {
-        let mut runner = DirectDriverRunner::new(
-            &matcher,
-            &collection,
-            &compiled,
-            &output,
-            16,
-            YieldPolicy::from_test_budget(budget),
-        )?;
-        let outcome = runner.drive(0..5, &bind_mem)?;
+        let mut runner = fixture.runner(16, YieldPolicy::from_test_budget(budget))?;
+        let outcome = runner.drive(0..5, &fixture.memory)?;
         assert!(matches!(
             outcome,
             ClosedSegmentOutcome::Complete(_)
@@ -1179,34 +1164,11 @@ fn closed_direct_driver_resolves_ambiguous_candidate_inline() -> Result<()> {
     drop(runner);
     for generic in [true, false] {
         for budget in [None, Some(1), Some(7)] {
-            matcher.force_generic_scan_for_test(generic);
+            fixture.matcher.force_generic_scan_for_test(generic);
             let policy =
                 budget.map_or(YieldPolicy::Disabled, YieldPolicy::from_test_budget);
-            let harness = crate::execution::matching::RowOutputHarness::new(
-                MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-                Arc::from([]),
-                crate::core::RowsPerMatch::OneRow,
-            );
-            let mut driver =
-                crate::execution::matching::CollectionTestDriver::try_new_with_matcher(
-                    collection.batch(0).clone(),
-                    16,
-                    harness,
-                    &mut matcher,
-                )?;
-            driver.accumulator = MatchAccumulator::try_new_unbounded(
-                Arc::clone(&compiled),
-                16,
-                Arc::clone(&output),
-            )?;
-            driver.enable_matcher_metrics();
-            let mut steps = 0;
-            while driver.step(policy, None)? != ComputeStep::Complete {
-                steps += 1;
-                assert!(steps < 1000, "forked candidate must make progress");
-            }
-            driver.flush_output(5, true, None)?;
-            let batch = driver.concat_output();
+            let (driver, batch) =
+                drive_collection_to_completion(&mut fixture, 16, policy, 1000, false)?;
             assert_eq!(batch.num_rows(), 1);
             assert_eq!(i64_values(&batch, 0), &[2]);
             assert_eq!(i64_values(&batch, 1), &[1]);
@@ -1223,8 +1185,6 @@ fn closed_direct_driver_resolves_ambiguous_candidate_inline() -> Result<()> {
 #[test]
 fn closed_direct_driver_supports_skip_to_first_and_last_with_exact_error_timing()
 -> Result<()> {
-    use crate::core::RepetitionQuantifier;
-
     // 1. `A B+ C` with `AFTER MATCH SKIP TO LAST C` where row 2 is both C and A:
     //    Match 1 covers rows 0..=2 (A, B, C), skips to LAST C = row 2.
     //    Match 2 covers rows 2..=4 (A, B, C), skips to LAST C = row 4 (no match).
@@ -1236,84 +1196,24 @@ fn closed_direct_driver_supports_skip_to_first_and_last_with_exact_error_timing(
         ),
         Pattern::Symbol(Symbol::Named("C".into())),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into(), "C".into()],
-    )?);
-    let sym_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let sym_b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-    let sym_c = SymbolId::try_new(3, compiled.num_symbols()).unwrap();
-    let mask_a = 1u64 << sym_a.index();
-    let mask_b = 1u64 << sym_b.index();
-    let mask_c = 1u64 << sym_c.index();
-
-    let base_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("__mr_symbol_a", DataType::Boolean, false),
-        Field::new("__mr_symbol_c", DataType::Boolean, false),
-        Field::new("__mr_packed_lane", DataType::UInt64, false),
-    ]));
-    let base_batch = RecordBatch::try_new(
-        base_schema,
-        vec![
-            Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
-            Arc::new(BooleanArray::from(vec![true, false, true, false, false])),
-            Arc::new(BooleanArray::from(vec![false, false, true, false, true])),
-            Arc::new(UInt64Array::from(vec![
-                mask_a,
-                mask_b,
-                mask_a | mask_c,
-                mask_b,
-                mask_c,
-            ])),
-        ],
-    )?;
-    let (batch, agg_b, col_b) = add_count_register(base_batch, sym_b);
-    let schema = batch.schema();
-    let local_b = count_ge_one_physical_expr(schema.as_ref(), &col_b)?;
-    let output =
-        direct_counts_output(schema.as_ref(), compiled.as_ref(), &[("n", None)])?;
-    let make_matcher = |skip: ResolvedAfterMatchSkip| -> Result<PatternMatcher> {
-        build_direct_matcher(
-            DirectMatcherSpec {
-                schema: Arc::clone(&schema),
-                pattern: pattern.clone(),
-                compiled: Arc::clone(&compiled),
-                programs: vec![
-                    static_symbol(sym_a),
-                    incremental_count_symbol(
-                        sym_b,
-                        Arc::clone(&local_b),
-                        count_ge_one_direct_plan(),
-                        true,
-                    ),
-                    static_symbol(sym_c),
-                ],
-                agg: agg_b.clone(),
-                output: Arc::clone(&output),
-                packed_lane_col: Some("__mr_packed_lane"),
-            },
+    let make_fixture = |skip: fn(&CompiledAutomaton) -> ResolvedAfterMatchSkip| {
+        incremental_count_fixture(
+            pattern.clone(),
+            &["A", "B", "C"],
+            &["B"],
+            IncrementalBatch::Packed(&[2, 4, 2 | 8, 4, 8]),
             move |input| {
-                input.after_match_skip = skip;
+                input.after_match_skip = skip(input.symbols.automaton.as_ref());
             },
-            |_| {},
         )
     };
 
-    let ok_matcher = make_matcher(ResolvedAfterMatchSkip::ToLast {
-        symbol_id: sym_c,
+    let ok_fixture = make_fixture(|compiled| ResolvedAfterMatchSkip::ToLast {
+        symbol_id: SymbolId::try_new(3, compiled.num_symbols()).unwrap(),
         name: "C".into(),
     })?;
-    let (collection, memory) = bind_single_batch_collection(batch, &ok_matcher)?;
-    let mut runner = DirectDriverRunner::new(
-        &ok_matcher,
-        &collection,
-        &compiled,
-        &output,
-        16,
-        YieldPolicy::Disabled,
-    )?;
-    let outcome = runner.drive(0..5, &memory)?;
+    let mut runner = ok_fixture.runner(16, YieldPolicy::Disabled)?;
+    let outcome = runner.drive(0..5, &ok_fixture.memory)?;
     // After match 2 (rows 2..=4) skips to LAST C (row 4), the 1-row tail
     // (< min_match_rows = 3) is evaluated directly in ClosedDirectDriver:
     // row 4 cannot start `A` and triggers no error, so no handoff occurs.
@@ -1326,20 +1226,13 @@ fn closed_direct_driver_supports_skip_to_first_and_last_with_exact_error_timing(
     assert_eq!(i64_values(&flushed, 0), &[3, 3]);
 
     // 2. `AFTER MATCH SKIP TO FIRST A` must error without publishing the match.
-    let err_matcher = make_matcher(ResolvedAfterMatchSkip::ToFirst {
-        symbol_id: sym_a,
+    let err_fixture = make_fixture(|compiled| ResolvedAfterMatchSkip::ToFirst {
+        symbol_id: SymbolId::try_new(1, compiled.num_symbols()).unwrap(),
         name: "A".into(),
     })?;
-    let mut err_runner = DirectDriverRunner::new(
-        &err_matcher,
-        &collection,
-        &compiled,
-        &output,
-        16,
-        YieldPolicy::Disabled,
-    )?;
+    let mut err_runner = err_fixture.runner(16, YieldPolicy::Disabled)?;
     let err = err_runner
-        .drive(0..5, &memory)
+        .drive(0..5, &err_fixture.memory)
         .err()
         .expect("non-advancing SKIP TO FIRST A must error");
     assert!(
@@ -1367,70 +1260,18 @@ fn closed_direct_driver_enforces_start_anchor_at_partition_start_only() -> Resul
         Pattern::Symbol(Symbol::Named("A".into())),
         Pattern::Symbol(Symbol::Named("B".into())),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into()],
-    )?);
-    let sym_a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let sym_b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-    let mask_a = 1u64 << sym_a.index();
-    let mask_b = 1u64 << sym_b.index();
     // Partition 1 (0..4): A B A B -> must emit ONLY 1 match (at row 0).
     // Partition 2 (4..8): B B A B -> row 4 fails start mask -> 0 matches.
-    let base_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("__mr_symbol_a", DataType::Boolean, false),
-        Field::new("__mr_packed_lane", DataType::UInt64, false),
-    ]));
-    let base_batch = RecordBatch::try_new(
-        base_schema,
-        vec![
-            Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4, 5, 6, 7])) as ArrayRef,
-            Arc::new(BooleanArray::from(vec![
-                true, false, true, false, false, false, true, false,
-            ])),
-            Arc::new(UInt64Array::from(vec![
-                mask_a, mask_b, mask_a, mask_b, mask_b, mask_b, mask_a, mask_b,
-            ])),
-        ],
-    )?;
-    let (batch, agg_b, col_b) = add_count_register(base_batch, sym_b);
-    let schema = batch.schema();
-    let local_b = count_ge_one_physical_expr(schema.as_ref(), &col_b)?;
-    let output =
-        direct_counts_output(schema.as_ref(), compiled.as_ref(), &[("n", None)])?;
-    let matcher = build_direct_matcher(
-        DirectMatcherSpec {
-            schema,
-            pattern,
-            compiled: Arc::clone(&compiled),
-            programs: vec![
-                static_symbol(sym_a),
-                incremental_count_symbol(
-                    sym_b,
-                    local_b,
-                    count_ge_one_direct_plan(),
-                    true,
-                ),
-            ],
-            agg: agg_b,
-            output: Arc::clone(&output),
-            packed_lane_col: Some("__mr_packed_lane"),
-        },
-        |_| {},
+    let fixture = incremental_count_fixture(
+        pattern,
+        &["A", "B"],
+        &["B"],
+        IncrementalBatch::Packed(&[2, 4, 2, 4, 4, 4, 2, 4]),
         |_| {},
     )?;
-    let (collection, memory) = bind_single_batch_collection(batch, &matcher)?;
-    let mut runner = DirectDriverRunner::new(
-        &matcher,
-        &collection,
-        &compiled,
-        &output,
-        16,
-        YieldPolicy::Disabled,
-    )?;
+    let mut runner = fixture.runner(16, YieldPolicy::Disabled)?;
 
-    let o1 = runner.drive(0..4, &memory)?;
+    let o1 = runner.drive(0..4, &fixture.memory)?;
     assert!(matches!(o1, ClosedSegmentOutcome::Complete(_)));
     assert_eq!(
         runner.match_number, 2,
@@ -1438,7 +1279,7 @@ fn closed_direct_driver_enforces_start_anchor_at_partition_start_only() -> Resul
     );
 
     runner.match_number = 1;
-    let o2 = runner.drive(4..8, &memory)?;
+    let o2 = runner.drive(4..8, &fixture.memory)?;
     assert!(matches!(o2, ClosedSegmentOutcome::Complete(_)));
     assert_eq!(
         runner.match_number, 1,
@@ -1450,7 +1291,6 @@ fn closed_direct_driver_enforces_start_anchor_at_partition_start_only() -> Resul
 
 #[test]
 fn static_rejection_and_required_tail_do_not_allocate_lane_state() -> Result<()> {
-    use crate::core::RepetitionQuantifier;
     let sym = |s: &str| Pattern::Symbol(Symbol::Named(s.into()));
     let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
         Pattern::Repetition(
@@ -1459,13 +1299,6 @@ fn static_rejection_and_required_tail_do_not_allocate_lane_state() -> Result<()>
         ),
         sym("C"),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into(), "C".into()],
-    )?);
-    let ids: Vec<_> = (1..=3)
-        .map(|i| SymbolId::try_new(i, compiled.num_symbols()).unwrap())
-        .collect();
     for (packed, words, handoff, started) in [
         (true, vec![6u64; 8], false, false), // Missing required C: zero candidate starts.
         (true, vec![8, 6, 6, 6, 6, 6, 6, 6], false, false), // C is before every possible start.
@@ -1473,76 +1306,25 @@ fn static_rejection_and_required_tail_do_not_allocate_lane_state() -> Result<()>
         (false, vec![6; 256], true, false), // Long static failure preserves shared start search.
     ] {
         let rows = words.len();
-        let base = RecordBatch::try_from_iter([
-            (
-                "id",
-                Arc::new(Int64Array::from_iter_values(0..rows as i64)) as ArrayRef,
-            ),
-            (
-                "__mr_symbol_a",
-                Arc::new(BooleanArray::from(
-                    words.iter().map(|w| w & 2 != 0).collect::<Vec<_>>(),
-                )),
-            ),
-            (
-                "__mr_symbol_b",
-                Arc::new(BooleanArray::from(
-                    words.iter().map(|w| w & 4 != 0).collect::<Vec<_>>(),
-                )),
-            ),
-            (
-                "__mr_symbol_c",
-                Arc::new(BooleanArray::from(
-                    words.iter().map(|w| w & 8 != 0).collect::<Vec<_>>(),
-                )),
-            ),
-            ("packed", Arc::new(UInt64Array::from(words))),
-        ])?;
-        let batch = base;
-        let output =
-            direct_counts_output(batch.schema().as_ref(), &compiled, &[("n", None)])?;
-        let programs = SymbolProgramTable::try_new(
-            ids.iter().copied().map(static_symbol).collect(),
-            RegisterLayout::empty_compact(0),
-        )?;
-        let executable = build_test_executable(
-            batch.schema(),
+        let mut fixture = static_packed_fixture(
             pattern.clone(),
-            Arc::clone(&compiled),
-            |input| {
-                input.symbols.symbol_programs = programs;
-                input.output = Arc::clone(&output);
-            },
+            &["A", "B", "C"],
+            &[&words],
+            |_, _| {},
         )?;
-        assert!(executable.can_skip_candidate_evaluation);
-        let mut matcher = PatternMatcher::from_executable(
-            &executable,
-            &MatchRecognizeConfig::default(),
-        );
-        if packed {
-            matcher.program.packed_lane_column = Some(batch.schema().index_of("packed")?);
+        assert!(fixture.matcher.program.can_skip_candidate_evaluation());
+        if !packed {
+            fixture.matcher.program.packed_lane_column = None;
         }
-        let metrics = crate::execution::metrics::PatternMetrics::new_stateful(
-            &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
-            0,
-        );
-        matcher.services.metrics = Some(Box::new(metrics.clone()));
-        let (collection, memory) = bind_single_batch_collection(batch, &matcher)?;
-        let mut runner = DirectDriverRunner::new(
-            &matcher,
-            &collection,
-            &compiled,
-            &output,
-            32,
-            YieldPolicy::Disabled,
-        )?;
+        let metrics = fixture.attach_metrics();
+        let mut runner = fixture.runner(32, YieldPolicy::Disabled)?;
         let mut lane = None;
         let result = runner.driver.drive_segment(
             &(0..rows),
             &mut runner.match_number,
             &mut runner.accumulator,
             &mut lane,
-            &memory,
+            &fixture.memory,
             &mut runner.governor,
             &mut runner.work,
         )?;
@@ -1566,7 +1348,7 @@ fn static_rejection_and_required_tail_do_not_allocate_lane_state() -> Result<()>
         // Rejected probes are counted as inline starts; tail proofs have none.
         let mut counters = DirectRouteCounters::default();
         runner.driver.merge_routes_into(&mut counters);
-        counters.record_routes(&matcher, matcher.program.base_variant());
+        counters.record_routes(&fixture.matcher, fixture.matcher.program.base_variant());
         assert_eq!(
             metrics.route_scan_specialized.value() > 0,
             started,
@@ -1579,7 +1361,6 @@ fn static_rejection_and_required_tail_do_not_allocate_lane_state() -> Result<()>
 
 #[test]
 fn required_tail_does_not_skip_dynamic_and_guarded_symbols() -> Result<()> {
-    use crate::core::RepetitionQuantifier;
     use crate::core::StaticPredicateKind;
     use crate::execution::matching::ResolvedBoolColumn;
     use crate::execution::matching::program::contracts::ResolvedStaticExtraction;
@@ -1590,82 +1371,46 @@ fn required_tail_does_not_skip_dynamic_and_guarded_symbols() -> Result<()> {
         ),
         Pattern::Symbol(Symbol::Named("B".into())),
     ]));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into()],
-    )?);
-    let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-    let base = RecordBatch::try_from_iter([
-        (
-            "id",
-            Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
+    let mut fixture = incremental_count_fixture(
+        pattern,
+        &["A", "B"],
+        &["A"],
+        IncrementalBatch::PackedWith(
+            &[2, 2, 4, 2, 2],
+            vec![(
+                "guard",
+                Arc::new(BooleanArray::from(vec![true, true, false, true, true]))
+                    as ArrayRef,
+            )],
         ),
-        (
-            "guard",
-            Arc::new(BooleanArray::from(vec![true, true, false, true, true])),
-        ),
-        (
-            "__mr_symbol_b",
-            Arc::new(BooleanArray::from(vec![false, false, true, false, false])),
-        ),
-        ("packed", Arc::new(UInt64Array::from(vec![2, 2, 4, 2, 2]))),
-    ])?;
-    let (batch, agg, name) = add_count_register(base, a);
-    let output =
-        direct_counts_output(batch.schema().as_ref(), &compiled, &[("n", None)])?;
-    let local = count_ge_one_physical_expr(batch.schema().as_ref(), &name)?;
-    let mut matcher = build_direct_matcher(
-        DirectMatcherSpec {
-            schema: batch.schema(),
-            pattern,
-            compiled: Arc::clone(&compiled),
-            programs: vec![
-                incremental_count_symbol(a, local, count_ge_one_direct_plan(), true),
-                static_symbol(b),
-            ],
-            agg,
-            output: Arc::clone(&output),
-            packed_lane_col: Some("packed"),
-        },
         |input| {
+            let a = SymbolId::try_new(1, input.symbols.automaton.num_symbols()).unwrap();
+            let guard_col = input.input_schema.index_of("guard").unwrap();
             input.symbols.static_extractions = vec![ResolvedStaticExtraction {
                 symbol_id: a,
-                column: ResolvedBoolColumn::new_validated(1),
+                column: ResolvedBoolColumn::new_validated(guard_col),
                 kind: StaticPredicateKind::BooleanAnd,
                 expr_display: "necessary guard".into(),
             }];
         },
-        |_| {},
     )?;
-    let metrics = crate::execution::metrics::PatternMetrics::new_stateful(
-        &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet::new(),
-        0,
-    );
-    matcher.services.metrics = Some(Box::new(metrics.clone()));
-    let (collection, memory) = bind_single_batch_collection(batch, &matcher)?;
-    let mut runner = DirectDriverRunner::new(
-        &matcher,
-        &collection,
-        &compiled,
-        &output,
-        32,
-        YieldPolicy::Disabled,
-    )?;
+    let metrics = fixture.attach_metrics();
+    let mut runner = fixture.runner(32, YieldPolicy::Disabled)?;
+    let (a, b) = (fixture.symbol_id(1), fixture.symbol_id(2));
     assert_eq!(
         runner.driver.required_packed_mask,
         (1 << a.index()) | (1 << b.index())
     );
-    assert!(!matcher.program.can_skip_candidate_evaluation());
+    assert!(!fixture.matcher.program.can_skip_candidate_evaluation());
     assert!(matches!(
-        runner.drive(0..5, &memory)?,
+        runner.drive(0..5, &fixture.memory)?,
         ClosedSegmentOutcome::Complete(_)
     ));
     assert_eq!(runner.match_number, 2);
     runner
         .driver
         .routes
-        .record_routes(&matcher, matcher.program.base_variant());
+        .record_routes(&fixture.matcher, fixture.matcher.program.base_variant());
     assert_eq!(metrics.route_scan_specialized.value(), 3);
     assert_eq!(i64_values(&runner.flush_batch()?, 0), &[3]);
     Ok(())
@@ -1673,14 +1418,10 @@ fn required_tail_does_not_skip_dynamic_and_guarded_symbols() -> Result<()> {
 
 #[test]
 fn packed_start_skip_yields_across_multi_batch_boundaries() -> Result<()> {
-    use crate::core::RepetitionQuantifier;
-
     let pattern = NormalizedPattern::Ast(Pattern::Repetition(
         Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
         RepetitionQuantifier::OneOrMore,
     ));
-    let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-    let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
 
     let cases: &[(usize, usize, usize, &[usize])] = &[
         (64, 8, 64, &[64, 128, 192, 256, 320, 384, 448]),
@@ -1691,64 +1432,11 @@ fn packed_start_skip_yields_across_multi_batch_boundaries() -> Result<()> {
 
     for &(batch_rows, num_batches, budget, expected_yields) in cases {
         let total_rows = batch_rows * num_batches;
-        let batches = (0..num_batches)
-            .map(|batch_idx| {
-                let start = (batch_idx * batch_rows) as i64;
-                Ok(RecordBatch::try_from_iter([
-                    (
-                        "id",
-                        Arc::new(Int64Array::from_iter_values(
-                            start..start + batch_rows as i64,
-                        )) as ArrayRef,
-                    ),
-                    (
-                        "__mr_symbol_a",
-                        Arc::new(BooleanArray::from(vec![false; batch_rows])),
-                    ),
-                    (
-                        "packed",
-                        Arc::new(UInt64Array::from(vec![0u64; batch_rows])),
-                    ),
-                ])?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let schema = batches[0].schema();
-        let output = direct_counts_output(schema.as_ref(), &compiled, &[("n", None)])?;
-        let programs = SymbolProgramTable::try_new(
-            vec![static_symbol(a)],
-            RegisterLayout::empty_compact(0),
-        )?;
-        let executable = build_test_executable(
-            Arc::clone(&schema),
-            pattern.clone(),
-            Arc::clone(&compiled),
-            |input| {
-                input.symbols.symbol_programs = programs;
-                input.output = Arc::clone(&output);
-            },
-        )?;
-        let mut matcher = PatternMatcher::from_executable(
-            &executable,
-            &MatchRecognizeConfig::default(),
-        );
-        matcher.program.packed_lane_column = Some(2);
-        let mut collection = BatchCollection::try_new(batches, schema)?;
-        let slots = matcher.bound_input_slots();
-        let memory = new_unbounded_state_memory();
-        for batch_idx in 0..collection.num_batches() {
-            while !collection
-                .bind_input_chunk(batch_idx, &slots, &memory, &mut |_| Ok(()))?
-            {
-            }
-        }
-        let mut runner = DirectDriverRunner::new(
-            &matcher,
-            &collection,
-            &compiled,
-            &output,
-            1024,
-            YieldPolicy::from_test_budget(budget),
-        )?;
+        let zeros = vec![0u64; batch_rows];
+        let batches = vec![zeros.as_slice(); num_batches];
+        let fixture =
+            static_packed_fixture(pattern.clone(), &["A"], &batches, |_, _| {})?;
+        let mut runner = fixture.runner(1024, YieldPolicy::from_test_budget(budget))?;
         let mut start_row = 0;
         let mut yielded_rows = Vec::new();
         loop {
@@ -1766,7 +1454,7 @@ fn packed_start_skip_yields_across_multi_batch_boundaries() -> Result<()> {
                 &mut runner.match_number,
                 &mut runner.accumulator,
                 &mut None,
-                &memory,
+                &fixture.memory,
                 &mut runner.governor,
                 &mut runner.work,
             )?;
@@ -1799,8 +1487,6 @@ fn packed_start_skip_yields_across_multi_batch_boundaries() -> Result<()> {
 
 #[test]
 fn post_candidate_yield_completes_finished_partition_immediately() -> Result<()> {
-    use crate::core::{EmptyMatchesMode, RepetitionQuantifier, RowsPerMatch};
-
     #[derive(Clone, Copy)]
     enum Kind {
         Plain,
@@ -1823,58 +1509,21 @@ fn post_candidate_yield_completes_finished_partition_immediately() -> Result<()>
                 Pattern::Repetition(Box::new(a_pat), RepetitionQuantifier::AtMostOne)
             }
         });
-        let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-        let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-        let flags: Vec<bool> = words.iter().map(|&w| w & 2 != 0).collect();
-        let batch = RecordBatch::try_from_iter([
-            (
-                "__mr_symbol_a",
-                Arc::new(BooleanArray::from(flags)) as ArrayRef,
-            ),
-            ("packed", Arc::new(UInt64Array::from(words.to_vec()))),
-        ])?;
-        let output = match kind {
-            Kind::Optional => ExecutableOutputPlan::try_rows(
-                batch.schema().as_ref(),
-                MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-                Arc::from([]),
-                RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-                compiled.as_ref(),
-            )?,
-            Kind::Plain | Kind::Anchored => {
-                direct_counts_output(batch.schema().as_ref(), &compiled, &[("n", None)])?
+        let fixture = static_packed_fixture(pattern, &["A"], &[words], |input, _| {
+            if matches!(kind, Kind::Optional) {
+                input.set_rows_per_match(RowsPerMatch::AllRows(EmptyMatchesMode::Omit));
             }
-        };
-        let programs = SymbolProgramTable::try_new(
-            vec![static_symbol(a)],
-            RegisterLayout::empty_compact(0),
-        )?;
-        let exec =
-            build_test_executable(batch.schema(), pattern, compiled.clone(), |input| {
-                input.symbols.symbol_programs = programs;
-                input.output = output.clone();
-            })?;
-        let mut matcher =
-            PatternMatcher::from_executable(&exec, &MatchRecognizeConfig::default());
-        matcher.program.packed_lane_column = Some(1);
-        let (collection, memory) = bind_single_batch_collection(batch, &matcher)?;
-        let mut runner = DirectDriverRunner::new(
-            &matcher,
-            &collection,
-            &compiled,
-            &output,
-            16,
-            YieldPolicy::from_test_budget(budget),
-        )?;
+        })?;
+        let mut runner = fixture.runner(16, YieldPolicy::from_test_budget(budget))?;
         if matches!(kind, Kind::Optional) {
             assert_eq!(runner.driver.min_match_rows, 0);
             assert!(matches!(
-                runner.drive(0..2, &memory)?,
+                runner.drive(0..2, &fixture.memory)?,
                 ClosedSegmentOutcome::Yield(1)
             ));
             assert_eq!(runner.governor.work_since_yield_for_test(), 0);
             assert!(matches!(
-                runner.drive(1..2, &memory)?,
+                runner.drive(1..2, &fixture.memory)?,
                 ClosedSegmentOutcome::Complete(2)
             ));
             assert_eq!((runner.match_number, runner.work), (3, 0));
@@ -1885,7 +1534,7 @@ fn post_candidate_yield_completes_finished_partition_immediately() -> Result<()>
                 matches!(kind, Kind::Anchored)
             );
             assert!(matches!(
-                runner.drive(0..words.len(), &memory)?,
+                runner.drive(0..words.len(), &fixture.memory)?,
                 ClosedSegmentOutcome::Complete(1)
             ));
             assert_eq!(runner.match_number, 2);

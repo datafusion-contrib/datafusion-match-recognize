@@ -20,10 +20,6 @@ use std::sync::Arc;
 
 use crate::nfa::CompiledAutomaton;
 use datafusion::arrow::array::UInt64Array;
-#[cfg(test)]
-use datafusion::arrow::datatypes::SchemaRef;
-#[cfg(test)]
-use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 
@@ -51,8 +47,6 @@ use crate::execution::matching::{
 };
 use crate::execution::metrics::PatternMetrics;
 use crate::execution::storage::accumulator::MatchAccumulator;
-#[cfg(test)]
-use crate::execution::storage::buffer::PhysicalHeadEnd;
 use crate::execution::storage::buffer::{HeadPartitions, HeadSegment, SegmentCursor};
 use crate::execution::storage::collection::BatchCollection;
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
@@ -133,28 +127,6 @@ pub(in crate::execution) struct PartitionScan {
 }
 
 impl PartitionScan {
-    #[cfg(test)]
-    pub fn try_new_for_test(
-        _input_schema: SchemaRef,
-        resolved_output: Arc<ExecutableOutputPlan>,
-        flush_threshold: usize,
-        yield_budget: usize,
-        automaton: Arc<CompiledAutomaton>,
-        base_match_number: u64,
-    ) -> Result<Self> {
-        Self::try_new(
-            resolved_output,
-            flush_threshold,
-            crate::config::YieldPolicy::from_test_budget(yield_budget),
-            automaton,
-            base_match_number,
-            false,
-            None,
-            ExecutionPartitionId::new(0),
-            crate::execution::common::memory::new_unbounded_state_memory(),
-        )
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "runtime inputs are independently owned"
