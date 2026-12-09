@@ -23,7 +23,6 @@ use crate::nfa::types::NFA;
 /// and state flags are its scratch, with one entry per state.
 pub(super) fn compute_reachable_symbols(
     nfa: &NFA,
-    num_symbols: usize,
     mut predecessors: Vec<Vec<usize>>,
     mut queued: Vec<bool>,
 ) -> Vec<u64> {
@@ -35,13 +34,7 @@ pub(super) fn compute_reachable_symbols(
     }
 
     for (state_index, state) in nfa.states().enumerate() {
-        let mut bitmap = 0u64;
-        for (symbol_index, targets) in
-            state.transition_slots().enumerate().take(num_symbols)
-        {
-            if !targets.is_empty() {
-                bitmap |= 1 << symbol_index;
-            }
+        for (_, targets) in state.transition_rows() {
             for target in targets {
                 predecessors[target.index()].push(state_index);
             }
@@ -49,6 +42,7 @@ pub(super) fn compute_reachable_symbols(
         for transition in state.epsilon_transitions() {
             predecessors[transition.target().index()].push(state_index);
         }
+        let bitmap = state.transition_bitmap();
         reachable[state_index] = bitmap;
         queued[state_index] = bitmap != 0;
         if queued[state_index] {
