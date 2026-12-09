@@ -16,9 +16,13 @@
 //! Logical inputs for predicates evaluated from match history.
 
 use std::collections::{BTreeSet, HashMap};
+use std::str::FromStr;
 use std::sync::Arc;
 
-use crate::core::{MatchMetadataColumn, NavigationOffset, classifier_bits_col_name};
+use crate::core::{
+    MAX_VALID_MATCH_SEQUENCE_NUMBER, MIN_VALID_MATCH_SEQUENCE_NUMBER,
+    MatchMetadataColumn, NavigationOffset, classifier_bits_col_name,
+};
 use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
 use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -532,6 +536,21 @@ fn operation_lookahead_rows(
     })
 }
 
+fn expr_references_row_scoped_metadata(expr: &Expr) -> bool {
+    expr.exists(|node| {
+        let Expr::Column(column) = node else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            MatchMetadataColumn::from_str(&column.name),
+            Ok(MatchMetadataColumn::Classifier
+                | MatchMetadataColumn::MatchSequenceNumber
+                | MatchMetadataColumn::Excluded)
+        ))
+    })
+    .unwrap_or(false)
+}
+
 fn operation_lookbehind_rows(
     operation: &DeferredOperationSpec,
 ) -> Result<NavigationOffset> {
@@ -542,7 +561,11 @@ fn operation_lookbehind_rows(
         return Ok(NavigationOffset::ZERO);
     };
     if udaf.as_ref() != mr_prev_udaf().as_ref()
-        || crate::planning::semantic_metadata::window_references_semantic_metadata(window)
+        || window
+            .params
+            .args
+            .first()
+            .is_some_and(expr_references_row_scoped_metadata)
     {
         return Ok(NavigationOffset::ZERO);
     }
@@ -564,32 +587,42 @@ fn operation_lookbehind_rows(
 
 fn protect_causal_operations_from_halo(
     operations: &mut [DeferredOperationSpec],
+    operation_halos: &[(NavigationOffset, NavigationOffset)],
     max_lookahead_rows: NavigationOffset,
     max_lookbehind_rows: NavigationOffset,
 ) -> Result<()> {
+    debug_assert_eq!(operations.len(), operation_halos.len());
     if max_lookahead_rows.is_zero() && max_lookbehind_rows.is_zero() {
         return Ok(());
     }
 
-    for operation in operations {
-        if !operation_lookahead_rows(operation)?.is_zero()
-            || !operation_lookbehind_rows(operation)?.is_zero()
-        {
-            continue;
-        }
+    let seq = || col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
+    for (operation, &(op_lookahead, op_lookbehind)) in
+        operations.iter_mut().zip(operation_halos)
+    {
+        let guard = match (
+            !op_lookahead.is_zero(),
+            !op_lookbehind.is_zero(),
+            !max_lookahead_rows.is_zero(),
+            !max_lookbehind_rows.is_zero(),
+        ) {
+            (false, false, true, _) | (false, false, _, true) => valid_match_row_expr(),
+            (false, true, true, _) => seq().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER)),
+            (true, false, _, true) => seq().gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER)),
+            _ => continue,
+        };
         let Expr::WindowFunction(window) = &mut operation.expr else {
             return internal_err!("Deferred operation is not a normalized window");
         };
-        let path_row = valid_match_row_expr();
         // Guard existing filters with searched CASE instead of eager AND so
-        // halo rows outside the candidate match never evaluate fallible or
-        // volatile FILTER predicates.
+        // halo rows outside the operation's allowed range never evaluate
+        // fallible or volatile FILTER predicates.
         let filter = match window.params.filter.take() {
-            None => Box::new(path_row),
-            Some(existing) if *existing == path_row => existing,
+            None => Box::new(guard),
+            Some(existing) if *existing == guard => existing,
             Some(existing) => Box::new(Expr::Case(Case::new(
                 None,
-                vec![(Box::new(path_row), existing)],
+                vec![(Box::new(guard), existing)],
                 Some(Box::new(lit(false))),
             ))),
         };
@@ -656,20 +689,22 @@ pub(crate) fn compile_deferred_program(
             max_lookbehind_rows: NavigationOffset::ZERO,
         });
     }
-    let max_lookahead_rows =
-        operations
-            .iter()
-            .try_fold(NavigationOffset::ZERO, |maximum, operation| {
-                operation_lookahead_rows(operation).map(|rows| maximum.max(rows))
-            })?;
-    let max_lookbehind_rows =
-        operations
-            .iter()
-            .try_fold(NavigationOffset::ZERO, |maximum, operation| {
-                operation_lookbehind_rows(operation).map(|rows| maximum.max(rows))
-            })?;
+    let operation_halos = operations
+        .iter()
+        .map(|operation| {
+            Ok((
+                operation_lookahead_rows(operation)?,
+                operation_lookbehind_rows(operation)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (max_lookahead_rows, max_lookbehind_rows) = operation_halos.iter().fold(
+        (NavigationOffset::ZERO, NavigationOffset::ZERO),
+        |(max_la, max_lb), &(op_la, op_lb)| (max_la.max(op_la), max_lb.max(op_lb)),
+    );
     protect_causal_operations_from_halo(
         &mut operations,
+        &operation_halos,
         max_lookahead_rows,
         max_lookbehind_rows,
     )?;
@@ -693,13 +728,10 @@ pub(crate) fn compile_deferred_program(
                 predicate.extra_ordinals.push(index);
             } else {
                 let operation = index - history_owners.len();
+                let (op_la, op_lb) = operation_halos[operation];
                 predicate.operation_indices.push(operation);
-                predicate.max_lookahead_rows = predicate
-                    .max_lookahead_rows
-                    .max(operation_lookahead_rows(&operations[operation])?);
-                predicate.max_lookbehind_rows = predicate
-                    .max_lookbehind_rows
-                    .max(operation_lookbehind_rows(&operations[operation])?);
+                predicate.max_lookahead_rows = predicate.max_lookahead_rows.max(op_la);
+                predicate.max_lookbehind_rows = predicate.max_lookbehind_rows.max(op_lb);
             }
         }
     }
@@ -1229,7 +1261,7 @@ mod tests {
             .is_not_null()
             .and(gt0(sum))
             .and(gt0(prev(x.clone(), 0, lit(0_i64))))
-            .and(gt0(prev(x, 2, lit(0_i64))));
+            .and(gt0(prev(x.clone(), 2, lit(0_i64))));
         let sym = |n: &str| Pattern::Symbol(Symbol::Named(n.into()));
         let def = LogicalSymbolInput::deferred;
         let program = LogicalMatchProgram::try_new(program_input(
@@ -1252,6 +1284,51 @@ mod tests {
         let case = when(path_row.clone(), fallible).otherwise(lit(false))?;
         let pr = Some(&path_row);
         assert_eq!([0, 1, 2, 3, 4].map(f), [pr, pr, Some(&case), pr, None]);
+
+        // Mixed PREV(x + MATCH_NUMBER()) + NEXT(x) isolates opposite halos and keeps MATCH_NUMBER lookbehind.
+        let mn = col(MatchMetadataColumn::MatchNumber.as_ref());
+        let seq = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
+        let next = win(
+            mr_next_udaf(),
+            vec![
+                x.clone(),
+                lit(1_u64),
+                lit(0_i64),
+                cls.clone().is_not_null(),
+                path_row.clone(),
+            ],
+        );
+        let mixed = LogicalMatchProgram::try_new(program_input(
+            Pattern::Concat(vec![sym("A"), sym("B")]),
+            vec![
+                def("A", prev(cls.clone(), 1, lit("START")).is_not_null()),
+                def("B", gt0(prev(x + mn, 1, lit(0_i64))).and(gt0(next))),
+            ],
+        ))?;
+        let mspec = compile_deferred_program(&mixed, &schema)?.expect("deferred");
+        let mlb = |i: usize| {
+            mspec.predicates()[i]
+                .as_ref()
+                .unwrap()
+                .max_lookbehind_rows()
+        };
+        let one = NavigationOffset::ONE;
+        assert_eq!(
+            (
+                mspec.max_lookahead_rows(),
+                mspec.max_lookbehind_rows(),
+                mlb(0),
+                mlb(1)
+            ),
+            (one, one, zero, one)
+        );
+        let mf = |i: usize| match mspec.operations()[i].expr() {
+            Expr::WindowFunction(w) => w.params.filter.as_deref(),
+            e => panic!("{e:?}"),
+        };
+        let pg = seq.clone().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER));
+        let ng = seq.gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER));
+        assert_eq!([0, 1, 2].map(mf), [pr, Some(&pg), Some(&ng)]);
         Ok(())
     }
 }

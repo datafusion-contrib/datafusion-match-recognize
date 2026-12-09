@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use crate::core::MatchMetadataColumn;
+use crate::core::{MAX_VALID_MATCH_SEQUENCE_NUMBER, MatchMetadataColumn};
 use crate::execution::deferred::{
     DeferredMetadataColumnOwner, DeferredSchemaColumnPlan, HistorySource,
 };
@@ -664,7 +664,13 @@ fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
             Arc::new(Int32Array::from(vec![20, 30, 40, 50, 60])) as ArrayRef,
             Arc::new(StringArray::from(vec![None, None, a, a, None])),
             Arc::new(Int64Array::from(vec![7; 5])),
-            Arc::new(Int64Array::from(vec![-1, -1, 1, 2, -1])),
+            Arc::new(Int64Array::from(vec![
+                -1,
+                -1,
+                1,
+                2,
+                MAX_VALID_MATCH_SEQUENCE_NUMBER + 1,
+            ])),
             Arc::new(BooleanArray::from(vec![false, false, true, false, false])),
             Arc::new(Int64Array::from(vec![2; 5])),
             Arc::new(BooleanArray::from(vec![false, false, true, true, false])),
