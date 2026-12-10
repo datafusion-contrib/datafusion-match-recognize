@@ -117,13 +117,55 @@ impl MatchAccumulator {
     /// Keep the transcript for row classification or an unqualified CLASSIFIER
     /// endpoint. Named endpoints and counts can use symbol captures. The
     /// driver adds any independent demand from the restart rule.
+    #[cfg(test)]
     pub(crate) fn compact_demand(&self) -> ClassifierDemand {
+        self.compact_demand_for_registers(|_, _| false)
+    }
+
+    /// Demand for `ClosedDirectDriver`, omitting symbol history for summaries
+    /// unconditionally satisfied from the winner's register frame.
+    pub(crate) fn compact_demand_for_registers(
+        &self,
+        has_register_value: impl Fn(usize, &datafusion::arrow::datatypes::DataType) -> bool,
+    ) -> ClassifierDemand {
         if !self.supports_compact_selected() || self.output.needs_compact_classifier() {
             return ClassifierDemand::All;
         }
-        match &self.finalizer {
-            OutputFinalizerRuntime::DirectCounts { symbol_demand, .. } => *symbol_demand,
-            _ => ClassifierDemand::Symbols(0),
+        let OutputFinalizerRuntime::DirectCounts { summaries, .. } = &self.finalizer
+        else {
+            return ClassifierDemand::Symbols(0);
+        };
+        let mut packed_mask = 0u64;
+        let mut needs_runs = false;
+        for summary in summaries.iter() {
+            if let Some(red) = summary.reduction()
+                && let Some(id) = red.managed_aggregate
+                && has_register_value(id, &red.output_type)
+            {
+                continue;
+            }
+            let offset_edge = summary.edge().is_some_and(|e| e.logical_offset > 0);
+            if let Some(symbol) = summary.symbol_id() {
+                match symbol.packed_membership_bit() {
+                    Some(bit) => packed_mask |= bit,
+                    None => needs_runs = true,
+                }
+                needs_runs |= summary.reduction().is_some() || offset_edge;
+            } else {
+                needs_runs |= matches!(
+                    summary.metadata(),
+                    Some(MetadataEndpoint::Classifier { .. })
+                );
+            }
+        }
+        if needs_runs {
+            if packed_mask != 0 {
+                ClassifierDemand::AllWithCaptures(packed_mask)
+            } else {
+                ClassifierDemand::All
+            }
+        } else {
+            ClassifierDemand::Symbols(packed_mask)
         }
     }
 

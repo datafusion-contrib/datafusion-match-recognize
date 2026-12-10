@@ -269,17 +269,11 @@ fn assemble_match_recognize_from_source(
     } else {
         Vec::new()
     };
-    let native_summaries = if native_one_row_policy.allows_native()
+    let mut native_summaries = if native_one_row_policy.allows_native()
         && matches!(table_rows_per_match, RowsPerMatch::OneRow)
     {
-        let summary_input_spec =
-            MatchRecognizeOutputSpec::with_validated_navigation_offsets(
-                (0..input.schema().fields().len()).collect(),
-                MatchMetadataColumn::public_output().to_vec(),
-                spec.symbols.clone(),
-                navigation_offsets,
-            );
-        let summary_input_schema = summary_input_spec.build_df_schema(input.schema())?;
+        let summary_input_schema =
+            summary_input_schema(input.schema(), &spec.symbols, navigation_offsets)?;
         let define_windows = datafusion::logical_expr::utils::find_window_exprs(
             spec.definitions
                 .iter()
@@ -302,13 +296,6 @@ fn assemble_match_recognize_from_source(
     } else {
         None
     };
-    if matches!(native_one_row_policy, NativeOneRowPlanningPolicy::Required)
-        && native_summaries.is_none()
-    {
-        return datafusion::common::plan_err!(
-            "MATCH_RECOGNIZE semantic node requires native ONE ROW finalization, but its complete measure program is not eligible"
-        );
-    }
     // Materializing validated row-level partition keys preserves DEFINE dependencies.
     let mut prepared = prepare_input_from_logical_spec(
         context,
@@ -323,15 +310,37 @@ fn assemble_match_recognize_from_source(
     }
     prepared.prepared_exprs.append(&mut volatile_key_exprs);
     prepared.prepared_exprs.extend(key_exprs);
+    let matcher_rows_per_match = prepared.matcher_rows_per_match.clone();
+    let processed = process_defines(context, prepared)?;
+    if native_summaries.is_none()
+        && native_one_row_policy.allows_native()
+        && matches!(table_rows_per_match, RowsPerMatch::OneRow)
+        && !processed.prepared_exprs.is_empty()
+    {
+        native_summaries = plan_summaries_with_prepared_exprs(
+            &measures_exprs,
+            &processed,
+            &spec.symbols,
+            &partition_by,
+            navigation_offsets,
+            native_one_row_policy != NativeOneRowPlanningPolicy::Required,
+        )?;
+    }
+    if matches!(native_one_row_policy, NativeOneRowPlanningPolicy::Required)
+        && native_summaries.is_none()
+    {
+        return datafusion::common::plan_err!(
+            "MATCH_RECOGNIZE semantic node requires native ONE ROW finalization, but its complete measure program is not eligible"
+        );
+    }
     let matcher_output = match native_summaries {
         Some(plan) => {
             measures_exprs = plan.measures_exprs;
             MatcherOutputMode::SelectedSummaries(plan.summaries)
         }
-        None => MatcherOutputMode::Rows(prepared.matcher_rows_per_match.clone()),
+        None => MatcherOutputMode::Rows(matcher_rows_per_match),
     };
 
-    let processed = process_defines(context, prepared)?;
     let matcher = assemble_node_from_logical_parts(
         processed,
         MatcherNodeSpec {
@@ -357,6 +366,131 @@ fn assemble_match_recognize_from_source(
         source_order_by,
         navigation_offsets,
     })
+}
+
+fn summary_input_schema(
+    input_schema: &Arc<DFSchema>,
+    symbols: &[String],
+    navigation_offsets: NavigationOffsets,
+) -> Result<Arc<DFSchema>> {
+    use crate::core::classifier_bits_col_name;
+    use std::collections::BTreeSet;
+    use std::str::FromStr;
+
+    let classifier_columns: BTreeSet<String> = symbols
+        .iter()
+        .map(|s| classifier_bits_col_name(s))
+        .collect();
+    let passthrough_indices = input_schema
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| {
+            MatchMetadataColumn::from_str(field.name()).is_err()
+                && !classifier_columns.contains(field.name())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    MatchRecognizeOutputSpec::with_validated_navigation_offsets(
+        passthrough_indices,
+        MatchMetadataColumn::public_output().to_vec(),
+        symbols.to_vec(),
+        navigation_offsets,
+    )
+    .build_df_schema(input_schema)
+}
+
+fn plan_summaries_with_prepared_exprs(
+    measures_exprs: &[NamedExpr],
+    processed: &crate::planning::phases::ProcessedDefines,
+    symbols: &[String],
+    partition_by: &[Expr],
+    navigation_offsets: NavigationOffsets,
+    direct_only: bool,
+) -> Result<Option<measures::SelectedMatchSummaryPlan>> {
+    use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+    use datafusion::logical_expr::col;
+    use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
+
+    let input_schema = processed.input.schema();
+    let mut input_coercer = TypeCoercionRewriter::new(input_schema.as_ref());
+    let prepared: Vec<_> = processed
+        .prepared_exprs
+        .iter()
+        .filter(|item| {
+            item.name.starts_with("__mr_expr_")
+                && !item.expr.is_volatile()
+                && datafusion::logical_expr::utils::find_window_exprs(std::iter::once(
+                    &item.expr,
+                ))
+                .is_empty()
+                && input_schema.has_column_with_unqualified_name(&item.name)
+        })
+        .map(|item| {
+            let coerced = item.expr.clone().rewrite(&mut input_coercer).data().ok();
+            (&item.expr, coerced, item.name.as_str())
+        })
+        .collect();
+    if prepared.is_empty() {
+        return Ok(None);
+    }
+    let summary_schema = summary_input_schema(input_schema, symbols, navigation_offsets)?;
+    let mut summary_coercer = TypeCoercionRewriter::new(summary_schema.as_ref());
+    let mut try_replace = |expr: &mut Expr| -> bool {
+        let coerced = expr.clone().rewrite(&mut summary_coercer).data().ok();
+        let matched = prepared.iter().find_map(|(orig, prep_coerced, name)| {
+            (*orig == expr
+                || prep_coerced.as_ref() == Some(expr)
+                || coerced
+                    .as_ref()
+                    .is_some_and(|c| *orig == c || prep_coerced.as_ref() == Some(c)))
+            .then_some(*name)
+        });
+        let Some(name) = matched else {
+            return false;
+        };
+        *expr = col(name);
+        true
+    };
+    let mut any_substituted = false;
+    let rewritten: Vec<NamedExpr> = measures_exprs
+        .iter()
+        .map(|measure| {
+            let expr = measure
+                .expr
+                .clone()
+                .transform_down(|node| {
+                    let Expr::AggregateFunction(mut aggr) = node else {
+                        return Ok(Transformed::no(node));
+                    };
+                    if let [arg] = aggr.params.args.as_mut_slice()
+                        && (try_replace(arg)
+                            || match arg {
+                                Expr::Cast(cast) => try_replace(cast.expr.as_mut()),
+                                _ => false,
+                            })
+                    {
+                        any_substituted = true;
+                        return Ok(Transformed::yes(Expr::AggregateFunction(aggr)));
+                    }
+                    Ok(Transformed::no(Expr::AggregateFunction(aggr)))
+                })?
+                .data;
+            Ok(NamedExpr {
+                name: measure.name.clone(),
+                expr,
+            })
+        })
+        .collect::<Result<_>>()?;
+    if !any_substituted {
+        return Ok(None);
+    }
+    Ok(measures::plan_selected_match_summaries(
+        &rewritten,
+        summary_schema.as_ref(),
+        &measures::one_row_group_exprs(partition_by),
+        direct_only,
+    ))
 }
 
 fn spec_order_by_to_sort_exprs(spec: &LoweredMatchSpec) -> Vec<SortExpr> {

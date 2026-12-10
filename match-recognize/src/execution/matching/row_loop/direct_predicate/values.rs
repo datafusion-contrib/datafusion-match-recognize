@@ -15,19 +15,74 @@
 
 //! Small borrowed values. Numeric errors occur only when an instruction is reached.
 use super::*;
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum Value<'a> {
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PrimitiveError {
+    TypeMismatch,
+    Overflow,
+}
+
+impl From<PrimitiveError> for VmError {
+    #[inline]
+    fn from(err: PrimitiveError) -> Self {
+        match err {
+            PrimitiveError::TypeMismatch => Self::TypeMismatch,
+            PrimitiveError::Overflow => Self::Overflow,
+        }
+    }
+}
+
+/// Compact primitive value kept in registers on the direct-row fast path.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum PrimitiveValue {
     Null,
     Bool(bool),
     I64(i64),
     U64(u64),
     F32(f32),
     F64(f64),
-    Decimal(i128, u8, i8),
-    Str(&'a str),
 }
-impl<'a> Value<'a> {
-    #[inline]
+
+const _: () = assert!(size_of::<Result<PrimitiveValue, PrimitiveError>>() <= 16);
+
+impl PrimitiveValue {
+    pub(super) fn from_scalar(v: &ScalarValue) -> Option<Self> {
+        use ScalarValue as S;
+        if v.is_null() {
+            return Some(Self::Null);
+        }
+        Some(match v {
+            S::Boolean(Some(b)) => Self::Bool(*b),
+            S::Int8(Some(n)) => Self::I64((*n).into()),
+            S::Int16(Some(n)) => Self::I64((*n).into()),
+            S::Int32(Some(n)) => Self::I64((*n).into()),
+            S::Int64(Some(n)) => Self::I64(*n),
+            S::UInt8(Some(n)) => Self::U64((*n).into()),
+            S::UInt16(Some(n)) => Self::U64((*n).into()),
+            S::UInt32(Some(n)) => Self::U64((*n).into()),
+            S::UInt64(Some(n)) => Self::U64(*n),
+            S::Float32(Some(f)) => Self::F32(*f),
+            S::Float64(Some(f)) => Self::F64(*f),
+            S::Decimal128(..) | S::Utf8(..) | S::LargeUtf8(..) | S::Utf8View(..) => {
+                return None;
+            }
+            other => Self::I64(crate::core::vm::temporal_scalar_to_bits(other)? as i64),
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn into_value<'a>(self) -> Value<'a> {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(v) => Value::Bool(v),
+            Self::I64(v) => Value::I64(v),
+            Self::U64(v) => Value::U64(v),
+            Self::F32(v) => Value::F32(v),
+            Self::F64(v) => Value::F64(v),
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn truth(v: VmTriBool) -> Self {
         match v {
             VmTriBool::True => Self::Bool(true),
@@ -35,56 +90,19 @@ impl<'a> Value<'a> {
             VmTriBool::Unknown => Self::Null,
         }
     }
-    #[inline]
-    pub(super) fn boolean(self) -> Result<VmTriBool, VmError> {
+
+    #[inline(always)]
+    pub(super) fn boolean(self) -> Result<VmTriBool, PrimitiveError> {
         match self {
             Self::Null => Ok(VmTriBool::Unknown),
             Self::Bool(true) => Ok(VmTriBool::True),
             Self::Bool(false) => Ok(VmTriBool::False),
-            _ => Err(VmError::TypeMismatch),
+            _ => Err(PrimitiveError::TypeMismatch),
         }
     }
-    pub(super) fn owned<'b>(self) -> Result<Value<'b>, VmError> {
-        Ok(match self {
-            Self::Null => Value::Null,
-            Self::Bool(v) => Value::Bool(v),
-            Self::I64(v) => Value::I64(v),
-            Self::U64(v) => Value::U64(v),
-            Self::F32(v) => Value::F32(v),
-            Self::F64(v) => Value::F64(v),
-            Self::Decimal(v, p, s) => Value::Decimal(v, p, s),
-            Self::Str(_) => return Err(VmError::TypeMismatch),
-        })
-    }
-    pub(super) fn scalar(v: &'a ScalarValue) -> Result<Self, VmError> {
-        use ScalarValue as S;
-        if v.is_null() {
-            return Ok(Self::Null);
-        }
-        Ok(match v {
-            S::Boolean(Some(v)) => Self::Bool(*v),
-            S::Int8(Some(v)) => Self::I64((*v).into()),
-            S::Int16(Some(v)) => Self::I64((*v).into()),
-            S::Int32(Some(v)) => Self::I64((*v).into()),
-            S::Int64(Some(v)) => Self::I64(*v),
-            S::UInt8(Some(v)) => Self::U64((*v).into()),
-            S::UInt16(Some(v)) => Self::U64((*v).into()),
-            S::UInt32(Some(v)) => Self::U64((*v).into()),
-            S::UInt64(Some(v)) => Self::U64(*v),
-            S::Float32(Some(v)) => Self::F32(*v),
-            S::Float64(Some(v)) => Self::F64(*v),
-            S::Decimal128(Some(v), p, s) => Self::Decimal(*v, *p, *s),
-            S::Utf8(Some(v)) | S::LargeUtf8(Some(v)) | S::Utf8View(Some(v)) => {
-                Self::Str(v)
-            }
-            _ => Self::I64(
-                crate::core::vm::temporal_scalar_to_bits(v)
-                    .ok_or(VmError::TypeMismatch)? as i64,
-            ),
-        })
-    }
-    #[inline]
-    pub(super) fn word(word: u64, ty: VmScalarType) -> Result<Self, VmError> {
+
+    #[inline(always)]
+    pub(super) fn word(word: u64, ty: VmScalarType) -> Result<Self, PrimitiveError> {
         use VmScalarType as T;
         Ok(match ty {
             T::Bool => Self::Bool(word != 0),
@@ -99,8 +117,218 @@ impl<'a> Value<'a> {
             T::Int32 | T::Date32 | T::Time32(_) => Self::I64(word as i32 as i64),
             T::Int64 => Self::I64(word as i64),
             ty if ty.is_temporal() => Self::I64(word as i64),
+            _ => return Err(PrimitiveError::TypeMismatch),
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn cast(self, target: VmScalarType) -> Result<Self, PrimitiveError> {
+        use VmScalarType as T;
+        Ok(match (self, target) {
+            (Self::Null, _) => Self::Null,
+            (Self::I64(v), T::Float64) => Self::F64(v as f64),
+            (Self::U64(v), T::Float64) => Self::F64(v as f64),
+            (Self::F32(v), T::Float32) => Self::F32(v),
+            (Self::F32(v), T::Float64) => Self::F64(f64::from(v)),
+            (Self::F32(_), _) | (_, T::Float32) => {
+                return Err(PrimitiveError::TypeMismatch);
+            }
+            (v, _) => v,
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn unary(
+        self,
+        op: VmUnaryOp,
+        ty: VmScalarType,
+    ) -> Result<Self, PrimitiveError> {
+        Ok(match (self, op) {
+            (Self::Null | Self::Bool(false), VmUnaryOp::IsTrue) => Self::Bool(false),
+            (Self::Bool(true), VmUnaryOp::IsTrue) => Self::Bool(true),
+            (Self::Null, _) => Self::Null,
+            (Self::F64(v), VmUnaryOp::Abs) => Self::F64(v.abs()),
+            (Self::F64(v), _) => Self::F64(-v),
+            (Self::I64(v), VmUnaryOp::Abs) => {
+                let n = v.checked_abs().ok_or(PrimitiveError::Overflow)?;
+                Self::I64(check_signed_width(n, ty)?)
+            }
+            (Self::I64(v), _) => {
+                // DataFusion's array NegativeExpr wraps at the declared width;
+                // literal-only expressions use ScalarValue's checked negation.
+                let n = if op == VmUnaryOp::CheckedNeg {
+                    v.checked_neg().ok_or(PrimitiveError::Overflow)?
+                } else {
+                    v.wrapping_neg()
+                };
+                let narrowed = match ty {
+                    VmScalarType::Int8 => n as i8 as i64,
+                    VmScalarType::Int16 => n as i16 as i64,
+                    VmScalarType::Int32 => n as i32 as i64,
+                    _ => n,
+                };
+                if op == VmUnaryOp::CheckedNeg && narrowed != n {
+                    return Err(PrimitiveError::Overflow);
+                }
+                Self::I64(narrowed)
+            }
+            _ => return Err(PrimitiveError::TypeMismatch),
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn compare_order(
+        self,
+        rhs: Self,
+    ) -> Result<std::cmp::Ordering, PrimitiveError> {
+        Ok(match (self, rhs) {
+            (Self::I64(a), Self::I64(b)) => a.cmp(&b),
+            // Pinned DataFusion uses totalOrder for NaNs, with signed zeros equal.
+            (Self::F64(a), Self::F64(b)) => {
+                let a = if a.to_bits() << 1 == 0 { 0.0 } else { a };
+                let b = if b.to_bits() << 1 == 0 { 0.0 } else { b };
+                a.total_cmp(&b)
+            }
+            (Self::U64(a), Self::U64(b)) => a.cmp(&b),
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(&b),
+            (Self::F32(a), Self::F32(b)) => {
+                let a = if a.to_bits() << 1 == 0 { 0.0 } else { a };
+                let b = if b.to_bits() << 1 == 0 { 0.0 } else { b };
+                a.total_cmp(&b)
+            }
+            _ => return Err(PrimitiveError::TypeMismatch),
+        })
+    }
+
+    #[inline(always)]
+    pub(super) fn binary(
+        self,
+        op: VmBinaryOp,
+        ty: VmScalarType,
+        rhs: Self,
+    ) -> Result<Self, PrimitiveError> {
+        use VmBinaryOp as O;
+        match op {
+            O::And => return Ok(Self::truth(self.boolean()?.and(rhs.boolean()?))),
+            O::Or => return Ok(Self::truth(self.boolean()?.or(rhs.boolean()?))),
+            _ => {}
+        }
+        if let Some(res) = eval_comparison(
+            op,
+            matches!(self, Self::Null),
+            matches!(rhs, Self::Null),
+            || self.compare_order(rhs),
+        ) {
+            return Ok(res?.map_or(Self::Null, Self::Bool));
+        }
+        macro_rules! wrapping {
+            ($a:expr, $b:expr) => {
+                match op {
+                    O::Add => $a.wrapping_add($b),
+                    O::Sub => $a.wrapping_sub($b),
+                    O::Mul => $a.wrapping_mul($b),
+                    _ => return Err(PrimitiveError::TypeMismatch),
+                }
+            };
+        }
+        Ok(match (self, rhs) {
+            (Self::I64(a), Self::I64(b)) => Self::I64(match ty {
+                // Pinned DataFusion BinaryExpr defaults to `fail_on_overflow = false`
+                // and wraps integers at their declared width via Arrow `*_wrapping`
+                // kernels; temporal (Duration/Timestamp) arithmetic remains checked.
+                VmScalarType::Int8 => i64::from(wrapping!(a as i8, b as i8)),
+                VmScalarType::Int16 => i64::from(wrapping!(a as i16, b as i16)),
+                VmScalarType::Int32 => i64::from(wrapping!(a as i32, b as i32)),
+                VmScalarType::Int64 => wrapping!(a, b),
+                _ => {
+                    let res = match op {
+                        O::Add => a.checked_add(b),
+                        O::Sub => a.checked_sub(b),
+                        O::Mul => a.checked_mul(b),
+                        _ => return Err(PrimitiveError::TypeMismatch),
+                    }
+                    .ok_or(PrimitiveError::Overflow)?;
+                    check_signed_width(res, ty)?
+                }
+            }),
+            (Self::F64(a), Self::F64(b)) => Self::F64(match op {
+                O::Add => a + b,
+                O::Sub => a - b,
+                O::Mul => a * b,
+                _ => return Err(PrimitiveError::TypeMismatch),
+            }),
+            (Self::U64(a), Self::U64(b)) => Self::U64(match ty {
+                VmScalarType::UInt8 => u64::from(wrapping!(a as u8, b as u8)),
+                VmScalarType::UInt16 => u64::from(wrapping!(a as u16, b as u16)),
+                VmScalarType::UInt32 => u64::from(wrapping!(a as u32, b as u32)),
+                VmScalarType::UInt64 => wrapping!(a, b),
+                _ => return Err(PrimitiveError::TypeMismatch),
+            }),
+            _ => return Err(PrimitiveError::TypeMismatch),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Value<'a> {
+    Null,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Decimal(i128, u8, i8),
+    Str(&'a str),
+}
+impl<'a> Value<'a> {
+    #[inline(always)]
+    fn as_primitive(self) -> Option<PrimitiveValue> {
+        Some(match self {
+            Self::Null => PrimitiveValue::Null,
+            Self::Bool(v) => PrimitiveValue::Bool(v),
+            Self::I64(v) => PrimitiveValue::I64(v),
+            Self::U64(v) => PrimitiveValue::U64(v),
+            Self::F32(v) => PrimitiveValue::F32(v),
+            Self::F64(v) => PrimitiveValue::F64(v),
+            Self::Decimal(..) | Self::Str(_) => return None,
+        })
+    }
+    #[inline]
+    pub(super) fn truth(v: VmTriBool) -> Self {
+        PrimitiveValue::truth(v).into_value()
+    }
+    #[inline]
+    pub(super) fn boolean(self) -> Result<VmTriBool, VmError> {
+        self.as_primitive()
+            .ok_or(VmError::TypeMismatch)?
+            .boolean()
+            .map_err(VmError::from)
+    }
+    pub(super) fn owned<'b>(self) -> Result<Value<'b>, VmError> {
+        if let Some(primitive) = self.as_primitive() {
+            return Ok(primitive.into_value());
+        }
+        match self {
+            Self::Decimal(v, p, s) => Ok(Value::Decimal(v, p, s)),
+            _ => Err(VmError::TypeMismatch),
+        }
+    }
+    pub(super) fn scalar(v: &'a ScalarValue) -> Result<Self, VmError> {
+        use ScalarValue as S;
+        if let Some(primitive) = PrimitiveValue::from_scalar(v) {
+            return Ok(primitive.into_value());
+        }
+        Ok(match v {
+            S::Decimal128(Some(v), p, s) => Self::Decimal(*v, *p, *s),
+            S::Utf8(Some(v)) | S::LargeUtf8(Some(v)) | S::Utf8View(Some(v)) => {
+                Self::Str(v)
+            }
             _ => return Err(VmError::TypeMismatch),
         })
+    }
+    #[inline]
+    pub(super) fn word(word: u64, ty: VmScalarType) -> Result<Self, VmError> {
+        Ok(PrimitiveValue::word(word, ty)?.into_value())
     }
     // Narrowing casts validate coefficient precision; decimal arithmetic does not.
     pub(super) fn decimal(v: i128, p: u8, s: i8) -> Result<Self, VmError> {
@@ -113,12 +341,13 @@ impl<'a> Value<'a> {
     #[inline]
     pub(super) fn cast(self, target: VmScalarType) -> Result<Self, VmError> {
         use VmScalarType as T;
+        if !matches!(target, T::Decimal128 { .. })
+            && let Some(primitive) = self.as_primitive()
+        {
+            return Ok(primitive.cast(target)?.into_value());
+        }
         Ok(match (self, target) {
             (Self::Null, _) => Self::Null,
-            (Self::I64(v), T::Float64) => Self::F64(v as f64),
-            (Self::U64(v), T::Float64) => Self::F64(v as f64),
-            (Self::F32(v), T::Float32) => Self::F32(v),
-            (Self::F32(v), T::Float64) => Self::F64(f64::from(v)),
             (Self::Decimal(v, _, s), T::Float64) => Self::F64(f64::from_bits(
                 crate::execution::storage::bound_columns::decode_decimal128_to_f64_bits(
                     v, s,
@@ -143,72 +372,38 @@ impl<'a> Value<'a> {
                 };
                 Self::decimal(v, precision, scale)?
             }
-            (Self::F32(_), _) | (_, T::Float32) => return Err(VmError::TypeMismatch),
+            (_, T::Float32) => return Err(VmError::TypeMismatch),
             (v, _) => v,
         })
     }
     #[inline]
     pub(super) fn unary(self, op: VmUnaryOp, ty: VmScalarType) -> Result<Self, VmError> {
-        Ok(match (self, op) {
-            (Self::Null | Self::Bool(false), VmUnaryOp::IsTrue) => Self::Bool(false),
-            (Self::Bool(true), VmUnaryOp::IsTrue) => Self::Bool(true),
-            (Self::Null, _) => Self::Null,
-            (Self::F64(v), VmUnaryOp::Abs) => Self::F64(v.abs()),
-            (Self::F64(v), _) => Self::F64(-v),
+        if let Some(primitive) = self.as_primitive() {
+            return Ok(primitive.unary(op, ty)?.into_value());
+        }
+        match (self, op) {
             (Self::Decimal(v, p, s), VmUnaryOp::Abs) => {
                 // Pinned DataFusion ABS wraps even for Decimal128's i128::MIN.
-                Self::Decimal(v.wrapping_abs(), p, s)
+                Ok(Self::Decimal(v.wrapping_abs(), p, s))
             }
-            (Self::Decimal(v, p, s), _) => {
-                Self::Decimal(v.checked_neg().ok_or(VmError::Overflow)?, p, s)
-            }
-            (Self::I64(v), VmUnaryOp::Abs) => {
-                let n = v.checked_abs().ok_or(VmError::Overflow)?;
-                Self::I64(check_signed_width(n, ty)?)
-            }
-            (Self::I64(v), _) => {
-                // DataFusion's array NegativeExpr wraps at the declared width;
-                // literal-only expressions use ScalarValue's checked negation.
-                let n = if op == VmUnaryOp::CheckedNeg {
-                    v.checked_neg().ok_or(VmError::Overflow)?
-                } else {
-                    v.wrapping_neg()
-                };
-                let narrowed = match ty {
-                    VmScalarType::Int8 => n as i8 as i64,
-                    VmScalarType::Int16 => n as i16 as i64,
-                    VmScalarType::Int32 => n as i32 as i64,
-                    _ => n,
-                };
-                if op == VmUnaryOp::CheckedNeg && narrowed != n {
-                    return Err(VmError::Overflow);
-                }
-                Self::I64(narrowed)
-            }
-            _ => return Err(VmError::TypeMismatch),
-        })
+            (Self::Decimal(v, p, s), _) => Ok(Self::Decimal(
+                v.checked_neg().ok_or(VmError::Overflow)?,
+                p,
+                s,
+            )),
+            _ => Err(VmError::TypeMismatch),
+        }
     }
     #[inline]
     fn compare_order(self, rhs: Self) -> Result<std::cmp::Ordering, VmError> {
-        Ok(match (self, rhs) {
-            (Self::Bool(a), Self::Bool(b)) => a.cmp(&b),
-            (Self::I64(a), Self::I64(b)) => a.cmp(&b),
-            (Self::U64(a), Self::U64(b)) => a.cmp(&b),
-            (Self::Decimal(a, _, s), Self::Decimal(b, _, t)) if s == t => a.cmp(&b),
-            (Self::Str(a), Self::Str(b)) => a.cmp(b),
-            // Pinned DataFusion uses totalOrder for NaNs, with signed zeros equal.
-            (Self::F32(a), Self::F32(b)) => {
-                let a = if a.to_bits() << 1 == 0 { 0.0 } else { a };
-                let b = if b.to_bits() << 1 == 0 { 0.0 } else { b };
-                a.total_cmp(&b)
-            }
-            (Self::F64(a), Self::F64(b)) => {
-                let a = if a.to_bits() << 1 == 0 { 0.0 } else { a };
-                let b = if b.to_bits() << 1 == 0 { 0.0 } else { b };
-                a.total_cmp(&b)
-            }
-            _ => return Err(VmError::TypeMismatch),
-        })
+        if let (Some(a), Some(b)) = (self.as_primitive(), rhs.as_primitive()) {
+            return Ok(a.compare_order(b)?);
+        }
+        match (self, rhs) {
+            (Self::Decimal(a, _, s), Self::Decimal(b, _, t)) if s == t => Ok(a.cmp(&b)),
+            (Self::Str(a), Self::Str(b)) => Ok(a.cmp(b)),
+            _ => Err(VmError::TypeMismatch),
+        }
     }
     #[inline]
     pub(super) fn binary(
@@ -218,117 +413,100 @@ impl<'a> Value<'a> {
         rhs: Self,
     ) -> Result<Self, VmError> {
         use VmBinaryOp as O;
-        if op == O::And {
-            return Ok(Self::truth(self.boolean()?.and(rhs.boolean()?)));
-        }
-        if op == O::Or {
-            return Ok(Self::truth(self.boolean()?.or(rhs.boolean()?)));
-        }
-        if matches!(op, O::IsDistinctFrom | O::IsNotDistinctFrom) {
-            let distinct = match (self, rhs) {
-                (Self::Null, Self::Null) => false,
-                (Self::Null, _) | (_, Self::Null) => true,
-                (lhs, rhs) => !lhs.compare_order(rhs)?.is_eq(),
-            };
-            return Ok(Self::Bool(if op == O::IsDistinctFrom {
-                distinct
-            } else {
-                !distinct
-            }));
-        }
-        if matches!(self, Self::Null) || matches!(rhs, Self::Null) {
-            return Ok(Self::Null);
-        }
-        if matches!(op, O::Eq | O::Ne | O::Lt | O::Le | O::Gt | O::Ge) {
-            let order = self.compare_order(rhs)?;
-            return Ok(Self::Bool(match op {
-                O::Eq => order.is_eq(),
-                O::Ne => !order.is_eq(),
-                O::Lt => order.is_lt(),
-                O::Le => !order.is_gt(),
-                O::Gt => order.is_gt(),
-                O::Ge => !order.is_lt(),
-                _ => unreachable!(),
-            }));
-        }
         if matches!(op, O::Like | O::ILike) {
+            if matches!(self, Self::Null) || matches!(rhs, Self::Null) {
+                return Ok(Self::Null);
+            }
             let (Self::Str(haystack), Self::Str(pattern)) = (self, rhs) else {
                 return Err(VmError::TypeMismatch);
             };
             return eval_like(haystack, pattern, op == O::ILike).map(Self::Bool);
         }
         if matches!(op, O::AddInterval | O::SubInterval) {
+            if matches!(self, Self::Null) || matches!(rhs, Self::Null) {
+                return Ok(Self::Null);
+            }
             let (Self::I64(a), Self::I64(b)) = (self, rhs) else {
                 return Err(VmError::TypeMismatch);
             };
             return eval_temporal_interval(a, b, op, ty).map(Self::I64);
         }
-        macro_rules! checked {
-            ($a:expr, $b:expr) => {
-                match op {
-                    O::Add => $a.checked_add($b),
-                    O::Sub => $a.checked_sub($b),
-                    O::Mul => $a.checked_mul($b),
-                    _ => return Err(VmError::TypeMismatch),
-                }
-                .ok_or(VmError::Overflow)?
-            };
+        if let (Some(a), Some(b)) = (self.as_primitive(), rhs.as_primitive()) {
+            return Ok(a.binary(op, ty, b)?.into_value());
         }
-        macro_rules! wrapping {
-            ($a:expr, $b:expr) => {
-                match op {
-                    O::Add => $a.wrapping_add($b),
-                    O::Sub => $a.wrapping_sub($b),
-                    O::Mul => $a.wrapping_mul($b),
-                    _ => return Err(VmError::TypeMismatch),
-                }
-            };
+        if let Some(res) = eval_comparison(
+            op,
+            matches!(self, Self::Null),
+            matches!(rhs, Self::Null),
+            || self.compare_order(rhs),
+        ) {
+            return Ok(res?.map_or(Self::Null, Self::Bool));
         }
-        Ok(match (self, rhs) {
-            (Self::I64(a), Self::I64(b)) => Self::I64(match ty {
-                // Pinned DataFusion BinaryExpr defaults to `fail_on_overflow = false`
-                // and wraps integers at their declared width via Arrow `*_wrapping`
-                // kernels; temporal (Duration/Timestamp) arithmetic remains checked.
-                VmScalarType::Int8 => i64::from(wrapping!(a as i8, b as i8)),
-                VmScalarType::Int16 => i64::from(wrapping!(a as i16, b as i16)),
-                VmScalarType::Int32 => i64::from(wrapping!(a as i32, b as i32)),
-                VmScalarType::Int64 => wrapping!(a, b),
-                _ => check_signed_width(checked!(a, b), ty)?,
-            }),
-            (Self::U64(a), Self::U64(b)) => Self::U64(match ty {
-                VmScalarType::UInt8 => u64::from(wrapping!(a as u8, b as u8)),
-                VmScalarType::UInt16 => u64::from(wrapping!(a as u16, b as u16)),
-                VmScalarType::UInt32 => u64::from(wrapping!(a as u32, b as u32)),
-                VmScalarType::UInt64 => wrapping!(a, b),
-                _ => return Err(VmError::TypeMismatch),
-            }),
-            (Self::F64(a), Self::F64(b)) => Self::F64(match op {
-                O::Add => a + b,
-                O::Sub => a - b,
-                O::Mul => a * b,
-                _ => return Err(VmError::TypeMismatch),
-            }),
-            (Self::Decimal(a, _, s), Self::Decimal(b, _, t)) => {
-                let VmScalarType::Decimal128 { precision, scale } = ty else {
-                    return Err(VmError::TypeMismatch);
-                };
-                let (lhs, rhs) = if op == O::Mul {
-                    if i16::from(scale) != i16::from(s) + i16::from(t) {
-                        return Err(VmError::TypeMismatch);
-                    }
-                    (a, b)
-                } else {
-                    if scale != s.max(t) {
-                        return Err(VmError::TypeMismatch);
-                    }
-                    (rescale_decimal(a, s, scale)?, rescale_decimal(b, t, scale)?)
-                };
-                // Arrow checks native overflow, but only attaches precision metadata.
-                Self::Decimal(checked!(lhs, rhs), precision, scale)
+        let (Self::Decimal(a, _, s), Self::Decimal(b, _, t)) = (self, rhs) else {
+            return Err(VmError::TypeMismatch);
+        };
+        let VmScalarType::Decimal128 { precision, scale } = ty else {
+            return Err(VmError::TypeMismatch);
+        };
+        let (lhs, rhs) = if op == O::Mul {
+            if i16::from(scale) != i16::from(s) + i16::from(t) {
+                return Err(VmError::TypeMismatch);
             }
+            (a, b)
+        } else {
+            if scale != s.max(t) {
+                return Err(VmError::TypeMismatch);
+            }
+            (rescale_decimal(a, s, scale)?, rescale_decimal(b, t, scale)?)
+        };
+        let checked = match op {
+            O::Add => lhs.checked_add(rhs),
+            O::Sub => lhs.checked_sub(rhs),
+            O::Mul => lhs.checked_mul(rhs),
             _ => return Err(VmError::TypeMismatch),
-        })
+        }
+        .ok_or(VmError::Overflow)?;
+        // Arrow checks native overflow, but only attaches precision metadata.
+        Ok(Self::Decimal(checked, precision, scale))
     }
+}
+
+#[inline(always)]
+fn eval_comparison<E>(
+    op: VmBinaryOp,
+    lhs_null: bool,
+    rhs_null: bool,
+    compare: impl FnOnce() -> Result<std::cmp::Ordering, E>,
+) -> Option<Result<Option<bool>, E>> {
+    use VmBinaryOp as O;
+    if matches!(op, O::IsDistinctFrom | O::IsNotDistinctFrom) {
+        let eq = match (lhs_null, rhs_null) {
+            (true, true) => true,
+            (true, false) | (false, true) => false,
+            (false, false) => match compare() {
+                Ok(order) => order.is_eq(),
+                Err(err) => return Some(Err(err)),
+            },
+        };
+        return Some(Ok(Some(eq == (op == O::IsNotDistinctFrom))));
+    }
+    if lhs_null || rhs_null {
+        return Some(Ok(None));
+    }
+    if matches!(op, O::Eq | O::Ne | O::Lt | O::Le | O::Gt | O::Ge) {
+        return Some(compare().map(|o| {
+            Some(match op {
+                O::Eq => o.is_eq(),
+                O::Ne => !o.is_eq(),
+                O::Lt => o.is_lt(),
+                O::Le => !o.is_gt(),
+                O::Gt => o.is_gt(),
+                O::Ge => !o.is_lt(),
+                _ => unreachable!(),
+            })
+        }));
+    }
+    None
 }
 
 fn rescale_decimal(value: i128, from_scale: i8, to_scale: i8) -> Result<i128, VmError> {
@@ -341,14 +519,15 @@ fn rescale_decimal(value: i128, from_scale: i8, to_scale: i8) -> Result<i128, Vm
     value.checked_mul(factor).ok_or(VmError::Overflow)
 }
 
-fn check_signed_width(value: i64, ty: VmScalarType) -> Result<i64, VmError> {
+#[inline(always)]
+fn check_signed_width(value: i64, ty: VmScalarType) -> Result<i64, PrimitiveError> {
     match ty {
         VmScalarType::Int8 => i8::try_from(value).map(i64::from),
         VmScalarType::Int16 => i16::try_from(value).map(i64::from),
         VmScalarType::Int32 | VmScalarType::Date32 => i32::try_from(value).map(i64::from),
         _ => Ok(value),
     }
-    .map_err(|_| VmError::Overflow)
+    .map_err(|_| PrimitiveError::Overflow)
 }
 
 /// Strictly inside chrono's +/-262,000-year `NaiveDate` calendar bounds; dates

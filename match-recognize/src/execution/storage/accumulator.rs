@@ -143,7 +143,6 @@ enum OutputFinalizerRuntime {
     Rows,
     DirectCounts {
         summaries: Arc<[ExecutableDirectCountSummary]>,
-        symbol_demand: ClassifierDemand,
         has_reductions: bool,
         needs_edge_finalization: bool,
         scratch: Vec<u64>,
@@ -220,8 +219,6 @@ impl MatchAccumulator {
                 let mut has_offset_edges = false;
                 let mut needs_edge_finalization = false;
                 let mut has_reductions = false;
-                let mut packed_mask = 0u64;
-                let mut needs_runs = false;
                 let mut edge_states = Vec::new();
                 for (index, summary) in summaries.iter().enumerate() {
                     let edge = summary.edge();
@@ -231,18 +228,6 @@ impl MatchAccumulator {
                     needs_edge_finalization |= edge.is_some_and(|e| {
                         e.physical_shift != 0 || e.default_value.is_some()
                     });
-                    if let Some(symbol) = summary.symbol_id() {
-                        match symbol.packed_membership_bit() {
-                            Some(bit) => packed_mask |= bit,
-                            None => needs_runs = true,
-                        }
-                        needs_runs |= reduction || offset_edge.is_some();
-                    } else {
-                        needs_runs |= matches!(
-                            summary.metadata(),
-                            Some(MetadataEndpoint::Classifier { .. })
-                        );
-                    }
                     // Allocate indexed edge state only once an offset needs it.
                     if offset_edge.is_some() && !has_offset_edges {
                         try_reserve_accounted(
@@ -302,15 +287,6 @@ impl MatchAccumulator {
                         summaries: Arc::clone(summaries),
                         has_reductions,
                         needs_edge_finalization,
-                        symbol_demand: if needs_runs {
-                            if packed_mask != 0 {
-                                ClassifierDemand::AllWithCaptures(packed_mask)
-                            } else {
-                                ClassifierDemand::All
-                            }
-                        } else {
-                            ClassifierDemand::Symbols(packed_mask)
-                        },
                         scratch,
                         edge_states,
                         _scratch_memory: scratch_memory,

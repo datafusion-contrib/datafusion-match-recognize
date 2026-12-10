@@ -19,6 +19,7 @@ use crate::execution::matching::ResolvedInputColumn;
 
 #[derive(Debug, Clone)]
 pub(super) enum Source {
+    Const(PrimitiveValue),
     Literal(ScalarValue),
     Column(usize, VmScalarType),
     Managed(usize, BoundStateCell, VmScalarType),
@@ -37,8 +38,11 @@ pub(crate) struct RowValueSourceBindings {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct BoundPredicate {
-    pub(super) ops: Vec<Op>,
+    pub(super) ops: Box<[Op]>,
+    pub(super) sources: Box<[Source]>,
     direct: bool,
+    pub(super) primitive_direct: bool,
+    pub(super) max_stack: usize,
     total: bool,
     pub(crate) row_value_bindings: RowValueSourceBindings,
 }
@@ -70,7 +74,8 @@ impl BoundPredicate {
                 Ok(Source::Column(column.index(), ty))
             };
             Ok(match source {
-                VmSourceRef::Literal(v) => Source::Literal(v.clone()),
+                VmSourceRef::Literal(v) => PrimitiveValue::from_scalar(v)
+                    .map_or_else(|| Source::Literal(v.clone()), Source::Const),
                 VmSourceRef::ManagedSlot { slot_idx, ty } => {
                     let cell = cells
                         .get(*slot_idx as usize)
@@ -132,10 +137,17 @@ impl BoundPredicate {
         let mut pending = vec![Task::Visit(plan.root())];
         let mut guards = vec![];
         let mut ops = vec![];
+        let mut sources = vec![];
         while let Some(task) = pending.pop() {
             match task {
                 Task::Visit(id) => match &plan.nodes()[id as usize] {
-                    PredicateNode::Source(s) => ops.push(Op::Read(bind(s)?)),
+                    PredicateNode::Source(s) => {
+                        let idx = u32::try_from(sources.len()).map_err(|_| {
+                            invalid_binding("predicate source table overflow".into())
+                        })?;
+                        sources.push(bind(s)?);
+                        ops.push(Op::Read(idx));
+                    }
                     PredicateNode::Binary {
                         op,
                         out_ty,
@@ -196,7 +208,9 @@ impl BoundPredicate {
                     ops.push(Op::GuardNotNull { resume: 0 });
                 }
                 Task::FinishGuard => {
-                    let resume = ops.len();
+                    let resume = u32::try_from(ops.len()).map_err(|_| {
+                        invalid_binding("predicate jump target overflow".into())
+                    })?;
                     let index = guards.pop().expect("guard");
                     match &mut ops[index] {
                         Op::Guard { resume: r, .. } | Op::GuardNotNull { resume: r } => {
@@ -207,18 +221,28 @@ impl BoundPredicate {
                 }
             }
         }
-        let register_only = ops.iter().all(|op| match op {
-            Op::Read(Source::Column(..) | Source::Navigation(..)) => false,
-            Op::Read(Source::Managed(_, cell, _)) => {
-                cell.source().is_register_state_local()
+        let mut depth = 0usize;
+        let mut max_stack = 0usize;
+        for op in &ops {
+            match op {
+                Op::Read(_) => {
+                    depth += 1;
+                    max_stack = max_stack.max(depth);
+                }
+                Op::Binary(..) | Op::Pop => {
+                    depth = depth.saturating_sub(1);
+                }
+                Op::Unary(_) | Op::Guard { .. } | Op::GuardNotNull { .. } => {}
             }
+        }
+        let register_only = sources.iter().all(|source| match source {
+            Source::Column(..) | Source::Navigation(..) => false,
+            Source::Managed(_, cell, _) => cell.source().is_register_state_local(),
             _ => true,
         });
-        let direct = ops.iter().all(|op| match op {
-            Op::Read(Source::Column(_, ty) | Source::Navigation(_, _, ty, _)) => {
-                !ty.is_string()
-            }
-            Op::Read(Source::Managed(_, cell, ty)) => {
+        let direct = sources.iter().all(|source| match source {
+            Source::Column(_, ty) | Source::Navigation(_, _, ty, _) => !ty.is_string(),
+            Source::Managed(_, cell, ty) => {
                 !ty.is_string()
                     && !matches!(
                         cell.source(),
@@ -226,38 +250,85 @@ impl BoundPredicate {
                             | BoundStateSource::RetainedRow { .. }
                     )
             }
-            Op::Binary(VmBinaryOp::Like | VmBinaryOp::ILike, _) => false,
             _ => true,
-        });
+        }) && ops
+            .iter()
+            .all(|op| !matches!(op, Op::Binary(VmBinaryOp::Like | VmBinaryOp::ILike, _)));
+        let is_primitive_type = |ty: VmScalarType| {
+            !ty.is_string() && !matches!(ty, VmScalarType::Decimal128 { .. })
+        };
+        let primitive_direct = direct
+            && max_stack <= 8
+            && sources.iter().all(|source| match source {
+                Source::Const(_) | Source::MatchNumber | Source::MatchSequenceNumber => {
+                    true
+                }
+                Source::Literal(_) => false,
+                Source::Column(_, ty) => is_primitive_type(*ty),
+                Source::Navigation(read, _, ty, _) => {
+                    read.domain == NavigationValueDomain::Primitive
+                        && is_primitive_type(*ty)
+                        && read
+                            .default_value
+                            .as_ref()
+                            .is_none_or(|v| PrimitiveValue::from_scalar(v).is_some())
+                }
+                Source::Managed(_, cell, ty) => {
+                    is_primitive_type(*ty)
+                        && matches!(
+                            cell.source(),
+                            BoundStateSource::Register { .. }
+                                | BoundStateSource::Avg { .. }
+                                | BoundStateSource::CandidateStart { .. }
+                        )
+                }
+            })
+            && ops.iter().all(|op| match op {
+                Op::Unary(Unary::Cast(ty)) => is_primitive_type(*ty),
+                Op::Binary(
+                    VmBinaryOp::AddInterval
+                    | VmBinaryOp::SubInterval
+                    | VmBinaryOp::Like
+                    | VmBinaryOp::ILike,
+                    _,
+                ) => false,
+                Op::Binary(_, ty) => is_primitive_type(*ty),
+                _ => true,
+            });
         let total = register_only
+            && sources.iter().all(|source| {
+                !matches!(
+                    source,
+                    Source::Managed(_, _, VmScalarType::Decimal128 { .. })
+                )
+            })
             && ops.iter().all(|op| {
                 !matches!(
                     op,
-                    Op::Read(Source::Managed(_, _, VmScalarType::Decimal128 { .. }))
-                        | Op::Unary(
-                            Unary::Cast(_)
-                                | Unary::Operator(
-                                    VmUnaryOp::Neg
-                                        | VmUnaryOp::CheckedNeg
-                                        | VmUnaryOp::Abs,
-                                    _,
-                                ),
-                        )
-                        | Op::Binary(
-                            VmBinaryOp::Add
-                                | VmBinaryOp::Sub
-                                | VmBinaryOp::Mul
-                                | VmBinaryOp::AddInterval
-                                | VmBinaryOp::SubInterval
-                                | VmBinaryOp::Like
-                                | VmBinaryOp::ILike,
-                            _
-                        )
+                    Op::Unary(
+                        Unary::Cast(_)
+                            | Unary::Operator(
+                                VmUnaryOp::Neg | VmUnaryOp::CheckedNeg | VmUnaryOp::Abs,
+                                _,
+                            ),
+                    ) | Op::Binary(
+                        VmBinaryOp::Add
+                            | VmBinaryOp::Sub
+                            | VmBinaryOp::Mul
+                            | VmBinaryOp::AddInterval
+                            | VmBinaryOp::SubInterval
+                            | VmBinaryOp::Like
+                            | VmBinaryOp::ILike,
+                        _,
+                    )
                 )
             });
         Ok(Self {
-            ops,
+            ops: ops.into_boxed_slice(),
+            sources: sources.into_boxed_slice(),
             direct,
+            primitive_direct,
+            max_stack,
             total,
             row_value_bindings: RowValueSourceBindings {
                 batch_columns: columns,

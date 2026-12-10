@@ -215,6 +215,13 @@ impl ClosedDirectDriver<'_> {
         let symbol_programs = variant.symbol_programs();
         let mut start_limit = span.end_row.min(batch_span_end);
         let mut open_tail_handoff = false;
+        if !is_eof && let Some(max_rows) = span.open_direct_max_rows {
+            let safe_end = batch_span_end.saturating_sub(max_rows.saturating_sub(1));
+            if safe_end < start_limit {
+                start_limit = safe_end;
+                open_tail_handoff = true;
+            }
+        }
         if !is_eof && span.open_direct_exit_mask != 0 {
             let local_start = *row_idx - batch_origin;
             let local_end = batch_span_end - batch_origin;

@@ -27,9 +27,7 @@ mod summaries;
 mod tests;
 
 pub(crate) use simplify::simplify_one_row_measures;
-#[cfg(test)]
-use summaries::SelectedMatchSummaryPlan;
-pub(crate) use summaries::plan_selected_match_summaries;
+pub(crate) use summaries::{SelectedMatchSummaryPlan, plan_selected_match_summaries};
 
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};

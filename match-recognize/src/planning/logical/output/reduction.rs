@@ -162,7 +162,9 @@ impl LogicalSelectedMatchSummary {
         let classifier = assigned_classifier(params.filter.as_deref()?)?;
         let op = SelectedReductionOp::from_udaf(&aggregate.func)?;
         let (column, cast) = op.input_column_and_cast(arg, schema)?;
-        if is_reserved_internal_column_name(&column.name) {
+        if is_reserved_internal_column_name(&column.name)
+            && !column.name.starts_with("__mr_expr_")
+        {
             return None;
         }
         let input = schema
@@ -395,6 +397,29 @@ mod tests {
             Expr::AggregateFunction(managed_f64).get_type(schema)?,
             DataType::Float64
         );
+        // Prepared `__mr_expr_*` columns are valid direct reduction inputs, while
+        // other internal metadata columns remain rejected.
+        let prepared_sum = LogicalSelectedMatchSummary::new(
+            MatchSummaryField::new(
+                0,
+                Arc::new(Field::new("sum_prep", DataType::Float64, true)),
+            ),
+            AggregateFunction {
+                func: sum::sum_udaf(),
+                params: AggregateFunctionParams {
+                    args: vec![col("__mr_expr_0")],
+                    distinct: false,
+                    filter: Some(Box::new(col("__mr_classifier").is_not_null())),
+                    order_by: vec![],
+                    null_treatment: None,
+                },
+            },
+        );
+        let prep_red = prepared_sum
+            .selected_reduction(schema)
+            .expect("__mr_expr_0 should be accepted as a direct reduction input");
+        assert_eq!(prep_red.column.name, "__mr_expr_0");
+        assert_eq!(prep_red.op, SelectedReductionOp::Sum);
         Ok(())
     }
 }

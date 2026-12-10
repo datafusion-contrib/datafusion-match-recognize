@@ -28,6 +28,7 @@ impl<'a> Inputs<'a> {
     #[inline]
     pub(super) fn load(&self, s: &'a Source) -> Result<Value<'a>, VmError> {
         Ok(match s {
+            Source::Const(v) => v.into_value(),
             Source::Literal(v) => Value::scalar(v)?,
             Source::MatchNumber => {
                 Value::I64(checked_match_number(self.row.match_number)?)

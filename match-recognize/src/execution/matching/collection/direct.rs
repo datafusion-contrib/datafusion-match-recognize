@@ -100,6 +100,9 @@ struct DirectSpan {
     /// programs: Direct runs only through the last row matching this mask and
     /// hands off any unfinished tail to `LaneRunner` without double-scanning.
     open_direct_exit_mask: u64,
+    /// Bounded max match length on open replay-free heads: Direct resolves starts
+    /// with at least this many rows left in the batch and hands off the tail.
+    open_direct_max_rows: Option<usize>,
 }
 
 impl DirectSpan {
@@ -264,12 +267,18 @@ impl<'a> ClosedDirectDriver<'a> {
         let cursor = DirectLinearCursor::new(program, start_state, global_offset)?;
         // Named skip targets need only the accepted first/last occurrence.
         // Row output may still demand runs independently of this projection.
+        let cells = matcher.bound_state_cells();
+        let base_demand = accumulator.compact_demand_for_registers(|id, ty| {
+            cells
+                .get(id)
+                .is_some_and(|c| c.always_has_winning_value(ty))
+        });
         let mut classifier_demand = match after_match_skip {
             ResolvedAfterMatchSkip::ToFirst { symbol_id, .. }
             | ResolvedAfterMatchSkip::ToLast { symbol_id, .. } => {
-                accumulator.compact_demand().with_symbol(*symbol_id)
+                base_demand.with_symbol(*symbol_id)
             }
-            _ => accumulator.compact_demand(),
+            _ => base_demand,
         };
         // A forking stateful graph hands off prefixes to `run_ambiguous_lane`
         // via `DirectLinearCursor::seed_lane`; keep runs without per-row capture
@@ -375,6 +384,7 @@ impl<'a> ClosedDirectDriver<'a> {
                 max_next_offset: 0,
                 yield_mid_as_handoff: false,
                 open_direct_exit_mask: 0,
+                open_direct_max_rows: None,
             },
             match_number,
             accumulator,
@@ -600,11 +610,17 @@ impl MatchAwareCandidates<'_, '_> {
         }
         let mut match_number = self.scan_ctx.partition.next_match_number;
         let mut work = 0usize;
-        let open_direct_exit_mask =
+        let (open_direct_exit_mask, open_direct_max_rows) =
             if !self.setup.final_flush && self.replay_free_pruning_active() {
-                driver.program.direct_open_head_exit_mask
+                if let Some(max_rows) = variant.automaton().max_match_rows() {
+                    (0, Some(max_rows))
+                } else if self.matcher.program.is_purely_static_skippable() {
+                    (driver.program.direct_open_head_exit_mask, None)
+                } else {
+                    (0, None)
+                }
             } else {
-                0
+                (0, None)
             };
         let span = DirectSpan {
             partition_start: self.scan_ctx.partition.absolute_partition_start,
@@ -615,6 +631,7 @@ impl MatchAwareCandidates<'_, '_> {
             max_next_offset: self.out.max_next_offset().as_usize(),
             yield_mid_as_handoff: true,
             open_direct_exit_mask,
+            open_direct_max_rows,
         };
         let resources = self.scan_ctx.resources_mut();
         if let Some((program, cursor)) = resources.direct_suffix.take()
