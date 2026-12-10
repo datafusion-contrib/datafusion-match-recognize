@@ -21,8 +21,6 @@ use super::{
     ExecutableMatchProgramInput, LogicalManagedAggregate, LogicalSymbolId,
     LogicalSymbolInput, ManagedAggregateInput, utils,
 };
-#[cfg(test)]
-use crate::core::classifier_bits_col_name;
 use crate::core::{
     EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeOutputSpec, MatchSummaryField,
     RowsPerMatch,
@@ -281,7 +279,7 @@ impl MatchRecognize {
         input: LogicalPlan,
         program: LogicalMatchProgramInput,
     ) -> Result<Self> {
-        validate_programmatic_input(input.schema(), &program)?;
+        crate::planning::source::validate_source_pattern_quantifiers(&program.pattern)?;
         Self::try_new_inner(Arc::new(input), program, None)
     }
 
@@ -442,34 +440,6 @@ impl MatchRecognize {
             crate::planning::phases::prepared_key_source(expr).unwrap_or(expr)
         })
     }
-}
-
-#[cfg(test)]
-fn validate_programmatic_input(
-    schema: &DFSchema,
-    program: &LogicalMatchProgramInput,
-) -> Result<()> {
-    crate::planning::source::validate_source_pattern_quantifiers(&program.pattern)?;
-    for field in schema.fields() {
-        let name = field.name();
-        let is_metadata = MatchMetadataColumn::all()
-            .into_iter()
-            .any(|column| column.as_ref() == name);
-        let is_classifier = program
-            .symbols
-            .iter()
-            .any(|symbol| classifier_bits_col_name(&symbol.name) == *name);
-        let is_summary = program
-            .output
-            .summary_fields()
-            .any(|summary| summary.column_name() == *name);
-        if is_metadata || is_classifier || is_summary {
-            return datafusion::common::plan_err!(
-                "MATCH_RECOGNIZE programmatic input field '{name}' collides with a generated MATCH_RECOGNIZE column"
-            );
-        }
-    }
-    Ok(())
 }
 
 fn validate_rebuilt_matcher_exprs(

@@ -243,15 +243,15 @@ fn build_static_unmatched_program(
 #[tokio::test]
 async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extended_partitions()
 -> Result<()> {
+    use crate::core::RepetitionQuantifier;
     use datafusion::arrow::array::{Array, Int64Array, StringArray};
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 
-    const FLUSH_THRESHOLD: usize = 64;
-
     // 1. Closed sole partition (`LogicalPartitionBoundaryOnly` with `$`-anchored
-    //    `A $`, `!next_closed`) and 2. Multi-head open-then-closed partition
-    //    (`ThresholdSafe` exercising `Extend` + `FinishClosed`).
+    //    `A $`, `!next_closed`), 2. Multi-head open-then-closed partition
+    //    (`ThresholdSafe` exercising `Extend` + `FinishClosed`), and 3. Nullable
+    //    `$`-anchored `A* $` without a virtual EOF match (`LogicalPartitionBoundaryOnly`).
     let cases = [
         (
             "closed sole partition",
@@ -262,6 +262,7 @@ async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extend
             PartitionRetention::LogicalPartitionBoundaryOnly,
             256usize,
             128usize,
+            64usize,
             1024 * 1024,
         ),
         (
@@ -270,11 +271,36 @@ async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extend
             PartitionRetention::ThresholdSafe,
             2usize,
             8_192usize,
+            64usize,
             384 * 1024,
+        ),
+        (
+            "nullable end anchor without virtual eof match",
+            Pattern::Concat(vec![
+                Pattern::Repetition(
+                    Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+                    RepetitionQuantifier::ZeroOrMore,
+                ),
+                Pattern::Symbol(Symbol::End),
+            ]),
+            PartitionRetention::LogicalPartitionBoundaryOnly,
+            1usize,
+            130usize,
+            32usize,
+            1024 * 1024,
         ),
     ];
 
-    for (label, pattern, retention, num_batches, batch_rows, pool_limit) in cases {
+    for (
+        label,
+        pattern,
+        retention,
+        num_batches,
+        batch_rows,
+        flush_threshold,
+        pool_limit,
+    ) in cases
+    {
         let total_rows = num_batches * batch_rows;
         let (schema, program) = build_static_unmatched_program(pattern)?;
         let mut input_batches = Vec::with_capacity(num_batches);
@@ -309,7 +335,7 @@ async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extend
                 replay_free_pruning: false,
                 candidate_start_core_rows: None,
                 output_batch_size: None,
-                flush_threshold: FLUSH_THRESHOLD,
+                flush_threshold,
                 fetch: None,
                 config: MatchRecognizeConfig::default(),
                 metrics_set: ExecutionPlanMetricsSet::new(),
@@ -324,8 +350,8 @@ async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extend
         while let Some(batch) = stream.try_next().await? {
             emitted_batches += 1;
             assert!(
-                batch.num_rows() <= FLUSH_THRESHOLD,
-                "{label}: emitted batch had {} rows, exceeding flush_threshold {FLUSH_THRESHOLD}",
+                batch.num_rows() <= flush_threshold,
+                "{label}: emitted batch had {} rows, exceeding flush_threshold {flush_threshold}",
                 batch.num_rows()
             );
             let values = batch
@@ -347,7 +373,10 @@ async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extend
                 .downcast_ref::<StringArray>()
                 .unwrap();
             for row in 0..batch.num_rows() {
-                assert_eq!(values.value(row), next_expected);
+                assert_eq!(
+                    values.is_valid(row).then(|| values.value(row)),
+                    Some(next_expected)
+                );
                 assert!(match_nums.is_null(row));
                 assert!(classifiers.is_null(row));
                 next_expected += 1;
@@ -356,97 +385,11 @@ async fn unified_stream_bounds_unmatched_batches_and_memory_on_closed_and_extend
         assert_eq!(next_expected as usize, total_rows, "{label}");
         assert_eq!(
             emitted_batches,
-            total_rows.div_ceil(FLUSH_THRESHOLD),
+            total_rows.div_ceil(flush_threshold),
             "{label}"
         );
         drop(stream);
         assert_eq!(pool.reserved(), 0, "{label}: leaked pool bytes");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn unified_stream_preserves_virtual_eof_match_with_bounded_unmatched_batches()
--> Result<()> {
-    use crate::core::RepetitionQuantifier;
-    use datafusion::arrow::array::{Array, Int64Array, StringArray};
-
-    const ROWS: usize = 130;
-    const FLUSH_THRESHOLD: usize = 32;
-    let pattern = Pattern::Concat(vec![
-        Pattern::Repetition(
-            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
-            RepetitionQuantifier::ZeroOrMore,
-        ),
-        Pattern::Symbol(Symbol::End),
-    ]);
-    let (schema, program) = build_static_unmatched_program(pattern)?;
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int32Array::from_iter_values(0..ROWS as i32)) as ArrayRef,
-            Arc::new(BooleanArray::from(vec![false; ROWS])),
-        ],
-    )?;
-    let input = Box::pin(RecordBatchStreamAdapter::new(
-        Arc::clone(&schema),
-        futures::stream::iter(vec![Ok(batch)]),
-    ));
-    let stream = match_aware_stream(
-        ExecutePatternInput {
-            input: MatchInput::Ordered(input),
-            program: Arc::new(program),
-            partition_by_sort_keys: vec![],
-            retention: PartitionRetention::LogicalPartitionBoundaryOnly,
-            replay_free_pruning: false,
-            candidate_start_core_rows: None,
-            output_batch_size: None,
-            flush_threshold: FLUSH_THRESHOLD,
-            fetch: None,
-            config: MatchRecognizeConfig::default(),
-            metrics_set: ExecutionPlanMetricsSet::new(),
-            task_context: Arc::new(TaskContext::default()),
-            partition: 0,
-        },
-        SliceControl::default(),
-    )?;
-    let batches: Vec<RecordBatch> = stream.try_collect().await?;
-    assert!(batches.len() >= 5);
-    for batch in &batches {
-        assert!(
-            batch.num_rows() <= FLUSH_THRESHOLD,
-            "batch exceeded flush_threshold: {}",
-            batch.num_rows()
-        );
-    }
-    let combined =
-        datafusion::arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-    assert_eq!(combined.num_rows(), ROWS);
-    let values = combined
-        .column_by_name("v")
-        .unwrap()
-        .as_any()
-        .downcast_ref::<Int32Array>()
-        .unwrap();
-    let match_nums = combined
-        .column_by_name(MatchMetadataColumn::MatchNumber.as_ref())
-        .unwrap()
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .unwrap();
-    let classifiers = combined
-        .column_by_name(MatchMetadataColumn::Classifier.as_ref())
-        .unwrap()
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .unwrap();
-    for row in 0..ROWS {
-        assert_eq!(
-            values.is_valid(row).then(|| values.value(row)),
-            Some(row as i32)
-        );
-        assert!(match_nums.is_null(row));
-        assert!(classifiers.is_null(row));
     }
     Ok(())
 }

@@ -615,6 +615,7 @@ fn final_edge_move_commits_active_cursor_before_normal_governor_yield() {
 #[test]
 fn pending_consumed_history_verification_resumes_or_discards_without_repeating_the_edge()
 {
+    use crate::execution::matching::path::ArenaPathCursor;
     use crate::execution::matching::row_loop::scan::transition::TransitionDisposition;
     // The shared A successor must suspend while verifying identical deferred
     // histories from two ordered branches, before a reachable B predicate.
@@ -742,6 +743,57 @@ fn pending_consumed_history_verification_resumes_or_discards_without_repeating_t
                 ComputeStep::Complete
             );
             assert_eq!(candidate_signature(&ctx), candidate_signature(&baseline));
+            assert_eq!(ctx.scan_state.current_row, rows + 1);
+            assert_eq!(baseline.scan_state.current_row, rows + 1);
+            let ctx_buffers = ctx.thread_store.buffers.as_ref().unwrap();
+            let baseline_buffers = baseline.thread_store.buffers.as_ref().unwrap();
+            assert!(ctx_buffers.pending_transition.is_none());
+            assert!(baseline_buffers.pending_transition.is_none());
+            assert!(ctx_buffers.next_active.is_empty());
+            assert!(baseline_buffers.next_active.is_empty());
+            assert_eq!(ctx_buffers.active.len(), 1);
+            assert_eq!(baseline_buffers.active.len(), 1);
+            let ctx_thread = &ctx_buffers.active[0];
+            let baseline_thread = &baseline_buffers.active[0];
+            assert!(!ctx_thread.is_consumed());
+            assert!(!baseline_thread.is_consumed());
+            assert_eq!(ctx_thread.state_id(), baseline_thread.state_id());
+            assert_eq!(
+                ctx_thread.match_start_row(),
+                baseline_thread.match_start_row()
+            );
+            assert_eq!(ctx_thread.match_start_row(), AbsoluteRow::new(1));
+            assert_eq!(
+                ctx_thread.inner().deferred_history_fingerprint,
+                baseline_thread.inner().deferred_history_fingerprint,
+            );
+            let materialize_path = |scan: &ScanContext, head| {
+                let mut cursor =
+                    ArenaPathCursor::try_new(&scan.thread_store.node_arena, head)
+                        .unwrap();
+                let mut steps = Vec::with_capacity(cursor.len());
+                while let Some(step) =
+                    cursor.try_next(&scan.thread_store.node_arena).unwrap()
+                {
+                    steps.push(step);
+                }
+                steps.reverse();
+                steps
+            };
+            let ctx_steps = materialize_path(
+                &ctx,
+                ctx_thread
+                    .path()
+                    .expect("resumed surviving thread must retain an arena path"),
+            );
+            let baseline_steps = materialize_path(
+                &baseline,
+                baseline_thread
+                    .path()
+                    .expect("baseline surviving thread must retain an arena path"),
+            );
+            assert_eq!(ctx_steps.len(), rows);
+            assert_eq!(ctx_steps, baseline_steps);
             assert_eq!(
                 metrics.accepted_edges.value() - resumed_edges,
                 resumed_edges - initial_edges

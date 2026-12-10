@@ -23,6 +23,42 @@ use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::Int64Type;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
+fn int64_reduction(
+    id: usize,
+    name: impl Into<String>,
+    symbol: Option<SymbolId>,
+    op: Op,
+    managed_aggregate: Option<usize>,
+) -> ExecutableDirectCountSummary {
+    ExecutableDirectCountSummary::new_reduction(
+        MatchSummaryField::new(
+            id,
+            Arc::new(Field::new(name, DataType::Int64, op != Op::Count)),
+        ),
+        symbol,
+        ExecutableReduction {
+            op,
+            input_column: 0,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+            managed_aggregate,
+        },
+    )
+}
+
+fn direct_summary_plan(
+    f: &NamedAccumulatorHarness,
+    summaries: Vec<ExecutableDirectCountSummary>,
+) -> Result<Arc<ExecutableOutputPlan>> {
+    ExecutableOutputPlan::try_direct_counts(
+        &f.schema,
+        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+        Arc::from([]),
+        summaries,
+        &f.compiled,
+    )
+}
+
 fn mixed_plan(
     f: &NamedAccumulatorHarness,
     width: usize,
@@ -52,26 +88,10 @@ fn mixed_plan(
                 }
                 _ => return ExecutableDirectCountSummary::new(field(false), None),
             };
-            ExecutableDirectCountSummary::new_reduction(
-                field(op != Op::Count),
-                symbol,
-                ExecutableReduction {
-                    op,
-                    input_column: 0,
-                    input_type: DataType::Int64,
-                    output_type: DataType::Int64,
-                    managed_aggregate: None,
-                },
-            )
+            int64_reduction(i, "v", symbol, op, None)
         })
         .collect();
-    ExecutableOutputPlan::try_direct_counts(
-        &f.schema,
-        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-        Arc::from([]),
-        summaries,
-        &f.compiled,
-    )
+    direct_summary_plan(f, summaries)
 }
 
 #[test]
@@ -382,25 +402,9 @@ fn slice_reductions_use_bounded_resumable_work() -> Result<()> {
             Field::new("v", DataType::Int64, true),
             Arc::new(Int64Array::from(vec![1; rows])),
         );
-        let plan = ExecutableOutputPlan::try_direct_counts(
-            &test_case.schema,
-            MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-            Arc::from([]),
-            vec![ExecutableDirectCountSummary::new_reduction(
-                MatchSummaryField::new(
-                    0,
-                    Arc::new(Field::new("sum", DataType::Int64, true)),
-                ),
-                None,
-                ExecutableReduction {
-                    op: Op::Sum,
-                    input_column: 0,
-                    input_type: DataType::Int64,
-                    output_type: DataType::Int64,
-                    managed_aggregate: None,
-                },
-            )],
-            &test_case.compiled,
+        let plan = direct_summary_plan(
+            &test_case,
+            vec![int64_reduction(0, "sum", None, Op::Sum, None)],
         )?;
         let mut acc = MatchAccumulator::try_new_unbounded(            test_case.compiled.clone(),
             8,
@@ -457,35 +461,18 @@ fn named_facts_after_a_register_resume_from_runs() -> Result<()>
     let a = Some(SymbolId::try_new(1, 3).unwrap());
     assert!(selected.symbol_facts(a).is_none());
     for width in [2, COARSE_WORK_BATCH_SIZE] {
-        let field = |index, nullable| {
-            MatchSummaryField::new(
-                index,
-                Arc::new(Field::new("n", DataType::Int64, nullable)),
-            )
-        };
-        let reduction = ExecutableDirectCountSummary::new_reduction(
-            field(0, true),
-            None,
-            ExecutableReduction {
-                op: Op::Sum,
-                input_column: 0,
-                input_type: DataType::Int64,
-                output_type: DataType::Int64,
-                managed_aggregate: Some(0),
-            },
-        );
-        let summaries = std::iter::once(reduction)
-            .chain(
-                (1..width).map(|i| ExecutableDirectCountSummary::new(field(i, false), a)),
-            )
+        let summaries = std::iter::once(int64_reduction(0, "n", None, Op::Sum, Some(0)))
+            .chain((1..width).map(|i| {
+                ExecutableDirectCountSummary::new(
+                    MatchSummaryField::new(
+                        i,
+                        Arc::new(Field::new("n", DataType::Int64, false)),
+                    ),
+                    a,
+                )
+            }))
             .collect();
-        let plan = ExecutableOutputPlan::try_direct_counts(
-            &f.schema,
-            MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-            Arc::from([]),
-            summaries,
-            &f.compiled,
-        )?;
+        let plan = direct_summary_plan(&f, summaries)?;
         let mut acc = MatchAccumulator::try_new_unbounded(            f.compiled.clone(),
             8,
             plan,
@@ -534,32 +521,17 @@ fn register_winner_retries_after_a_missing_value_or_late_denial() -> Result<()> 
         Field::new("v", DataType::Int64, true),
         Arc::new(Int64Array::from(vec![1; 6])),
     );
-    let summary = |id| {
-        ExecutableDirectCountSummary::new_reduction(
-            MatchSummaryField::new(
-                id,
-                Arc::new(Field::new("sum", DataType::Int64, true)),
-            ),
-            None,
-            ExecutableReduction {
-                op: Op::Sum,
-                input_column: 0,
-                input_type: DataType::Int64,
-                output_type: DataType::Int64,
-                managed_aggregate: Some(id),
-            },
-        )
-    };
     let count = ExecutableDirectCountSummary::new(
         MatchSummaryField::new(1, Arc::new(Field::new("n", DataType::Int64, false))),
         None,
     );
-    let plan = ExecutableOutputPlan::try_direct_counts(
-        &f.schema,
-        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-        Arc::from([]),
-        vec![summary(0), count, summary(2)],
-        &f.compiled,
+    let plan = direct_summary_plan(
+        &f,
+        vec![
+            int64_reduction(0, "sum", None, Op::Sum, Some(0)),
+            count,
+            int64_reduction(2, "sum", None, Op::Sum, Some(2)),
+        ],
     )?;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(LIMIT));
     let block = MemoryConsumer::new("atomic registers").register(&pool);
@@ -631,20 +603,7 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
         );
         let mut summaries = Vec::with_capacity(13);
         for i in 0..8 {
-            summaries.push(ExecutableDirectCountSummary::new_reduction(
-                MatchSummaryField::new(
-                    i,
-                    Arc::new(Field::new(format!("s{i}"), DataType::Int64, true)),
-                ),
-                None,
-                ExecutableReduction {
-                    op: Op::Sum,
-                    input_column: 0,
-                    input_type: DataType::Int64,
-                    output_type: DataType::Int64,
-                    managed_aggregate: None,
-                },
-            ));
+            summaries.push(int64_reduction(i, format!("s{i}"), None, Op::Sum, None));
         }
         for i in 8..12 {
             summaries.push(ExecutableDirectCountSummary::new_edge(
@@ -661,13 +620,7 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
             MatchSummaryField::new(12, Arc::new(Field::new("n", DataType::Int64, false))),
             None,
         ));
-        let plan = ExecutableOutputPlan::try_direct_counts(
-            &f.schema,
-            MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-            Arc::from([]),
-            summaries,
-            &f.compiled,
-        )?;
+        let plan = direct_summary_plan(&f, summaries)?;
         let mut acc = MatchAccumulator::try_new_unbounded(            f.compiled.clone(),
             8,
             plan,
@@ -715,25 +668,10 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
         Field::new("v", DataType::Int64, true),
         Arc::new(Int64Array::from(vec![10_i64, 20, 30, 40, 50, 60])),
     );
-    let plan = ExecutableOutputPlan::try_direct_counts(
-        &f.schema,
-        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-        Arc::from([]),
+    let plan = direct_summary_plan(
+        &f,
         vec![
-            ExecutableDirectCountSummary::new_reduction(
-                MatchSummaryField::new(
-                    0,
-                    Arc::new(Field::new("sum_a", DataType::Int64, true)),
-                ),
-                Some(a),
-                ExecutableReduction {
-                    op: Op::Sum,
-                    input_column: 0,
-                    input_type: DataType::Int64,
-                    output_type: DataType::Int64,
-                    managed_aggregate: None,
-                },
-            ),
+            int64_reduction(0, "sum_a", Some(a), Op::Sum, None),
             ExecutableDirectCountSummary::new_edge(
                 MatchSummaryField::new(
                     1,
@@ -744,7 +682,6 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
                 false,
             ),
         ],
-        &f.compiled,
     )?;
     let mut acc = MatchAccumulator::try_new_unbounded(        f.compiled.clone(),
         8,
@@ -812,13 +749,7 @@ fn offset_edges_resume_inside_long_cycle_words_and_check_cancellation() -> Resul
             )
         })
         .collect::<Vec<_>>();
-    let plan = ExecutableOutputPlan::try_direct_counts(
-        &f.schema,
-        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-        Arc::from([]),
-        summaries.clone(),
-        &f.compiled,
-    )?;
+    let plan = direct_summary_plan(&f, summaries.clone())?;
     for cancel in [false, true] {
         let mut acc = MatchAccumulator::try_new_unbounded(            f.compiled.clone(),
             8,

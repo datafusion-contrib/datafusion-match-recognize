@@ -546,37 +546,6 @@ fn simplify_expressions_preserves_aliased_guards_and_demotes_folded_hybrids() ->
 }
 
 #[test]
-fn programmatic_input_rejects_generated_history_collisions() -> Result<()> {
-    for name in [MatchMetadataColumn::PathId.as_ref(), "__mr_classifier_a"] {
-        let input = LogicalPlanBuilder::empty(false)
-            .project(vec![lit(1_i64).alias(name)])?
-            .build()?;
-        assert!(prepared_node(input, program_input()).is_err());
-    }
-
-    let output_id = 7;
-    let summary = MatchSummaryField::new(
-        output_id,
-        Arc::new(Field::new("ignored", DataType::Int64, false)),
-    );
-    let name = summary.column_name();
-    let input = LogicalPlanBuilder::empty(false)
-        .project(vec![lit(1_i64).alias(name.as_str())])?
-        .build()?;
-    let mut program = program_input();
-    let Expr::AggregateFunction(aggregate) = count(lit(1_i64)) else {
-        unreachable!()
-    };
-    program.output = LogicalMatchOutput::selected_summaries(
-        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-        vec![LogicalSelectedMatchSummary::new(summary, aggregate)],
-    );
-    assert!(prepared_node(input, program).is_err());
-    Ok(())
-}
-
-#[test]
 fn summary_dependencies_survive_child_projection_and_private_spec_remaps() -> Result<()> {
     let input = LogicalPlanBuilder::empty(false)
         .project(vec![
@@ -1065,10 +1034,18 @@ fn checked_program_rejects_malformed_symbol_tables() -> Result<()> {
     };
 
     let duplicate = program(static_symbols(&["A", "a"]));
-    assert!(prepared_node(input.clone(), duplicate).is_err());
+    let error = LogicalMatchProgram::try_new(duplicate).unwrap_err();
+    assert!(
+        matches!(&error, DataFusionError::Plan(message) if message.contains("duplicates symbol")),
+        "{error}"
+    );
 
     let missing = program(static_symbols(&["A"]));
-    assert!(prepared_node(input.clone(), missing).is_err());
+    let error = LogicalMatchProgram::try_new(missing).unwrap_err();
+    assert!(
+        matches!(&error, DataFusionError::Plan(message) if message.contains("do not match pattern symbols")),
+        "{error}"
+    );
 
     let mut foreign = program(valid_symbols());
     foreign.output = LogicalMatchOutput::rows(
@@ -1077,7 +1054,8 @@ fn checked_program_rejects_malformed_symbol_tables() -> Result<()> {
     );
     let error = prepared_node(input.clone(), foreign).unwrap_err();
     assert!(
-        matches!(&error, DataFusionError::Plan(message) if message.contains("classifier output"))
+        matches!(&error, DataFusionError::Plan(message) if message.contains("classifier output references unknown symbol")),
+        "{error}"
     );
     let mut duplicate_output = program(valid_symbols());
     duplicate_output.output = LogicalMatchOutput::rows(
@@ -1086,7 +1064,8 @@ fn checked_program_rejects_malformed_symbol_tables() -> Result<()> {
     );
     let error = prepared_node(input.clone(), duplicate_output).unwrap_err();
     assert!(
-        matches!(&error, DataFusionError::Plan(message) if message.contains("duplicate symbol"))
+        matches!(&error, DataFusionError::Plan(message) if message.contains("duplicate symbol")),
+        "{error}"
     );
 
     let source = BoundMatchSource::try_new(
