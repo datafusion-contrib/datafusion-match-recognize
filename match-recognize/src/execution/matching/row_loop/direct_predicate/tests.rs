@@ -15,8 +15,8 @@
 
 use super::*;
 use crate::planning::predicate::{
-    VmCompileContext, VmPredicateInputColumn, VmPredicateInputRole,
-    compile_direct_predicate, vm_scalar_type_from_data_type,
+    PredicateProgramLimits, VmCompileContext, VmCompileError, VmPredicateInputColumn,
+    VmPredicateInputRole, compile_direct_predicate, vm_scalar_type_from_data_type,
 };
 use datafusion::logical_expr::{ColumnarValue, Expr, Operator, binary_expr, col, lit};
 use datafusion::physical_expr_common::datum::apply_cmp;
@@ -806,36 +806,56 @@ fn mixed_scale_decimal_add_sub_matches_datafusion_and_rejects_scale_shrink() {
 
 #[test]
 fn direct_small_and_large_stacks_agree_with_instrumented_evaluation() {
-    for terms in [1, 2, 8, 20] {
-        for truth in [Some(true), Some(false), None] {
-            let mut expr = lit(ScalarValue::Boolean(truth));
-            for _ in 1..terms {
-                expr = expr.and(lit(2i64).gt(lit(1i64)));
-            }
-            let predicate = bound(&expr, &Schema::empty());
-            assert_eq!(predicate.ops.len() <= 8, terms <= 2);
-            let mut stats = VmIrEvalStats::default();
-            let expected = predicate
-                .evaluate(
-                    |s| match s {
-                        Source::Literal(v) => Value::scalar(v),
-                        _ => unreachable!(),
+    let small_stack =
+        VmCompileContext::default().with_program_limits(PredicateProgramLimits {
+            max_eval_stack: 8,
+            ..PredicateProgramLimits::MAX
+        });
+    for right_assoc in [false, true] {
+        for terms in [1, 2, 8, 20] {
+            for truth in [Some(true), Some(false), None] {
+                let mut expr = lit(ScalarValue::Boolean(truth));
+                for _ in 1..terms {
+                    expr = if right_assoc {
+                        lit(2i64).gt(lit(1i64)).and(expr)
+                    } else {
+                        expr.and(lit(2i64).gt(lit(1i64)))
+                    };
+                }
+                let small_result = compile_direct_predicate(&expr, &small_stack);
+                if right_assoc && terms > 8 {
+                    assert_eq!(small_result, Err(VmCompileError::StackDepthExceeded));
+                } else {
+                    assert!(small_result.is_ok());
+                }
+                let predicate = bound(&expr, &Schema::empty());
+                assert_eq!(predicate.ops.len() <= 8, terms <= 2);
+                let mut stats = VmIrEvalStats::default();
+                let expected = predicate
+                    .evaluate(
+                        |s| match s {
+                            Source::Literal(v) => Value::scalar(v),
+                            _ => unreachable!(),
+                        },
+                        &mut stats,
+                    )
+                    .unwrap();
+                let actual = predicate.evaluate_direct_row(
+                    DirectRow {
+                        current: None,
+                        candidate_start: None,
+                        sequence: 1,
+                        match_number: 1,
                     },
-                    &mut stats,
-                )
-                .unwrap();
-            let actual = predicate.evaluate_direct_row(
-                DirectRow {
-                    current: None,
-                    candidate_start: None,
-                    sequence: 1,
-                    match_number: 1,
-                },
-                &[],
-                NavigationReadView::Empty,
-            );
-            assert_eq!(actual, Some(expected == VmTriBool::True));
-            assert!(stats.visited_ops > 0);
+                    &[],
+                    NavigationReadView::Empty,
+                );
+                assert_eq!(actual, Some(expected == VmTriBool::True));
+                assert!(stats.visited_ops > 0);
+                if right_assoc {
+                    assert_eq!(stats.and_short_circuits, 0);
+                }
+            }
         }
     }
 }
@@ -1003,6 +1023,23 @@ fn column_binding_accepts_nullability_changes_and_checks_nulls_at_runtime() {
     }
 }
 
+fn date32_bound(mut lo: i64, mut hi: i64, want_max: bool) -> i64 {
+    use datafusion::arrow::datatypes::Date32Type;
+    while lo < hi {
+        let mid = lo + (hi - lo + i64::from(want_max)) / 2;
+        match (
+            want_max,
+            Date32Type::to_naive_date_opt(mid as i32).is_some(),
+        ) {
+            (true, true) => lo = mid,
+            (true, false) => hi = mid - 1,
+            (false, true) => hi = mid,
+            (false, false) => lo = mid + 1,
+        }
+    }
+    lo
+}
+
 #[test]
 fn temporal_interval_arithmetic_matches_arrow_across_dates_and_naive_timestamps() {
     use datafusion::arrow::compute::kernels::numeric::{
@@ -1015,6 +1052,8 @@ fn temporal_interval_arithmetic_matches_arrow_across_dates_and_naive_timestamps(
     let mdn = |m, d, ns| {
         ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(m, d, ns)))
     };
+    let max_days = date32_bound(0, i64::from(i32::MAX), true);
+    let min_days = date32_bound(i64::from(i32::MIN), 0, false);
 
     // Valid (base, interval, op) cases tested directly against Arrow's kernels.
     let cases = [
@@ -1104,6 +1143,23 @@ fn temporal_interval_arithmetic_matches_arrow_across_dates_and_naive_timestamps(
             mdn(0, 3, 42),
             Operator::Plus,
         ),
+        // Valid values at exact calendar bounds (exercising the cold Arrow-delegated path)
+        // must still succeed and match Arrow.
+        (
+            ScalarValue::Date32(Some(max_days as i32 - 1)),
+            day_time(1, 0),
+            Operator::Plus,
+        ),
+        (
+            ScalarValue::Date32(Some(min_days as i32 + 1)),
+            day_time(1, 0),
+            Operator::Minus,
+        ),
+        (
+            ScalarValue::TimestampSecond(Some(max_days * 86_400), None),
+            day_time(0, 1_000),
+            Operator::Plus,
+        ),
     ];
 
     for (base, interval, op) in cases {
@@ -1142,63 +1198,6 @@ fn temporal_interval_arithmetic_matches_arrow_across_dates_and_naive_timestamps(
     }
 
     // Chrono calendar boundary checks for Date32, Date64, and TimestampSecond/Millisecond/Microsecond.
-    let find_date32_bound = |mut lo: i64, mut hi: i64, want_max: bool| {
-        use datafusion::arrow::datatypes::Date32Type;
-        while lo < hi {
-            let mid = lo + (hi - lo + i64::from(want_max)) / 2;
-            let valid = Date32Type::to_naive_date_opt(mid as i32).is_some();
-            if valid == want_max {
-                lo = mid;
-            } else {
-                hi = mid - i64::from(want_max);
-            }
-            if !want_max && !valid {
-                lo = mid + 1;
-            }
-        }
-        lo
-    };
-    let max_days = find_date32_bound(0, i64::from(i32::MAX), true);
-    let min_days = find_date32_bound(i64::from(i32::MIN), 0, false);
-
-    // Valid values at exact calendar bounds (exercising the cold Arrow-delegated path)
-    // must still succeed and match Arrow.
-    for (base, interval, op) in [
-        (
-            ScalarValue::Date32(Some(max_days as i32 - 1)),
-            day_time(1, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date32(Some(min_days as i32 + 1)),
-            day_time(1, 0),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::TimestampSecond(Some(max_days * 86_400), None),
-            day_time(0, 1_000),
-            Operator::Plus,
-        ),
-    ] {
-        let expected_arr = match op {
-            Operator::Plus => arrow_add(
-                &base.to_array_of_size(1).unwrap(),
-                &interval.to_array_of_size(1).unwrap(),
-            )
-            .unwrap(),
-            Operator::Minus => arrow_sub(
-                &base.to_array_of_size(1).unwrap(),
-                &interval.to_array_of_size(1).unwrap(),
-            )
-            .unwrap(),
-            _ => unreachable!(),
-        };
-        let expected_scalar = ScalarValue::try_from_array(&expected_arr, 0).unwrap();
-        let check = binary_expr(lit(base.clone()), op, lit(interval.clone()))
-            .eq(lit(expected_scalar));
-        assert_eq!(run(&check).result.unwrap(), VmTriBool::True);
-    }
-
     let overflow_cases = [
         (
             ScalarValue::Date32(Some(max_days as i32)),
@@ -1591,21 +1590,11 @@ fn is_distinct_from_and_general_coalesce_preserve_nulls_and_short_circuit_errors
 async fn temporal_interval_overflow_preserves_physical_error()
 -> datafusion::common::Result<()> {
     use datafusion::arrow::array::Date32Array;
-    use datafusion::arrow::datatypes::Date32Type;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_plan::{collect, displayable};
     let builder = SessionStateBuilder::new().with_default_features();
     let ctx = crate::new_match_recognize_context(builder)?;
-    let (mut lo, mut hi) = (0_i64, i64::from(i32::MAX));
-    while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
-        if Date32Type::to_naive_date_opt(mid as i32).is_some() {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let max_day = lo as i32;
+    let max_day = date32_bound(0, i64::from(i32::MAX), true) as i32;
     let d: ArrayRef = Arc::new(Date32Array::from(vec![max_day, max_day]));
     ctx.register_batch("t", RecordBatch::try_from_iter([("d", d)])?)?;
     let expected = ctx

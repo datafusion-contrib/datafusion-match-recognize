@@ -2230,6 +2230,10 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
     use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
     use datafusion::datasource::MemTable;
     use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_optimizer::{
+        PhysicalOptimizerRule, ensure_requirements::EnsureRequirements,
+        sanity_checker::check_plan_tree_sanity,
+    };
     use datafusion::prelude::SessionConfig;
 
     // 16 batches * 32 rows = 512 rows in 1 partition so early LIMIT stop visibly bounds input_rows.
@@ -2357,7 +2361,8 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
     );
 
     // 4. Keyed 1-partition LIMIT 5 keeps HashGroupedOrderExec at emit=partition_key_order
-    // and stays 1 partition when re-optimized under target_partitions=4.
+    // and stays 1 partition when re-optimized (via EnsureRequirements and full
+    // optimize_physical_plan) under target_partitions=4 (no limit multiplication).
     let keyed_plan = ctx
         .sql(
             "SELECT k, mn FROM unordered_t MATCH_RECOGNIZE (
@@ -2374,6 +2379,11 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
             && keyed_str.contains("emit=partition_key_order")
             && keyed_str.contains(", fetch=5"),
         "{keyed_str}"
+    );
+    let km = find_matcher(&keyed_plan)?;
+    assert_eq!(
+        (km.fetch(), km.output_partitioning().partition_count()),
+        (Some(5), 1)
     );
     let kb = datafusion::arrow::compute::concat_batches(
         &keyed_plan.schema(),
@@ -2392,20 +2402,36 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
             .with_default_features()
             .with_config(SessionConfig::new().with_target_partitions(4)),
     )?;
+    let reopt_state = reopt_ctx.state();
+    let reopt_er = EnsureRequirements::new()
+        .optimize(Arc::clone(&keyed_plan), reopt_state.config_options())?;
+    check_plan_tree_sanity(&reopt_er, &reopt_state.config_options().optimizer)?;
     let reopt = DefaultPhysicalPlanner::default().optimize_physical_plan(
         keyed_plan,
-        &reopt_ctx.state(),
+        &reopt_state,
         |_, _| {},
     )?;
-    assert_eq!(reopt.output_partitioning().partition_count(), 1);
-    assert_eq!(
-        datafusion::physical_plan::collect(reopt, reopt_ctx.task_ctx())
-            .await?
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum::<usize>(),
-        5
-    );
+    for (label, plan) in [
+        ("EnsureRequirements(tp=4)", reopt_er),
+        ("optimize_physical_plan(tp=4)", reopt),
+    ] {
+        assert_eq!(
+            find_matcher(&plan)?.output_partitioning().partition_count(),
+            1,
+            "1p absorbed LIMIT 5 fanned out under {label}:\n{}",
+            plan_display(plan.as_ref())
+        );
+        assert_eq!(plan.output_partitioning().partition_count(), 1, "{label}");
+        assert_eq!(
+            datafusion::physical_plan::collect(plan, reopt_ctx.task_ctx())
+                .await?
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            5,
+            "{label}"
+        );
+    }
 
     // 5. Multi-partition fetch stats: whole=Inexact(fetch*4), per-partition=Inexact(fetch), fetch=0=Exact(0).
     let multi_ctx = crate::new_match_recognize_context(
@@ -2589,64 +2615,6 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
             requires_infinite_memory: true
         }
     );
-
-    // 9. Absorbed 1-partition keyed LIMIT 1 must stay SinglePartition when
-    //    EnsureRequirements re-runs with target_partitions = 4 (no limit multiplication).
-    let tp1_cfg = SessionConfig::new()
-        .with_target_partitions(1)
-        .with_batch_size(2);
-    let tp1_ctx = crate::new_match_recognize_context(
-        SessionStateBuilder::new()
-            .with_default_features()
-            .with_config(tp1_cfg),
-    )?;
-    let keyed_batch = k_ts_val_batch(
-        (1..=8_i64).flat_map(|k| [(k, 1, 5), (k, 2, 25), (k, 3, 5), (k, 4, 25)]),
-    )?;
-    tp1_ctx.register_table(
-        "keyed_tp1",
-        Arc::new(MemTable::try_new(
-            k_ts_val_schema(),
-            vec![vec![keyed_batch]],
-        )?),
-    )?;
-    let lim1_plan = tp1_ctx
-        .sql(
-            "SELECT k, mn FROM keyed_tp1 MATCH_RECOGNIZE (
-                 PARTITION BY k ORDER BY ts MEASURES MATCH_NUMBER() AS mn
-                 ONE ROW PER MATCH PATTERN (A B) DEFINE A AS val < 10, B AS val >= 20
-             ) LIMIT 1",
-        )
-        .await?
-        .create_physical_plan()
-        .await?;
-    let lim1_matcher = find_matcher(&lim1_plan)?;
-    assert_eq!(lim1_matcher.fetch(), Some(1));
-    assert_eq!(lim1_matcher.output_partitioning().partition_count(), 1);
-    let mut cfg4 = tp1_ctx.state().config_options().as_ref().clone();
-    cfg4.execution.target_partitions = 4;
-    let reopt = datafusion::physical_optimizer::PhysicalOptimizerRule::optimize(
-        &datafusion::physical_optimizer::ensure_requirements::EnsureRequirements::new(),
-        Arc::clone(&lim1_plan),
-        &cfg4,
-    )?;
-    datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity(
-        &reopt,
-        &cfg4.optimizer,
-    )?;
-    let reopt_matcher = find_matcher(&reopt)?;
-    assert_eq!(
-        reopt_matcher.output_partitioning().partition_count(),
-        1,
-        "1p absorbed LIMIT 1 fanned out under EnsureRequirements(tp=4):\n{}",
-        plan_display(reopt.as_ref())
-    );
-    let reopt_rows: usize = datafusion::physical_plan::collect(reopt, tp1_ctx.task_ctx())
-        .await?
-        .iter()
-        .map(RecordBatch::num_rows)
-        .sum();
-    assert_eq!(reopt_rows, 1);
     Ok(())
 }
 

@@ -1688,7 +1688,9 @@ fn bind_formula_rolls_back_raw_on_speculative_fallback() -> Result<()> {
             Arc::clone(&cmp_plus),
             Arc::new(IsNotNullExpr::new(cmp_plus)) as Arc<dyn PhysicalExpr>,
         ),
-        ("b", Arc::clone(&c_alias), c_alias),
+        // Collide on `a` (the second operand) so `bind_coalesce_comparison`
+        // pushes `b` first and must roll back `raw` before returning `None`.
+        ("a", Arc::clone(&c_alias), Arc::clone(&c_alias)),
         ("cmp", Arc::clone(&c_mismatch), c_mismatch),
     ] {
         let expr = bin_p(Arc::clone(&flag), Operator::And, rhs);
@@ -1706,6 +1708,19 @@ fn bind_formula_rolls_back_raw_on_speculative_fallback() -> Result<()> {
             "speculative fallback leaked column for {alias}"
         );
     }
+    let mut raw = vec![
+        ProjectionExpr::new(flag, "flag"),
+        ProjectionExpr::new(Arc::clone(&c_alias), "a"),
+    ];
+    assert!(
+        bind_coalesce_comparison(&c_alias, &ShiftMap::new(), 3, &mut raw, &schema)
+            .is_none()
+    );
+    assert_eq!(
+        raw.len(),
+        2,
+        "bind_coalesce_comparison leaked column on second-operand collision"
+    );
     Ok(())
 }
 

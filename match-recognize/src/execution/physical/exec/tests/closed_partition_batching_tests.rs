@@ -20,7 +20,7 @@ use crate::core::{
     EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeOutputSpec, MatchSummaryField,
     Pattern, RepetitionQuantifier, RowsPerMatch, Symbol, SymbolId,
 };
-use crate::execution::common::scheduling::{SliceControl, with_active_slice};
+use crate::execution::common::scheduling::SliceControl;
 use crate::execution::matching::ExecutableDirectCountSummary;
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::stateful_stream::match_aware_stream;
@@ -29,7 +29,6 @@ use datafusion::arrow::array::{BooleanArray, Int32Array, Int64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::execution::RecordBatchStream;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
@@ -38,13 +37,12 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::scalar::ScalarValue;
-use futures::TryStreamExt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::task::{Context, Poll};
-use std::time::Duration;
+use std::task::{Context, Poll, Wake, Waker};
 
-//12 partitions include the deliberate7/11-period NULL and all-NULL controls.
+// 12 partitions cover mixed NULL and all-NULL `x` values across SQL boundaries.
 const PARTITIONS: usize = 12;
 const ROWS_PER_PARTITION: usize = 6;
 const SELECTED_ROWS: usize = PARTITIONS * 4;
@@ -57,8 +55,10 @@ enum Output {
 }
 
 fn value(partition: usize, position: usize) -> Option<i64> {
-    // Include NULL arguments and complete all-NULL matches. Keeping them beside
-    // non-NULL groups catches a summary group leaking across a SQL boundary.
+    // Include NULL `x` values and all-NULL matches alongside distinct non-NULL
+    // rows so `Output::Rows` and `Output::RowsWithUnmatched` catch row or NULL
+    // drift across SQL partition boundaries (`Output::DirectCount` checks
+    // per-match `COUNT(A.*)` and `MATCH_NUMBER()` resets across boundaries).
     if (partition + position).is_multiple_of(7)
         || (partition.is_multiple_of(11) && matches!(position, 3 | 4))
     {
@@ -170,7 +170,42 @@ fn expected_rows(output: Output) -> Vec<Vec<ScalarValue>> {
     rows
 }
 
-async fn collect_output(
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn poll_ready(
+    stream: &mut SendableRecordBatchStream,
+    wakes: &Arc<Wakes>,
+    context: &mut Context<'_>,
+    pending_polls: &mut usize,
+) -> Option<Result<RecordBatch>> {
+    for _ in 0..16_384 {
+        let wakes_before = wakes.0.load(Ordering::Relaxed);
+        match stream.as_mut().poll_next(context) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => {
+                assert!(
+                    wakes.0.load(Ordering::Relaxed) > wakes_before,
+                    "voluntary yield must self-wake"
+                );
+                *pending_polls += 1;
+            }
+        }
+    }
+    panic!("bounded static stream polling must reach an output or terminal result")
+}
+
+fn collect_output(
     batch: &RecordBatch,
     output: Output,
     cuts: &[usize],
@@ -183,24 +218,40 @@ async fn collect_output(
         input.push(Ok(batch.slice(start, end - start)));
         start = end;
     }
-    let (stream, slice) = build_stream(
+    let mut stream = build_stream(
         Box::pin(RecordBatchStreamAdapter::new(
             batch.schema(),
             futures::stream::iter(input),
         )),
         output,
         threshold,
+        sliced,
     )?;
-    with_active_slice(stream, slice, sliced.then_some(Duration::from_micros(1)))
-        .try_collect()
-        .await
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut context = Context::from_waker(&waker);
+    let mut batches = Vec::new();
+    let mut pending_polls = 0;
+    while let Some(result) =
+        poll_ready(&mut stream, &wakes, &mut context, &mut pending_polls)
+    {
+        batches.push(result?);
+    }
+    if sliced {
+        assert!(
+            pending_polls > 0,
+            "{output:?}, cuts={cuts:?}, threshold={threshold}: expected voluntary Poll::Pending yields"
+        );
+    }
+    Ok(batches)
 }
 
 fn build_stream(
     input: SendableRecordBatchStream,
     output: Output,
     threshold: usize,
-) -> Result<(impl RecordBatchStream + Unpin, SliceControl)> {
+    sliced: bool,
+) -> Result<SendableRecordBatchStream> {
     let schema = input.schema();
     let key = Arc::new(Column::new("p", 0)) as Arc<dyn PhysicalExpr>;
     let mut spec = TestPlanSpec::new(Arc::new(EmptyExec::new(Arc::clone(&schema))));
@@ -211,7 +262,11 @@ fn build_stream(
     spec.partition_by = vec![Arc::clone(&key)];
     install_output(&mut spec, output)?;
     let exec = build_test_exec(spec)?;
-    let slice = SliceControl::default();
+    let slice = if sliced {
+        SliceControl::for_test_budget(NonZeroUsize::MIN)
+    } else {
+        SliceControl::default()
+    };
     let stream = match_aware_stream(
         ExecutePatternInput {
             input: crate::execution::stream::MatchInput::Ordered(input),
@@ -228,9 +283,9 @@ fn build_stream(
             task_context: Arc::new(datafusion::execution::TaskContext::default()),
             partition: 0,
         },
-        slice.clone(),
+        slice,
     )?;
-    Ok((stream, slice))
+    Ok(Box::pin(stream))
 }
 
 fn typed_rows(batches: &[RecordBatch]) -> Result<Vec<Vec<ScalarValue>>> {
@@ -249,7 +304,7 @@ fn typed_rows(batches: &[RecordBatch]) -> Result<Vec<Vec<ScalarValue>>> {
     Ok(rows)
 }
 
-async fn check_output(output: Output) -> Result<()> {
+fn check_output(output: Output) -> Result<()> {
     let batch = input_batch()?;
     let expected = expected_rows(output);
     for (cuts, threshold, sliced) in [
@@ -257,7 +312,7 @@ async fn check_output(output: Output) -> Result<()> {
         (&[1, 13, 37, 61][..], 8192, true),
         (&[2, 6][..], 7, true),
     ] {
-        let batches = collect_output(&batch, output, cuts, threshold, sliced).await?;
+        let batches = collect_output(&batch, output, cuts, threshold, sliced)?;
         let case =
             format!("{output:?}, cuts={cuts:?}, threshold={threshold}, sliced={sliced}");
         // Permit threshold flushes and input-owner retirement, never
@@ -284,17 +339,16 @@ async fn check_output(output: Output) -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn closed_partitions_batch_each_output_kind_without_sharing_state() -> Result<()> {
+#[test]
+fn closed_partitions_batch_each_output_kind_without_sharing_state() -> Result<()> {
     for output in [Output::Rows, Output::RowsWithUnmatched, Output::DirectCount] {
-        check_output(output).await?;
+        check_output(output)?;
     }
     Ok(())
 }
 
-#[tokio::test]
-async fn closed_partitions_batch_retained_history_before_retiring_its_head() -> Result<()>
-{
+#[test]
+fn closed_partitions_batch_retained_history_before_retiring_its_head() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("p", DataType::Int32, true),
         Field::new("x", DataType::Int64, false),
@@ -334,7 +388,7 @@ async fn closed_partitions_batch_retained_history_before_retiring_its_head() -> 
         // key leaves the next closed partition in pending_segment. Both
         // retain one output row from history after the first full batch,
         // then combine it with rows from the next head's closed keys.
-        let batches = collect_output(&batch, Output::Rows, &[cut], 8, sliced).await?;
+        let batches = collect_output(&batch, Output::Rows, &[cut], 8, sliced)?;
         assert_eq!(
             batches
                 .iter()
@@ -352,20 +406,8 @@ async fn closed_partitions_batch_retained_history_before_retiring_its_head() -> 
     Ok(())
 }
 
-fn poll_ready(
-    stream: &mut SendableRecordBatchStream,
-    context: &mut Context<'_>,
-) -> Option<Result<RecordBatch>> {
-    (0..4096)
-        .find_map(|_| match stream.as_mut().poll_next(context) {
-            Poll::Ready(value) => Some(value),
-            Poll::Pending => None,
-        })
-        .expect("bounded static stream polling must reach an output or terminal result")
-}
-
-#[tokio::test]
-async fn closed_partitions_publish_before_polling_a_pending_open_tail() -> Result<()> {
+#[test]
+fn closed_partitions_publish_before_polling_a_pending_open_tail() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("p", DataType::Int32, false),
         Field::new("x", DataType::Int64, false),
@@ -397,20 +439,22 @@ async fn closed_partitions_publish_before_polling_a_pending_open_tail() -> Resul
             Poll::Pending
         }
     });
-    let (stream, slice) = build_stream(
+    let mut stream = build_stream(
         Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&schema), source)),
         Output::Rows,
         8,
+        sliced,
     )?;
-    let mut stream: SendableRecordBatchStream = Box::pin(with_active_slice(
-        stream,
-        slice,
-        sliced.then_some(Duration::from_micros(1)),
-    ));
-    let waker = futures::task::noop_waker();
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
     let mut context = Context::from_waker(&waker);
-    let output = poll_ready(&mut stream, &mut context)
+    let mut pending_polls = 0;
+    let output = poll_ready(&mut stream, &wakes, &mut context, &mut pending_polls)
         .expect("closed partitions must produce output")?;
+    assert!(
+        pending_polls > 0,
+        "sliced={sliced}: expected voluntary Poll::Pending yields"
+    );
     assert_eq!(polls.load(Ordering::SeqCst), 1, "sliced={sliced}");
     let expected = (0_i64..4)
         .map(|value| {
@@ -428,7 +472,7 @@ async fn closed_partitions_publish_before_polling_a_pending_open_tail() -> Resul
     // A later input failure cannot suppress the already committed prefix
     // or turn the still-open match into a successful result.
     fail.store(true, Ordering::SeqCst);
-    let error = poll_ready(&mut stream, &mut context)
+    let error = poll_ready(&mut stream, &wakes, &mut context, &mut pending_polls)
         .expect("upstream failure must be returned")
         .expect_err("open tail must not emit before its input failure");
     assert!(error.to_string().contains("injected upstream failure"));

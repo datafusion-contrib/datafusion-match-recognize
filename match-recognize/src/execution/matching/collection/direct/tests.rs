@@ -24,6 +24,7 @@ use crate::core::{
     Pattern, RepetitionQuantifier, RowsPerMatch, Symbol, SymbolEvalMode, SymbolId,
 };
 use crate::execution::common::memory::new_unbounded_state_memory;
+use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::matching::program::contracts::{
     AggregateProgram, ExecutableMatchProgramInput, SymbolProgramTable, UserSymbolProgram,
 };
@@ -242,8 +243,9 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
 
 #[test]
 fn packed_single_symbol_budget_exhaustion_makes_progress() -> Result<()> {
+    let q = COARSE_WORK_BATCH_SIZE;
     for (rows, budget, matching_rows, prior_work) in
-        [(1, 1, 1, 0), (256, 256, 1, 0), (256, 256, 256, 255)]
+        [(1, 1, 1, 0), (q, q, 1, 0), (q, q, q, q - 1)]
     {
         let pattern = NormalizedPattern::Ast(Pattern::Repetition(
             Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
@@ -255,6 +257,7 @@ fn packed_single_symbol_budget_exhaustion_makes_progress() -> Result<()> {
         let fixture = static_packed_fixture(pattern, &["A"], &[&words], |_, _| {})?;
         let mut runner = fixture.runner(1024, YieldPolicy::from_test_budget(budget))?;
         assert_ne!(runner.driver.required_packed_mask, 0);
+        assert!(rows <= runner.driver.quantum);
         // Include work carried over from the previous batch. A successful
         // backwards proof must not yield at the unchanged candidate start.
         runner.work = prior_work;

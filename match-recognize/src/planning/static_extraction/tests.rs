@@ -233,16 +233,48 @@ fn static_extraction_pins_sources_names_and_complete_rewrites() {
 #[test]
 fn boolean_extraction_leaves_static_suffixes_in_place() {
     let flag = col("flag");
+    let static_pred = col("price").gt(lit(100));
     let candidate = col("__mr_managed_agg_0").lt(lit(50));
     let fallible = (lit(10) / col("denominator")).gt(lit(0));
+
+    // Positive control: the same non-trivial static predicate extracts in leading position.
+    for (input, expected_expr, expected_kind, expected_col) in [
+        (
+            static_pred.clone().and(candidate.clone()),
+            col("__mr_static_predicate_and_0").and(candidate.clone()),
+            ExtractionKind::BooleanAnd,
+            "__mr_static_predicate_and_0",
+        ),
+        (
+            static_pred.clone().or(candidate.clone()),
+            col("__mr_static_predicate_or_0").or(candidate.clone()),
+            ExtractionKind::BooleanOr,
+            "__mr_static_predicate_or_0",
+        ),
+    ] {
+        let (result, ctx) = extract_for_a(input, "A");
+        assert_eq!(result, expected_expr);
+        assert_eq!(ctx.extractions.len(), 1);
+        assert_eq!(ctx.extractions[0].kind, expected_kind);
+        assert_eq!(ctx.extractions[0].column_name, expected_col);
+        assert_eq!(ctx.extractions[0].expr, static_pred);
+    }
+
     for input in [
         flag.clone().or(candidate.clone()),
         candidate.clone().or(flag.clone()),
         candidate.clone().and(fallible.clone()),
-        flag.or(candidate).or(fallible),
+        flag.or(candidate.clone()).or(fallible.clone()),
+        candidate.clone().and(static_pred.clone()),
+        candidate.clone().or(static_pred.clone()),
+        fallible
+            .clone()
+            .and(static_pred.clone())
+            .and(candidate.clone()),
+        fallible.or(static_pred).or(candidate),
     ] {
         let (result, ctx) = extract_for_a(input.clone(), "A");
-        assert!(ctx.extractions.is_empty());
+        assert!(ctx.extractions.is_empty(), "{input}");
         assert_eq!(result, input);
     }
 }

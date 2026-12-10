@@ -297,6 +297,34 @@ async fn selection_accounts_for_retained_ranges() -> Result<()> {
 #[tokio::test]
 async fn selection_preparation_rolls_back_and_commit_errors_preserve_publication()
 -> Result<()> {
+    use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
+    use crate::execution::storage::history_buffer::SharedHistoryBuffer;
+
+    async fn admit_batches(
+        buffer: &mut PartitionedBuffer,
+        history: &mut SharedHistoryBuffer,
+        batches: impl IntoIterator<Item = RecordBatch>,
+    ) -> Result<()> {
+        let mut governor = WorkGovernor::default();
+        for batch in batches {
+            let input_memory = history.admit_input(&batch, false)?;
+            buffer
+                .admit_ordered_input(
+                    batch,
+                    input_memory,
+                    None,
+                    None,
+                    None,
+                    history,
+                    &mut governor,
+                    &SliceControl::default(),
+                    || false,
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     for (final_input, keys, expected_rows, expected_end) in [
         (false, [1, 1], 0, PhysicalHeadEnd::OpenTail),
         (true, [1, 1], 2, PhysicalHeadEnd::InputEnd),
@@ -306,11 +334,17 @@ async fn selection_preparation_rolls_back_and_commit_errors_preserve_publication
         let memory = MemoryConsumer::new("selection-transaction").register(&pool);
         let (schema, sort_keys) = setup();
         let mut buffer = PartitionedBuffer::new(Arc::clone(&schema), sort_keys, 3);
-        for key in keys {
-            buffer.try_append(make_batch(&schema, key, key, 1))?;
-        }
+        let mut history =
+            SharedHistoryBuffer::new(Arc::clone(&schema), memory.new_empty());
+        admit_batches(
+            &mut buffer,
+            &mut history,
+            keys.into_iter().map(|key| make_batch(&schema, key, key, 1)),
+        )
+        .await?;
         let before = buffered_state(&buffer);
         let source_bytes = pool.reserved();
+        assert!(source_bytes > 0);
         let mut governor = WorkGovernor::default();
         governor
             .bind_cancellation_policy(CancellationPolicy::try_from_configured(1, 0)?)?;
@@ -355,7 +389,7 @@ async fn selection_preparation_rolls_back_and_commit_errors_preserve_publication
                 assert_eq!(buffered_state(&buffer), (1, 1, 1, vec![(2, 2)]));
             }
         }
-        drop((buffer, lease));
+        drop((buffer, history, lease));
         assert_eq!(pool.reserved(), 0);
     }
 
@@ -366,11 +400,16 @@ async fn selection_preparation_rolls_back_and_commit_errors_preserve_publication
     let memory = MemoryConsumer::new("selection-retry").register(&pool);
     let (schema, sort_keys) = setup();
     let mut buffer = PartitionedBuffer::new(Arc::clone(&schema), sort_keys, 66);
-    for _ in 0..65 {
-        buffer.try_append(make_batch(&schema, 1, 1, 1))?;
-    }
+    let mut history = SharedHistoryBuffer::new(Arc::clone(&schema), memory.new_empty());
+    admit_batches(
+        &mut buffer,
+        &mut history,
+        (0..65).map(|_| make_batch(&schema, 1, 1, 1)),
+    )
+    .await?;
     let before = buffered_state(&buffer);
     let source_bytes = pool.reserved();
+    assert!(source_bytes > 0);
     let mut governor = WorkGovernor::default();
     let slice = SliceControl::for_test_budget(NonZeroUsize::MIN);
     let blocker = memory.new_empty();
@@ -413,8 +452,117 @@ async fn selection_preparation_rolls_back_and_commit_errors_preserve_publication
     }
     assert_eq!(buffered_state(&buffer), before);
     assert_eq!(pool.reserved(), source_bytes);
-    drop(buffer);
+    drop((buffer, history));
     assert_eq!(pool.reserved(), 0);
+
+    // Once selection publishes the replacement tail, post-commit cancellation
+    // or drop preserves that tail and releases retired/head reservations.
+    for (head_batches, drop_mid_commit) in [
+        (COARSE_WORK_BATCH_SIZE + 1, false),
+        (COARSE_WORK_BATCH_SIZE + 1, true),
+        (1, false),
+    ] {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+        let memory = MemoryConsumer::new("selection-post-commit").register(&pool);
+        let (schema, sort_keys) = setup();
+        let mut buffer =
+            PartitionedBuffer::new(Arc::clone(&schema), sort_keys, head_batches + 2);
+        let mut history =
+            SharedHistoryBuffer::new(Arc::clone(&schema), memory.new_empty());
+        admit_batches(
+            &mut buffer,
+            &mut history,
+            (0..head_batches)
+                .map(|_| make_batch(&schema, 1, 1, 1))
+                .chain(std::iter::once(make_batch(&schema, 2, 2, 1))),
+        )
+        .await?;
+        let source_bytes = pool.reserved();
+        let old_buffer_bytes = buffer.selection_memory.as_ref().unwrap().size();
+        assert!(source_bytes > old_buffer_bytes && old_buffer_bytes > 0);
+        let history_bytes = source_bytes - old_buffer_bytes;
+        let first_key = Arc::downgrade(&buffer.partition_columns[0].batch);
+        let last_head_key =
+            Arc::downgrade(&buffer.partition_columns[head_batches - 1].batch);
+        assert_eq!(first_key.strong_count(), 2);
+
+        if drop_mid_commit {
+            let mut governor = WorkGovernor::default();
+            let slice = SliceControl::for_test_budget(NonZeroUsize::MIN);
+            let mut selection = Box::pin(buffer.select_head(
+                false,
+                None,
+                memory.new_empty(),
+                &mut governor,
+                &slice,
+                || false,
+            ));
+            while first_key.strong_count() > 1 {
+                assert!(futures::poll!(selection.as_mut()).is_pending());
+            }
+            assert_eq!(last_head_key.strong_count(), 2);
+            drop(selection);
+        } else {
+            let mut governor = WorkGovernor::default();
+            governor.bind_cancellation_policy(
+                CancellationPolicy::try_from_configured(1, 0)?,
+            )?;
+            let triggered = AtomicBool::new(false);
+            let expected_last_count = if head_batches > 1 { 2 } else { 1 };
+            let error = buffer
+                .select_head(
+                    false,
+                    None,
+                    memory.new_empty(),
+                    &mut governor,
+                    &SliceControl::default(),
+                    || {
+                        if first_key.strong_count() == 1 {
+                            assert_eq!(last_head_key.strong_count(), expected_last_count);
+                            triggered.store(true, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                )
+                .await
+                .err()
+                .expect("post-commit cancellation must return an error");
+            assert!(triggered.load(Ordering::SeqCst));
+            assert!(
+                matches!(error, DataFusionError::Internal(_))
+                    && error.to_string().contains("cancelled"),
+                "{error}"
+            );
+        }
+
+        assert_eq!(buffered_state(&buffer), (1, 1, 1, vec![(2, 2)]));
+        let tail_buffer_bytes = buffer.selection_memory.as_ref().unwrap().size();
+        assert!(tail_buffer_bytes > 0 && tail_buffer_bytes < old_buffer_bytes);
+        assert_eq!(pool.reserved(), history_bytes + tail_buffer_bytes);
+
+        let (tail_head, tail_lease) = buffer
+            .select_head(
+                true,
+                None,
+                memory.new_empty(),
+                &mut WorkGovernor::default(),
+                &SliceControl::default(),
+                || false,
+            )
+            .await?;
+        let tail_head = tail_head.expect("published tail remains selectable");
+        assert_eq!(
+            (tail_head.num_rows(), tail_head.end()),
+            (1, PhysicalHeadEnd::InputEnd)
+        );
+        assert_eq!(buffered_state(&buffer), (0, 0, 0, vec![]));
+        drop((tail_head, tail_lease, buffer));
+        assert_eq!(pool.reserved(), history_bytes);
+        drop(history);
+        assert_eq!(pool.reserved(), 0);
+    }
     Ok(())
 }
 
