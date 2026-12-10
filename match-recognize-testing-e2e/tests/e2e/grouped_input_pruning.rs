@@ -106,6 +106,17 @@ async fn grouping_preserves_fallible_order_keys_on_a_match_free_partition()
         let context = ConfidenceContextBuilder::new(1, 1, config(disabled))
             .build()
             .await?;
+        let plan = context.sql(sql).await?.create_physical_plan().await?;
+        let display = displayable(plan.as_ref()).indent(false).to_string();
+        if disabled {
+            assert!(!display.contains("HashGroupedOrderExec"), "{display}");
+        } else {
+            let producer = display
+                .lines()
+                .find(|line| line.contains("HashGroupedOrderExec"))
+                .unwrap_or_else(|| panic!("{display}"));
+            assert!(producer.contains("prune=["), "{producer}");
+        }
         let msg = run_query_with_plan(&context, sql, "fallible order")
             .await
             .expect_err("ORDER BY must evaluate even for p=2")

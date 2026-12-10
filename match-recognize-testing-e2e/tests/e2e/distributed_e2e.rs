@@ -21,7 +21,7 @@
 //! dynamic task counts, config-header propagation, worker disk spilling, `LIMIT`
 //! cancellation, and distributed `EXPLAIN ANALYZE`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1174,22 +1174,34 @@ async fn distributed_limit_fetch_matches_single_node() -> Result<()> {
             })
             .collect()
     };
-    let valid_rows: std::collections::HashSet<_> =
-        triples(&collect_sql(&limit_single, base_sql).await?)
-            .into_iter()
-            .collect();
+    let valid_rows: HashSet<_> = triples(&collect_sql(&limit_single, base_sql).await?)
+        .into_iter()
+        .collect();
     for (clause, fetch, expected_rows) in [("LIMIT 5", 5, 5), ("LIMIT 3 OFFSET 2", 5, 3)]
     {
         let sql = format!("{base_sql} {clause}");
         let plan = limit_dist.sql(&sql).await?.create_physical_plan().await?;
         let ascii = display_plan_ascii(plan.as_ref(), false);
         assert!(
-            ascii.contains("MatchRecognizePatternExec:")
-                && ascii.contains(&format!(", fetch={fetch}")),
-            "expected fetch={fetch}:\n{ascii}"
+            ascii.contains("NetworkShuffleExec") || ascii.contains("NetworkCoalesceExec"),
+            "expected distributed multi-stage plan:\n{ascii}"
+        );
+        let fetch_needle = format!(", fetch={fetch}");
+        assert!(
+            ascii.lines().any(|line| {
+                line.contains("MatchRecognizePatternExec:")
+                    && line.contains(&fetch_needle)
+            }),
+            "expected MatchRecognizePatternExec with fetch={fetch}:\n{ascii}"
         );
         let rows = triples(&collect(plan, limit_dist.task_ctx()).await?);
         assert_eq!(rows.len(), expected_rows);
+        let unique: HashSet<_> = rows.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            expected_rows,
+            "duplicate rows in {clause}: {rows:?}"
+        );
         assert!(
             rows.iter().all(|r| valid_rows.contains(r)),
             "unexpected {rows:?}"
