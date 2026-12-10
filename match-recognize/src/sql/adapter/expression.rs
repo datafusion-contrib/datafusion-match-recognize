@@ -779,77 +779,54 @@ impl SqlAdapter<'_> {
             return self.adapt_define_window(clause, func);
         }
 
-        if is_unqualified && matches!(normalized.as_str(), "first" | "last") {
+        if is_unqualified
+            && matches!(normalized.as_str(), "first" | "last" | "prev" | "next")
+        {
             ensure_mr_function_syntax(&func, &normalized)?;
             let args = mr_positional_expr_args(&func, &normalized)?;
-            if args.is_empty() || args.len() > 2 {
+            let (max_args, expected) = match normalized.as_str() {
+                "first" | "last" => (2, "one or two"),
+                _ => (3, "one to three"),
+            };
+            if args.is_empty() || args.len() > max_args {
                 return plan_err!(
-                    "{} in MATCH_RECOGNIZE expects one or two arguments",
+                    "{} in MATCH_RECOGNIZE expects {expected} arguments",
                     normalized.to_ascii_uppercase()
                 );
             }
-            let value = self.adapt_expr(clause, args[0].clone())?;
+            let mut args = args.into_iter();
+            let expr = Box::new(
+                self.adapt_expr(clause, args.next().expect("non-empty navigation args"))?
+                    .expr,
+            );
             let offset = args
-                .get(1)
-                .map(|expr| {
-                    self.adapt_literal_or_expr(clause, expr.clone())
-                        .map(|e| Box::new(e.expr))
-                })
-                .transpose()?;
-            return Ok(AdaptedSqlExpr {
-                expr: ParsedMatchExpr::Navigation(if normalized == "first" {
-                    MatchNavigation::First {
-                        expr: Box::new(value.expr),
-                        offset,
-                    }
-                } else {
-                    MatchNavigation::Last {
-                        expr: Box::new(value.expr),
-                        offset,
-                    }
-                }),
-                structured: true,
-            });
-        }
-
-        if is_unqualified && matches!(normalized.as_str(), "prev" | "next") {
-            ensure_mr_function_syntax(&func, &normalized)?;
-            let args = mr_positional_expr_args(&func, &normalized)?;
-            if args.is_empty() || args.len() > 3 {
-                return plan_err!(
-                    "{} in MATCH_RECOGNIZE expects one to three arguments",
-                    normalized.to_ascii_uppercase()
-                );
-            }
-            let value = self.adapt_expr(clause, args[0].clone())?;
-            let offset = args
-                .get(1)
-                .map(|expr| {
-                    self.adapt_literal_or_expr(clause, expr.clone())
+                .next()
+                .map(|arg| {
+                    self.adapt_literal_or_expr(clause, arg)
                         .map(|e| Box::new(e.expr))
                 })
                 .transpose()?;
             let default = args
-                .get(2)
-                .map(|expr| {
-                    self.adapt_expr(clause, expr.clone())
-                        .map(|e| Box::new(e.expr))
-                })
+                .next()
+                .map(|arg| self.adapt_expr(clause, arg).map(|e| Box::new(e.expr)))
                 .transpose()?;
+            let navigation = match normalized.as_str() {
+                "first" => MatchNavigation::First { expr, offset },
+                "last" => MatchNavigation::Last { expr, offset },
+                "prev" => MatchNavigation::Prev {
+                    expr,
+                    offset,
+                    default,
+                },
+                "next" => MatchNavigation::Next {
+                    expr,
+                    offset,
+                    default,
+                },
+                _ => unreachable!("checked navigation function name"),
+            };
             return Ok(AdaptedSqlExpr {
-                expr: ParsedMatchExpr::Navigation(if normalized == "prev" {
-                    MatchNavigation::Prev {
-                        expr: Box::new(value.expr),
-                        offset,
-                        default,
-                    }
-                } else {
-                    MatchNavigation::Next {
-                        expr: Box::new(value.expr),
-                        offset,
-                        default,
-                    }
-                }),
+                expr: ParsedMatchExpr::Navigation(navigation),
                 structured: true,
             });
         }
@@ -908,7 +885,7 @@ impl SqlAdapter<'_> {
                 let arg = match arg {
                     FunctionArg::Named { arg, .. } | FunctionArg::Unnamed(arg) => arg,
                     FunctionArg::ExprNamed { name, arg, .. } => {
-                        if self.contains_match_expr(clause, name) {
+                        if self.validate_ordinary_sql(clause, name)? {
                             return Err(unsupported());
                         }
                         arg
@@ -921,10 +898,10 @@ impl SqlAdapter<'_> {
                     return Err(unsupported());
                 }
             }
+            self.validate_scalar_function_modifiers(clause, &func, &normalized)?;
             return Ok(AdaptedSqlExpr::input(SQLExpr::Function(func)));
         }
 
-        let original = SQLExpr::Function(func.clone());
         let args = positional_expr_args(&func)?;
         let mut structured = false;
         let args = args
@@ -953,7 +930,8 @@ impl SqlAdapter<'_> {
                 structured: true,
             })
         } else {
-            Ok(AdaptedSqlExpr::input(original))
+            self.validate_scalar_function_modifiers(clause, &func, &normalized)?;
+            Ok(AdaptedSqlExpr::input(SQLExpr::Function(func)))
         }
     }
 
@@ -1197,76 +1175,84 @@ impl SqlAdapter<'_> {
     }
 
     fn validate_define_window(&self, clause: SqlClause, func: &Function) -> Result<()> {
-        fn subquery_err(clause: SqlClause) -> datafusion::common::DataFusionError {
-            datafusion::common::DataFusionError::Plan(format!(
-                "MATCH_RECOGNIZE {} expression cannot contain subqueries",
-                clause_name(clause)
-            ))
-        }
-
-        fn unsupported_err(
-            clause: SqlClause,
-            window_name: &str,
-        ) -> datafusion::common::DataFusionError {
-            datafusion::common::DataFusionError::Plan(format!(
+        let has_pattern_wildcard =
+            matches!(clause, SqlClause::Define | SqlClause::Measures)
+                && (self.function_args_have_pattern_wildcard(&func.args)
+                    || self.function_args_have_pattern_wildcard(&func.parameters));
+        if has_pattern_wildcard || self.validate_ordinary_sql(clause, func)? {
+            return plan_err!(
                 "MATCH_RECOGNIZE {} does not support window function '{}' with pattern variables or MATCH_RECOGNIZE functions",
                 clause_name(clause),
-                window_name
-            ))
+                function_name(func)
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_scalar_function_modifiers(
+        &self,
+        clause: SqlClause,
+        func: &Function,
+        normalized: &str,
+    ) -> Result<()> {
+        // DataFusion drops FILTER, WITHIN GROUP, and parameters on scalar UDFs,
+        // so validate their child expressions before passing the call through.
+        let has_matcher = (matches!(clause, SqlClause::Define | SqlClause::Measures)
+            && self.function_args_have_pattern_wildcard(&func.parameters))
+            || self.validate_ordinary_sql(clause, &func.parameters)?
+            || self.validate_ordinary_sql(clause, &func.within_group)?
+            || self.validate_ordinary_sql(clause, &func.filter)?;
+        if has_matcher {
+            ensure_mr_function_syntax(func, normalized)?;
+        }
+        Ok(())
+    }
+
+    fn validate_ordinary_sql<T: Visit>(
+        &self,
+        clause: SqlClause,
+        node: &T,
+    ) -> Result<bool> {
+        enum Found {
+            Error(datafusion::common::DataFusionError),
+            Matcher,
         }
 
-        struct DefineWindowValidator<'a, 'b> {
+        struct OrdinarySqlValidator<'a, 'b> {
             adapter: &'a SqlAdapter<'b>,
             clause: SqlClause,
-            window_name: &'a str,
-            error: Option<datafusion::common::DataFusionError>,
         }
 
-        impl Visitor for DefineWindowValidator<'_, '_> {
-            type Break = ();
+        impl Visitor for OrdinarySqlValidator<'_, '_> {
+            type Break = Found;
 
             fn pre_visit_query(&mut self, _query: &Query) -> ControlFlow<Self::Break> {
-                self.error = Some(subquery_err(self.clause));
-                ControlFlow::Break(())
+                ControlFlow::Break(Found::Error(subquery_err(self.clause)))
             }
 
             fn pre_visit_expr(&mut self, expr: &SQLExpr) -> ControlFlow<Self::Break> {
                 if let Err(err) = reject_reserved_sql_expr(clause_name(self.clause), expr)
                 {
-                    self.error = Some(err);
-                    return ControlFlow::Break(());
+                    return ControlFlow::Break(Found::Error(err));
                 }
                 if is_subquery_expr(expr) {
-                    self.error = Some(subquery_err(self.clause));
-                    return ControlFlow::Break(());
+                    return ControlFlow::Break(Found::Error(subquery_err(self.clause)));
                 }
                 if self.adapter.is_match_expr_node(self.clause, expr) {
-                    self.error = Some(unsupported_err(self.clause, self.window_name));
-                    return ControlFlow::Break(());
+                    return ControlFlow::Break(Found::Matcher);
                 }
                 ControlFlow::Continue(())
             }
         }
 
-        let window_name = function_name(func);
-        if matches!(clause, SqlClause::Define | SqlClause::Measures)
-            && (self.function_args_have_pattern_wildcard(&func.args)
-                || self.function_args_have_pattern_wildcard(&func.parameters))
-        {
-            return Err(unsupported_err(clause, &window_name));
-        }
-
-        let mut validator = DefineWindowValidator {
+        match node.visit(&mut OrdinarySqlValidator {
             adapter: self,
             clause,
-            window_name: &window_name,
-            error: None,
-        };
-        let _ = func.visit(&mut validator);
-        if let Some(err) = validator.error {
-            return Err(err);
+        }) {
+            ControlFlow::Continue(()) => Ok(false),
+            ControlFlow::Break(Found::Matcher) => Ok(true),
+            ControlFlow::Break(Found::Error(err)) => Err(err),
         }
-        Ok(())
     }
 
     pub(super) fn inject_define_window(
@@ -1330,6 +1316,13 @@ impl SqlAdapter<'_> {
             .find(|symbol| symbol.eq_ignore_ascii_case(name))
             .map(String::as_str)
     }
+}
+
+fn subquery_err(clause: SqlClause) -> datafusion::common::DataFusionError {
+    datafusion::common::DataFusionError::Plan(format!(
+        "MATCH_RECOGNIZE {} expression cannot contain subqueries",
+        clause_name(clause)
+    ))
 }
 
 fn is_subquery_expr(expr: &SQLExpr) -> bool {

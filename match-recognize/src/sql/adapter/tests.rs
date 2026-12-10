@@ -1027,6 +1027,62 @@ fn scalar_function_modifiers_require_ordinary_arguments() {
 }
 
 #[test]
+fn scalar_function_modifiers_validate_child_expressions() {
+    use datafusion::common::DataFusionError;
+
+    for (sql, expected) in [
+        (
+            "abs(value) FILTER (WHERE A.value > 0)",
+            "function 'abs' does not support FILTER",
+        ),
+        (
+            "abs(value) FILTER (WHERE PREV(value) > 0)",
+            "function 'abs' does not support FILTER",
+        ),
+        (
+            "abs(value) FILTER (WHERE (SELECT 1) = 1)",
+            "cannot contain subqueries",
+        ),
+        (
+            "abs(value) FILTER (WHERE __mr_x > 0)",
+            "reserved internal column '__mr_x'",
+        ),
+        (
+            "abs(value) WITHIN GROUP (ORDER BY A.ts)",
+            "function 'abs' does not support WITHIN GROUP",
+        ),
+        (
+            "abs(A.value)(value)",
+            "function 'abs' does not support function parameters",
+        ),
+        (
+            "abs(A.*)(value)",
+            "function 'abs' does not support function parameters",
+        ),
+        (
+            "my_udf(x => value) FILTER (WHERE A.value > 0)",
+            "function 'my_udf' does not support FILTER",
+        ),
+    ] {
+        let error = adapt_test_expr(parse_expr(sql)).unwrap_err();
+        assert!(
+            matches!(&error, DataFusionError::Plan(reason) if reason.contains(expected)),
+            "{sql}: {error}"
+        );
+    }
+
+    for sql in [
+        "abs(value) FILTER (WHERE enabled)",
+        "my_udf(x => value) FILTER (WHERE enabled)",
+    ] {
+        let ordinary = parse_expr(sql);
+        let adapted = adapt_test_expr(ordinary.clone()).unwrap();
+        assert!(!adapted.structured, "{sql}");
+        assert_eq!(adapted.expr, parsed_input(ordinary), "{sql}");
+    }
+}
+
+#[test]
 fn structured_function_calls_preserve_registry_identity() {
     for (sql, expected) in [
         ("ABS(A.value)", "abs"),
