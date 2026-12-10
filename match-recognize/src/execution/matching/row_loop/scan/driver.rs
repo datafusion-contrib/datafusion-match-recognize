@@ -183,7 +183,6 @@ where
             self.session.source.provider,
             cur_row,
             physical_rows,
-            self.session.range.has_virtual_row,
             symbols,
             &mut |units| governor.record_completed(units, || matcher.is_aborted()),
         )
@@ -229,11 +228,10 @@ where
                     .define_cache_state
                     .define_cache_gen;
                 transitions.validate_define_cache_generation(cached_generation)?;
-                let symbols = transitions.symbols();
                 (
                     false,
-                    symbols.define_cache_generation(),
-                    symbols.matched_bitmap(),
+                    transitions.define_cache_generation(),
+                    transitions.matched_bitmap(),
                 )
             }
         };
@@ -476,8 +474,8 @@ mod tests {
             .resume
             .transition()
             .expect("the full transition payload should be restored");
-        assert_eq!(transition.symbols().define_cache_generation(), 29);
-        assert_eq!(transition.symbols().matched_bitmap(), 0xa5a5);
+        assert_eq!(transition.define_cache_generation(), 29);
+        assert_eq!(transition.matched_bitmap(), 0xa5a5);
         assert_eq!(transition.active_generation().get(), 31);
         assert_eq!(transition.loops().active_idx, 7);
         outcome

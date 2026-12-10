@@ -20,10 +20,8 @@ use crate::core::SymbolId;
 use crate::core::vm::{NavigationUpdate, NavigationValueDomain};
 use crate::execution::common::progress::CoarseWorkCounter;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_vm_navigation_stores<Report>(
     agg_engine: &mut AggregateEngine<'_, '_>,
-    matcher: &PatternMatcher,
     memory: &datafusion::execution::memory_pool::MemoryReservation,
     next_state: &mut ActiveThread,
     sym_id: SymbolId,
@@ -34,23 +32,21 @@ pub(super) fn execute_vm_navigation_stores<Report>(
 where
     Report: FnMut(usize) -> Result<()>,
 {
+    let matcher = agg_engine.matcher;
+    let layout = matcher.program.vm_program().packed_navigation_layout();
     execute_vm_navigation_stores_into(
         agg_engine,
-        matcher,
         sym_id,
         |writer, words, is_null| {
             if writer.kind == crate::core::vm::NavigationKind::First
                 && next_state
-                    .nav(matcher.program.vm_program().packed_navigation_layout())
+                    .nav(layout)
                     .is_first_set(usize::from(writer.storage_idx))
             {
                 return Ok(());
             }
             next_state
-                .nav_mut(
-                    matcher.program.vm_program().packed_navigation_layout(),
-                    memory,
-                )?
+                .nav_mut(layout, memory)?
                 .apply_update(writer, words, is_null)?;
             Ok(())
         },
@@ -60,12 +56,10 @@ where
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(in crate::execution::matching::row_loop) fn execute_vm_navigation_stores_into<
     Report,
 >(
     agg_engine: &mut AggregateEngine<'_, '_>,
-    matcher: &PatternMatcher,
     sym_id: SymbolId,
     mut store: impl FnMut(NavigationUpdate, [u64; 2], bool) -> Result<()>,
     ops: &[NavigationUpdate],
@@ -79,6 +73,7 @@ where
         return Ok(());
     }
 
+    let matcher = agg_engine.matcher;
     for &writer in ops {
         let (words, is_null) = if writer.domain == NavigationValueDomain::Classifier {
             ([sym_id.index() as u64, 0], false)

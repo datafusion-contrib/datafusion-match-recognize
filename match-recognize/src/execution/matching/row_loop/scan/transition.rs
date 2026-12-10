@@ -136,6 +136,24 @@ pub(crate) fn state_has_enabled_symbol(
 }
 
 impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, AP> {
+    fn expected_epsilon_source(
+        ctx: &TransitionContext<'_, '_>,
+        anchor_policy: &AP,
+    ) -> EpsilonSource {
+        if let Some(environment) = anchor_policy.anchor_environment() {
+            EpsilonSource::Anchored(environment)
+        } else if ctx.matcher.program.match_aware_symbols().is_empty()
+            && !ctx.matched_symbols.is_empty()
+            && ctx.program.has_possessive_controls()
+        {
+            EpsilonSource::Scratch {
+                generation: ctx.scratch.traversal.tmp_generation,
+            }
+        } else {
+            EpsilonSource::Precomputed
+        }
+    }
+
     fn new(
         ctx: &'ctx mut TransitionContext<'a, 'state>,
         active_states: &'ctx mut [ActiveThread],
@@ -153,24 +171,17 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                 active_states.len()
             );
         }
-        match loops.epsilon_source() {
-            EpsilonSource::Anchored(bound)
-                if Some(bound) != anchor_policy.anchor_environment() =>
-            {
-                return datafusion::common::internal_err!(
-                    "MATCH_RECOGNIZE anchored epsilon environment changed across resume"
-                );
-            }
-            EpsilonSource::Precomputed
-                if anchor_policy.anchor_environment().is_some() =>
-            {
-                return datafusion::common::internal_err!(
-                    "MATCH_RECOGNIZE anchored transition resumed with an unconditional epsilon source"
-                );
-            }
-            _ => loops.validate_epsilon_scratch_generation(
+        let source = loops.epsilon_source();
+        if source != EpsilonSource::Unbound {
+            loops.validate_epsilon_scratch_generation(
                 ctx.scratch.traversal.tmp_generation,
-            )?,
+            )?;
+            let expected = Self::expected_epsilon_source(ctx, anchor_policy);
+            if source != expected {
+                return datafusion::common::internal_err!(
+                    "MATCH_RECOGNIZE transition resumed with epsilon source {source:?}, expected {expected:?}"
+                );
+            }
         }
         Ok(Self {
             ctx,
@@ -259,105 +270,39 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         &mut self,
         active_state_id: AutomatonStateId,
     ) -> Result<usize> {
-        let len = if let Some(environment) = self.anchor_policy.anchor_environment() {
-            match self.ctx.scratch.loops.epsilon_source() {
-                EpsilonSource::Unbound => self
-                    .ctx
-                    .scratch
-                    .loops
-                    .mark_epsilon_ready(EpsilonSource::Anchored(environment)),
-                EpsilonSource::Anchored(bound) if bound == environment => {}
-                EpsilonSource::Anchored(_) => {
-                    return datafusion::common::internal_err!(
-                        "MATCH_RECOGNIZE anchored epsilon environment changed across resume"
-                    );
-                }
-                EpsilonSource::Precomputed | EpsilonSource::Scratch { .. } => {
-                    return datafusion::common::internal_err!(
-                        "MATCH_RECOGNIZE anchored transition resumed with the wrong epsilon source"
-                    );
-                }
-            }
-            self.ctx
-                .program
-                .automaton()
-                .anchor_dispatch_closure(environment, active_state_id)
-                .len()
-        } else {
-            let needs_possessive_closure =
-                self.ctx.matcher.program.match_aware_symbols().is_empty()
-                    && !self.ctx.matched_symbols.is_empty()
-                    && self.ctx.program.has_possessive_controls();
-            if needs_possessive_closure {
-                match self.ctx.scratch.loops.epsilon_source() {
-                    EpsilonSource::Scratch { .. } => {
-                        self.ctx.scratch.loops.validate_epsilon_scratch_generation(
-                            self.ctx.scratch.traversal.tmp_generation,
-                        )?;
-                    }
-                    EpsilonSource::Precomputed => {
-                        return datafusion::common::internal_err!(
-                            "MATCH_RECOGNIZE possessive transition cannot resume a precomputed epsilon source"
-                        );
-                    }
-                    EpsilonSource::Anchored(_) => {
-                        return datafusion::common::internal_err!(
-                            "MATCH_RECOGNIZE possessive transition cannot resume an anchored epsilon source"
-                        );
-                    }
-                    EpsilonSource::Unbound => {
-                        let matcher = self.ctx.matcher;
-                        let governor = &mut *self.ctx.scratch.governor;
-                        let automaton = self.ctx.program.automaton();
-                        let traversal = &mut *self.ctx.scratch.traversal;
-                        traversal.compute(
-                            automaton,
-                            active_state_id,
-                            self.ctx.matched_bitmap,
-                            self.ctx.matched_symbols,
-                            &mut |units| {
-                                governor.record_completed(units, || matcher.is_aborted())
-                            },
-                        )?;
-                        self.ctx.scratch.loops.mark_epsilon_ready(
-                            EpsilonSource::Scratch {
-                                generation: traversal.tmp_generation,
-                            },
-                        );
+        if self.ctx.scratch.loops.epsilon_source() == EpsilonSource::Unbound {
+            let source = match Self::expected_epsilon_source(self.ctx, self.anchor_policy)
+            {
+                EpsilonSource::Scratch { .. } => {
+                    let matcher = self.ctx.matcher;
+                    let governor = &mut *self.ctx.scratch.governor;
+                    let automaton = self.ctx.program.automaton();
+                    let traversal = &mut *self.ctx.scratch.traversal;
+                    traversal.compute(
+                        automaton,
+                        active_state_id,
+                        self.ctx.matched_bitmap,
+                        self.ctx.matched_symbols,
+                        &mut |units| {
+                            governor.record_completed(units, || matcher.is_aborted())
+                        },
+                    )?;
+                    EpsilonSource::Scratch {
+                        generation: traversal.tmp_generation,
                     }
                 }
-                self.ctx.scratch.traversal.tmp.len()
-            } else {
-                match self.ctx.scratch.loops.epsilon_source() {
-                    EpsilonSource::Unbound => self
-                        .ctx
-                        .scratch
-                        .loops
-                        .mark_epsilon_ready(EpsilonSource::Precomputed),
-                    EpsilonSource::Precomputed => {}
-                    EpsilonSource::Anchored(_) | EpsilonSource::Scratch { .. } => {
-                        return datafusion::common::internal_err!(
-                            "MATCH_RECOGNIZE ordinary transition cannot resume a scratch epsilon source"
-                        );
-                    }
-                }
-                self.ctx
-                    .program
-                    .automaton()
-                    .nfa()
-                    .state(active_state_id)
-                    .unconditional_dispatch()
-                    .len()
-            }
-        };
-        Ok(len)
+                source => source,
+            };
+            self.ctx.scratch.loops.mark_epsilon_ready(source);
+        }
+        Ok(self.epsilon_dispatch_slice(active_state_id)?.len())
     }
 
     #[inline]
-    fn current_epsilon_state_id(
+    fn epsilon_dispatch_slice(
         &self,
         active_state_id: AutomatonStateId,
-    ) -> Result<AutomatonStateId> {
+    ) -> Result<&[AutomatonStateId]> {
         match self.ctx.scratch.loops.epsilon_source() {
             EpsilonSource::Precomputed => Ok(self
                 .ctx
@@ -365,16 +310,13 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                 .automaton()
                 .nfa()
                 .state(active_state_id)
-                .unconditional_dispatch()[self.ctx.scratch.loops.eps_idx]),
+                .unconditional_dispatch()),
             EpsilonSource::Anchored(environment) => Ok(self
                 .ctx
                 .program
                 .automaton()
-                .anchor_dispatch_closure(environment, active_state_id)
-                [self.ctx.scratch.loops.eps_idx]),
-            EpsilonSource::Scratch { .. } => {
-                Ok(self.ctx.scratch.traversal.tmp[self.ctx.scratch.loops.eps_idx])
-            }
+                .anchor_dispatch_closure(environment, active_state_id)),
+            EpsilonSource::Scratch { .. } => Ok(&self.ctx.scratch.traversal.tmp),
             EpsilonSource::Unbound => datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE transition has no epsilon source"
             ),
@@ -620,7 +562,8 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                 if self.ctx.scratch.loops.eps_idx == dispatch_len {
                     break;
                 }
-                let dispatch = self.current_epsilon_state_id(source)?;
+                let dispatch =
+                    self.epsilon_dispatch_slice(source)?[self.ctx.scratch.loops.eps_idx];
                 let primary =
                     self.has_enabled_symbol(dispatch, matched_bitmap, matched_symbols)?;
                 let extra = !match_aware_symbols.is_empty()
@@ -867,7 +810,6 @@ impl<'a, 'state> TransitionContext<'a, 'state> {
             let governor = &mut *ctx.scratch.governor;
             vm_executor::execute_transition_vm_ops(
                 &mut ctx.agg_engine,
-                matcher,
                 ctx.scratch.arena.memory,
                 candidate,
                 user_program,

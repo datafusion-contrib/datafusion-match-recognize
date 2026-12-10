@@ -158,7 +158,6 @@ fn evaluate_static_case(
             &provider,
             0,
             1,
-            false,
             &mut evaluation,
             &mut |_| Ok(()),
         )
@@ -229,7 +228,6 @@ fn row_symbol_prechecks_poll_cancellation_before_scratch_write() {
             &provider,
             0,
             1,
-            false,
             &mut evaluation,
             &mut |units| governor.record_completed(units, || true),
         )
@@ -326,7 +324,6 @@ fn null_static_extraction_keeps_residual_evaluation() {
             &provider,
             0,
             1,
-            false,
             &mut evaluation,
             &mut |_| Ok(()),
         )

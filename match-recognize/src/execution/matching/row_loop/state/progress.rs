@@ -119,34 +119,22 @@ pub(crate) struct TransitionLoopState {
     pub(crate) active_cursor: Option<ActiveResumeIdentity>,
 }
 
-/// Stable row-local values published after symbol evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SymbolsReadyFrame {
+/// Exact transition traversal state retained across cooperative returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransitionFrame {
     define_cache_generation: u32,
     matched_bitmap: u64,
+    active_generation: ActiveContainerGeneration,
+    loops: TransitionLoopState,
 }
 
-impl SymbolsReadyFrame {
+impl TransitionFrame {
     pub(crate) const fn define_cache_generation(&self) -> u32 {
         self.define_cache_generation
     }
 
     pub(crate) const fn matched_bitmap(&self) -> u64 {
         self.matched_bitmap
-    }
-}
-
-/// Exact transition traversal state retained across cooperative returns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TransitionFrame {
-    symbols: SymbolsReadyFrame,
-    active_generation: ActiveContainerGeneration,
-    loops: TransitionLoopState,
-}
-
-impl TransitionFrame {
-    pub(crate) const fn symbols(&self) -> SymbolsReadyFrame {
-        self.symbols
     }
 
     #[cfg(test)]
@@ -167,11 +155,6 @@ impl TransitionFrame {
         &self,
         current: ActiveContainerGeneration,
     ) -> Result<()> {
-        if self.active_generation.get() == 0 {
-            return datafusion::common::internal_err!(
-                "MATCH_RECOGNIZE transition frame has an unbound active generation"
-            );
-        }
         if self.active_generation != current {
             return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE transition frame generation {:?} does not match active container {:?}",
@@ -183,10 +166,10 @@ impl TransitionFrame {
     }
 
     pub(crate) fn validate_define_cache_generation(&self, current: u32) -> Result<()> {
-        if self.symbols.define_cache_generation != current {
+        if self.define_cache_generation != current {
             return datafusion::common::internal_err!(
                 "MATCH_RECOGNIZE transition frame cache generation {} does not match prepared cache generation {current}",
-                self.symbols.define_cache_generation
+                self.define_cache_generation
             );
         }
         Ok(())
@@ -266,10 +249,8 @@ impl ResumeFrame {
             );
         }
         *self = Self::Transitions(TransitionFrame {
-            symbols: SymbolsReadyFrame {
-                define_cache_generation,
-                matched_bitmap,
-            },
+            define_cache_generation,
+            matched_bitmap,
             active_generation,
             loops: TransitionLoopState::default(),
         });

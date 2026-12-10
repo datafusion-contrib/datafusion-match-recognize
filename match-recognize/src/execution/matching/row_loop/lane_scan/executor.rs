@@ -712,7 +712,6 @@ impl MatchAwareLaneEffects<'_, '_, '_, '_> {
                 let mut target = layout.view_mut(lane.scratch_navigation_mut())?;
                 vm_executor::execute_vm_navigation_stores_into(
                     engine,
-                    matcher,
                     edge.symbol_id,
                     |writer, words, is_null| target.apply_update(writer, words, is_null),
                     navigation.ops(),
