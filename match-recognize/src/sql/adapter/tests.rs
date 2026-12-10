@@ -1063,6 +1063,26 @@ fn scalar_function_modifiers_validate_child_expressions() {
             "my_udf(x => value) FILTER (WHERE A.value > 0)",
             "function 'my_udf' does not support FILTER",
         ),
+        (
+            "TRY_CAST(abs(value) FILTER (WHERE (SELECT 1) = 1) AS INT)",
+            "cannot contain subqueries",
+        ),
+        (
+            "TRY_CAST(abs(value) FILTER (WHERE __mr_x > 0) AS INT)",
+            "reserved internal column '__mr_x'",
+        ),
+        (
+            "TRY_CAST(abs((SELECT 1))(value) AS INT)",
+            "cannot contain subqueries",
+        ),
+        (
+            "value LIKE '%' ESCAPE (SELECT '\\')",
+            "cannot contain subqueries",
+        ),
+        (
+            "value LIKE '%' ESCAPE __mr_x",
+            "reserved internal column '__mr_x'",
+        ),
     ] {
         let error = adapt_test_expr(parse_expr(sql)).unwrap_err();
         assert!(
@@ -1071,9 +1091,48 @@ fn scalar_function_modifiers_validate_child_expressions() {
         );
     }
 
+    let context = AdapterTestContext(ConfigOptions::default());
+    let adapter = SqlAdapter {
+        context: &context,
+        pattern_symbols: BTreeSet::from(["A".to_string()]),
+        partition_by: &[],
+        order_by: &[],
+    };
+    for clause in [
+        SqlClause::Measures,
+        SqlClause::PartitionBy,
+        SqlClause::OrderBy,
+    ] {
+        for (sql, expected) in [
+            (
+                "abs(value) FILTER (WHERE ROW_NUMBER() OVER () > 0)",
+                "function 'abs' does not support FILTER",
+            ),
+            (
+                "abs(value) FILTER (WHERE LAG(value) > 0)",
+                "function 'abs' does not support FILTER",
+            ),
+            (
+                "abs(value) WITHIN GROUP (ORDER BY SUM(value) OVER ())",
+                "function 'abs' does not support WITHIN GROUP",
+            ),
+            (
+                "TRY_CAST(ROW_NUMBER() OVER (PARTITION BY part ORDER BY ts) AS INT)",
+                "does not support TRY_CAST",
+            ),
+        ] {
+            let error = adapter.adapt_expr(clause, parse_expr(sql)).unwrap_err();
+            assert!(
+                matches!(&error, DataFusionError::Plan(reason) if reason.contains(expected)),
+                "{clause:?} {sql}: {error}"
+            );
+        }
+    }
+
     for sql in [
         "abs(value) FILTER (WHERE enabled)",
         "my_udf(x => value) FILTER (WHERE enabled)",
+        "TRY_CAST(abs(value) FILTER (WHERE enabled) AS INT)",
     ] {
         let ordinary = parse_expr(sql);
         let adapted = adapt_test_expr(ordinary.clone()).unwrap();

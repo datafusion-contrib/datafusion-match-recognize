@@ -19,7 +19,7 @@ use std::ops::ControlFlow;
 
 use datafusion::common::not_impl_err;
 use datafusion::sql::planner::NullOrdering;
-use datafusion::sql::sqlparser::ast::{Query, Visit, Visitor, visit_expressions};
+use datafusion::sql::sqlparser::ast::{Query, Visit, Visitor};
 
 use super::syntax::*;
 use super::*;
@@ -350,7 +350,7 @@ impl SqlAdapter<'_> {
                 Ok(adapted)
             }
             expr => {
-                if self.contains_match_expr(clause, &expr) {
+                if self.validate_ordinary_sql(clause, &expr)? {
                     return plan_err!(
                         "MATCH_RECOGNIZE {} does not support {} with pattern variables or MATCH_RECOGNIZE functions",
                         clause_name(clause),
@@ -381,9 +381,7 @@ impl SqlAdapter<'_> {
         }
         let pattern = self.adapt_expr(clause, pattern)?;
         let expr = self.adapt_expr(clause, expr)?;
-        let structured_escape = escape_char
-            .as_ref()
-            .is_some_and(|escape| self.contains_match_expr(clause, escape));
+        let structured_escape = self.validate_ordinary_sql(clause, &escape_char)?;
         if !expr.structured && !pattern.structured && !structured_escape {
             return Ok(AdaptedSqlExpr::input(original));
         }
@@ -411,19 +409,6 @@ impl SqlAdapter<'_> {
             },
             structured: true,
         })
-    }
-
-    // Unsupported wrappers can go through DataFusion when their children
-    // need no MATCH_RECOGNIZE-specific adaptation.
-    fn contains_match_expr(&self, clause: SqlClause, expr: &SQLExpr) -> bool {
-        visit_expressions(expr, |expr| {
-            if self.is_match_expr_node(clause, expr) {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        })
-        .is_break()
     }
 
     fn is_match_expr_node(&self, clause: SqlClause, expr: &SQLExpr) -> bool {
@@ -460,14 +445,14 @@ impl SqlAdapter<'_> {
                     || match &func.over {
                         None => {
                             is_aggregate_function(self.context, &name)
-                                || (is_define && is_window_function(self.context, &name))
+                                || is_window_function(self.context, &name)
                         }
-                        Some(WindowType::NamedWindow(_)) => is_define,
+                        Some(WindowType::NamedWindow(_)) => true,
                         Some(WindowType::WindowSpec(spec)) => {
-                            is_define
-                                && (spec.window_name.is_some()
-                                    || self.define_window_defaults(spec)
-                                        != (false, false, false))
+                            !is_define
+                                || spec.window_name.is_some()
+                                || self.define_window_defaults(spec)
+                                    != (false, false, false)
                         }
                     }
             }
