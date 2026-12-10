@@ -38,14 +38,11 @@ use datafusion::common::{Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
-#[cfg(test)]
-use fixed_keys::extract_single;
 use fixed_keys::{
     FixedColSpec, MAX_FIXED_MULTI_COLS, MultiPackMode, PreparedFixedCol,
-    SingleColumnKind, build_packed_nullable_spec, build_packed_u64_spec, cap_bytes,
-    checked_scratch_bytes, extract_packed, extract_packed_u64,
-    extract_packed_u128_non_null, i128_to_sortable_u128, order_column,
-    prepared_null_mask, select_multi_pack_mode, sort_scratch, sort_single_scratch,
+    SingleColumnKind, build_packed_nullable_spec, cap_bytes, checked_scratch_bytes,
+    extract_packed_u128_non_null, extract_single, i128_to_sortable_u128, order_column,
+    packed_key, packed_key_u64, prepared_null_mask, select_multi_pack_mode, sort_scratch,
     try_sort_scratch,
 };
 use row_format::{sort_bytes, sort_with_row_converter};
@@ -666,15 +663,23 @@ impl PartitionSorter {
         let col = &self.prepared_cols[0];
         let null_rank = u8::from(!options.nulls_first);
         Ok(if !(any_order_nulls && col.has_nulls) {
-            sort_single_scratch(rows, self.scratch.u64_mut(), |r| col.single_key(r, flip))
+            sort_scratch(
+                rows,
+                self.scratch.u64_mut(),
+                extract_single(|r| col.single_key(r, flip)),
+            )
         } else if width < 64 {
-            sort_single_scratch(rows, self.scratch.u64_mut(), |r| {
-                col.packed_nullable_key(r, flip, null_rank, width)
-            })
+            sort_scratch(
+                rows,
+                self.scratch.u64_mut(),
+                extract_single(|r| col.packed_nullable_key(r, flip, null_rank, width)),
+            )
         } else {
-            sort_single_scratch(rows, self.scratch.u128_mut(), |r| {
-                col.nullable_key(r, flip, null_rank)
-            })
+            sort_scratch(
+                rows,
+                self.scratch.u128_mut(),
+                extract_single(|r| col.nullable_key(r, flip, null_rank)),
+            )
         })
     }
 
@@ -687,63 +692,72 @@ impl PartitionSorter {
             unreachable!()
         };
         let n_cols = cols.len();
-        let null_mask = prepared_null_mask(&self.prepared_cols, any_order_nulls);
+        let prepared = &self.prepared_cols;
+        let null_mask = prepared_null_mask(prepared, any_order_nulls);
         let mode = select_multi_pack_mode(cols, null_mask);
 
         macro_rules! sort_packed {
-            ($scratch:ident) => {{
+            ($scratch:ident, $w:literal) => {{
                 let enc = build_packed_nullable_spec(cols, null_mask);
-                let prepared = &self.prepared_cols;
-                Ok(sort_scratch(rows, self.scratch.$scratch(), |chunk, out| {
-                    extract_packed(prepared, &enc[..n_cols], chunk, out);
-                }))
+                Ok(sort_scratch(
+                    rows,
+                    self.scratch.$scratch(),
+                    extract_single(|r| {
+                        packed_key::<$w, _>(
+                            prepared,
+                            &enc[..n_cols],
+                            (r.batch_idx as usize, r.row_idx as usize),
+                        )
+                    }),
+                ))
             }};
         }
 
         match mode {
             MultiPackMode::PackedU64 => {
-                let enc = build_packed_u64_spec(cols, null_mask);
-                let prepared = &self.prepared_cols;
-                Ok(sort_scratch(rows, self.scratch.u64_mut(), |chunk, out| {
-                    extract_packed_u64(prepared, &enc[..n_cols], chunk, out);
-                }))
+                let enc = build_packed_nullable_spec(cols, null_mask);
+                Ok(sort_scratch(
+                    rows,
+                    self.scratch.u64_mut(),
+                    extract_single(|r| {
+                        packed_key_u64(
+                            prepared,
+                            &enc[..n_cols],
+                            (r.batch_idx as usize, r.row_idx as usize),
+                        )
+                    }),
+                ))
             }
             MultiPackMode::PackedU128 if null_mask == 0 => {
-                let prepared = &self.prepared_cols;
                 Ok(sort_scratch(rows, self.scratch.u128_mut(), |chunk, out| {
                     extract_packed_u128_non_null(prepared, cols, chunk, out);
                 }))
             }
-            MultiPackMode::PackedU128 => sort_packed!(u128_mut),
-            MultiPackMode::PackedU192 => sort_packed!(u192_mut),
-            MultiPackMode::PackedU256 => sort_packed!(u256_mut),
-            MultiPackMode::PackedU320 => sort_packed!(u320_mut),
-            MultiPackMode::PackedU384 => sort_packed!(u384_mut),
-            MultiPackMode::PackedU448 => sort_packed!(u448_mut),
-            MultiPackMode::PackedU512 => sort_packed!(u512_mut),
-            MultiPackMode::FullNullable => {
-                let prepared = &self.prepared_cols;
-                Ok(sort_scratch(
-                    rows,
-                    self.scratch.full_nullable_mut(),
-                    |chunk, out| {
-                        out.extend(chunk.iter().map(|&r| {
-                            let pos = (r.batch_idx as usize, r.row_idx as usize);
-                            let mut key = [(0_u8, 0_u64); MAX_FIXED_MULTI_COLS];
-                            for ((slot, col), spec) in
-                                key.iter_mut().zip(prepared.iter()).zip(cols.iter())
-                            {
-                                *slot = if !col.has_nulls || col.is_valid(pos) {
-                                    (spec.valid_rank, col.sortable_key(pos, spec.flip))
-                                } else {
-                                    (spec.null_rank, 0)
-                                };
-                            }
-                            (key, r)
-                        }));
-                    },
-                ))
-            }
+            MultiPackMode::PackedU128 => sort_packed!(u128_mut, 2),
+            MultiPackMode::PackedU192 => sort_packed!(u192_mut, 3),
+            MultiPackMode::PackedU256 => sort_packed!(u256_mut, 4),
+            MultiPackMode::PackedU320 => sort_packed!(u320_mut, 5),
+            MultiPackMode::PackedU384 => sort_packed!(u384_mut, 6),
+            MultiPackMode::PackedU448 => sort_packed!(u448_mut, 7),
+            MultiPackMode::PackedU512 => sort_packed!(u512_mut, 8),
+            MultiPackMode::FullNullable => Ok(sort_scratch(
+                rows,
+                self.scratch.full_nullable_mut(),
+                extract_single(|r| {
+                    let pos = (r.batch_idx as usize, r.row_idx as usize);
+                    let mut key = [(0_u8, 0_u64); MAX_FIXED_MULTI_COLS];
+                    for ((slot, col), spec) in
+                        key.iter_mut().zip(prepared.iter()).zip(cols.iter())
+                    {
+                        *slot = if !col.has_nulls || col.is_valid(pos) {
+                            (spec.valid_rank, col.sortable_key(pos, spec.flip))
+                        } else {
+                            (spec.null_rank, 0)
+                        };
+                    }
+                    key
+                }),
+            )),
         }
     }
 

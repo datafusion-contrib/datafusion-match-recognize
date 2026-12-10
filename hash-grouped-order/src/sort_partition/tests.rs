@@ -25,17 +25,12 @@ use datafusion::physical_expr::expressions::Column;
 use std::sync::Arc;
 
 #[test]
-fn equal_keys_sort_by_row_ref_in_both_scratch_paths() {
+fn equal_keys_sort_by_row_ref_in_scratch_path() {
     let earlier = RowRef::new(0, 1);
     let later = RowRef::new(1, 0);
     let mut scratch = Vec::new();
     let mut rows = [later, earlier];
-    let outcome = sort_single_scratch(&mut rows, &mut scratch, |_| 0);
-    assert_eq!(outcome, SortOutcome::Sorted);
-    assert_eq!(rows, [earlier, later]);
-
-    rows = [later, earlier];
-    let outcome = sort_scratch(&mut rows, &mut scratch, extract_single(|_| 0));
+    let outcome = sort_scratch(&mut rows, &mut scratch, extract_single(|_| 0_u64));
     assert_eq!(outcome, SortOutcome::Sorted);
     assert_eq!(rows, [earlier, later]);
 }

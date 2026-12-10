@@ -474,14 +474,6 @@ pub(super) enum MultiPackMode {
     FullNullable,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct WordEncSpec {
-    has_nulls: bool,
-    flip: u64,
-    valid_rank_shifted: u64,
-    null_rank_shifted: u64,
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct PackedNullableFieldSpec {
     has_nulls: bool,
@@ -510,23 +502,6 @@ pub(super) fn prepared_null_mask(
 }
 
 #[inline(always)]
-pub(super) fn encode_word<S: FixedStorage>(
-    col: &FixedCol<S>,
-    pos: S::Pos,
-    spec: &WordEncSpec,
-) -> u64 {
-    if spec.has_nulls {
-        if col.is_valid(pos) {
-            spec.valid_rank_shifted | col.sortable_key(pos, spec.flip)
-        } else {
-            spec.null_rank_shifted
-        }
-    } else {
-        col.sortable_key(pos, spec.flip)
-    }
-}
-
-#[inline(always)]
 fn packed_field_value<S: FixedStorage>(
     col: &FixedCol<S>,
     spec: &PackedNullableFieldSpec,
@@ -536,36 +511,6 @@ fn packed_field_value<S: FixedStorage>(
         return spec.null_hi;
     }
     spec.valid_hi | u128::from(col.sortable_key(pos, spec.flip))
-}
-
-pub(super) fn build_packed_u64_spec(
-    cols: &[FixedColSpec],
-    null_mask: u8,
-) -> [(WordEncSpec, u32); MAX_FIXED_MULTI_COLS] {
-    let mut enc = [(WordEncSpec::default(), 0); MAX_FIXED_MULTI_COLS];
-    let mut shift = 0;
-    for (i, spec) in cols.iter().enumerate().rev() {
-        let has_nulls = (null_mask & (1u8 << i)) != 0;
-        enc[i] = (
-            WordEncSpec {
-                has_nulls,
-                flip: spec.flip,
-                valid_rank_shifted: if has_nulls {
-                    u64::from(spec.valid_rank) << spec.width
-                } else {
-                    0
-                },
-                null_rank_shifted: if has_nulls {
-                    u64::from(spec.null_rank) << spec.width
-                } else {
-                    0
-                },
-            },
-            shift,
-        );
-        shift += spec.width + u32::from(has_nulls);
-    }
-    enc
 }
 
 pub(super) fn build_packed_nullable_spec(
@@ -614,27 +559,6 @@ pub(super) fn extract_single<K>(
     move |rows, out| out.extend(rows.iter().map(|&r| (key(r), r)))
 }
 
-pub(super) fn sort_single_scratch<K: Copy + Ord>(
-    rows: &mut [RowRef],
-    scratch: &mut Vec<(K, RowRef)>,
-    key: impl Fn(RowRef) -> K,
-) -> SortOutcome {
-    scratch.clear();
-    scratch.reserve(rows.len());
-    let mut previous = None;
-    let mut ordered = true;
-    for &r in rows.iter() {
-        let k = key(r);
-        ordered &= previous.is_none_or(|prev| prev <= (k, r));
-        previous = Some((k, r));
-        scratch.push((k, r));
-    }
-    if ordered {
-        return SortOutcome::SkippedAlreadyOrdered;
-    }
-    sort_and_copy_rows(rows, scratch)
-}
-
 pub(super) fn try_sort_scratch<K: Copy + Ord>(
     rows: &mut [RowRef],
     scratch: &mut Vec<(K, RowRef)>,
@@ -670,23 +594,6 @@ fn sort_and_copy_rows<K: Ord>(
         *dst = r;
     }
     SortOutcome::Sorted
-}
-
-#[inline]
-pub(super) fn extract_packed_u64(
-    prepared: &[PreparedFixedCol],
-    enc: &[(WordEncSpec, u32)],
-    chunk: &[RowRef],
-    out: &mut Vec<(u64, RowRef)>,
-) {
-    out.extend(chunk.iter().map(|&r| {
-        let pos = (r.batch_idx as usize, r.row_idx as usize);
-        let mut key = 0_u64;
-        for (col, (spec, shift)) in prepared.iter().zip(enc) {
-            key |= encode_word(col, pos, spec) << shift;
-        }
-        (key, r)
-    }));
 }
 
 pub(super) trait PackedU128Sink<P> {
@@ -752,6 +659,19 @@ pub(super) fn extract_packed_u128_non_null(
     pack_u128_non_null(prepared, cols, &mut RowExtract(chunk, out));
 }
 
+#[inline]
+pub(super) fn packed_key_u64<S: FixedStorage>(
+    cols: &[FixedCol<S>],
+    enc: &[PackedNullableFieldSpec],
+    pos: S::Pos,
+) -> u64 {
+    let mut key = 0_u64;
+    for (col, spec) in cols.iter().zip(enc) {
+        key |= (packed_field_value(col, spec, pos) as u64) << spec.lsb_shift;
+    }
+    key
+}
+
 /// Pack fields into most-significant-word-first keys for lexicographic comparison.
 /// Each field has at most 65 bits, so it touches at most two adjacent words.
 #[inline]
@@ -771,21 +691,6 @@ pub(super) fn packed_key<const W: usize, S: FixedStorage>(
         }
     }
     key
-}
-
-#[inline]
-pub(super) fn extract_packed<const W: usize>(
-    prepared: &[PreparedFixedCol],
-    enc: &[PackedNullableFieldSpec],
-    chunk: &[RowRef],
-    out: &mut Vec<([u64; W], RowRef)>,
-) {
-    out.extend(chunk.iter().map(|&r| {
-        (
-            packed_key(prepared, enc, (r.batch_idx as usize, r.row_idx as usize)),
-            r,
-        )
-    }));
 }
 
 pub(super) fn select_multi_pack_mode(
