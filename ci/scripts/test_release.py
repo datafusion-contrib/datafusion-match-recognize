@@ -90,7 +90,11 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(set(release_ci_status.REQUIRED_JOBS), ci_jobs)
         jobs = [{"name": n, "run_attempt": 1, "conclusion": "success"} for n in release_ci_status.REQUIRED_JOBS]
         newer = {"name": jobs[1]["name"], "run_attempt": 2, "conclusion": "success"}
-        release_ci_status.require_successful_jobs(jobs + [newer], "release-sha", "run-url")
+        recovered = [newer] + [
+            {**j, "conclusion": "failure"} if j["name"] == jobs[1]["name"] else j
+            for j in jobs
+        ]
+        release_ci_status.require_successful_jobs(recovered, "release-sha", "run-url")
 
         partial = [
             {**j, "conclusion": "skipped" if j["name"] in {"Clippy and Documentation", "Standalone Adopters (Core)", "Public API MSRV"} else "success"}
@@ -100,7 +104,14 @@ class ReleaseTest(unittest.TestCase):
             {**j, "conclusion": "skipped" if j["name"] == "Public API MSRV" else "success"}
             for j in jobs
         ]
-        for incomplete in (jobs[1:], jobs + [{**newer, "conclusion": "skipped"}], jobs + [{**newer, "conclusion": "failure"}], partial, msrv_skipped):
+        for incomplete in (
+            jobs[1:],
+            jobs + [{**newer, "conclusion": "skipped"}],
+            jobs + [{**newer, "conclusion": "failure"}],
+            [{**newer, "conclusion": "failure"}] + jobs,
+            partial,
+            msrv_skipped,
+        ):
             with self.subTest(jobs=incomplete), self.assertRaisesRegex(ValueError, "workflow_dispatch.*exact commit"):
                 release_ci_status.require_successful_jobs(incomplete, "release-sha", "run-url")
 
@@ -168,6 +179,36 @@ class ReleaseTest(unittest.TestCase):
         urlopen.side_effect = urllib.error.HTTPError("https://crates.io/api/v1/crates/example", 404, "missing", {}, None)
         workspace_packages.semver_check([package()], [])
         run.assert_not_called()
+
+    @mock.patch.object(workspace_packages.subprocess, "run")
+    @mock.patch("urllib.request.urlopen")
+    def test_semver_baseline_respects_prerelease_precedence(self, urlopen, run):
+        for current, published, expected_run in (
+            ("0.56.0-rc.1", "0.56.0", False),
+            ("0.56.0-rc.1", "0.56.0-rc.2", False),
+            ("0.56.0-rc.2", "0.56.0-rc.10", False),
+            ("0.56.0-rc.1", "0.56.0-rc.1", True),
+            ("0.56.0-rc.1", "0.56.0-alpha.1", True),
+            ("0.56.0-rc.10", "0.56.0-rc.2", True),
+            ("0.56.0-alpha", "0.56.0-1", True),
+        ):
+            with self.subTest(current=current, published=published):
+                run.reset_mock()
+                urlopen.return_value = io.BytesIO(
+                    json.dumps({
+                        "crate": {"id": "example"},
+                        "versions": [{"num": published, "yanked": False}],
+                    }).encode()
+                )
+                workspace_packages.semver_check([package(version=current)], [])
+                if expected_run:
+                    run.assert_called_once()
+                else:
+                    run.assert_not_called()
+
+        for invalid in ("0.56.0-", "0.56.0-rc..1"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "unsupported SemVer"):
+                workspace_packages.parse_semver(invalid)
 
     @mock.patch("urllib.request.urlopen")
     def test_registry_errors_and_malformed_responses_fail(self, urlopen):
@@ -242,7 +283,9 @@ class FilePolicyTest(unittest.TestCase):
 
         with mock.patch.object(tracked_file_policy, "ALLOWLIST", {"vendor/asset.gz": "test"}):
             self.assertEqual(tracked_file_policy.validate([("vendor/asset.gz", 2_000_000)]), [])
-            self.assertTrue(tracked_file_policy.validate([("other/asset.gz", 1)]))
+            errors = tracked_file_policy.validate([("vendor/asset.gz", 2_000_000), ("other/asset.gz", 1)])
+            self.assertEqual(len(errors), 1)
+            self.assertIn("other/asset.gz", errors[0])
             self.assertIn("stale allowlist entry", tracked_file_policy.validate([])[0])
 
     def test_index_worktree_symlink_and_unmerged_handling(self):

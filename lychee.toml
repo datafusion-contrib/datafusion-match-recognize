@@ -16,3 +16,5 @@
 offline = true
 include_fragments = "anchor-only"
 no_progress = true
+# Exclude Cargo build outputs, matching taplo.toml.
+exclude_path = ["(^|/)target/"]

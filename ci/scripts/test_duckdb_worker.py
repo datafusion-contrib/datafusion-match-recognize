@@ -44,8 +44,8 @@ class DuckDbWorkerTests(unittest.TestCase):
 
     def setUp(self):
         self.worker = MODULE.DuckDbWorker()
+        self.addCleanup(lambda: self.worker.connection.close())
         self.worker.setup({"tables": {}, "threads": 2})
-        self.addCleanup(self.worker.connection.close)
 
     def query(self, sql, mode="full", timeout=10):
         return self.worker.query({

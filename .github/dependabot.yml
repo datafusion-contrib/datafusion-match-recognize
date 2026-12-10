@@ -1,9 +1,11 @@
 # Group monthly non-major updates for GitHub Actions and direct Cargo dependencies.
 version: 2
 updates:
-  # GitHub Actions dependencies used in workflow files
+  # GitHub Actions dependencies used in workflow and local action files
   - package-ecosystem: "github-actions"
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/rust-build-env"
     schedule:
       interval: "monthly"
     cooldown:

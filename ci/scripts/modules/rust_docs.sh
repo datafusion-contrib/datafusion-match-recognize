@@ -20,4 +20,4 @@ set -e
 export RUSTDOCFLAGS
 
 echo "Generating workspace documentation (doc build only; no doc tests)."
-cargo doc --document-private-items --no-deps --workspace --all-features
+cargo doc --document-private-items --no-deps --workspace --all-features "$@"
