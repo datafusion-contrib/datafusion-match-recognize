@@ -145,7 +145,7 @@ pub(crate) fn assemble_match_vm_state(
         if aggregate.backend != ManagedAggregateBackend::Registers {
             continue;
         }
-        let recipe = aggregate.recipe.register().ok_or(
+        let recipe = aggregate.register().ok_or(
             VmAssemblyDowngrade::MissingAggregateValueSource {
                 aggregate_id: aggregate.logical.id().index(),
             },
@@ -164,7 +164,7 @@ pub(crate) fn assemble_match_vm_state(
             _ => {}
         }
         let (value_type, scale, kind, input) = match recipe {
-            RegisterAggregateRecipe::Algebraic { kind, input, .. } => (
+            RegisterAggregateRecipe::Algebraic { kind, input } => (
                 input.value_type,
                 input.scale,
                 *kind,
@@ -176,11 +176,11 @@ pub(crate) fn assemble_match_vm_state(
                 AggregateKind::Variance,
                 Some((&input.column, input.nullable, input.as_float)),
             ),
-            RegisterAggregateRecipe::NonNullCount { input } => (
+            RegisterAggregateRecipe::NonNullCount { column } => (
                 SlotValueType::Int64,
                 0,
                 AggregateKind::Additive,
-                Some((&input.column, true, false)),
+                Some((column, true, false)),
             ),
             RegisterAggregateRecipe::RowCount => {
                 (SlotValueType::Int64, 0, AggregateKind::Additive, None)
@@ -208,14 +208,8 @@ pub(crate) fn assemble_match_vm_state(
         };
         let sum_avg_key = match recipe {
             RegisterAggregateRecipe::Algebraic {
-                kind: AggregateKind::Additive,
-                track_nonnull: true,
+                kind: AggregateKind::Additive | AggregateKind::Avg,
                 input,
-            }
-            | RegisterAggregateRecipe::Algebraic {
-                kind: AggregateKind::Avg,
-                input,
-                ..
             } => Some((
                 aggregate.logical.symbol(),
                 input.column.to_ascii_lowercase(),
@@ -238,10 +232,7 @@ pub(crate) fn assemble_match_vm_state(
             .unwrap_or_else(|| SlotInfo::with_kind(next_slot, value_type, scale, kind));
         let nonnull_count_slot = matches!(
             recipe,
-            RegisterAggregateRecipe::Algebraic {
-                track_nonnull: true,
-                ..
-            }
+            RegisterAggregateRecipe::Algebraic { kind, .. } if *kind != AggregateKind::Avg
         )
         .then_some(slot.start_slot + slot.slot_count);
         if shared.is_none() {

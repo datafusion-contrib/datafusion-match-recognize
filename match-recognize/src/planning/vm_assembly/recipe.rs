@@ -50,8 +50,10 @@ use crate::planning::logical::LogicalSymbolId;
 /// One managed aggregate's recipe and mutable backend decision during assembly.
 pub(crate) struct AggregateAssembly {
     pub(crate) logical: LogicalManagedAggregate,
-    pub(crate) recipe: ManagedAggregateRecipe,
     pub(crate) backend: ManagedAggregateBackend,
+    register: Option<RegisterAggregateRecipe>,
+    counts_every_row: bool,
+    accumulator_input_mode: AccumulatorInputMode,
 }
 
 impl AggregateAssembly {
@@ -59,45 +61,14 @@ impl AggregateAssembly {
         RoutedAggregate::new(
             self.logical,
             self.backend,
-            self.recipe.accumulator_input_mode(),
-            self.recipe.counts_every_row(),
+            self.accumulator_input_mode,
+            self.counts_every_row,
         )
-    }
-}
-
-/// Schema-resolved aggregate behavior, independent of the chosen backend.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ManagedAggregateRecipe {
-    register: Option<RegisterAggregateRecipe>,
-    counts_every_row: bool,
-    accumulator_input_mode: AccumulatorInputMode,
-}
-
-impl ManagedAggregateRecipe {
-    /// Whether this aggregate has a complete register-backed recipe.
-    pub(crate) const fn supports_registers(&self) -> bool {
-        self.register.is_some()
-    }
-
-    /// Whether one matching transition deterministically increments this COUNT.
-    pub(crate) const fn counts_every_row(&self) -> bool {
-        self.counts_every_row
-    }
-
-    /// How the exact aggregate implementation consumes one accumulator row.
-    pub(crate) const fn accumulator_input_mode(&self) -> AccumulatorInputMode {
-        self.accumulator_input_mode
     }
 
     pub(super) const fn register(&self) -> Option<&RegisterAggregateRecipe> {
         self.register.as_ref()
     }
-}
-
-/// A column used only for its validity bitmap.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct NullableAggregateInput {
-    pub(super) column: String,
 }
 
 /// One schema-resolved value input to a register update.
@@ -118,12 +89,11 @@ pub(super) enum RegisterAggregateRecipe {
     },
     RowCount,
     NonNullCount {
-        input: NullableAggregateInput,
+        column: String,
     },
     Algebraic {
         kind: AggregateKind,
         input: TypedAggregateInput,
-        track_nonnull: bool,
     },
     Variance {
         input: TypedAggregateInput,
@@ -143,22 +113,19 @@ pub(crate) fn build_aggregate_assemblies(
         .iter()
         .map(|aggregate| {
             let operation = canonical_operation(aggregate.func());
-            let recipe = ManagedAggregateRecipe {
-                counts_every_row: is_predictable_count(aggregate.func(), operation),
-                accumulator_input_mode: accumulator_input_mode(operation),
-                register: register_recipe(aggregate, program, input_schema, operation),
-            };
-            let backend = if !options.disable_register_aggregate_backend()
-                && recipe.supports_registers()
-            {
-                ManagedAggregateBackend::Registers
-            } else {
-                ManagedAggregateBackend::Accumulator
-            };
+            let register = register_recipe(aggregate, program, input_schema, operation);
+            let backend =
+                if !options.disable_register_aggregate_backend() && register.is_some() {
+                    ManagedAggregateBackend::Registers
+                } else {
+                    ManagedAggregateBackend::Accumulator
+                };
             AggregateAssembly {
                 logical: aggregate.clone(),
-                recipe,
                 backend,
+                register,
+                counts_every_row: is_predictable_count(aggregate.func(), operation),
+                accumulator_input_mode: accumulator_input_mode(operation),
             }
         })
         .collect()
@@ -399,9 +366,7 @@ fn count_recipe(
     })?;
     let field = schema_field(input_schema, &column)?;
     if field.is_nullable() || can_have_nulls_outside_bitmap(field.data_type()) {
-        Some(RegisterAggregateRecipe::NonNullCount {
-            input: NullableAggregateInput { column },
-        })
+        Some(RegisterAggregateRecipe::NonNullCount { column })
     } else {
         Some(RegisterAggregateRecipe::RowCount)
     }
@@ -478,7 +443,6 @@ fn algebraic_recipe(
             nullable: field.is_nullable(),
             as_float,
         },
-        track_nonnull: !matches!(kind, AggregateKind::Avg),
     })
 }
 
@@ -957,7 +921,6 @@ mod tests {
                     nullable: true,
                     as_float: false,
                 },
-                track_nonnull: true,
             })
         };
         for data_type in types {
@@ -1013,7 +976,6 @@ mod tests {
                             nullable: true,
                             as_float: false,
                         },
-                        track_nonnull: true,
                     })
                 );
             }
