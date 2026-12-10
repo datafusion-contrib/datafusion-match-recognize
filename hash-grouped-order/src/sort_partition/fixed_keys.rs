@@ -126,8 +126,6 @@ pub(super) struct FixedColSpec {
     pub(super) flip: u64,
     pub(super) null_rank: u8,
     pub(super) valid_rank: u8,
-    /// Bit shift within a packed `u128` key (used only when `total_bits <= 128`).
-    pub(super) u128_shift: u32,
 }
 
 /// Storage abstraction unifying single-batch slice access (`BatchFixedCol`) and
@@ -594,69 +592,6 @@ fn sort_and_copy_rows<K: Ord>(
         *dst = r;
     }
     SortOutcome::Sorted
-}
-
-pub(super) trait PackedU128Sink<P> {
-    fn drive<F: FnMut(P) -> [u64; 2]>(&mut self, key: F);
-}
-
-#[inline]
-pub(super) fn pack_u128_non_null<S: FixedStorage>(
-    fixed_cols: &[FixedCol<S>],
-    cols: &[FixedColSpec],
-    sink: &mut impl PackedU128Sink<S::Pos>,
-) {
-    match cols.len() {
-        2 => {
-            let (c0, c1) = (&fixed_cols[0], &fixed_cols[1]);
-            let (f0, s0, f1) = (cols[0].flip, cols[0].u128_shift, cols[1].flip);
-            sink.drive(|pos| {
-                let raw = (u128::from(c0.sortable_key(pos, f0)) << s0)
-                    | u128::from(c1.sortable_key(pos, f1));
-                [(raw >> 64) as u64, raw as u64]
-            });
-        }
-        3 => {
-            let (c0, c1, c2) = (&fixed_cols[0], &fixed_cols[1], &fixed_cols[2]);
-            let (f0, s0) = (cols[0].flip, cols[0].u128_shift);
-            let (f1, s1) = (cols[1].flip, cols[1].u128_shift);
-            let f2 = cols[2].flip;
-            sink.drive(|pos| {
-                let raw = (u128::from(c0.sortable_key(pos, f0)) << s0)
-                    | (u128::from(c1.sortable_key(pos, f1)) << s1)
-                    | u128::from(c2.sortable_key(pos, f2));
-                [(raw >> 64) as u64, raw as u64]
-            });
-        }
-        _ => sink.drive(|pos| {
-            let mut raw = 0_u128;
-            for (col, spec) in fixed_cols.iter().zip(cols) {
-                raw |= u128::from(col.sortable_key(pos, spec.flip)) << spec.u128_shift;
-            }
-            [(raw >> 64) as u64, raw as u64]
-        }),
-    }
-}
-
-#[inline]
-pub(super) fn extract_packed_u128_non_null(
-    prepared: &[PreparedFixedCol],
-    cols: &[FixedColSpec],
-    chunk: &[RowRef],
-    out: &mut Vec<([u64; 2], RowRef)>,
-) {
-    struct RowExtract<'a>(&'a [RowRef], &'a mut Vec<([u64; 2], RowRef)>);
-    impl PackedU128Sink<(usize, usize)> for RowExtract<'_> {
-        #[inline(always)]
-        fn drive<F: FnMut((usize, usize)) -> [u64; 2]>(&mut self, mut key: F) {
-            self.1.extend(
-                self.0
-                    .iter()
-                    .map(|&r| (key((r.batch_idx as usize, r.row_idx as usize)), r)),
-            );
-        }
-    }
-    pack_u128_non_null(prepared, cols, &mut RowExtract(chunk, out));
 }
 
 #[inline]

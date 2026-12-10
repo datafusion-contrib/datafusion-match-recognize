@@ -41,9 +41,8 @@ use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use fixed_keys::{
     FixedColSpec, MAX_FIXED_MULTI_COLS, MultiPackMode, PreparedFixedCol,
     SingleColumnKind, build_packed_nullable_spec, cap_bytes, checked_scratch_bytes,
-    extract_packed_u128_non_null, extract_single, i128_to_sortable_u128, order_column,
-    packed_key, packed_key_u64, prepared_null_mask, select_multi_pack_mode, sort_scratch,
-    try_sort_scratch,
+    extract_single, i128_to_sortable_u128, order_column, packed_key, packed_key_u64,
+    prepared_null_mask, select_multi_pack_mode, sort_scratch, try_sort_scratch,
 };
 use row_format::{sort_bytes, sort_with_row_converter};
 
@@ -286,12 +285,10 @@ impl PartitionSorter {
             })
         {
             let mut cols = Vec::with_capacity(order_by.len());
-            let mut total_bits = 0u32;
             for se in order_by {
                 let dt = se.expr.data_type(input_schema)?;
                 let kind = SingleColumnKind::from_data_type(&dt).expect("checked fixed");
                 let (width, mask) = kind.fixed_width().expect("checked fixed width");
-                total_bits += width;
                 let null_rank = if se.options.nulls_first { 0 } else { 1 };
                 cols.push(FixedColSpec {
                     kind,
@@ -299,15 +296,7 @@ impl PartitionSorter {
                     flip: if se.options.descending { mask } else { 0 },
                     null_rank,
                     valid_rank: 1 - null_rank,
-                    u128_shift: 0,
                 });
-            }
-            if total_bits <= 128 {
-                let mut rem = total_bits;
-                for spec in &mut cols {
-                    rem -= spec.width;
-                    spec.u128_shift = rem;
-                }
             }
             SortStrategy::FixedMultiColumn { cols }
         } else {
@@ -728,11 +717,6 @@ impl PartitionSorter {
                     }),
                 ))
             }
-            MultiPackMode::PackedU128 if null_mask == 0 => {
-                Ok(sort_scratch(rows, self.scratch.u128_mut(), |chunk, out| {
-                    extract_packed_u128_non_null(prepared, cols, chunk, out);
-                }))
-            }
             MultiPackMode::PackedU128 => sort_packed!(u128_mut, 2),
             MultiPackMode::PackedU192 => sort_packed!(u192_mut, 3),
             MultiPackMode::PackedU256 => sort_packed!(u256_mut, 4),
@@ -769,46 +753,24 @@ impl PartitionSorter {
         options: SortOptions,
         any_order_nulls: bool,
     ) -> Result<SortOutcome> {
+        macro_rules! sort_byte_arr {
+            ($arr:ty) => {
+                sort_bytes(rows, order_columns, options, |arr, idx| {
+                    let a = arr.as_any().downcast_ref::<$arr>()?;
+                    Some(a.is_valid(idx).then(|| AsRef::<[u8]>::as_ref(a.value(idx))))
+                })
+            };
+        }
         match kind {
             SingleColumnKind::Decimal128 => {
                 self.sort_decimal128(rows, order_columns, options, any_order_nulls)
             }
-            SingleColumnKind::Utf8 => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<StringArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx).as_bytes()))
-                })
-            }
-            SingleColumnKind::LargeUtf8 => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<LargeStringArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx).as_bytes()))
-                })
-            }
-            SingleColumnKind::Utf8View => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<StringViewArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx).as_bytes()))
-                })
-            }
-            SingleColumnKind::Binary => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<BinaryArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx)))
-                })
-            }
-            SingleColumnKind::LargeBinary => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<LargeBinaryArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx)))
-                })
-            }
-            SingleColumnKind::BinaryView => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<BinaryViewArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx)))
-                })
-            }
+            SingleColumnKind::Utf8 => sort_byte_arr!(StringArray),
+            SingleColumnKind::LargeUtf8 => sort_byte_arr!(LargeStringArray),
+            SingleColumnKind::Utf8View => sort_byte_arr!(StringViewArray),
+            SingleColumnKind::Binary => sort_byte_arr!(BinaryArray),
+            SingleColumnKind::LargeBinary => sort_byte_arr!(LargeBinaryArray),
+            SingleColumnKind::BinaryView => sort_byte_arr!(BinaryViewArray),
             _ => unreachable!("fixed-width kinds are handled by sort_prepared_single"),
         }
     }
