@@ -147,7 +147,5 @@ use schema::{
 
 #[cfg(all(test, feature = "sql"))]
 mod plan_case_tests;
-#[cfg(test)]
-mod schema_conformance;
 #[cfg(all(test, feature = "sql"))]
 mod tests;

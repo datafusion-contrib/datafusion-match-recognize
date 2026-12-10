@@ -33,16 +33,18 @@ pub(crate) use summaries::plan_selected_match_summaries;
 
 use datafusion::common::Result;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
+#[cfg(test)]
+use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::{
-    Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, WindowFunctionDefinition, col,
-    expr::Case,
+    Expr, LogicalPlan, LogicalPlanBuilder, WindowFunctionDefinition, col,
 };
 
 use crate::core::MatchMetadataColumn;
 use crate::planning::NamedExpr;
 use crate::planning::logical::is_matched_expr;
 use crate::planning::logical::utils::{
-    ExprBindings, guard_navigation_value, prepare_windows,
+    ExprBindings, guard_navigation_value, guard_value_preserving_metadata,
+    prepare_windows,
 };
 
 /// Every emitted row in an ordinary nonempty match has a classifier. Lowering
@@ -222,22 +224,12 @@ pub(crate) fn prepare_filtered_inputs<'a>(
             ExprBindings::new(plan.schema(), reserved.iter().map(String::as_str));
         for (guard, inputs) in guarded {
             for input in inputs {
-                let selected = Expr::Case(Case::new(
-                    None,
-                    vec![(Box::new(guard.clone()), Box::new(input.clone()))],
-                    None,
-                ));
-                // CASE has no field metadata of its own. FIRST/LAST and
-                // metadata-aware UDAFs must still see the argument's metadata.
-                let metadata = input.metadata(plan.schema().as_ref())?;
-                let selected = if metadata.is_empty() {
-                    selected
-                } else {
-                    selected.alias_with_metadata(
-                        input.schema_name().to_string(),
-                        Some(metadata),
-                    )
-                };
+                let mut selected = input.clone();
+                guard_value_preserving_metadata(
+                    guard.clone(),
+                    &mut selected,
+                    plan.schema(),
+                )?;
                 *input = Expr::Column(values.register_occurrence(selected));
             }
         }

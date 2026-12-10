@@ -100,13 +100,6 @@ fn should_compact_byte_view(total_buf: usize, live: usize) -> bool {
     total_buf > live.saturating_mul(2)
 }
 
-struct SharedPlanBuilder {
-    array_buf_offsets: Vec<usize>,
-    flat_remap: Vec<u32>,
-    unique_buffers: Vec<Buffer>,
-    buf_map: HashMap<(usize, usize), u32>,
-}
-
 pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
     batches: &[RecordBatch],
     col_idx: usize,
@@ -205,12 +198,10 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
         .ok_or_else(overflow)?;
     memory.try_grow(bytes)?;
 
-    let mut state = SharedPlanBuilder {
-        array_buf_offsets: Vec::with_capacity(batches.len()),
-        flat_remap: Vec::with_capacity(buffer_count),
-        unique_buffers: Vec::with_capacity(buffer_count),
-        buf_map: HashMap::with_capacity(buffer_count),
-    };
+    let mut array_buf_offsets = Vec::with_capacity(batches.len());
+    let mut flat_remap = Vec::with_capacity(buffer_count);
+    let mut unique_buffers = Vec::with_capacity(buffer_count);
+    let mut buf_map = HashMap::with_capacity(buffer_count);
 
     let mut scanned = 0usize;
     for batch in batches {
@@ -224,7 +215,7 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
             .as_any()
             .downcast_ref::<GenericByteViewArray<T>>()
             .expect("validated byte-view array");
-        state.array_buf_offsets.push(state.flat_remap.len());
+        array_buf_offsets.push(flat_remap.len());
         for b in view.data_buffers().iter() {
             scanned += 1;
             if scanned >= quantum {
@@ -232,30 +223,20 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
                 scanned = 0;
             }
             let key = (b.as_ptr() as usize, b.len());
-            let idx = match state.buf_map.entry(key) {
-                Entry::Occupied(e) => *e.get(),
-                Entry::Vacant(e) => {
-                    if u32::try_from(state.unique_buffers.len())
-                        .ok()
-                        .filter(|&i| i != u32::MAX)
-                        .is_none()
-                    {
-                        return Ok(None);
-                    }
-                    let idx = state.unique_buffers.len() as u32;
-                    state.unique_buffers.push(b.clone());
-                    *e.insert(idx)
-                }
-            };
-            state.flat_remap.push(idx);
+            let idx = *buf_map.entry(key).or_insert_with(|| {
+                let idx = unique_buffers.len() as u32;
+                unique_buffers.push(b.clone());
+                idx
+            });
+            flat_remap.push(idx);
         }
     }
 
     Ok(Some(ByteViewColumnPlan::Shared {
         any_nulls,
-        array_buf_offsets: state.array_buf_offsets,
-        flat_remap: state.flat_remap,
-        buffers: Arc::from(state.unique_buffers),
+        array_buf_offsets,
+        flat_remap,
+        buffers: Arc::from(unique_buffers),
     }))
 }
 

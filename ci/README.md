@@ -65,7 +65,7 @@ runs), `mold`, prebuilt `protoc`, and a lean Cargo registry archive cache.
 [`extended.yml`](../.github/workflows/extended.yml) runs weekly on Monday at
 03:17 UTC and on manual dispatch. It selects synthetic Substrait round trips,
 TPC-DS DataFusion/EXPLAIN test files, bounded DataFusion/Substrait differential
-fuzz campaigns, MSRV builds, and coverage. Seeds and query/campaign
+fuzz campaigns, and coverage. Seeds and query/campaign
 limits appear in its summaries. Coverage measures publishable-package Rust
 tests; E2E and developer-tool tests are excluded from that instrumented run.
 Fuzzing covers the fetched-merge ordering regression, corrected in DataFusion

@@ -28,9 +28,7 @@ workspace root.
 | Path | Contract |
 | --- | --- |
 | [`modules/tracked_file_policy.py`](modules/tracked_file_policy.py) | Checks staged blob and tracked worktree sizes against a 1 MiB limit; rejects archives, Parquet and PDF files unless their exact path is allowlisted; reads metadata only |
-| [`modules/rust_fmt.sh`](modules/rust_fmt.sh) | Checks workspace Rust formatting |
-| [`modules/rust_toml_fmt.sh`](modules/rust_toml_fmt.sh) | Runs `taplo format --check` for repository TOML |
-| [`modules/rust_lint.sh`](modules/rust_lint.sh) | Composes `hawkeye_fmt.sh`, `rust_fmt.sh`, and `rust_toml_fmt.sh` for CI and local source checks |
+| [`modules/rust_lint.sh`](modules/rust_lint.sh) | Runs `hawkeye_fmt.sh`, `cargo fmt --all -- --check`, and `taplo format --check` for CI and local source checks |
 | [`modules/rust_clippy.sh`](modules/rust_clippy.sh) | Runs workspace Clippy for all targets with warnings denied |
 | [`modules/rust_docs.sh`](modules/rust_docs.sh) | Builds workspace Rustdoc, including private items, without dependency docs (respects caller-provided `RUSTDOCFLAGS`, defaulting to `-D warnings`) |
 | [`modules/rust_coverage.sh`](modules/rust_coverage.sh) | Instruments publishable-package Rust tests once and writes HTML, summary-only JSON, and text reports below `COVERAGE_OUTPUT_DIR` or `target/coverage`; E2E and developer-tool execution is excluded |

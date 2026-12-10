@@ -98,6 +98,12 @@ class JobSummaryTest(unittest.TestCase):
         )
         self.assertEqual(test_totals(self.root), ([2457, 1, 8], [0, 0]))
 
+    def test_totals_capture_partial_nextest_summary(self):
+        (self.root / "nextest-cancelled.log").write_text(
+            "     Summary [   3.210s] 42/600 tests run: 40 passed, 2 failed, 1 skipped\n"
+        )
+        self.assertEqual(test_totals(self.root), ([40, 2, 1], [0, 0]))
+
 
 if __name__ == "__main__":
     unittest.main()

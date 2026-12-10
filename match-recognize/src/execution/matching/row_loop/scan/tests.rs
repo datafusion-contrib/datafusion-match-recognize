@@ -179,10 +179,10 @@ fn candidate_signature(
 ) {
     let incumbent = ctx.scan_state.incumbent.map(|candidate| {
         (
-            candidate.best_match.path_end,
-            candidate.best_match.state_id,
-            candidate.best_match.row,
-            candidate.best_match.match_start_row,
+            candidate.path_end,
+            candidate.state_id,
+            candidate.row,
+            candidate.match_start_row,
             candidate.end_row,
         )
     });
@@ -334,7 +334,11 @@ fn active_accumulator_values(
     assert_eq!(buffers.active.len(), 1);
     let state = &mut buffers.active[0];
     let position_histories = state.position_tracking().unwrap();
-    assert!(position_histories.iter().all(|history| history.is_empty()));
+    assert!(
+        position_histories
+            .iter()
+            .all(|history| history.as_slice().is_empty())
+    );
     assert!(state.labeled_position_tracking().is_none());
     let mut accumulators = state
         .take_accumulators()
@@ -365,12 +369,11 @@ fn fresh_managed_accumulators(
 
 fn bool_test_provider(values: BooleanArray) -> MultiBatchBoolColumns {
     let rows = values.len();
-    MultiBatchBoolColumns::with_offsets(
-        vec![vec![BooleanArray::from(vec![false; rows])], vec![values]],
+    MultiBatchBoolColumns::from_columns(
+        vec![Some(BooleanArray::from(vec![false; rows])), Some(values)],
         vec![],
         vec![],
-        vec![rows],
-        vec![0],
+        rows,
     )
 }
 
@@ -554,21 +557,9 @@ fn final_edge_move_commits_active_cursor_before_normal_governor_yield() {
         .transition()
         .is_some_and(|frame| frame.loops().active_idx == 0)
     {
-        if let Some(buffers) = &yielded.thread_store.buffers
-            && let Some(pending) = buffers.pending_transition.as_ref()
-        {
-            assert!(buffers.active[pending.active_idx].is_consumed());
-            assert!(
-                yielded
-                    .scan_state
-                    .resume
-                    .transition()
-                    .unwrap()
-                    .loops()
-                    .active_identity()
-                    .is_some()
-            );
-        }
+        let buffers = yielded.thread_store.buffers.as_ref().unwrap();
+        assert!(buffers.pending_transition.is_none());
+        assert!(!buffers.active[0].is_consumed());
         let mut session = test_session(&matcher, &provider, &input, &mut yielded);
         session.yield_policy = YieldPolicy::from_test_budget(1);
         assert_eq!(
@@ -581,6 +572,9 @@ fn final_edge_move_commits_active_cursor_before_normal_governor_yield() {
     let loops = yielded.scan_state.resume.transition().unwrap().loops();
     assert_eq!(loops.active_idx, 1);
     assert!(loops.is_clean_unbound_active_cursor());
+    let buffers = yielded.thread_store.buffers.as_ref().unwrap();
+    assert!(buffers.pending_transition.is_none());
+    assert!(buffers.active[0].is_consumed());
     // A terminal winner owns its path receipt, so its navigation is released.
     assert_eq!(yielded.thread_store.navigation_frame_count(), 0);
 
@@ -621,6 +615,7 @@ fn final_edge_move_commits_active_cursor_before_normal_governor_yield() {
 #[test]
 fn pending_consumed_history_verification_resumes_or_discards_without_repeating_the_edge()
 {
+    use crate::execution::matching::path::ArenaPathCursor;
     use crate::execution::matching::row_loop::scan::transition::TransitionDisposition;
     // The shared A successor must suspend while verifying identical deferred
     // histories from two ordered branches, before a reachable B predicate.
@@ -671,16 +666,15 @@ fn pending_consumed_history_verification_resumes_or_discards_without_repeating_t
         schema,
     )
     .unwrap();
-    let provider = MultiBatchBoolColumns::with_offsets(
+    let provider = MultiBatchBoolColumns::from_columns(
         vec![
-            vec![BooleanArray::from(vec![false; rows + 1])],
-            vec![values],
-            vec![BooleanArray::from(vec![false; rows + 1])],
+            Some(BooleanArray::from(vec![false; rows + 1])),
+            Some(values),
+            Some(BooleanArray::from(vec![false; rows + 1])),
         ],
         vec![],
         vec![],
-        vec![rows + 1],
-        vec![0],
+        rows + 1,
     );
     let drive = |ctx: &mut ScanContext, start: bool, policy: YieldPolicy| {
         let mut session = test_session(&matcher, &provider, &input, ctx);
@@ -749,6 +743,57 @@ fn pending_consumed_history_verification_resumes_or_discards_without_repeating_t
                 ComputeStep::Complete
             );
             assert_eq!(candidate_signature(&ctx), candidate_signature(&baseline));
+            assert_eq!(ctx.scan_state.current_row, rows + 1);
+            assert_eq!(baseline.scan_state.current_row, rows + 1);
+            let ctx_buffers = ctx.thread_store.buffers.as_ref().unwrap();
+            let baseline_buffers = baseline.thread_store.buffers.as_ref().unwrap();
+            assert!(ctx_buffers.pending_transition.is_none());
+            assert!(baseline_buffers.pending_transition.is_none());
+            assert!(ctx_buffers.next_active.is_empty());
+            assert!(baseline_buffers.next_active.is_empty());
+            assert_eq!(ctx_buffers.active.len(), 1);
+            assert_eq!(baseline_buffers.active.len(), 1);
+            let ctx_thread = &ctx_buffers.active[0];
+            let baseline_thread = &baseline_buffers.active[0];
+            assert!(!ctx_thread.is_consumed());
+            assert!(!baseline_thread.is_consumed());
+            assert_eq!(ctx_thread.state_id(), baseline_thread.state_id());
+            assert_eq!(
+                ctx_thread.match_start_row(),
+                baseline_thread.match_start_row()
+            );
+            assert_eq!(ctx_thread.match_start_row(), AbsoluteRow::new(1));
+            assert_eq!(
+                ctx_thread.inner().deferred_history_fingerprint,
+                baseline_thread.inner().deferred_history_fingerprint,
+            );
+            let materialize_path = |scan: &ScanContext, head| {
+                let mut cursor =
+                    ArenaPathCursor::try_new(&scan.thread_store.node_arena, head)
+                        .unwrap();
+                let mut steps = Vec::with_capacity(cursor.len());
+                while let Some(step) =
+                    cursor.try_next(&scan.thread_store.node_arena).unwrap()
+                {
+                    steps.push(step);
+                }
+                steps.reverse();
+                steps
+            };
+            let ctx_steps = materialize_path(
+                &ctx,
+                ctx_thread
+                    .path()
+                    .expect("resumed surviving thread must retain an arena path"),
+            );
+            let baseline_steps = materialize_path(
+                &baseline,
+                baseline_thread
+                    .path()
+                    .expect("baseline surviving thread must retain an arena path"),
+            );
+            assert_eq!(ctx_steps.len(), rows);
+            assert_eq!(ctx_steps, baseline_steps);
             assert_eq!(
                 metrics.accepted_edges.value() - resumed_edges,
                 resumed_edges - initial_edges
@@ -1027,12 +1072,11 @@ impl RowFinalizationHarness {
         )
         .unwrap();
         let input = BatchCollection::try_new(vec![batch], Arc::clone(&schema)).unwrap();
-        let provider = MultiBatchBoolColumns::with_offsets(
-            vec![vec![BooleanArray::from(vec![false])], vec![a], vec![b]],
+        let provider = MultiBatchBoolColumns::from_columns(
+            vec![Some(BooleanArray::from(vec![false])), Some(a), Some(b)],
             vec![],
             vec![],
-            vec![1],
-            vec![0],
+            1,
         );
         Self {
             compiled,

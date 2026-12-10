@@ -2013,29 +2013,95 @@ fn closed_direct_driver_yields_mid_candidate_at_part_start_and_across_completed_
     Ok(())
 }
 
+fn output_col<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> &'a T {
+    batch
+        .column_by_name(name)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<T>()
+        .unwrap()
+}
+
 fn assert_unmatched_rows(batch: &RecordBatch, start_id: u32) {
     use datafusion::arrow::array::{Array, Int64Array, StringArray};
 
-    fn col<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> &'a T {
-        batch
-            .column_by_name(name)
-            .unwrap()
-            .as_any()
-            .downcast_ref::<T>()
-            .unwrap()
-    }
-
-    let ids = col::<UInt32Array>(batch, "id");
-    let classifiers = col::<StringArray>(batch, MatchMetadataColumn::Classifier.as_ref());
-    let match_nums = col::<Int64Array>(batch, MatchMetadataColumn::MatchNumber.as_ref());
-    let seq_nums =
-        col::<Int64Array>(batch, MatchMetadataColumn::MatchSequenceNumber.as_ref());
+    let ids = output_col::<UInt32Array>(batch, "id");
+    let classifiers =
+        output_col::<StringArray>(batch, MatchMetadataColumn::Classifier.as_ref());
+    let match_nums =
+        output_col::<Int64Array>(batch, MatchMetadataColumn::MatchNumber.as_ref());
+    let seq_nums = output_col::<Int64Array>(
+        batch,
+        MatchMetadataColumn::MatchSequenceNumber.as_ref(),
+    );
     for row in 0..batch.num_rows() {
         assert_eq!(ids.value(row), start_id + row as u32);
         assert!(classifiers.is_null(row));
         assert!(match_nums.is_null(row));
         assert!(seq_nums.is_null(row));
     }
+}
+
+fn run_unmatched_finalization_batches(
+    pattern: NormalizedPattern,
+    batches: Vec<RecordBatch>,
+    flush_threshold: usize,
+    yield_budget: usize,
+    state_memory: Arc<MemoryReservation>,
+    mut on_batch: impl FnMut(&RecordBatch),
+) -> Result<(usize, usize, Option<usize>)> {
+    let schema = make_test_schema();
+    let collection = BatchCollection::try_new(batches, Arc::clone(&schema))?;
+    let total_rows = collection.num_rows();
+    let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
+    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched);
+    let resolved_output =
+        resolve_test_output(&schema, compiled.as_ref(), rows_per_match.clone());
+    let mut context = PartitionScan::try_new(
+        resolved_output,
+        flush_threshold,
+        crate::config::YieldPolicy::from_test_budget(yield_budget),
+        Arc::clone(&compiled),
+        1,
+        false,
+        None,
+        ExecutionPartitionId::new(0),
+        Arc::clone(&state_memory),
+    )?;
+    let mut matcher =
+        create_test_matcher_with_rows(&schema, pattern, compiled, rows_per_match);
+    let metrics = stateful_metrics();
+    let mut pending_output = PendingOutput::new(state_memory.new_empty());
+    let mut emitted_batches = 0usize;
+    let yields = context
+        .bind_test_head(
+            std::slice::from_ref(&(0..total_rows)),
+            &[],
+            PhysicalHeadEnd::InputEnd,
+            &collection,
+            &matcher,
+        )?
+        .drive(
+            &mut matcher,
+            &metrics,
+            &mut pending_output,
+            50_000,
+            |_, pending, _| {
+                while let Some(batch) = pending.pop_front() {
+                    emitted_batches += 1;
+                    assert!(batch.num_rows() > 0, "emitted batch must be non-empty");
+                    assert!(
+                        batch.num_rows() <= flush_threshold,
+                        "emitted batch had {} rows, exceeding flush_threshold {flush_threshold}",
+                        batch.num_rows()
+                    );
+                    on_batch(&batch);
+                }
+            },
+        )?;
+    let min_row = context.accumulator.min_unfinalized_presence_row()?;
+    context.accumulator.validate_no_pending_builder_tail()?;
+    Ok((emitted_batches, yields, min_row))
 }
 
 fn run_unmatched_finalization(
@@ -2062,58 +2128,20 @@ fn run_unmatched_finalization(
             )
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let collection = BatchCollection::try_new(batches, Arc::clone(&schema))?;
-    let compiled = Arc::new(CompiledAutomaton::compile(&pattern, &["A".into()])?);
-    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched);
-    let resolved_output =
-        resolve_test_output(&schema, compiled.as_ref(), rows_per_match.clone());
-    let mut context = PartitionScan::try_new(
-        resolved_output,
-        flush_threshold,
-        crate::config::YieldPolicy::from_test_budget(yield_budget),
-        Arc::clone(&compiled),
-        1,
-        false,
-        None,
-        ExecutionPartitionId::new(0),
-        Arc::clone(&state_memory),
-    )?;
-    let mut matcher =
-        create_test_matcher_with_rows(&schema, pattern, compiled, rows_per_match);
-    let metrics = stateful_metrics();
-    let mut pending_output = PendingOutput::new(state_memory.new_empty());
-    let mut emitted_batches = 0usize;
     let mut next_id = 0u32;
-    let yields = context
-        .bind_test_head(
-            std::slice::from_ref(&(0..total_rows)),
-            &[],
-            PhysicalHeadEnd::InputEnd,
-            &collection,
-            &matcher,
-        )?
-        .drive(
-            &mut matcher,
-            &metrics,
-            &mut pending_output,
-            50_000,
-            |_, pending, _| {
-                while let Some(batch) = pending.pop_front() {
-                    emitted_batches += 1;
-                    assert!(
-                        batch.num_rows() <= flush_threshold,
-                        "emitted batch had {} rows, exceeding flush_threshold {flush_threshold}",
-                        batch.num_rows()
-                    );
-                    assert_unmatched_rows(&batch, next_id);
-                    next_id += batch.num_rows() as u32;
-                }
-            },
-        )?;
+    let result = run_unmatched_finalization_batches(
+        pattern,
+        batches,
+        flush_threshold,
+        yield_budget,
+        state_memory,
+        |batch| {
+            assert_unmatched_rows(batch, next_id);
+            next_id += batch.num_rows() as u32;
+        },
+    )?;
     assert_eq!(next_id as usize, total_rows);
-    let min_row = context.accumulator.min_unfinalized_presence_row()?;
-    context.accumulator.validate_no_pending_builder_tail()?;
-    Ok((emitted_batches, yields, min_row))
+    Ok(result)
 }
 
 #[test]
@@ -2146,8 +2174,16 @@ fn unmatched_finalization_bounds_batch_size_and_pool_memory_on_large_sole_partit
 }
 
 #[test]
-fn unmatched_finalization_preserves_virtual_eof_match_order_with_bounded_batches()
+fn unmatched_finalization_preserves_eof_anchored_match_order_with_bounded_batches()
 -> Result<()> {
+    use datafusion::arrow::array::{Array, Int64Array, StringArray};
+
+    const TOTAL_ROWS: usize = 130;
+    const MATCH_ROW: u32 = (TOTAL_ROWS - 1) as u32;
+    const FLUSH_THRESHOLD: usize = 32;
+
+    // Rows 0..129 fail `A` and must flush in <= 32-row unmatched batches strictly
+    // before the EOF-anchored `A* $` match committed on row 129.
     let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
         Pattern::Repetition(
             Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
@@ -2155,15 +2191,86 @@ fn unmatched_finalization_preserves_virtual_eof_match_order_with_bounded_batches
         ),
         Pattern::Symbol(Symbol::End),
     ]));
-    let (emitted_batches, _, _) = run_unmatched_finalization(
+    let mut flags = vec![false; TOTAL_ROWS];
+    flags[MATCH_ROW as usize] = true;
+    let batch = RecordBatch::try_new(
+        make_test_schema(),
+        vec![
+            Arc::new(UInt32Array::from_iter_values(0..TOTAL_ROWS as u32)),
+            Arc::new(BooleanArray::from(flags)),
+        ],
+    )?;
+
+    let mut next_id = 0u32;
+    let mut saw_match = false;
+    let mut unmatched_batches_before_match = 0usize;
+    let (emitted_batches, _, min_row) = run_unmatched_finalization_batches(
         pattern,
-        130,
-        1,
-        32,
+        vec![batch],
+        FLUSH_THRESHOLD,
         16,
         new_unbounded_state_memory(),
+        |batch| {
+            let ids = output_col::<UInt32Array>(batch, "id");
+            let classifiers = output_col::<StringArray>(
+                batch,
+                MatchMetadataColumn::Classifier.as_ref(),
+            );
+            let match_nums = output_col::<Int64Array>(
+                batch,
+                MatchMetadataColumn::MatchNumber.as_ref(),
+            );
+            let seq_nums = output_col::<Int64Array>(
+                batch,
+                MatchMetadataColumn::MatchSequenceNumber.as_ref(),
+            );
+            let batch_had_match = saw_match;
+            for row in 0..batch.num_rows() {
+                let id = ids.value(row);
+                assert_eq!(id, next_id);
+                if id < MATCH_ROW {
+                    assert!(
+                        !saw_match,
+                        "unmatched row {id} emitted after EOF-anchored match at row {MATCH_ROW}"
+                    );
+                    assert!(classifiers.is_null(row));
+                    assert!(match_nums.is_null(row));
+                    assert!(seq_nums.is_null(row));
+                } else {
+                    assert_eq!(id, MATCH_ROW);
+                    assert!(!saw_match, "EOF-anchored match emitted more than once");
+                    assert_eq!(
+                        classifiers.is_valid(row).then(|| classifiers.value(row)),
+                        Some("A")
+                    );
+                    assert_eq!(
+                        match_nums.is_valid(row).then(|| match_nums.value(row)),
+                        Some(1)
+                    );
+                    assert_eq!(
+                        seq_nums.is_valid(row).then(|| seq_nums.value(row)),
+                        Some(1)
+                    );
+                    saw_match = true;
+                }
+                next_id += 1;
+            }
+            if !batch_had_match && !saw_match {
+                unmatched_batches_before_match += 1;
+            }
+        },
     )?;
+    assert!(
+        saw_match,
+        "EOF-anchored A* $ match must be emitted at row 129"
+    );
+    assert_eq!(next_id as usize, TOTAL_ROWS);
+    assert_eq!(min_row, Some(TOTAL_ROWS));
     assert!(emitted_batches >= 5);
+    assert!(
+        unmatched_batches_before_match >= (MATCH_ROW as usize) / FLUSH_THRESHOLD,
+        "expected bounded unmatched batches before match row {MATCH_ROW}, got {unmatched_batches_before_match}"
+    );
     Ok(())
 }
 

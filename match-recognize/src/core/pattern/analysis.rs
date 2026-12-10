@@ -53,14 +53,6 @@ pub struct FixedPrefixSuffixInfo {
     pub middle_min_rows: usize,
 }
 
-/// Combined result of the structural and compact-path analyses.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PatternAnalysisSummary {
-    structural_info: PatternStructuralInfo,
-    compact_single_symbol_name: Option<String>,
-    fixed_prefix_suffix: Option<FixedPrefixSuffixInfo>,
-}
-
 enum PatternElement<'a> {
     Fixed(&'a str, usize),
     Variable(&'a str, usize),
@@ -243,14 +235,6 @@ impl PatternStructuralInfo {
 }
 
 impl Pattern {
-    /// Returns the shared pattern-analysis summary for this pattern.
-    ///
-    /// Use this when a caller needs an owned bundle of structural and
-    /// compact-path facts from the same AST.
-    pub(crate) fn analysis_summary(&self) -> PatternAnalysisSummary {
-        PatternAnalysisSummary::analyze(self)
-    }
-
     /// Returns shared structural facts for this pattern.
     ///
     /// This calculates the pattern properties commonly needed by planning,
@@ -259,10 +243,11 @@ impl Pattern {
         PatternStructuralInfo::analyze(self)
     }
 
-    fn flatten_to_elements(&self) -> Option<Vec<PatternElement<'_>>> {
+    /// Returns the fixed prefix/suffix structure, if present.
+    pub(crate) fn fixed_prefix_suffix_structure(&self) -> Option<FixedPrefixSuffixInfo> {
         let mut elements = Vec::new();
         self.append_elements(&mut elements)?;
-        Some(elements)
+        fixed_prefix_suffix_from_elements(&elements)
     }
 
     fn append_elements<'a>(
@@ -285,15 +270,11 @@ impl Pattern {
             }
             Pattern::Repetition(inner, quantifier) => {
                 let name = inner.get_single_named_symbol()?;
-                let quantifier = quantifier.normalized();
-
-                if quantifier.is_reluctant() && quantifier.fixed_count().is_none() {
-                    return None;
-                }
-                let element = if let Some(count) = quantifier.fixed_count() {
+                let bounds = quantifier.bounds();
+                let element = if let Some(count) = bounds.fixed_count() {
                     PatternElement::Fixed(name, count as usize)
-                } else if quantifier.max_repetitions().is_none() {
-                    PatternElement::Variable(name, quantifier.min_repetitions() as usize)
+                } else if !bounds.is_reluctant() && bounds.max.is_none() {
+                    PatternElement::Variable(name, bounds.min as usize)
                 } else {
                     return None;
                 };
@@ -301,35 +282,6 @@ impl Pattern {
             }
         }
         Some(())
-    }
-}
-
-impl PatternAnalysisSummary {
-    fn analyze(pattern: &Pattern) -> Self {
-        Self {
-            structural_info: pattern.structural_info(),
-            compact_single_symbol_name: pattern.single_symbol_name().map(str::to_string),
-            fixed_prefix_suffix: pattern
-                .flatten_to_elements()
-                .as_deref()
-                .and_then(fixed_prefix_suffix_from_elements),
-        }
-    }
-
-    /// Return the pattern's row limits and structural flags.
-    pub const fn structural_info(&self) -> PatternStructuralInfo {
-        self.structural_info
-    }
-
-    /// Returns the compact-path single-symbol name, if the pattern can be
-    /// reduced to a single named symbol with repetition.
-    pub fn compact_single_symbol_name(&self) -> Option<&str> {
-        self.compact_single_symbol_name.as_deref()
-    }
-
-    /// Returns the fixed prefix/suffix structure, if present.
-    pub fn fixed_prefix_suffix_structure(&self) -> Option<&FixedPrefixSuffixInfo> {
-        self.fixed_prefix_suffix.as_ref()
     }
 }
 

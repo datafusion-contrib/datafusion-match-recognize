@@ -41,8 +41,7 @@ mod predicate_and_register_routes;
 use confidence::{
     AGGREGATE_ALL_ROWS, AGGREGATE_NONEMPTY_ROWS, AGGREGATE_ONE_TWO_B_ROWS,
     AGGREGATE_OPTIONAL_ROWS, AGGREGATE_PAIR_ROWS, AGGREGATE_SINGLE_B_ROWS,
-    ConfidenceContextBuilder, ConfidenceTableSetup, TestResult, aggregate_matrix_context,
-    aggregate_matrix_query as render_aggregate_matrix_query, assert_plan_fragments,
+    ConfidenceContextBuilder, ConfidenceTableSetup, TestResult, assert_plan_fragments,
     evaluator_read_counts, explain_text, match_recognize_line, matcher_metric,
     run_query_lines, run_query_lines_sorted, run_query_with_plan, run_statement,
     sorted_rows,
@@ -258,9 +257,7 @@ ORDER BY part, match_no"
 async fn setup_exact_domain_context(
     route_config: RouteConfig,
 ) -> TestResult<SessionContext> {
-    let ctx = ConfidenceContextBuilder::new(8, 1, route_config.match_recognize_config())
-        .build()
-        .await?;
+    let ctx = route_config.context(8, 1).await?;
     ctx.register_batch("vm_exact_uint64_events", exact_uint64_batch()?)?;
     ctx.register_batch("vm_exact_float32_extrema", exact_float32_extrema_batch()?)?;
     ctx.register_batch(
@@ -286,9 +283,7 @@ async fn setup_decimal_route_context(
 async fn setup_nullable_static_shortcut_context(
     route_config: RouteConfig,
 ) -> TestResult<SessionContext> {
-    let ctx = ConfidenceContextBuilder::new(2, 1, route_config.match_recognize_config())
-        .build()
-        .await?;
+    let ctx = route_config.context(2, 1).await?;
     ctx.register_batch(
         "nullable_static_shortcut_events",
         nullable_static_shortcut_batch()?,
@@ -444,6 +439,20 @@ async fn setup_context(
 }
 
 impl RouteConfig {
+    async fn context(
+        self,
+        batch_size: usize,
+        target_partitions: usize,
+    ) -> TestResult<SessionContext> {
+        ConfidenceContextBuilder::new(
+            batch_size,
+            target_partitions,
+            self.match_recognize_config(),
+        )
+        .build()
+        .await
+    }
+
     fn match_recognize_config(self) -> MatchRecognizeConfig {
         let mut config = MatchRecognizeConfig::default();
         match self {

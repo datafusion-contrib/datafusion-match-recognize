@@ -1027,6 +1027,121 @@ fn scalar_function_modifiers_require_ordinary_arguments() {
 }
 
 #[test]
+fn scalar_function_modifiers_validate_child_expressions() {
+    use datafusion::common::DataFusionError;
+
+    for (sql, expected) in [
+        (
+            "abs(value) FILTER (WHERE A.value > 0)",
+            "function 'abs' does not support FILTER",
+        ),
+        (
+            "abs(value) FILTER (WHERE PREV(value) > 0)",
+            "function 'abs' does not support FILTER",
+        ),
+        (
+            "abs(value) FILTER (WHERE (SELECT 1) = 1)",
+            "cannot contain subqueries",
+        ),
+        (
+            "abs(value) FILTER (WHERE __mr_x > 0)",
+            "reserved internal column '__mr_x'",
+        ),
+        (
+            "abs(value) WITHIN GROUP (ORDER BY A.ts)",
+            "function 'abs' does not support WITHIN GROUP",
+        ),
+        (
+            "abs(A.value)(value)",
+            "function 'abs' does not support function parameters",
+        ),
+        (
+            "abs(A.*)(value)",
+            "function 'abs' does not support function parameters",
+        ),
+        (
+            "my_udf(x => value) FILTER (WHERE A.value > 0)",
+            "function 'my_udf' does not support FILTER",
+        ),
+        (
+            "TRY_CAST(abs(value) FILTER (WHERE (SELECT 1) = 1) AS INT)",
+            "cannot contain subqueries",
+        ),
+        (
+            "TRY_CAST(abs(value) FILTER (WHERE __mr_x > 0) AS INT)",
+            "reserved internal column '__mr_x'",
+        ),
+        (
+            "TRY_CAST(abs((SELECT 1))(value) AS INT)",
+            "cannot contain subqueries",
+        ),
+        (
+            "value LIKE '%' ESCAPE (SELECT '\\')",
+            "cannot contain subqueries",
+        ),
+        (
+            "value LIKE '%' ESCAPE __mr_x",
+            "reserved internal column '__mr_x'",
+        ),
+    ] {
+        let error = adapt_test_expr(parse_expr(sql)).unwrap_err();
+        assert!(
+            matches!(&error, DataFusionError::Plan(reason) if reason.contains(expected)),
+            "{sql}: {error}"
+        );
+    }
+
+    let context = AdapterTestContext(ConfigOptions::default());
+    let adapter = SqlAdapter {
+        context: &context,
+        pattern_symbols: BTreeSet::from(["A".to_string()]),
+        partition_by: &[],
+        order_by: &[],
+    };
+    for clause in [
+        SqlClause::Measures,
+        SqlClause::PartitionBy,
+        SqlClause::OrderBy,
+    ] {
+        for (sql, expected) in [
+            (
+                "abs(value) FILTER (WHERE ROW_NUMBER() OVER () > 0)",
+                "function 'abs' does not support FILTER",
+            ),
+            (
+                "abs(value) FILTER (WHERE LAG(value) > 0)",
+                "function 'abs' does not support FILTER",
+            ),
+            (
+                "abs(value) WITHIN GROUP (ORDER BY SUM(value) OVER ())",
+                "function 'abs' does not support WITHIN GROUP",
+            ),
+            (
+                "TRY_CAST(ROW_NUMBER() OVER (PARTITION BY part ORDER BY ts) AS INT)",
+                "does not support TRY_CAST",
+            ),
+        ] {
+            let error = adapter.adapt_expr(clause, parse_expr(sql)).unwrap_err();
+            assert!(
+                matches!(&error, DataFusionError::Plan(reason) if reason.contains(expected)),
+                "{clause:?} {sql}: {error}"
+            );
+        }
+    }
+
+    for sql in [
+        "abs(value) FILTER (WHERE enabled)",
+        "my_udf(x => value) FILTER (WHERE enabled)",
+        "TRY_CAST(abs(value) FILTER (WHERE enabled) AS INT)",
+    ] {
+        let ordinary = parse_expr(sql);
+        let adapted = adapt_test_expr(ordinary.clone()).unwrap();
+        assert!(!adapted.structured, "{sql}");
+        assert_eq!(adapted.expr, parsed_input(ordinary), "{sql}");
+    }
+}
+
+#[test]
 fn structured_function_calls_preserve_registry_identity() {
     for (sql, expected) in [
         ("ABS(A.value)", "abs"),
@@ -1828,5 +1943,70 @@ fn first_last_and_compound_navigation_adaptation() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn define_windows_validate_user_child_expressions() -> Result<()> {
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::prelude::SessionContext;
+    use datafusion::sql::sqlparser::dialect::SnowflakeDialect;
+
+    let state = SessionStateBuilder::new()
+        .with_default_features()
+        .with_relation_planners(vec![Arc::new(crate::sql::MatchRecognizePlanner)])
+        .build();
+    let context = SessionContext::new_with_state(state);
+    let query = |table: &str, pred: &str| {
+        format!(
+            "WITH {table}(ts, v) AS (VALUES (1, 10), (2, 20))
+             SELECT m FROM {table} MATCH_RECOGNIZE (
+                 ORDER BY {table}.ts MEASURES 1 AS m PATTERN (a | x b)
+                 DEFINE a AS false, x AS v = 10, b AS {pred}
+             )"
+        )
+    };
+
+    for (pred, expected) in [
+        ("LAG(a.v) = 10", "window function 'lag'"),
+        ("LAG(PREV(v)) = 10", "window function 'lag'"),
+        ("LAG(CLASSIFIER()) = 'x'", "window function 'lag'"),
+        ("LAG(SUM(v)) = 10", "window function 'lag'"),
+        ("LAG((SELECT 1)) = 1", "cannot contain subqueries"),
+        ("LAG(__mr_x) = 10", "reserved internal column '__mr_x'"),
+        ("SUM(a.v) OVER () = 10", "window function 'sum'"),
+        ("COUNT(a.*) OVER () = 1", "window function 'count'"),
+        (
+            "SUM(v) FILTER (WHERE a.v > 0) OVER () = 10",
+            "window function 'sum'",
+        ),
+        ("SUM(v) OVER (ORDER BY a.ts) = 10", "window function 'sum'"),
+    ] {
+        let error = context
+            .sql(&query("a", pred))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{pred}: {error}");
+    }
+
+    for (table, pred) in [
+        ("a", "LAG(v) = 10"),
+        ("t", "LAG(t.v) = 10"),
+        ("t", "SUM(t.v) OVER () = 30"),
+        ("t", "COUNT(*) OVER () = 2"),
+        ("t", "ROW_NUMBER() OVER () = 2"),
+        ("t", "LAG(v, 1, 0) = 10"),
+    ] {
+        context.sql(&query(table, pred)).await?;
+    }
+
+    let subquery_arg = Parser::new(&SnowflakeDialect)
+        .try_with_sql("LAG(SELECT 1)")
+        .unwrap()
+        .parse_expr()
+        .unwrap();
+    let error = adapt_test_expr(subquery_arg).unwrap_err().to_string();
+    assert!(error.contains("cannot contain subqueries"), "{error}");
     Ok(())
 }

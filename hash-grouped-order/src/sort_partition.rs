@@ -38,17 +38,13 @@ use datafusion::common::{Result, internal_err};
 use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 
-#[cfg(test)]
-use fixed_keys::extract_single;
 use fixed_keys::{
     FixedColSpec, MAX_FIXED_MULTI_COLS, MultiPackMode, PreparedFixedCol,
-    SingleColumnKind, build_packed_nullable_spec, build_packed_u64_spec,
-    build_word_enc_specs, cap_bytes, checked_scratch_bytes, extract_packed,
-    extract_packed_u64, extract_packed_u128_non_null, extract_packed_u128_nullable,
-    extract_per_word_u64, i128_to_sortable_u128, order_column, prepared_null_mask,
-    select_multi_pack_mode, sort_scratch, sort_single_scratch, try_sort_scratch,
+    SingleColumnKind, build_packed_nullable_spec, cap_bytes, checked_scratch_bytes,
+    extract_single, i128_to_sortable_u128, order_column, packed_key, packed_key_u64,
+    prepared_null_mask, select_multi_pack_mode, sort_scratch, try_sort_scratch,
 };
-use row_format::{estimated_row_encoded_bytes, sort_bytes, sort_with_row_converter};
+use row_format::{sort_bytes, sort_with_row_converter};
 
 /// Compact 8-byte reference to a row in a retained [`RecordBatch`](datafusion::arrow::record_batch::RecordBatch).
 ///
@@ -289,12 +285,10 @@ impl PartitionSorter {
             })
         {
             let mut cols = Vec::with_capacity(order_by.len());
-            let mut total_bits = 0u32;
             for se in order_by {
                 let dt = se.expr.data_type(input_schema)?;
                 let kind = SingleColumnKind::from_data_type(&dt).expect("checked fixed");
                 let (width, mask) = kind.fixed_width().expect("checked fixed width");
-                total_bits += width;
                 let null_rank = if se.options.nulls_first { 0 } else { 1 };
                 cols.push(FixedColSpec {
                     kind,
@@ -302,15 +296,7 @@ impl PartitionSorter {
                     flip: if se.options.descending { mask } else { 0 },
                     null_rank,
                     valid_rank: 1 - null_rank,
-                    u128_shift: 0,
                 });
-            }
-            if total_bits <= 128 {
-                let mut rem = total_bits;
-                for spec in &mut cols {
-                    rem -= spec.width;
-                    spec.u128_shift = rem;
-                }
             }
             SortStrategy::FixedMultiColumn { cols }
         } else {
@@ -391,21 +377,13 @@ impl PartitionSorter {
                 "HashGroupedOrder prepared column handle accounting overflow".to_string(),
             )
         })?;
-        if let Some(memory) = memory
+        // Refund admission on allocation/downcast failure or cancellation at a yield.
+        let mut refund = memory.map(crate::gather::ScratchReservation::new);
+        if let Some(refund) = &mut refund
             && growth > 0
         {
-            memory.try_grow(growth)?;
+            refund.try_grow(growth)?;
         }
-        // Refund admission on allocation/downcast failure or cancellation at a yield.
-        struct RefundOnDrop<'a>(Option<&'a MemoryReservation>, usize);
-        impl Drop for RefundOnDrop<'_> {
-            fn drop(&mut self) {
-                if let Some(memory) = self.0 {
-                    memory.shrink(self.1);
-                }
-            }
-        }
-        let mut refund = RefundOnDrop(memory, growth);
         let mut prepared = std::mem::take(&mut self.prepared_cols);
         prepared
             .try_reserve_exact(planned_cols.len())
@@ -427,7 +405,9 @@ impl PartitionSorter {
             );
         }
         self.prepared_cols = prepared;
-        refund.0 = None;
+        if let Some(refund) = &mut refund {
+            refund.disarm();
+        }
         Ok(())
     }
 
@@ -475,10 +455,10 @@ impl PartitionSorter {
                     MultiPackMode::PackedU128 => {
                         self.scratch.reserve_vec(rows, memory, SortScratch::U128)
                     }
-                    MultiPackMode::PerWordU192 | MultiPackMode::PackedU192 => {
+                    MultiPackMode::PackedU192 => {
                         self.scratch.reserve_vec(rows, memory, SortScratch::U192)
                     }
-                    MultiPackMode::PerWordU256 | MultiPackMode::PackedU256 => {
+                    MultiPackMode::PackedU256 => {
                         self.scratch.reserve_vec(rows, memory, SortScratch::U256)
                     }
                     MultiPackMode::PackedU320 => {
@@ -563,25 +543,16 @@ impl PartitionSorter {
                 }
             }
             SortStrategy::FixedMultiColumn { cols } => {
-                let mut total_bits = 0u32;
-                for (i, spec) in cols.iter().enumerate() {
-                    let col_nullable = (order_col_null_mask & (1u8 << i)) != 0;
-                    total_bits += spec.width + u32::from(col_nullable);
-                }
-                if total_bits <= 64 {
-                    Some(PreKeyWidth::U64)
-                } else if total_bits <= 128 {
-                    Some(PreKeyWidth::U128)
-                } else if total_bits <= 192 {
-                    Some(PreKeyWidth::U192)
-                } else if total_bits <= 256 {
-                    Some(PreKeyWidth::U256)
-                } else if total_bits <= 320 {
-                    Some(PreKeyWidth::U320)
-                } else if total_bits <= 384 {
-                    Some(PreKeyWidth::U384)
-                } else {
-                    None
+                match select_multi_pack_mode(cols, order_col_null_mask) {
+                    MultiPackMode::PackedU64 => Some(PreKeyWidth::U64),
+                    MultiPackMode::PackedU128 => Some(PreKeyWidth::U128),
+                    MultiPackMode::PackedU192 => Some(PreKeyWidth::U192),
+                    MultiPackMode::PackedU256 => Some(PreKeyWidth::U256),
+                    MultiPackMode::PackedU320 => Some(PreKeyWidth::U320),
+                    MultiPackMode::PackedU384 => Some(PreKeyWidth::U384),
+                    MultiPackMode::PackedU448
+                    | MultiPackMode::PackedU512
+                    | MultiPackMode::FullNullable => None,
                 }
             }
             SortStrategy::None | SortStrategy::RowFormat { .. } => None,
@@ -681,15 +652,23 @@ impl PartitionSorter {
         let col = &self.prepared_cols[0];
         let null_rank = u8::from(!options.nulls_first);
         Ok(if !(any_order_nulls && col.has_nulls) {
-            sort_single_scratch(rows, self.scratch.u64_mut(), |r| col.single_key(r, flip))
+            sort_scratch(
+                rows,
+                self.scratch.u64_mut(),
+                extract_single(|r| col.single_key(r, flip)),
+            )
         } else if width < 64 {
-            sort_single_scratch(rows, self.scratch.u64_mut(), |r| {
-                col.packed_nullable_key(r, flip, null_rank, width)
-            })
+            sort_scratch(
+                rows,
+                self.scratch.u64_mut(),
+                extract_single(|r| col.packed_nullable_key(r, flip, null_rank, width)),
+            )
         } else {
-            sort_single_scratch(rows, self.scratch.u128_mut(), |r| {
-                col.nullable_key(r, flip, null_rank)
-            })
+            sort_scratch(
+                rows,
+                self.scratch.u128_mut(),
+                extract_single(|r| col.nullable_key(r, flip, null_rank)),
+            )
         })
     }
 
@@ -702,88 +681,67 @@ impl PartitionSorter {
             unreachable!()
         };
         let n_cols = cols.len();
-        let null_mask = prepared_null_mask(&self.prepared_cols, any_order_nulls);
+        let prepared = &self.prepared_cols;
+        let null_mask = prepared_null_mask(prepared, any_order_nulls);
         let mode = select_multi_pack_mode(cols, null_mask);
 
         macro_rules! sort_packed {
-            ($scratch:ident) => {{
+            ($scratch:ident, $w:literal) => {{
                 let enc = build_packed_nullable_spec(cols, null_mask);
-                let prepared = &self.prepared_cols;
-                Ok(sort_scratch(rows, self.scratch.$scratch(), |chunk, out| {
-                    extract_packed(prepared, &enc[..n_cols], chunk, out);
-                }))
+                Ok(sort_scratch(
+                    rows,
+                    self.scratch.$scratch(),
+                    extract_single(|r| {
+                        packed_key::<$w, _>(
+                            prepared,
+                            &enc[..n_cols],
+                            (r.batch_idx as usize, r.row_idx as usize),
+                        )
+                    }),
+                ))
             }};
         }
 
         match mode {
             MultiPackMode::PackedU64 => {
-                let enc = build_packed_u64_spec(cols, null_mask);
-                let prepared = &self.prepared_cols;
-                Ok(sort_scratch(rows, self.scratch.u64_mut(), |chunk, out| {
-                    extract_packed_u64(prepared, &enc[..n_cols], chunk, out);
-                }))
-            }
-            MultiPackMode::PackedU128 => {
-                let prepared = &self.prepared_cols;
-                if null_mask == 0 {
-                    Ok(sort_scratch(rows, self.scratch.u128_mut(), |chunk, out| {
-                        extract_packed_u128_non_null(prepared, cols, chunk, out);
-                    }))
-                } else {
-                    let enc = build_packed_nullable_spec(cols, null_mask);
-                    Ok(sort_scratch(rows, self.scratch.u128_mut(), |chunk, out| {
-                        extract_packed_u128_nullable(
-                            prepared,
-                            &enc[..n_cols],
-                            chunk,
-                            out,
-                        );
-                    }))
-                }
-            }
-            MultiPackMode::PerWordU192 => {
-                let prepared = &self.prepared_cols;
-                let specs = build_word_enc_specs(cols, null_mask);
-                Ok(sort_scratch(rows, self.scratch.u192_mut(), |chunk, out| {
-                    extract_per_word_u64(prepared, &specs, chunk, out)
-                }))
-            }
-            MultiPackMode::PerWordU256 => {
-                let prepared = &self.prepared_cols;
-                let specs = build_word_enc_specs(cols, null_mask);
-                Ok(sort_scratch(rows, self.scratch.u256_mut(), |chunk, out| {
-                    extract_per_word_u64(prepared, &specs, chunk, out)
-                }))
-            }
-            MultiPackMode::PackedU192 => sort_packed!(u192_mut),
-            MultiPackMode::PackedU256 => sort_packed!(u256_mut),
-            MultiPackMode::PackedU320 => sort_packed!(u320_mut),
-            MultiPackMode::PackedU384 => sort_packed!(u384_mut),
-            MultiPackMode::PackedU448 => sort_packed!(u448_mut),
-            MultiPackMode::PackedU512 => sort_packed!(u512_mut),
-            MultiPackMode::FullNullable => {
-                let prepared = &self.prepared_cols;
+                let enc = build_packed_nullable_spec(cols, null_mask);
                 Ok(sort_scratch(
                     rows,
-                    self.scratch.full_nullable_mut(),
-                    |chunk, out| {
-                        out.extend(chunk.iter().map(|&r| {
-                            let pos = (r.batch_idx as usize, r.row_idx as usize);
-                            let mut key = [(0_u8, 0_u64); MAX_FIXED_MULTI_COLS];
-                            for ((slot, col), spec) in
-                                key.iter_mut().zip(prepared.iter()).zip(cols.iter())
-                            {
-                                *slot = if !col.has_nulls || col.is_valid(pos) {
-                                    (spec.valid_rank, col.sortable_key(pos, spec.flip))
-                                } else {
-                                    (spec.null_rank, 0)
-                                };
-                            }
-                            (key, r)
-                        }));
-                    },
+                    self.scratch.u64_mut(),
+                    extract_single(|r| {
+                        packed_key_u64(
+                            prepared,
+                            &enc[..n_cols],
+                            (r.batch_idx as usize, r.row_idx as usize),
+                        )
+                    }),
                 ))
             }
+            MultiPackMode::PackedU128 => sort_packed!(u128_mut, 2),
+            MultiPackMode::PackedU192 => sort_packed!(u192_mut, 3),
+            MultiPackMode::PackedU256 => sort_packed!(u256_mut, 4),
+            MultiPackMode::PackedU320 => sort_packed!(u320_mut, 5),
+            MultiPackMode::PackedU384 => sort_packed!(u384_mut, 6),
+            MultiPackMode::PackedU448 => sort_packed!(u448_mut, 7),
+            MultiPackMode::PackedU512 => sort_packed!(u512_mut, 8),
+            MultiPackMode::FullNullable => Ok(sort_scratch(
+                rows,
+                self.scratch.full_nullable_mut(),
+                extract_single(|r| {
+                    let pos = (r.batch_idx as usize, r.row_idx as usize);
+                    let mut key = [(0_u8, 0_u64); MAX_FIXED_MULTI_COLS];
+                    for ((slot, col), spec) in
+                        key.iter_mut().zip(prepared.iter()).zip(cols.iter())
+                    {
+                        *slot = if !col.has_nulls || col.is_valid(pos) {
+                            (spec.valid_rank, col.sortable_key(pos, spec.flip))
+                        } else {
+                            (spec.null_rank, 0)
+                        };
+                    }
+                    key
+                }),
+            )),
         }
     }
 
@@ -795,46 +753,24 @@ impl PartitionSorter {
         options: SortOptions,
         any_order_nulls: bool,
     ) -> Result<SortOutcome> {
+        macro_rules! sort_byte_arr {
+            ($arr:ty) => {
+                sort_bytes(rows, order_columns, options, |arr, idx| {
+                    let a = arr.as_any().downcast_ref::<$arr>()?;
+                    Some(a.is_valid(idx).then(|| AsRef::<[u8]>::as_ref(a.value(idx))))
+                })
+            };
+        }
         match kind {
             SingleColumnKind::Decimal128 => {
                 self.sort_decimal128(rows, order_columns, options, any_order_nulls)
             }
-            SingleColumnKind::Utf8 => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<StringArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx).as_bytes()))
-                })
-            }
-            SingleColumnKind::LargeUtf8 => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<LargeStringArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx).as_bytes()))
-                })
-            }
-            SingleColumnKind::Utf8View => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<StringViewArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx).as_bytes()))
-                })
-            }
-            SingleColumnKind::Binary => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<BinaryArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx)))
-                })
-            }
-            SingleColumnKind::LargeBinary => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<LargeBinaryArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx)))
-                })
-            }
-            SingleColumnKind::BinaryView => {
-                sort_bytes(rows, order_columns, options, |arr, idx| {
-                    let a = arr.as_any().downcast_ref::<BinaryViewArray>()?;
-                    Some(a.is_valid(idx).then(|| a.value(idx)))
-                })
-            }
+            SingleColumnKind::Utf8 => sort_byte_arr!(StringArray),
+            SingleColumnKind::LargeUtf8 => sort_byte_arr!(LargeStringArray),
+            SingleColumnKind::Utf8View => sort_byte_arr!(StringViewArray),
+            SingleColumnKind::Binary => sort_byte_arr!(BinaryArray),
+            SingleColumnKind::LargeBinary => sort_byte_arr!(LargeBinaryArray),
+            SingleColumnKind::BinaryView => sort_byte_arr!(BinaryViewArray),
             _ => unreachable!("fixed-width kinds are handled by sort_prepared_single"),
         }
     }

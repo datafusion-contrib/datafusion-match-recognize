@@ -28,7 +28,6 @@ use crate::execution::matching::graph::fallible_vec::filled;
 use crate::execution::matching::path::compact_path_node;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
 use crate::execution::matching::selection::AcceptingCandidate;
-use crate::execution::matching::selection::BestMatch;
 use crate::execution::storage::ReductionCarry;
 use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use crate::nfa::{AutomatonStateId, CompiledAutomaton};
@@ -543,17 +542,17 @@ impl LaneScanState {
         })?;
         let mut sel = if self.program.capacity.path_runs_per_lane == 0 {
             super::CompactSelection::from_extent(
-                winner.best_match.match_start_row,
+                winner.match_start_row,
                 winner.end_row,
-                winner.best_match.row,
+                winner.row,
             )?
         } else {
             super::CompactSelection::try_new(
                 &self.program,
                 self.view(self.incumbent_slot).history,
-                winner.best_match.match_start_row,
+                winner.match_start_row,
                 winner.end_row,
-                winner.best_match.row,
+                winner.row,
             )?
         };
         sel.pre_folded = self
@@ -831,7 +830,7 @@ impl LaneScanState {
         let lane = self.incumbent_view()?;
         let steps = incumbent
             .end_row
-            .checked_offset_from(incumbent.best_match.match_start_row)?
+            .checked_offset_from(incumbent.match_start_row)?
             .checked_add(PhysicalRowCount::new(1))?;
         Some((LanePathCursor::new(&self.program, lane.history), steps))
     }
@@ -1180,12 +1179,10 @@ impl LaneScanState {
             return Err(invalid());
         }
         Ok(AcceptingCandidate {
-            best_match: BestMatch {
-                path_end: compact_path_node(),
-                state_id,
-                row: position,
-                match_start_row: match_start,
-            },
+            path_end: compact_path_node(),
+            state_id,
+            row: position,
+            match_start_row: match_start,
             end_row,
         })
     }

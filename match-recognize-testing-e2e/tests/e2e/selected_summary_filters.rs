@@ -93,11 +93,16 @@ async fn filters_protect_arguments_and_hard_ordering_expressions() -> TestResult
 
         // NULL selections must also skip argument and ordering evaluation,
         // including aggregates with no selected rows at all.
-        let sql = sql.replace(
+        let null_filter = fallible_order.replace(
             "FILTER (WHERE i > 1)",
             "FILTER (WHERE i < 0 OR CAST(NULL AS BOOLEAN))",
         );
-        assert_eq!(run(&ctx, &sql).await?, run(&ctx, &reference(&sql)).await?);
+        let null_rows = run(&ctx, &null_filter).await?;
+        assert_eq!(
+            null_rows,
+            ["1 6 4 NULL NULL NULL NULL", "2 9 10 NULL NULL NULL NULL"]
+        );
+        assert_eq!(null_rows, run(&ctx, &reference(&null_filter)).await?);
     }
     Ok(())
 }

@@ -17,8 +17,8 @@
 
 use super::RouteConfig;
 use super::confidence::{
-    ConfidenceContextBuilder, TestResult, assert_plan_fragments, evaluator_read_counts,
-    run_query_lines, run_query_with_plan,
+    TestResult, assert_plan_fragments, evaluator_read_counts, run_query_lines,
+    run_query_with_plan,
 };
 
 async fn check_preparation(
@@ -29,9 +29,7 @@ async fn check_preparation(
     label: &str,
 ) -> TestResult<()> {
     for route in [RouteConfig::Default, RouteConfig::NoManagedAggregates] {
-        let ctx = ConfidenceContextBuilder::new(1, 2, route.match_recognize_config())
-            .build()
-            .await?;
+        let ctx = route.context(1, 2).await?;
         let (rows, plan) = run_query_with_plan(&ctx, query, label).await?;
         assert_eq!(rows, expected, "{label}/{route:?}");
         let explain = datafusion::physical_plan::displayable(plan.as_ref())

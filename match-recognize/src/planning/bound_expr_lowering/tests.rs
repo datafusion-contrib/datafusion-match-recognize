@@ -80,8 +80,6 @@ fn define_normalizer_with_symbols<'a>(
 fn timestamp_casts_use_seconds_for_int64_match_values() -> Result<()> {
     use datafusion::arrow::datatypes::TimeUnit;
 
-    let input_schema = test_input_schema();
-    let mut context = datafusion::common::config::ConfigOptions::default();
     let target = DataType::Timestamp(TimeUnit::Nanosecond, Some("+02:00".into()));
     for (clause, value, seconds) in [
         (
@@ -108,9 +106,9 @@ fn timestamp_casts_use_seconds_for_int64_match_values() -> Result<()> {
             false,
         ),
     ] {
-        let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
+        let lowered = lower_test_expr(
             clause,
-            ExprRole::Scalar,
+            false,
             BoundMatchExpr::Cast {
                 expr: Box::new(value),
                 data_type: target.clone(),
@@ -191,6 +189,13 @@ fn nav_physical(
             offset,
             default,
         }
+    })
+}
+
+fn field(name: &str) -> BoundMatchExpr {
+    BoundMatchExpr::PatternField(MatchPatternFieldRef {
+        symbol: "A".into(),
+        column: Column::from_name(name),
     })
 }
 
@@ -462,21 +467,18 @@ fn binary_lowering_preserves_leaf_roles_symbols_and_navigation_offsets() -> Resu
 
 #[test]
 fn binary_lowering_reports_isolated_child_errors() {
-    let input_schema = test_input_schema();
-    let mut context = datafusion::common::config::ConfigOptions::default();
     let field = |name| BoundMatchExpr::InputColumn(Column::from_name(name));
     for (left, right, expected) in [
         ("__mr_left", "price", "__mr_left"),
         ("price", "__mr_right", "__mr_right"),
     ] {
-        let error = define_normalizer(&mut context, &input_schema)
-            .lower_expr(
-                SourceClause::Define { symbol: "A" },
-                ExprRole::Scalar,
-                bound_binary(field(left), Operator::Minus, field(right)),
-            )
-            .unwrap_err()
-            .to_string();
+        let error = lower_test_expr(
+            SourceClause::Define { symbol: "A" },
+            false,
+            bound_binary(field(left), Operator::Minus, field(right)),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains(&format!("internal column '{expected}'")),
             "{error}"
@@ -546,22 +548,11 @@ fn builtin_count_of_each_exact_metadata_value_becomes_count_one() -> Result<()> 
 
 #[test]
 fn count_metadata_rewrite_preserves_ordinary_decorators_and_symbol_scope() -> Result<()> {
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let input_schema = test_input_schema();
-    let mut normalizer = define_normalizer(&mut context, &input_schema);
-    let symbol_price = BoundMatchExpr::PatternField(MatchPatternFieldRef {
-        symbol: "A".to_string(),
-        column: Column::from_name("price"),
-    });
-    let lowered = normalizer.lower_expr(
+    let lowered = lower_test_expr(
         SourceClause::Measures,
-        ExprRole::Scalar,
+        false,
         BoundMatchExpr::Aggregate(MatchAggregateCall {
-            filter: Some(Box::new(bound_binary(
-                symbol_price,
-                Operator::Gt,
-                BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
-            ))),
+            filter: Some(Box::new(positive(field("price")))),
             order_by: vec![source_price_sort(false, true)],
             null_treatment: Some(
                 datafusion::logical_expr::expr::NullTreatment::IgnoreNulls,
@@ -597,9 +588,8 @@ fn count_metadata_rewrite_preserves_ordinary_decorators_and_symbol_scope() -> Re
 
 #[test]
 fn all_rows_literal_counts_use_non_null_sequence_without_a_window() -> Result<()> {
-    let input_schema = test_input_schema();
     let schema = build_match_aware_schema(
-        &Arc::new(input_schema.clone()),
+        &Arc::new(test_input_schema()),
         &BTreeSet::from(["A".to_string()]),
     )?;
     for clause in [SourceClause::Measures, SourceClause::ExplicitOutput] {
@@ -609,13 +599,9 @@ fn all_rows_literal_counts_use_non_null_sequence_without_a_window() -> Result<()
             BoundMatchExpr::Literal(ScalarValue::Utf8(Some("row".to_string()))),
             BoundMatchExpr::InputExpr(lit("row")),
         ] {
-            let mut context = datafusion::common::config::ConfigOptions::default();
-            let mut normalizer = define_normalizer(&mut context, &input_schema);
-            normalizer.rows_per_match =
-                RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
-            let lowered = normalizer.lower_expr(
+            let lowered = lower_test_expr(
                 clause,
-                ExprRole::Scalar,
+                true,
                 aggregate_call("count", vec![argument], vec![]),
             )?;
             assert!(find_window_exprs([&lowered.expr]).is_empty());
@@ -634,19 +620,13 @@ fn all_rows_literal_counts_use_non_null_sequence_without_a_window() -> Result<()
         vec![],
     );
     lower_define_window(expression.clone())?;
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-        SourceClause::Measures,
-        ExprRole::Scalar,
-        expression,
-    )?;
+    let lowered = lower_test_expr(SourceClause::Measures, false, expression)?;
     assert!(matches!(lowered.expr, Expr::AggregateFunction(_)));
     Ok(())
 }
 
 #[test]
 fn all_rows_counts_with_value_or_decorator_semantics_keep_their_window() -> Result<()> {
-    let input_schema = test_input_schema();
     for kind in [
         "distinct",
         "filter",
@@ -680,13 +660,9 @@ fn all_rows_counts_with_value_or_decorator_semantics_keep_their_window() -> Resu
             "column" => aggregate.args = vec![source_price_column()],
             _ => unreachable!(),
         }
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let mut normalizer = define_normalizer(&mut context, &input_schema);
-        normalizer.rows_per_match =
-            RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
-        let lowered = normalizer.lower_expr(
+        let lowered = lower_test_expr(
             SourceClause::Measures,
-            ExprRole::Scalar,
+            true,
             BoundMatchExpr::Aggregate(aggregate),
         )?;
         assert!(matches!(lowered.expr, Expr::WindowFunction(_)), "{kind}");
@@ -736,19 +712,14 @@ fn same_name_custom_count_does_not_inherit_builtin_count_rewrites() {
 
 #[test]
 fn unqualified_first_in_all_rows_measures_filters_empty_rows() -> Result<()> {
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let input_schema = test_input_schema();
-    let mut normalizer = define_normalizer(&mut context, &input_schema);
-    normalizer.rows_per_match =
-        RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
-
-    let lowered = normalizer.lower_expr(
+    let lowered = lower_test_expr(
         SourceClause::Measures,
-        ExprRole::Scalar,
-        BoundMatchExpr::Navigation(MatchNavigation::First {
-            expr: Box::new(BoundMatchExpr::InputColumn(Column::from_name("price"))),
-            offset: None,
-        }),
+        true,
+        nav_logical(
+            true,
+            BoundMatchExpr::InputColumn(Column::from_name("price")),
+            None,
+        ),
     )?;
 
     let Expr::WindowFunction(window) = lowered.expr else {
@@ -768,32 +739,17 @@ fn unqualified_first_in_all_rows_measures_filters_empty_rows() -> Result<()> {
 fn one_row_match_edges_use_native_filtered_aggregates() -> Result<()> {
     for (navigation, expected, symbol) in [
         (
-            MatchNavigation::First {
-                expr: Box::new(source_price_column()),
-                offset: None,
-            },
+            nav_logical(true, source_price_column(), None),
             datafusion::functions_aggregate::first_last::first_value_udaf(),
             None,
         ),
         (
-            MatchNavigation::Last {
-                expr: Box::new(BoundMatchExpr::PatternField(MatchPatternFieldRef {
-                    symbol: "A".to_string(),
-                    column: Column::from_name("price"),
-                })),
-                offset: None,
-            },
+            nav_logical(false, field("price"), None),
             datafusion::functions_aggregate::first_last::last_value_udaf(),
             Some("A"),
         ),
     ] {
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let input_schema = test_input_schema();
-        let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-            SourceClause::Measures,
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(navigation),
-        )?;
+        let lowered = lower_test_expr(SourceClause::Measures, false, navigation)?;
         let Expr::AggregateFunction(aggregate) = lowered.expr else {
             panic!("ONE ROW FIRST/LAST must lower to an aggregate");
         };
@@ -815,7 +771,7 @@ fn one_row_match_edges_use_native_filtered_aggregates() -> Result<()> {
 }
 
 #[test]
-fn one_row_edge_carriers_use_native_group_states() -> Result<()> {
+fn one_row_edge_carriers_use_native_group_states_and_restore_nullable() -> Result<()> {
     let metadata = Metadata::new().with("logical", "value");
     for (logical_type, carrier_type) in [
         (DataType::Boolean, Some(DataType::Int8)),
@@ -824,118 +780,78 @@ fn one_row_edge_carriers_use_native_group_states() -> Result<()> {
             None,
         ),
     ] {
-        let input_schema = DFSchema::try_from_qualified_schema(
-            "t",
-            &Schema::new(vec![
-                Field::new("company", DataType::Utf8, true),
-                Field::new("ts", DataType::Int64, true),
-                Field::new("value", logical_type.clone(), true)
-                    .with_metadata(metadata.clone()),
-            ]),
-        )?;
-        let mut context = datafusion::common::config::ConfigOptions::default();
-        let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-            SourceClause::Measures,
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(MatchNavigation::First {
-                expr: Box::new(BoundMatchExpr::InputColumn(Column::from_name("value"))),
-                offset: None,
-            }),
-        )?;
+        for nullable in [true, false] {
+            for field_metadata in [Metadata::new(), metadata.clone()] {
+                let input_schema = DFSchema::try_from_qualified_schema(
+                    "t",
+                    &Schema::new(vec![
+                        Field::new("company", DataType::Utf8, true),
+                        Field::new("ts", DataType::Int64, true),
+                        Field::new("value", logical_type.clone(), nullable)
+                            .with_metadata(field_metadata.clone()),
+                    ]),
+                )?;
+                let mut context = datafusion::common::config::ConfigOptions::default();
+                let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
+                    SourceClause::Measures,
+                    ExprRole::Scalar,
+                    nav_logical(
+                        true,
+                        BoundMatchExpr::InputColumn(Column::from_name("value")),
+                        None,
+                    ),
+                )?;
 
-        let aggregate_expr = if carrier_type.is_some() {
-            let Expr::Cast(output_cast) = &lowered.expr else {
-                panic!("FIRST must restore its logical type after carrier aggregation");
-            };
-            assert_eq!(output_cast.field.data_type(), &logical_type);
-            assert_eq!(output_cast.field.metadata(), &metadata);
-            output_cast.expr.as_ref()
-        } else {
-            &lowered.expr
-        };
-        let Expr::AggregateFunction(aggregate) = aggregate_expr else {
-            panic!("FIRST must use a native aggregate without casting byte dictionaries");
-        };
-        assert_eq!(
-            aggregate.func,
-            datafusion::functions_aggregate::first_last::first_value_udaf()
-        );
-        assert_eq!(aggregate.params.order_by, vec![sequence_sort_expr()]);
-        assert_eq!(
-            aggregate.params.filter.as_deref(),
-            Some(&crate::planning::logical::selected_row_filter_expr())
-        );
-        if let Some(carrier_type) = carrier_type {
-            let [Expr::Cast(input_cast)] = aggregate.params.args.as_slice() else {
-                panic!("FIRST must cast its value to a native groups carrier");
-            };
-            assert_eq!(input_cast.field.data_type(), &carrier_type);
-            assert_eq!(input_cast.expr.as_ref(), &col("value"));
-        } else {
-            assert_eq!(aggregate.params.args, vec![col("value")]);
-        }
-        assert_eq!(
-            lowered.expr.to_field(&input_schema)?.1.metadata(),
-            &metadata
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn one_row_edge_carriers_restore_non_null_values_as_nullable() -> Result<()> {
-    let metadata = Metadata::new().with("logical", "value");
-    for logical_type in [
-        DataType::Boolean,
-        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
-    ] {
-        for field_metadata in [Metadata::new(), metadata.clone()] {
-            let input_schema = DFSchema::try_from_qualified_schema(
-                "t",
-                &Schema::new(vec![
-                    Field::new("company", DataType::Utf8, true),
-                    Field::new("ts", DataType::Int64, true),
-                    Field::new("value", logical_type.clone(), false)
-                        .with_metadata(field_metadata.clone()),
-                ]),
-            )?;
-            let mut context = datafusion::common::config::ConfigOptions::default();
-            let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
-                SourceClause::Measures,
-                ExprRole::Scalar,
-                BoundMatchExpr::Navigation(MatchNavigation::First {
-                    expr: Box::new(BoundMatchExpr::InputColumn(Column::from_name(
-                        "value",
-                    ))),
-                    offset: None,
-                }),
-            )?;
-
-            if logical_type == DataType::Boolean {
-                let Expr::Cast(output_cast) = &lowered.expr else {
-                    panic!("FIRST must restore Boolean after carrier aggregation");
+                let aggregate_expr = if carrier_type.is_some() {
+                    let Expr::Cast(output_cast) = &lowered.expr else {
+                        panic!(
+                            "FIRST must restore its logical type after carrier aggregation"
+                        );
+                    };
+                    // FIRST is NULL when its symbol is unmatched.
+                    assert!(output_cast.field.is_nullable(), "{logical_type}");
+                    assert_eq!(output_cast.field.data_type(), &logical_type);
+                    assert_eq!(output_cast.field.metadata(), &field_metadata);
+                    if field_metadata.is_empty() {
+                        assert_eq!(
+                            output_cast.field,
+                            Arc::new(Field::new("", logical_type.clone(), true)),
+                            "metadata-free restores must stay type-only casts"
+                        );
+                    }
+                    output_cast.expr.as_ref()
+                } else {
+                    &lowered.expr
                 };
-                // FIRST is NULL when its symbol is unmatched.
-                assert!(output_cast.field.is_nullable(), "{logical_type}");
-                assert_eq!(output_cast.field.data_type(), &logical_type);
-                assert_eq!(output_cast.field.metadata(), &field_metadata);
-                if field_metadata.is_empty() {
-                    assert_eq!(
-                        output_cast.field,
-                        Arc::new(Field::new("", logical_type.clone(), true)),
-                        "metadata-free restores must stay type-only casts"
+                let Expr::AggregateFunction(aggregate) = aggregate_expr else {
+                    panic!(
+                        "FIRST must use a native aggregate without casting byte dictionaries"
                     );
-                }
-            } else {
-                let Expr::AggregateFunction(aggregate) = &lowered.expr else {
-                    panic!("FIRST must preserve the byte dictionary without casts");
                 };
-                assert_eq!(aggregate.params.args, vec![col("value")]);
+                assert_eq!(
+                    aggregate.func,
+                    datafusion::functions_aggregate::first_last::first_value_udaf()
+                );
+                assert_eq!(aggregate.params.order_by, vec![sequence_sort_expr()]);
+                assert_eq!(
+                    aggregate.params.filter.as_deref(),
+                    Some(&crate::planning::logical::selected_row_filter_expr())
+                );
+                if let Some(carrier_type) = &carrier_type {
+                    let [Expr::Cast(input_cast)] = aggregate.params.args.as_slice()
+                    else {
+                        panic!("FIRST must cast its value to a native groups carrier");
+                    };
+                    assert_eq!(input_cast.field.data_type(), carrier_type);
+                    assert_eq!(input_cast.expr.as_ref(), &col("value"));
+                } else {
+                    assert_eq!(aggregate.params.args, vec![col("value")]);
+                }
+                let (_, field) = lowered.expr.to_field(&input_schema)?;
+                assert!(field.is_nullable(), "{logical_type}");
+                assert_eq!(field.data_type(), &logical_type);
+                assert_eq!(field.metadata(), &field_metadata);
             }
-            let (_, field) = lowered.expr.to_field(&input_schema)?;
-            assert!(field.is_nullable(), "{logical_type}");
-            assert_eq!(field.data_type(), &logical_type);
-            assert_eq!(field.metadata(), &field_metadata);
         }
     }
     Ok(())
@@ -964,22 +880,9 @@ fn output_navigation_offsets_ignore_define_navigation() -> Result<()> {
 
 #[test]
 fn omitted_navigation_offset_defaults_to_one_and_null_offset_is_rejected() -> Result<()> {
-    for is_next in [false, true] {
-        let expr = Box::new(BoundMatchExpr::InputColumn(Column::from_name("price")));
-        let navigation = if is_next {
-            MatchNavigation::Next {
-                expr: expr.clone(),
-                offset: None,
-                default: None,
-            }
-        } else {
-            MatchNavigation::Prev {
-                expr: expr.clone(),
-                offset: None,
-                default: None,
-            }
-        };
-        let window = lower_define_window(BoundMatchExpr::Navigation(navigation))?;
+    let price = BoundMatchExpr::InputColumn(Column::from_name("price"));
+    for prev in [true, false] {
+        let window = lower_define_window(nav_physical(prev, price.clone(), None, None))?;
         assert_eq!(
             window.params.args,
             [
@@ -990,25 +893,17 @@ fn omitted_navigation_offset_defaults_to_one_and_null_offset_is_rejected() -> Re
         );
 
         for null_offset in [
-            BoundMatchExpr::Literal(ScalarValue::Null),
-            BoundMatchExpr::Literal(ScalarValue::Int64(None)),
-            BoundMatchExpr::Literal(ScalarValue::UInt64(None)),
+            ScalarValue::Null,
+            ScalarValue::Int64(None),
+            ScalarValue::UInt64(None),
         ] {
-            let navigation = if is_next {
-                MatchNavigation::Next {
-                    expr: expr.clone(),
-                    offset: Some(Box::new(null_offset)),
-                    default: None,
-                }
-            } else {
-                MatchNavigation::Prev {
-                    expr: expr.clone(),
-                    offset: Some(Box::new(null_offset)),
-                    default: None,
-                }
-            };
-            let error = lower_define_window(BoundMatchExpr::Navigation(navigation))
-                .expect_err("null physical navigation offset must fail");
+            let error = lower_define_window(nav_physical(
+                prev,
+                price.clone(),
+                Some(null_offset),
+                None,
+            ))
+            .expect_err("null physical navigation offset must fail");
             assert!(
                 error
                     .to_string()
@@ -1061,14 +956,8 @@ fn define_last_of_defining_symbol_is_the_current_row() -> Result<()> {
             navigation_operand(qualifier, metadata)
         };
         let expr = match kind {
-            "last" | "volatile" => BoundMatchExpr::Navigation(MatchNavigation::Last {
-                expr: Box::new(value),
-                offset: None,
-            }),
-            "first" => BoundMatchExpr::Navigation(MatchNavigation::First {
-                expr: Box::new(value),
-                offset: None,
-            }),
+            "last" | "volatile" => nav_logical(false, value, None),
+            "first" => nav_logical(true, value, None),
             _ => value,
         };
         let mut context = datafusion::common::config::ConfigOptions::default();
@@ -1102,11 +991,9 @@ fn define_last_of_defining_symbol_is_the_current_row() -> Result<()> {
         }
     }
     // CLASSIFIER in the defining symbol is another current-row substitution.
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let input_schema = test_input_schema();
-    let lowered = define_normalizer(&mut context, &input_schema).lower_expr(
+    let lowered = lower_test_expr(
         SourceClause::Define { symbol: "A" },
-        ExprRole::Scalar,
+        false,
         BoundMatchExpr::Metadata(MatchMetadataFunction::Classifier),
     )?;
 
@@ -1117,25 +1004,62 @@ fn define_last_of_defining_symbol_is_the_current_row() -> Result<()> {
     Ok(())
 }
 
-fn field(name: &str) -> BoundMatchExpr {
-    BoundMatchExpr::PatternField(MatchPatternFieldRef {
-        symbol: "A".into(),
-        column: Column::from_name(name),
-    })
-}
-
-fn assert_current_row_stays_static(
+fn assert_current_row_lowering(
     schema: &DFSchema,
     predicate: BoundMatchExpr,
+    precomputable: bool,
 ) -> Result<()> {
     let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, schema);
+    let empty = BTreeSet::new();
+    let static_analysis = StaticAnalysis::new(&empty);
+
+    // Purely row-local predicates keep current-row lowering even when fallible.
     let lowered = normalizer.lower_define("A", predicate.clone(), &predicate)?;
     assert!(
-        is_static(&lowered.expr, StaticAnalysis::new(&BTreeSet::new())),
+        is_static(&lowered.expr, static_analysis),
         "{predicate:?} lowered to {}",
         lowered.expr,
     );
+    assert!(
+        find_window_exprs([&lowered.expr]).is_empty(),
+        "static predicate should not emit windows: {predicate:?} -> {}",
+        lowered.expr,
+    );
+
+    // Mixed predicates with match state keep current-row lowering only when
+    // precomputable; fallible cases fall back to CurrentRow::Disabled (mr_last).
+    let mixed = bound_binary(
+        predicate.clone(),
+        Operator::And,
+        positive(BoundMatchExpr::Metadata(MatchMetadataFunction::MatchNumber)),
+    );
+    let lowered = normalizer.lower_define("A", mixed.clone(), &mixed)?;
+    assert!(
+        !is_static(&lowered.expr, static_analysis),
+        "mixed predicate must be match-aware: {mixed:?} -> {}",
+        lowered.expr,
+    );
+    let windows = find_window_exprs([&lowered.expr]);
+    if precomputable {
+        assert!(
+            windows.is_empty(),
+            "safe mixed predicate should keep current-row lowering: {predicate:?} -> {}",
+            lowered.expr,
+        );
+    } else {
+        let mr_last =
+            WindowFunctionDefinition::WindowUDF(crate::functions::udwf::mr_last_udwf());
+        assert!(
+            !windows.is_empty()
+                && windows.iter().all(|expr| matches!(
+                    expr,
+                    Expr::WindowFunction(window) if window.fun == mr_last
+                )),
+            "fallible mixed predicate should fall back to mr_last: {predicate:?} -> {}",
+            lowered.expr,
+        );
+    }
     Ok(())
 }
 
@@ -1149,36 +1073,49 @@ fn current_row_lowering_separates_demanded_scalars_from_residual_predicates() ->
         data_type,
     };
     let schema = test_input_schema();
-    for predicate in [
-        compare(field("price"), number.clone()),
-        compare(field("company"), number.clone()),
-        compare(cast(DataType::Float64), number.clone()),
-        compare(cast(DataType::Int8), number.clone()),
-        compare(
-            bound_binary(field("price"), Operator::Plus, number.clone()),
-            number,
+    for (predicate, precomputable) in [
+        (compare(field("price"), number.clone()), true),
+        (compare(field("company"), number.clone()), false),
+        (compare(cast(DataType::Float64), number.clone()), true),
+        (compare(cast(DataType::Int8), number.clone()), false),
+        (
+            compare(
+                bound_binary(field("price"), Operator::Plus, number.clone()),
+                number,
+            ),
+            true,
         ),
-        BoundMatchExpr::InList {
-            expr: Box::new(BoundMatchExpr::Literal(ScalarValue::Null)),
-            list: vec![field("company"), source_price_column()],
-            negated: false,
-        },
-        compare(
-            field("company"),
-            BoundMatchExpr::Literal(ScalarValue::Utf8(Some("ok".into()))),
+        (
+            BoundMatchExpr::InList {
+                expr: Box::new(BoundMatchExpr::Literal(ScalarValue::Null)),
+                list: vec![field("company"), source_price_column()],
+                negated: false,
+            },
+            false,
+        ),
+        (
+            compare(
+                field("company"),
+                BoundMatchExpr::Literal(ScalarValue::Utf8(Some("ok".into()))),
+            ),
+            true,
         ),
     ] {
-        assert_current_row_stays_static(&schema, predicate)?;
+        assert_current_row_lowering(&schema, predicate, precomputable)?;
     }
     Ok(())
 }
 
 #[test]
 fn current_row_lowering_shares_nested_arithmetic_safety() -> Result<()> {
-    for (data_type, one) in [
-        (DataType::Decimal128(15, 2), ScalarValue::Int64(Some(1))),
-        (DataType::Float32, ScalarValue::Float32(Some(1.0))),
-        (DataType::Float64, ScalarValue::Float64(Some(1.0))),
+    for (data_type, one, divide_safe) in [
+        (
+            DataType::Decimal128(15, 2),
+            ScalarValue::Int64(Some(1)),
+            false,
+        ),
+        (DataType::Float32, ScalarValue::Float32(Some(1.0)), true),
+        (DataType::Float64, ScalarValue::Float64(Some(1.0)), true),
     ] {
         let net = bound_binary(
             field("price"),
@@ -1193,108 +1130,77 @@ fn current_row_lowering_shares_nested_arithmetic_safety() -> Result<()> {
             Field::new("price", data_type.clone(), true),
             Field::new("discount", data_type, true),
         ]))?;
-        for value in [
-            net.clone(),
-            bound_binary(net, Operator::Divide, field("price")),
+        for (value, precomputable) in [
+            (net.clone(), true),
+            (
+                bound_binary(net, Operator::Divide, field("price")),
+                divide_safe,
+            ),
         ] {
             let predicate = bound_binary(
                 value,
                 Operator::Gt,
                 BoundMatchExpr::Literal(ScalarValue::Int64(Some(100))),
             );
-            assert_current_row_stays_static(&input_schema, predicate)?;
+            assert_current_row_lowering(&input_schema, predicate, precomputable)?;
         }
     }
     Ok(())
 }
 
 #[test]
-fn define_prev_keeps_the_value_type_for_both_evaluation_paths() -> Result<()> {
+fn define_prev_next_keeps_value_or_default_type_for_both_evaluation_paths() -> Result<()>
+{
     let schema = test_input_schema();
     let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
-    for (value, deferred) in [(col("price"), false), (col("price") / col("ts"), true)] {
-        let navigation = MatchNavigation::Prev {
-            expr: Box::new(BoundMatchExpr::InputExpr(value)),
-            offset: Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(Some(
-                1,
-            ))))),
-            default: Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Float64(
-                Some(7.5),
-            )))),
-        };
-        let lowered = normalizer.lower_expr(
-            SourceClause::Define { symbol: "A" },
-            ExprRole::Scalar,
-            BoundMatchExpr::Navigation(navigation),
-        )?;
-        if deferred {
-            assert!(matches!(lowered.expr, Expr::Case(_)));
-        } else {
-            assert!(matches!(lowered.expr, Expr::WindowFunction(_)));
-        }
-        assert_eq!(lowered.expr.get_type(&schema)?, DataType::Int64);
-    }
-    Ok(())
-}
-
-#[test]
-fn define_prev_next_fallible_null_value_keeps_default_type() -> Result<()> {
-    let schema = test_input_schema();
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let mut normalizer = define_normalizer(&mut context, &schema);
-    let safe_null = Expr::Case(Case::new(
-        None,
-        vec![(
-            Box::new(col("ts").gt(lit(0_i64))),
-            Box::new(lit(ScalarValue::Null)),
-        )],
-        None,
-    ));
-    let fallible_null = Expr::Case(Case::new(
-        None,
-        vec![(
-            Box::new((lit(1_i64) / col("ts")).gt(lit(0_i64))),
-            Box::new(lit(ScalarValue::Null)),
-        )],
-        None,
-    ));
-    for is_prev in [true, false] {
-        for (value, deferred) in [(&safe_null, false), (&fallible_null, true)] {
-            for (default, expected_type) in [
-                (ScalarValue::Int64(Some(42)), DataType::Int64),
-                (ScalarValue::Int64(None), DataType::Int64),
-                (ScalarValue::Boolean(None), DataType::Boolean),
-                (ScalarValue::Null, DataType::Null),
-            ] {
-                let navigation = if is_prev {
-                    MatchNavigation::Prev {
-                        expr: Box::new(BoundMatchExpr::InputExpr(value.clone())),
-                        offset: Some(Box::new(BoundMatchExpr::Literal(
-                            ScalarValue::Int64(Some(1)),
-                        ))),
-                        default: Some(Box::new(BoundMatchExpr::Literal(default))),
-                    }
-                } else {
-                    MatchNavigation::Next {
-                        expr: Box::new(BoundMatchExpr::InputExpr(value.clone())),
-                        offset: Some(Box::new(BoundMatchExpr::Literal(
-                            ScalarValue::Int64(Some(1)),
-                        ))),
-                        default: Some(Box::new(BoundMatchExpr::Literal(default))),
-                    }
-                };
+    let null_case = |cond| {
+        Expr::Case(Case::new(
+            None,
+            vec![(Box::new(cond), Box::new(lit(ScalarValue::Null)))],
+            None,
+        ))
+    };
+    let int_defaults = [(ScalarValue::Float64(Some(7.5)), DataType::Int64)];
+    let null_defaults = [
+        (ScalarValue::Int64(Some(42)), DataType::Int64),
+        (ScalarValue::Int64(None), DataType::Int64),
+        (ScalarValue::Boolean(None), DataType::Boolean),
+        (ScalarValue::Null, DataType::Null),
+    ];
+    let cases = [
+        (col("price"), false, int_defaults.as_slice()),
+        (col("price") / col("ts"), true, int_defaults.as_slice()),
+        (
+            null_case(col("ts").gt(lit(0_i64))),
+            false,
+            null_defaults.as_slice(),
+        ),
+        (
+            null_case((lit(1_i64) / col("ts")).gt(lit(0_i64))),
+            true,
+            null_defaults.as_slice(),
+        ),
+    ];
+    for prev in [true, false] {
+        for (value, deferred, defaults) in &cases {
+            for (default, expected_type) in *defaults {
                 let lowered = normalizer.lower_expr(
                     SourceClause::Define { symbol: "A" },
                     ExprRole::Scalar,
-                    BoundMatchExpr::Navigation(navigation),
+                    nav_physical(
+                        prev,
+                        BoundMatchExpr::InputExpr(value.clone()),
+                        Some(ScalarValue::Int64(Some(1))),
+                        Some(default.clone()),
+                    ),
                 )?;
-                if deferred {
+                if *deferred {
                     assert!(matches!(lowered.expr, Expr::Case(_)));
                 } else {
                     assert!(matches!(lowered.expr, Expr::WindowFunction(_)));
                 }
-                assert_eq!(lowered.expr.get_type(&schema)?, expected_type);
+                assert_eq!(&lowered.expr.get_type(&schema)?, expected_type);
             }
         }
     }
@@ -1321,20 +1227,12 @@ fn define_prev_next_separates_input_and_match_dependent_navigation() -> Result<(
         ("next", Some("A"), true, "__mr_next_agg", false),
         ("next", Some("B"), true, "__mr_next_agg", false),
     ] {
-        let value = navigation_operand(qualifier, metadata);
-        let navigation = match name {
-            "prev" => MatchNavigation::Prev {
-                expr: Box::new(value),
-                offset: None,
-                default: None,
-            },
-            "next" => MatchNavigation::Next {
-                expr: Box::new(value),
-                offset: None,
-                default: None,
-            },
-            _ => unreachable!(),
-        };
+        let expr = nav_physical(
+            name == "prev",
+            navigation_operand(qualifier, metadata),
+            None,
+            None,
+        );
         let mut context = datafusion::common::config::ConfigOptions::default();
         let input_schema = test_input_schema();
         let mut normalizer = define_normalizer_with_symbols(
@@ -1345,7 +1243,7 @@ fn define_prev_next_separates_input_and_match_dependent_navigation() -> Result<(
         let lowered = normalizer.lower_expr(
             SourceClause::Define { symbol: "A" },
             ExprRole::Scalar,
-            BoundMatchExpr::Navigation(navigation),
+            expr,
         )?;
         let Expr::WindowFunction(window) = &lowered.expr else {
             panic!("expected DEFINE {name} to lower to a window expression");
@@ -1437,13 +1335,7 @@ fn define_aggregate_filters_require_boolean_before_folding() -> Result<()> {
     let mut context = datafusion::common::config::ConfigOptions::default();
     let mut normalizer = define_normalizer(&mut context, &schema);
     for (name, arg) in [
-        (
-            "sum",
-            BoundMatchExpr::PatternField(MatchPatternFieldRef {
-                symbol: "A".into(),
-                column: Column::from_name("price"),
-            }),
-        ),
+        ("sum", field("price")),
         (
             "count",
             BoundMatchExpr::Literal(ScalarValue::Int64(Some(1))),
@@ -1489,18 +1381,10 @@ fn define_aggregate_filter_is_folded_into_nullable_args() -> Result<()> {
         SourceClause::Define { symbol: "A" },
         ExprRole::Scalar,
         BoundMatchExpr::Aggregate(MatchAggregateCall {
-            filter: Some(Box::new(bound_binary(
-                BoundMatchExpr::InputColumn(Column::from_name("price")),
-                Operator::Gt,
-                BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
-            ))),
-            ..plain_aggregate(
-                "sum",
-                vec![BoundMatchExpr::PatternField(MatchPatternFieldRef {
-                    symbol: "A".to_string(),
-                    column: Column::from_name("price"),
-                })],
-            )
+            filter: Some(Box::new(positive(BoundMatchExpr::InputColumn(
+                Column::from_name("price"),
+            )))),
+            ..plain_aggregate("sum", vec![field("price")])
         }),
     )?;
 
@@ -1701,7 +1585,6 @@ fn count_distinct_symbol_wildcard_is_rejected() {
 
 #[test]
 fn all_rows_aggregate_order_by_is_rejected() {
-    let input_schema = test_input_schema();
     for clause in [SourceClause::Measures, SourceClause::ExplicitOutput] {
         for call in [
             aggregate_call(
@@ -1715,12 +1598,7 @@ fn all_rows_aggregate_order_by_is_rejected() {
                 vec![source_price_sort(false, true)],
             ),
         ] {
-            let mut context = datafusion::common::config::ConfigOptions::default();
-            let mut normalizer = define_normalizer(&mut context, &input_schema);
-            normalizer.rows_per_match =
-                RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
-            let err = normalizer
-                .lower_expr(clause, ExprRole::Scalar, call)
+            let err = lower_test_expr(clause, true, call)
                 .expect_err("ALL ROWS PER MATCH aggregate ORDER BY should be rejected");
             assert!(
                 matches!(err, datafusion::common::DataFusionError::Plan(_)),
@@ -2084,11 +1962,6 @@ fn zero_offset_compound_navigation_preserves_typed_null_default() -> Result<()> 
     let mut normalizer = define_normalizer(&mut context, &schema);
     for clause in [SourceClause::Define { symbol: "A" }, SourceClause::Measures] {
         // PREV(FIRST(CASE WHEN ts > 0 THEN NULL END, 0), 0, CAST(NULL AS BIGINT)) must return Int64.
-        let zero = || {
-            Some(Box::new(BoundMatchExpr::Literal(ScalarValue::Int64(Some(
-                0,
-            )))))
-        };
         let null_with_col = BoundMatchExpr::Case {
             expr: None,
             when_then: vec![(
@@ -2101,11 +1974,8 @@ fn zero_offset_compound_navigation_preserves_typed_null_default() -> Result<()> 
             clause,
             ExprRole::Scalar,
             BoundMatchExpr::Navigation(MatchNavigation::Prev {
-                expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::First {
-                    expr: Box::new(null_with_col),
-                    offset: zero(),
-                })),
-                offset: zero(),
+                expr: Box::new(nav_logical(true, null_with_col, Some(0_i64.into()))),
+                offset: Some(Box::new(BoundMatchExpr::Literal(0_i64.into()))),
                 default: Some(Box::new(BoundMatchExpr::Cast {
                     expr: Box::new(BoundMatchExpr::Literal(ScalarValue::Null)),
                     data_type: DataType::Int64,
@@ -2123,37 +1993,15 @@ fn zero_offset_compound_navigation_preserves_typed_null_default() -> Result<()> 
 
 #[test]
 fn navigation_requires_column_reference_or_classifier() -> Result<()> {
-    let schema = test_input_schema();
-    let mut context = datafusion::common::config::ConfigOptions::default();
-    let mut normalizer = define_normalizer(&mut context, &schema);
     let constant = BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)));
     let match_num = BoundMatchExpr::Metadata(MatchMetadataFunction::MatchNumber);
     for bad in [
-        MatchNavigation::First {
-            expr: Box::new(constant.clone()),
-            offset: None,
-        },
-        MatchNavigation::Last {
-            expr: Box::new(match_num.clone()),
-            offset: None,
-        },
-        MatchNavigation::Prev {
-            expr: Box::new(constant.clone()),
-            offset: None,
-            default: None,
-        },
-        MatchNavigation::Next {
-            expr: Box::new(match_num),
-            offset: None,
-            default: None,
-        },
+        nav_logical(true, constant.clone(), None),
+        nav_logical(false, match_num.clone(), None),
+        nav_physical(true, constant, None, None),
+        nav_physical(false, match_num, None, None),
     ] {
-        let error = normalizer
-            .lower_expr(
-                SourceClause::Measures,
-                ExprRole::Scalar,
-                BoundMatchExpr::Navigation(bad),
-            )
+        let error = lower_test_expr(SourceClause::Measures, false, bad)
             .expect_err("navigation without column ref or CLASSIFIER() must fail");
         assert!(
             error
@@ -2163,13 +2011,14 @@ fn navigation_requires_column_reference_or_classifier() -> Result<()> {
         );
     }
     // CLASSIFIER() is a valid row-pattern reference for navigation.
-    normalizer.lower_expr(
+    lower_test_expr(
         SourceClause::Measures,
-        ExprRole::Scalar,
-        BoundMatchExpr::Navigation(MatchNavigation::First {
-            expr: Box::new(BoundMatchExpr::Metadata(MatchMetadataFunction::Classifier)),
-            offset: None,
-        }),
+        false,
+        nav_logical(
+            true,
+            BoundMatchExpr::Metadata(MatchMetadataFunction::Classifier),
+            None,
+        ),
     )?;
     Ok(())
 }
@@ -2331,25 +2180,15 @@ fn deferred_static_navigation_probes_coercions_for_the_default_type() -> Result<
     ] {
         let value = coalesce(vec![col("x") / col("y"), fallback]);
         for prev in [true, false] {
-            let expr = Box::new(BoundMatchExpr::InputExpr(value.clone()));
-            let default_expr = Some(Box::new(BoundMatchExpr::Literal(default.clone())));
-            let navigation = if prev {
-                MatchNavigation::Prev {
-                    expr,
-                    offset: None,
-                    default: default_expr,
-                }
-            } else {
-                MatchNavigation::Next {
-                    expr,
-                    offset: None,
-                    default: default_expr,
-                }
-            };
             let lowered = normalizer.lower_expr(
                 SourceClause::Define { symbol: "A" },
                 ExprRole::Scalar,
-                BoundMatchExpr::Navigation(navigation),
+                nav_physical(
+                    prev,
+                    BoundMatchExpr::InputExpr(value.clone()),
+                    None,
+                    Some(default.clone()),
+                ),
             )?;
             let Expr::Case(case) = &lowered.expr else {
                 panic!("fallible navigation must remain demand evaluated");
@@ -2401,11 +2240,7 @@ fn deferred_prev_keeps_timestamp_coercions_for_the_session_analyzer() -> Result<
     let lowered = normalizer.lower_expr(
         SourceClause::Define { symbol: "A" },
         ExprRole::Scalar,
-        BoundMatchExpr::Navigation(MatchNavigation::Prev {
-            expr: Box::new(BoundMatchExpr::InputExpr(value.clone())),
-            offset: None,
-            default: None,
-        }),
+        nav_physical(true, BoundMatchExpr::InputExpr(value.clone()), None, None),
     )?;
     let Expr::Case(case) = &lowered.expr else {
         panic!("fallible PREV must remain demand evaluated");
@@ -2521,14 +2356,20 @@ fn all_rows_measure_windows_guard_args_when_materialized() -> Result<()> {
     let mut normalizer = define_normalizer(&mut context, &schema);
     normalizer.rows_per_match =
         RowsPerMatch::AllRows(crate::core::EmptyMatchesMode::Show);
-    for arg in [
-        source_price_column(),
-        bound_binary(
-            BoundMatchExpr::Literal(ScalarValue::Int64(Some(1))),
-            Operator::Divide,
-            source_price_column(),
+    for (arg, expect_safe) in [
+        (source_price_column(), true),
+        (
+            bound_binary(
+                BoundMatchExpr::Literal(ScalarValue::Int64(Some(1))),
+                Operator::Divide,
+                source_price_column(),
+            ),
+            false,
         ),
-        BoundMatchExpr::InputExpr(datafusion::functions::math::random().call(vec![])),
+        (
+            BoundMatchExpr::InputExpr(datafusion::functions::math::random().call(vec![])),
+            false,
+        ),
     ] {
         let lowered = normalizer.lower_expr(
             SourceClause::Measures,
@@ -2542,13 +2383,7 @@ fn all_rows_measure_windows_guard_args_when_materialized() -> Result<()> {
                 ..plain_aggregate("sum", vec![arg])
             }),
         )?;
-        let Expr::WindowFunction(original) = &lowered.expr else {
-            panic!("window")
-        };
-        let safe = crate::planning::expr_safety::can_discard_scalar(
-            &original.params.args[0],
-            Some(normalizer.expression_schema.as_ref()),
-        );
+        assert!(matches!(lowered.expr, Expr::WindowFunction(_)));
         let input = LogicalPlan::EmptyRelation(EmptyRelation {
             produce_one_row: false,
             schema: Arc::clone(&normalizer.expression_schema),
@@ -2564,7 +2399,7 @@ fn all_rows_measure_windows_guard_args_when_materialized() -> Result<()> {
         let LogicalPlan::Window(window) = &plan else {
             panic!("window plan")
         };
-        if safe {
+        if expect_safe {
             let expected = LogicalPlanBuilder::window_plan(
                 input,
                 bindings.aliased_expressions_from(0),

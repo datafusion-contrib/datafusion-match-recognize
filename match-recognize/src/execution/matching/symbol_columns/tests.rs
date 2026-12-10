@@ -37,15 +37,13 @@ fn nullable_boolean_rows_prechecks_and_clipped_presence_follow_sql_is_true() {
         ),
         ([false; 4], [false; 4], false),
     ] {
-        let first = nullable_true_bit(vec![true, true], validity[..2].to_vec());
-        let second = nullable_true_bit(vec![true, false], validity[2..].to_vec());
-        assert!(first.value(0) && !first.is_valid(0));
-        let provider = MultiBatchBoolColumns::with_offsets(
-            vec![vec![first.clone(), second.clone()]; 2],
-            vec![vec![first, second]],
+        let column = nullable_true_bit(vec![true, true, true, false], validity.to_vec());
+        assert!(column.value(0) && !column.is_valid(0));
+        let provider = MultiBatchBoolColumns::from_columns(
+            vec![Some(column.clone()); 2],
+            vec![column],
             vec![None, None, None, Some(0)],
-            vec![2, 4],
-            vec![0, 0],
+            4,
         );
         for (start, end, expected_presence) in
             [(0, 4, present), (1, 4, present), (2, 4, false)]

@@ -139,6 +139,30 @@ async fn run_concat(ctx: &SessionContext, sql: &str) -> Result<RecordBatch> {
     Ok(plan_and_collect(ctx, sql).await?.1)
 }
 
+async fn assert_bucket_filter_matches_ref(
+    ctx: &SessionContext,
+    sql: &str,
+    require_single_partition: bool,
+    label: &str,
+) -> Result<(Arc<dyn ExecutionPlan>, RecordBatch)> {
+    let reference = sql.replace("WHERE bucket_id = 105", "WHERE bucket_id IN (105, -1)");
+    assert_ne!(reference, sql, "{label}: missing bucket_id = 105 filter");
+    let (plan, actual) = plan_and_collect(ctx, sql).await?;
+    if require_single_partition {
+        assert_eq!(
+            plan.output_partitioning().partition_count(),
+            1,
+            "{label}: must keep single-partition root"
+        );
+    }
+    assert_eq!(
+        actual,
+        run_concat(ctx, &reference).await?,
+        "{label}: rows mismatch"
+    );
+    Ok((plan, actual))
+}
+
 const SKEWED_CTE: &str = "
 WITH skewed AS (
     SELECT
@@ -153,30 +177,48 @@ WITH skewed AS (
     FROM items
 )";
 
+fn skewed_ab_mr(measures: &str, rows_per_match: &str) -> String {
+    format!(
+        "MATCH_RECOGNIZE (
+            PARTITION BY skew_bucket ORDER BY seq, l_orderkey
+            MEASURES {measures}
+            {rows_per_match} PATTERN (A B)
+            DEFINE A AS qty <= 15, B AS qty > 15
+        )"
+    )
+}
+
+fn end_qty_query() -> String {
+    format!(
+        "SELECT bucket_id, start_order, end_qty FROM skewed {} WHERE bucket_id = 105",
+        skewed_ab_mr(
+            "FIRST(skew_bucket) AS bucket_id, FIRST(A.l_orderkey) AS start_order, LAST(B.qty) AS end_qty",
+            "ONE ROW PER MATCH",
+        ),
+    )
+}
+
 #[tokio::test]
 async fn upstream_datafusion_56_reproducer_fails_without_repair_and_succeeds_with_it()
 -> Result<()> {
     let dir = TempDataDir::new("repair_repro")?;
     let file = write_skewed_arrow(&dir).await?;
 
+    let mr = skewed_ab_mr(
+        "FIRST(skew_bucket) AS bucket_id, FIRST(A.l_orderkey) AS start_order, COUNT(*) AS match_len",
+        "ONE ROW PER MATCH",
+    );
     let post_filter_sql = format!(
         "{SKEWED_CTE}
-        SELECT bucket_id, start_order, match_len
-        FROM skewed
-        MATCH_RECOGNIZE (
-            PARTITION BY skew_bucket
-            ORDER BY seq, l_orderkey
-            MEASURES
-                FIRST(skew_bucket) AS bucket_id,
-                FIRST(A.l_orderkey) AS start_order,
-                COUNT(*) AS match_len
-            ONE ROW PER MATCH
-            PATTERN (A B)
-            DEFINE
-                A AS qty <= 15,
-                B AS qty > 15
-        )
+        SELECT bucket_id, start_order, match_len FROM skewed {mr}
         WHERE bucket_id = 105
+        ORDER BY bucket_id, start_order"
+    );
+    // Pre-matcher CTE filter pinning the CSE partition key directly.
+    let pre_filter_sql = format!(
+        "{SKEWED_CTE},
+        filtered AS (SELECT * FROM skewed WHERE skew_bucket = 105)
+        SELECT bucket_id, start_order, match_len FROM filtered {mr}
         ORDER BY bucket_id, start_order"
     );
 
@@ -214,48 +256,21 @@ async fn upstream_datafusion_56_reproducer_fails_without_repair_and_succeeds_wit
         let expected = run_concat(&ctx, &reference_sql).await?;
         assert_eq!(expected.num_rows(), 2);
 
-        let (post_plan, actual_post) = plan_and_collect(&ctx, &post_filter_sql).await?;
-        assert_eq!(
-            post_plan.output_partitioning().partition_count(),
-            1,
-            "ORDER BY root must stay single-partition (partitions={partitions}, disable_grouped={disable_grouped})"
-        );
-        assert_eq!(
-            actual_post, expected,
-            "post-matcher constant filter mismatch (partitions={partitions}, disable_grouped={disable_grouped})"
-        );
-
-        // Pre-matcher CTE filter pinning the CSE partition key directly.
-        let pre_filter_sql = format!(
-            "{SKEWED_CTE},
-            filtered AS (SELECT * FROM skewed WHERE skew_bucket = 105)
-            SELECT bucket_id, start_order, match_len
-            FROM filtered
-            MATCH_RECOGNIZE (
-                PARTITION BY skew_bucket
-                ORDER BY seq, l_orderkey
-                MEASURES
-                    FIRST(skew_bucket) AS bucket_id,
-                    FIRST(A.l_orderkey) AS start_order,
-                    COUNT(*) AS match_len
-                ONE ROW PER MATCH
-                PATTERN (A B)
-                DEFINE
-                    A AS qty <= 15,
-                    B AS qty > 15
-            )
-            ORDER BY bucket_id, start_order"
-        );
-        let (pre_plan, actual_pre) = plan_and_collect(&ctx, &pre_filter_sql).await?;
-        assert_eq!(
-            pre_plan.output_partitioning().partition_count(),
-            1,
-            "pre-matcher ORDER BY root must stay single-partition (partitions={partitions}, disable_grouped={disable_grouped})"
-        );
-        assert_eq!(
-            actual_pre, expected,
-            "pre-matcher constant filter mismatch (partitions={partitions}, disable_grouped={disable_grouped})"
-        );
+        for (kind, prefix, sql) in [
+            ("post-matcher", "", &post_filter_sql),
+            ("pre-matcher", "pre-matcher ", &pre_filter_sql),
+        ] {
+            let (plan, actual) = plan_and_collect(&ctx, sql).await?;
+            assert_eq!(
+                plan.output_partitioning().partition_count(),
+                1,
+                "{prefix}ORDER BY root must stay single-partition (partitions={partitions}, disable_grouped={disable_grouped})"
+            );
+            assert_eq!(
+                actual, expected,
+                "{kind} constant filter mismatch (partitions={partitions}, disable_grouped={disable_grouped})"
+            );
+        }
     }
 
     Ok(())
@@ -266,6 +281,11 @@ async fn constant_cse_partition_key_variants_preserve_rows_and_root_order() -> R
 {
     let dir = TempDataDir::new("repair_variants")?;
     let file = write_skewed_arrow(&dir).await?;
+    let all_rows_base = format!(
+        "{SKEWED_CTE} SELECT bucket_id, seq, l_orderkey FROM skewed {} WHERE bucket_id = 105",
+        skewed_ab_mr("FIRST(skew_bucket) AS bucket_id", "ALL ROWS PER MATCH"),
+    );
+    let end_qty_sql = end_qty_query();
 
     for partitions in [1, 2] {
         let ctx = context_with_workaround(partitions, false)?;
@@ -273,79 +293,36 @@ async fn constant_cse_partition_key_variants_preserve_rows_and_root_order() -> R
 
         // 1. Root ORDER BY without the partition key (exercises SortPreservingMerge
         //    alignment when the matcher's repaired sort prepends skew_bucket).
-        let order_without_key = format!(
-            "{SKEWED_CTE}
-            SELECT bucket_id, seq, l_orderkey
-            FROM skewed
-            MATCH_RECOGNIZE (
-                PARTITION BY skew_bucket
-                ORDER BY seq, l_orderkey
-                MEASURES FIRST(skew_bucket) AS bucket_id
-                ALL ROWS PER MATCH
-                PATTERN (A B)
-                DEFINE A AS qty <= 15, B AS qty > 15
-            )
-            WHERE bucket_id = 105
-            ORDER BY seq DESC, l_orderkey DESC"
-        );
-        let ref_order = order_without_key
-            .replace("WHERE bucket_id = 105", "WHERE bucket_id IN (105, -1)");
-        assert_eq!(
-            run_concat(&ctx, &order_without_key).await?,
-            run_concat(&ctx, &ref_order).await?,
-            "ALL ROWS + root ORDER BY mismatch (partitions={partitions})"
-        );
+        assert_bucket_filter_matches_ref(
+            &ctx,
+            &format!("{all_rows_base} ORDER BY seq DESC, l_orderkey DESC"),
+            false,
+            &format!("ALL ROWS + root ORDER BY (partitions={partitions})"),
+        )
+        .await?;
 
         // 2. Root ORDER BY matching inner ORDER BY (outer sort elided before
         //    ProjectionPushdown) and with LIMIT (fetch must remain single-partition).
-        let elided_outer_sort = format!(
-            "{SKEWED_CTE}
-            SELECT bucket_id, seq, l_orderkey
-            FROM skewed
-            MATCH_RECOGNIZE (
-                PARTITION BY skew_bucket
-                ORDER BY seq, l_orderkey
-                MEASURES FIRST(skew_bucket) AS bucket_id
-                ALL ROWS PER MATCH
-                PATTERN (A B)
-                DEFINE A AS qty <= 15, B AS qty > 15
-            )
-            WHERE bucket_id = 105
-            ORDER BY seq, l_orderkey"
-        );
-        let ref_elided = elided_outer_sort
-            .replace("WHERE bucket_id = 105", "WHERE bucket_id IN (105, -1)");
-        let (elided_plan, actual_elided) =
-            plan_and_collect(&ctx, &elided_outer_sort).await?;
-        assert_eq!(
-            elided_plan.output_partitioning().partition_count(),
-            1,
-            "elided outer ORDER BY must keep single-partition root (partitions={partitions})"
-        );
+        let elided_outer_sort = format!("{all_rows_base} ORDER BY seq, l_orderkey");
+        let (elided_plan, _) = assert_bucket_filter_matches_ref(
+            &ctx,
+            &elided_outer_sort,
+            true,
+            &format!("elided outer ORDER BY (partitions={partitions})"),
+        )
+        .await?;
         assert!(
             elided_plan.output_ordering().is_some(),
             "elided outer ORDER BY must preserve output ordering (partitions={partitions})"
         );
-        assert_eq!(
-            actual_elided,
-            run_concat(&ctx, &ref_elided).await?,
-            "elided outer ORDER BY rows mismatch (partitions={partitions})"
-        );
 
-        let limited_order = format!("{elided_outer_sort} LIMIT 2");
-        let ref_limited = format!("{ref_elided} LIMIT 2");
-        let (limited_plan, actual_limited) =
-            plan_and_collect(&ctx, &limited_order).await?;
-        assert_eq!(
-            limited_plan.output_partitioning().partition_count(),
-            1,
-            "ORDER BY LIMIT must keep single-partition root (partitions={partitions})"
-        );
-        assert_eq!(
-            actual_limited,
-            run_concat(&ctx, &ref_limited).await?,
-            "ORDER BY LIMIT rows mismatch (partitions={partitions})"
-        );
+        assert_bucket_filter_matches_ref(
+            &ctx,
+            &format!("{elided_outer_sort} LIMIT 2"),
+            true,
+            &format!("ORDER BY LIMIT (partitions={partitions})"),
+        )
+        .await?;
 
         // 3. Multi-key PARTITION BY with one constant CSE key and one dynamic key.
         let multi_key = format!(
@@ -366,59 +343,28 @@ async fn constant_cse_partition_key_variants_preserve_rows_and_root_order() -> R
             WHERE bucket_id = 105
             ORDER BY bucket_id, parity"
         );
-        let ref_multi =
-            multi_key.replace("WHERE bucket_id = 105", "WHERE bucket_id IN (105, -1)");
-        let (multi_plan, actual_multi) = plan_and_collect(&ctx, &multi_key).await?;
-        assert_eq!(
-            multi_plan.output_partitioning().partition_count(),
-            1,
-            "multi-key ORDER BY root must stay single-partition (partitions={partitions})"
-        );
-        assert_eq!(
-            actual_multi,
-            run_concat(&ctx, &ref_multi).await?,
-            "multi-key PARTITION BY mismatch (partitions={partitions})"
-        );
+        assert_bucket_filter_matches_ref(
+            &ctx,
+            &multi_key,
+            true,
+            &format!("multi-key PARTITION BY (partitions={partitions})"),
+        )
+        .await?;
 
         // 4. Hidden sort key under LIMIT (Projection drops sort key before
         //    GlobalLimitExec so output_ordering() is None at the root; end_qty
         //    is 20 for start_order=2 and 18 for start_order=6, so DESC LIMIT 1
         //    only matches if the hidden sort survives repair).
-        let hidden_sort_limit = format!(
-            "SELECT bucket_id, end_qty FROM (
-                {SKEWED_CTE}
-                SELECT bucket_id, start_order, end_qty
-                FROM skewed
-                MATCH_RECOGNIZE (
-                    PARTITION BY skew_bucket
-                    ORDER BY seq, l_orderkey
-                    MEASURES
-                        FIRST(skew_bucket) AS bucket_id,
-                        FIRST(A.l_orderkey) AS start_order,
-                        LAST(B.qty) AS end_qty
-                    ONE ROW PER MATCH
-                    PATTERN (A B)
-                    DEFINE A AS qty <= 15, B AS qty > 15
-                )
-                WHERE bucket_id = 105
-                ORDER BY start_order DESC
-            ) LIMIT 1"
-        );
-        let ref_hidden_sort = hidden_sort_limit
-            .replace("WHERE bucket_id = 105", "WHERE bucket_id IN (105, -1)");
-        let (hidden_plan, actual_hidden) =
-            plan_and_collect(&ctx, &hidden_sort_limit).await?;
-        assert_eq!(
-            hidden_plan.output_partitioning().partition_count(),
-            1,
-            "hidden-sort LIMIT root must stay single-partition (partitions={partitions})"
-        );
+        let (_, actual_hidden) = assert_bucket_filter_matches_ref(
+            &ctx,
+            &format!(
+                "SELECT bucket_id, end_qty FROM ({SKEWED_CTE} {end_qty_sql} ORDER BY start_order DESC) LIMIT 1"
+            ),
+            true,
+            &format!("hidden-sort LIMIT (partitions={partitions})"),
+        )
+        .await?;
         assert_eq!(actual_hidden.num_rows(), 1);
-        assert_eq!(
-            actual_hidden,
-            run_concat(&ctx, &ref_hidden_sort).await?,
-            "hidden-sort LIMIT mismatch (partitions={partitions})"
-        );
 
         // 5. PARTITION BY CSE key with no inner ORDER BY clause.
         let no_inner_order = format!(
@@ -436,13 +382,13 @@ async fn constant_cse_partition_key_variants_preserve_rows_and_root_order() -> R
             )
             WHERE bucket_id = 105"
         );
-        let ref_no_inner = no_inner_order
-            .replace("WHERE bucket_id = 105", "WHERE bucket_id IN (105, -1)");
-        assert_eq!(
-            run_concat(&ctx, &no_inner_order).await?,
-            run_concat(&ctx, &ref_no_inner).await?,
-            "no-ORDER-BY matcher mismatch (partitions={partitions})"
-        );
+        assert_bucket_filter_matches_ref(
+            &ctx,
+            &no_inner_order,
+            false,
+            &format!("no-ORDER-BY matcher (partitions={partitions})"),
+        )
+        .await?;
     }
 
     Ok(())
@@ -584,6 +530,7 @@ async fn repair_preserves_hidden_descending_order_without_fetch() -> Result<()> 
 
     let dir = TempDataDir::new("repair_hidden_order")?;
     let file = write_skewed_arrow(&dir).await?;
+    let end_qty_sql = end_qty_query();
     for partitions in [2, 4] {
         let ctx = context_with_workaround(partitions, true)?;
         register_table(&ctx, "items", &file).await?;
@@ -591,27 +538,19 @@ async fn repair_preserves_hidden_descending_order_without_fetch() -> Result<()> 
             let suffix = if offset { " OFFSET 1" } else { "" };
             let sql = format!(
                 "{SKEWED_CTE}
-                SELECT bucket_id, end_qty FROM (
-                    SELECT bucket_id, start_order, end_qty
-                    FROM skewed
-                    MATCH_RECOGNIZE (
-                        PARTITION BY skew_bucket ORDER BY seq, l_orderkey
-                        MEASURES FIRST(skew_bucket) AS bucket_id,
-                            FIRST(A.l_orderkey) AS start_order,
-                            LAST(B.qty) AS end_qty
-                        ONE ROW PER MATCH PATTERN (A B)
-                        DEFINE A AS qty <= 15, B AS qty > 15
-                    )
-                    WHERE bucket_id = 105
-                )
+                SELECT bucket_id, end_qty FROM ({end_qty_sql})
                 ORDER BY start_order DESC{suffix}"
             );
-            let reference =
-                sql.replace("WHERE bucket_id = 105", "WHERE bucket_id IN (105, -1)");
-            let (plan, actual) = plan_and_collect(&ctx, &sql).await?;
-            assert_eq!(plan.output_partitioning().partition_count(), 1);
+            let (plan, actual) = assert_bucket_filter_matches_ref(
+                &ctx,
+                &sql,
+                true,
+                &format!(
+                    "hidden descending order (partitions={partitions}, offset={offset})"
+                ),
+            )
+            .await?;
             assert!(plan.output_ordering().is_none(), "sort key must be hidden");
-            assert_eq!(actual, run_concat(&ctx, &reference).await?);
             let quantities = actual
                 .column(1)
                 .as_any()

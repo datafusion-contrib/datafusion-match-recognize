@@ -22,7 +22,7 @@ use crate::execution::matching::row_loop::direct_predicate::checked_match_number
 use datafusion::arrow::array::Array;
 use datafusion::arrow::array::ArrayRef;
 use datafusion::arrow::array::BooleanArray;
-use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use datafusion::common::DataFusionError;
 use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -720,8 +720,11 @@ pub(crate) fn build_extended_batch(
 
         let column_count = scratch_agg_columns.len();
         let validation_work = try_record_batch_validation_work_units(column_count);
-        let batch_result =
-            RecordBatch::try_new(schema, std::mem::take(scratch_agg_columns));
+        let batch_result = RecordBatch::try_new_with_options(
+            schema,
+            std::mem::take(scratch_agg_columns),
+            &RecordBatchOptions::new().with_row_count(Some(single_row_batch.num_rows())),
+        );
         let accounting_result = validation_work.and_then(report_completed_work);
 
         match (batch_result, accounting_result) {
@@ -749,7 +752,7 @@ mod extended_batch_tests {
     use crate::execution::matching::row_loop::state::WorkGovernor;
     use datafusion::arrow::array::{Array, BooleanArray, Int64Array};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::arrow::record_batch::{RecordBatch, RecordBatchOptions};
     use datafusion::common::DataFusionError;
     use datafusion::scalar::ScalarValue;
     use std::sync::Arc;
@@ -1051,6 +1054,39 @@ mod extended_batch_tests {
         assert!(managed.is_valid(0));
         assert_eq!(managed.value(0), 42);
         assert!(arena.contains(&ScalarValue::Int64(Some(42))));
+    }
+
+    #[test]
+    fn build_extended_batch_handles_zero_column_single_row() {
+        let schema = Arc::new(Schema::empty());
+        let opts = RecordBatchOptions::new().with_row_count(Some(1));
+        let base = RecordBatch::try_new_with_options(schema, vec![], &opts).unwrap();
+        let (mut cols, mut arena) = (Vec::new(), SingleRowArrayArena::default());
+        let (meta, mut nop) = (CandidateRowValues::default(), |_| Ok(()));
+        let batch =
+            build_extended_batch(&base, &mut cols, &mut arena, &[], &[], meta, &mut nop)
+                .unwrap();
+        assert_eq!((batch.num_columns(), batch.num_rows()), (0, 1));
+    }
+
+    #[cfg(feature = "sql")]
+    #[tokio::test]
+    async fn zero_column_physical_define_sql() -> datafusion::common::Result<()> {
+        let ctx = crate::new_match_recognize_context(
+            datafusion::execution::SessionStateBuilder::new().with_default_features(),
+        )?;
+        let sql = "WITH t(x) AS (VALUES (1), (2), (3))
+            SELECT c FROM t MATCH_RECOGNIZE (
+                MEASURES COUNT(*) AS c PATTERN (A)
+                DEFINE A AS random() >= 0.0
+            )";
+        let mut counts = Vec::new();
+        for b in ctx.sql(sql).await?.collect().await? {
+            let col = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            counts.extend(col.iter());
+        }
+        assert_eq!(counts, [Some(1_i64); 3]);
+        Ok(())
     }
 }
 

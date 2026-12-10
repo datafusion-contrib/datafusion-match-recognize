@@ -29,35 +29,86 @@ use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
 use std::time::Instant;
 
+type MergeEntry<K> = Reverse<(K, usize, usize)>;
+
+fn sort_run<T: Copy + Ord>(run: &mut [T], ordered: &mut bool, prev_last: &mut Option<T>) {
+    let chunk_ordered = run.windows(2).all(|w| w[0] <= w[1]);
+    *ordered &= chunk_ordered && prev_last.is_none_or(|prev| prev <= run[0]);
+    if !chunk_ordered {
+        run.sort_unstable();
+    }
+    *prev_last = Some(run[run.len() - 1]);
+}
+
+fn flat_item<T: Copy>(buf: &[T], quantum: usize, run: usize, idx: usize) -> Option<T> {
+    if idx < quantum {
+        buf.get(run * quantum + idx).copied()
+    } else {
+        None
+    }
+}
+
+async fn merge_runs<K: Ord, Out>(
+    output: &mut [Out],
+    mut next: impl FnMut(usize, usize) -> Option<K>,
+    mut project: impl FnMut(K) -> Out,
+    budget: CooperativeBudget,
+    clock: &mut Instant,
+) {
+    let quantum = budget.rows_per_quantum.max(1);
+    let run_count = output.len().div_ceil(quantum);
+    let mut heap: BinaryHeap<MergeEntry<K>> = BinaryHeap::with_capacity(run_count);
+    for run_id in 0..run_count {
+        if let Some(key) = next(run_id, 0) {
+            heap.push(Reverse((key, run_id, 0)));
+        }
+        if (run_id + 1) % quantum == 0 {
+            maybe_yield(budget, clock).await;
+        }
+    }
+    for chunk in output.chunks_mut(quantum) {
+        for out in chunk {
+            let mut top = heap.peek_mut().expect("one heap row per output row");
+            let (run_id, next_idx) = (top.0.1, top.0.2 + 1);
+            let Reverse((key, _, _)) = if let Some(next_key) = next(run_id, next_idx) {
+                std::mem::replace(&mut *top, Reverse((next_key, run_id, next_idx)))
+            } else {
+                PeekMut::pop(top)
+            };
+            *out = project(key);
+        }
+        maybe_yield(budget, clock).await;
+    }
+}
+
 pub(crate) async fn sort<T: Copy + Ord, C: Into<SortColumns>>(
     values: &mut [T],
     fields: Vec<SortField>,
-    mut columns: impl FnMut(&[T], &mut ScratchReservation<'_>) -> Result<C>,
+    mut columns: impl FnMut(&[T]) -> Result<C>,
     budget: CooperativeBudget,
     clock: &mut Instant,
     memory: &MemoryReservation,
 ) -> Result<SortOutcome> {
     let mut scratch = ScratchReservation::new(memory);
-    let quantum = budget.rows_per_quantum;
+    let quantum = budget.rows_per_quantum.max(1);
     let count = values.len().div_ceil(quantum);
-    type Run<'a, T> = (Rows, Vec<(usize, T)>, ScratchReservation<'a>);
-    type Entry<'a, T> = Reverse<(Row<'a>, T, usize, usize)>;
+    type Run<T> = (Rows, Vec<(usize, T)>);
+    let heap_bytes =
+        usize::from(count > 1) * count * size_of::<MergeEntry<(Row<'_>, T)>>();
     scratch.try_grow(
-        count * (size_of::<Run<'_, T>>() + size_of::<Entry<'_, T>>())
-            + values.len() * size_of::<(usize, T)>(),
+        count * size_of::<Run<T>>() + heap_bytes + values.len() * size_of::<(usize, T)>(),
     )?;
     let converter = RowConverter::new(fields)?;
-    let mut runs: Vec<Run<'_, T>> = Vec::with_capacity(count);
+    let mut runs: Vec<Run<T>> = Vec::with_capacity(count);
     let mut ordered = true;
     for chunk in values.chunks(quantum) {
-        let mut run_memory = ScratchReservation::new(memory);
-        let arrays = columns(chunk, &mut run_memory)?.into();
+        let arrays = columns(chunk)?.into();
         let gathered_bytes = arrays.size();
-        run_memory.try_resize(gathered_bytes)?;
+        scratch.try_grow(gathered_bytes)?;
         let keys = arrays.convert(&converter)?;
-        run_memory.try_grow(super::estimated_row_encoded_bytes(&keys))?;
+        scratch.try_grow(keys.size())?;
         drop(arrays);
-        run_memory.shrink(gathered_bytes);
+        scratch.shrink(gathered_bytes);
         let chunk_ordered = (1..chunk.len()).all(|i| {
             keys.row(i - 1)
                 .cmp(&keys.row(i))
@@ -65,7 +116,7 @@ pub(crate) async fn sort<T: Copy + Ord, C: Into<SortColumns>>(
                 .is_le()
         });
         ordered &= chunk_ordered
-            && runs.last().is_none_or(|(prev_keys, prev_run, _)| {
+            && runs.last().is_none_or(|(prev_keys, prev_run)| {
                 let (prev_row, prev_val) = prev_run[prev_run.len() - 1];
                 prev_keys
                     .row(prev_row)
@@ -81,35 +132,26 @@ pub(crate) async fn sort<T: Copy + Ord, C: Into<SortColumns>>(
                     .then_with(|| left.cmp(right))
             });
         }
-        runs.push((keys, run, run_memory));
+        runs.push((keys, run));
         maybe_yield(budget, clock).await;
     }
     if ordered {
         return Ok(SortOutcome::SkippedAlreadyOrdered);
     }
-    let entry = |run_id: usize, index: usize| {
-        let (keys, run, _) = &runs[run_id];
-        let (row, value) = run[index];
-        Reverse((keys.row(row), value, run_id, index))
-    };
-    let mut heap = BinaryHeap::with_capacity(count);
-    for i in 0..count {
-        heap.push(entry(i, 0));
-        if (i + 1) % quantum == 0 {
-            maybe_yield(budget, clock).await;
-        }
-    }
-    for chunk in values.chunks_mut(quantum) {
-        for out in chunk {
-            let Reverse((_, value, run, index)) =
-                heap.pop().expect("one heap row per output row");
+    if count <= 1 {
+        for (out, &(_, value)) in values.iter_mut().zip(&runs[0].1) {
             *out = value;
-            if index + 1 < runs[run].1.len() {
-                heap.push(entry(run, index + 1));
-            }
         }
-        maybe_yield(budget, clock).await;
+        return Ok(SortOutcome::Sorted);
     }
+    merge_runs(
+        values,
+        |r, i| runs[r].1.get(i).map(|&(row, v)| (runs[r].0.row(row), v)),
+        |(_, v)| v,
+        budget,
+        clock,
+    )
+    .await;
     Ok(SortOutcome::Sorted)
 }
 
@@ -124,58 +166,36 @@ pub(crate) async fn sort_keyed<K: Copy + Ord, T: Copy + Ord>(
         return Ok(SortOutcome::SkippedAlreadyOrdered);
     }
     let mut scratch = ScratchReservation::new(memory);
-    let quantum = budget.rows_per_quantum;
+    let quantum = budget.rows_per_quantum.max(1);
     let count = values.len().div_ceil(quantum);
-    type Run<K, T> = Vec<(K, T)>;
-    type Entry<K, T> = Reverse<(K, T, usize, usize)>;
-    scratch.try_grow(
-        count * (size_of::<Run<K, T>>() + size_of::<Entry<K, T>>())
-            + values.len() * size_of::<(K, T)>(),
-    )?;
-    let mut runs: Vec<Run<K, T>> = Vec::with_capacity(count);
+    let heap_bytes = usize::from(count > 1) * count * size_of::<MergeEntry<(K, T)>>();
+    scratch.try_grow(values.len() * size_of::<(K, T)>() + heap_bytes)?;
+    let mut runs = Vec::with_capacity(values.len());
     let mut ordered = true;
+    let mut prev_last = None;
     for chunk in values.chunks(quantum) {
-        let mut run = Vec::with_capacity(chunk.len());
-        extract(chunk, &mut run);
-        let chunk_ordered = run.windows(2).all(|w| w[0] <= w[1]);
-        ordered &= chunk_ordered
-            && runs
-                .last()
-                .is_none_or(|prev| prev[prev.len() - 1] <= run[0]);
-        if !chunk_ordered {
-            run.sort_unstable();
-        }
-        runs.push(run);
+        let start = runs.len();
+        extract(chunk, &mut runs);
+        sort_run(&mut runs[start..], &mut ordered, &mut prev_last);
         maybe_yield(budget, clock).await;
     }
     if ordered {
         return Ok(SortOutcome::SkippedAlreadyOrdered);
     }
-    let entry = |run_id: usize, index: usize| {
-        let (key, value) = runs[run_id][index];
-        Reverse((key, value, run_id, index))
-    };
-    let mut heap = BinaryHeap::with_capacity(count);
-    for i in 0..count {
-        heap.push(entry(i, 0));
-        if (i + 1) % quantum == 0 {
-            maybe_yield(budget, clock).await;
-        }
-    }
-    for chunk in values.chunks_mut(quantum) {
-        for out in chunk {
-            let mut top = heap.peek_mut().expect("one heap row per output row");
-            let Reverse((_, value, run, index)) = *top;
+    if count <= 1 {
+        for (out, &(_, value)) in values.iter_mut().zip(&runs) {
             *out = value;
-            if index + 1 < runs[run].len() {
-                let (key, next_val) = runs[run][index + 1];
-                *top = Reverse((key, next_val, run, index + 1));
-            } else {
-                PeekMut::pop(top);
-            }
         }
-        maybe_yield(budget, clock).await;
+        return Ok(SortOutcome::Sorted);
     }
+    merge_runs(
+        values,
+        |r, i| flat_item(&runs, quantum, r, i),
+        |(_, v)| v,
+        budget,
+        clock,
+    )
+    .await;
     Ok(SortOutcome::Sorted)
 }
 
@@ -195,14 +215,9 @@ pub(crate) async fn sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
     let quantum = budget.rows_per_quantum.max(1);
     let count = entries.len().div_ceil(quantum);
     let mut ordered = true;
-    let mut prev_last: Option<(K, T)> = None;
+    let mut prev_last = None;
     for chunk in entries.chunks_mut(quantum) {
-        let chunk_ordered = chunk.windows(2).all(|w| w[0] <= w[1]);
-        ordered &= chunk_ordered && prev_last.is_none_or(|prev| prev <= chunk[0]);
-        if !chunk_ordered {
-            chunk.sort_unstable();
-        }
-        prev_last = Some(chunk[chunk.len() - 1]);
+        sort_run(chunk, &mut ordered, &mut prev_last);
         maybe_yield(budget, clock).await;
     }
     if ordered {
@@ -212,12 +227,11 @@ pub(crate) async fn sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
         return Ok(SortOutcome::Sorted);
     }
 
-    type Entry<K, T> = Reverse<(K, T, usize, usize)>;
     let mut scratch = ScratchReservation::new(memory);
     let copy_bytes = entries
         .len()
         .checked_mul(size_of::<(K, T)>())
-        .and_then(|n| n.checked_add(count.checked_mul(size_of::<Entry<K, T>>())?))
+        .and_then(|n| n.checked_add(count.checked_mul(size_of::<MergeEntry<(K, T)>>())?))
         .ok_or_else(|| {
             datafusion::common::DataFusionError::ResourcesExhausted(
                 "HashGroupedOrder prekeyed sort scratch overflow".to_string(),
@@ -232,45 +246,23 @@ pub(crate) async fn sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
         src.extend_from_slice(chunk);
         maybe_yield(budget, clock).await;
     }
-    let mut heap = BinaryHeap::with_capacity(count);
-    for run_id in 0..count {
-        let start = run_id * quantum;
-        let (key, value) = src[start];
-        heap.push(Reverse((key, value, run_id, start)));
-        if (run_id + 1) % quantum == 0 {
-            maybe_yield(budget, clock).await;
-        }
-    }
-    for chunk in entries.chunks_mut(quantum) {
-        for out in chunk {
-            let mut top = heap.peek_mut().expect("one heap row per output row");
-            let Reverse((key, value, run_id, idx)) = *top;
-            *out = (key, value);
-            let run_end = ((run_id + 1) * quantum).min(src.len());
-            if idx + 1 < run_end {
-                let (next_key, next_val) = src[idx + 1];
-                *top = Reverse((next_key, next_val, run_id, idx + 1));
-            } else {
-                PeekMut::pop(top);
-            }
-        }
-        maybe_yield(budget, clock).await;
-    }
+    merge_runs(
+        entries,
+        |r, i| flat_item(&src, quantum, r, i),
+        std::convert::identity,
+        budget,
+        clock,
+    )
+    .await;
     Ok(SortOutcome::Sorted)
 }
 
-pub(crate) fn gather(
-    rows: &[RowRef],
-    order: &[Vec<ArrayRef>],
-    scratch: &mut ScratchReservation<'_>,
-) -> Result<SortColumns> {
-    let mut indices = Vec::with_capacity(rows.len());
-    for row in rows {
-        indices.push((row.batch_idx as usize, row.row_idx as usize));
-    }
-    let arrays = super::row_format::gather_sort_columns(order, &mut indices)?;
-    scratch.try_grow(arrays.size())?;
-    Ok(arrays)
+pub(crate) fn gather(rows: &[RowRef], order: &[Vec<ArrayRef>]) -> Result<SortColumns> {
+    let mut indices: Vec<_> = rows
+        .iter()
+        .map(|row| (row.batch_idx as usize, row.row_idx as usize))
+        .collect();
+    super::row_format::gather_sort_columns(order, &mut indices)
 }
 
 #[cfg(test)]
@@ -289,69 +281,102 @@ mod tests {
         yield_every_quantum: true,
     };
 
-    async fn poll_with_yields(
-        sorting: impl Future<Output = Result<SortOutcome>>,
-        deny: bool,
-    ) -> Result<usize> {
-        let mut sorting = Box::pin(sorting);
-        let mut pending = 0;
-        loop {
-            match futures::poll!(sorting.as_mut()) {
-                std::task::Poll::Pending => pending += 1,
-                std::task::Poll::Ready(result) => {
-                    if deny {
-                        assert!(matches!(
-                            result,
-                            Err(datafusion::common::DataFusionError::ResourcesExhausted(
-                                _
-                            ))
-                        ));
-                    } else {
-                        assert_eq!(result?, SortOutcome::Sorted);
-                    }
-                    return Ok(pending);
-                }
-            }
-        }
+    #[derive(Clone, Copy)]
+    enum SortKind {
+        RowFormat,
+        Keyed,
+        Prekeyed,
     }
 
-    #[tokio::test]
-    async fn sorted_run_preparation_and_merge_yield_preserve_ties_and_refund_denial()
-    -> Result<()> {
-        let key = |v: u32| v % 11;
+    async fn check_cooperative_sort(kind: SortKind) -> Result<()> {
+        let key = |v: u32| [u64::from(v % 11), u64::from(v % 5)];
+        let ids: Vec<u32> = (0..129).collect();
+        let mut expected = ids.clone();
+        expected.sort_by_key(|&id| match kind {
+            SortKind::RowFormat => [u64::from(id % 11), 0],
+            SortKind::Keyed | SortKind::Prekeyed => key(id),
+        });
         for deny in [true, false] {
             let pool: Arc<dyn MemoryPool> =
                 Arc::new(GreedyMemoryPool::new(if deny { 1 } else { 64 * 1024 }));
             let owner = MemoryConsumer::new("cooperative sort").register(&pool);
-            let mut ids = (0..129).collect::<Vec<u32>>();
-            let mut expected = ids.clone();
-            expected.sort_by_key(|&id| key(id));
             let mut clock = Instant::now();
-            let pending = poll_with_yields(
-                sort(
-                    &mut ids,
-                    vec![SortField::new(DataType::UInt32)],
-                    |run, _| {
-                        Ok(vec![Arc::new(UInt32Array::from_iter_values(
-                            run.iter().copied().map(key),
-                        )) as ArrayRef])
-                    },
-                    YIELD_BUDGET,
-                    &mut clock,
-                    &owner,
-                ),
-                deny,
-            )
-            .await?;
+            let mut actual = ids.clone();
+            let mut entries: Vec<_> =
+                ids.iter().copied().map(|id| (key(id), id)).collect();
+            let mut pending = 0;
+            let result = {
+                let mut sorting = Box::pin(async {
+                    match kind {
+                        SortKind::RowFormat => {
+                            sort(
+                                &mut actual,
+                                vec![SortField::new(DataType::UInt32)],
+                                |run| {
+                                    Ok(vec![Arc::new(UInt32Array::from_iter_values(
+                                        run.iter().copied().map(|v| v % 11),
+                                    ))
+                                        as ArrayRef])
+                                },
+                                YIELD_BUDGET,
+                                &mut clock,
+                                &owner,
+                            )
+                            .await
+                        }
+                        SortKind::Keyed => {
+                            sort_keyed(
+                                &mut actual,
+                                |chunk, out| {
+                                    out.extend(
+                                        chunk.iter().copied().map(|id| (key(id), id)),
+                                    );
+                                },
+                                YIELD_BUDGET,
+                                &mut clock,
+                                &owner,
+                            )
+                            .await
+                        }
+                        SortKind::Prekeyed => {
+                            sort_prekeyed(&mut entries, YIELD_BUDGET, &mut clock, &owner)
+                                .await
+                        }
+                    }
+                });
+                loop {
+                    match futures::poll!(sorting.as_mut()) {
+                        std::task::Poll::Pending => pending += 1,
+                        std::task::Poll::Ready(result) => break result,
+                    }
+                }
+            };
             if deny {
-                assert_eq!(pending, 0);
+                assert!(matches!(
+                    result,
+                    Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
+                ));
+                if !matches!(kind, SortKind::Prekeyed) {
+                    assert_eq!(pending, 0);
+                }
             } else {
-                assert_eq!(ids, expected);
+                assert_eq!(result?, SortOutcome::Sorted);
+                if matches!(kind, SortKind::Prekeyed) {
+                    assert!(entries.iter().all(|&(k, id)| k == key(id)));
+                    actual = entries.into_iter().map(|(_, id)| id).collect();
+                }
+                assert_eq!(actual, expected);
                 assert!(pending >= 2 * 129_usize.div_ceil(7));
             }
             assert_eq!(pool.reserved(), 0);
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn sorted_run_preparation_and_merge_yield_preserve_ties_and_refund_denial()
+    -> Result<()> {
+        check_cooperative_sort(SortKind::RowFormat).await
     }
 
     #[tokio::test]
@@ -369,7 +394,7 @@ mod tests {
         let result = sort(
             &mut rows,
             vec![SortField::new(DataType::Utf8)],
-            |chunk, scratch| gather(chunk, &order, scratch),
+            |chunk| gather(chunk, &order),
             CooperativeBudget::default(),
             &mut Instant::now(),
             &owner,
@@ -384,36 +409,7 @@ mod tests {
 
     #[tokio::test]
     async fn keyed_runs_preserve_ties_yield_and_refund_denial() -> Result<()> {
-        let key = |v: u32| [u64::from(v % 11), u64::from(v % 5)];
-        for deny in [true, false] {
-            let pool: Arc<dyn MemoryPool> =
-                Arc::new(GreedyMemoryPool::new(if deny { 1 } else { 64 * 1024 }));
-            let owner = MemoryConsumer::new("cooperative keyed sort").register(&pool);
-            let mut ids = (0..129).collect::<Vec<u32>>();
-            let mut expected = ids.clone();
-            expected.sort_by_key(|&id| key(id));
-            let mut clock = Instant::now();
-            let pending = poll_with_yields(
-                sort_keyed(
-                    &mut ids,
-                    |chunk, out| {
-                        out.extend(chunk.iter().copied().map(|id| (key(id), id)));
-                    },
-                    YIELD_BUDGET,
-                    &mut clock,
-                    &owner,
-                ),
-                deny,
-            )
-            .await?;
-            if deny {
-                assert_eq!(pending, 0);
-            } else {
-                assert_eq!(ids, expected);
-                assert!(pending >= 2 * 129_usize.div_ceil(7));
-            }
-            assert_eq!(pool.reserved(), 0);
-        }
+        check_cooperative_sort(SortKind::Keyed).await?;
 
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
         let owner =
@@ -435,26 +431,7 @@ mod tests {
 
     #[tokio::test]
     async fn prekeyed_runs_preserve_ties_yield_and_refund_denial() -> Result<()> {
-        let key = |v: u32| [u64::from(v % 11), u64::from(v % 5)];
-        for deny in [true, false] {
-            let pool: Arc<dyn MemoryPool> =
-                Arc::new(GreedyMemoryPool::new(if deny { 1 } else { 64 * 1024 }));
-            let owner = MemoryConsumer::new("cooperative prekeyed sort").register(&pool);
-            let mut entries: Vec<_> = (0..129_u32).map(|id| (key(id), id)).collect();
-            let mut expected = entries.clone();
-            expected.sort();
-            let mut clock = Instant::now();
-            let pending = poll_with_yields(
-                sort_prekeyed(&mut entries, YIELD_BUDGET, &mut clock, &owner),
-                deny,
-            )
-            .await?;
-            if !deny {
-                assert_eq!(entries, expected);
-                assert!(pending >= 2 * 129_usize.div_ceil(7));
-            }
-            assert_eq!(pool.reserved(), 0);
-        }
+        check_cooperative_sort(SortKind::Prekeyed).await?;
 
         // Already-ordered multi-run input skips merge with zero memory reservation.
         let zero_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
@@ -495,7 +472,7 @@ mod tests {
                 sort(
                     rows,
                     vec![SortField::new(DataType::UInt32)],
-                    |chunk, scratch| gather(chunk, &order, scratch),
+                    |chunk| gather(chunk, &order),
                     budget,
                     &mut Instant::now(),
                     &owner,

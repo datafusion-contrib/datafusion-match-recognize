@@ -14,18 +14,26 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use super::*;
-use crate::execution::storage::buffer::PartitionedBuffer;
-use datafusion::arrow::array::Int64Array;
+use crate::execution::common::work::WorkGovernor;
+use crate::execution::storage::buffer::{
+    GroupedRanges, PartitionedBuffer, PhysicalHeadEnd,
+};
+use crate::execution::stream::ordered_input::OrderedInput;
+use datafusion::arrow::array::{ArrayRef, Int64Array};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::physical_expr::expressions::{Column, Literal};
 use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use std::sync::Weak;
 
 fn memory(limit: usize) -> (Arc<dyn MemoryPool>, MemoryReservation) {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
     let memory = MemoryConsumer::new("chunk-test").register(&pool);
     (pool, memory)
 }
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 
 fn batch(rows: usize) -> RecordBatch {
     RecordBatch::try_new(
@@ -33,6 +41,85 @@ fn batch(rows: usize) -> RecordBatch {
         vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))],
     )
     .unwrap()
+}
+
+fn empty_upstream(batch_size: usize) -> UpstreamInput {
+    UpstreamInput {
+        stream: None,
+        poll_time: Time::new(),
+        batch_size,
+        pending: None,
+    }
+}
+
+fn grouped_batch(
+    batch: RecordBatch,
+    partition_ranges: Vec<PartitionRange>,
+) -> InputBatch {
+    InputBatch::Grouped(
+        GroupedBatch {
+            batch,
+            partition_ranges,
+        },
+        None,
+        None,
+    )
+}
+
+fn ordered_upstream(batch: RecordBatch, batch_size: usize) -> UpstreamInput {
+    UpstreamInput::new(
+        MatchInput::Ordered(Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ))),
+        batch_size,
+    )
+}
+
+fn ordered_physical_input(
+    batch: RecordBatch,
+    limit: usize,
+    keys: Vec<PhysicalSortExpr>,
+) -> (
+    Arc<dyn MemoryPool>,
+    MemoryReservation,
+    UpstreamInput,
+    PhysicalInput,
+    PatternMetrics,
+) {
+    let (pool, memory) = memory(limit);
+    let schema = batch.schema();
+    let upstream = ordered_upstream(batch, 2048);
+    let buffer = PartitionedBuffer::new(schema.clone(), keys, 2048);
+    let history = SharedHistoryBuffer::new(schema, memory.new_empty());
+    let input = PhysicalInput::new(
+        OrderedInput { buffer, history },
+        WorkGovernor::default(),
+        SliceControl::default(),
+        memory.new_empty(),
+        None,
+    );
+    let metrics = PatternMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
+    (pool, memory, upstream, input, metrics)
+}
+
+async fn admit_all_shared(
+    upstream: &mut UpstreamInput,
+    input: &mut PhysicalInput,
+    memory: &MemoryReservation,
+    metrics: &PatternMetrics,
+) -> Result<Weak<MemoryReservation>> {
+    let mut backing = None;
+    while let Some(chunk) =
+        futures::future::poll_fn(|cx| upstream.poll_batch(cx, Some(memory))).await?
+    {
+        let InputBatch::Ordered(_, Some(lease)) = &chunk else {
+            panic!("shared ordered chunk")
+        };
+        backing = Some(Arc::downgrade(lease));
+        input.admit(Some(chunk), metrics).await?;
+    }
+    Ok(backing.unwrap())
 }
 
 #[tokio::test]
@@ -45,13 +132,7 @@ async fn ordered_entry_slices_monolithic_input_without_copying() -> Result<()> {
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
-        let mut upstream = UpstreamInput::new(
-            MatchInput::Ordered(Box::pin(RecordBatchStreamAdapter::new(
-                batch.schema(),
-                futures::stream::iter([Ok(batch.clone())]),
-            ))),
-            limit,
-        );
+        let mut upstream = ordered_upstream(batch.clone(), limit);
         let mut offset = 0;
         while let Some(input) =
             futures::future::poll_fn(|cx| upstream.poll_batch(cx, Some(&memory))).await?
@@ -89,25 +170,16 @@ fn grouped_entry_preserves_fragments_and_original_completion_flags() -> Result<(
     // The first partition has two producer fragments. The final partition stays
     // open into the next upstream batch; splitting must not close it prematurely.
     let (pool, memory) = memory(8 * 1024 * 1024);
-    let mut input = UpstreamInput {
-        stream: None,
-        poll_time: Time::new(),
-        batch_size: 3,
-        pending: None,
-    };
+    let mut input = empty_upstream(3);
     input.stage_chunks(
-        InputBatch::Grouped(
-            GroupedBatch {
-                batch,
-                partition_ranges: vec![
-                    range(0, 2, false),
-                    range(2, 5, true),
-                    range(5, 7, true),
-                    range(7, 11, false),
-                ],
-            },
-            None,
-            None,
+        grouped_batch(
+            batch,
+            vec![
+                range(0, 2, false),
+                range(2, 5, true),
+                range(5, 7, true),
+                range(7, 11, false),
+            ],
         ),
         &memory,
     )?;
@@ -150,24 +222,9 @@ fn oversized_grouped_input_rejects_invalid_coverage() {
         }],
     ] {
         let (pool, memory) = memory(8 * 1024 * 1024);
-        let mut input = UpstreamInput {
-            stream: None,
-            poll_time: Time::new(),
-            batch_size: 3,
-            pending: None,
-        };
+        let mut input = empty_upstream(3);
         input
-            .stage_chunks(
-                InputBatch::Grouped(
-                    GroupedBatch {
-                        batch: batch(4),
-                        partition_ranges: ranges,
-                    },
-                    None,
-                    None,
-                ),
-                &memory,
-            )
+            .stage_chunks(grouped_batch(batch(4), ranges), &memory)
             .unwrap();
         assert!(input.next_chunk().is_err());
         assert!(input.pending.is_none());
@@ -195,24 +252,9 @@ fn pending_group_metadata_is_reserved_until_completion_error_or_drop() -> Result
             is_complete: true,
         });
         let range_bytes = ranges.capacity() * size_of::<PartitionRange>()
-            + batch.num_columns() * size_of::<datafusion::arrow::array::ArrayRef>();
-        let mut input = UpstreamInput {
-            stream: None,
-            poll_time: Time::new(),
-            batch_size: 4,
-            pending: None,
-        };
-        input.stage_chunks(
-            InputBatch::Grouped(
-                GroupedBatch {
-                    batch,
-                    partition_ranges: ranges,
-                },
-                None,
-                None,
-            ),
-            &memory,
-        )?;
+            + batch.num_columns() * size_of::<ArrayRef>();
+        let mut input = empty_upstream(4);
+        input.stage_chunks(grouped_batch(batch, ranges), &memory)?;
         assert_eq!(pool.reserved(), backing_bytes + range_bytes);
         drop(input.next_chunk()?);
         assert_eq!(pool.reserved(), backing_bytes + range_bytes);
@@ -256,30 +298,12 @@ fn pending_group_metadata_pool_denial_rolls_back_backing() {
     });
     let (pool, memory) =
         memory(backing_bytes + ranges.capacity() * size_of::<PartitionRange>() - 1);
-    let mut input = UpstreamInput {
-        stream: None,
-        poll_time: Time::new(),
-        batch_size: 4,
-        pending: None,
-    };
+    let mut input = empty_upstream(4);
     let error = input
-        .stage_chunks(
-            InputBatch::Grouped(
-                GroupedBatch {
-                    batch,
-                    partition_ranges: ranges,
-                },
-                None,
-                None,
-            ),
-            &memory,
-        )
+        .stage_chunks(grouped_batch(batch, ranges), &memory)
         .unwrap_err();
     assert!(
-        matches!(
-            error,
-            datafusion::common::DataFusionError::ResourcesExhausted(_)
-        ),
+        matches!(error, DataFusionError::ResourcesExhausted(_)),
         "{error}"
     );
     assert!(input.pending.is_none());
@@ -290,13 +314,7 @@ fn pending_group_metadata_pool_denial_rolls_back_backing() {
 async fn unsliced_input_does_not_create_a_reservation() -> Result<()> {
     let (pool, memory) = memory(0);
     let batch = batch(4);
-    let mut input = UpstreamInput::new(
-        MatchInput::Ordered(Box::pin(RecordBatchStreamAdapter::new(
-            batch.schema(),
-            futures::stream::iter([Ok(batch)]),
-        ))),
-        4,
-    );
+    let mut input = ordered_upstream(batch, 4);
     let chunk =
         futures::future::poll_fn(|cx| input.poll_batch(cx, Some(&memory))).await?;
     assert!(matches!(chunk, Some(InputBatch::Ordered(_, None))));
@@ -307,55 +325,27 @@ async fn unsliced_input_does_not_create_a_reservation() -> Result<()> {
 
 #[tokio::test]
 async fn shared_keys_charge_new_arrays_and_retain_backing_after_history() -> Result<()> {
-    use crate::execution::common::work::WorkGovernor;
-    use crate::execution::stream::ordered_input::OrderedInput;
-    use datafusion::common::ScalarValue;
-    use datafusion::physical_expr::expressions::{Column, Literal};
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-
     for deny_keys in [false, true] {
         let batch = batch(131_072);
         let backing_bytes =
             RecordBatchMemoryCounter::new().count_batch_with_array_overhead(&batch);
-        let (pool, memory) =
-            memory(backing_bytes + if deny_keys { 8192 } else { 64 * 1024 });
-        let schema = batch.schema();
-        let mut upstream = UpstreamInput::new(
-            MatchInput::Ordered(Box::pin(RecordBatchStreamAdapter::new(
-                schema.clone(),
-                futures::stream::iter([Ok(batch)]),
-            ))),
-            2048,
-        );
-        let buffer = PartitionedBuffer::new(
-            schema.clone(),
+        let (pool, memory, mut upstream, mut input, metrics) = ordered_physical_input(
+            batch,
+            backing_bytes + if deny_keys { 8192 } else { 64 * 1024 },
             vec![
                 PhysicalSortExpr::new_default(Arc::new(Column::new("id", 0))),
                 PhysicalSortExpr::new_default(Arc::new(Literal::new(
                     ScalarValue::Int64(Some(7)),
                 ))),
             ],
-            2048,
         );
-        let history = SharedHistoryBuffer::new(schema, memory.new_empty());
-        let mut input = PhysicalInput::new(
-            OrderedInput { buffer, history },
-            WorkGovernor::default(),
-            SliceControl::default(),
-            memory.new_empty(),
-            None,
-        );
-        let metrics = PatternMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
         let chunk =
             futures::future::poll_fn(|cx| upstream.poll_batch(cx, Some(&memory))).await?;
         let result = input.admit(chunk, &metrics).await;
         if deny_keys {
             let error = result.unwrap_err();
             assert!(
-                matches!(
-                    error,
-                    datafusion::common::DataFusionError::ResourcesExhausted(_)
-                ),
+                matches!(error, DataFusionError::ResourcesExhausted(_)),
                 "{error}"
             );
             assert_eq!(input.ordered.history.end_index(), 0);
@@ -383,41 +373,9 @@ async fn shared_keys_charge_new_arrays_and_retain_backing_after_history() -> Res
 
 #[tokio::test]
 async fn history_retirement_releases_the_last_shared_backing_owner() -> Result<()> {
-    use crate::execution::common::work::WorkGovernor;
-    use crate::execution::stream::ordered_input::OrderedInput;
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
-
-    let batch = batch(131_072);
-    let (pool, memory) = memory(8 * 1024 * 1024);
-    let schema = batch.schema();
-    let mut upstream = UpstreamInput::new(
-        MatchInput::Ordered(Box::pin(RecordBatchStreamAdapter::new(
-            schema.clone(),
-            futures::stream::iter([Ok(batch)]),
-        ))),
-        2048,
-    );
-    let buffer = PartitionedBuffer::new(schema.clone(), vec![], 2048);
-    let history = SharedHistoryBuffer::new(schema, memory.new_empty());
-    let mut input = PhysicalInput::new(
-        OrderedInput { buffer, history },
-        WorkGovernor::default(),
-        SliceControl::default(),
-        memory.new_empty(),
-        None,
-    );
-    let metrics = PatternMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-    let mut backing = None;
-    while let Some(chunk) =
-        futures::future::poll_fn(|cx| upstream.poll_batch(cx, Some(&memory))).await?
-    {
-        let InputBatch::Ordered(_, Some(lease)) = &chunk else {
-            panic!("shared ordered chunk")
-        };
-        backing = Some(Arc::downgrade(lease));
-        input.admit(Some(chunk), &metrics).await?;
-    }
-    let backing = backing.unwrap();
+    let (pool, memory, mut upstream, mut input, metrics) =
+        ordered_physical_input(batch(131_072), 8 * 1024 * 1024, vec![]);
+    let backing = admit_all_shared(&mut upstream, &mut input, &memory, &metrics).await?;
     assert!(backing.upgrade().is_some());
     input.admit(None, &metrics).await?;
     let Poll::Ready(Some(head)) = input.select(None).await? else {
@@ -437,8 +395,6 @@ async fn history_retirement_releases_the_last_shared_backing_owner() -> Result<(
 
 #[test]
 fn chunk_group_metadata_reservation_transfers_or_rolls_back() -> Result<()> {
-    use crate::execution::storage::buffer::GroupedRanges;
-
     for deny_chunk in [false, true] {
         let batch = batch(8);
         let backing_bytes =
@@ -449,35 +405,17 @@ fn chunk_group_metadata_reservation_transfers_or_rolls_back() -> Result<()> {
             is_complete: true,
         }];
         let pending_bytes = ranges.capacity() * size_of::<PartitionRange>()
-            + batch.num_columns() * size_of::<datafusion::arrow::array::ArrayRef>();
+            + batch.num_columns() * size_of::<ArrayRef>();
         let (pool, memory) = memory(if deny_chunk {
             backing_bytes + pending_bytes
         } else {
             1024 * 1024
         });
-        let mut input = UpstreamInput {
-            stream: None,
-            poll_time: Time::new(),
-            batch_size: 4,
-            pending: None,
-        };
-        input.stage_chunks(
-            InputBatch::Grouped(
-                GroupedBatch {
-                    batch,
-                    partition_ranges: ranges,
-                },
-                None,
-                None,
-            ),
-            &memory,
-        )?;
+        let mut input = empty_upstream(4);
+        input.stage_chunks(grouped_batch(batch, ranges), &memory)?;
         let chunk = input.next_chunk();
         if deny_chunk {
-            assert!(matches!(
-                chunk,
-                Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
-            ));
+            assert!(matches!(chunk, Err(DataFusionError::ResourcesExhausted(_))));
             assert!(input.pending.is_none());
             assert_eq!(pool.reserved(), 0);
         } else {
@@ -512,31 +450,17 @@ fn chunk_group_metadata_reservation_transfers_or_rolls_back() -> Result<()> {
 #[tokio::test]
 async fn only_aliased_replay_keys_keep_shared_backing_after_history_retirement()
 -> Result<()> {
-    use crate::execution::common::work::WorkGovernor;
-    use crate::execution::stream::ordered_input::OrderedInput;
-    use datafusion::common::ScalarValue;
     use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::PhysicalExpr;
-    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
-    use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+    use datafusion::physical_expr::expressions::BinaryExpr;
 
     for computed in [false, true] {
         let batch = RecordBatch::try_from_iter([(
             "id",
-            Arc::new(Int64Array::from(vec![7; 8192]))
-                as datafusion::arrow::array::ArrayRef,
+            Arc::new(Int64Array::from(vec![7; 8192])) as ArrayRef,
         )])?;
         let backing_bytes =
             RecordBatchMemoryCounter::new().count_batch_with_array_overhead(&batch);
-        let (pool, memory) = memory(8 * 1024 * 1024);
-        let schema = batch.schema();
-        let mut upstream = UpstreamInput::new(
-            MatchInput::Ordered(Box::pin(RecordBatchStreamAdapter::new(
-                schema.clone(),
-                futures::stream::iter([Ok(batch)]),
-            ))),
-            2048,
-        );
         let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("id", 0));
         let expr = if computed {
             Arc::new(BinaryExpr::new(
@@ -547,39 +471,18 @@ async fn only_aliased_replay_keys_keep_shared_backing_after_history_retirement()
         } else {
             column
         };
-        let buffer = PartitionedBuffer::new(
-            schema.clone(),
+        let (pool, memory, mut upstream, mut input, metrics) = ordered_physical_input(
+            batch,
+            8 * 1024 * 1024,
             vec![PhysicalSortExpr::new_default(expr)],
-            2048,
         );
-        let history = SharedHistoryBuffer::new(schema, memory.new_empty());
-        let mut input = PhysicalInput::new(
-            OrderedInput { buffer, history },
-            WorkGovernor::default(),
-            SliceControl::default(),
-            memory.new_empty(),
-            None,
-        );
-        let metrics = PatternMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let mut backing = None;
-        while let Some(chunk) =
-            futures::future::poll_fn(|cx| upstream.poll_batch(cx, Some(&memory))).await?
-        {
-            let InputBatch::Ordered(_, Some(lease)) = &chunk else {
-                panic!("shared chunk")
-            };
-            backing = Some(Arc::downgrade(lease));
-            input.admit(Some(chunk), &metrics).await?;
-        }
-        let backing = backing.unwrap();
+        let backing =
+            admit_all_shared(&mut upstream, &mut input, &memory, &metrics).await?;
         let Poll::Ready(Some(head)) = input.select(None).await? else {
             panic!("selected head")
         };
         assert_eq!(head.end, 8192);
-        assert_eq!(
-            head.raw.end(),
-            crate::execution::storage::buffer::PhysicalHeadEnd::OpenTail
-        );
+        assert_eq!(head.raw.end(), PhysicalHeadEnd::OpenTail);
         let (collection, partitions) = head.raw.into_parts();
         let key = partitions.open_key()?;
         drop((collection, partitions, head.memory));
@@ -609,14 +512,8 @@ fn pending_ordered_handles_retire_with_original_batch() -> Result<()> {
         let batch = batch(8);
         let backing_bytes =
             RecordBatchMemoryCounter::new().count_batch_with_array_overhead(&batch);
-        let handles =
-            batch.num_columns() * size_of::<datafusion::arrow::array::ArrayRef>();
-        let mut input = UpstreamInput {
-            stream: None,
-            poll_time: Time::new(),
-            batch_size: 4,
-            pending: None,
-        };
+        let handles = batch.num_columns() * size_of::<ArrayRef>();
+        let mut input = empty_upstream(4);
         input.stage_chunks(InputBatch::Ordered(batch, None), &memory)?;
         assert_eq!(
             input.pending.as_ref().unwrap().pending_memory.size(),

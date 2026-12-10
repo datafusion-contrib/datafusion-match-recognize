@@ -245,44 +245,17 @@ async fn disjoint_possessive_repeat_uses_specialized_lane_route() -> TestResult<
 async fn unpartitioned_halo_gates_bounded_managed_alternation() -> TestResult<()> {
     let query = unpartitioned_halo_query("A{2}|A{3}", "SUM(A.value) >= 0");
     for rows in [5, 18] {
-        for workers in [1, 4] {
-            let label =
-                format!("bounded managed alternation: rows={rows}, workers={workers}");
-            let automatic = setup_unpartitioned_halo_context(
-                rows,
-                workers,
-                8,
-                Precision::Exact(rows),
-                false,
-            )
-            .await?;
-            let (actual, plan) = collect_halo_rows_with_plan(&automatic, &query).await?;
-            let plan = datafusion::physical_plan::displayable(plan.as_ref())
-                .indent(true)
-                .to_string();
-            if workers > 1 && rows - 1 > 8 {
-                assert_eq!(plan.matches("HaloChunkExec:").count(), 1, "{label}\n{plan}");
-            } else {
-                assert_no_halo(&plan, &label);
-            }
-            let ordinary = setup_unpartitioned_halo_context(
-                rows,
-                workers,
-                8,
-                Precision::Exact(rows),
-                true,
-            )
-            .await?;
-            let expected = (0..rows as i64 - 1)
-                .map(|start| (start + 1, start, start + 1))
-                .collect::<Vec<_>>();
-            assert_eq!(actual, expected, "automatic {label}");
-            assert_eq!(
-                collect_halo_rows(&ordinary, &query).await?,
-                expected,
-                "ordinary {label}"
-            );
-        }
+        let expected = expected_fixed_len_halo_rows(rows, 2);
+        assert_unpartitioned_halo_gate(
+            &query,
+            rows,
+            8,
+            Precision::Exact(rows),
+            (expected.len() > 8).then_some(8),
+            &expected,
+            &format!("bounded managed alternation: rows={rows}"),
+        )
+        .await?;
     }
     Ok(())
 }

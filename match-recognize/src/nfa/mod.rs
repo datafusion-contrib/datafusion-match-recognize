@@ -22,32 +22,27 @@
 //! transitions, anchor closures, compile-time row bounds, and structural facts.
 //!
 //! Mutable candidates, match paths, aggregate state, and navigation state are
-//! deliberately outside this crate.
+//! deliberately outside this module.
 //!
 //! # Compile a normalized pattern
 //!
 //! ```text
-//! use crate::core::{
-//!     NormalizedPattern, Pattern, RepetitionQuantifier, Symbol,
-//! };
-//! use crate::nfa::CompiledAutomaton;
+//! use crate::core::{NormalizedPattern, Pattern, RepetitionQuantifier, Symbol};
+//! use crate::nfa::{CompiledAutomaton, PatternCompileLimits};
 //!
-//! # fn build() -> datafusion::common::Result<()> {
 //! let pattern = NormalizedPattern::Ast(Pattern::Repetition(
 //!     Box::new(Pattern::Symbol(Symbol::Named("A".to_string()))),
 //!     RepetitionQuantifier::OneOrMore,
 //! ));
 //!
-//! let compiled = CompiledAutomaton::compile(
+//! let compiled = CompiledAutomaton::compile_with_limits(
 //!     &pattern,
 //!     &["A".to_string()],
+//!     PatternCompileLimits::default(),
 //! )?;
-//! # let _ = compiled;
-//! # Ok(())
-//! # }
 //! ```
 //!
-//! [`CompiledAutomaton::compile_with_limits`] accepts explicit resource limits.
+//! [`CompiledAutomaton::compile_with_limits`] accepts explicit [`PatternCompileLimits`].
 //! [Pattern compilation] explains the ordered graph, precedence, optimization,
 //! and compilation limits.
 //!
@@ -62,7 +57,7 @@ pub use compilation::{
     AnchorEnvironment, CompactPathShape, CompactPrefixSuffixInfo, CompiledAutomaton,
     MAX_REQUIRED_ANCHORS, PatternCompileLimits, RequiredAnchor,
 };
-pub use pattern_optimizer::{PatternOptimizer, SymbolStatus, display_pattern_or_clone};
+pub use pattern_optimizer::{PatternOptimizer, SymbolStatus};
 pub use types::{AutomatonStateId, CompiledStateRef};
 
 #[cfg(test)]

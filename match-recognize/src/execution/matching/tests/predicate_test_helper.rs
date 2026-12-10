@@ -49,7 +49,7 @@ pub(crate) fn compile(
             )
         })
         .collect();
-    let context = VmCompileContext::try_new(managed, inputs, Default::default()).unwrap();
+    let context = VmCompileContext::try_new(managed, inputs).unwrap();
     compile_direct_predicate(&expr, &context).unwrap()
 }
 

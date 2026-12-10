@@ -13,8 +13,8 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-use crate::core::MatchRecognizeOutputContract;
-use crate::functions::udf::metadata::{ExcludedUdf, MatchSequenceNumberUdf};
+use crate::core::{MatchMetadataColumn, MatchRecognizeOutputContract};
+use crate::functions::udf::metadata_placeholder_column;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, plan_err};
 use datafusion::logical_expr::Expr;
@@ -61,11 +61,28 @@ impl MatchRecognizePlanningCapabilities {
 
     /// Return the optional features that `spec` actually uses.
     pub fn required_for_spec(spec: &BoundMatchSpec) -> Result<Self> {
-        let required = metadata_requirements_for_spec(spec)?;
-        Ok(Self::restricted(
-            required.match_sequence_number,
-            required.excluded,
-        ))
+        let mut required = Self::restricted(false, false);
+        for expr in &spec.partition_by {
+            collect_metadata_requirements(expr, &mut required)?;
+        }
+        for sort in &spec.order_by {
+            collect_metadata_requirements(&sort.expr, &mut required)?;
+        }
+        for definition in &spec.definitions {
+            collect_metadata_requirements(&definition.predicate, &mut required)?;
+        }
+        for measure in &spec.measures {
+            collect_metadata_requirements(&measure.expression, &mut required)?;
+        }
+        match &spec.output {
+            MatchRecognizeOutputContract::Derived => {}
+            MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) => {
+                for expr in expressions {
+                    collect_metadata_requirements(&expr.expression, &mut required)?;
+                }
+            }
+        }
+        Ok(required)
     }
 
     /// Check that every optional feature used by `spec` is enabled.
@@ -75,7 +92,7 @@ impl MatchRecognizePlanningCapabilities {
     /// Returns a planning error for a `MATCH_SEQUENCE_NUMBER` or `EXCLUDED`
     /// expression when its corresponding capability is disabled.
     pub fn validate_for_spec(self, spec: &BoundMatchSpec) -> Result<()> {
-        let required = metadata_requirements_for_spec(spec)?;
+        let required = Self::required_for_spec(spec)?;
         if required.match_sequence_number && !self.match_sequence_number {
             return plan_err!(
                 "MATCH_RECOGNIZE source adapter does not enable metadata function MATCH_SEQUENCE_NUMBER"
@@ -89,39 +106,10 @@ impl MatchRecognizePlanningCapabilities {
         Ok(())
     }
 }
-#[derive(Default)]
-struct MetadataRequirements {
-    match_sequence_number: bool,
-    excluded: bool,
-}
 
-fn metadata_requirements_for_spec(spec: &BoundMatchSpec) -> Result<MetadataRequirements> {
-    let mut required = MetadataRequirements::default();
-    for expr in &spec.partition_by {
-        collect_metadata_requirements(expr, &mut required)?;
-    }
-    for sort in &spec.order_by {
-        collect_metadata_requirements(&sort.expr, &mut required)?;
-    }
-    for definition in &spec.definitions {
-        collect_metadata_requirements(&definition.predicate, &mut required)?;
-    }
-    for measure in &spec.measures {
-        collect_metadata_requirements(&measure.expression, &mut required)?;
-    }
-    match &spec.output {
-        MatchRecognizeOutputContract::Derived => {}
-        MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) => {
-            for expr in expressions {
-                collect_metadata_requirements(&expr.expression, &mut required)?;
-            }
-        }
-    }
-    Ok(required)
-}
 fn collect_metadata_requirements(
     expr: &BoundMatchExpr,
-    requirements: &mut MetadataRequirements,
+    requirements: &mut MatchRecognizePlanningCapabilities,
 ) -> Result<()> {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
@@ -131,10 +119,14 @@ fn collect_metadata_requirements(
                     if let Expr::ScalarFunction(function) = node {
                         // Representation capabilities describe built-in metadata,
                         // never a same-named ordinary scalar implementation.
-                        if function.func.inner().is::<MatchSequenceNumberUdf>() {
-                            requirements.match_sequence_number = true;
-                        } else if function.func.inner().is::<ExcludedUdf>() {
-                            requirements.excluded = true;
+                        match metadata_placeholder_column(&function.func) {
+                            Some(MatchMetadataColumn::MatchSequenceNumber) => {
+                                requirements.match_sequence_number = true;
+                            }
+                            Some(MatchMetadataColumn::Excluded) => {
+                                requirements.excluded = true;
+                            }
+                            _ => {}
                         }
                     }
                     Ok(TreeNodeRecursion::Continue)
@@ -152,12 +144,10 @@ fn collect_metadata_requirements(
             },
             _ => {}
         }
-        let child_start = pending.len();
         expr.try_for_each_child(|child| {
             pending.push(child);
             Ok(())
         })?;
-        pending[child_start..].reverse();
     }
     Ok(())
 }

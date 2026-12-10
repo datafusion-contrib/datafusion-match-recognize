@@ -345,14 +345,14 @@ jobs:
       id: clippy
       run: |
         mkdir -p target/ci/clippy-docs
-        ./ci/scripts/modules/rust_clippy.sh 2>&1 | tee target/ci/clippy-docs/clippy.log
+        ./ci/scripts/modules/rust_clippy.sh --locked 2>&1 | tee target/ci/clippy-docs/clippy.log
     - name: Build Rust documentation
       id: rustdoc
       env:
         RUSTDOCFLAGS: -D warnings --cfg docsrs
       run: |
         mkdir -p target/ci/clippy-docs
-        ./ci/scripts/modules/rust_docs.sh 2>&1 | tee target/ci/clippy-docs/rustdoc.log
+        ./ci/scripts/modules/rust_docs.sh --locked 2>&1 | tee target/ci/clippy-docs/rustdoc.log
     - name: Verify docs.rs crate builds
       id: docsrs
       run: cargo doc --no-deps -p datafusion-hash-grouped-order -p datafusion-match-recognize --all-features --locked

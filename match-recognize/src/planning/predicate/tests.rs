@@ -64,16 +64,23 @@ fn budgets_bound_source_nodes_and_live_stack_without_reordering() {
         (
             PredicateProgramLimits {
                 max_operations: 5,
-                max_eval_stack: 64,
+                ..PredicateProgramLimits::MAX
             },
             VmCompileError::ProgramTooLarge,
         ),
         (
             PredicateProgramLimits {
-                max_operations: 768,
                 max_eval_stack: 1,
+                ..PredicateProgramLimits::MAX
             },
             VmCompileError::StackDepthExceeded,
+        ),
+        (
+            PredicateProgramLimits {
+                max_ir_nodes: 4,
+                ..PredicateProgramLimits::MAX
+            },
+            VmCompileError::ExpressionTooLarge,
         ),
     ] {
         assert_eq!(
@@ -84,19 +91,6 @@ fn budgets_bound_source_nodes_and_live_stack_without_reordering() {
             Err(error)
         );
     }
-    let context = VmCompileContext::try_new(
-        vec![],
-        vec![],
-        VmCompileLimits {
-            max_ir_nodes: 4,
-            max_constants: 256,
-        },
-    )
-    .unwrap();
-    assert_eq!(
-        compile_direct_predicate(&expr, &context),
-        Err(VmCompileError::ExpressionTooLarge)
-    );
     let missing =
         compile_direct_predicate(&col("absent").is_null(), &VmCompileContext::default());
     assert_eq!(missing, Err(VmCompileError::BindingFailure));
@@ -106,7 +100,7 @@ fn support_context(
     managed_columns: Vec<VmManagedPredicateColumn>,
     input_columns: Vec<VmPredicateInputColumn>,
 ) -> VmCompileContext {
-    VmCompileContext::try_new(managed_columns, input_columns, Default::default()).unwrap()
+    VmCompileContext::try_new(managed_columns, input_columns).unwrap()
 }
 
 fn managed_col(name: &str, ty: Option<VmScalarType>) -> VmManagedPredicateColumn {

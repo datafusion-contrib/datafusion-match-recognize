@@ -802,12 +802,7 @@ async fn bounded_no_partition_plan_uses_halo_topology_unless_disabled() -> TestR
         1,
         "disabled halo plan should retain one ordinary matcher\n{disabled_explain}"
     );
-    for unexpected in ["HaloFinalizeExec:", "HaloChunkExec:", "__mr_halo_chunk_id"] {
-        assert!(
-            !disabled_explain.contains(unexpected),
-            "disabled halo plan unexpectedly contained {unexpected}\n{disabled_explain}"
-        );
-    }
+    assert_no_halo(&disabled_explain, "disabled halo plan");
 
     Ok(())
 }
@@ -818,6 +813,7 @@ async fn unpartitioned_halo_requires_multiple_workers_and_useful_cores() -> Test
     for (match_rows, configured_core) in [(2, 4), (4, 2)] {
         // The planner raises undersized cores to the maximum match length.
         let core_rows = configured_core.max(match_rows);
+        let query = unpartitioned_halo_query(&format!("A{{{match_rows}}}"), "value >= 0");
         for rows in [
             0,
             match_rows - 1,
@@ -826,68 +822,17 @@ async fn unpartitioned_halo_requires_multiple_workers_and_useful_cores() -> Test
             core_rows + match_rows,
             13,
         ] {
-            for workers in [1, 4] {
-                let query =
-                    unpartitioned_halo_query(&format!("A{{{match_rows}}}"), "value >= 0");
-                let label = format!(
-                    "rows={rows}, match_rows={match_rows}, core={configured_core}, workers={workers}"
-                );
-                let automatic = setup_unpartitioned_halo_context(
-                    rows,
-                    workers,
-                    configured_core,
-                    Precision::Exact(rows),
-                    false,
-                )
-                .await?;
-                let (actual, plan) =
-                    collect_halo_rows_with_plan(&automatic, &query).await?;
-                let plan = datafusion::physical_plan::displayable(plan.as_ref())
-                    .indent(true)
-                    .to_string();
-                let useful_starts = rows.saturating_sub(match_rows - 1);
-                if workers > 1 && useful_starts > core_rows {
-                    assert_eq!(
-                        plan.matches("HaloChunkExec:").count(),
-                        1,
-                        "{label}\n{plan}"
-                    );
-                    let chunk = plan
-                        .lines()
-                        .find(|line| line.contains("HaloChunkExec:"))
-                        .expect("checked for one HaloChunkExec");
-                    assert!(
-                        chunk
-                            .contains(&format!("HaloChunkExec: core_rows={core_rows}, ")),
-                        "{label}\n{plan}"
-                    );
-                } else {
-                    assert_no_halo(&plan, &label);
-                }
-                let ordinary = setup_unpartitioned_halo_context(
-                    rows,
-                    workers,
-                    configured_core,
-                    Precision::Exact(rows),
-                    true,
-                )
-                .await?;
-                let expected = (0..useful_starts)
-                    .map(|start| {
-                        (
-                            (start + 1) as i64,
-                            start as i64,
-                            (start + match_rows - 1) as i64,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(actual, expected, "automatic {label}");
-                assert_eq!(
-                    collect_halo_rows(&ordinary, &query).await?,
-                    expected,
-                    "ordinary {label}"
-                );
-            }
+            let expected = expected_fixed_len_halo_rows(rows, match_rows);
+            assert_unpartitioned_halo_gate(
+                &query,
+                rows,
+                configured_core,
+                Precision::Exact(rows),
+                (expected.len() > core_rows).then_some(core_rows),
+                &expected,
+                &format!("rows={rows}, match_rows={match_rows}, core={configured_core}"),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -897,59 +842,19 @@ async fn unpartitioned_halo_requires_multiple_workers_and_useful_cores() -> Test
 async fn unpartitioned_halo_gates_patterns_longer_than_the_session_batch()
 -> TestResult<()> {
     for match_rows in [4, 5] {
+        let query = unpartitioned_halo_query(&format!("A{{{match_rows}}}"), "value >= 0");
         for rows in [match_rows + 3, match_rows + 16] {
-            let query =
-                unpartitioned_halo_query(&format!("A{{{match_rows}}}"), "value >= 0");
-            let expected = (0..rows - match_rows + 1)
-                .map(|start| {
-                    (
-                        (start + 1) as i64,
-                        start as i64,
-                        (start + match_rows - 1) as i64,
-                    )
-                })
-                .collect::<Vec<_>>();
-            for workers in [1, 4] {
-                let label = format!(
-                    "rows={rows}, match_rows={match_rows}, batch=4, workers={workers}"
-                );
-                let automatic = setup_unpartitioned_halo_context(
-                    rows,
-                    workers,
-                    16,
-                    Precision::Exact(rows),
-                    false,
-                )
-                .await?;
-                let (actual, plan) =
-                    collect_halo_rows_with_plan(&automatic, &query).await?;
-                let plan = datafusion::physical_plan::displayable(plan.as_ref())
-                    .indent(true)
-                    .to_string();
-                if workers > 1 && rows - match_rows + 1 > 16 {
-                    assert_eq!(
-                        plan.matches("HaloChunkExec:").count(),
-                        1,
-                        "{label}\n{plan}"
-                    );
-                    let ordinary = setup_unpartitioned_halo_context(
-                        rows,
-                        workers,
-                        16,
-                        Precision::Exact(rows),
-                        true,
-                    )
-                    .await?;
-                    assert_eq!(
-                        collect_halo_rows(&ordinary, &query).await?,
-                        expected,
-                        "ordinary {label}"
-                    );
-                } else {
-                    assert_no_halo(&plan, &label);
-                }
-                assert_eq!(actual, expected, "automatic {label}");
-            }
+            let expected = expected_fixed_len_halo_rows(rows, match_rows);
+            assert_unpartitioned_halo_gate(
+                &query,
+                rows,
+                16,
+                Precision::Exact(rows),
+                (expected.len() > 16).then_some(16),
+                &expected,
+                &format!("rows={rows}, match_rows={match_rows}, batch=4"),
+            )
+            .await?;
         }
     }
     Ok(())
@@ -958,34 +863,18 @@ async fn unpartitioned_halo_gates_patterns_longer_than_the_session_batch()
 #[tokio::test(flavor = "multi_thread")]
 async fn unpartitioned_halo_keeps_unknown_and_inexact_counts() -> TestResult<()> {
     let query = unpartitioned_halo_query("A{2}", "value >= 0");
-    let expected = (0i64..10)
-        .map(|start| (start + 1, start, start + 1))
-        .collect::<Vec<_>>();
+    let expected = expected_fixed_len_halo_rows(11, 2);
     for statistics in [Precision::Absent, Precision::Inexact(1)] {
-        for workers in [1, 4] {
-            let label = format!("statistics={statistics:?}, workers={workers}");
-            let automatic =
-                setup_unpartitioned_halo_context(11, workers, 16, statistics, false)
-                    .await?;
-            let (actual, plan) = collect_halo_rows_with_plan(&automatic, &query).await?;
-            let plan = datafusion::physical_plan::displayable(plan.as_ref())
-                .indent(true)
-                .to_string();
-            if workers > 1 {
-                assert_eq!(plan.matches("HaloChunkExec:").count(), 1, "{label}\n{plan}");
-                let ordinary =
-                    setup_unpartitioned_halo_context(11, workers, 16, statistics, true)
-                        .await?;
-                assert_eq!(
-                    collect_halo_rows(&ordinary, &query).await?,
-                    expected,
-                    "ordinary {label}"
-                );
-            } else {
-                assert_no_halo(&plan, &label);
-            }
-            assert_eq!(actual, expected, "automatic {label}");
-        }
+        assert_unpartitioned_halo_gate(
+            &query,
+            11,
+            16,
+            statistics,
+            Some(16),
+            &expected,
+            &format!("statistics={statistics:?}"),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1182,9 +1071,26 @@ async fn terminal_suffix_reuse_preserves_skip_output_and_navigation_contracts()
         }
         // Named skips advance into a suffix, then reject a non-advancing or absent
         // variable exactly as the ordinary execution path does.
-        for skip in ["TO FIRST B", "TO LAST B", "TO FIRST C", "TO LAST C"] {
+        for (skip, expected_fragment) in [
+            (
+                "TO FIRST B",
+                "skip target at row 1 does not advance past the first row 1",
+            ),
+            (
+                "TO LAST B",
+                "skip target at row 2 does not advance past the first row 2",
+            ),
+            ("TO FIRST C", "symbol not found in match"),
+            ("TO LAST C", "symbol not found in match"),
+        ] {
             let query = format!(
-                "SELECT * FROM strategy_partitioned_runs MATCH_RECOGNIZE (
+                "WITH runs(part, ord, tag) AS (VALUES
+                    (1, 1, 'A'),
+                    (1, 2, 'B'),
+                    (1, 3, 'B'),
+                    (1, 4, 'X')
+                )
+                SELECT * FROM runs MATCH_RECOGNIZE (
                 PARTITION BY part ORDER BY ord MEASURES COUNT(*) AS n ONE ROW PER MATCH
                 AFTER MATCH SKIP {skip} PATTERN ((A|B|C)+)
                 DEFINE A AS tag = 'A', B AS tag = 'B', C AS FALSE)"
@@ -1196,6 +1102,10 @@ async fn terminal_suffix_reuse_preserves_skip_output_and_navigation_contracts()
                 .await
                 .unwrap_err()
                 .to_string();
+            assert!(
+                expected.contains(expected_fragment),
+                "batch_size={batch_size}, skip={skip}: {expected}"
+            );
             let actual = direct
                 .sql(&query)
                 .await?

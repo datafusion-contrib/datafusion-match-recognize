@@ -28,9 +28,9 @@ use datafusion::logical_expr::{Expr, Extension, LogicalPlan, SortExpr};
 use crate::planning::MatchRecognizePlanningContext;
 use crate::planning::measures;
 use crate::planning::phases::{
-    AssembledNode, MatcherNodeSpec, MatcherOutputMode, NodeOutputSpec,
-    assemble_node_from_logical_parts, finalize_output_with_navigation_offsets,
-    materialize_partition_keys, prepare_input_from_logical_spec, process_defines,
+    AssembledNode, MatcherNodeSpec, MatcherOutputMode, assemble_node_from_logical_parts,
+    finalize_output_with_navigation_offsets, materialize_partition_keys,
+    prepare_input_from_logical_spec, process_defines,
 };
 use crate::planning::source::{BoundMatchSpec, MatchRecognizePlanningCapabilities};
 
@@ -332,7 +332,7 @@ fn assemble_match_recognize_from_source(
     };
 
     let processed = process_defines(context, prepared)?;
-    let assembled = assemble_node_from_logical_parts(
+    let matcher = assemble_node_from_logical_parts(
         processed,
         MatcherNodeSpec {
             partition_by,
@@ -343,14 +343,14 @@ fn assemble_match_recognize_from_source(
             navigation_offsets,
             bound_source,
         },
-        NodeOutputSpec {
-            measures_exprs,
-            has_exclusions: pattern_info.has_exclusions(),
-        },
     )?;
 
     Ok(AssembledSourceMatch {
-        node: assembled,
+        node: AssembledNode {
+            matcher,
+            measures_exprs,
+            has_exclusions: pattern_info.has_exclusions(),
+        },
         rows_per_match: table_rows_per_match,
         table_schema,
         source_partition_by,

@@ -155,10 +155,11 @@ impl MatchAwareCandidates<'_, '_> {
                     })?;
                 let base = self.row_idx - offset;
                 let end = (base + input.batch(index).num_rows()).min(self.read_end_row);
-                let len = end - self.row_idx;
+                let start_end = end.min(windows.range_end);
+                let len = start_end - self.row_idx;
                 let first_large = self.row_idx
                     == self.scan_ctx.partition.absolute_partition_start
-                    && original_end - self.row_idx >= 65536;
+                    && windows.range_end - self.row_idx >= 65536;
                 let probe = windows.probe_backoff.probe(len, first_large);
                 windows.batch = Some(PackedBatch {
                     index,
@@ -188,7 +189,7 @@ impl MatchAwareCandidates<'_, '_> {
                         self.matcher.is_aborted()
                     })?;
                 if *position == self.row_idx {
-                    *position += (batch.end - self.row_idx) / 2;
+                    *position += (batch.end.min(windows.range_end) - self.row_idx) / 2;
                 } else {
                     let anchor = sample.select(&plan.clauses, plan.start_mask);
                     windows.probe_backoff.finish_probe(anchor.is_some());

@@ -467,11 +467,18 @@ mod tests {
         {
             assert_eq!(no_nulls.read_word_non_null(slot, false), Some(expected));
             assert_eq!(row.read_word_checked(slot, false), Some(Some(expected)));
+            assert_eq!(unbound_word(batch.column(slot), 0, false), expected);
             assert_eq!(
                 no_nulls.read_word_non_null(slot, true),
                 row.word(slot, true)
             );
         }
+        assert_eq!(row.word(3, true), Some((i64::MIN as f64).to_bits()));
+        assert_eq!(
+            unbound_word(batch.column(3), 0, true),
+            (i64::MIN as f64).to_bits()
+        );
+        assert_eq!(unbound_word(batch.column(3), 1, true), 0);
         assert_eq!(row.word(7, true), Some((u64::MAX as f64).to_bits()));
         assert_eq!(row.word(8, true), Some(f64::from(nan).to_bits()));
         assert_eq!(row.word(10, true), Some(1.0_f64.to_bits()));
@@ -575,15 +582,33 @@ mod tests {
         use datafusion::arrow::compute::cast;
 
         let memory = new_unbounded_state_memory();
+        let boundary: &[i128] = &[
+            0,
+            1,
+            -1,
+            12_345,
+            -12_345,
+            1_i128 << 53,
+            -(1_i128 << 53),
+            (1_i128 << 53) + 1,
+            (1_i128 << 53) + 5,
+            (1_i128 << 102) + 11,
+            i128::MIN,
+            i128::MAX,
+        ];
         let cases: &[(u8, i8, &[i128])] = &[
             (
                 16,
                 2,
                 &[(1_i128 << 53) + 5, (1_i128 << 53) + 3, -(1_i128 << 53) - 5],
             ),
-            (38, 25, &[1, 12_345, -12_345, (1_i128 << 53) + 5]),
-            (38, -5, &[1, 12_345, (1_i128 << 53) + 5, -1]),
-            (38, -2, &[(1_i128 << 53) + 5, (1_i128 << 102) + 11]),
+            (38, -5, boundary),
+            (38, -2, boundary),
+            (38, 0, boundary),
+            (38, 2, boundary),
+            (38, 20, boundary),
+            (38, 22, boundary),
+            (38, 25, boundary),
         ];
 
         for &(precision, scale, raw_values) in cases {
@@ -616,6 +641,11 @@ mod tests {
                 assert_eq!(
                     row.read_word_checked(0, true),
                     Some(Some(expected_bits)),
+                    "precision={precision}, scale={scale}, raw={raw}",
+                );
+                assert_eq!(
+                    unbound_word(batch.column(0), idx, false),
+                    expected_bits,
                     "precision={precision}, scale={scale}, raw={raw}",
                 );
             }

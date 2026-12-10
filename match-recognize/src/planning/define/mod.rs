@@ -59,14 +59,7 @@ impl<'a> StaticAnalysis<'a> {
 pub(crate) fn is_metadata_placeholder(
     function: &datafusion::logical_expr::ScalarUDF,
 ) -> bool {
-    use crate::functions::udf::metadata::{
-        ClassifierUdf, ExcludedUdf, MatchNumberUdf, MatchSequenceNumberUdf,
-    };
-    let implementation = function.inner();
-    implementation.is::<ClassifierUdf>()
-        || implementation.is::<ExcludedUdf>()
-        || implementation.is::<MatchNumberUdf>()
-        || implementation.is::<MatchSequenceNumberUdf>()
+    crate::functions::udf::metadata_placeholder_column(function).is_some()
 }
 
 /// Direct navigation window implementations require structured source leaves.

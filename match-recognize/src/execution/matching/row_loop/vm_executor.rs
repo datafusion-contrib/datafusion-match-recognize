@@ -23,12 +23,10 @@
 
 use super::aggregate_engine::AggregateEngine;
 use super::types::ActiveThread;
-use crate::core::vm::{compare_i128, wrapping_add_i128_to_registers};
 use crate::execution::common::progress::CoarseWorkCounter;
+use crate::execution::matching::ExecutableUserSymbolProgram;
 use crate::execution::matching::program::validated_vm::RegisterId;
-use crate::execution::matching::{ExecutableUserSymbolProgram, PatternMatcher};
 use datafusion::common::Result;
-use std::cmp::Ordering;
 
 mod accumulation;
 mod navigation;
@@ -45,7 +43,6 @@ pub(super) use navigation::execute_vm_navigation_stores_into;
 /// reporting error at the same boundary.
 pub(super) fn execute_transition_vm_ops<Report>(
     agg_engine: &mut AggregateEngine<'_, '_>,
-    matcher: &PatternMatcher,
     memory: &datafusion::execution::memory_pool::MemoryReservation,
     next_state: &mut ActiveThread,
     symbol_program: &ExecutableUserSymbolProgram,
@@ -87,7 +84,6 @@ where
 
     let navigation_result = execute_vm_navigation_stores(
         agg_engine,
-        matcher,
         memory,
         next_state,
         sym_id,
@@ -160,7 +156,7 @@ mod tests {
     };
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::{DataFusionError, Result, ScalarValue};
+    use datafusion::common::{DataFusionError, ScalarValue};
     use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
     };
@@ -446,20 +442,6 @@ mod tests {
         )
     }
 
-    fn run_vm_ops_with<Report>(
-        engine: &mut AggregateEngine<'_, '_>,
-        memory: &MemoryReservation,
-        state: &mut ActiveThread,
-        program: &ExecutableUserSymbolProgram,
-        report: &mut Report,
-    ) -> Result<()>
-    where
-        Report: FnMut(usize) -> Result<()>,
-    {
-        let matcher = engine.matcher;
-        execute_transition_vm_ops(engine, matcher, memory, state, program, report)
-    }
-
     fn run_vm_ops(
         engine: &mut AggregateEngine<'_, '_>,
         memory: &MemoryReservation,
@@ -467,7 +449,7 @@ mod tests {
         program: &ExecutableUserSymbolProgram,
     ) -> Vec<usize> {
         let mut reports = Vec::new();
-        run_vm_ops_with(engine, memory, state, program, &mut |units| {
+        execute_transition_vm_ops(engine, memory, state, program, &mut |units| {
             reports.push(units);
             Ok(())
         })
@@ -485,15 +467,14 @@ mod tests {
     }
 
     fn bool_provider(rows: usize) -> MultiBatchBoolColumns {
-        MultiBatchBoolColumns::with_offsets(
+        MultiBatchBoolColumns::from_columns(
             vec![
-                vec![BooleanArray::from(vec![false; rows])],
-                vec![BooleanArray::from(vec![true; rows])],
+                Some(BooleanArray::from(vec![false; rows])),
+                Some(BooleanArray::from(vec![true; rows])),
             ],
             vec![],
             vec![],
-            vec![rows],
-            vec![0],
+            rows,
         )
     }
 
@@ -808,10 +789,10 @@ mod tests {
             ctx.scan_state.resume.name(),
             ctx.scan_state.incumbent.map(|candidate| {
                 (
-                    candidate.best_match.path_end,
-                    candidate.best_match.state_id,
-                    candidate.best_match.row,
-                    candidate.best_match.match_start_row,
+                    candidate.path_end,
+                    candidate.state_id,
+                    candidate.row,
+                    candidate.match_start_row,
                     candidate.end_row,
                 )
             }),
@@ -849,7 +830,7 @@ mod tests {
                 .unwrap();
             let mut run_governed = |state: &mut ActiveThread| {
                 let mut reports = Vec::new();
-                let result = run_vm_ops_with(
+                let result = execute_transition_vm_ops(
                     engine,
                     &memory,
                     state,
@@ -1013,7 +994,7 @@ mod tests {
             for (stop_after, expected_navigation) in [(1, 7), (2, 41)] {
                 let mut state = source_state(matcher, &memory);
                 let mut reports = Vec::new();
-                let error = run_vm_ops_with(
+                let error = execute_transition_vm_ops(
                     engine,
                     &memory,
                     &mut state,
@@ -1048,7 +1029,7 @@ mod tests {
             let (_denied_pool, denied_memory) = bounded_memory(0, "denied navigation");
             invalid_navigation.navigation = None;
             let mut arbitration_reports = 0usize;
-            let error = run_vm_ops_with(
+            let error = execute_transition_vm_ops(
                 engine,
                 &denied_memory,
                 &mut invalid_navigation,
@@ -1143,7 +1124,7 @@ mod tests {
             .incumbent
             .expect("updated values must accept A");
         assert_eq!(
-            (winner.best_match.match_start_row, winner.best_match.row),
+            (winner.match_start_row, winner.row),
             (AbsoluteRow::ZERO, AbsoluteRow::new(1))
         );
         assert_eq!(context.scan_state.current_row, 1);
@@ -1326,7 +1307,7 @@ mod tests {
                 .incumbent
                 .expect("row one must accept, row two must reject without reading AVG");
             assert_eq!(
-                (winner.best_match.match_start_row, winner.best_match.row),
+                (winner.match_start_row, winner.row),
                 (AbsoluteRow::ZERO, AbsoluteRow::new(1))
             );
         }
@@ -1579,13 +1560,14 @@ mod tests {
             // An accumulation transition on the same full pool must still attempt COW
             // detachment and surface `ResourcesExhausted` without mutating state.
             let accum_program = harness.program_with(vec![count(None)], false);
-            let err =
-                run_vm_ops_with(engine, &memory, &mut fork, &accum_program, &mut |_| {
-                    Ok(())
-                })
-                .expect_err(
-                    "accumulation on a shared spill frame must respect full pool",
-                );
+            let err = execute_transition_vm_ops(
+                engine,
+                &memory,
+                &mut fork,
+                &accum_program,
+                &mut |_| Ok(()),
+            )
+            .expect_err("accumulation on a shared spill frame must respect full pool");
             assert!(
                 matches!(err, DataFusionError::ResourcesExhausted(_)),
                 "{err}"

@@ -52,26 +52,18 @@ ORDER BY company, last_price
 #[tokio::test]
 async fn cte_qualified_source_columns_roundtrip_execution() -> Result<()> {
     let (ctx, direct) = cte_qualified_source_case().await?;
-    for optimize in [false, true] {
-        let plan = if optimize {
-            ctx.state().optimize(&direct)?
-        } else {
-            direct.clone()
-        };
-        assert_roundtrip_output(
-            &ctx,
-            plan,
-            &CTE_QUALIFIED_COLUMNS,
-            &[vec![
-                "acme".into(),
-                14_i64.into(),
-                3_i64.into(),
-                3_u64.into(),
-            ]],
-        )
-        .await?;
-    }
-    Ok(())
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        direct,
+        &CTE_QUALIFIED_COLUMNS,
+        &[vec![
+            "acme".into(),
+            14_i64.into(),
+            3_i64.into(),
+            3_u64.into(),
+        ]],
+    )
+    .await
 }
 
 #[tokio::test]
@@ -354,19 +346,11 @@ async fn mixed_integer_static_extraction_survives_literal_narrowing() -> Result<
 
     // Five rows contain one rejected zero. Dropping the static guard would
     // produce an extra singleton instead of these two pairs.
-    for optimize in [false, true] {
-        let plan = if optimize {
-            ctx.state().optimize(&direct)?
-        } else {
-            direct.clone()
-        };
-        assert_roundtrip_output(
-            &ctx,
-            plan,
-            &[("n", DataType::Int64, false)],
-            &[vec![2_i64.into()], vec![2_i64.into()]],
-        )
-        .await?;
-    }
-    Ok(())
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        direct,
+        &[("n", DataType::Int64, false)],
+        &[vec![2_i64.into()], vec![2_i64.into()]],
+    )
+    .await
 }

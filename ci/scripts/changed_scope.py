@@ -46,10 +46,8 @@ SKIP_BUILD_PATHS = frozenset({
     "ci/scripts/setup_duckdb.sh",
     "ci/scripts/modules/release_ci_status.py",
     "ci/scripts/modules/rust_coverage.sh",
-    "ci/scripts/modules/rust_fmt.sh",
     "ci/scripts/modules/rust_lint.sh",
     "ci/scripts/modules/rust_package_contents.py",
-    "ci/scripts/modules/rust_toml_fmt.sh",
     "ci/scripts/modules/tracked_file_policy.py",
     "ci/scripts/modules/workspace_packages.py",
 })

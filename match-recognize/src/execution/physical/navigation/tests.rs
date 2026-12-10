@@ -1688,7 +1688,9 @@ fn bind_formula_rolls_back_raw_on_speculative_fallback() -> Result<()> {
             Arc::clone(&cmp_plus),
             Arc::new(IsNotNullExpr::new(cmp_plus)) as Arc<dyn PhysicalExpr>,
         ),
-        ("b", Arc::clone(&c_alias), c_alias),
+        // Collide on `a` (the second operand) so `bind_coalesce_comparison`
+        // pushes `b` first and must roll back `raw` before returning `None`.
+        ("a", Arc::clone(&c_alias), Arc::clone(&c_alias)),
         ("cmp", Arc::clone(&c_mismatch), c_mismatch),
     ] {
         let expr = bin_p(Arc::clone(&flag), Operator::And, rhs);
@@ -1706,6 +1708,19 @@ fn bind_formula_rolls_back_raw_on_speculative_fallback() -> Result<()> {
             "speculative fallback leaked column for {alias}"
         );
     }
+    let mut raw = vec![
+        ProjectionExpr::new(flag, "flag"),
+        ProjectionExpr::new(Arc::clone(&c_alias), "a"),
+    ];
+    assert!(
+        bind_coalesce_comparison(&c_alias, &ShiftMap::new(), 3, &mut raw, &schema)
+            .is_none()
+    );
+    assert_eq!(
+        raw.len(),
+        2,
+        "bind_coalesce_comparison leaked column on second-operand collision"
+    );
     Ok(())
 }
 
@@ -2191,7 +2206,14 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
         (3, (Column::new("x", 1), -1, None)),
         (4, (Column::new("x", 1), 1, None)),
         (5, (Column::new("p", 0), 1, None)),
-        (6, (Column::new("s", 2), 1, None)),
+        (
+            6,
+            (
+                Column::new("s", 2),
+                1,
+                Some(Arc::new(ScalarValue::Utf8View(Some("D".into())))),
+            ),
+        ),
     ]);
 
     // Infallible primitive CASE / COALESCE compound expressions bind via expression_rule.
@@ -2223,8 +2245,18 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
         expression_rule(&fallible, &shifts, 3, &mut Vec::new(), &schema, true).is_some()
     );
 
-    // Text intermediate CASE / COALESCE stays out of OffsetExpression (bounded scratch).
-    let text_case = bin_p(
+    // Leaf-only text comparisons bind when a shifted input supplies a default,
+    // while text intermediate CASE / COALESCE nodes stay out of OffsetExpression.
+    let text_leaf = bin_p(
+        col_p("next_s", 6),
+        Operator::Eq,
+        lit_p(ScalarValue::Utf8View(Some("O".into()))),
+    );
+    assert!(matches!(
+        expression_rule(&text_leaf, &shifts, 3, &mut Vec::new(), &schema, false),
+        Some(StaticRule::Expr(_))
+    ));
+    let text_coalesce = bin_p(
         coalesce_p(
             col_p("next_s", 6),
             ScalarValue::Utf8View(Some("O".into())),
@@ -2233,10 +2265,34 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
         Operator::Eq,
         lit_p(ScalarValue::Utf8View(Some("O".into()))),
     );
-    assert!(
-        expression_rule(&text_case, &shifts, 3, &mut Vec::new(), &schema, false)
-            .is_none()
+    let text_case = bin_p(
+        Arc::new(CaseExpr::try_new(
+            None,
+            vec![(
+                Arc::new(IsNotNullExpr::new(col_p("next_s", 6))),
+                col_p("next_s", 6),
+            )],
+            Some(lit_p(ScalarValue::Utf8View(Some("O".into())))),
+        )?),
+        Operator::Eq,
+        lit_p(ScalarValue::Utf8View(Some("O".into()))),
     );
+    for expr in [text_coalesce, text_case] {
+        for allow_fallible in [false, true] {
+            assert!(
+                expression_rule(
+                    &expr,
+                    &shifts,
+                    3,
+                    &mut Vec::new(),
+                    &schema,
+                    allow_fallible
+                )
+                .is_none(),
+                "text intermediate must stay out of OffsetExpression (allow_fallible={allow_fallible}): {expr}"
+            );
+        }
+    }
 
     // Programmatic uncoerced physical CASE, COALESCE, and binary trees must be rejected.
     let bad_case: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
@@ -2302,7 +2358,9 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
 #[cfg(feature = "sql")]
 #[tokio::test]
 async fn coalesce_navigation_absorbs_windows_and_preserves_and_guard_3vl() -> Result<()> {
-    use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, StringViewArray};
+    use datafusion::arrow::array::{
+        Array, ArrayRef, Float64Array, Int64Array, StringViewArray,
+    };
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::physical_plan::displayable;
@@ -2310,6 +2368,12 @@ async fn coalesce_navigation_absorbs_windows_and_preserves_and_guard_3vl() -> Re
     let ctx = crate::new_match_recognize_context(
         SessionStateBuilder::new().with_default_features(),
     )?;
+    // Four partitions cover every NEXT(status, 1) outcome on an `OUTAGE` row
+    // following a `SPIKE` (`p >= 2.0 * PREV(p)`):
+    //   k=1: ts=2 SPIKE, ts=3 status='O' with NEXT(status, 1) = NULL   -> match (1, 3, 'O')
+    //   k=2: ts=2 SPIKE, ts=3 status='O' with NEXT(status, 1) = 'F'    -> mismatch (no match)
+    //   k=3: ts=2 SPIKE, ts=3 status='O' with NEXT(status, 1) = 'O'    -> match (3, 3, 'O')
+    //   k=4: ts=3 SPIKE, ts=4 status='O' with NEXT(status, 1) OOB/NULL -> match (4, 4, 'O')
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
             Field::new("k", DataType::Int64, false),
@@ -2318,31 +2382,47 @@ async fn coalesce_navigation_absorbs_windows_and_preserves_and_guard_3vl() -> Re
             Field::new("p", DataType::Float64, true),
         ])),
         vec![
-            Arc::new(Int64Array::from(vec![1, 1, 1, 1, 2, 2, 2, 3, 3, 3])) as ArrayRef,
-            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 1, 2, 3, 1, 2, 3])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![
+                1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4,
+            ])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![
+                1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4,
+            ])) as ArrayRef,
             Arc::new(StringViewArray::from(vec![
+                Some("F"),
                 Some("F"),
                 Some("O"),
                 None,
-                Some("O"),
+                Some("F"),
                 Some("F"),
                 Some("O"),
                 Some("F"),
                 Some("O"),
                 Some("O"),
+                Some("O"),
+                Some("O"),
+                Some("O"),
+                Some("F"),
+                Some("F"),
                 Some("O"),
             ])) as ArrayRef,
             Arc::new(Float64Array::from(vec![
                 Some(10.0),
                 Some(25.0),
                 Some(30.0),
-                Some(60.0),
+                Some(10.0),
                 Some(10.0),
                 Some(25.0),
+                Some(30.0),
                 Some(5.0),
+                Some(10.0),
+                Some(25.0),
+                Some(30.0),
+                Some(10.0),
                 None,
                 Some(10.0),
                 Some(25.0),
+                Some(30.0),
             ])) as ArrayRef,
         ],
     )?;
@@ -2363,6 +2443,11 @@ async fn coalesce_navigation_absorbs_windows_and_preserves_and_guard_3vl() -> Re
                 OUTAGE AS status = 'O' AND {PRED}
         )
         ORDER BY k, ts";
+    let expected = vec![
+        (1, Some(3), Some("O".to_string())),
+        (3, Some(3), Some("O".to_string())),
+        (4, Some(4), Some("O".to_string())),
+    ];
     for (pred, rewrite) in [
         (
             "COALESCE(NEXT(status, 1), 'O') = 'O'",
@@ -2394,6 +2479,28 @@ async fn coalesce_navigation_absorbs_windows_and_preserves_and_guard_3vl() -> Re
         let got = df.collect().await?;
         let want = ctx.sql(&rewrite_sql).await?.collect().await?;
         assert_eq!(got, want, "result mismatch for {pred}");
+        let rows: Vec<_> = got
+            .iter()
+            .flat_map(|b| {
+                let ks = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let tss = b.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                let statuses = b
+                    .column(2)
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .unwrap();
+                (0..b.num_rows())
+                    .map(|i| {
+                        (
+                            ks.value(i),
+                            (!tss.is_null(i)).then(|| tss.value(i)),
+                            (!statuses.is_null(i)).then(|| statuses.value(i).to_owned()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(rows, expected, "unexpected matches for {pred}");
     }
 
     // 1b. Multi-symbol COALESCE over the same shifted column triggers DataFusion CSE

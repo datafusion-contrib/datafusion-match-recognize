@@ -20,14 +20,9 @@ inputs:
   mold-version:
     description: Pinned mold release version from ci/tool-versions.env.
     required: true
-  install-protoc:
-    description: Install prebuilt protoc and standard protobuf headers.
-    required: false
-    default: 'true'
   protoc-version:
     description: Pinned protoc version from ci/tool-versions.env (taiki-e/install-action manifest version, e.g. 3.29.5 for protobuf v29.5).
-    required: false
-    default: '3.29.5'
+    required: true
   extra-tools:
     description: Optional comma-separated extra tools for taiki-e/install-action.
     required: false
@@ -93,13 +88,7 @@ runs:
       restore-keys: |
         cargo-registry-linux-
 
-  - name: Install mold and prebuilt CI tools
+  - name: Install mold, protoc, and prebuilt CI tools
     uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
     with:
-      tool: ${{ inputs.extra-tools != '' && format('mold@{0},{1}', inputs.mold-version, inputs.extra-tools) || format('mold@{0}', inputs.mold-version) }}
-
-  - name: Install Protocol Buffers compiler
-    if: inputs.install-protoc == 'true'
-    uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
-    with:
-      tool: protoc@${{ inputs.protoc-version }}
+      tool: ${{ inputs.extra-tools != '' && format('mold@{0},protoc@{1},{2}', inputs.mold-version, inputs.protoc-version, inputs.extra-tools) || format('mold@{0},protoc@{1}', inputs.mold-version, inputs.protoc-version) }}

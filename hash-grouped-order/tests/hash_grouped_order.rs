@@ -16,7 +16,7 @@
 mod common;
 
 use common::TestMemoryExec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
@@ -1036,6 +1036,27 @@ async fn linear_mode_and_already_sorted_fast_skip() -> Result<()> {
         Field::new("p", DataType::Int64, false),
         Field::new("seq", DataType::Int64, false),
     ]));
+    let grouped_seqs = |batches: &[RecordBatch]| -> Result<BTreeMap<i64, Vec<i64>>> {
+        let out = concat_batches(&schema, batches)?;
+        let ps = out.column(0).as_primitive::<Int64Type>().values();
+        let seqs = out.column(1).as_primitive::<Int64Type>().values();
+        let mut by_part = BTreeMap::<i64, Vec<i64>>::new();
+        let mut prev = None;
+        for (&p, &seq) in ps.iter().zip(seqs.iter()) {
+            if prev != Some(p) {
+                assert!(
+                    !by_part.contains_key(&p),
+                    "partition {p} was split across non-contiguous runs"
+                );
+                prev = Some(p);
+            }
+            by_part.entry(p).or_default().push(seq);
+        }
+        Ok(by_part)
+    };
+    let expected_ordered =
+        BTreeMap::from([(1, vec![1, 3, 6]), (2, vec![2, 4]), (3, vec![5, 7])]);
+
     // Already monotonically ordered by seq across interleaved partitions!
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -1056,7 +1077,8 @@ async fn linear_mode_and_already_sorted_fast_skip() -> Result<()> {
         vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
         HashGroupedOrderConfig::default(),
     )?;
-    let _ = collect(exec1.execute(0, Arc::new(TaskContext::default()))?).await?;
+    let out1 = collect(exec1.execute(0, Arc::new(TaskContext::default()))?).await?;
+    assert_eq!(grouped_seqs(&out1)?, expected_ordered);
     assert_eq!(
         metric_value(&exec1, "hash_groups_sort_skipped_already_ordered"),
         3
@@ -1080,9 +1102,42 @@ async fn linear_mode_and_already_sorted_fast_skip() -> Result<()> {
         exec2.required_input_ordering(),
         vec![LexRequirement::new([expected]).map(OrderingRequirements::new)]
     );
-    let _ = collect(exec2.execute(0, Arc::new(TaskContext::default()))?).await?;
+    let out2 = collect(exec2.execute(0, Arc::new(TaskContext::default()))?).await?;
+    assert_eq!(grouped_seqs(&out2)?, expected_ordered);
     assert_eq!(
         metric_value(&exec2, "hash_groups_sort_skipped_already_ordered"),
+        3
+    );
+
+    // 3. Linear hint trusts input ordering without sorting keys, so unsorted input
+    //    still skips sorting and preserves per-partition arrival order.
+    let reversed = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 1, 2, 3, 1, 3])),
+            Arc::new(Int64Array::from(vec![7, 6, 5, 4, 3, 2, 1])),
+        ],
+    )?;
+    let source3: Arc<dyn ExecutionPlan> = Arc::new(TestMemoryExec::new(
+        vec![vec![reversed]],
+        Arc::clone(&schema),
+    ));
+    let exec3 = HashGroupedOrderExec::try_new(
+        source3,
+        vec![col_expr("p", 0)],
+        vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+        HashGroupedOrderConfig {
+            input_order_hint: InputOrderHint::Linear,
+            ..Default::default()
+        },
+    )?;
+    let out3 = collect(exec3.execute(0, Arc::new(TaskContext::default()))?).await?;
+    assert_eq!(
+        grouped_seqs(&out3)?,
+        BTreeMap::from([(1, vec![7, 5, 2]), (2, vec![6, 4]), (3, vec![3, 1])])
+    );
+    assert_eq!(
+        metric_value(&exec3, "hash_groups_sort_skipped_already_ordered"),
         3
     );
     Ok(())
@@ -1193,6 +1248,131 @@ async fn range_partitioned_input_requires_zero_repartition_and_preserves_range_o
     Ok(())
 }
 
+fn p_seq_ordering() -> LexOrdering {
+    LexOrdering::new(vec![
+        PhysicalSortExpr::new_default(col_expr("p", 0)),
+        PhysicalSortExpr::new_default(col_expr("seq", 1)),
+    ])
+    .unwrap()
+}
+
+async fn verify_unordered_spill(
+    batches: Vec<RecordBatch>,
+    expected: &RecordBatch,
+    pool_bytes: usize,
+    session_cfg: SessionConfig,
+    config: HashGroupedOrderConfig,
+    expect_fallback: bool,
+) -> Result<()> {
+    assert_eq!(config.emit_order, GroupEmitOrder::Unordered);
+    let spill_cfg = config.spill;
+    let schema = expected.schema();
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(pool_bytes));
+    let ctx = task_context_with_pool_and_config(Arc::clone(&pool), session_cfg)?;
+    let source: Arc<dyn ExecutionPlan> =
+        Arc::new(TestMemoryExec::new(vec![batches], Arc::clone(&schema)));
+    let exec = HashGroupedOrderExec::try_new(
+        source,
+        vec![col_expr("p", 0)],
+        vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+        config,
+    )?;
+
+    let grouped = collect_grouped(&exec, 0, ctx).await?;
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "memory pool must return to 0 after completion ({spill_cfg:?}, pool_bytes={pool_bytes})"
+    );
+
+    let fallbacks = metric_value(&exec, "hash_group_external_sort_fallbacks");
+    let spills = exec
+        .metrics()
+        .expect("metrics present")
+        .spill_count()
+        .unwrap_or(0);
+    assert!(
+        spills > 0,
+        "tight memory pool must exercise spilling (spill_count={spills}, {spill_cfg:?})"
+    );
+    if expect_fallback {
+        assert!(
+            fallbacks > 0,
+            "expected external sort fallback ({spill_cfg:?}, fallbacks={fallbacks})"
+        );
+    } else {
+        assert_eq!(
+            fallbacks, 0,
+            "pure radix spill must not fall back to external sort ({spill_cfg:?})"
+        );
+    }
+
+    let mut total_rows = 0usize;
+    let mut out_batches = Vec::with_capacity(grouped.len());
+    let mut open_group: Option<(i64, i64)> = None;
+    let mut seen_keys = HashSet::new();
+    for gb in grouped {
+        let num_rows = gb.batch.num_rows();
+        assert!(num_rows > 0, "grouped batch must not be empty");
+        let p_arr = gb.batch.column(0).as_primitive::<Int64Type>();
+        let s_arr = gb.batch.column(1).as_primitive::<Int64Type>();
+        assert_eq!(p_arr.null_count(), 0);
+        assert_eq!(s_arr.null_count(), 0);
+        let ps = p_arr.values();
+        let seqs = s_arr.values();
+        let mut cursor = 0usize;
+        for (idx, r) in gb.partition_ranges.iter().enumerate() {
+            assert_eq!(r.start, cursor, "partition_ranges must be contiguous");
+            assert!(
+                r.start < r.end && r.end <= num_rows,
+                "partition range {r:?} out of bounds for {num_rows} rows"
+            );
+            cursor = r.end;
+            let pk = ps[r.start];
+            if let Some((open_pk, prev_seq)) = open_group.take() {
+                assert_eq!(pk, open_pk, "open group must continue with same key");
+                assert!(
+                    prev_seq <= seqs[r.start],
+                    "open group seq must remain sorted across batch boundary"
+                );
+            } else {
+                assert!(
+                    seen_keys.insert(pk),
+                    "partition key {pk} emitted in multiple disconnected ranges"
+                );
+            }
+            assert!(
+                ps[r.start..r.end].iter().all(|&p| p == pk),
+                "mixed partition keys inside range {r:?}"
+            );
+            assert!(
+                seqs[r.start..r.end].is_sorted(),
+                "rows within partition {pk} must be ordered by seq"
+            );
+            if !r.is_complete {
+                assert_eq!(
+                    idx + 1,
+                    gb.partition_ranges.len(),
+                    "only the final range in a batch may be incomplete"
+                );
+                open_group = Some((pk, seqs[r.end - 1]));
+            }
+        }
+        assert_eq!(
+            cursor, num_rows,
+            "partition_ranges must cover 0..{num_rows}"
+        );
+        total_rows += num_rows;
+        out_batches.push(gb.batch);
+    }
+    assert!(open_group.is_none(), "final partition must be complete");
+    assert_eq!(total_rows, expected.num_rows());
+
+    let actual = collect_sorted(&schema, out_batches, p_seq_ordering()).await?;
+    assert_eq!(&actual, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn radix_spill_matches_in_memory_under_tight_memory_pool() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
@@ -1225,23 +1405,14 @@ async fn radix_spill_matches_in_memory_under_tight_memory_pool() -> Result<()> {
     }
 
     // Reference: SortExec([p ASC, seq ASC]) with unlimited memory.
-    let ordering = LexOrdering::new(vec![
-        PhysicalSortExpr::new_default(col_expr("p", 0)),
-        PhysicalSortExpr::new_default(col_expr("seq", 1)),
-    ])
-    .unwrap();
-    let expected = collect_sorted(&schema, batches.clone(), ordering.clone()).await?;
+    let expected = collect_sorted(&schema, batches.clone(), p_seq_ordering()).await?;
 
-    // Tight 256 KiB FairSpillPool forcing radix hash-partitioned spilling!
-    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(256 * 1024));
-    let tight_ctx = task_context_with_pool(Arc::clone(&pool))?;
-
-    let spill_source: Arc<dyn ExecutionPlan> =
-        Arc::new(TestMemoryExec::new(vec![batches], Arc::clone(&schema)));
-    let exec = HashGroupedOrderExec::try_new(
-        spill_source,
-        vec![col_expr("p", 0)],
-        vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+    // Tight 256 KiB FairSpillPool forcing radix hash-partitioned spilling.
+    verify_unordered_spill(
+        batches,
+        &expected,
+        256 * 1024,
+        SessionConfig::new(),
         HashGroupedOrderConfig {
             emit_order: GroupEmitOrder::Unordered,
             spill: SpillConfig {
@@ -1251,60 +1422,9 @@ async fn radix_spill_matches_in_memory_under_tight_memory_pool() -> Result<()> {
             },
             ..Default::default()
         },
-    )?;
-
-    let grouped = collect_grouped(&exec, 0, Arc::clone(&tight_ctx)).await?;
-    assert_eq!(
-        pool.reserved(),
-        0,
-        "memory pool must return to 0 after completion"
-    );
-    let spills = exec
-        .metrics()
-        .expect("metrics present")
-        .spill_count()
-        .unwrap_or(0);
-    assert!(
-        spills > 0,
-        "tight memory pool must exercise radix spilling (spill_count={spills})"
-    );
-
-    // Every emitted partition must be complete and internally ordered by seq;
-    // re-sorting the combined output by (p, seq) must match reference bit-for-bit.
-    let mut total_rows = 0;
-    let mut out_batches = Vec::new();
-    for gb in grouped {
-        let p_arr = gb
-            .batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let s_arr = gb
-            .batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        for r in &gb.partition_ranges {
-            assert!(r.is_complete);
-            let pk = p_arr.value(r.start);
-            for i in r.start..r.end {
-                assert_eq!(p_arr.value(i), pk);
-                if i > r.start {
-                    assert!(s_arr.value(i - 1) <= s_arr.value(i));
-                }
-            }
-        }
-        total_rows += gb.batch.num_rows();
-        out_batches.push(gb.batch);
-    }
-    assert_eq!(total_rows, 10_000);
-
-    // Canonicalize order across unordered partitions and compare exact rows.
-    let actual = collect_sorted(&schema, out_batches, ordering).await?;
-    assert_eq!(actual, expected);
-    Ok(())
+        false,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1416,12 +1536,7 @@ async fn radix_spill_resources_exhausted_falls_back_to_external_sort() -> Result
         )?);
     }
 
-    let ordering = LexOrdering::new(vec![
-        PhysicalSortExpr::new_default(col_expr("p", 0)),
-        PhysicalSortExpr::new_default(col_expr("seq", 1)),
-    ])
-    .unwrap();
-    let expected = collect_sorted(&schema, batches.clone(), ordering.clone()).await?;
+    let expected = collect_sorted(&schema, batches.clone(), p_seq_ordering()).await?;
 
     // Exercise both radix-spill tight-headroom paths under GroupEmitOrder::Unordered:
     // - 8192 buckets under 296 KiB exhausts pool headroom in `RadixSpillPartitioner::try_new`
@@ -1433,19 +1548,11 @@ async fn radix_spill_resources_exhausted_falls_back_to_external_sort() -> Result
     for (radix_buckets, spill_buffer_rows, pool_kib, expect_fallback) in
         [(8192, 256, 296, true), (64, 8192, 216, false)]
     {
-        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(pool_kib * 1024));
-        let session_cfg =
-            SessionConfig::new().with_sort_spill_reservation_bytes(16 * 1024);
-        let ctx = task_context_with_pool_and_config(Arc::clone(&pool), session_cfg)?;
-
-        let source: Arc<dyn ExecutionPlan> = Arc::new(TestMemoryExec::new(
-            vec![batches.clone()],
-            Arc::clone(&schema),
-        ));
-        let exec = HashGroupedOrderExec::try_new(
-            source,
-            vec![col_expr("p", 0)],
-            vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+        verify_unordered_spill(
+            batches.clone(),
+            &expected,
+            pool_kib * 1024,
+            SessionConfig::new().with_sort_spill_reservation_bytes(16 * 1024),
             HashGroupedOrderConfig {
                 emit_order: GroupEmitOrder::Unordered,
                 target_batch_size: Some(512),
@@ -1456,76 +1563,9 @@ async fn radix_spill_resources_exhausted_falls_back_to_external_sort() -> Result
                 },
                 ..Default::default()
             },
-        )?;
-
-        let grouped = collect_grouped(&exec, 0, ctx).await?;
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "memory pool must return to 0 (radix_buckets={radix_buckets})"
-        );
-        let fallbacks = metric_value(&exec, "hash_group_external_sort_fallbacks");
-        if expect_fallback {
-            assert!(
-                fallbacks >= 1,
-                "radix exhaustion must fall back to external sort (radix_buckets={radix_buckets})"
-            );
-        } else {
-            assert_eq!(
-                fallbacks, 0,
-                "adaptive radix chunking should avoid external sort fallback (radix_buckets={radix_buckets})"
-            );
-            assert!(
-                exec.metrics()
-                    .expect("metrics present")
-                    .spill_count()
-                    .unwrap_or(0)
-                    > 0,
-                "tight pool must still exercise radix spilling (radix_buckets={radix_buckets})"
-            );
-        }
-
-        let mut total_rows = 0;
-        let mut out_batches = Vec::new();
-        let mut open_group: Option<(i64, i64)> = None;
-        for gb in grouped {
-            let p_arr = gb
-                .batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let s_arr = gb
-                .batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            for r in &gb.partition_ranges {
-                let pk = p_arr.value(r.start);
-                if let Some((open_pk, prev_seq)) = open_group.take() {
-                    assert_eq!(pk, open_pk);
-                    assert!(prev_seq <= s_arr.value(r.start));
-                }
-                for i in r.start..r.end {
-                    assert_eq!(p_arr.value(i), pk);
-                    if i > r.start {
-                        assert!(s_arr.value(i - 1) <= s_arr.value(i));
-                    }
-                }
-                if !r.is_complete {
-                    open_group = Some((pk, s_arr.value(r.end - 1)));
-                }
-            }
-            total_rows += gb.batch.num_rows();
-            out_batches.push(gb.batch);
-        }
-        assert!(open_group.is_none());
-        let expected_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(total_rows, expected_rows);
-
-        let actual = collect_sorted(&schema, out_batches, ordering.clone()).await?;
-        assert_eq!(actual, expected);
+            expect_fallback,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1550,12 +1590,7 @@ async fn rejected_batch_with_empty_buffer_handles_tight_pool_without_error() -> 
             )),
         ],
     )?;
-    let ordering = LexOrdering::new(vec![
-        PhysicalSortExpr::new_default(col_expr("p", 0)),
-        PhysicalSortExpr::new_default(col_expr("seq", 1)),
-    ])
-    .unwrap();
-    let expected = collect_sorted(&schema, vec![batch.clone()], ordering.clone()).await?;
+    let expected = collect_sorted(&schema, vec![batch.clone()], p_seq_ordering()).await?;
 
     // - `(16, 4096)` (default): radix chunking splits `rejected_batch` into bounded
     //   4096-row chunks within 64 KiB.
@@ -1566,18 +1601,11 @@ async fn rejected_batch_with_empty_buffer_handles_tight_pool_without_error() -> 
     for (radix_buckets, spill_buffer_rows, expect_fallback) in
         [(16, 4096, false), (16, 8192, false), (512, 8192, true)]
     {
-        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(64 * 1024));
-        let session_cfg =
-            SessionConfig::new().with_sort_spill_reservation_bytes(8 * 1024);
-        let ctx = task_context_with_pool_and_config(Arc::clone(&pool), session_cfg)?;
-        let source: Arc<dyn ExecutionPlan> = Arc::new(TestMemoryExec::new(
-            vec![vec![batch.clone()]],
-            Arc::clone(&schema),
-        ));
-        let exec = HashGroupedOrderExec::try_new(
-            source,
-            vec![col_expr("p", 0)],
-            vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+        verify_unordered_spill(
+            vec![batch.clone()],
+            &expected,
+            64 * 1024,
+            SessionConfig::new().with_sort_spill_reservation_bytes(8 * 1024),
             HashGroupedOrderConfig {
                 emit_order: GroupEmitOrder::Unordered,
                 target_batch_size: Some(128),
@@ -1588,35 +1616,9 @@ async fn rejected_batch_with_empty_buffer_handles_tight_pool_without_error() -> 
                 },
                 ..Default::default()
             },
-        )?;
-        let out_batches = collect_grouped(&exec, 0, ctx)
-            .await?
-            .into_iter()
-            .map(|gb| gb.batch)
-            .collect();
-        assert_eq!(pool.reserved(), 0);
-        let fallbacks = metric_value(&exec, "hash_group_external_sort_fallbacks");
-        if expect_fallback {
-            assert!(
-                fallbacks >= 1,
-                "rejected_batch radix exhaustion must fall back to external sort"
-            );
-        } else {
-            assert_eq!(
-                fallbacks, 0,
-                "adaptive radix chunking should fit rejected_batch without external sort fallback (spill_buffer_rows={spill_buffer_rows})"
-            );
-            assert!(
-                exec.metrics()
-                    .expect("metrics present")
-                    .spill_count()
-                    .unwrap_or(0)
-                    > 0,
-                "tight pool must still exercise radix spilling (spill_buffer_rows={spill_buffer_rows})"
-            );
-        }
-        let actual = collect_sorted(&schema, out_batches, ordering.clone()).await?;
-        assert_eq!(actual, expected);
+            expect_fallback,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1672,50 +1674,23 @@ async fn radix_spill_adapts_remaining_stream_large_multi_bucket_batch_under_tigh
     )?;
     let batches = vec![batch0, batch1, batch2];
 
-    let ordering = LexOrdering::new(vec![
-        PhysicalSortExpr::new_default(col_expr("p", 0)),
-        PhysicalSortExpr::new_default(col_expr("seq", 1)),
-    ])
-    .unwrap();
-    let expected = collect_sorted(&schema, batches.clone(), ordering.clone()).await?;
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(48 * 1024));
-    let session_cfg = SessionConfig::new()
-        .with_batch_size(128)
-        .with_sort_spill_reservation_bytes(8 * 1024);
-    let ctx = task_context_with_pool_and_config(Arc::clone(&pool), session_cfg)?;
-    let source: Arc<dyn ExecutionPlan> =
-        Arc::new(TestMemoryExec::new(vec![batches], Arc::clone(&schema)));
-    let exec = HashGroupedOrderExec::try_new(
-        source,
-        vec![col_expr("p", 0)],
-        vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+    let expected = collect_sorted(&schema, batches.clone(), p_seq_ordering()).await?;
+    verify_unordered_spill(
+        batches,
+        &expected,
+        48 * 1024,
+        SessionConfig::new()
+            .with_batch_size(128)
+            .with_sort_spill_reservation_bytes(8 * 1024),
         HashGroupedOrderConfig {
             emit_order: GroupEmitOrder::Unordered,
             target_batch_size: Some(128),
             spill: SpillConfig::default(),
             ..Default::default()
         },
-    )?;
-
-    let out_batches: Vec<RecordBatch> = collect_grouped(&exec, 0, ctx)
-        .await?
-        .into_iter()
-        .map(|gb| gb.batch)
-        .collect();
-    assert_eq!(pool.reserved(), 0);
-    assert_eq!(metric_value(&exec, "hash_group_external_sort_fallbacks"), 0);
-    assert!(
-        exec.metrics()
-            .expect("metrics present")
-            .spill_count()
-            .unwrap_or(0)
-            > 0,
-        "48 KiB pool must exercise radix spilling"
-    );
-    let actual = collect_sorted(&schema, out_batches, ordering).await?;
-    assert_eq!(actual, expected);
-    Ok(())
+        false,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1814,6 +1789,10 @@ async fn early_limit_drop_and_cooperative_yielding_release_all_memory() -> Resul
             .expect("at least one batch");
         assert!(first.batch.num_rows() > 0);
         assert!(first.batch.num_rows() <= 32);
+        assert!(
+            pool.reserved() > 0,
+            "unfinished stream must still hold buffered memory before early drop"
+        );
     }
     assert_eq!(
         pool.reserved(),
@@ -2609,11 +2588,10 @@ async fn oversized_input_stops_filter_work_at_the_first_quantum() -> Result<()> 
     Ok(())
 }
 
-fn packing_mode_fixture(
-    nullable_partition_keys: bool,
-) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let mut fields = vec![
-        Field::new("p", DataType::Int32, nullable_partition_keys),
+fn packing_mode_fixture() -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int32, true),
+        Field::new("d32_nn", DataType::Date32, false),
         Field::new("d32_opt", DataType::Date32, true),
         Field::new("i64_nn", DataType::Int64, false),
         Field::new("i32_nn", DataType::Int32, false),
@@ -2627,59 +2605,36 @@ fn packing_mode_fixture(
         Field::new("i64_opt6", DataType::Int64, true),
         Field::new("i64_opt7", DataType::Int64, true),
         Field::new("i64_opt8", DataType::Int64, true),
-    ];
-    if !nullable_partition_keys {
-        fields.insert(1, Field::new("d32_nn", DataType::Date32, false));
-    }
-    let schema = Arc::new(Schema::new(fields));
+    ]));
 
-    let (num_batches, batch_size, partitions, date_period, i64_period) =
-        if nullable_partition_keys {
-            (3, 200, 5, 5, 6)
-        } else {
-            (6, 40, 3, 6, 5)
-        };
-    let mut batches = Vec::new();
+    let (num_batches, batch_size) = (3_i32, 200_i32);
+    let mut batches = Vec::with_capacity(num_batches as usize);
     for batch in 0..num_batches {
         let rows = batch * batch_size..(batch + 1) * batch_size;
-        let p = Int32Array::from_iter(rows.clone().map(|i| {
-            (!(nullable_partition_keys && i % 7 == 0)).then_some(i % partitions)
-        }));
-        let d32_opt = Date32Array::from_iter(rows.clone().map(|i| {
-            (i % date_period != 0).then_some(if nullable_partition_keys {
-                (i * 13) % 17 - 8
-            } else {
-                10_000 + (i * 7) % 13
-            })
-        }));
-        let i64_nn = Int64Array::from_iter_values(rows.clone().map(|i| {
-            i64::from(if nullable_partition_keys {
-                (i * 29) % 23 - 11
-            } else {
-                (i * 13) % 17 - 8
-            })
-        }));
-        let i32_nn = Int32Array::from_iter_values(rows.clone().map(|i| {
-            let multiplier = if nullable_partition_keys { 7 } else { 5 };
-            (i * multiplier) % 11 - 5
-        }));
-        let i64_opt = Int64Array::from_iter(rows.clone().map(|i| {
-            (i % i64_period != 0).then_some(if nullable_partition_keys {
-                match i % 9 {
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from_iter(
+                rows.clone().map(|i| (i % 7 != 0).then_some(i % 5)),
+            )),
+            Arc::new(Date32Array::from_iter_values(
+                rows.clone().map(|i| 10_000 + (i * 19) % 23),
+            )),
+            Arc::new(Date32Array::from_iter(
+                rows.clone()
+                    .map(|i| (i % 5 != 0).then_some((i * 13) % 17 - 8)),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                rows.clone().map(|i| i64::from((i * 29) % 23 - 11)),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                rows.clone().map(|i| (i * 7) % 11 - 5),
+            )),
+            Arc::new(Int64Array::from_iter(rows.clone().map(|i| {
+                (i % 6 != 0).then_some(match i % 9 {
                     0 => i64::MIN,
                     1 => i64::MAX,
                     _ => i64::from((i * 19) % 15 - 7),
-                }
-            } else {
-                i64::from((i * 17) % 19 - 9)
-            })
-        }));
-        let mut columns: Vec<ArrayRef> = vec![
-            Arc::new(p),
-            Arc::new(d32_opt),
-            Arc::new(i64_nn),
-            Arc::new(i32_nn),
-            Arc::new(i64_opt),
+                })
+            }))),
             Arc::new(Int32Array::from_iter(
                 rows.clone()
                     .map(|i| (i % 4 != 0).then_some((i * 11) % 9 - 4)),
@@ -2705,14 +2660,6 @@ fn packing_mode_fixture(
                 (i % (c + 5) != 0).then_some(i64::from((i * (2 * c + 1)) % (c + 7) - c))
             }))));
         }
-        if !nullable_partition_keys {
-            columns.insert(
-                1,
-                Arc::new(Date32Array::from_iter_values(
-                    rows.map(|i| 10_000 + (i * 19) % 23),
-                )),
-            );
-        }
         batches.push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
     }
     Ok((schema, batches))
@@ -2720,14 +2667,65 @@ fn packing_mode_fixture(
 
 type SortKey = (&'static str, bool, bool);
 
-async fn assert_packing_modes_match_sort(
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-    cases: &[&[SortKey]],
-    cooperative: CooperativeBudget,
-) -> Result<()> {
+const PACKING_MODE_CASES: &[&[SortKey]] = &[
+    // SingleColumn non-null
+    &[("i64_nn", true, false)],
+    // SingleColumn nullable <64b
+    &[("d32_opt", false, true)],
+    // SingleColumn nullable 64b
+    &[("i64_opt", true, false)],
+    // PackedU64: nullable Int16 DESC NULLS FIRST, non-null Int32 ASC
+    &[("i16_opt", true, true), ("i32_nn", false, false)],
+    // PackedU128 non-null (C19 layout: Date32, Int64, Int32)
+    &[
+        ("d32_nn", false, false),
+        ("i64_nn", false, false),
+        ("i32_nn", false, false),
+    ],
+    // PackedU128 nullable: nullable Int64 ASC NULLS LAST, non-null Int32 DESC
+    &[("i64_opt", false, false), ("i32_nn", true, true)],
+    // PerWordU192 (C26 layout): nullable Date32 ASC NULLS LAST, Int64 ASC, Int32 ASC
+    &[
+        ("d32_opt", false, false),
+        ("i64_nn", false, false),
+        ("i32_nn", false, false),
+    ],
+    // PerWordU192 (DESC + NULLS FIRST mix)
+    &[
+        ("d32_opt", true, true),
+        ("i64_nn", true, false),
+        ("i32_nn", false, true),
+    ],
+    // PackedU192: all 3 columns nullable including 64-bit middle column
+    &[
+        ("d32_opt", false, false),
+        ("i64_opt", true, true),
+        ("i32_opt", false, true),
+    ],
+    // PackedU320: 4 nullable 64-bit columns (260 encoded bits)
+    &[
+        ("i64_opt", false, false),
+        ("i64_opt2", true, true),
+        ("i64_opt3", false, true),
+        ("i64_opt4", true, false),
+    ],
+    // FullNullable: 8 distinct nullable 64-bit columns (520 encoded bits).
+    &[
+        ("i64_opt", false, false),
+        ("i64_opt2", true, true),
+        ("i64_opt3", false, true),
+        ("i64_opt4", true, false),
+        ("i64_opt5", false, true),
+        ("i64_opt6", true, false),
+        ("i64_opt7", false, false),
+        ("i64_opt8", true, true),
+    ],
+];
+
+async fn assert_packing_modes_match_sort(cooperative: CooperativeBudget) -> Result<()> {
+    let (schema, batches) = packing_mode_fixture()?;
     let partition_key = col_expr("p", 0);
-    for case in cases {
+    for case in PACKING_MODE_CASES {
         let order_columns = case
             .iter()
             .map(|&(name, _, _)| schema.index_of(name))
@@ -2756,12 +2754,12 @@ async fn assert_packing_modes_match_sort(
             .chain(order_exprs.iter().cloned()),
         )
         .unwrap();
-        let expected = collect_sorted(schema, batches.to_vec(), reference_order).await?;
+        let expected = collect_sorted(&schema, batches.clone(), reference_order).await?;
 
         let exec = HashGroupedOrderExec::try_new(
             Arc::new(TestMemoryExec::new(
-                vec![batches.to_vec()],
-                Arc::clone(schema),
+                vec![batches.clone()],
+                Arc::clone(&schema),
             )),
             vec![Arc::clone(&partition_key)],
             order_exprs,
@@ -2772,7 +2770,7 @@ async fn assert_packing_modes_match_sort(
             },
         )?;
         let grouped = collect_grouped(&exec, 0, Arc::new(TaskContext::default())).await?;
-        let actual = concat_batches(schema, grouped.iter().map(|gb| &gb.batch))?;
+        let actual = concat_batches(&schema, grouped.iter().map(|gb| &gb.batch))?;
 
         let partition_rows = |batch: &RecordBatch| {
             let keys = batch
@@ -2820,57 +2818,7 @@ async fn assert_packing_modes_match_sort(
 #[tokio::test]
 async fn compact_nullable_multi_column_sort_matches_reference_across_packing_modes()
 -> Result<()> {
-    let cases: &[&[SortKey]] = &[
-        // PackedU64: nullable Int16 DESC NULLS FIRST, non-null Int32 ASC
-        &[("i16_opt", true, true), ("i32_nn", false, false)],
-        // PackedU128: nullable Int64 ASC NULLS LAST, non-null Int32 DESC
-        &[("i64_opt", false, false), ("i32_nn", true, true)],
-        // PerWordU192 (C26 layout): nullable Date32 ASC NULLS LAST, Int64 ASC, Int32 ASC
-        &[
-            ("d32_opt", false, false),
-            ("i64_nn", false, false),
-            ("i32_nn", false, false),
-        ],
-        // PerWordU192 (DESC + NULLS FIRST mix)
-        &[
-            ("d32_opt", true, true),
-            ("i64_nn", true, false),
-            ("i32_nn", false, true),
-        ],
-        // PackedU192: all 3 columns nullable including 64-bit middle column
-        &[
-            ("d32_opt", false, false),
-            ("i64_opt", true, true),
-            ("i32_opt", false, true),
-        ],
-        // PackedU320: 4 nullable 64-bit columns (260 encoded bits)
-        &[
-            ("i64_opt", false, false),
-            ("i64_opt2", true, true),
-            ("i64_opt3", false, true),
-            ("i64_opt4", true, false),
-        ],
-        // FullNullable: 8 distinct nullable 64-bit columns (520 encoded bits).
-        &[
-            ("i64_opt", false, false),
-            ("i64_opt2", true, true),
-            ("i64_opt3", false, true),
-            ("i64_opt4", true, false),
-            ("i64_opt5", false, true),
-            ("i64_opt6", true, false),
-            ("i64_opt7", false, false),
-            ("i64_opt8", true, true),
-        ],
-    ];
-
-    let (schema, batches) = packing_mode_fixture(true)?;
-    assert_packing_modes_match_sort(
-        &schema,
-        &batches,
-        cases,
-        CooperativeBudget::default(),
-    )
-    .await
+    assert_packing_modes_match_sort(CooperativeBudget::default()).await
 }
 
 #[test]
@@ -2969,86 +2917,120 @@ fn prepared_column_handles_are_accounted_in_sorter_scratch() -> Result<()> {
 
 #[tokio::test]
 async fn large_partition_fixed_pack_modes_match_sort_exec() -> Result<()> {
-    let cases: &[&[SortKey]] = &[
-        // SingleColumn non-null
-        &[("i64_nn", true, false)],
-        // SingleColumn nullable <64b
-        &[("d32_opt", false, true)],
-        // SingleColumn nullable 64b
-        &[("i64_opt", true, false)],
-        // PackedU64
-        &[("i16_opt", true, true), ("i32_nn", false, false)],
-        // PackedU128 non-null (C19 layout: Date32, Int64, Int32)
-        &[
-            ("d32_nn", false, false),
-            ("i64_nn", false, false),
-            ("i32_nn", false, false),
-        ],
-        // PackedU128 nullable
-        &[("i64_opt", false, false), ("i32_nn", true, true)],
-        // PerWordU192 (3-col nullable Date32, Int64, Int32)
-        &[
-            ("d32_opt", false, false),
-            ("i64_nn", true, false),
-            ("i32_nn", false, false),
-        ],
-        // PackedU192
-        &[
-            ("d32_opt", false, false),
-            ("i64_opt", true, true),
-            ("i32_opt", false, true),
-        ],
-        // PackedU320: 4 nullable 64-bit columns
-        &[
-            ("i64_opt", false, false),
-            ("i64_opt2", true, true),
-            ("i64_opt3", false, true),
-            ("i64_opt4", true, false),
-        ],
-        // FullNullable: 8 distinct nullable 64-bit columns (520 encoded bits).
-        &[
-            ("i64_opt", false, false),
-            ("i64_opt2", true, true),
-            ("i64_opt3", false, true),
-            ("i64_opt4", true, false),
-            ("i64_opt5", false, true),
-            ("i64_opt6", true, false),
-            ("i64_opt7", false, false),
-            ("i64_opt8", true, true),
-        ],
-    ];
-
-    // Each 80-row partition enters the large-partition sort path.
-    let cooperative = CooperativeBudget {
-        rows_per_quantum: 17,
+    // 3 batches * 200 rows -> 24 sliced chunks (<= 27) while every partition has
+    // 86..=103 rows (> 27), exercising the packed large-partition sort path.
+    assert_packing_modes_match_sort(CooperativeBudget {
+        rows_per_quantum: 27,
         poll_time_slice: None,
         yield_every_quantum: true,
-    };
-    let (schema, batches) = packing_mode_fixture(false)?;
-    assert_packing_modes_match_sort(&schema, &batches, cases, cooperative).await
+    })
+    .await
 }
 
 #[tokio::test]
 async fn large_partition_from_many_tiny_batches_fits_a_tight_pool() -> Result<()> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("p", DataType::Int64, false),
-        Field::new("k", DataType::Int64, false),
-    ]));
+    use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
+    use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+    use datafusion::execution::memory_pool::{MemoryLimit, MemoryReservation};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct DenyCountingPool {
+        inner: GreedyMemoryPool,
+        denied_threshold: usize,
+        denied_large_grows: AtomicUsize,
+    }
+
+    impl fmt::Display for DenyCountingPool {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&self.inner, f)
+        }
+    }
+
+    impl MemoryPool for DenyCountingPool {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            let res = self.inner.try_grow(reservation, additional);
+            if res.is_err() && additional >= self.denied_threshold {
+                self.denied_large_grows.fetch_add(1, Ordering::Relaxed);
+            }
+            res
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    // 7 non-null Int64 order keys = 448 bits (`MultiPackMode::PackedU448`), so
+    // `pre_key_width()` is `None` (no pre-keyed CSR scatter) while
+    // `try_sort_large_fixed` still attempts `prepare_columns` before falling
+    // back to `bounded::sort` on pool admission denial.
+    let num_order_cols = 7usize;
+    let mut fields = vec![Field::new("p", DataType::Int64, false)];
+    fields.extend(
+        (0..num_order_cols).map(|c| Field::new(format!("k{c}"), DataType::Int64, false)),
+    );
+    let schema = Arc::new(Schema::new(fields));
     let n: usize = 1024;
-    let input = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(vec![0; n])),
-            Arc::new(Int64Array::from_iter_values((0..n as i64).rev())),
-        ],
-    )?;
+    let mut arrays: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![0; n]))];
+    for c in 0..num_order_cols {
+        let shift = num_order_cols - 1 - c;
+        arrays.push(Arc::new(Int64Array::from_iter_values((0..n).map(|i| {
+            let v = (n - 1 - i) as i64;
+            if c == 0 { v >> shift } else { (v >> shift) & 1 }
+        }))));
+    }
+    let input = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
     let batches = std::iter::once(input.slice(0, 2))
         .chain((2..n).map(|i| input.slice(i, 1)))
         .collect::<Vec<_>>();
-    // Enough for retained input, batch/column handles, per-batch order column
-    // vectors, and bounded row-key runs. Keeping a value and validity handle
-    // for every source batch would still exhaust this pool.
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(400 * 1024));
+    let order_by = (0..num_order_cols)
+        .map(|c| PhysicalSortExpr::new_default(col_expr(&format!("k{c}"), c + 1)))
+        .collect::<Vec<_>>();
+
+    let mut counter = RecordBatchMemoryCounter::new();
+    let retained_batch_bytes: usize = batches
+        .iter()
+        .map(|batch| counter.count_batch_with_array_overhead(batch))
+        .sum();
+    let order_meta_bytes = batches.len() * num_order_cols * size_of::<ArrayRef>()
+        + batches.len().next_power_of_two() * size_of::<Vec<ArrayRef>>()
+        + n * size_of::<datafusion_hash_grouped_order::RowRef>();
+    let handle_floor = num_order_cols
+        * batches.len()
+        * (size_of::<ScalarBuffer<u8>>() + size_of::<Option<NullBuffer>>());
+    // Enough headroom above retained input and CSR metadata for `bounded::sort`'s
+    // two row-key runs (~144 KiB), while strictly below `prepare_columns`'s
+    // per-batch value and validity handle reservation (~504 KiB).
+    let headroom = 256 * 1024;
+    assert!(handle_floor > headroom);
+    let pool_limit = retained_batch_bytes + order_meta_bytes + headroom;
+    let pool_impl = Arc::new(DenyCountingPool {
+        inner: GreedyMemoryPool::new(pool_limit),
+        denied_threshold: handle_floor,
+        denied_large_grows: AtomicUsize::new(0),
+    });
+    let pool = Arc::clone(&pool_impl) as Arc<dyn MemoryPool>;
     let runtime =
         RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool))
@@ -3057,9 +3039,12 @@ async fn large_partition_from_many_tiny_batches_fits_a_tight_pool() -> Result<()
             ))
             .build_arc()?;
     let exec = HashGroupedOrderExec::try_new(
-        Arc::new(TestMemoryExec::new(vec![batches], Arc::clone(&schema))),
+        Arc::new(TestMemoryExec::new(
+            vec![batches.clone()],
+            Arc::clone(&schema),
+        )),
         vec![col_expr("p", 0)],
-        vec![PhysicalSortExpr::new_default(col_expr("k", 1))],
+        order_by.clone(),
         HashGroupedOrderConfig {
             cooperative: CooperativeBudget {
                 rows_per_quantum: 1023,
@@ -3069,10 +3054,19 @@ async fn large_partition_from_many_tiny_batches_fits_a_tight_pool() -> Result<()
         },
     )?;
     let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
-    let batches = collect(exec.execute(0, ctx)?).await?;
-    let out = concat_batches(&schema, &batches)?;
-    let keys = out.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-    assert!(keys.values().iter().copied().eq(0..n as i64));
+    let out_batches = collect(exec.execute(0, ctx)?).await?;
+    let out = concat_batches(&schema, &out_batches)?;
+
+    let mut all_order = vec![PhysicalSortExpr::new_default(col_expr("p", 0))];
+    all_order.extend(order_by);
+    let expected =
+        collect_sorted(&schema, batches, LexOrdering::new(all_order).unwrap()).await?;
+    assert_eq!(out, expected);
+    assert_eq!(
+        pool_impl.denied_large_grows.load(Ordering::Relaxed),
+        1,
+        "prepare_columns must be denied and fall back to bounded::sort"
+    );
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }

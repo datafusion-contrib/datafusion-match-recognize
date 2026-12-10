@@ -20,49 +20,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  msrv:
-    name: Minimum Rust facade builds
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      with:
-        persist-credentials: false
-    - name: Load pinned tool versions
-      id: tool-versions
-      run: sh ci/scripts/modules/export_tool_versions.sh
-    - name: Read minimum supported Rust version
-      id: msrv
-      run: |
-        msrv=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["rust-version"])')
-        printf 'version=%s\n' "$msrv" >> "$GITHUB_OUTPUT"
-    - uses: $/.github/actions/rust-build-env
-      with:
-        toolchain: ${{ steps.msrv.outputs.version }}
-        sccache-version: ${{ env.SCCACHE_VERSION }}
-        mold-version: ${{ env.MOLD_VERSION }}
-        protoc-version: ${{ env.PROTOC_VERSION }}
-    - name: Select minimum Rust toolchain for commands
-      env:
-        MSRV_RUST: ${{ steps.msrv.outputs.version }}
-      run: printf 'RUSTUP_TOOLCHAIN=%s\n' "$MSRV_RUST" >> "$GITHUB_ENV"
-    - name: Check minimal and complete facade features
-      run: ci/scripts/modules/rust_msrv.sh
-    - name: Report sccache statistics
-      if: always()
-      run: sccache --show-stats || true
-    - name: Summarize minimum Rust checks
-      if: always()
-      env:
-        CHECK_STATUS: ${{ job.status }}
-        MSRV_VERSION: ${{ steps.msrv.outputs.version }}
-      run: |
-        {
-          printf '## Minimum Rust compatibility\n\n'
-          printf 'Result: **%s**. Compiler: **%s**.\n\n' "$CHECK_STATUS" "$MSRV_VERSION"
-          printf 'Public facade checked with no default features and with all features; runtime suites run in ordinary CI.\n'
-        } >> "$GITHUB_STEP_SUMMARY"
-
   integration:
     name: Extended suites
     runs-on: ubuntu-24.04

@@ -147,99 +147,81 @@ pub(crate) struct SymbolEvaluator<'a> {
 
 impl<'a> SymbolEvaluator<'a> {
     /// General consumes the ordered ID worklist and the symbol bitmap.
-    #[allow(clippy::too_many_arguments, reason = "shared row-symbol boundary")]
     pub(crate) fn evaluate_row<P: BoolColumnProvider>(
         &self,
         execution_plan: &SymbolExecutionPlan,
         provider: &P,
         row: usize,
         physical_rows: usize,
-        has_virtual_row: bool,
         symbols: &mut SymbolEvaluationContext,
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<u64> {
         symbols.matched_ids.clear();
         if row >= physical_rows {
-            if has_virtual_row {
-                let _ = symbols.next_seen_generation(completed)?;
-            }
             return Ok(0);
         }
         let loc = provider
-            .locate_with_work(row, completed)?
+            .locate(row)
             .expect("row bound was checked against the provider length");
         self.evaluate_static_prechecks(
             execution_plan,
             provider,
             loc,
-            &mut symbols.pre_checks,
-            &mut symbols.or_passes,
+            symbols,
             completed,
         )?;
-        let seen = symbols.next_seen_generation(completed)?;
-        self.collect_matched_symbol_ids(
+        Self::collect_matched_symbol_ids(
             execution_plan,
             provider,
             loc,
-            &symbols.pre_checks,
-            &mut symbols.matched_ids,
-            &mut symbols.matched_seen,
-            seen,
-            &mut symbols.memory,
+            symbols,
             completed,
         )
     }
 
     #[inline]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "collector writes caller-owned ID and generation scratch while reporting bounded work"
-    )]
     fn collect_matched_symbol_ids<P: BoolColumnProvider>(
-        &self,
         execution_plan: &SymbolExecutionPlan,
         provider: &P,
         loc: RowLocation,
-        pre_checks: &[bool],
-        matched: &mut Vec<SymbolId>,
-        matched_seen: &mut [u32],
-        seen_gen: u32,
-        memory: &mut datafusion::execution::memory_pool::MemoryReservation,
+        symbols: &mut SymbolEvaluationContext,
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<u64> {
+        let seen_gen = symbols.next_seen_generation(completed)?;
         let mut matched_bitmap = 0u64;
         // Both representations omit symbols that fail necessary static checks.
-        let mut publish = |id: SymbolId, matched_seen: &mut [u32]| -> Result<()> {
-            let index = id.index();
-            matched_seen[index] = seen_gen;
-            if pre_checks[index] {
-                crate::execution::common::memory::try_reserve_accounted(
-                    matched,
-                    memory,
-                    1,
-                    "matched symbol IDs",
-                )?;
-                matched.push(id);
-                if index < 64 {
-                    matched_bitmap |= 1u64 << index;
+        let mut publish =
+            |id: SymbolId, symbols: &mut SymbolEvaluationContext| -> Result<()> {
+                let index = id.index();
+                symbols.matched_seen[index] = seen_gen;
+                if symbols.pre_checks[index] {
+                    crate::execution::common::memory::try_reserve_accounted(
+                        &mut symbols.matched_ids,
+                        &symbols.memory,
+                        1,
+                        "matched symbol IDs",
+                    )?;
+                    symbols.matched_ids.push(id);
+                    if index < 64 {
+                        matched_bitmap |= 1u64 << index;
+                    }
                 }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         for symbol in execution_plan.physical_symbols() {
             let matched_physical = provider.get_bool_with_loc(symbol.id, loc);
             completed(1)?;
             if matched_physical && symbol.publishes_match {
-                publish(symbol.id, matched_seen)?;
+                publish(symbol.id, symbols)?;
             }
         }
 
         for &id in execution_plan.eager_incremental_ids() {
             // Keep a physical/eager duplicate at its first encounter.
-            let should_publish = matched_seen[id.index()] != seen_gen;
+            let should_publish = symbols.matched_seen[id.index()] != seen_gen;
             completed(1)?;
             if should_publish {
-                publish(id, matched_seen)?;
+                publish(id, symbols)?;
             }
         }
 
@@ -247,37 +229,32 @@ impl<'a> SymbolEvaluator<'a> {
     }
 
     #[inline]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "vectorized evaluator writes two caller-reused scratch slices in the row hot path"
-    )]
     fn evaluate_static_prechecks<P: BoolColumnProvider>(
         &self,
         execution_plan: &SymbolExecutionPlan,
         provider: &P,
         loc: RowLocation,
-        pre_checks_out: &mut [bool],
-        or_passes_out: &mut [bool],
+        symbols: &mut SymbolEvaluationContext,
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         for &id in execution_plan.static_precheck_ids() {
             let program = self.symbol_programs[id.index()]
                 .user()
                 .expect("sealed precheck plan references one user symbol");
-            pre_checks_out[id.index()] = true;
-            or_passes_out[id.index()] = false;
+            symbols.pre_checks[id.index()] = true;
+            symbols.or_passes[id.index()] = false;
             for &column in program.static_predicate_and_columns() {
                 let rejects = provider.precheck_is_false(column, loc);
                 completed(1)?;
                 if rejects {
-                    pre_checks_out[program.id().index()] = false;
+                    symbols.pre_checks[program.id().index()] = false;
                 }
             }
             for &column in program.static_predicate_or_columns() {
                 let passes = provider.get_bool_from_col_with_loc(column, loc);
                 completed(1)?;
                 if passes {
-                    or_passes_out[program.id().index()] = true;
+                    symbols.or_passes[program.id().index()] = true;
                 }
             }
         }
@@ -362,19 +339,18 @@ mod tests {
         )
         .unwrap();
         assert!(execution_plan.eager_incremental_ids().contains(&a));
-        let provider = MultiBatchBoolColumns::with_offsets(
+        let provider = MultiBatchBoolColumns::from_columns(
             vec![
-                vec![BooleanArray::from(vec![false, false])],
-                vec![BooleanArray::from(vec![true, false])],
-                vec![BooleanArray::from(vec![false, true])],
+                Some(BooleanArray::from(vec![false, false])),
+                Some(BooleanArray::from(vec![true, false])),
+                Some(BooleanArray::from(vec![false, true])),
             ],
             vec![
-                vec![BooleanArray::from(vec![false, true])],
-                vec![BooleanArray::from(vec![true, false])],
+                BooleanArray::from(vec![false, true]),
+                BooleanArray::from(vec![true, false]),
             ],
             vec![Some(0), Some(1)],
-            vec![2],
-            vec![0],
+            2,
         );
         let evaluator = SymbolEvaluator { symbol_programs };
 
@@ -390,52 +366,18 @@ mod tests {
         symbols.pre_checks.copy_from_slice(&[false, true, false]);
         symbols.or_passes.copy_from_slice(&[true, false, true]);
 
-        for (
-            row,
-            physical_rows,
-            has_virtual_row,
-            expected_prechecks,
-            expected_or,
-            ids,
-            bitmap,
-        ) in [
-            (
-                0,
-                2,
-                false,
-                [false, false, true],
-                [true, false, true],
-                vec![],
-                0,
-            ),
+        for (row, physical_rows, expected_prechecks, expected_or, ids, bitmap) in [
+            (0, 2, [false, false, true], [true, false, true], vec![], 0),
             (
                 1,
                 2,
-                false,
                 [false, true, true],
                 [true, false, false],
                 vec![b, a],
                 (1_u64 << a.index()) | (1_u64 << b.index()),
             ),
             // Virtual and out-of-range rows leave scratch untouched.
-            (
-                2,
-                2,
-                true,
-                [false, true, true],
-                [true, false, false],
-                vec![],
-                0,
-            ),
-            (
-                2,
-                2,
-                false,
-                [false, true, true],
-                [true, false, false],
-                vec![],
-                0,
-            ),
+            (2, 2, [false, true, true], [true, false, false], vec![], 0),
         ] {
             let mut completed = 0;
             let observed_bitmap = evaluator
@@ -444,7 +386,6 @@ mod tests {
                     &provider,
                     row,
                     physical_rows,
-                    has_virtual_row,
                     &mut symbols,
                     &mut |units| {
                         completed += units;
@@ -469,16 +410,15 @@ mod tests {
         or[1] = None;
         let mut membership = vec![Some(true); rows];
         membership[17] = None;
-        let provider = MultiBatchBoolColumns::with_offsets(
+        let provider = MultiBatchBoolColumns::from_columns(
             vec![
-                vec![],
-                vec![BooleanArray::from(vec![false; rows])],
-                vec![BooleanArray::from(membership)],
+                None,
+                Some(BooleanArray::from(vec![false; rows])),
+                Some(BooleanArray::from(membership)),
             ],
-            vec![vec![BooleanArray::from(and)], vec![BooleanArray::from(or)]],
+            vec![BooleanArray::from(and), BooleanArray::from(or)],
             vec![Some(0), Some(1)],
-            vec![rows],
-            vec![0],
+            rows,
         );
         let view = MultiBatchBoolColumns::for_range(provider.backing(), 1, rows).unwrap();
         let mut cache = LaneRowMasks::default();
@@ -543,14 +483,13 @@ mod tests {
         )
         .unwrap();
         let mut physical_columns =
-            vec![vec![BooleanArray::from(vec![false])]; compiled.num_symbols()];
-        physical_columns[high_id.index()] = vec![BooleanArray::from(vec![true])];
-        let provider = MultiBatchBoolColumns::with_offsets(
+            vec![Some(BooleanArray::from(vec![false])); compiled.num_symbols()];
+        physical_columns[high_id.index()] = Some(BooleanArray::from(vec![true]));
+        let provider = MultiBatchBoolColumns::from_columns(
             physical_columns,
-            vec![vec![BooleanArray::from(vec![false])]],
+            vec![BooleanArray::from(vec![false])],
             vec![Some(0)],
-            vec![1],
-            vec![0],
+            1,
         );
         let evaluator = SymbolEvaluator {
             symbol_programs: &symbol_programs,
@@ -562,15 +501,9 @@ mod tests {
         .unwrap();
 
         let bitmap = evaluator
-            .evaluate_row(
-                &execution_plan,
-                &provider,
-                0,
-                1,
-                false,
-                &mut symbols,
-                &mut |_| Ok(()),
-            )
+            .evaluate_row(&execution_plan, &provider, 0, 1, &mut symbols, &mut |_| {
+                Ok(())
+            })
             .unwrap();
 
         assert!(symbols.matched_ids.is_empty());
@@ -602,12 +535,11 @@ mod tests {
             symbol_programs: &symbol_programs,
         };
         let num_symbols = compiled.num_symbols();
-        let provider = MultiBatchBoolColumns::with_offsets(
-            vec![vec![BooleanArray::from(vec![true])]; num_symbols],
+        let provider = MultiBatchBoolColumns::from_columns(
+            vec![Some(BooleanArray::from(vec![true])); num_symbols],
             vec![],
             vec![],
-            vec![1],
-            vec![0],
+            1,
         );
         let mut symbols = SymbolEvaluationContext::new(
             num_symbols,
@@ -623,7 +555,6 @@ mod tests {
                 &provider,
                 0,
                 1,
-                false,
                 &mut symbols,
                 &mut |units| governor.record_completed(units, || true),
             )
@@ -652,7 +583,6 @@ mod tests {
                 &provider,
                 0,
                 1,
-                false,
                 &mut symbols,
                 &mut |units| {
                     completed += units;

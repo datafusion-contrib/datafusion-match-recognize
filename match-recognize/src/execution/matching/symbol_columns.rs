@@ -22,8 +22,6 @@ use datafusion::common::Result;
 
 // Flat Boolean membership and precheck inputs for candidate evaluation.
 
-#[cfg(test)]
-use datafusion::arrow::array::AsArray;
 use datafusion::common::DataFusionError;
 use datafusion::execution::memory_pool::MemoryReservation;
 use std::{ops::Range, sync::Arc};
@@ -134,18 +132,6 @@ impl MultiBatchBoolColumns {
         Arc::clone(&self.backing)
     }
 
-    /// Locate a relative row in this range view, returning physical row location if within bounds.
-    #[inline]
-    pub(crate) fn locate(&self, relative_row: usize) -> Option<RowLocation> {
-        if relative_row >= self.num_rows() {
-            None
-        } else {
-            Some(RowLocation {
-                local_row: self.start + relative_row,
-            })
-        }
-    }
-
     #[inline]
     fn precheck_column(&self, column: ResolvedBoolColumn) -> &BooleanArray {
         let index = self
@@ -159,57 +145,20 @@ impl MultiBatchBoolColumns {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_offsets(
-        columns: Vec<Vec<BooleanArray>>,
-        pre_check_columns: Vec<Vec<BooleanArray>>,
+    pub(crate) fn from_columns(
+        columns: Vec<Option<BooleanArray>>,
+        pre_check_columns: Vec<BooleanArray>,
         pre_check_slots: impl Into<Arc<[Option<usize>]>>,
-        cumulative_rows: Vec<usize>,
-        batch_offsets: Vec<usize>,
+        total_rows: usize,
     ) -> Self {
-        assert!(
-            batch_offsets.iter().all(|offset| *offset == 0),
-            "test test_case requires flat source arrays"
-        );
-        let flat_columns = columns
-            .into_iter()
-            .map(|inner| {
-                if inner.is_empty() {
-                    None
-                } else {
-                    let dyn_arrays: Vec<&dyn Array> =
-                        inner.iter().map(|a| a as &dyn Array).collect();
-                    let concatenated = datafusion::arrow::compute::concat(&dyn_arrays)
-                        .expect("test concat failed");
-                    Some(concatenated.as_boolean().clone())
-                }
-            })
-            .collect();
-
-        let flat_prechecks = pre_check_columns
-            .into_iter()
-            .map(|inner| {
-                if inner.is_empty() {
-                    BooleanArray::from(Vec::<bool>::new())
-                } else {
-                    let dyn_arrays: Vec<&dyn Array> =
-                        inner.iter().map(|a| a as &dyn Array).collect();
-                    let concatenated = datafusion::arrow::compute::concat(&dyn_arrays)
-                        .expect("test concat failed");
-                    concatenated.as_boolean().clone()
-                }
-            })
-            .collect();
-
-        let total_rows = cumulative_rows.last().copied().unwrap_or(0);
         let backing = Arc::new(MultiBatchBoolColumnsBacking {
-            columns: flat_columns,
-            pre_check_columns: flat_prechecks,
+            columns,
+            pre_check_columns,
             pre_check_slots: pre_check_slots.into(),
             total_rows,
             _memory: crate::execution::common::memory::new_unbounded_state_memory()
                 .new_empty(),
         });
-
         Self::from_backing(backing)
     }
 }
@@ -367,12 +316,10 @@ impl MultiBatchBoolColumns {
 
 impl BoolColumnProvider for MultiBatchBoolColumns {
     #[inline]
-    fn locate_with_work(
-        &self,
-        row: usize,
-        _completed: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<Option<RowLocation>> {
-        Ok(self.locate(row))
+    fn locate(&self, row: usize) -> Option<RowLocation> {
+        (row < self.num_rows()).then(|| RowLocation {
+            local_row: self.start + row,
+        })
     }
 
     #[inline]

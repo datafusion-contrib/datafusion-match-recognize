@@ -17,6 +17,100 @@
 
 use super::*;
 
+fn single_int64_count_layout() -> RegisterLayout {
+    RegisterLayout::builder(
+        1,
+        vec![AggregateLayout {
+            slot: Some(SlotInfo::int64(0)),
+            value_source: AggregateValueSource::Register { slot: 0 },
+            ..Default::default()
+        }],
+    )
+    .vm_tier(VmTier::Compact)
+    .try_build()
+    .unwrap()
+}
+
+fn build_lane_driver(
+    batch: RecordBatch,
+    pattern: Pattern,
+    compiled: Arc<CompiledAutomaton>,
+    config: &MatchRecognizeConfig,
+    output: RowOutputHarness,
+    force_generic: bool,
+    configure: impl FnOnce(&mut ExecutableMatchProgramInput),
+) -> CollectionTestDriver {
+    let rows_per_match = output.rows_per_match.clone();
+    let flush_threshold = (batch.num_rows() + 1).max(64);
+    let programs = compact_symbol_programs(compiled.as_ref());
+    let mut driver = CollectionTestDriver::try_new(
+        batch,
+        NormalizedPattern::Ast(pattern),
+        compiled,
+        config,
+        flush_threshold,
+        output,
+        move |input| {
+            input.symbols.symbol_programs = programs;
+            input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
+            input.set_rows_per_match(rows_per_match);
+            configure(input);
+        },
+    )
+    .unwrap();
+    driver.enable_matcher_metrics();
+    driver.matcher.force_generic_scan_for_test(force_generic);
+    driver
+}
+
+fn assert_lane_matches_generic(
+    batch: &RecordBatch,
+    pattern: &Pattern,
+    compiled: &Arc<CompiledAutomaton>,
+    lane_budgets: &[usize],
+    generic_budget: usize,
+    mut configure: impl FnMut(&mut ExecutableMatchProgramInput),
+) -> RecordBatch {
+    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
+    let config = deterministic_test_config();
+    let mut run = |force_generic: bool, budget: usize| {
+        let output = metadata_output(batch, compiled.as_ref(), rows_per_match.clone());
+        let mut driver = build_lane_driver(
+            batch.clone(),
+            pattern.clone(),
+            Arc::clone(compiled),
+            &config,
+            output,
+            force_generic,
+            &mut configure,
+        );
+        assert!(
+            driver
+                .matcher
+                .program
+                .base_variant()
+                .lane_scan_program()
+                .is_some(),
+            "test pattern must admit lane scan"
+        );
+        let yields = finish_local_collection(&mut driver, budget, 4096);
+        assert_eq!(
+            driver.metrics.route_scan_specialized.value() > 0,
+            !force_generic
+        );
+        assert_eq!(driver.metrics.route_scan_generic.value() > 0, force_generic);
+        driver.flush_output(batch.num_rows(), true, None).unwrap();
+        (driver.concat_output(), yields)
+    };
+    let (expected, _) = run(true, generic_budget);
+    for &budget in lane_budgets {
+        let (actual, yields) = run(false, budget);
+        assert_eq!(actual, expected, "budget={budget}");
+        assert_eq!(yields > 0, budget != 0, "budget={budget}");
+    }
+    expected
+}
+
 fn run_compact_mode_absent_symbol_pruning_case(
     force_lane_yield: bool,
     force_generic_scan: bool,
@@ -34,8 +128,7 @@ fn run_compact_mode_absent_symbol_pruning_case(
         rep(sym("B"), RepetitionQuantifier::ZeroOrMore),
         sym("C"),
     ]);
-    let normalized_pattern = NormalizedPattern::Ast(base_pattern.clone());
-    let compiled = compile_test_pattern(base_pattern, &["A", "B", "C"]);
+    let compiled = compile_test_pattern(base_pattern.clone(), &["A", "B", "C"]);
     assert!(
         matches!(
             compiled.compact_path_shape(),
@@ -44,28 +137,21 @@ fn run_compact_mode_absent_symbol_pruning_case(
         "the regression test_case must start with a compact prefix/middle/suffix pattern"
     );
 
-    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
-    let output_spec = metadata_output(&batch, compiled.as_ref(), rows_per_match.clone());
-    let symbol_programs = compact_symbol_programs(compiled.as_ref());
+    let output_spec = metadata_output(
+        &batch,
+        compiled.as_ref(),
+        RowsPerMatch::AllRows(EmptyMatchesMode::Show),
+    );
     let row_count = batch.num_rows();
-    let mut driver = CollectionTestDriver::try_new(
+    let mut driver = build_lane_driver(
         batch,
-        normalized_pattern,
+        base_pattern,
         Arc::clone(&compiled),
         &MatchRecognizeConfig::default(),
-        row_count + 1,
         output_spec,
-        move |input| {
-            input.symbols.symbol_programs = symbol_programs;
-            input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
-            input.set_rows_per_match(rows_per_match);
-        },
-    )
-    .unwrap();
-    driver.enable_matcher_metrics();
-    driver
-        .matcher
-        .force_generic_scan_for_test(force_generic_scan);
+        force_generic_scan,
+        |_| {},
+    );
     let budget = if force_lane_yield { 1 } else { 0 };
 
     let mut saw_lane_yield = false;
@@ -191,16 +277,6 @@ fn possessive_scratch_epsilon_source_survives_one_shot_resume() {
         let compiled = compile_test_pattern(pattern, &symbols);
 
         let run = |inject_yield: bool| {
-            let symbol_programs = test_symbol_programs_with_vm_for_automaton(
-                compiled.as_ref(),
-                &[],
-                &[],
-                vec![vec![]; compiled.num_symbols().saturating_sub(1)],
-                RegisterLayout::builder(0, vec![])
-                    .vm_tier(VmTier::Standard)
-                    .try_build()
-                    .unwrap(),
-            );
             let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
             let output =
                 metadata_output(&batch, compiled.as_ref(), rows_per_match.clone());
@@ -212,7 +288,6 @@ fn possessive_scratch_epsilon_source_survives_one_shot_resume() {
                 batch.num_rows() + 1,
                 output,
                 move |input| {
-                    input.symbols.symbol_programs = symbol_programs;
                     input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
                     input.set_rows_per_match(rows_per_match);
                 },
@@ -275,28 +350,17 @@ fn lane_candidate_nonzero_origin_matches_generic_across_yields() {
         let ids = (1..=4).collect::<Vec<_>>();
         let batch = make_batch(&ids, &[("A", vec![true; ids.len()])]);
         let compiled = compile_single_a_pattern();
-        let mut config = MatchRecognizeConfig::default();
-        config.diagnostics.disable_pattern_optimizer = true;
-        config.diagnostics.disable_compact_paths = true;
         let output_spec =
             metadata_output(&batch, compiled.as_ref(), RowsPerMatch::OneRow);
-        let symbol_programs = compact_symbol_programs(compiled.as_ref());
-        let mut driver = CollectionTestDriver::try_new(
+        let mut driver = build_lane_driver(
             batch,
-            single_a_normalized_pattern(),
+            sym("A"),
             compiled,
-            &config,
-            16,
+            &deterministic_test_config(),
             output_spec,
-            move |input| {
-                input.symbols.symbol_programs = symbol_programs;
-                input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
-                input.set_rows_per_match(RowsPerMatch::OneRow);
-            },
-        )
-        .unwrap();
-        driver.enable_matcher_metrics();
-        driver.matcher.force_generic_scan_for_test(force_generic);
+            force_generic,
+            |_| {},
+        );
         driver.global_offset = global_offset;
 
         let mut saw_yield = false;
@@ -369,63 +433,27 @@ fn lane_candidate_nonzero_origin_matches_generic_across_yields() {
 
 #[test]
 fn disjoint_possessive_lane_matches_generic_across_yields() {
-    let run = |force_generic, budget| {
-        let rows = b"ABBCABXABCABB";
-        let ids = (0..rows.len() as u32).collect::<Vec<_>>();
-        let batch = make_batch(
-            &ids,
-            &[
-                ("A", rows.iter().map(|&v| v == b'A').collect()),
-                ("B", rows.iter().map(|&v| v == b'B').collect()),
-                ("C", rows.iter().map(|&v| v == b'C').collect()),
-            ],
-        );
-        let pattern = concat(vec![
-            sym("A"),
-            rep(sym("B"), RepetitionQuantifier::OneOrMorePossessive),
-            sym("C"),
-        ]);
-        let compiled = compile_test_pattern(pattern.clone(), &["A", "B", "C"]);
-        let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
-        let output = metadata_output(&batch, &compiled, rows_per_match.clone());
-        let programs = compact_symbol_programs(&compiled);
-        let mut config = deterministic_test_config();
-        config.diagnostics.disable_pattern_optimizer = true;
-        let mut driver = CollectionTestDriver::try_new(
-            batch,
-            NormalizedPattern::Ast(pattern),
-            compiled,
-            &config,
-            64,
-            output,
-            move |input| {
-                input.symbols.symbol_programs = programs;
-                input.symbols.relationships.disjoint = vec![("B".into(), "C".into())];
-                input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
-                input.set_rows_per_match(rows_per_match);
-            },
-        )
-        .unwrap();
-        assert!(
-            driver
-                .matcher
-                .program
-                .base_variant()
-                .lane_scan_program()
-                .is_some()
-        );
-        driver.matcher.force_generic_scan_for_test(force_generic);
-        driver.enable_matcher_metrics();
-        let yields = finish_local_collection(&mut driver, budget, 4096);
-        assert_eq!(
-            driver.metrics.route_scan_specialized.value() > 0,
-            !force_generic
-        );
-        assert_eq!(driver.metrics.route_scan_generic.value() > 0, force_generic);
-        driver.flush_output(rows.len(), true, None).unwrap();
-        (driver.concat_output(), yields)
-    };
-    let (expected, _) = run(true, 0);
+    let rows = b"ABBCABXABCABB";
+    let ids = (0..rows.len() as u32).collect::<Vec<_>>();
+    let batch = make_batch(
+        &ids,
+        &[
+            ("A", rows.iter().map(|&v| v == b'A').collect()),
+            ("B", rows.iter().map(|&v| v == b'B').collect()),
+            ("C", rows.iter().map(|&v| v == b'C').collect()),
+        ],
+    );
+    let pattern = concat(vec![
+        sym("A"),
+        rep(sym("B"), RepetitionQuantifier::OneOrMorePossessive),
+        sym("C"),
+    ]);
+    let compiled = compile_test_pattern(pattern.clone(), &["A", "B", "C"]);
+    let expected =
+        assert_lane_matches_generic(&batch, &pattern, &compiled, &[0, 1], 0, |input| {
+            input.symbols.relationships.disjoint = vec![("B".into(), "C".into())];
+            input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
+        });
     assert_match_rows(
         &expected,
         &[0, 1, 2, 3, 7, 8, 9],
@@ -437,11 +465,6 @@ fn disjoint_possessive_lane_matches_generic_across_yields() {
         output_array::<StringArray>(&expected, MatchMetadataColumn::Classifier.as_ref()),
         &StringArray::from(vec!["A", "B", "B", "C", "A", "B", "C"])
     );
-    for budget in [0, 1] {
-        let (actual, yields) = run(false, budget);
-        assert_eq!(actual, expected);
-        assert_eq!(yields > 0, budget != 0);
-    }
 }
 
 #[test]
@@ -459,38 +482,28 @@ fn lane_overlap_exclusion_and_scc_match_generic_precedence() {
             alt(vec![Pattern::Exclude(Symbol::Named("B".into())), sym("A")]),
             rep(sym("C"), RepetitionQuantifier::OneOrMore),
         ]);
-        let normalized_pattern = NormalizedPattern::Ast(pattern.clone());
-        let compiled = compile_test_pattern(pattern, &["A", "B", "C"]);
+        let compiled = compile_test_pattern(pattern.clone(), &["A", "B", "C"]);
         let mut metadata = TEST_OUTPUT_METADATA.to_vec();
         metadata.push(MatchMetadataColumn::Excluded);
-        let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
         let output_spec = test_output_program(
             &batch,
             compiled.as_ref(),
             metadata,
-            rows_per_match.clone(),
+            RowsPerMatch::AllRows(EmptyMatchesMode::Show),
         );
-        let programs = compact_symbol_programs(compiled.as_ref());
         // Keep this scheduling invariant on Lane; direct execution has its own
         // work counters and can hand off before a budget-one row.
         let mut config = MatchRecognizeConfig::default();
         config.diagnostics.disable_compact_paths = true;
-        let mut driver = CollectionTestDriver::try_new(
+        let mut driver = build_lane_driver(
             batch,
-            normalized_pattern,
+            pattern,
             compiled,
             &config,
-            6,
             output_spec,
-            move |input| {
-                input.symbols.symbol_programs = programs;
-                input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
-                input.set_rows_per_match(rows_per_match);
-            },
-        )
-        .unwrap();
-        driver.enable_matcher_metrics();
-        driver.matcher.force_generic_scan_for_test(force_generic);
+            force_generic,
+            |_| {},
+        );
         let mut outward_yields = 0;
         let mut complete = false;
         for _ in 0..2048 {
@@ -566,67 +579,22 @@ fn lane_overlap_exclusion_and_scc_match_generic_precedence() {
 
 #[test]
 fn lane_optional_acceptance_matches_generic_at_end_of_input() {
-    let run = |force_generic| {
-        let batch = make_batch(
-            &[1, 2, 3],
-            &[
-                ("A", vec![true, false, true]),
-                ("B", vec![false, true, false]),
-            ],
-        );
-        let pattern = concat(vec![
-            sym("A"),
-            rep(sym("B"), RepetitionQuantifier::AtMostOne),
-        ]);
-        let normalized = NormalizedPattern::Ast(pattern.clone());
-        let compiled = compile_test_pattern(pattern, &["A", "B"]);
-        let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
-        let output = metadata_output(&batch, compiled.as_ref(), rows_per_match.clone());
-        let programs = compact_symbol_programs(compiled.as_ref());
-        let mut config = deterministic_test_config();
-        config.diagnostics.disable_pattern_optimizer = true;
-        config.diagnostics.disable_compact_paths = true;
-        let mut driver = CollectionTestDriver::try_new(
-            batch,
-            normalized,
-            compiled,
-            &config,
-            16,
-            output,
-            move |input| {
-                input.symbols.symbol_programs = programs;
-                input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
-                input.set_rows_per_match(rows_per_match);
-            },
-        )
-        .unwrap();
-        assert!(
-            driver
-                .matcher
-                .program
-                .base_variant()
-                .lane_scan_program()
-                .is_some()
-        );
-        driver.matcher.force_generic_scan_for_test(force_generic);
-        driver.enable_matcher_metrics();
-        finish_local_collection(&mut driver, 1, 256);
-        driver.flush_output(3, true, None).unwrap();
-        (
-            driver.concat_output(),
-            driver.metrics.route_scan_specialized.value(),
-            driver.metrics.route_scan_generic.value(),
-        )
-    };
-
-    let lane = run(false);
-    let generic = run(true);
-    assert_eq!(lane.0, generic.0);
-    assert!(lane.1 > 0 && lane.2 == 0);
-    assert!(generic.1 == 0 && generic.2 > 0);
-    assert_match_rows(&lane.0, &[1, 2, 3], &[1, 1, 2], &[1, 2, 1], None);
+    let batch = make_batch(
+        &[1, 2, 3],
+        &[
+            ("A", vec![true, false, true]),
+            ("B", vec![false, true, false]),
+        ],
+    );
+    let pattern = concat(vec![
+        sym("A"),
+        rep(sym("B"), RepetitionQuantifier::AtMostOne),
+    ]);
+    let compiled = compile_test_pattern(pattern.clone(), &["A", "B"]);
+    let out = assert_lane_matches_generic(&batch, &pattern, &compiled, &[1], 1, |_| {});
+    assert_match_rows(&out, &[1, 2, 3], &[1, 1, 2], &[1, 2, 1], None);
     assert_eq!(
-        output_array::<StringArray>(&lane.0, "__mr_classifier"),
+        output_array::<StringArray>(&out, MatchMetadataColumn::Classifier.as_ref()),
         &StringArray::from(vec!["A", "B", "A"])
     );
 }
@@ -635,78 +603,32 @@ fn lane_optional_acceptance_matches_generic_at_end_of_input() {
 fn lane_possessive_nullable_suffix_matches_generic() {
     use crate::core::RepetitionQuantifier::{AtMostOne, OneOrMorePossessive};
 
-    let run = |force_generic| {
-        let batch = make_batch(
-            &[1, 2, 3, 4, 5, 6, 7, 8, 9],
-            &[
-                (
-                    "BUY",
-                    vec![true, true, false, true, false, true, false, true, true],
-                ),
-                (
-                    "RET",
-                    vec![false, false, true, false, true, false, true, false, false],
-                ),
-            ],
-        );
-        let pattern = concat(vec![
-            rep(sym("BUY"), OneOrMorePossessive),
-            sym("RET"),
-            rep(sym("BUY"), OneOrMorePossessive),
-            rep(sym("RET"), AtMostOne),
-        ]);
-        let normalized = NormalizedPattern::Ast(pattern.clone());
-        let compiled = compile_test_pattern(pattern, &["BUY", "RET"]);
-        let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
-        let output = metadata_output(&batch, compiled.as_ref(), rows_per_match.clone());
-        let programs = compact_symbol_programs(compiled.as_ref());
-        let mut config = deterministic_test_config();
-        config.diagnostics.disable_pattern_optimizer = true;
-        config.diagnostics.disable_compact_paths = true;
-        let mut driver = CollectionTestDriver::try_new(
-            batch,
-            normalized,
-            compiled,
-            &config,
-            32,
-            output,
-            move |input| {
-                input.symbols.symbol_programs = programs;
-                input.symbols.relationships = SymbolRelationships {
-                    disjoint: vec![("BUY".to_string(), "RET".to_string())],
-                    ..Default::default()
-                };
-                input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
-                input.set_rows_per_match(rows_per_match);
-            },
-        )
-        .unwrap();
-        assert!(
-            driver
-                .matcher
-                .program
-                .base_variant()
-                .lane_scan_program()
-                .is_some()
-        );
-        driver.matcher.force_generic_scan_for_test(force_generic);
-        driver.enable_matcher_metrics();
-        finish_local_collection(&mut driver, 1, 256);
-        driver.flush_output(9, true, None).unwrap();
-        (
-            driver.concat_output(),
-            driver.metrics.route_scan_specialized.value(),
-            driver.metrics.route_scan_generic.value(),
-        )
-    };
-
-    let lane = run(false);
-    let generic = run(true);
-    assert_eq!(lane.0, generic.0);
-    assert!(lane.1 > 0 && lane.2 == 0);
-    assert!(generic.1 == 0 && generic.2 > 0);
+    let batch = make_batch(
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+        &[
+            (
+                "BUY",
+                vec![true, true, false, true, false, true, false, true, true],
+            ),
+            (
+                "RET",
+                vec![false, false, true, false, true, false, true, false, false],
+            ),
+        ],
+    );
+    let pattern = concat(vec![
+        rep(sym("BUY"), OneOrMorePossessive),
+        sym("RET"),
+        rep(sym("BUY"), OneOrMorePossessive),
+        rep(sym("RET"), AtMostOne),
+    ]);
+    let compiled = compile_test_pattern(pattern.clone(), &["BUY", "RET"]);
+    let out =
+        assert_lane_matches_generic(&batch, &pattern, &compiled, &[1], 1, |input| {
+            input.symbols.relationships.disjoint = vec![("BUY".into(), "RET".into())];
+        });
     assert_match_rows(
-        &lane.0,
+        &out,
         &[1, 2, 3, 4, 5, 6, 7, 8, 9],
         &[1, 1, 1, 1, 1, 2, 2, 2, 2],
         &[1, 2, 3, 4, 5, 1, 2, 3, 4],
@@ -718,226 +640,140 @@ fn lane_possessive_nullable_suffix_matches_generic() {
 fn lane_match_number_predicate_matches_generic() {
     use datafusion::logical_expr::{col, lit};
 
+    let base = make_batch(
+        &[1, 2, 3, 4, 5, 6],
+        &[("A", vec![true; 6]), ("B", vec![true; 6])],
+    );
+    let pattern = concat(vec![sym("A"), sym("B")]);
+    let compiled = compile_test_pattern(pattern.clone(), &["A", "B"]);
+    let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
+    let b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
+    let (batch, count, _) = add_count_register(base, b);
+    let direct_b = predicate_test_helper::compile(
+        col("__mr_match_number").lt_eq(lit(2_i64)),
+        &[VmScalarType::Int64],
+        vec![],
+    );
+    let local_b: Arc<dyn PhysicalExpr> =
+        Arc::new(datafusion::physical_expr::expressions::Literal::new(
+            datafusion::scalar::ScalarValue::Boolean(Some(true)),
+        ));
+    let programs = SymbolProgramTable::try_new(
+        vec![
+            test_user_symbol_program(a, SymbolEvalMode::Static, None, None, vec![], None),
+            test_user_symbol_program(
+                b,
+                SymbolEvalMode::Incremental,
+                Some(local_b),
+                None,
+                vec![RegisterWriter::Count {
+                    aggregate: 0,
+                    input: None,
+                }],
+                Some(direct_b),
+            ),
+        ],
+        single_int64_count_layout(),
+    )
+    .unwrap();
+
     for skip in [
         ResolvedAfterMatchSkip::PastLastRow,
         ResolvedAfterMatchSkip::ToNextRow,
     ] {
-        let run = |force_generic| {
-            let batch = make_batch(
-                &[1, 2, 3, 4, 5, 6],
-                &[("A", vec![true; 6]), ("B", vec![true; 6])],
-            );
-            let pattern = concat(vec![sym("A"), sym("B")]);
-            let normalized = NormalizedPattern::Ast(pattern.clone());
-            let compiled = compile_test_pattern(pattern, &["A", "B"]);
-            let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-            let b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-            let (batch, count, _) = add_count_register(batch, b);
-            let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
-            let output =
-                metadata_output(&batch, compiled.as_ref(), rows_per_match.clone());
-            let direct_b = predicate_test_helper::compile(
-                col("__mr_match_number").lt_eq(lit(2_i64)),
-                &[VmScalarType::Int64],
-                vec![],
-            );
-            let local_b: Arc<dyn PhysicalExpr> =
-                Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                    datafusion::scalar::ScalarValue::Boolean(Some(true)),
-                ));
-            let programs = SymbolProgramTable::try_new(
-                vec![
-                    test_user_symbol_program(
-                        a,
-                        SymbolEvalMode::Static,
-                        None,
-                        None,
-                        vec![],
-                        None,
-                    ),
-                    test_user_symbol_program(
-                        b,
-                        SymbolEvalMode::Incremental,
-                        Some(local_b),
-                        None,
-                        vec![RegisterWriter::Count {
-                            aggregate: 0,
-                            input: None,
-                        }],
-                        Some(direct_b),
-                    ),
-                ],
-                RegisterLayout::builder(
-                    1,
-                    vec![AggregateLayout {
-                        slot: Some(SlotInfo::int64(0)),
-                        value_source: AggregateValueSource::Register { slot: 0 },
-                        ..Default::default()
-                    }],
-                )
-                .vm_tier(VmTier::Compact)
-                .try_build()
-                .unwrap(),
-            )
-            .unwrap();
-            let skip_mode = skip.clone();
-            let mut driver = CollectionTestDriver::try_new(
-                batch,
-                normalized,
-                compiled,
-                &deterministic_test_config(),
-                32,
-                output,
-                move |input| {
-                    input.symbols.symbol_programs = programs;
-                    input.aggregate_programs = vec![count];
-                    input.after_match_skip = skip_mode;
-                    input.set_rows_per_match(rows_per_match);
-                },
-            )
-            .unwrap();
-            assert!(
-                driver
-                    .matcher
-                    .program
-                    .base_variant()
-                    .lane_scan_program()
-                    .is_some(),
-                "MATCH_NUMBER() DEFINE must admit lane scan"
-            );
-            driver.matcher.force_generic_scan_for_test(force_generic);
-            driver.enable_matcher_metrics();
-            finish_local_collection(&mut driver, 1, 256);
-            driver.flush_output(6, true, None).unwrap();
-            (
-                driver.concat_output(),
-                driver.metrics.route_scan_specialized.value(),
-                driver.metrics.route_scan_generic.value(),
-            )
-        };
-
-        let lane = run(false);
-        let generic = run(true);
-        assert_eq!(lane.0, generic.0, "skip={skip:?}");
-        assert!(lane.1 > 0 && lane.2 == 0, "skip={skip:?}");
-        assert!(generic.1 == 0 && generic.2 > 0, "skip={skip:?}");
-        assert_eq!(
-            lane.0.num_rows(),
-            4,
-            "only matches 1 and 2 qualify ({skip:?})"
-        );
+        let out =
+            assert_lane_matches_generic(&batch, &pattern, &compiled, &[1], 1, |input| {
+                input.symbols.symbol_programs = programs.clone();
+                input.aggregate_programs = vec![count.clone()];
+                input.after_match_skip = skip.clone();
+            });
+        assert_eq!(out.num_rows(), 4, "only matches 1 and 2 qualify ({skip:?})");
     }
 }
 
 #[test]
 fn permutation_range_lane_matches_general_precedence_and_output() {
-    let run = |force_generic: bool| {
-        let base = make_batch(
-            &[1, 2, 3, 4, 5, 6, 7],
-            &[
-                ("A", vec![true; 7]),
-                ("B", vec![true; 7]),
-                ("C", vec![true; 7]),
-            ],
-        );
-        let permute = Pattern::Permute(
-            ["A", "B", "C"]
-                .into_iter()
-                .map(|name| Symbol::Named(name.into()))
-                .collect(),
-        );
-        let normalized_pattern = NormalizedPattern::Ast(concat(vec![
-            rep(permute, RepetitionQuantifier::Range(1, 2)),
-            sym("D"),
-        ]));
-        let compiled = Arc::new(
-            CompiledAutomaton::compile(
-                &normalized_pattern,
-                &["A".into(), "B".into(), "C".into(), "D".into()],
+    let base = make_batch(
+        &[1, 2, 3, 4, 5, 6, 7],
+        &[
+            ("A", vec![true; 7]),
+            ("B", vec![true; 7]),
+            ("C", vec![true; 7]),
+        ],
+    );
+    let pattern = concat(vec![
+        rep(
+            permute_pattern(&["A", "B", "C"]),
+            RepetitionQuantifier::Range(1, 2),
+        ),
+        sym("D"),
+    ]);
+    let compiled = compile_test_pattern(pattern.clone(), &["A", "B", "C", "D"]);
+    let symbol_id = |index| SymbolId::try_new(index, compiled.num_symbols()).unwrap();
+    let (batch, aggregate_a, managed_a) = add_count_register(base, symbol_id(1));
+    let physical = Arc::new(datafusion::physical_plan::expressions::BinaryExpr::new(
+        Arc::new(datafusion::physical_expr::expressions::Column::new(
+            &managed_a,
+            batch.num_columns() - 1,
+        )),
+        datafusion::logical_expr::Operator::GtEq,
+        Arc::new(datafusion::physical_expr::expressions::Literal::new(
+            datafusion::scalar::ScalarValue::Int64(Some(2)),
+        )),
+    )) as Arc<dyn PhysicalExpr>;
+    let predicate = predicate_test_helper::compile(
+        datafusion::logical_expr::col("__mr_managed_agg_0")
+            .gt_eq(datafusion::logical_expr::lit(2_i64)),
+        &[VmScalarType::Int64],
+        vec![],
+    );
+    let mut programs = (0..3)
+        .map(|index| {
+            test_user_symbol_program(
+                symbol_id(index + 1),
+                SymbolEvalMode::Static,
+                None,
+                None,
+                if index == 0 {
+                    vec![RegisterWriter::Count {
+                        aggregate: 0,
+                        input: None,
+                    }]
+                } else {
+                    vec![]
+                },
+                None,
             )
-            .unwrap(),
-        );
-        let symbol_id = |index| SymbolId::try_new(index, compiled.num_symbols()).unwrap();
-        let (batch, aggregate_a, managed_a) = add_count_register(base, symbol_id(1));
-        let register_layout = RegisterLayout::builder(
-            1,
-            vec![AggregateLayout {
-                slot: Some(SlotInfo::int64(0)),
-                value_source: AggregateValueSource::Register { slot: 0 },
-                ..AggregateLayout::default()
-            }],
-        )
-        .vm_tier(VmTier::Compact)
-        .try_build()
-        .unwrap();
-        let physical = Arc::new(datafusion::physical_plan::expressions::BinaryExpr::new(
-            Arc::new(datafusion::physical_expr::expressions::Column::new(
-                &managed_a,
-                batch.num_columns() - 1,
-            )),
-            datafusion::logical_expr::Operator::GtEq,
-            Arc::new(datafusion::physical_expr::expressions::Literal::new(
-                datafusion::scalar::ScalarValue::Int64(Some(2)),
-            )),
-        )) as Arc<dyn PhysicalExpr>;
-        let predicate = predicate_test_helper::compile(
-            datafusion::logical_expr::col("__mr_managed_agg_0")
-                .gt_eq(datafusion::logical_expr::lit(2_i64)),
-            &[VmScalarType::Int64],
-            vec![],
-        );
-        let mut programs = (0..3)
-            .map(|index| {
-                test_user_symbol_program(
-                    symbol_id(index + 1),
-                    SymbolEvalMode::Static,
-                    None,
-                    None,
-                    if index == 0 {
-                        vec![RegisterWriter::Count {
-                            aggregate: 0,
-                            input: None,
-                        }]
-                    } else {
-                        vec![]
-                    },
-                    None,
-                )
-            })
-            .collect::<Vec<_>>();
-        programs.push(test_user_symbol_program(
-            symbol_id(4),
-            SymbolEvalMode::Incremental,
-            Some(physical),
-            None,
-            vec![],
-            Some(predicate),
-        ));
-        let symbol_programs =
-            SymbolProgramTable::try_new(programs, register_layout).unwrap();
-        let mut config = deterministic_test_config();
-        config.diagnostics.disable_pattern_optimizer = true;
-        let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
-        let output = metadata_output(&batch, compiled.as_ref(), rows_per_match.clone());
-        let row_count = batch.num_rows();
-        let mut driver = CollectionTestDriver::try_new(
-            batch,
-            normalized_pattern,
-            compiled,
-            &config,
-            row_count + 1,
-            output,
-            move |input| {
-                input.symbols.symbol_programs = symbol_programs;
-                input.aggregate_programs = vec![aggregate_a];
-                input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
-                input.set_rows_per_match(rows_per_match);
-            },
-        )
-        .unwrap();
+        })
+        .collect::<Vec<_>>();
+    programs.push(test_user_symbol_program(
+        symbol_id(4),
+        SymbolEvalMode::Incremental,
+        Some(physical),
+        None,
+        vec![],
+        Some(predicate),
+    ));
+    let symbol_programs =
+        SymbolProgramTable::try_new(programs, single_int64_count_layout()).unwrap();
+    let config = deterministic_test_config();
+    let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
+    let row_count = batch.num_rows();
 
-        driver.enable_matcher_metrics();
-        driver.matcher.force_generic_scan_for_test(force_generic);
+    let run = |force_generic: bool| {
+        let output = metadata_output(&batch, compiled.as_ref(), rows_per_match.clone());
+        let mut driver = build_lane_driver(
+            batch.clone(),
+            pattern.clone(),
+            Arc::clone(&compiled),
+            &config,
+            output,
+            force_generic,
+            |input| {
+                input.symbols.symbol_programs = symbol_programs.clone();
+                input.aggregate_programs = vec![aggregate_a.clone()];
+            },
+        );
         assert_eq!(
             driver
                 .step(crate::config::YieldPolicy::Disabled, None)
@@ -971,16 +807,15 @@ fn permutation_range_lane_matches_general_precedence_and_output() {
     assert!(generic.1 > 0);
     assert!(local.2.0 > 0 && local.2.1 == 0);
     assert!(generic.2.0 == 0 && generic.2.1 > 0);
+    assert_match_rows(
+        &local.0,
+        &[1, 2, 3, 4, 5, 6, 7],
+        &[1; 7],
+        &[1, 2, 3, 4, 5, 6, 7],
+        None,
+    );
     assert_eq!(
         output_array::<StringArray>(&local.0, MatchMetadataColumn::Classifier.as_ref()),
         &StringArray::from(vec!["A", "B", "C", "A", "B", "C", "D"]),
-    );
-    assert_eq!(
-        i64_values(&local.0, MatchMetadataColumn::MatchNumber.as_ref()),
-        vec![1; 7]
-    );
-    assert_eq!(
-        i64_values(&local.0, MatchMetadataColumn::MatchSequenceNumber.as_ref()),
-        (1..=7).collect::<Vec<_>>()
     );
 }

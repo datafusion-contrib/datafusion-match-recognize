@@ -38,12 +38,8 @@ impl BoolColumnProvider for PrecheckReadProvider {
         1
     }
 
-    fn locate_with_work(
-        &self,
-        row_idx: usize,
-        _completed: &mut dyn FnMut(usize) -> datafusion::common::Result<()>,
-    ) -> datafusion::common::Result<Option<RowLocation>> {
-        Ok((row_idx == 0).then_some(RowLocation { local_row: 0 }))
+    fn locate(&self, row_idx: usize) -> Option<RowLocation> {
+        (row_idx == 0).then_some(RowLocation { local_row: 0 })
     }
 
     fn get_bool_with_loc(&self, symbol_id: SymbolId, _loc: RowLocation) -> bool {
@@ -162,7 +158,6 @@ fn evaluate_static_case(
             &provider,
             0,
             1,
-            false,
             &mut evaluation,
             &mut |_| Ok(()),
         )
@@ -233,7 +228,6 @@ fn row_symbol_prechecks_poll_cancellation_before_scratch_write() {
             &provider,
             0,
             1,
-            false,
             &mut evaluation,
             &mut |units| governor.record_completed(units, || true),
         )
@@ -291,17 +285,16 @@ fn null_static_extraction_keeps_residual_evaluation() {
     );
     assert!(!nullable_true.is_valid(0), "test_case must be null");
 
-    let provider = MultiBatchBoolColumns::with_offsets(
-        vec![vec![empty], vec![symbol_a], vec![symbol_b]],
-        vec![vec![nullable_false], vec![nullable_true]],
+    let provider = MultiBatchBoolColumns::from_columns(
+        vec![Some(empty), Some(symbol_a), Some(symbol_b)],
+        vec![nullable_false, nullable_true],
         {
             let mut slots = vec![None; 21];
             slots[10] = Some(0);
             slots[20] = Some(1);
             slots
         },
-        vec![1],
-        vec![0],
+        1,
     );
     let symbol_columns = vec![
         SymbolColumn {
@@ -331,7 +324,6 @@ fn null_static_extraction_keeps_residual_evaluation() {
             &provider,
             0,
             1,
-            false,
             &mut evaluation,
             &mut |_| Ok(()),
         )

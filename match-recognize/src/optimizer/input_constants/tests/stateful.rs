@@ -97,16 +97,25 @@ async fn null_safe_physical_predicate_supplies_its_managed_slot_only_on_candidat
     let ctx = context()?;
     // Multi-branch CASE stays on the Physical fallback path while remaining
     // null-safe on NULL rows; also verify IS NOT DISTINCT FROM takes DirectPredicateExpr.
-    let physical_sql = "SELECT p, seq, v FROM ticks MATCH_RECOGNIZE (
-        PARTITION BY p ORDER BY seq ALL ROWS PER MATCH PATTERN (A)
-        DEFINE A AS CASE WHEN SUM(A.v) IS NULL THEN A.v IS NULL WHEN SUM(A.v) = CAST(A.v AS BIGINT) THEN true ELSE false END)
-        ORDER BY p, seq";
-    let direct_sql = "SELECT p, seq, v FROM ticks MATCH_RECOGNIZE (
-        PARTITION BY p ORDER BY seq ALL ROWS PER MATCH PATTERN (A)
-        DEFINE A AS SUM(A.v) IS NOT DISTINCT FROM CAST(A.v AS BIGINT))
-        ORDER BY p, seq";
+    let readings = "WITH readings AS (SELECT p, seq, CASE WHEN seq = 3 THEN NULL ELSE v END AS v FROM ticks)";
+    let physical_sql = format!(
+        "{readings}
+        SELECT p, seq, v FROM readings MATCH_RECOGNIZE (
+          PARTITION BY p ORDER BY seq ALL ROWS PER MATCH PATTERN (A)
+          DEFINE A AS CASE WHEN SUM(A.v) IS NULL THEN A.v IS NULL WHEN SUM(A.v) = CAST(A.v AS BIGINT) THEN true ELSE false END)
+        ORDER BY p, seq"
+    );
+    let direct_sql = format!(
+        "{readings}
+        SELECT p, seq, v FROM readings MATCH_RECOGNIZE (
+          PARTITION BY p ORDER BY seq ALL ROWS PER MATCH PATTERN (A)
+          DEFINE A AS SUM(A.v) IS NOT DISTINCT FROM CAST(A.v AS BIGINT))
+        ORDER BY p, seq"
+    );
     let expected = ctx
-        .sql("SELECT p, seq, v FROM ticks ORDER BY p, seq")
+        .sql(&format!(
+            "{readings} SELECT p, seq, v FROM readings ORDER BY p, seq"
+        ))
         .await?
         .collect()
         .await?;
@@ -122,9 +131,22 @@ async fn null_safe_physical_predicate_supplies_its_managed_slot_only_on_candidat
         source.metadata().clone(),
     ));
     let expected = concat_batches(&output, &expected)?;
+    assert_eq!(
+        expected.column(2).as_ref(),
+        &Int32Array::from(vec![
+            Some(10),
+            Some(5),
+            None,
+            Some(7),
+            Some(2),
+            Some(3),
+            None,
+            Some(5),
+        ])
+    );
     for (sql, marker) in [
-        (physical_sql, "vm:fallback:"),
-        (direct_sql, "vm:direct-expr"),
+        (physical_sql.as_str(), "vm:fallback:"),
+        (direct_sql.as_str(), "vm:direct-expr"),
     ] {
         for (disabled, backend) in [(false, ":Registers["), (true, ":Accumulator")] {
             ctx.sql(&format!("SET match_recognize.diagnostics.disable_register_aggregate_backend = {disabled}")).await?;

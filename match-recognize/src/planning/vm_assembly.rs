@@ -145,7 +145,7 @@ pub(crate) fn assemble_match_vm_state(
         if aggregate.backend != ManagedAggregateBackend::Registers {
             continue;
         }
-        let recipe = aggregate.recipe.register().ok_or(
+        let recipe = aggregate.register().ok_or(
             VmAssemblyDowngrade::MissingAggregateValueSource {
                 aggregate_id: aggregate.logical.id().index(),
             },
@@ -164,7 +164,7 @@ pub(crate) fn assemble_match_vm_state(
             _ => {}
         }
         let (value_type, scale, kind, input) = match recipe {
-            RegisterAggregateRecipe::Algebraic { kind, input, .. } => (
+            RegisterAggregateRecipe::Algebraic { kind, input } => (
                 input.value_type,
                 input.scale,
                 *kind,
@@ -176,11 +176,11 @@ pub(crate) fn assemble_match_vm_state(
                 AggregateKind::Variance,
                 Some((&input.column, input.nullable, input.as_float)),
             ),
-            RegisterAggregateRecipe::NonNullCount { input } => (
+            RegisterAggregateRecipe::NonNullCount { column } => (
                 SlotValueType::Int64,
                 0,
                 AggregateKind::Additive,
-                Some((&input.column, true, false)),
+                Some((column, true, false)),
             ),
             RegisterAggregateRecipe::RowCount => {
                 (SlotValueType::Int64, 0, AggregateKind::Additive, None)
@@ -208,14 +208,8 @@ pub(crate) fn assemble_match_vm_state(
         };
         let sum_avg_key = match recipe {
             RegisterAggregateRecipe::Algebraic {
-                kind: AggregateKind::Additive,
-                track_nonnull: true,
+                kind: AggregateKind::Additive | AggregateKind::Avg,
                 input,
-            }
-            | RegisterAggregateRecipe::Algebraic {
-                kind: AggregateKind::Avg,
-                input,
-                ..
             } => Some((
                 aggregate.logical.symbol(),
                 input.column.to_ascii_lowercase(),
@@ -238,10 +232,7 @@ pub(crate) fn assemble_match_vm_state(
             .unwrap_or_else(|| SlotInfo::with_kind(next_slot, value_type, scale, kind));
         let nonnull_count_slot = matches!(
             recipe,
-            RegisterAggregateRecipe::Algebraic {
-                track_nonnull: true,
-                ..
-            }
+            RegisterAggregateRecipe::Algebraic { kind, .. } if *kind != AggregateKind::Avg
         )
         .then_some(slot.start_slot + slot.slot_count);
         if shared.is_none() {
@@ -521,8 +512,8 @@ fn avg_value_source(slot: usize, si: &SlotInfo) -> AggregateValueSource {
     let count_slot = si.count_slot().unwrap();
     match si.value_type {
         SlotValueType::Decimal128 => {
-            let target_scale = 38i8.min(si.scale + 4);
-            let scale_diff = (target_scale - si.scale) as u32;
+            let target_scale = 38i8.min(si.scale.saturating_add(4));
+            let scale_diff = target_scale.saturating_sub(si.scale).max(0) as u32;
             let scale_factor = 10u32.pow(scale_diff);
             AVS::AvgDecimal128 {
                 sum_slot: slot,
@@ -557,3 +548,79 @@ struct NavigationKey {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod decimal_scale_tests {
+    use super::*;
+    use crate::core::{
+        AfterMatchSkip, MatchRecognizeOutputSpec, Pattern, RowsPerMatch, Symbol,
+    };
+    use crate::planning::logical::{
+        ExecutableMatchProgramInput, LogicalMatchOutput, LogicalMatchProgramInput,
+        LogicalSymbolInput, ManagedAggregateInput,
+    };
+    use crate::planning::{MatchCompilerOptions, SymbolRelationships};
+    use datafusion::arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::functions_aggregate::{average::avg, first_last::last_value};
+    use datafusion::logical_expr::{Expr, col, lit};
+
+    #[test]
+    fn invalid_decimal128_scale_downgrades_without_panicking() {
+        let invalid = DataType::Decimal128(10, 40);
+        let field = Field::new("v", invalid.clone(), true);
+        let schema = DFSchema::try_from(Schema::new(vec![field])).unwrap();
+        let aggs = [avg(col("v")), last_value(col("v"), vec![])]
+            .into_iter()
+            .map(|e| match e {
+                Expr::AggregateFunction(f) => {
+                    ManagedAggregateInput::new(f, Some("A".into()))
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        let program = LogicalMatchProgram::try_new(LogicalMatchProgramInput {
+            partition_by: vec![],
+            order_by: vec![],
+            after_skip: AfterMatchSkip::PastLastRow,
+            pattern: Pattern::Symbol(Symbol::Named("A".into())),
+            symbols: vec![LogicalSymbolInput::static_("A", lit(true))],
+            match_aware: ExecutableMatchProgramInput::new(vec![], aggs),
+            output: LogicalMatchOutput::rows(
+                RowsPerMatch::OneRow,
+                MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+            ),
+            symbol_relationships: SymbolRelationships::default(),
+        })
+        .unwrap();
+        let assemblies = build_aggregate_assemblies(
+            &program,
+            &schema,
+            MatchCompilerOptions::default(),
+        );
+        assert!(
+            assemblies
+                .iter()
+                .all(|a| a.backend == ManagedAggregateBackend::Accumulator)
+        );
+        assert_eq!(
+            assemble_match_vm_state(&program, &assemblies, &schema),
+            Ok(AssembledMatchVm::empty(1, 2))
+        );
+        assert_eq!(recipe::value_domain_for_type(&invalid), None);
+        for scale in [40, 125] {
+            let si = SlotInfo::with_kind(
+                0,
+                SlotValueType::Decimal128,
+                scale,
+                AggregateKind::Avg,
+            );
+            assert!(matches!(
+                avg_value_source(0, &si),
+                AggregateValueSource::AvgDecimal128 {
+                    scale_factor: 1,
+                    ..
+                }
+            ));
+        }
+    }
+}

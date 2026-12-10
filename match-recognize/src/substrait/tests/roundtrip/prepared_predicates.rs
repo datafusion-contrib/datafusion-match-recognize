@@ -17,6 +17,50 @@
 
 use super::*;
 
+async fn assert_single_symbol_roundtrip(
+    ctx: &SessionContext,
+    table: &str,
+    order: &str,
+    predicate: &str,
+    counts: &[i64],
+) -> Result<LogicalPlan> {
+    let direct = sql_plan(
+        ctx,
+        &format!(
+            "SELECT n FROM {table} MATCH_RECOGNIZE (
+             ORDER BY {order} MEASURES COUNT(*) AS n ONE ROW PER MATCH
+             PATTERN (A+) DEFINE A AS {predicate})"
+        ),
+    )
+    .await?;
+    let expected = counts.iter().map(|&n| vec![n.into()]).collect::<Vec<_>>();
+    assert_direct_and_optimized_roundtrip_output(
+        ctx,
+        direct.clone(),
+        &[("n", DataType::Int64, false)],
+        &expected,
+    )
+    .await?;
+    Ok(direct)
+}
+
+fn assert_rewritten_symbol_rejected(
+    ctx: &SessionContext,
+    direct: LogicalPlan,
+    optimize: bool,
+    expr: Expr,
+) -> Result<()> {
+    let changed =
+        rewrite_prepared_projection(direct, "__mr_symbol_a", |_| Ok(expr.clone()))?;
+    let changed = if optimize {
+        ctx.state().optimize(&changed)?
+    } else {
+        changed
+    };
+    assert_export_rejected(ctx, &changed, "prepared column");
+    Ok(())
+}
+
 #[tokio::test]
 async fn prepared_string_coercion_preserves_source_and_rejects_changed_literals()
 -> Result<()> {
@@ -43,15 +87,13 @@ async fn prepared_string_coercion_preserves_source_and_rejects_changed_literals(
     .await?;
 
     let columns = [("k", DataType::Int64, true), ("n", DataType::Int64, false)];
-    for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-        assert_roundtrip_output(
-            &ctx,
-            plan,
-            &columns,
-            &[vec![1_i64.into(), 2_i64.into()]],
-        )
-        .await?;
-    }
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        direct.clone(),
+        &columns,
+        &[vec![1_i64.into(), 2_i64.into()]],
+    )
+    .await?;
     let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
         Ok(col("view_input.phase").eq(lit("B")))
     })?;
@@ -172,24 +214,15 @@ async fn prepared_integer_coercion_roundtrips_and_rejects_changed_predicates()
             ),
         ])?,
     )?;
-    let direct = sql_plan(
+    let direct = assert_single_symbol_roundtrip(
         &ctx,
-        "SELECT n FROM numeric_input MATCH_RECOGNIZE (
-        ORDER BY ord MEASURES COUNT(*) AS n ONE ROW PER MATCH
-        PATTERN (A+) DEFINE A AS value <> 0)",
+        "numeric_input",
+        "ord",
+        "value <> 0",
+        &[1, 1, 1, 1],
     )
     .await?;
-
     let columns = [("n", DataType::Int64, false)];
-    let expected = [
-        vec![1_i64.into()],
-        vec![1_i64.into()],
-        vec![1_i64.into()],
-        vec![1_i64.into()],
-    ];
-    for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-        assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-    }
     for (optimize, op, literal, rows) in [
         (
             false,
@@ -361,25 +394,14 @@ async fn static_division_error_keeps_its_demand_scope_on_roundtrip() -> Result<(
 async fn prepared_literal_arithmetic_roundtrips() -> Result<()> {
     let ctx = export_context().await?;
     for bound in ["10 + 2", "20 - 8", "3 * 4", "24 / 2", "25 % 13"] {
-        let direct = sql_plan(
+        assert_single_symbol_roundtrip(
             &ctx,
-            &format!(
-                "SELECT n FROM export_input MATCH_RECOGNIZE (
-            ORDER BY k, ts MEASURES COUNT(*) AS n ONE ROW PER MATCH
-            PATTERN (A+) DEFINE A AS price > ({bound}))"
-            ),
+            "export_input",
+            "k, ts",
+            &format!("price > ({bound})"),
+            &[2],
         )
         .await?;
-        let optimized = ctx.state().optimize(&direct)?;
-        for plan in [direct, optimized] {
-            assert_roundtrip_output(
-                &ctx,
-                plan,
-                &[("n", DataType::Int64, false)],
-                &[vec![2_i64.into()]],
-            )
-            .await?;
-        }
     }
     let input = ctx.table("export_input").await?;
     let price = col("export_input.price");
@@ -492,34 +514,18 @@ async fn prepared_narrow_between_roundtrips_and_rejects_changed_bounds() -> Resu
             ),
         ])?,
     )?;
-    let columns = [("n", DataType::Int64, false)];
-    for (predicate, expected) in [
-        (
-            "v BETWEEN 1 AND 10",
-            vec![vec![3_i64.into()], vec![1_i64.into()]],
-        ),
-        (
-            "v NOT BETWEEN 1 AND 10",
-            vec![vec![1_i64.into()], vec![1_i64.into()]],
-        ),
+    for (predicate, counts) in [
+        ("v BETWEEN 1 AND 10", &[3_i64, 1][..]),
+        ("v NOT BETWEEN 1 AND 10", &[1, 1]),
     ] {
-        let direct = sql_plan(
+        let direct = assert_single_symbol_roundtrip(
             &ctx,
-            &format!(
-                "SELECT n FROM narrow_between_input MATCH_RECOGNIZE (
-                 ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH
-                 PATTERN (A+) DEFINE A AS {predicate})"
-            ),
+            "narrow_between_input",
+            "ts",
+            predicate,
+            counts,
         )
         .await?;
-        for optimize in [false, true] {
-            let plan = if optimize {
-                ctx.state().optimize(&direct)?
-            } else {
-                direct.clone()
-            };
-            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-        }
         let changed =
             rewrite_prepared_projection(direct, "__mr_symbol_a", |expression| {
                 let mut edited = false;
@@ -809,115 +815,54 @@ async fn prepared_narrow_in_list_and_null_define_roundtrip() -> Result<()> {
             ),
         ])?,
     )?;
-    let columns = [("n", DataType::Int64, false)];
-    for (predicate, expected) in [
-        (
-            "v IN (1, 2, 3, 4)",
-            vec![vec![2_i64.into()], vec![2_i64.into()]],
-        ),
-        (
-            "v NOT IN (1, 2, 3, 4)",
-            vec![vec![1_i64.into()], vec![1_i64.into()]],
-        ),
-        (
-            "v IN (1, 2, 3, NULL)",
-            vec![vec![2_i64.into()], vec![1_i64.into()]],
-        ),
-        ("v NOT IN (1, 2, 3, NULL)", vec![]),
-        ("v IN (1, 2)", vec![vec![2_i64.into()]]),
-        ("v IN (ts, 1)", vec![vec![2_i64.into()]]),
-        ("ts IN (v, 1)", vec![vec![2_i64.into()]]),
-        (
-            "v NOT IN (1, 2, 3)",
-            vec![vec![1_i64.into()], vec![1_i64.into()], vec![1_i64.into()]],
-        ),
-        ("v IN (1, 2, NULL)", vec![vec![2_i64.into()]]),
-        ("v NOT IN (1, 2, NULL)", vec![]),
-        ("v IN (1)", vec![vec![1_i64.into()]]),
-        ("v NOT IN (1)", vec![vec![4_i64.into()], vec![1_i64.into()]]),
-        ("v_required IN (1)", vec![vec![1_i64.into()]]),
-        ("v_required NOT IN (1)", vec![vec![6_i64.into()]]),
-        ("s IN ('a')", vec![vec![2_i64.into()], vec![1_i64.into()]]),
-        (
-            "s NOT IN ('a')",
-            vec![vec![1_i64.into()], vec![2_i64.into()]],
-        ),
-        (
-            "s IN ('a', 'b')",
-            vec![vec![4_i64.into()], vec![2_i64.into()]],
-        ),
-        (
-            "s IN ('a', 'b', 'c')",
-            vec![vec![4_i64.into()], vec![2_i64.into()]],
-        ),
-        (
-            "s NOT IN ('a', 'c')",
-            vec![vec![1_i64.into()], vec![2_i64.into()]],
-        ),
-        ("s NOT IN ('a', 'b', 'c')", vec![]),
-        (
-            "s IN ('a', 'b', 'c', 'd')",
-            vec![vec![4_i64.into()], vec![2_i64.into()]],
-        ),
-        (
-            "s IN ('a', NULL)",
-            vec![vec![2_i64.into()], vec![1_i64.into()]],
-        ),
-        ("s NOT IN ('a', NULL)", vec![]),
-        (
-            "s IN ('a', 'a')",
-            vec![vec![2_i64.into()], vec![1_i64.into()]],
-        ),
-        ("b IN (TRUE)", vec![vec![2_i64.into()], vec![1_i64.into()]]),
-        (
-            "b NOT IN (TRUE)",
-            vec![vec![1_i64.into()], vec![3_i64.into()]],
-        ),
-        ("b IN (TRUE, FALSE)", vec![vec![7_i64.into()]]),
-        ("TRUE = b", vec![vec![2_i64.into()], vec![1_i64.into()]]),
-        ("FALSE = b", vec![vec![1_i64.into()], vec![3_i64.into()]]),
-        ("TRUE != b", vec![vec![1_i64.into()], vec![3_i64.into()]]),
-        ("FALSE != b", vec![vec![2_i64.into()], vec![1_i64.into()]]),
-        ("'a' = s", vec![vec![2_i64.into()], vec![1_i64.into()]]),
-        ("'a' < s", vec![vec![1_i64.into()], vec![2_i64.into()]]),
-        (
-            "s = lower('A')",
-            vec![vec![2_i64.into()], vec![1_i64.into()]],
-        ),
-        (
-            "lower(s) = lower('A')",
-            vec![vec![2_i64.into()], vec![1_i64.into()]],
-        ),
-        (
-            "s = 'a' || ''",
-            vec![vec![2_i64.into()], vec![1_i64.into()]],
-        ),
-        (
-            "v > 1 AND TRUE",
-            vec![vec![4_i64.into()], vec![1_i64.into()]],
-        ),
-        (
-            "TRUE AND v_required > 1",
-            vec![vec![4_i64.into()], vec![1_i64.into()]],
-        ),
-        (
-            "v > 1 OR FALSE",
-            vec![vec![4_i64.into()], vec![1_i64.into()]],
-        ),
-        (
-            "FALSE OR v_required > 1",
-            vec![vec![4_i64.into()], vec![1_i64.into()]],
-        ),
-        ("v IN (NULL)", vec![]),
-        ("v NOT IN (NULL)", vec![]),
-        ("NULL = v", vec![]),
-        ("NULL != v", vec![]),
-        ("NULL < v", vec![]),
-        ("NULL", vec![]),
-        (
-            "CAST(NULL AS BOOLEAN) IS NOT TRUE",
-            vec![vec![7_i64.into()]],
-        ),
+    for (predicate, counts) in [
+        ("v IN (1, 2, 3, 4)", &[2_i64, 2][..]),
+        ("v NOT IN (1, 2, 3, 4)", &[1, 1]),
+        ("v IN (1, 2, 3, NULL)", &[2, 1]),
+        ("v NOT IN (1, 2, 3, NULL)", &[]),
+        ("v IN (1, 2)", &[2]),
+        ("v IN (ts, 1)", &[2]),
+        ("ts IN (v, 1)", &[2]),
+        ("v NOT IN (1, 2, 3)", &[1, 1, 1]),
+        ("v IN (1, 2, NULL)", &[2]),
+        ("v NOT IN (1, 2, NULL)", &[]),
+        ("v IN (1)", &[1]),
+        ("v NOT IN (1)", &[4, 1]),
+        ("v_required IN (1)", &[1]),
+        ("v_required NOT IN (1)", &[6]),
+        ("s IN ('a')", &[2, 1]),
+        ("s NOT IN ('a')", &[1, 2]),
+        ("s IN ('a', 'b')", &[4, 2]),
+        ("s IN ('a', 'b', 'c')", &[4, 2]),
+        ("s NOT IN ('a', 'c')", &[1, 2]),
+        ("s NOT IN ('a', 'b', 'c')", &[]),
+        ("s IN ('a', 'b', 'c', 'd')", &[4, 2]),
+        ("s IN ('a', NULL)", &[2, 1]),
+        ("s NOT IN ('a', NULL)", &[]),
+        ("s IN ('a', 'a')", &[2, 1]),
+        ("b IN (TRUE)", &[2, 1]),
+        ("b NOT IN (TRUE)", &[1, 3]),
+        ("b IN (TRUE, FALSE)", &[7]),
+        ("TRUE = b", &[2, 1]),
+        ("FALSE = b", &[1, 3]),
+        ("TRUE != b", &[1, 3]),
+        ("FALSE != b", &[2, 1]),
+        ("'a' = s", &[2, 1]),
+        ("'a' < s", &[1, 2]),
+        ("s = lower('A')", &[2, 1]),
+        ("lower(s) = lower('A')", &[2, 1]),
+        ("s = 'a' || ''", &[2, 1]),
+        ("v > 1 AND TRUE", &[4, 1]),
+        ("TRUE AND v_required > 1", &[4, 1]),
+        ("v > 1 OR FALSE", &[4, 1]),
+        ("FALSE OR v_required > 1", &[4, 1]),
+        ("v IN (NULL)", &[]),
+        ("v NOT IN (NULL)", &[]),
+        ("NULL = v", &[]),
+        ("NULL != v", &[]),
+        ("NULL < v", &[]),
+        ("NULL", &[]),
+        ("CAST(NULL AS BOOLEAN) IS NOT TRUE", &[7]),
     ] {
         // Keep source columns recoverable when the predicate folds to a literal.
         let order = match predicate {
@@ -927,18 +872,14 @@ async fn prepared_narrow_in_list_and_null_define_roundtrip() -> Result<()> {
             "b IN (TRUE, FALSE)" => "ts, b",
             _ => "ts",
         };
-        let direct = sql_plan(
+        let direct = assert_single_symbol_roundtrip(
             &ctx,
-            &format!(
-                "SELECT n FROM narrow_in_input MATCH_RECOGNIZE (
-                 ORDER BY {order} MEASURES COUNT(*) AS n ONE ROW PER MATCH
-                 PATTERN (A+) DEFINE A AS {predicate})"
-            ),
+            "narrow_in_input",
+            order,
+            predicate,
+            counts,
         )
         .await?;
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-        }
         if matches!(predicate, "v IN (1, 2, 3, 4)" | "s IN ('a', 'b')") {
             let changed =
                 rewrite_prepared_projection(direct, "__mr_symbol_a", |expression| {
@@ -962,36 +903,22 @@ async fn prepared_narrow_in_list_and_null_define_roundtrip() -> Result<()> {
                 })?;
             let changed = ctx.state().optimize(&changed)?;
             assert_export_rejected(&ctx, &changed, "prepared column");
-        } else if predicate == "v_required IN (1)" {
-            let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
-                Ok(col("narrow_in_input.v_required").eq(lit(2_i32)))
-            })?;
-            let changed = ctx.state().optimize(&changed)?;
-            assert_export_rejected(&ctx, &changed, "prepared column");
-        } else if predicate == "v > 1 AND TRUE" {
-            let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
-                Ok(Expr::IsTrue(Box::new(
-                    col("narrow_in_input.v").gt(lit(2_i32)),
-                )))
-            })?;
-            let changed = ctx.state().optimize(&changed)?;
-            assert_export_rejected(&ctx, &changed, "prepared column");
-        } else if predicate == "'a' < s" {
-            let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
-                Ok(lit("a").gt(col("narrow_in_input.s")).is_true())
-            })?;
-            let changed = ctx.state().optimize(&changed)?;
-            assert_export_rejected(&ctx, &changed, "prepared column");
-        } else if predicate == "s = lower('A')" {
-            let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
-                Ok(col("narrow_in_input.s").eq(lit("b")).is_true())
-            })?;
-            let changed = ctx.state().optimize(&changed)?;
-            assert_export_rejected(&ctx, &changed, "prepared column");
-        } else if predicate == "NULL" {
-            let changed =
-                rewrite_prepared_projection(direct, "__mr_symbol_a", |_| Ok(lit(true)))?;
-            assert_export_rejected(&ctx, &changed, "prepared column");
+        } else if let Some((optimize, expr)) = match predicate {
+            "v_required IN (1)" => {
+                Some((true, col("narrow_in_input.v_required").eq(lit(2_i32))))
+            }
+            "v > 1 AND TRUE" => Some((
+                true,
+                Expr::IsTrue(Box::new(col("narrow_in_input.v").gt(lit(2_i32)))),
+            )),
+            "'a' < s" => Some((true, lit("a").gt(col("narrow_in_input.s")).is_true())),
+            "s = lower('A')" => {
+                Some((true, col("narrow_in_input.s").eq(lit("b")).is_true()))
+            }
+            "NULL" => Some((false, lit(true))),
+            _ => None,
+        } {
+            assert_rewritten_symbol_rejected(&ctx, direct, optimize, expr)?;
         }
     }
     Ok(())
@@ -1045,7 +972,6 @@ async fn prepared_column_in_list_roundtrip() -> Result<()> {
             ),
         ])?,
     )?;
-    let columns = [("n", DataType::Int64, false)];
     for (predicate, counts) in [
         ("price IN (bid)", &[1_i64][..]),
         ("price NOT IN (bid)", &[1, 2]),
@@ -1069,48 +995,33 @@ async fn prepared_column_in_list_roundtrip() -> Result<()> {
             &[1],
         ),
     ] {
-        let direct = sql_plan(
-            &ctx,
-            &format!(
-                "SELECT n FROM quotes MATCH_RECOGNIZE (
-                 ORDER BY ts, ask MEASURES COUNT(*) AS n ONE ROW PER MATCH
-                 PATTERN (A+) DEFINE A AS {predicate})"
-            ),
-        )
-        .await?;
-        let expected = counts.iter().map(|&n| vec![n.into()]).collect::<Vec<_>>();
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-        }
-        if predicate == "price IN (bid, ask)" {
-            let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
-                Ok(col("quotes.price")
+        let direct =
+            assert_single_symbol_roundtrip(&ctx, "quotes", "ts, ask", predicate, counts)
+                .await?;
+        if let Some(expr) = match predicate {
+            "price IN (bid, ask)" => Some(
+                col("quotes.price")
                     .eq(col("quotes.bid"))
                     .or(col("quotes.price").eq(col("quotes.ts")))
-                    .is_true())
-            })?;
-            let changed = ctx.state().optimize(&changed)?;
-            assert_export_rejected(&ctx, &changed, "prepared column");
-        } else if predicate == "price BETWEEN bid AND ask" {
-            let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
-                Ok(col("quotes.price")
+                    .is_true(),
+            ),
+            "price BETWEEN bid AND ask" => Some(
+                col("quotes.price")
                     .gt_eq(col("quotes.bid"))
                     .and(col("quotes.price").lt_eq(col("quotes.ts")))
-                    .is_true())
-            })?;
-            let changed = ctx.state().optimize(&changed)?;
-            assert_export_rejected(&ctx, &changed, "prepared column");
-        } else if predicate == "price = 10 OR price = 20 OR price = 30 OR price = 40" {
-            let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
-                Ok(col("quotes.price")
+                    .is_true(),
+            ),
+            "price = 10 OR price = 20 OR price = 30 OR price = 40" => Some(
+                col("quotes.price")
                     .in_list(
                         vec![lit(10_i64), lit(20_i64), lit(30_i64), lit(50_i64)],
                         false,
                     )
-                    .is_true())
-            })?;
-            let changed = ctx.state().optimize(&changed)?;
-            assert_export_rejected(&ctx, &changed, "prepared column");
+                    .is_true(),
+            ),
+            _ => None,
+        } {
+            assert_rewritten_symbol_rejected(&ctx, direct, true, expr)?;
         }
     }
     Ok(())
@@ -1144,9 +1055,13 @@ async fn validate_prepared_projection_rejects_untracked_and_rewritten_placeholde
         vec![1_i64.into(), 3_i64.into()],
         vec![2_i64.into(), 3_i64.into()],
     ];
-    for plan in [match_aware.clone(), ctx.state().optimize(&match_aware)?] {
-        assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-    }
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        match_aware.clone(),
+        &columns,
+        &expected,
+    )
+    .await?;
 
     let rewritten_placeholder =
         rewrite_prepared_projection(match_aware, "__mr_managed_agg_0", |_| {
@@ -1266,7 +1181,6 @@ async fn prepared_widened_cast_and_safe_arithmetic_roundtrip() -> Result<()> {
             ],
         )?,
     )?;
-    let columns = [("n", DataType::Int64, false)];
     for (predicate, counts) in [
         ("(a + b) = 10", &[1_i64, 1][..]),
         ("CAST(s AS INT) = 10", &[1]),
@@ -1280,19 +1194,8 @@ async fn prepared_widened_cast_and_safe_arithmetic_roundtrip() -> Result<()> {
         ("a BETWEEN 1.0 AND 10.0", &[1, 1]),
         ("(a * 1.0) > 0.0", &[1, 1]),
     ] {
-        let direct = sql_plan(
-            &ctx,
-            &format!(
-                "SELECT n FROM arith_input MATCH_RECOGNIZE (
-                 ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH
-                 PATTERN (A+) DEFINE A AS {predicate})"
-            ),
-        )
-        .await?;
-        let expected = counts.iter().map(|&n| vec![n.into()]).collect::<Vec<_>>();
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-        }
+        assert_single_symbol_roundtrip(&ctx, "arith_input", "ts", predicate, counts)
+            .await?;
     }
     let df_schema = DFSchema::try_from(schema)?;
     let cast = |v, t| Expr::Cast(expr::Cast::new(Box::new(v), t));
@@ -1371,19 +1274,7 @@ async fn prepared_decimal128_widening_and_arithmetic_roundtrip() -> Result<()> {
         ("amount IN (10, 20)", 2),
         ("(amount + CAST(1.00 AS DECIMAL(7, 2))) > 100", 2),
     ] {
-        let sql = format!(
-            "SELECT n FROM dec_input MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (A+) DEFINE A AS {pred})"
-        );
-        let direct = sql_plan(&ctx, &sql).await?;
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(
-                &ctx,
-                plan,
-                &[("n", DataType::Int64, false)],
-                &[vec![n.into()]],
-            )
-            .await?;
-        }
+        assert_single_symbol_roundtrip(&ctx, "dec_input", "ts", pred, &[n]).await?;
     }
     Ok(())
 }

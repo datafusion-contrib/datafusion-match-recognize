@@ -391,6 +391,55 @@ fn input_keys_survive_projection_independently_of_output_order() -> Result<()> {
     Ok(())
 }
 
+fn plus_one(name: &str, index: usize) -> Arc<dyn PhysicalExpr> {
+    Arc::new(BinaryExpr::new(
+        column(name, index),
+        Operator::Plus,
+        Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
+    ))
+}
+
+fn check_inherited_partitioning(
+    base: &Arc<dyn ExecutionPlan>,
+    preserve_order: bool,
+    hash_partitions: Option<usize>,
+    (key_name, key_index, computed): (&str, usize, bool),
+    partition_by: Arc<dyn PhysicalExpr>,
+    mode: RowsPerMatch,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let partitioning = |index| -> Result<Partitioning> {
+        let key = if computed {
+            plus_one(key_name, index)
+        } else {
+            column(key_name, index)
+        };
+        Ok(match hash_partitions {
+            Some(n) => Partitioning::Hash(vec![key], n),
+            None => Partitioning::Range(RangePartitioning::try_new(
+                LexOrdering::new([PhysicalSortExpr::new_default(key).nulls_first()])
+                    .unwrap(),
+                vec![SplitPoint::new(vec![ScalarValue::Int32(Some(2))])],
+            )?),
+        })
+    };
+    let mut input = RepartitionExec::try_new(Arc::clone(base), partitioning(key_index)?)?;
+    if preserve_order {
+        input = input.with_preserve_order();
+    }
+    let mut spec = TestPlanSpec::new(Arc::new(input));
+    spec.pattern = repetition(true);
+    spec.partition_by = vec![partition_by];
+    spec.rows_per_match = mode.clone();
+    spec.output_spec = MatchRecognizeOutputSpec::new(vec![1, 0], vec![], vec![]);
+    let exec: Arc<dyn ExecutionPlan> = Arc::new(build_test_exec(spec)?);
+    assert_eq!(
+        exec.properties().output_partitioning(),
+        &partitioning(1 - key_index)?,
+        "hash_partitions={hash_partitions:?}, {key_name}, computed={computed}, {mode:?}"
+    );
+    Ok(exec)
+}
+
 #[test]
 fn nullable_patterns_inherit_partitioning_on_equivalent_columns() -> Result<()> {
     let projected = equivalent_partition_input(false)?;
@@ -398,54 +447,26 @@ fn nullable_patterns_inherit_partitioning_on_equivalent_columns() -> Result<()> 
         LexOrdering::new([sort("k", 0)]).unwrap(),
         projected,
     ));
-    for (is_range, computed) in
-        [(false, false), (true, false), (false, true), (true, true)]
-    {
+    for (hash_partitions, computed) in [
+        (Some(2), false),
+        (None, false),
+        (Some(2), true),
+        (None, true),
+    ] {
         for (key_name, key_index, mode) in [
             ("k", 0, RowsPerMatch::AllRows(EmptyMatchesMode::Show)),
             ("copy", 1, RowsPerMatch::AllRows(EmptyMatchesMode::Show)),
             ("copy", 1, RowsPerMatch::OneRow),
             ("copy", 1, RowsPerMatch::AllRows(EmptyMatchesMode::Omit)),
         ] {
-            let partitioning = |index| -> Result<Partitioning> {
-                let key = column(key_name, index);
-                let key: Arc<dyn PhysicalExpr> = if computed {
-                    Arc::new(BinaryExpr::new(
-                        key,
-                        Operator::Plus,
-                        Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
-                    ))
-                } else {
-                    key
-                };
-                Ok(if is_range {
-                    Partitioning::Range(RangePartitioning::try_new(
-                        LexOrdering::new([
-                            PhysicalSortExpr::new_default(key).nulls_first()
-                        ])
-                        .unwrap(),
-                        vec![SplitPoint::new(vec![ScalarValue::Int32(Some(2))])],
-                    )?)
-                } else {
-                    Partitioning::Hash(vec![key], 2)
-                })
-            };
-            let input: Arc<dyn ExecutionPlan> = Arc::new(
-                RepartitionExec::try_new(Arc::clone(&ordered), partitioning(key_index)?)?
-                    .with_preserve_order(),
-            );
-            let mut spec = TestPlanSpec::new(input);
-            spec.pattern = repetition(true);
-            spec.partition_by = vec![column("k", 0)];
-            spec.rows_per_match = mode.clone();
-            spec.output_spec = MatchRecognizeOutputSpec::new(vec![1, 0], vec![], vec![]);
-            let exec = build_test_exec(spec)?;
-            let output = exec.properties().output_partitioning();
-            assert_eq!(
-                output,
-                &partitioning(1 - key_index)?,
-                "{key_name}, {mode:?}"
-            );
+            check_inherited_partitioning(
+                &ordered,
+                true,
+                hash_partitions,
+                (key_name, key_index, computed),
+                column("k", 0),
+                mode,
+            )?;
         }
     }
     Ok(())
@@ -465,11 +486,7 @@ async fn nullable_pattern_properties_preserve_partition_expression_ordering() ->
     let source: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
         MemorySourceConfig::try_new(&[vec![batch]], schema, None)?,
     );
-    let partition: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        column("x", 0),
-        Operator::Plus,
-        Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
-    ));
+    let partition = plus_one("x", 0);
     let requested = PhysicalSortExpr::new_default(Arc::clone(&partition));
     let ordered: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new(
         LexOrdering::new([requested.clone()]).unwrap(),
@@ -597,46 +614,23 @@ fn nullable_patterns_retain_declared_partitioning_before_input_sorting() -> Resu
     // from physical input rows, so partitioning on both declared partition keys
     // and equivalent columns projects directly without fabricating ordering.
     let unsorted = equivalent_partition_input(false)?;
-    for is_range in [false, true] {
+    for hash_partitions in [Some(4), None] {
         for (key_name, key_index, mode) in [
             ("k", 0, RowsPerMatch::AllRows(EmptyMatchesMode::Show)),
             ("k", 0, RowsPerMatch::OneRow),
             ("copy", 1, RowsPerMatch::AllRows(EmptyMatchesMode::Show)),
             ("copy", 1, RowsPerMatch::OneRow),
         ] {
-            let partitioning = |index| -> Result<Partitioning> {
-                let key = column(key_name, index);
-                Ok(if is_range {
-                    Partitioning::Range(RangePartitioning::try_new(
-                        LexOrdering::new([
-                            PhysicalSortExpr::new_default(key).nulls_first()
-                        ])
-                        .unwrap(),
-                        vec![SplitPoint::new(vec![ScalarValue::Int32(Some(2))])],
-                    )?)
-                } else {
-                    Partitioning::Hash(vec![key], 4)
-                })
-            };
-            let input: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
-                Arc::clone(&unsorted),
-                partitioning(key_index)?,
-            )?);
-            let mut spec = TestPlanSpec::new(input);
-            spec.pattern = repetition(true);
-            spec.partition_by = vec![column("k", 0)];
-            spec.rows_per_match = mode.clone();
-            spec.output_spec = MatchRecognizeOutputSpec::new(vec![1, 0], vec![], vec![]);
-            let exec = build_test_exec(spec)?;
-            let output = exec.properties().output_partitioning();
-            assert_eq!(
-                output,
-                &partitioning(1 - key_index)?,
-                "is_range={is_range}, {key_name}, {mode:?}"
-            );
+            let exec = check_inherited_partitioning(
+                &unsorted,
+                false,
+                hash_partitions,
+                (key_name, key_index, false),
+                column("k", 0),
+                mode,
+            )?;
             assert!(
                 !exec
-                    .properties()
                     .equivalence_properties()
                     .ordering_satisfy([sort("k", 1)])?,
                 "unsorted input must not fabricate key ordering"
@@ -646,38 +640,22 @@ fn nullable_patterns_retain_declared_partitioning_before_input_sorting() -> Resu
 
     // Unsorted computed partition expression (`k + 1`): preserves hash
     // partitioning across all modes and never fabricates ordering on unsorted input.
-    let computed_expr = |index| -> Arc<dyn PhysicalExpr> {
-        Arc::new(BinaryExpr::new(
-            column("k", index),
-            Operator::Plus,
-            Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
-        ))
-    };
-    let computed_input: Arc<dyn ExecutionPlan> = Arc::new(RepartitionExec::try_new(
-        Arc::clone(&unsorted),
-        Partitioning::Hash(vec![computed_expr(0)], 4),
-    )?);
     for mode in [
         RowsPerMatch::OneRow,
         RowsPerMatch::AllRows(EmptyMatchesMode::Show),
     ] {
-        let mut spec = TestPlanSpec::new(Arc::clone(&computed_input));
-        spec.pattern = repetition(true);
-        spec.partition_by = vec![computed_expr(0)];
-        spec.rows_per_match = mode.clone();
-        spec.output_spec = MatchRecognizeOutputSpec::new(vec![1, 0], vec![], vec![]);
-        let exec = build_test_exec(spec)?;
-        let output = exec.properties().output_partitioning();
-        assert_eq!(
-            output,
-            &Partitioning::Hash(vec![computed_expr(1)], 4),
-            "{mode:?}"
-        );
+        let exec = check_inherited_partitioning(
+            &unsorted,
+            false,
+            Some(4),
+            ("k", 0, true),
+            plus_one("k", 0),
+            mode,
+        )?;
         assert!(
             !exec
-                .properties()
                 .equivalence_properties()
-                .ordering_satisfy([PhysicalSortExpr::new_default(computed_expr(1))])?,
+                .ordering_satisfy([PhysicalSortExpr::new_default(plus_one("k", 1))])?,
             "unsorted computed key must not advertise ordering"
         );
     }

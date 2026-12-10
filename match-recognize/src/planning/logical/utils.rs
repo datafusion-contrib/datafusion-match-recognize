@@ -24,13 +24,14 @@ use crate::core::{
     MatchMetadataColumn, MatchRecognizeOutputSpec, classifier_bits_col_name,
 };
 use crate::planning::NamedExpr;
+use datafusion::arrow::compute::can_cast_types;
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{
     Transformed, TransformedResult, TreeNode, TreeNodeRecursion,
 };
 use datafusion::common::{Column, DFSchema, DFSchemaRef, Result, TableReference};
-use datafusion::logical_expr::expr::Case;
+use datafusion::logical_expr::expr::{Case, Cast};
 use datafusion::logical_expr::{
     Expr, ExprSchemable, LogicalPlan, LogicalPlanBuilder, SortExpr, WindowFrame,
     WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition,
@@ -85,17 +86,22 @@ pub(crate) fn rows_projection_expr(
 
         let mut metadata = None;
         let projected = if with_unmatched && !is_null_on_unmatched_row(&unaliased, plan) {
-            metadata = unaliased
-                .metadata(plan.schema())
-                .ok()
-                .filter(|m| !m.is_empty());
             let match_number_not_null = Expr::Column(Column::from_name(
                 MatchMetadataColumn::MatchNumber.as_ref(),
             ))
             .is_not_null();
+            let guarded = match unaliased.to_field(plan.schema()) {
+                Ok((_, field)) => {
+                    if !field.metadata().is_empty() {
+                        metadata = Some(field.metadata().into());
+                    }
+                    widen_nullable_ree_expr(unaliased, &field).0
+                }
+                Err(_) => unaliased,
+            };
             Expr::Case(Case::new(
                 None,
-                vec![(Box::new(match_number_not_null), Box::new(unaliased))],
+                vec![(Box::new(match_number_not_null), Box::new(guarded))],
                 None,
             ))
         } else {
@@ -134,13 +140,18 @@ fn is_null_on_unmatched_row(expr: &Expr, plan: &LogicalPlan) -> bool {
         }
         // Single-branch `CASE WHEN __mr_classifier IS NOT NULL THEN x END` is
         // already NULL on every unmatched row; avoid redundant outer CASE
-        // nesting that pushes custom-named REE arrays off `InfallibleExprOrNull`.
+        // nesting when `x` does not need REE widening/canonicalization.
         Expr::Case(case)
             if case.expr.is_none()
                 && case.else_expr.is_none()
                 && matches!(
                     case.when_then_expr.as_slice(),
-                    [(when, _)] if **when == super::is_matched_expr()
+                    [(when, then)]
+                        if **when == super::is_matched_expr()
+                            && then.get_type(plan.schema()).map_or(true, |dt| {
+                                widened_ree_guard_type(&dt, is_bare_column(then))
+                                    .is_none()
+                            })
                 ) =>
         {
             return true;
@@ -162,9 +173,8 @@ fn is_null_on_unmatched_row(expr: &Expr, plan: &LogicalPlan) -> bool {
         return true;
     }
     // `mr_first`/`mr_last` windows already mask on `__mr_classifier` (false on
-    // every unmatched row) and preserve custom REE field names/metadata, whereas
-    // `CASE WHEN __mr_match_number IS NOT NULL THEN col END` invokes Arrow
-    // `nullif`, which resets REE child fields to canonical names.
+    // every unmatched row), so skipping the outer `CASE` avoids redundant
+    // `nullif` evaluation and keeps custom REE field names/metadata intact.
     if !plan
         .schema()
         .field_with_unqualified_name(&c.name)
@@ -713,6 +723,154 @@ pub(crate) fn materialize_windows<'a>(
     Ok((plan, bindings))
 }
 
+/// Return the canonical nullable target type when wrapping `data_type` inside
+/// a nullable `CASE` guard requires widening or canonicalization and Arrow
+/// supports casting to that target, or `None` otherwise.
+///
+/// Non-`RunEndEncoded` top-level containers carry their own validity bitmap or
+/// cannot be cast by Arrow (`Union`), so they are left untouched. Inside a
+/// top-level `RunEndEncoded`:
+/// - For a bare `Column` (`is_column == true`), `CaseExpr` uses
+///   `InfallibleExprOrNull` (`nullif` -> `take_run`), which preserves custom
+///   field names and metadata when every reachable `RunEndEncoded` `values`
+///   field is already nullable; widening is only required when a reachable
+///   `RunEndEncoded` has non-nullable `values`.
+/// - For any non-`Column` expression (`is_column == false`), `CaseExpr` runs
+///   `filter_record_batch` -> `filter_run_end_array` -> `RunArray::try_new`,
+///   which resets reachable `RunEndEncoded` nodes to canonical `"run_ends"` /
+///   `"values"` names with empty child metadata even when `values` is already
+///   nullable.
+///
+/// Whenever widening or canonicalization is required, every reachable
+/// `RunEndEncoded` node along `RunEndEncoded`, `Struct`, and non-empty
+/// `FixedSizeList` paths is canonicalized to Arrow's `"run_ends"` / `"values"`
+/// child field names, nullable `values`, and empty child metadata, while
+/// `Struct` and `FixedSizeList` preserve child field names, nullability, and
+/// metadata.
+fn widened_ree_guard_type(data_type: &DataType, is_column: bool) -> Option<DataType> {
+    fn has_non_nullable_ree(data_type: &DataType) -> bool {
+        match data_type {
+            DataType::RunEndEncoded(_, values) => {
+                !values.is_nullable() || has_non_nullable_ree(values.data_type())
+            }
+            DataType::Struct(fields) => {
+                fields.iter().any(|f| has_non_nullable_ree(f.data_type()))
+            }
+            DataType::FixedSizeList(item, size) if *size > 0 => {
+                has_non_nullable_ree(item.data_type())
+            }
+            _ => false,
+        }
+    }
+    fn canonical_nullable_ree(data_type: &DataType) -> DataType {
+        match data_type {
+            DataType::RunEndEncoded(run_ends, values) => DataType::RunEndEncoded(
+                Arc::new(Field::new(
+                    Field::REE_RUN_ENDS_FIELD_DEFAULT_NAME,
+                    run_ends.data_type().clone(),
+                    false,
+                )),
+                Arc::new(Field::new(
+                    Field::REE_VALUES_FIELD_DEFAULT_NAME,
+                    canonical_nullable_ree(values.data_type()),
+                    true,
+                )),
+            ),
+            DataType::Struct(fields) => {
+                DataType::Struct(
+                    fields
+                        .iter()
+                        .map(|field| {
+                            Arc::new(field.as_ref().clone().with_data_type(
+                                canonical_nullable_ree(field.data_type()),
+                            ))
+                        })
+                        .collect(),
+                )
+            }
+            DataType::FixedSizeList(item, size) if *size > 0 => DataType::FixedSizeList(
+                Arc::new(
+                    item.as_ref()
+                        .clone()
+                        .with_data_type(canonical_nullable_ree(item.data_type())),
+                ),
+                *size,
+            ),
+            _ => data_type.clone(),
+        }
+    }
+    if !matches!(data_type, DataType::RunEndEncoded(_, _)) {
+        return None;
+    }
+    if is_column && !has_non_nullable_ree(data_type) {
+        return None;
+    }
+    let target = canonical_nullable_ree(data_type);
+    if target == *data_type {
+        return None;
+    }
+    can_cast_types(data_type, &target).then_some(target)
+}
+
+fn is_bare_column(expr: &Expr) -> bool {
+    match expr {
+        Expr::Column(_) => true,
+        Expr::Alias(alias) => is_bare_column(&alias.expr),
+        _ => false,
+    }
+}
+
+/// Widen or canonicalize `RunEndEncoded` values fields before wrapping `expr`
+/// in a nullable `CASE` guard.
+///
+/// Arrow `nullif` and `CASE` null-scattering cannot introduce SQL NULLs into a
+/// `RunEndEncoded` array whose `values` field is non-nullable, and non-column
+/// `CASE` evaluation resets custom `RunEndEncoded` child field names/metadata
+/// via `filter_run_end_array` / `RunArray::try_new`.
+fn widen_nullable_ree_expr(expr: Expr, field: &Field) -> (Expr, DataType) {
+    let Some(target_type) =
+        widened_ree_guard_type(field.data_type(), is_bare_column(&expr))
+    else {
+        return (expr, field.data_type().clone());
+    };
+    let target =
+        Field::new("", target_type.clone(), true).with_metadata(field.metadata().clone());
+    (
+        Expr::Cast(Cast::new_from_field(Box::new(expr), Arc::new(target))),
+        target_type,
+    )
+}
+
+/// Guard `value` behind `CASE WHEN guard THEN value END`, widening non-nullable
+/// `RunEndEncoded` values fields and preserving Arrow field metadata through
+/// both logical and physical planning.
+///
+/// `Expr::Case` does not inherit field metadata from its value branch, and
+/// DataFusion's `create_physical_expr` discards `Alias.metadata` for
+/// non-literals, so an identity target-field `Cast` carries the metadata into
+/// physical window and aggregate arguments.
+pub(crate) fn guard_value_preserving_metadata(
+    guard: Expr,
+    value: &mut Expr,
+    schema: &DFSchema,
+) -> Result<()> {
+    let (_, field) = value.to_field(schema)?;
+    let (guarded_input, target_type) = widen_nullable_ree_expr(value.clone(), &field);
+    let selected = Expr::Case(Case::new(
+        None,
+        vec![(Box::new(guard), Box::new(guarded_input))],
+        None,
+    ));
+    *value = if field.metadata().is_empty() {
+        selected
+    } else {
+        let target =
+            Field::new("", target_type, true).with_metadata(field.metadata().clone());
+        Expr::Cast(Cast::new_from_field(Box::new(selected), Arc::new(target)))
+    };
+    Ok(())
+}
+
 /// Guard only the value input: filtering rows would change physical offsets.
 /// Callers supply the mask position for the window or aggregate signature.
 pub(crate) fn guard_navigation_value(
@@ -795,20 +953,7 @@ pub(crate) fn guard_navigation_value(
             .is_not_null()
             .and(halo))
     };
-    let value = &mut args[0];
-    let selected = Expr::Case(Case::new(
-        None,
-        vec![(Box::new(guard), Box::new(value.clone()))],
-        None,
-    ));
-    // CASE does not inherit field metadata from its value branch.
-    let metadata = value.metadata(schema)?;
-    *value = if metadata.is_empty() {
-        selected
-    } else {
-        selected.alias_with_metadata(value.schema_name().to_string(), Some(metadata))
-    };
-    Ok(())
+    guard_value_preserving_metadata(guard, &mut args[0], schema)
 }
 
 fn materialize_bound_windows(
@@ -872,18 +1017,7 @@ fn materialize_bound_windows(
         // FIRST/LAST use a mask argument rather than FILTER. Window executors
         // evaluate values eagerly, so rejected and marker rows must skip any
         // fallible or volatile work before the navigation evaluator sees it.
-        let selected = Expr::Case(Case::new(
-            None,
-            vec![(Box::new(mask.clone()), Box::new(value.clone()))],
-            None,
-        ));
-        // CASE does not inherit field metadata from its value branch.
-        let metadata = value.metadata(plan.schema().as_ref())?;
-        *value = if metadata.is_empty() {
-            selected
-        } else {
-            selected.alias_with_metadata(value.schema_name().to_string(), Some(metadata))
-        };
+        guard_value_preserving_metadata(mask.clone(), value, plan.schema())?;
     }
     // Windows retain their input fields, so temporary columns must not take
     // any of the already allocated window output names.
@@ -1186,8 +1320,9 @@ mod expr_rebasing_tests {
         Ok(())
     }
 
-    #[test]
-    fn masked_match_navigation_guards_values_and_preserves_metadata() -> Result<()> {
+    #[tokio::test]
+    async fn masked_match_navigation_guards_values_and_preserves_metadata() -> Result<()>
+    {
         use crate::core::{
             MAX_VALID_MATCH_SEQUENCE_NUMBER, MIN_VALID_MATCH_SEQUENCE_NUMBER,
         };
@@ -1196,7 +1331,10 @@ mod expr_rebasing_tests {
         };
         use crate::planning::logical::is_matched_expr;
         use datafusion::arrow::datatypes::Metadata;
-        use datafusion::logical_expr::{EmptyRelation, expr::Cast};
+        use datafusion::logical_expr::EmptyRelation;
+        use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
+        use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
+        use datafusion::prelude::SessionContext;
 
         let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
             Field::new("denom", DataType::Int64, false),
@@ -1221,6 +1359,8 @@ mod expr_rebasing_tests {
             produce_one_row: false,
             schema,
         });
+        let state = SessionContext::new().state();
+        let planner = DefaultPhysicalPlanner::default();
         let metadata = Metadata::new().with("unit", "widgets");
         let fallible = Expr::Cast(Cast::new_from_field(
             Box::new(lit(1_i64) / col("denom")),
@@ -1265,12 +1405,27 @@ mod expr_rebasing_tests {
                         std::slice::from_ref(&original),
                         [],
                     )?;
-                    let actual_field = plan
-                        .schema()
-                        .field_from_column(&bindings.column(&original)?)?;
+                    let output_col = bindings.column(&original)?;
+                    let actual_field = plan.schema().field_from_column(&output_col)?;
                     assert_eq!(actual_field.data_type(), expected_field.data_type());
                     assert_eq!(actual_field.is_nullable(), expected_field.is_nullable());
                     assert_eq!(actual_field.metadata(), expected_field.metadata());
+                    let physical = planner.create_physical_plan(&plan, &state).await?;
+                    assert!(
+                        physical.is::<WindowAggExec>()
+                            || physical.is::<BoundedWindowAggExec>(),
+                        "expected window operator, got {}",
+                        physical.name()
+                    );
+                    let physical_schema = physical.schema();
+                    let physical_field =
+                        physical_schema.field_with_name(&output_col.name)?;
+                    assert_eq!(physical_field.data_type(), expected_field.data_type());
+                    assert_eq!(
+                        physical_field.is_nullable(),
+                        expected_field.is_nullable()
+                    );
+                    assert_eq!(physical_field.metadata(), expected_field.metadata());
                     let LogicalPlan::Window(window) = &plan else {
                         panic!("window plan")
                     };
@@ -1284,13 +1439,38 @@ mod expr_rebasing_tests {
                     assert!(actual.params.filter.is_none());
                     if needs_guard {
                         let guarded = &actual.params.args[0];
+                        let expected_value_field =
+                            value.to_field(input.schema().as_ref())?.1;
                         assert_eq!(
                             guarded.metadata(input.schema())?,
                             value.metadata(input.schema())?
                         );
-                        let guarded = match guarded {
-                            Expr::Alias(alias) => alias.expr.as_ref(),
-                            other => other,
+                        let physical_guarded = state
+                            .create_physical_expr(guarded.clone(), input.schema())?;
+                        assert_eq!(
+                            physical_guarded
+                                .return_field(input.schema().as_arrow())?
+                                .metadata(),
+                            expected_value_field.metadata()
+                        );
+                        let guarded = if expected_value_field.metadata().is_empty() {
+                            guarded
+                        } else {
+                            let Expr::Cast(cast) = guarded else {
+                                panic!(
+                                    "metadata-bearing guard must wrap CASE in a target-field Cast"
+                                );
+                            };
+                            assert_eq!(
+                                cast.field.as_ref(),
+                                &Field::new(
+                                    "",
+                                    expected_value_field.data_type().clone(),
+                                    true,
+                                )
+                                .with_metadata(expected_value_field.metadata().clone())
+                            );
+                            cast.expr.as_ref()
                         };
                         let guard = if shift && with_offset {
                             let seq =
@@ -1683,6 +1863,534 @@ mod expr_rebasing_tests {
             ],
             &ree_out
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "sql")]
+    #[tokio::test]
+    async fn non_nullable_ree_guarded_measures_preserve_results() -> Result<()> {
+        use datafusion::arrow::array::{
+            Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeListArray,
+            Int32Array, Int64Array, RunArray, StructArray, UnionArray, make_array,
+        };
+        use datafusion::arrow::datatypes::{
+            Fields, Int32Type, Metadata, UnionFields, UnionMode,
+        };
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::common::assert_batches_eq;
+        use datafusion::execution::SessionStateBuilder;
+
+        let ree_dt = |runs: &str, vals: &str, value_type: DataType, nullable| {
+            DataType::RunEndEncoded(
+                Arc::new(Field::new(runs, DataType::Int32, false)),
+                Arc::new(Field::new(vals, value_type, nullable)),
+            )
+        };
+        let ree_type = ree_dt("run_ends", "values", DataType::Int64, false);
+        let nullable_ree = ree_dt("run_ends", "values", DataType::Int64, true);
+        let custom_nullable_ree =
+            ree_dt("custom_runs", "custom_vals", DataType::Int64, true);
+        let custom_ree = DataType::RunEndEncoded(
+            Arc::new(
+                Field::new("custom_runs", DataType::Int32, false)
+                    .with_metadata(Metadata::new().with("runs_tag", "r")),
+            ),
+            Arc::new(
+                Field::new("custom_vals", DataType::Int64, false)
+                    .with_metadata(Metadata::new().with("vals_tag", "v")),
+            ),
+        );
+        let ree_nested_ree_type = ree_dt(
+            "outer_runs",
+            "outer_vals",
+            custom_nullable_ree.clone(),
+            false,
+        );
+        let widened_ree_nested_ree_type =
+            ree_dt("run_ends", "values", nullable_ree.clone(), true);
+        let mixed_struct_fields: Fields = vec![
+            Field::new("a", custom_ree.clone(), false),
+            Field::new("b", custom_nullable_ree.clone(), true),
+        ]
+        .into();
+        let ree_mixed_struct_type = ree_dt(
+            "outer_runs",
+            "outer_vals",
+            DataType::Struct(mixed_struct_fields.clone()),
+            true,
+        );
+        let widened_ree_mixed_struct_type = ree_dt(
+            "run_ends",
+            "values",
+            DataType::Struct(
+                vec![
+                    Field::new("a", nullable_ree.clone(), false),
+                    Field::new("b", nullable_ree.clone(), true),
+                ]
+                .into(),
+            ),
+            true,
+        );
+        let union_type = DataType::Union(
+            UnionFields::try_new(
+                [0, 1],
+                [
+                    Field::new("i", DataType::Int64, true),
+                    Field::new("r", ree_type.clone(), false),
+                ],
+            )?,
+            UnionMode::Sparse,
+        );
+        let simple_union_fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("i", DataType::Int64, true),
+                Field::new("j", DataType::Int64, true),
+            ],
+        )?;
+        let simple_union_type =
+            DataType::Union(simple_union_fields.clone(), UnionMode::Sparse);
+        let ree_union_type =
+            ree_dt("run_ends", "values", simple_union_type.clone(), false);
+        let ree_dict_union_type = ree_dt(
+            "run_ends",
+            "values",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(simple_union_type)),
+            false,
+        );
+        let struct_field_meta = Metadata::new().with("struct_tag", "s");
+        let fsl_item_meta = Metadata::new().with("item_tag", "f");
+        let struct_fields: Fields = vec![
+            Field::new("r", custom_ree.clone(), false)
+                .with_metadata(struct_field_meta.clone()),
+        ]
+        .into();
+        let ree_struct_type = ree_dt(
+            "outer_runs",
+            "outer_vals",
+            DataType::Struct(struct_fields.clone()),
+            true,
+        );
+        let widened_ree_struct_type = ree_dt(
+            "run_ends",
+            "values",
+            DataType::Struct(
+                vec![
+                    Field::new("r", nullable_ree.clone(), false)
+                        .with_metadata(struct_field_meta),
+                ]
+                .into(),
+            ),
+            true,
+        );
+        let fsl_item_field = Arc::new(
+            Field::new("elem", custom_ree.clone(), false)
+                .with_metadata(fsl_item_meta.clone()),
+        );
+        let ree_fsl_type = ree_dt(
+            "outer_runs",
+            "outer_vals",
+            DataType::FixedSizeList(Arc::clone(&fsl_item_field), 2),
+            true,
+        );
+        let widened_ree_fsl_type = ree_dt(
+            "run_ends",
+            "values",
+            DataType::FixedSizeList(
+                Arc::new(
+                    Field::new("elem", nullable_ree.clone(), false)
+                        .with_metadata(fsl_item_meta),
+                ),
+                2,
+            ),
+            true,
+        );
+        let meta = Metadata::new().with("unit", "ticks");
+        let schema = DFSchema::try_from(Schema::new(vec![
+            Field::new("mask", DataType::Boolean, true),
+            Field::new("r", ree_type.clone(), false).with_metadata(meta.clone()),
+            Field::new("cr", custom_ree.clone(), false).with_metadata(meta.clone()),
+            Field::new("rs", ree_struct_type.clone(), true).with_metadata(meta.clone()),
+            Field::new("rf", ree_fsl_type.clone(), true).with_metadata(meta.clone()),
+            Field::new("cn", custom_nullable_ree.clone(), true),
+            Field::new("u", union_type, true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("r", ree_type.clone(), false)].into()),
+                true,
+            ),
+            Field::new("ru", ree_union_type.clone(), false),
+            Field::new("rdu", ree_dict_union_type.clone(), false),
+        ]))?;
+        assert_eq!(
+            widened_ree_guard_type(
+                &ree_dt("outer_runs", "outer_vals", custom_ree.clone(), true),
+                true,
+            ),
+            Some(widened_ree_nested_ree_type.clone())
+        );
+        assert_eq!(
+            widened_ree_guard_type(&ree_nested_ree_type, true),
+            Some(widened_ree_nested_ree_type.clone())
+        );
+        assert_eq!(
+            widened_ree_guard_type(&ree_mixed_struct_type, true),
+            Some(widened_ree_mixed_struct_type.clone())
+        );
+        assert_eq!(
+            widened_ree_guard_type(
+                &ree_dt(
+                    "outer_runs",
+                    "outer_vals",
+                    DataType::Struct(
+                        vec![Field::new("b", custom_nullable_ree.clone(), true)].into(),
+                    ),
+                    false,
+                ),
+                true,
+            ),
+            Some(ree_dt(
+                "run_ends",
+                "values",
+                DataType::Struct(
+                    vec![Field::new("b", nullable_ree.clone(), true)].into(),
+                ),
+                true,
+            ))
+        );
+        assert_eq!(widened_ree_guard_type(&custom_nullable_ree, true), None);
+        assert_eq!(
+            widened_ree_guard_type(&custom_nullable_ree, false),
+            Some(nullable_ree.clone())
+        );
+        assert_eq!(widened_ree_guard_type(&nullable_ree, false), None);
+        assert_eq!(widened_ree_guard_type(&ree_union_type, true), None);
+        assert_eq!(widened_ree_guard_type(&ree_union_type, false), None);
+        assert_eq!(widened_ree_guard_type(&ree_dict_union_type, true), None);
+        assert_eq!(
+            widened_ree_guard_type(&ree_struct_type, true),
+            Some(widened_ree_struct_type.clone())
+        );
+        assert_eq!(
+            widened_ree_guard_type(&ree_fsl_type, true),
+            Some(widened_ree_fsl_type.clone())
+        );
+        assert_eq!(
+            widened_ree_guard_type(
+                &ree_dt(
+                    "outer_runs",
+                    "outer_vals",
+                    DataType::FixedSizeList(Arc::clone(&fsl_item_field), 0),
+                    true,
+                ),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            widened_ree_guard_type(
+                &DataType::FixedSizeList(Arc::clone(&fsl_item_field), 2),
+                true,
+            ),
+            None
+        );
+        for (col_name, expected_type) in [
+            ("r", &nullable_ree),
+            ("cr", &nullable_ree),
+            ("rs", &widened_ree_struct_type),
+            ("rf", &widened_ree_fsl_type),
+        ] {
+            let mut expr = col(col_name);
+            guard_value_preserving_metadata(col("mask"), &mut expr, &schema)?;
+            let (_, field) = expr.to_field(&schema)?;
+            assert_eq!(
+                (field.data_type(), field.metadata()),
+                (expected_type, &meta)
+            );
+        }
+        for col_name in ["cn", "u", "s", "ru", "rdu"] {
+            let mut expr = col(col_name);
+            guard_value_preserving_metadata(col("mask"), &mut expr, &schema)?;
+            assert_eq!(
+                expr,
+                Expr::Case(Case::new(
+                    None,
+                    vec![(Box::new(col("mask")), Box::new(col(col_name)))],
+                    None,
+                ))
+            );
+        }
+
+        let ctx = crate::new_match_recognize_context(
+            SessionStateBuilder::new().with_default_features(),
+        )?;
+        let seq = Arc::new(Int64Array::from(vec![1_i64, 2, 3])) as ArrayRef;
+        let vals = Int64Array::from(vec![10_i64, 20]);
+        let make_ree =
+            |runs: Vec<i32>, values: &dyn Array, dt: &DataType| -> Result<ArrayRef> {
+                Ok(make_array(
+                    RunArray::try_new(&Int32Array::from(runs), values)?
+                        .into_data()
+                        .into_builder()
+                        .data_type(dt.clone())
+                        .build()?,
+                ))
+            };
+        let register = |table: &str,
+                        col_name: &str,
+                        dt: DataType,
+                        nullable: bool,
+                        array: ArrayRef|
+         -> Result<()> {
+            ctx.register_batch(
+                table,
+                RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("seq", DataType::Int64, false),
+                        Field::new(col_name, dt, nullable),
+                    ])),
+                    vec![Arc::clone(&seq), array],
+                )?,
+            )?;
+            Ok(())
+        };
+        for (table, dt, nullable) in [
+            ("non_null_ree", ree_type, false),
+            ("custom_non_null_ree", custom_ree.clone(), false),
+            ("custom_nullable_ree", custom_nullable_ree.clone(), true),
+        ] {
+            let array = make_ree(vec![1, 3], &vals, &dt)?;
+            register(table, "r", dt, nullable, array)?;
+        }
+        let cases: [(&str, &str, &str, usize, &[&str]); 2] = [
+            (
+                "c1, c2, f",
+                "ONE ROW PER MATCH",
+                "",
+                2,
+                &[
+                    "+----+----+----+",
+                    "| c1 | c2 | f  |",
+                    "+----+----+----+",
+                    "| 1  | 1  | 10 |",
+                    "+----+----+----+",
+                ],
+            ),
+            (
+                "seq, c1, c2, f",
+                "ALL ROWS PER MATCH WITH UNMATCHED ROWS",
+                " ORDER BY seq",
+                3,
+                &[
+                    "+-----+----+----+----+",
+                    "| seq | c1 | c2 | f  |",
+                    "+-----+----+----+----+",
+                    "| 1   | 1  | 1  | 10 |",
+                    "| 2   | 1  | 1  | 10 |",
+                    "| 3   |    |    |    |",
+                    "+-----+----+----+----+",
+                ],
+            ),
+        ];
+        for table in ["non_null_ree", "custom_non_null_ree", "custom_nullable_ree"] {
+            for (select, mode, order, f_idx, expected) in cases {
+                let sql = format!(
+                    "SELECT {select} FROM {table} MATCH_RECOGNIZE (ORDER BY seq \
+                     MEASURES COUNT(CASE WHEN TRUE THEN A.r ELSE A.r END) AS c1, \
+                              COUNT(CASE WHEN A.seq > 0 THEN A.r ELSE A.r END) AS c2, \
+                              FIRST(CASE WHEN TRUE THEN A.r ELSE A.r END) AS f \
+                     {mode} PATTERN (A B) DEFINE A AS seq = 1, B AS seq = 2){order}"
+                );
+                let out = ctx.sql(&sql).await?.collect().await?;
+                assert_eq!(out[0].schema().field(f_idx).data_type(), &nullable_ree);
+                assert_batches_eq!(expected, &out);
+            }
+        }
+        let custom_nullable_rows = ctx
+            .sql(
+                "SELECT seq, m, c FROM custom_nullable_ree MATCH_RECOGNIZE (ORDER BY seq \
+                 MEASURES CASE WHEN seq > 0 THEN r ELSE r END AS m, \
+                          CASE WHEN CLASSIFIER() IS NOT NULL THEN r END AS c \
+                 ALL ROWS PER MATCH WITH UNMATCHED ROWS \
+                 PATTERN (A B) DEFINE A AS seq = 1, B AS seq = 2) ORDER BY seq",
+            )
+            .await?
+            .collect()
+            .await?;
+        for col_idx in [1, 2] {
+            assert_eq!(
+                custom_nullable_rows[0].schema().field(col_idx).data_type(),
+                &nullable_ree
+            );
+        }
+        assert_batches_eq!(
+            &[
+                "+-----+----+----+",
+                "| seq | m  | c  |",
+                "+-----+----+----+",
+                "| 1   | 10 | 10 |",
+                "| 2   | 20 | 20 |",
+                "| 3   |    |    |",
+                "+-----+----+----+",
+            ],
+            &custom_nullable_rows
+        );
+
+        // Top-level REE wrapping Union / Dictionary(_, Union) cannot be cast by
+        // Arrow; skip widening so physical planning and all-true evaluation of
+        // guarded expressions succeed without `Unsupported CAST`.
+        let union_array: ArrayRef = Arc::new(UnionArray::try_new(
+            simple_union_fields,
+            vec![0_i8, 1].into(),
+            None,
+            vec![
+                Arc::new(Int64Array::from(vec![10_i64, 11])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![20_i64, 21])) as ArrayRef,
+            ],
+        )?);
+        let dict_union_array = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0_i32, 1]),
+            Arc::clone(&union_array),
+        )?;
+        let eval_schema = Arc::new(Schema::new(vec![
+            Field::new("mask", DataType::Boolean, true),
+            Field::new("ru", ree_union_type.clone(), false),
+            Field::new("rdu", ree_dict_union_type.clone(), false),
+        ]));
+        let eval_df_schema = DFSchema::try_from(Arc::clone(&eval_schema))?;
+        let eval_batch = RecordBatch::try_new(
+            eval_schema,
+            vec![
+                Arc::new(BooleanArray::from(vec![true; 3])) as ArrayRef,
+                make_ree(vec![1, 3], union_array.as_ref(), &ree_union_type)?,
+                make_ree(vec![1, 3], &dict_union_array, &ree_dict_union_type)?,
+            ],
+        )?;
+        for col_name in ["ru", "rdu"] {
+            let mut expr = col(col_name);
+            guard_value_preserving_metadata(col("mask"), &mut expr, &eval_df_schema)?;
+            let phys = ctx.state().create_physical_expr(expr, &eval_df_schema)?;
+            let expected_dt = eval_df_schema
+                .field_with_unqualified_name(col_name)?
+                .data_type();
+            assert_eq!(phys.data_type(eval_df_schema.as_arrow())?, *expected_dt);
+            let evaluated = phys.evaluate(&eval_batch)?.into_array(3)?;
+            assert_eq!(evaluated.data_type(), expected_dt);
+            assert_eq!(evaluated.logical_null_count(), 0);
+        }
+
+        // Outer REE wrapping nested REE / Struct / non-empty FixedSizeList
+        // reaching a non-nullable REE must canonicalize every reachable REE
+        // before CASE/nullif.
+        let struct_values = StructArray::try_new(
+            struct_fields,
+            vec![make_ree(vec![1, 2], &vals, &custom_ree)?],
+            None,
+        )?;
+        let fsl_values = FixedSizeListArray::try_new(
+            fsl_item_field,
+            2,
+            make_ree(vec![2, 4], &vals, &custom_ree)?,
+            None,
+        )?;
+        let inner_nullable_ree = make_ree(vec![1, 2], &vals, &custom_nullable_ree)?;
+        let mixed_struct_values = StructArray::try_new(
+            mixed_struct_fields,
+            vec![
+                make_ree(vec![1, 2], &vals, &custom_ree)?,
+                Arc::clone(&inner_nullable_ree),
+            ],
+            None,
+        )?;
+        let nested_cases: [(&str, &str, &str, &[&str]); 2] = [
+            (
+                "c1",
+                "ONE ROW PER MATCH",
+                "",
+                &["+----+", "| c1 |", "+----+", "| 1  |", "+----+"],
+            ),
+            (
+                "seq, c1",
+                "ALL ROWS PER MATCH WITH UNMATCHED ROWS",
+                " ORDER BY seq",
+                &[
+                    "+-----+----+",
+                    "| seq | c1 |",
+                    "+-----+----+",
+                    "| 1   | 1  |",
+                    "| 2   | 1  |",
+                    "| 3   |    |",
+                    "+-----+----+",
+                ],
+            ),
+        ];
+        for (table, values, dt, nullable, expected_dt) in [
+            (
+                "ree_struct",
+                Arc::new(struct_values) as ArrayRef,
+                ree_struct_type,
+                true,
+                &widened_ree_struct_type,
+            ),
+            (
+                "ree_fsl",
+                Arc::new(fsl_values) as ArrayRef,
+                ree_fsl_type,
+                true,
+                &widened_ree_fsl_type,
+            ),
+            (
+                "ree_nested_ree",
+                inner_nullable_ree,
+                ree_nested_ree_type,
+                false,
+                &widened_ree_nested_ree_type,
+            ),
+            (
+                "ree_mixed_struct",
+                Arc::new(mixed_struct_values) as ArrayRef,
+                ree_mixed_struct_type,
+                true,
+                &widened_ree_mixed_struct_type,
+            ),
+        ] {
+            let array = make_ree(vec![1, 3], values.as_ref(), &dt)?;
+            register(table, "x", dt, nullable, array)?;
+            for (select, mode, order, expected) in nested_cases {
+                let out = ctx
+                    .sql(&format!(
+                        "SELECT {select} FROM {table} MATCH_RECOGNIZE (ORDER BY seq \
+                         MEASURES COUNT(CASE WHEN TRUE THEN A.x ELSE A.x END) AS c1 \
+                         {mode} PATTERN (A B) DEFINE A AS seq = 1, B AS seq = 2){order}"
+                    ))
+                    .await?
+                    .collect()
+                    .await?;
+                assert_batches_eq!(expected, &out);
+            }
+            let first_out = ctx
+                .sql(&format!(
+                    "SELECT seq, f FROM {table} MATCH_RECOGNIZE (ORDER BY seq \
+                     MEASURES FIRST(CASE WHEN TRUE THEN A.x ELSE A.x END) AS f \
+                     ALL ROWS PER MATCH WITH UNMATCHED ROWS \
+                     PATTERN (A B) DEFINE A AS seq = 1, B AS seq = 2)"
+                ))
+                .await?
+                .collect()
+                .await?;
+            assert_eq!(first_out[0].schema().field(1).data_type(), expected_dt);
+            assert_eq!(
+                first_out.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                3
+            );
+            assert_eq!(
+                first_out
+                    .iter()
+                    .map(|batch| batch.column(1).logical_null_count())
+                    .sum::<usize>(),
+                1
+            );
+        }
         Ok(())
     }
 }

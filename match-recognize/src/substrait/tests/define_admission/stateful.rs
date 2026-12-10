@@ -13,14 +13,14 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Round trips and wire-marker checks for candidate-dependent DEFINEs.
+//! Round trips and admission checks for candidate-dependent DEFINEs.
 
 use super::*;
 
 #[tokio::test]
-async fn candidate_define_exports_marker_and_roundtrips() -> Result<()> {
+async fn candidate_define_imports_and_roundtrips() -> Result<()> {
     let ctx = context_with_input().await?;
-    let payload = candidate_payload_with_marker();
+    let payload = candidate_payload();
     let source = from_substrait_plan_with_match_recognize(
         &ctx.state(),
         &plan_for_payload(payload),
@@ -41,7 +41,8 @@ async fn candidate_define_exports_marker_and_roundtrips() -> Result<()> {
 }
 
 #[tokio::test]
-async fn optimized_candidate_program_retains_source_define_marker() -> Result<()> {
+async fn optimized_candidate_program_retains_match_aware_define_requirement() -> Result<()>
+{
     let ctx = context_with_input().await?;
     let source = ctx
         .sql(

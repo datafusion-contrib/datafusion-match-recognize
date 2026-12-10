@@ -23,10 +23,10 @@ pub(crate) use datafusion::datasource::MemTable;
 pub(crate) use datafusion::datasource::memory::MemorySourceConfig;
 pub(crate) use datafusion::datasource::source::DataSourceExec;
 pub(crate) use datafusion::execution::SessionStateBuilder;
-use datafusion::physical_plan::ExecutionPlan;
 pub(crate) use datafusion::physical_plan::operator_statistics::{
     ClosureStatisticsProvider, ExtendedStatistics, StatisticsRegistry, StatisticsResult,
 };
+use datafusion::physical_plan::{ExecutionPlan, displayable};
 pub(crate) use datafusion::prelude::{SessionConfig, SessionContext, col};
 pub(crate) use datafusion_match_recognize::{
     MatchRecognizeConfig, new_match_recognize_context,
@@ -579,6 +579,75 @@ pub(crate) async fn collect_halo_rows_with_plan(
         }
     }
     Ok((rows, plan))
+}
+
+pub(crate) fn expected_fixed_len_halo_rows(
+    rows: usize,
+    match_rows: usize,
+) -> Vec<(i64, i64, i64)> {
+    (0..rows.saturating_sub(match_rows - 1))
+        .map(|start| {
+            (
+                (start + 1) as i64,
+                start as i64,
+                (start + match_rows - 1) as i64,
+            )
+        })
+        .collect()
+}
+
+pub(crate) async fn assert_unpartitioned_halo_gate(
+    query: &str,
+    rows: usize,
+    configured_core: usize,
+    row_count: Precision<usize>,
+    expected_halo_core: Option<usize>,
+    expected: &[(i64, i64, i64)],
+    label: &str,
+) -> TestResult<()> {
+    for workers in [1, 4] {
+        let label = format!("{label}, workers={workers}");
+        let automatic = setup_unpartitioned_halo_context(
+            rows,
+            workers,
+            configured_core,
+            row_count,
+            false,
+        )
+        .await?;
+        let (actual, plan) = collect_halo_rows_with_plan(&automatic, query).await?;
+        let plan = displayable(plan.as_ref()).indent(true).to_string();
+        if workers > 1
+            && let Some(core_rows) = expected_halo_core
+        {
+            assert_eq!(plan.matches("HaloChunkExec:").count(), 1, "{label}\n{plan}");
+            let chunk = plan
+                .lines()
+                .find(|line| line.contains("HaloChunkExec:"))
+                .expect("checked for one HaloChunkExec");
+            assert!(
+                chunk.contains(&format!("HaloChunkExec: core_rows={core_rows}, ")),
+                "{label}\n{plan}"
+            );
+        } else {
+            assert_no_halo(&plan, &label);
+        }
+        assert_eq!(actual, expected, "automatic {label}");
+        let ordinary = setup_unpartitioned_halo_context(
+            rows,
+            workers,
+            configured_core,
+            row_count,
+            true,
+        )
+        .await?;
+        assert_eq!(
+            collect_halo_rows(&ordinary, query).await?,
+            expected,
+            "ordinary {label}"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) async fn setup_keyed_halo_context(

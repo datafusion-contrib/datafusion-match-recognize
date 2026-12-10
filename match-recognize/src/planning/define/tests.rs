@@ -514,17 +514,13 @@ fn low_level_static_tag_cannot_smuggle_candidate_state_or_missing_bindings() -> 
     for expression in [
         col("__mr_match_number").gt(lit(0_i64)),
         col("__mr_managed_agg_0").gt(lit(0_i64)),
-        crate::functions::udf::match_number()
-            .call(vec![])
-            .gt(lit(0_u64)),
-        crate::functions::udf::match_sequence_number()
-            .call(vec![])
-            .gt(lit(0_u64)),
-        crate::functions::udf::classifier()
-            .call(vec![])
-            .eq(lit("A")),
-        crate::functions::udf::excluded().call(vec![]),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        crate::functions::udf::functions()
+            .into_iter()
+            .map(|udf| udf.call(vec![]).is_not_null()),
+    ) {
         let error = MatchRecognize::try_new(child.clone(), static_program(expression))
             .unwrap_err()
             .to_string();
@@ -651,13 +647,7 @@ fn raw_metadata_placeholders_require_structured_source_but_same_named_udfs_are_s
             (name == "resolved_scalar").then(|| Arc::clone(&self.function))
         }
     }
-    use crate::functions::udf;
-    for (name, placeholder) in [
-        ("match_number", udf::match_number()),
-        ("match_sequence_number", udf::match_sequence_number()),
-        ("classifier", udf::classifier()),
-        ("excluded", udf::excluded()),
-    ] {
+    for placeholder in crate::functions::udf::functions() {
         let expression = placeholder.call(vec![]).is_not_null();
         let error = requirements(BoundMatchExpr::InputExpr(expression))
             .unwrap_err()
@@ -670,7 +660,7 @@ fn raw_metadata_placeholders_require_structured_source_but_same_named_udfs_are_s
         let error = analyze_match_recognize_requirements(
             &mut ScalarContext {
                 options: Default::default(),
-                function: placeholder,
+                function: Arc::clone(&placeholder),
             },
             &input()?,
             &spec(named.clone()),
@@ -680,7 +670,7 @@ fn raw_metadata_placeholders_require_structured_source_but_same_named_udfs_are_s
         .to_string();
         assert!(error.contains("use BoundMatchExpr::Metadata"), "{error}");
         let custom = create_udf(
-            name,
+            placeholder.name(),
             vec![],
             DataType::Boolean,
             Volatility::Volatile,

@@ -319,675 +319,583 @@ fn binary_canonicalization_reports_isolated_unknown_symbols() {
     }
 }
 
-#[test]
-fn long_binary_chains_map_in_source_order_without_deep_recursion() -> Result<()> {
+fn on_small_stack<R: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> R {
     std::thread::Builder::new()
-        .name("adapter binary mapping".into())
+        .name(name.into())
         .stack_size(512 * 1024)
-        .spawn(|| -> Result<()> {
-            type AdapterExpr = MatchExpr<String, String, String, String>;
-            const TERMS: usize = 2_000;
-            let mut expr = AdapterExpr::InputExpr("t0".into());
-            for index in 1..TERMS {
-                expr = AdapterExpr::Binary {
-                    left: Box::new(expr),
-                    op: Operator::And,
-                    right: Box::new(AdapterExpr::InputExpr(format!("t{index}"))),
-                };
-            }
-            let mut seen = Vec::new();
-            let mapped: AdapterExpr = expr.try_map_adapter_parts(
-                &mut |value| {
-                    seen.push(value.clone());
-                    Ok(value)
-                },
-                &mut Ok,
-                &mut Ok,
-                &mut Ok,
-            )?;
-            assert_eq!(
-                seen,
-                (0..TERMS)
-                    .map(|index| format!("t{index}"))
-                    .collect::<Vec<_>>()
-            );
-
-            // Tear down the result iteratively as well: recursive destruction
-            // would test a different stack limit from adapter mapping.
-            let mut remaining = mapped;
-            for index in (1..TERMS).rev() {
-                let AdapterExpr::Binary { left, op, right } = remaining else {
-                    panic!("expected binary operator at {index}");
-                };
-                assert_eq!(op, Operator::And);
-                let AdapterExpr::InputExpr(value) = *right else {
-                    panic!("expected right operand at {index}");
-                };
-                assert_eq!(value, format!("t{index}"));
-                remaining = *left;
-            }
-            assert_eq!(remaining, AdapterExpr::InputExpr("t0".into()));
-            Ok(())
-        })
-        .expect("small-stack mapping thread")
+        .spawn(f)
+        .expect("small-stack test thread")
         .join()
-        .expect("small-stack mapping should complete")
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+type AdapterExpr = MatchExpr<usize, (), (), ()>;
+
+fn adapter_binary(left: AdapterExpr, op: Operator, right: AdapterExpr) -> AdapterExpr {
+    AdapterExpr::Binary {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+    }
+}
+
+fn adapter_chain(
+    start: usize,
+    terms: usize,
+    op: Operator,
+    right_deep: bool,
+) -> AdapterExpr {
+    let leaf = AdapterExpr::InputExpr;
+    if right_deep {
+        (start..start + terms - 1)
+            .rev()
+            .fold(leaf(start + terms - 1), |r, i| {
+                adapter_binary(leaf(i), op, r)
+            })
+    } else {
+        (start + 1..start + terms)
+            .fold(leaf(start), |l, i| adapter_binary(l, op, leaf(i)))
+    }
+}
+
+fn assert_adapter_chain(
+    expr: AdapterExpr,
+    start: usize,
+    terms: usize,
+    expected_op: Operator,
+    right_deep: bool,
+) {
+    // Tear down iteratively so recursive Drop cannot mask stack limits.
+    let step = |expr: AdapterExpr, index: usize| {
+        let AdapterExpr::Binary { left, op, right } = expr else {
+            panic!("expected binary at operand {index}");
+        };
+        assert_eq!(op, expected_op);
+        let (leaf, next) = if right_deep {
+            (*left, *right)
+        } else {
+            (*right, *left)
+        };
+        assert_eq!(leaf, AdapterExpr::InputExpr(index));
+        next
+    };
+    let (final_expr, final_index) = if right_deep {
+        (
+            (start..start + terms - 1).fold(expr, step),
+            start + terms - 1,
+        )
+    } else {
+        ((start + 1..start + terms).rev().fold(expr, step), start)
+    };
+    assert_eq!(final_expr, AdapterExpr::InputExpr(final_index));
+}
+
+fn map_adapter(
+    expr: AdapterExpr,
+    fail_at: Option<usize>,
+) -> (Vec<usize>, Result<AdapterExpr>) {
+    let mut seen = Vec::new();
+    let mapped = expr.try_map_adapter_parts(
+        &mut |value| {
+            seen.push(value);
+            if fail_at == Some(value) {
+                return datafusion::common::plan_err!("stop at operand {value}");
+            }
+            Ok(value)
+        },
+        &mut Ok,
+        &mut Ok,
+        &mut Ok,
+    );
+    (seen, mapped)
+}
+
+fn assert_adapter_map_stops_at(expr: AdapterExpr, failure: usize) {
+    let (seen, mapped) = map_adapter(expr, Some(failure));
+    assert_eq!(seen, (0..=failure).collect::<Vec<_>>());
+    assert_eq!(
+        mapped.unwrap_err().to_string(),
+        format!("Error during planning: stop at operand {failure}")
+    );
+}
+
+fn price_col() -> BoundMatchExpr {
+    BoundMatchExpr::InputColumn(Column::from_name("price"))
+}
+
+fn bound_binary_chain(
+    terms: usize,
+    right_deep: bool,
+    first: BoundMatchExpr,
+    last: BoundMatchExpr,
+) -> BoundMatchExpr {
+    assert!(terms >= 2);
+    if right_deep {
+        let tail = (1..terms - 1).fold(last, |right, _| {
+            bound_binary(price_col(), Operator::Plus, right)
+        });
+        bound_binary(first, Operator::Plus, tail)
+    } else {
+        let head = (1..terms - 1).fold(first, |left, _| {
+            bound_binary(left, Operator::Plus, price_col())
+        });
+        bound_binary(head, Operator::Plus, last)
+    }
 }
 
 #[test]
-fn right_deep_adapter_mapping_preserves_order_and_tears_down_on_error() {
-    std::thread::Builder::new()
-        .stack_size(512 * 1024)
-        .spawn(|| {
-            type AdapterExpr = MatchExpr<usize, (), (), ()>;
-            const TERMS: usize = 2_000;
-            let chain = |start| {
-                (start..start + TERMS - 1).rev().fold(
-                    AdapterExpr::InputExpr(start + TERMS - 1),
-                    |right, index| AdapterExpr::Binary {
-                        left: Box::new(AdapterExpr::InputExpr(index)),
-                        op: Operator::Minus,
-                        right: Box::new(right),
-                    },
+fn binary_adapter_mapping_preserves_order_and_tears_down_deep_chains() -> Result<()> {
+    on_small_stack("adapter binary mapping", || {
+        const TERMS: usize = 2_000;
+        for (right_deep, op) in [(false, Operator::And), (true, Operator::Minus)] {
+            // At TERMS, the mapped left chain and unvisited right tail are both deep.
+            let pair = || {
+                adapter_binary(
+                    adapter_chain(0, TERMS, op, right_deep),
+                    Operator::Plus,
+                    adapter_chain(TERMS, TERMS, op, right_deep),
                 )
             };
-            for fail in [false, true] {
-                // At TERMS, the mapped left chain and unvisited right tail are both deep.
-                let expr = AdapterExpr::Binary {
-                    left: Box::new(chain(0)),
-                    op: Operator::Plus,
-                    right: Box::new(chain(TERMS)),
-                };
-                let mut next = 0;
-                let mapped: Result<AdapterExpr> = expr.try_map_adapter_parts(
-                    &mut |value| {
-                        assert_eq!(value, next);
-                        next += 1;
-                        if fail && value == TERMS {
-                            return datafusion::common::plan_err!(
-                                "stop at operand {value}"
-                            );
-                        }
-                        Ok(value)
-                    },
-                    &mut Ok,
-                    &mut Ok,
-                    &mut Ok,
-                );
-                if fail {
-                    assert_eq!(next, TERMS + 1);
-                    assert_eq!(
-                        mapped.unwrap_err().to_string(),
-                        format!("Error during planning: stop at operand {TERMS}")
-                    );
-                } else {
-                    assert_eq!(next, 2 * TERMS);
-                    let AdapterExpr::Binary { left, op, right } = mapped.unwrap() else {
-                        panic!("expected two mapped chains");
-                    };
-                    assert_eq!(op, Operator::Plus);
-                    for (mut chain, start) in [(left, 0), (right, TERMS)] {
-                        for index in start..start + TERMS - 1 {
-                            let AdapterExpr::Binary { left, op, right } = *chain else {
-                                panic!("expected binary at operand {index}");
-                            };
-                            assert_eq!(op, Operator::Minus);
-                            assert_eq!(*left, AdapterExpr::InputExpr(index));
-                            chain = right;
-                        }
-                        assert_eq!(*chain, AdapterExpr::InputExpr(start + TERMS - 1));
-                    }
-                }
-            }
-        })
-        .expect("small-stack mapping thread")
-        .join()
-        .expect("right-deep mapping should complete");
+            let (seen, mapped) = map_adapter(pair(), None);
+            assert_eq!(seen, (0..2 * TERMS).collect::<Vec<_>>());
+            let AdapterExpr::Binary {
+                left,
+                op: root_op,
+                right,
+            } = mapped?
+            else {
+                panic!("expected two mapped chains");
+            };
+            assert_eq!(root_op, Operator::Plus);
+            assert_adapter_chain(*left, 0, TERMS, op, right_deep);
+            assert_adapter_chain(*right, TERMS, TERMS, op, right_deep);
+
+            assert_adapter_map_stops_at(pair(), TERMS);
+        }
+        Ok(())
+    })
 }
 
 #[test]
 fn binary_adapter_mapping_stops_at_the_first_operand_error() {
-    std::thread::Builder::new()
-        .name("adapter binary mapping error".into())
-        .stack_size(512 * 1024)
-        .spawn(|| {
-            type AdapterExpr = MatchExpr<usize, (), (), ()>;
-            const TERMS: usize = 2_000;
-            let chain = |start: usize| {
-                (start + 1..start + TERMS).fold(
-                    AdapterExpr::InputExpr(start),
-                    |left, index| AdapterExpr::Binary {
-                        left: Box::new(left),
-                        op: Operator::Minus,
-                        right: Box::new(AdapterExpr::InputExpr(index)),
-                    },
-                )
-            };
-            for failure in [0, TERMS / 2, TERMS - 1] {
-                // The right chain is still pending when mapping fails within the left.
-                let expr = AdapterExpr::Binary {
-                    left: Box::new(chain(0)),
-                    op: Operator::Minus,
-                    right: Box::new(AdapterExpr::Alias {
-                        expr: Box::new(chain(TERMS)),
+    on_small_stack("adapter binary mapping error", || {
+        const TERMS: usize = 2_000;
+        let left_chain = |start| adapter_chain(start, TERMS, Operator::Minus, false);
+        for failure in [0, TERMS / 2, TERMS - 1] {
+            // The right chain is still pending when mapping fails within the left.
+            assert_adapter_map_stops_at(
+                adapter_binary(
+                    left_chain(0),
+                    Operator::Minus,
+                    AdapterExpr::Alias {
+                        expr: Box::new(left_chain(TERMS)),
                         name: "pending".into(),
-                    }),
-                };
-                let mut seen = Vec::new();
-                let mapped: Result<AdapterExpr> = expr.try_map_adapter_parts(
-                    &mut |value| {
-                        seen.push(value);
-                        if value == failure {
-                            return datafusion::common::plan_err!(
-                                "stop at operand {value}"
-                            );
-                        }
-                        Ok(value)
                     },
-                    &mut Ok,
-                    &mut Ok,
-                    &mut Ok,
-                );
-                assert_eq!(seen, (0..=failure).collect::<Vec<_>>());
-                assert_eq!(
-                    mapped.unwrap_err().to_string(),
-                    format!("Error during planning: stop at operand {failure}")
-                );
-            }
-            for fail_first in [true, false] {
-                let (args, failure) = if fail_first {
-                    (vec![AdapterExpr::InputExpr(0), chain(1)], 0)
-                } else {
-                    (vec![chain(0), AdapterExpr::InputExpr(TERMS)], TERMS)
-                };
-                let expr = AdapterExpr::ScalarFunction {
+                ),
+                failure,
+            );
+        }
+        for (args, failure) in [
+            (vec![AdapterExpr::InputExpr(0), left_chain(1)], 0),
+            (vec![left_chain(0), AdapterExpr::InputExpr(TERMS)], TERMS),
+        ] {
+            assert_adapter_map_stops_at(
+                AdapterExpr::ScalarFunction {
                     name: "f".into(),
                     args,
-                };
-                let mut seen = Vec::new();
-                let mapped: Result<AdapterExpr> = expr.try_map_adapter_parts(
-                    &mut |value| {
-                        seen.push(value);
-                        if value == failure {
-                            return datafusion::common::plan_err!(
-                                "stop at operand {value}"
-                            );
-                        }
-                        Ok(value)
-                    },
-                    &mut Ok,
-                    &mut Ok,
-                    &mut Ok,
-                );
-                assert_eq!(seen, (0..=failure).collect::<Vec<_>>());
-                assert_eq!(
-                    mapped.unwrap_err().to_string(),
-                    format!("Error during planning: stop at operand {failure}")
-                );
-            }
-            // The mapped child must stay guarded until the cast mapper succeeds.
-            let expr = AdapterExpr::Cast {
-                expr: Box::new(chain(0)),
-                data_type: (),
-            };
-            let mapped: Result<AdapterExpr> =
-                expr.try_map_adapter_parts(&mut Ok, &mut Ok, &mut Ok, &mut |_| {
-                    datafusion::common::plan_err!("invalid cast target")
-                });
-            assert!(
-                mapped
-                    .unwrap_err()
-                    .to_string()
-                    .contains("invalid cast target")
+                },
+                failure,
             );
-        })
-        .expect("small-stack mapping thread")
-        .join()
-        .expect("small-stack mapping should return the operand error");
+        }
+        // The mapped child must stay guarded until the cast mapper succeeds.
+        let expr = AdapterExpr::Cast {
+            expr: Box::new(left_chain(0)),
+            data_type: (),
+        };
+        let mapped: Result<AdapterExpr> =
+            expr.try_map_adapter_parts(&mut Ok, &mut Ok, &mut Ok, &mut |_| {
+                datafusion::common::plan_err!("invalid cast target")
+            });
+        assert!(
+            mapped
+                .unwrap_err()
+                .to_string()
+                .contains("invalid cast target")
+        );
+    });
 }
 
 #[test]
 fn try_fold_binary_tears_down_deep_trees_on_leaf_error() {
-    std::thread::Builder::new()
-        .name("binary fold error teardown".into())
-        .stack_size(512 * 1024)
-        .spawn(|| {
-            use datafusion::logical_expr::expr::BinaryExpr;
+    on_small_stack("binary fold error teardown", || {
+        use datafusion::logical_expr::expr::BinaryExpr;
 
-            const TERMS: usize = 2_000;
-            let schema = qualified_schema("t", &["price"]);
-            let price = || BoundMatchExpr::InputColumn(Column::from_name("price"));
-            let missing = || {
-                BoundMatchExpr::PatternField(MatchPatternFieldRef {
-                    symbol: "missing".into(),
-                    column: Column::from_name("price"),
-                })
-            };
-            let left_chain = |first: BoundMatchExpr| {
-                (1..TERMS)
-                    .fold(first, |left, _| bound_binary(left, Operator::Plus, price()))
-            };
-            let right_chain = |first: BoundMatchExpr| {
-                let tail = (1..TERMS - 1).fold(price(), |right, _| {
-                    bound_binary(price(), Operator::Plus, right)
-                });
-                bound_binary(first, Operator::Plus, tail)
-            };
+        const TERMS: usize = 2_000;
+        let schema = qualified_schema("t", &["price"]);
+        let missing = || {
+            BoundMatchExpr::PatternField(MatchPatternFieldRef {
+                symbol: "missing".into(),
+                column: Column::from_name("price"),
+            })
+        };
+        let left_chain = |first| bound_binary_chain(TERMS, false, first, price_col());
+        let right_chain = |first| bound_binary_chain(TERMS, true, first, price_col());
+        let assert_err = |expr, expected: &str| {
+            let error = canonicalize_default(&schema, base_spec(expr)).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        };
 
-            // Both left-deep and right-deep trees exercise tearing down a deep
-            // already-built left value and a deep unvisited right subtree.
+        // Both left-deep and right-deep trees exercise tearing down a deep
+        // already-built left value and a deep unvisited right subtree.
+        for expr in [
+            bound_binary(
+                missing(),
+                Operator::Plus,
+                BoundMatchExpr::Alias {
+                    expr: Box::new(left_chain(price_col())),
+                    name: "pending".into(),
+                },
+            ),
+            bound_binary(
+                left_chain(price_col()),
+                Operator::Plus,
+                left_chain(missing()),
+            ),
+            bound_binary(
+                right_chain(price_col()),
+                Operator::Plus,
+                right_chain(missing()),
+            ),
+        ] {
+            assert_err(expr, "pattern field symbol 'missing'");
+        }
+
+        // Fail before, between, and after deep siblings so both completed
+        // and unvisited children must be disposed without recursive Drop.
+        for failed_child in 0..3 {
+            let children = || {
+                (0..3)
+                    .map(|index| {
+                        if index == failed_child {
+                            missing()
+                        } else {
+                            left_chain(price_col())
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut in_children = children().into_iter();
+            let mut case_children = children().into_iter();
+            let mut aggregate_children = children().into_iter();
+            let mut nav_children = children().into_iter();
+            let mut next_children = children().into_iter();
+            let mut between_children = children().into_iter();
+            let mut like_children = children().into_iter();
             for expr in [
-                bound_binary(
-                    missing(),
-                    Operator::Plus,
-                    BoundMatchExpr::Alias {
-                        expr: Box::new(left_chain(price())),
-                        name: "pending".into(),
-                    },
-                ),
-                bound_binary(left_chain(price()), Operator::Plus, left_chain(missing())),
-                bound_binary(
-                    right_chain(price()),
-                    Operator::Plus,
-                    right_chain(missing()),
-                ),
+                BoundMatchExpr::Aggregate(MatchAggregateCall {
+                    name: "sum".into(),
+                    args: vec![aggregate_children.next().unwrap()],
+                    distinct: false,
+                    filter: aggregate_children.next().map(Box::new),
+                    order_by: vec![MatchExprSort {
+                        expr: Box::new(aggregate_children.next().unwrap()),
+                        asc: false,
+                        nulls_first: true,
+                    }],
+                    null_treatment: None,
+                    wildcard_symbol: None,
+                }),
+                BoundMatchExpr::Navigation(MatchNavigation::Prev {
+                    expr: Box::new(nav_children.next().unwrap()),
+                    offset: nav_children.next().map(Box::new),
+                    default: nav_children.next().map(Box::new),
+                }),
+                BoundMatchExpr::Navigation(MatchNavigation::Next {
+                    expr: Box::new(next_children.next().unwrap()),
+                    offset: next_children.next().map(Box::new),
+                    default: next_children.next().map(Box::new),
+                }),
+                BoundMatchExpr::Between {
+                    expr: Box::new(between_children.next().unwrap()),
+                    negated: false,
+                    low: Box::new(between_children.next().unwrap()),
+                    high: Box::new(between_children.next().unwrap()),
+                },
+                BoundMatchExpr::Like {
+                    expr: Box::new(like_children.next().unwrap()),
+                    pattern: Box::new(bound_binary(
+                        like_children.next().unwrap(),
+                        Operator::Plus,
+                        like_children.next().unwrap(),
+                    )),
+                    negated: false,
+                    escape_char: None,
+                    case_insensitive: false,
+                    similar: false,
+                },
+                BoundMatchExpr::ScalarFunction {
+                    name: "coalesce".into(),
+                    args: children(),
+                },
+                BoundMatchExpr::Case {
+                    expr: None,
+                    when_then: vec![(
+                        case_children.next().unwrap(),
+                        case_children.next().unwrap(),
+                    )],
+                    else_expr: case_children.next().map(Box::new),
+                },
+                BoundMatchExpr::InList {
+                    expr: Box::new(in_children.next().unwrap()),
+                    list: in_children.collect(),
+                    negated: false,
+                },
             ] {
-                let error = canonicalize_default(&schema, base_spec(expr))
-                    .expect_err("unknown pattern symbol should fail");
-                assert!(
-                    error.to_string().contains("pattern field symbol 'missing'"),
-                    "{error}"
-                );
+                assert_err(expr, "pattern field symbol 'missing'");
+            }
+        }
+
+        // Aggregate name/wildcard errors happen before visiting any child.
+        // Every argument, filter, and ordering expression is still pending.
+        for (name, wildcard_symbol, expected) in [
+            ("__mr_bad", None, "reserved internal prefix"),
+            ("first", None, "structured source expression"),
+            (
+                "count",
+                Some("missing".to_string()),
+                "aggregate wildcard symbol 'missing'",
+            ),
+        ] {
+            let expr = BoundMatchExpr::Aggregate(MatchAggregateCall {
+                name: name.into(),
+                args: vec![left_chain(price_col())],
+                distinct: false,
+                filter: Some(Box::new(right_chain(price_col()))),
+                order_by: vec![MatchExprSort {
+                    expr: Box::new(left_chain(price_col())),
+                    asc: true,
+                    nulls_first: false,
+                }],
+                null_treatment: None,
+                wildcard_symbol,
+            });
+            assert_err(expr, expected);
+        }
+        assert_err(
+            BoundMatchExpr::Alias {
+                expr: Box::new(left_chain(price_col())),
+                name: "__mr_bad".into(),
+            },
+            "reserved internal prefix",
+        );
+
+        // Also verify folding into DataFusion Expr::BinaryExpr iteratively
+        // tears down both pending MatchExprs and built Exprs on leaf error.
+        let mut visited = 0usize;
+        let expr = bound_binary(
+            right_chain(price_col()),
+            Operator::Plus,
+            right_chain(missing()),
+        );
+        let error = expr
+            .try_fold_binary(
+                |leaf| {
+                    visited += 1;
+                    match leaf {
+                        BoundMatchExpr::InputColumn(column) => Ok(Expr::Column(column)),
+                        other => datafusion::common::plan_err!(
+                            "stop at leaf {visited}: {other}"
+                        ),
+                    }
+                },
+                |left, op, right| {
+                    Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
+                },
+                |expr| {
+                    if let Expr::BinaryExpr(BinaryExpr { left, right, .. }) = expr {
+                        let mut pending = vec![left, right];
+                        while let Some(expr) = pending.pop() {
+                            if let Expr::BinaryExpr(BinaryExpr { left, right, .. }) =
+                                *expr
+                            {
+                                pending.push(left);
+                                pending.push(right);
+                            }
+                        }
+                    }
+                },
+            )
+            .expect_err("leaf error should stop binary fold");
+        assert_eq!(visited, TERMS + 1);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("stop at leaf {}", TERMS + 1)),
+            "{error}"
+        );
+    });
+}
+
+#[test]
+fn deep_binary_validation_and_metadata_collection_are_iterative() {
+    on_small_stack("deep binary validate and capabilities", || {
+        const TERMS: usize = 4_000;
+        let schema = qualified_schema("t", &["price"]);
+        let compound_nav = || {
+            BoundMatchExpr::Navigation(MatchNavigation::First {
+                expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::Last {
+                    expr: Box::new(price_col()),
+                    offset: None,
+                })),
+                offset: None,
+            })
+        };
+        let bad_wildcard = || {
+            BoundMatchExpr::Aggregate(MatchAggregateCall {
+                name: "sum".into(),
+                args: vec![],
+                distinct: false,
+                filter: None,
+                order_by: vec![],
+                null_treatment: None,
+                wildcard_symbol: Some("A".into()),
+            })
+        };
+
+        for right_deep in [false, true] {
+            let chain = |first, last| bound_binary_chain(TERMS, right_deep, first, last);
+            let canonical =
+                canonicalize_default(&schema, base_spec(chain(price_col(), price_col())))
+                    .expect("valid deep source should canonicalize");
+            assert_eq!(canonical.as_spec().measures.len(), 1);
+            drop(canonical);
+
+            let mut spec = base_spec(chain(
+                BoundMatchExpr::Metadata(MatchMetadataFunction::MatchSequenceNumber),
+                BoundMatchExpr::Metadata(MatchMetadataFunction::Excluded),
+            ));
+            let required = MatchRecognizePlanningCapabilities::required_for_spec(&spec)
+                .expect("deep binary capability scan should succeed");
+            assert!(required.match_sequence_number());
+            assert!(required.excluded());
+            let err = MatchRecognizePlanningCapabilities::restricted(false, true)
+                .validate_for_spec(&spec)
+                .expect_err("restricted capabilities should reject deep metadata");
+            assert!(err.to_string().contains("MATCH_SEQUENCE_NUMBER"), "{err}");
+            validate::validate_clause_source_expr(
+                validate::SourceClause::Measures,
+                &spec.measures[0].expression,
+            )
+            .expect("valid deep binary expression should pass validation");
+            spec.measures.pop().unwrap().expression.drop_binary_tree();
+
+            // Left-to-right error order must hold regardless of chain shape.
+            for (first, last, expected) in [
+                (
+                    compound_nav(),
+                    bad_wildcard(),
+                    "only PREV/NEXT may directly wrap FIRST/LAST",
+                ),
+                (bad_wildcard(), compound_nav(), "only supported for COUNT"),
+            ] {
+                let expr = chain(first, last);
+                let err = validate::validate_clause_source_expr(
+                    validate::SourceClause::Measures,
+                    &expr,
+                )
+                .expect_err("invalid deep binary expression should fail");
+                assert!(err.to_string().contains(expected), "{err}");
+                expr.drop_binary_tree();
             }
 
-            // Fail before, between, and after deep siblings so both completed
-            // and unvisited children must be disposed without recursive Drop.
-            for failed_child in 0..3 {
-                let children = || {
-                    (0..3)
-                        .map(|index| {
-                            if index == failed_child {
-                                missing()
-                            } else {
-                                left_chain(price())
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                };
-                let mut in_children = children().into_iter();
-                let mut case_children = children().into_iter();
-                let mut aggregate_children = children().into_iter();
-                let mut nav_children = children().into_iter();
-                let mut next_children = children().into_iter();
-                let mut between_children = children().into_iter();
-                let mut like_children = children().into_iter();
-                for expr in [
-                    BoundMatchExpr::Aggregate(MatchAggregateCall {
-                        name: "sum".into(),
-                        args: vec![aggregate_children.next().unwrap()],
-                        distinct: false,
-                        filter: aggregate_children.next().map(Box::new),
-                        order_by: vec![MatchExprSort {
-                            expr: Box::new(aggregate_children.next().unwrap()),
-                            asc: false,
-                            nulls_first: true,
-                        }],
-                        null_treatment: None,
-                        wildcard_symbol: None,
-                    }),
-                    BoundMatchExpr::Navigation(MatchNavigation::Prev {
-                        expr: Box::new(nav_children.next().unwrap()),
-                        offset: nav_children.next().map(Box::new),
-                        default: nav_children.next().map(Box::new),
-                    }),
-                    BoundMatchExpr::Navigation(MatchNavigation::Next {
-                        expr: Box::new(next_children.next().unwrap()),
-                        offset: next_children.next().map(Box::new),
-                        default: next_children.next().map(Box::new),
-                    }),
-                    BoundMatchExpr::Between {
-                        expr: Box::new(between_children.next().unwrap()),
-                        negated: false,
-                        low: Box::new(between_children.next().unwrap()),
-                        high: Box::new(between_children.next().unwrap()),
+            // Early consuming canonicalization failures must also drop deep trees iteratively.
+            let err = canonicalize_bound_match_spec(
+                &schema,
+                base_spec(chain(
+                    BoundMatchExpr::Metadata(MatchMetadataFunction::MatchSequenceNumber),
+                    BoundMatchExpr::Metadata(MatchMetadataFunction::Excluded),
+                )),
+                MatchRecognizePlanningCapabilities::restricted(false, true),
+            )
+            .expect_err(
+                "consuming restricted canonicalization should reject deep metadata",
+            );
+            assert!(err.to_string().contains("MATCH_SEQUENCE_NUMBER"), "{err}");
+
+            let mut dup_spec = base_spec(chain(price_col(), price_col()));
+            dup_spec.symbols.push("a".into());
+            let err = canonicalize_default(&schema, dup_spec).expect_err(
+                "consuming canonicalization should reject duplicate symbols safely",
+            );
+            assert!(
+                err.to_string().to_lowercase().contains("duplicate"),
+                "{err}"
+            );
+
+            // End-to-end clause validation must safely dispose a binary chain
+            // even when its root is a nonbinary structured expression.
+            for wrapper in 0..10 {
+                let expr = chain(price_col(), compound_nav());
+                let expr = match wrapper {
+                    0 => expr,
+                    1 => BoundMatchExpr::Alias {
+                        expr: Box::new(expr),
+                        name: "wrapped".into(),
                     },
-                    BoundMatchExpr::Like {
-                        expr: Box::new(like_children.next().unwrap()),
-                        pattern: Box::new(bound_binary(
-                            like_children.next().unwrap(),
-                            Operator::Plus,
-                            like_children.next().unwrap(),
-                        )),
+                    2 => BoundMatchExpr::Unary {
+                        op: MatchUnaryOperator::Plus,
+                        expr: Box::new(expr),
+                    },
+                    3 => BoundMatchExpr::ScalarFunction {
+                        name: "coalesce".into(),
+                        args: vec![expr],
+                    },
+                    4 => BoundMatchExpr::Cast {
+                        expr: Box::new(expr),
+                        data_type: DataType::Int64,
+                    },
+                    5 => BoundMatchExpr::Predicate {
+                        kind: MatchPredicateKind::IsNull,
+                        expr: Box::new(expr),
+                    },
+                    6 => BoundMatchExpr::Case {
+                        expr: None,
+                        when_then: vec![(price_col(), expr)],
+                        else_expr: None,
+                    },
+                    7 => BoundMatchExpr::InList {
+                        expr: Box::new(price_col()),
+                        list: vec![expr],
+                        negated: false,
+                    },
+                    8 => BoundMatchExpr::Like {
+                        expr: Box::new(expr),
+                        pattern: Box::new(price_col()),
                         negated: false,
                         escape_char: None,
                         case_insensitive: false,
                         similar: false,
                     },
-                    BoundMatchExpr::ScalarFunction {
-                        name: "coalesce".into(),
-                        args: children(),
-                    },
-                    BoundMatchExpr::Case {
-                        expr: None,
-                        when_then: vec![(
-                            case_children.next().unwrap(),
-                            case_children.next().unwrap(),
-                        )],
-                        else_expr: case_children.next().map(Box::new),
-                    },
-                    BoundMatchExpr::InList {
-                        expr: Box::new(in_children.next().unwrap()),
-                        list: in_children.collect(),
+                    _ => BoundMatchExpr::Between {
+                        expr: Box::new(price_col()),
+                        low: Box::new(price_col()),
+                        high: Box::new(expr),
                         negated: false,
                     },
-                ] {
-                    let error = canonicalize_default(&schema, base_spec(expr))
-                        .expect_err("unknown pattern symbol should fail");
-                    assert!(
-                        error.to_string().contains("pattern field symbol 'missing'"),
-                        "{error}"
-                    );
-                }
-            }
-
-            // Aggregate name/wildcard errors happen before visiting any child.
-            // Every argument, filter, and ordering expression is still pending.
-            for (name, wildcard_symbol, expected) in [
-                ("__mr_bad", None, "reserved internal prefix"),
-                ("first", None, "structured source expression"),
-                (
-                    "count",
-                    Some("missing".to_string()),
-                    "aggregate wildcard symbol 'missing'",
-                ),
-            ] {
-                let expr = BoundMatchExpr::Aggregate(MatchAggregateCall {
-                    name: name.into(),
-                    args: vec![left_chain(price())],
-                    distinct: false,
-                    filter: Some(Box::new(right_chain(price()))),
-                    order_by: vec![MatchExprSort {
-                        expr: Box::new(left_chain(price())),
-                        asc: true,
-                        nulls_first: false,
-                    }],
-                    null_treatment: None,
-                    wildcard_symbol,
-                });
-                let error = canonicalize_default(&schema, base_spec(expr)).unwrap_err();
-                assert!(error.to_string().contains(expected), "{error}");
-            }
-            let expr = BoundMatchExpr::Alias {
-                expr: Box::new(left_chain(price())),
-                name: "__mr_bad".into(),
-            };
-            let error = canonicalize_default(&schema, base_spec(expr)).unwrap_err();
-            assert!(
-                error.to_string().contains("reserved internal prefix"),
-                "{error}"
-            );
-
-            // Also verify folding into DataFusion Expr::BinaryExpr iteratively
-            // tears down both pending MatchExprs and built Exprs on leaf error.
-            let mut visited = 0usize;
-            let expr = bound_binary(
-                right_chain(price()),
-                Operator::Plus,
-                right_chain(missing()),
-            );
-            let error = expr
-                .try_fold_binary(
-                    |leaf| {
-                        visited += 1;
-                        match leaf {
-                            BoundMatchExpr::InputColumn(column) => {
-                                Ok(Expr::Column(column))
-                            }
-                            other => datafusion::common::plan_err!(
-                                "stop at leaf {visited}: {other}"
-                            ),
-                        }
-                    },
-                    |left, op, right| {
-                        Expr::BinaryExpr(BinaryExpr::new(
-                            Box::new(left),
-                            op,
-                            Box::new(right),
-                        ))
-                    },
-                    |expr| {
-                        if let Expr::BinaryExpr(BinaryExpr { left, right, .. }) = expr {
-                            let mut pending = vec![left, right];
-                            while let Some(expr) = pending.pop() {
-                                if let Expr::BinaryExpr(BinaryExpr {
-                                    left, right, ..
-                                }) = *expr
-                                {
-                                    pending.push(left);
-                                    pending.push(right);
-                                }
-                            }
-                        }
-                    },
-                )
-                .expect_err("leaf error should stop binary fold");
-            assert_eq!(visited, TERMS + 1);
-            assert!(
-                error
-                    .to_string()
-                    .contains(&format!("stop at leaf {}", TERMS + 1)),
-                "{error}"
-            );
-        })
-        .expect("small-stack fold thread")
-        .join()
-        .expect("small-stack fold should tear down deep trees without overflow");
-}
-
-#[test]
-fn successful_deep_canonical_spec_drops_on_small_stack() {
-    std::thread::Builder::new()
-        .name("deep canonical spec drop".into())
-        .stack_size(512 * 1024)
-        .spawn(|| {
-            const TERMS: usize = 4_000;
-            let schema = qualified_schema("t", &["price"]);
-            for right_deep in [false, true] {
-                let price = || BoundMatchExpr::InputColumn(Column::from_name("price"));
-                let expression = (1..TERMS).fold(price(), |tree, _| {
-                    if right_deep {
-                        bound_binary(price(), Operator::Plus, tree)
-                    } else {
-                        bound_binary(tree, Operator::Plus, price())
-                    }
-                });
-                let canonical = canonicalize_default(&schema, base_spec(expression))
-                    .expect("valid deep source should canonicalize");
-                assert_eq!(canonical.as_spec().measures.len(), 1);
-                drop(canonical);
-            }
-        })
-        .expect("small-stack canonicalization thread")
-        .join()
-        .expect("successful deep canonical source should drop without overflow");
-}
-
-#[test]
-fn deep_binary_validation_and_metadata_collection_are_iterative() {
-    std::thread::Builder::new()
-        .name("deep binary validate and capabilities".into())
-        .stack_size(512 * 1024)
-        .spawn(|| {
-            const TERMS: usize = 4_000;
-            let schema = qualified_schema("t", &["price"]);
-            let price = || BoundMatchExpr::InputColumn(Column::from_name("price"));
-            let build_chain =
-                |right_deep: bool, first: BoundMatchExpr, last: BoundMatchExpr| {
-                    if right_deep {
-                        let tail = (1..TERMS - 1).fold(last, |right, _| {
-                            bound_binary(price(), Operator::Plus, right)
-                        });
-                        bound_binary(first, Operator::Plus, tail)
-                    } else {
-                        let head = (1..TERMS - 1).fold(first, |left, _| {
-                            bound_binary(left, Operator::Plus, price())
-                        });
-                        bound_binary(head, Operator::Plus, last)
-                    }
                 };
-            let compound_nav = || {
-                BoundMatchExpr::Navigation(MatchNavigation::First {
-                    expr: Box::new(BoundMatchExpr::Navigation(MatchNavigation::Last {
-                        expr: Box::new(price()),
-                        offset: None,
-                    })),
-                    offset: None,
-                })
-            };
-            let bad_wildcard = || {
-                BoundMatchExpr::Aggregate(MatchAggregateCall {
-                    name: "sum".into(),
-                    args: vec![],
-                    distinct: false,
-                    filter: None,
-                    order_by: vec![],
-                    null_treatment: None,
-                    wildcard_symbol: Some("A".into()),
-                })
-            };
-
-            for right_deep in [false, true] {
-                let mut spec = base_spec(build_chain(
-                    right_deep,
-                    BoundMatchExpr::Metadata(MatchMetadataFunction::MatchSequenceNumber),
-                    BoundMatchExpr::Metadata(MatchMetadataFunction::Excluded),
-                ));
-                let required =
-                    MatchRecognizePlanningCapabilities::required_for_spec(&spec)
-                        .expect("deep binary capability scan should succeed");
-                assert!(required.match_sequence_number());
-                assert!(required.excluded());
-                let err = MatchRecognizePlanningCapabilities::restricted(false, true)
-                    .validate_for_spec(&spec)
-                    .expect_err("restricted capabilities should reject deep metadata");
-                assert!(err.to_string().contains("MATCH_SEQUENCE_NUMBER"), "{err}");
-                validate::validate_clause_source_expr(
-                    validate::SourceClause::Measures,
-                    &spec.measures[0].expression,
-                )
-                .expect("valid deep binary expression should pass validation");
-                spec.measures.pop().unwrap().expression.drop_binary_tree();
-
-                // Left-to-right error order must hold regardless of chain shape.
-                for (first, last, expected) in [
-                    (
-                        compound_nav(),
-                        bad_wildcard(),
-                        "only PREV/NEXT may directly wrap FIRST/LAST",
-                    ),
-                    (bad_wildcard(), compound_nav(), "only supported for COUNT"),
-                ] {
-                    let expr = build_chain(right_deep, first, last);
-                    let err = validate::validate_clause_source_expr(
-                        validate::SourceClause::Measures,
-                        &expr,
-                    )
-                    .expect_err("invalid deep binary expression should fail");
-                    assert!(err.to_string().contains(expected), "{err}");
-                    expr.drop_binary_tree();
-                }
-
-                // Early consuming canonicalization failures must also drop deep trees iteratively.
-                let err = canonicalize_bound_match_spec(
-                    &schema,
-                    base_spec(build_chain(
-                        right_deep,
-                        BoundMatchExpr::Metadata(
-                            MatchMetadataFunction::MatchSequenceNumber,
-                        ),
-                        BoundMatchExpr::Metadata(MatchMetadataFunction::Excluded),
-                    )),
-                    MatchRecognizePlanningCapabilities::restricted(false, true),
-                )
-                .expect_err(
-                    "consuming restricted canonicalization should reject deep metadata",
-                );
-                assert!(err.to_string().contains("MATCH_SEQUENCE_NUMBER"), "{err}");
-
-                let mut dup_spec = base_spec(build_chain(right_deep, price(), price()));
-                dup_spec.symbols.push("a".into());
-                let err = canonicalize_default(&schema, dup_spec).expect_err(
-                    "consuming canonicalization should reject duplicate symbols safely",
-                );
+                let err = canonicalize_default(&schema, base_spec(expr))
+                    .expect_err("wrapped chain with invalid navigation should fail");
                 assert!(
-                    err.to_string().to_lowercase().contains("duplicate"),
+                    err.to_string()
+                        .contains("only PREV/NEXT may directly wrap FIRST/LAST"),
                     "{err}"
                 );
-
-                // End-to-end clause validation must safely dispose a binary chain
-                // even when its root is a nonbinary structured expression.
-                for wrapper in 0..10 {
-                    let expr = build_chain(right_deep, price(), compound_nav());
-                    let expr = match wrapper {
-                        0 => expr,
-                        1 => BoundMatchExpr::Alias {
-                            expr: Box::new(expr),
-                            name: "wrapped".into(),
-                        },
-                        2 => BoundMatchExpr::Unary {
-                            op: MatchUnaryOperator::Plus,
-                            expr: Box::new(expr),
-                        },
-                        3 => BoundMatchExpr::ScalarFunction {
-                            name: "coalesce".into(),
-                            args: vec![expr],
-                        },
-                        4 => BoundMatchExpr::Cast {
-                            expr: Box::new(expr),
-                            data_type: DataType::Int64,
-                        },
-                        5 => BoundMatchExpr::Predicate {
-                            kind: MatchPredicateKind::IsNull,
-                            expr: Box::new(expr),
-                        },
-                        6 => BoundMatchExpr::Case {
-                            expr: None,
-                            when_then: vec![(price(), expr)],
-                            else_expr: None,
-                        },
-                        7 => BoundMatchExpr::InList {
-                            expr: Box::new(price()),
-                            list: vec![expr],
-                            negated: false,
-                        },
-                        8 => BoundMatchExpr::Like {
-                            expr: Box::new(expr),
-                            pattern: Box::new(price()),
-                            negated: false,
-                            escape_char: None,
-                            case_insensitive: false,
-                            similar: false,
-                        },
-                        _ => BoundMatchExpr::Between {
-                            expr: Box::new(price()),
-                            low: Box::new(price()),
-                            high: Box::new(expr),
-                            negated: false,
-                        },
-                    };
-                    let err = canonicalize_default(&schema, base_spec(expr))
-                        .expect_err("wrapped chain with invalid navigation should fail");
-                    assert!(
-                        err.to_string()
-                            .contains("only PREV/NEXT may directly wrap FIRST/LAST"),
-                        "{err}"
-                    );
-                }
             }
-        })
-        .expect("small-stack validation thread")
-        .join()
-        .expect("deep binary validation and capability checks should complete");
+        }
+    });
 }
 
 #[test]

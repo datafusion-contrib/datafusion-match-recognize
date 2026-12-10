@@ -188,19 +188,194 @@ fn possessive_quantifier_prevents_backtracking() {
 
 #[test]
 fn alternation_defers_value_dedup_until_precedence_is_compared() {
-    let batch = make_batch(&[1], &[("A", vec![true]), ("B", vec![true])]);
-    for (pattern, winner) in [(sym("A"), "A"), (alt(vec![sym("B"), sym("A")]), "B")] {
-        let mut matcher = matcher_for_pattern(
-            &batch,
-            pattern,
-            &["A", "B"],
-            &AfterMatchSkip::PastLastRow,
-            RowsPerMatch::OneRow,
+    use datafusion::logical_expr::{Operator, col, lit};
+    use datafusion::physical_expr::expressions::{Column, Literal};
+    use datafusion::physical_plan::expressions::BinaryExpr;
+    use datafusion::scalar::ScalarValue;
+
+    let symbols = ["A", "B", "E", "C", "D"];
+    let base = make_batch(
+        &[1, 2, 3],
+        &[
+            ("A", vec![true, false, false]),
+            ("B", vec![true, false, false]),
+            ("E", vec![true, false, false]),
+            ("C", vec![false, true, false]),
+        ],
+    );
+    let cases = [
+        // Distinct COUNT(A.*) register values at the shared post-C state stay
+        // live in precedence order; B wins when both pass D, while A survives
+        // and wins when only COUNT(A.*) = 1 qualifies.
+        (["B", "A", "E"], Operator::LtEq, 1_i64, vec![0_u64, 1], "B"),
+        (["B", "A", "E"], Operator::Eq, 1_i64, vec![0_u64, 1], "A"),
+        // Equal COUNT(A.*) = 0 peers in overflow collapse to the higher-precedence branch.
+        (["A", "B", "E"], Operator::Eq, 0_i64, vec![1_u64, 0], "B"),
+        (["A", "E", "B"], Operator::Eq, 0_i64, vec![1_u64, 0], "E"),
+    ];
+    for (branches, op, rhs, expected_regs, winner) in cases {
+        let pattern = concat(vec![
+            alt(branches.into_iter().map(sym).collect()),
+            sym("C"),
+            sym("D"),
+        ]);
+        let normalized = NormalizedPattern::Ast(pattern.clone());
+        let compiled = compile_test_pattern(pattern, &symbols);
+        let sid = |index| SymbolId::try_new(index, compiled.num_symbols()).unwrap();
+        let (a, b, e, c, d) = (sid(1), sid(2), sid(3), sid(4), sid(5));
+        let shared_c_end = compiled
+            .nfa()
+            .states()
+            .flat_map(|state| state.transitions(c).iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shared_c_end.len(),
+            1,
+            "C must converge all branches to one state"
         );
-        matcher.force_generic_scan_for_test(true);
-        matcher.force_generic_scan_for_test(true);
-        let out = run_matcher_to_batch(&mut matcher, &batch);
-        assert_match_rows(&out, &[1], &[1], &[1], Some(winner));
+        let shared_c_end = shared_c_end[0];
+        assert!(!compiled.nfa().state(shared_c_end).is_accepting());
+
+        let (batch, aggregate_a, managed_a) = add_count_register(base.clone(), a);
+        let physical = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new(&managed_a, batch.num_columns() - 1)),
+            op,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(rhs)))),
+        )) as Arc<dyn PhysicalExpr>;
+        let direct_expr = match op {
+            Operator::LtEq => col("__mr_managed_agg_0").lt_eq(lit(rhs)),
+            Operator::Eq => col("__mr_managed_agg_0").eq(lit(rhs)),
+            _ => unreachable!(),
+        };
+        let direct =
+            predicate_test_helper::compile(direct_expr, &[VmScalarType::Int64], vec![]);
+        let register_layout = RegisterLayout::builder(
+            1,
+            vec![AggregateLayout {
+                slot: Some(SlotInfo::int64(0)),
+                value_source: AggregateValueSource::Register { slot: 0 },
+                ..Default::default()
+            }],
+        )
+        .vm_tier(VmTier::Compact)
+        .try_build()
+        .unwrap();
+        let static_sym = |id, writers| {
+            test_user_symbol_program(
+                id,
+                SymbolEvalMode::Static,
+                None,
+                None,
+                writers,
+                None,
+            )
+        };
+        let programs = SymbolProgramTable::try_new(
+            vec![
+                static_sym(
+                    a,
+                    vec![RegisterWriter::Count {
+                        aggregate: 0,
+                        input: None,
+                    }],
+                ),
+                static_sym(b, vec![]),
+                static_sym(e, vec![]),
+                static_sym(c, vec![]),
+                test_user_symbol_program(
+                    d,
+                    SymbolEvalMode::Incremental,
+                    Some(physical),
+                    None,
+                    vec![],
+                    Some(direct),
+                ),
+            ],
+            register_layout,
+        )
+        .unwrap();
+
+        let rows_per_match = RowsPerMatch::AllRows(EmptyMatchesMode::Show);
+        let output = metadata_output(&batch, compiled.as_ref(), rows_per_match.clone());
+        let mut driver = CollectionTestDriver::try_new(
+            batch,
+            normalized,
+            Arc::clone(&compiled),
+            &deterministic_test_config(),
+            8,
+            output,
+            move |input| {
+                input.symbols.symbol_programs = programs;
+                input.aggregate_programs = vec![aggregate_a];
+                input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
+                input.set_rows_per_match(rows_per_match);
+            },
+        )
+        .unwrap();
+        assert!(driver.matcher.program.supports_value_equivalence());
+        assert!(compiled.has_reachable_symbols(
+            shared_c_end,
+            driver.matcher.program.aggregate_symbols_bitmap(),
+        ));
+        driver.matcher.force_generic_scan_for_test(true);
+        driver.enable_matcher_metrics();
+
+        let mut saw_overflow = false;
+        let mut converged_regs = None;
+        let mut complete = false;
+        for _ in 0..1024 {
+            match driver
+                .step(crate::config::YieldPolicy::from_test_budget(1), None)
+                .unwrap()
+            {
+                MrComputeStep::Complete => {
+                    complete = true;
+                    break;
+                }
+                MrComputeStep::Yield => {
+                    let scan = driver.scratch.as_ref().unwrap();
+                    if let Some(buffers) = scan.thread_store.buffers.as_ref() {
+                        if !buffers.overflow_index.is_empty() {
+                            saw_overflow = true;
+                        }
+                        if scan.scan_state.current_row == 2
+                            && !scan.scan_state.resume.is_row_in_progress()
+                            && converged_regs.is_none()
+                        {
+                            assert!(
+                                buffers
+                                    .active
+                                    .iter()
+                                    .all(|thread| thread.state_id() == shared_c_end)
+                            );
+                            converged_regs = Some(
+                                buffers
+                                    .active
+                                    .iter()
+                                    .map(|thread| thread.registers()[0])
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                    }
+                    driver.assert_bound_head();
+                }
+            }
+        }
+        assert!(complete);
+        assert!(
+            saw_overflow,
+            "branches={branches:?} must hit overflow dedup"
+        );
+        assert_eq!(converged_regs, Some(expected_regs), "branches={branches:?}");
+        assert!(driver.metrics.route_scan_generic.value() > 0);
+        assert_eq!(driver.metrics.route_scan_specialized.value(), 0);
+        driver.flush_output(3, true, None).unwrap();
+        let out = driver.concat_output();
+        assert_match_rows(&out, &[1, 2, 3], &[1, 1, 1], &[1, 2, 3], None);
+        assert_eq!(
+            output_array::<StringArray>(&out, MatchMetadataColumn::Classifier.as_ref()),
+            &StringArray::from(vec![winner, "C", "D"])
+        );
     }
 }
 
@@ -223,7 +398,6 @@ fn possessive_exit_after_optional_suffix_is_pruned_in_general_row_loop() {
             &AfterMatchSkip::PastLastRow,
             RowsPerMatch::AllRows(EmptyMatchesMode::Show),
         );
-        matcher.force_generic_scan_for_test(true);
         matcher.force_generic_scan_for_test(true);
         let rows = run_matcher_to_batches(&mut matcher, &batch)
             .iter()
@@ -632,8 +806,8 @@ pattern_semantics_tests! {
     quantifier_empty_fallback_survives_partial_alternative {
         &["B"], &["A", "B", "C"], 1;
         alt(vec![
-            rep(sym("A"), ZeroOrMore),
             concat(vec![sym("B"), sym("C")]),
+            rep(sym("A"), ZeroOrMore),
         ]);
         all_rows: true,
         ids: Some(&[1]),

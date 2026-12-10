@@ -16,15 +16,18 @@
 //! Shared helpers for PREV/NEXT aggregate arguments and default handling.
 
 use std::collections::HashMap;
-use std::mem::{size_of, size_of_val};
+use std::mem::{discriminant, size_of, size_of_val};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, BooleanArray, ListArray, UInt64Array, make_array, new_empty_array,
-    new_null_array,
+    Array, ArrayRef, AsArray, BooleanArray, DictionaryArray, ListArray, PrimitiveArray,
+    downcast_integer, make_array, new_empty_array, new_null_array,
 };
 use datafusion::arrow::compute::{SortOptions, cast, take};
-use datafusion::arrow::datatypes::{DataType, FieldRef, Schema};
+use datafusion::arrow::datatypes::{
+    ArrowDictionaryKeyType, ArrowNativeType, DataType, FieldRef, Schema,
+};
+use datafusion::arrow::error::ArrowError;
 use datafusion::arrow::row::{RowConverter, Rows, SortField};
 use datafusion::common::cast::{as_boolean_array, as_list_array};
 use datafusion::common::{DataFusionError, Result, ScalarValue, internal_err};
@@ -56,45 +59,132 @@ impl LogicalAnchor {
     }
 }
 
+/// Whether `field` can physically store a null introduced by Arrow's `take`.
+///
+/// `Union` and `RunEndEncoded` have no top-level validity bitmap, so a
+/// nullable field can store a taken null only when a nested `Union` or
+/// `RunEndEncoded` value can also store one.
+fn field_can_represent_take_null(field: &FieldRef) -> bool {
+    if !field.is_nullable() {
+        return false;
+    }
+    match field.data_type() {
+        DataType::RunEndEncoded(_, values) => field_can_represent_take_null(values),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, child)| field_can_represent_take_null(child)),
+        _ => true,
+    }
+}
+
 /// Histories span batches, so their dictionaries must not retain batch-local key
 /// capacity. Decode dictionaries and widen run ends recursively, preserving
-/// nested field metadata and nullability.
+/// nested field metadata and nullability except where stripping a dictionary
+/// exposes a `Union` or `RunEndEncoded` to null keys during `take`.
 /// The selected result is cast back to the aggregate's declared return type.
 pub(crate) fn state_history_data_type(data_type: &DataType) -> DataType {
-    let field = |field: &FieldRef| {
-        Arc::new(
-            field
-                .as_ref()
-                .clone()
-                .with_data_type(state_history_data_type(field.data_type())),
-        )
-    };
+    state_history_data_type_inner(data_type, false)
+}
+
+fn state_history_data_type_inner(data_type: &DataType, allow_nulls: bool) -> DataType {
+    let field =
+        |field: &FieldRef, allow_nulls: bool| {
+            Arc::new(field.as_ref().clone().with_data_type(
+                state_history_data_type_inner(field.data_type(), allow_nulls),
+            ))
+        };
     match data_type {
-        DataType::Dictionary(_, value) => state_history_data_type(value),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(field).collect()),
-        DataType::List(item) => DataType::List(field(item)),
-        DataType::LargeList(item) => DataType::LargeList(field(item)),
-        DataType::ListView(item) => DataType::ListView(field(item)),
-        DataType::LargeListView(item) => DataType::LargeListView(field(item)),
-        DataType::FixedSizeList(item, size) => {
-            DataType::FixedSizeList(field(item), *size)
+        DataType::Dictionary(_, value) => state_history_data_type_inner(value, true),
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(|item| field(item, allow_nulls)).collect())
         }
-        DataType::Map(entries, sorted) => DataType::Map(field(entries), *sorted),
-        DataType::Union(fields, mode) => DataType::Union(
-            fields.iter().map(|(id, item)| (id, field(item))).collect(),
-            *mode,
-        ),
+        DataType::List(item) => DataType::List(field(item, false)),
+        DataType::LargeList(item) => DataType::LargeList(field(item, false)),
+        DataType::ListView(item) => DataType::ListView(field(item, false)),
+        DataType::LargeListView(item) => DataType::LargeListView(field(item, false)),
+        DataType::FixedSizeList(item, size) => {
+            DataType::FixedSizeList(field(item, allow_nulls && *size > 0), *size)
+        }
+        DataType::Map(entries, sorted) => DataType::Map(field(entries, false), *sorted),
+        DataType::Union(fields, mode) => {
+            let mut mapped: Vec<(i8, FieldRef)> = fields
+                .iter()
+                .map(|(id, item)| (id, field(item, false)))
+                .collect();
+            if allow_nulls {
+                if let Some(idx) = mapped
+                    .iter()
+                    .position(|(_, item)| field_can_represent_take_null(item))
+                {
+                    let (_, orig) = fields
+                        .iter()
+                        .nth(idx)
+                        .expect("mapped union field index must exist");
+                    mapped[idx].1 = field(orig, true);
+                } else {
+                    for (slot, (_, orig)) in mapped.iter_mut().zip(fields.iter()) {
+                        let candidate = Arc::new(
+                            orig.as_ref()
+                                .clone()
+                                .with_data_type(state_history_data_type_inner(
+                                    orig.data_type(),
+                                    true,
+                                ))
+                                .with_nullable(true),
+                        );
+                        if field_can_represent_take_null(&candidate) {
+                            slot.1 = candidate;
+                            break;
+                        }
+                    }
+                }
+            }
+            DataType::Union(mapped.into_iter().collect(), *mode)
+        }
         DataType::RunEndEncoded(ends, values) => DataType::RunEndEncoded(
             Arc::new(ends.as_ref().clone().with_data_type(DataType::Int64)),
-            field(values),
+            Arc::new(
+                values
+                    .as_ref()
+                    .clone()
+                    .with_data_type(state_history_data_type_inner(
+                        values.data_type(),
+                        allow_nulls,
+                    ))
+                    .with_nullable(values.is_nullable() || allow_nulls),
+            ),
         ),
         _ => data_type.clone(),
     }
 }
 
+fn pack_dictionary<K: ArrowDictionaryKeyType>(
+    keys: &[Option<usize>],
+    values: ArrayRef,
+) -> Result<ArrayRef> {
+    let keys = keys
+        .iter()
+        .map(|&key| {
+            key.map(|key| {
+                K::Native::from_usize(key).ok_or(ArrowError::DictionaryKeyOverflowError)
+            })
+            .transpose()
+        })
+        .collect::<std::result::Result<PrimitiveArray<K>, ArrowError>>()?;
+    Ok(Arc::new(DictionaryArray::<K>::try_new(keys, values)?))
+}
+
 pub(crate) fn normalize_state_history_array(
     array: &ArrayRef,
     target: &DataType,
+) -> Result<ArrayRef> {
+    normalize_state_history_array_inner(array, target, false)
+}
+
+fn normalize_state_history_array_inner(
+    array: &ArrayRef,
+    target: &DataType,
+    allow_null_widening: bool,
 ) -> Result<ArrayRef> {
     if array.data_type() == target {
         return Ok(Arc::clone(array));
@@ -113,10 +203,14 @@ pub(crate) fn normalize_state_history_array(
         }
         Err(error) => error,
     };
-    let source_history = state_history_data_type(array.data_type());
-    let target_history = state_history_data_type(target);
+    let source_history =
+        state_history_data_type_inner(array.data_type(), allow_null_widening);
+    let target_history = state_history_data_type_inner(target, allow_null_widening);
     if source_history != target_history
-        && nullable_navigation_data_type(&source_history) != target_history
+        && state_history_data_type_inner(
+            &nullable_navigation_data_type(array.data_type()),
+            allow_null_widening,
+        ) != target_history
     {
         return Err(error.into());
     }
@@ -124,40 +218,61 @@ pub(crate) fn normalize_state_history_array(
         return Ok(new_empty_array(target));
     }
 
-    // Arrow can decode any dictionary, but cannot pack Boolean or arbitrary
-    // nested values. Preserve those existing navigation result types through
-    // DataFusion's scalar dictionary constructor when the cast is unavailable.
+    // Arrow cannot pack Boolean or arbitrary nested values into dictionaries.
+    // Deduplicate only non-null rows before normalizing into the target value
+    // type so non-nullable Union/REE dictionary values never receive null rows.
     if let DataType::Dictionary(key, value) = target {
-        let values = normalize_state_history_array(array, value)?;
         let mut distinct = HashMap::new();
-        let mut unique = Vec::new();
-        let indices = (0..values.len())
+        let mut unique_rows = Vec::new();
+        let keys = (0..array.len())
             .map(|index| {
-                let value = ScalarValue::try_from_array(&values, index)?;
-                if value.is_null() {
+                let scalar = ScalarValue::try_from_array(array, index)?;
+                if scalar.is_null() {
                     return Ok(None);
                 }
-                let next = unique.len() as u64;
-                let index = *distinct.entry(value.clone()).or_insert_with(|| {
-                    unique.push(ScalarValue::Dictionary(key.clone(), Box::new(value)));
+                let next = unique_rows.len();
+                let key = *distinct.entry(scalar).or_insert_with(|| {
+                    unique_rows.push((0, index));
                     next
                 });
-                Ok(Some(index))
+                Ok(Some(key))
             })
             .collect::<Result<Vec<_>>>()?;
-        if unique.is_empty() {
-            return Ok(new_null_array(target, values.len()));
+        if unique_rows.is_empty() {
+            return Ok(new_null_array(target, array.len()));
         }
         // Only distinct non-null values consume the dictionary's key capacity.
-        let dictionary = ScalarValue::iter_to_array(unique)?;
-        return Ok(take(
-            dictionary.as_ref(),
-            &UInt64Array::from(indices),
-            None,
-        )?);
+        let unique = interleave_compact(&[array.as_ref()], &unique_rows)?;
+        let values = normalize_state_history_array_inner(&unique, value, true)?;
+        macro_rules! pack_dict {
+            ($key:ty, $keys:expr, $values:expr) => {
+                pack_dictionary::<$key>(&$keys, $values)
+            };
+        }
+        return downcast_integer! {
+            key.as_ref() => (pack_dict, keys, values),
+            _ => Err(error.into()),
+        };
+    }
+    // Arrow's cast cannot unpack dictionaries into targets it does not cast to
+    // (such as Union or containers holding Union); normalize values and take.
+    if let DataType::Dictionary(key, _) = array.data_type() {
+        macro_rules! unpack_dictionary {
+            ($key:ty, $array:expr, $target:expr) => {{
+                let dict = $array.as_dictionary::<$key>();
+                let values =
+                    normalize_state_history_array_inner(dict.values(), $target, true)?;
+                Ok(take(values.as_ref(), dict.keys(), None)?)
+            }};
+        }
+        return downcast_integer! {
+            key.as_ref() => (unpack_dictionary, array, target),
+            _ => Err(error.into()),
+        };
     }
     let target_data = new_empty_array(target).to_data();
-    if target_data.child_data().is_empty()
+    if discriminant(array.data_type()) != discriminant(target)
+        || target_data.child_data().is_empty()
         || array.to_data().child_data().len() != target_data.child_data().len()
     {
         return Err(error.into());
@@ -171,8 +286,12 @@ pub(crate) fn normalize_state_history_array(
         .iter()
         .zip(target_data.child_data())
         .map(|(child, target)| {
-            normalize_state_history_array(&make_array(child.clone()), target.data_type())
-                .map(|array| array.to_data())
+            normalize_state_history_array_inner(
+                &make_array(child.clone()),
+                target.data_type(),
+                allow_null_widening,
+            )
+            .map(|array| array.to_data())
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(make_array(
@@ -936,5 +1055,173 @@ mod tests {
             .expect("union with non-nullable REE should widen");
         assert_eq!(normalized.data_type(), &target_union);
         assert_eq!(normalized.len(), 2);
+    }
+
+    #[test]
+    fn normalize_state_history_unpacks_source_dictionary_of_union() {
+        use datafusion::arrow::array::{DictionaryArray, StringArray, UnionArray};
+        use datafusion::arrow::datatypes::{Field, Int8Type, UnionFields};
+
+        let i = Field::new("i", DataType::Int32, true);
+        let s = Field::new("s", DataType::Utf8, true);
+        let cases = [
+            // 1-field sparse Union: keys [0, 0] must both decode to 10, not [10, 20].
+            (
+                UnionFields::try_new([0], [i.clone()]).unwrap(),
+                vec![0_i8, 0],
+                vec![Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef],
+                vec![0_i8, 0],
+            ),
+            // Multi-field sparse Union wrapped in a source dictionary.
+            (
+                UnionFields::try_new([0, 1], [i, s]).unwrap(),
+                vec![0_i8, 1],
+                vec![
+                    Arc::new(Int32Array::from(vec![10, 0])) as ArrayRef,
+                    Arc::new(StringArray::from(vec!["", "hi"])) as ArrayRef,
+                ],
+                vec![1_i8, 0, 1],
+            ),
+        ];
+        for (fields, tags, children, keys) in cases {
+            let union: ArrayRef = Arc::new(
+                UnionArray::try_new(fields, tags.into(), None, children).unwrap(),
+            );
+            let dict: ArrayRef = Arc::new(
+                DictionaryArray::<Int8Type>::try_new(
+                    keys.clone().into(),
+                    Arc::clone(&union),
+                )
+                .unwrap(),
+            );
+            let got = normalize_state_history_array(&dict, union.data_type()).unwrap();
+            assert_eq!(got.data_type(), union.data_type());
+            assert_eq!(got.len(), keys.len());
+            for (row, key) in keys.into_iter().enumerate() {
+                assert_eq!(
+                    ScalarValue::try_from_array(&got, row).unwrap(),
+                    ScalarValue::try_from_array(&union, key as usize).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_state_history_roundtrips_dictionary_with_non_null_union_and_ree() {
+        use datafusion::arrow::array::{
+            Int8Array, StringArray, StructArray, UInt64Array, UnionArray,
+        };
+        use datafusion::arrow::datatypes::{Field, Int8Type, UnionFields};
+        use datafusion::logical_expr::GroupsAccumulator;
+        use datafusion::logical_expr::groups_accumulator::EmitTo;
+
+        use super::super::groups_accumulator::NavigationGroupsAccumulator;
+        use crate::functions::navigation_common::test_support::custom_run_array;
+
+        let fields = UnionFields::try_new(
+            [0, 1],
+            [
+                Field::new("i", DataType::Int32, false),
+                Field::new("s", DataType::Utf8, false),
+            ],
+        )
+        .unwrap();
+        let make_union = |fields,
+                          tags: Vec<i8>,
+                          offsets: Option<Vec<i32>>,
+                          children: Vec<ArrayRef>| {
+            Arc::new(
+                UnionArray::try_new(
+                    fields,
+                    tags.into(),
+                    offsets.map(Into::into),
+                    children,
+                )
+                .unwrap(),
+            ) as ArrayRef
+        };
+        let sparse = make_union(
+            fields.clone(),
+            vec![0, 1],
+            None,
+            vec![
+                Arc::new(Int32Array::from(vec![10, 0])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["", "hi"])) as ArrayRef,
+            ],
+        );
+        let dense = make_union(
+            fields,
+            vec![0, 1],
+            Some(vec![0, 0]),
+            vec![
+                Arc::new(Int32Array::from(vec![10])) as ArrayRef,
+                Arc::new(StringArray::from(vec!["hi"])) as ArrayRef,
+            ],
+        );
+        let inner = make_union(
+            UnionFields::try_new([0], [Field::new("i", DataType::Int32, false)]).unwrap(),
+            vec![0, 0],
+            None,
+            vec![Arc::new(Int32Array::from(vec![10, 20])) as ArrayRef],
+        );
+        let struct_union: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("u", inner.data_type().clone(), false)),
+            inner,
+        )]));
+
+        let keys = Int8Array::from(vec![Some(1), None, Some(0)]);
+        for values in [
+            Arc::clone(&sparse),
+            dense,
+            struct_union,
+            custom_run_array(false),
+        ] {
+            let dict: ArrayRef = Arc::new(
+                DictionaryArray::<Int8Type>::try_new(keys.clone(), values).unwrap(),
+            );
+            let history_type = state_history_data_type(dict.data_type());
+            let unpacked = normalize_state_history_array(&dict, &history_type).unwrap();
+            assert_eq!(unpacked.data_type(), &history_type);
+            let repacked =
+                normalize_state_history_array(&unpacked, dict.data_type()).unwrap();
+            assert_eq!(repacked.data_type(), dict.data_type());
+            assert_eq!(repacked.len(), dict.len());
+            for row in 0..dict.len() {
+                assert_eq!(repacked.is_null(row), dict.is_null(row));
+                assert_eq!(
+                    ScalarValue::try_from_array(&repacked, row).unwrap(),
+                    ScalarValue::try_from_array(&dict, row).unwrap()
+                );
+            }
+        }
+
+        // Grouped evaluate must handle an out-of-bounds NULL default even on
+        // zero-null dictionary inputs.
+        let non_null_dict: ArrayRef = Arc::new(
+            DictionaryArray::<Int8Type>::try_new(Int8Array::from(vec![1, 0, 1]), sparse)
+                .unwrap(),
+        );
+        let mut grouped = NavigationGroupsAccumulator::new(
+            NavigationKind::Prev,
+            non_null_dict.data_type().clone(),
+            1,
+            ScalarValue::Null,
+        );
+        let batch: [ArrayRef; 5] = [
+            Arc::clone(&non_null_dict),
+            Arc::new(UInt64Array::from(vec![1_u64; 3])),
+            new_null_array(&DataType::Null, 3),
+            Arc::new(BooleanArray::from(vec![true; 3])),
+            Arc::new(BooleanArray::from(vec![true; 3])),
+        ];
+        grouped.update_batch(&batch, &[0, 0, 1], None, 2).unwrap();
+        let evaluated = grouped.evaluate(EmitTo::All).unwrap();
+        assert_eq!(evaluated.data_type(), non_null_dict.data_type());
+        assert_eq!(evaluated.len(), 2);
+        assert_eq!(
+            ScalarValue::try_from_array(&evaluated, 0).unwrap(),
+            ScalarValue::try_from_array(&non_null_dict, 0).unwrap()
+        );
+        assert!(evaluated.is_null(1));
     }
 }

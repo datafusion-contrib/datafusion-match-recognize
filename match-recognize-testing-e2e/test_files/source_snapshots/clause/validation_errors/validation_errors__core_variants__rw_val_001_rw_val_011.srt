@@ -14,24 +14,7 @@ FROM
       B AS price > SUM(A.price) OVER (ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
   )
 ----
-PARTITION BY
-  company
-ORDER BY
-  price_date ASC NULLS LAST
-ROWS PER MATCH
-  ONE ROW PER MATCH
-AFTER MATCH SKIP
-  PAST LAST ROW
-PATTERN
-  A B+
-SYMBOLS
-  A
-  B
-MEASURES
-  current_price := price
-DEFINE
-  A := price > 100
-  B := (price > SUM(A.price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN 2 PRECEDING AND CURRENT ROW))
+ERROR: Error during planning: MATCH_RECOGNIZE DEFINE does not support window function 'sum' with pattern variables or MATCH_RECOGNIZE functions
 
 # CASE_ID: RW-VAL-002
 SELECT
@@ -49,24 +32,7 @@ FROM
       B AS price > LAG(A.price)
   )
 ----
-PARTITION BY
-  company
-ORDER BY
-  price_date ASC NULLS LAST
-ROWS PER MATCH
-  ONE ROW PER MATCH
-AFTER MATCH SKIP
-  PAST LAST ROW
-PATTERN
-  A B+
-SYMBOLS
-  A
-  B
-MEASURES
-  current_price := price
-DEFINE
-  A := price > 100
-  B := (price > LAG(A.price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+ERROR: Error during planning: MATCH_RECOGNIZE DEFINE does not support window function 'lag' with pattern variables or MATCH_RECOGNIZE functions
 
 # CASE_ID: RW-VAL-003
 SELECT
@@ -84,24 +50,7 @@ FROM
       B AS price < LEAD(A.price, 2)
   )
 ----
-PARTITION BY
-  company
-ORDER BY
-  price_date ASC NULLS LAST
-ROWS PER MATCH
-  ONE ROW PER MATCH
-AFTER MATCH SKIP
-  PAST LAST ROW
-PATTERN
-  A B+
-SYMBOLS
-  A
-  B
-MEASURES
-  current_price := price
-DEFINE
-  A := price > 100
-  B := (price < LEAD(A.price, 2) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+ERROR: Error during planning: MATCH_RECOGNIZE DEFINE does not support window function 'lead' with pattern variables or MATCH_RECOGNIZE functions
 
 # CASE_ID: RW-VAL-004
 SELECT
@@ -116,20 +65,7 @@ FROM
     DEFINE A AS price > SUM(A.price) OVER (ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
   )
 ----
-PARTITION BY
-  company
-ORDER BY
-  price_date ASC NULLS LAST
-ROWS PER MATCH
-  ONE ROW PER MATCH
-AFTER MATCH SKIP
-  PAST LAST ROW
-PATTERN
-  A
-SYMBOLS
-  A
-DEFINE
-  A := (price > SUM(A.price) OVER (PARTITION BY company ORDER BY price_date ASC NULLS LAST ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+ERROR: Error during planning: MATCH_RECOGNIZE DEFINE does not support window function 'sum' with pattern variables or MATCH_RECOGNIZE functions
 
 # CASE_ID: RW-VAL-005
 SELECT

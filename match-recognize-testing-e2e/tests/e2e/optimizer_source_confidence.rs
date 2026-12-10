@@ -596,22 +596,7 @@ async fn matcher_fallback_preserves_timestamp_order_and_error_scope() -> TestRes
 
 #[tokio::test(flavor = "multi_thread")]
 async fn optimizer_bound_source_and_plans_are_covered() -> TestResult<()> {
-    let baseline_ctx = setup_context(RoundTripConfig::Default).await?;
-    for case in roundtrip_cases() {
-        let rows = run_query_lines_sorted(&baseline_ctx, case.query, case.name).await?;
-        assert_eq!(
-            rows,
-            sorted_rows(case.expected_rows),
-            "unexpected baseline rows for {}",
-            case.name
-        );
-        assert_match_numbers(&rows, case.name, case.match_number_check);
-
-        let explain = explain_text(&baseline_ctx, case.query, case.name).await?;
-        assert_plan_fragments(case.name, &explain, case.expected_plan_fragments);
-        assert_substrait_roundtrip_matches(&baseline_ctx, case, &rows, false).await?;
-    }
-    Ok(())
+    assert_roundtrip_cases(RoundTripConfig::Default, &[false]).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -625,15 +610,9 @@ async fn optimized_bound_source_survives_substrait_roundtrip() -> TestResult<()>
             ONE ROW PER MATCH PATTERN (A+) DEFINE A AS true)
             WHERE part = 1 ORDER BY part, match_no",
         expected_rows: &["1 1 8"],
-        match_number_check: MatchNumberCheck::Dense(DenseCheck {
-            key_columns: 1,
-            match_number_column: 1,
-        }),
         expected_plan_fragments: &[],
     };
-    let rows = run_query_lines_sorted(&ctx, case.query, case.name).await?;
-    assert_eq!(rows, sorted_rows(case.expected_rows));
-    assert_substrait_roundtrip_matches(&ctx, &case, &rows, true).await
+    assert_roundtrip_case(&ctx, &case, &[true]).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -643,43 +622,8 @@ async fn runtime_absent_symbol_pruning_disabled_outputs_match_default() -> TestR
     use datafusion::datasource::MemTable;
     use datafusion::prelude::col;
 
-    let optimizer_disabled_ctx =
-        setup_context(RoundTripConfig::RuntimeAbsentSymbolPruningDisabled).await?;
-
-    for case in roundtrip_cases() {
-        let optimizer_disabled_rows = run_query_lines_sorted(
-            &optimizer_disabled_ctx,
-            case.query,
-            &format!("{} runtime_absent_symbol_pruning_disabled", case.name),
-        )
+    assert_roundtrip_cases(RoundTripConfig::RuntimeAbsentSymbolPruningDisabled, &[])
         .await?;
-        assert_eq!(
-            optimizer_disabled_rows,
-            sorted_rows(case.expected_rows),
-            "runtime absent-symbol pruning disabled output changed for {}",
-            case.name
-        );
-        assert_match_numbers(
-            &optimizer_disabled_rows,
-            case.name,
-            case.match_number_check,
-        );
-
-        let disabled_explain = explain_text(
-            &optimizer_disabled_ctx,
-            case.query,
-            &format!(
-                "{} runtime_absent_symbol_pruning_disabled explain",
-                case.name
-            ),
-        )
-        .await?;
-        assert_plan_fragments(
-            &format!("{} construction normalization", case.name),
-            &disabled_explain,
-            case.expected_plan_fragments,
-        );
-    }
 
     // Deliver both partitions in one batch: partition 1 is closed and has
     // 64 rows, meeting the coarse-work threshold for a shared collection.
@@ -928,18 +872,20 @@ async fn distinct_input_keys_follow_matcher_row_expansion() -> TestResult<()> {
             "SHOW EMPTY MATCHES AFTER MATCH SKIP PAST LAST ROW PATTERN(A*)",
             "id",
             true,
-            vec!["1 1 1", "2 1 2", "3 1 3"],
+            vec!["1 1 1", "2 2 NULL", "3 3 3"],
         ),
         (
             "omitted empty",
             "OMIT EMPTY MATCHES AFTER MATCH SKIP PAST LAST ROW PATTERN(A*)",
             "id",
             true,
-            vec!["1 1 1", "2 1 2", "3 1 3"],
+            vec!["1 1 1", "3 3 3"],
         ),
     ] {
         let definitions = if matching.contains("A B") {
             "A AS true, B AS true"
+        } else if matching.contains("A*") {
+            "A AS id <> 2"
         } else {
             "A AS true"
         };
@@ -1051,12 +997,12 @@ async fn composite_keys_follow_output_projection_and_virtual_rows() -> TestResul
             ),
             (
                 "nullable pattern preserves the complete key",
-                "b,a,mn",
+                "b,a,mn,cls",
                 "ALL ROWS PER MATCH SHOW EMPTY MATCHES",
                 "A*",
-                "true",
+                "b = 20",
                 true,
-                vec!["10 1 1", "10 2 1", "20 1 1", "20 2 1"],
+                vec!["10 1 1 NULL", "10 2 1 NULL", "20 1 2 A", "20 2 2 A"],
             ),
             (
                 "unmatched rows preserve the complete key",
@@ -1071,7 +1017,8 @@ async fn composite_keys_follow_output_projection_and_virtual_rows() -> TestResul
             let query = format!(
                 "WITH input AS (SELECT DISTINCT a,b FROM keyed_events)
                  SELECT {columns} FROM input MATCH_RECOGNIZE (
-                    PARTITION BY a ORDER BY b MEASURES MATCH_NUMBER() AS mn
+                    PARTITION BY a ORDER BY b
+                    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls
                     {mode} AFTER MATCH SKIP PAST LAST ROW
                     PATTERN ({pattern}) DEFINE A AS {predicate}) ORDER BY {columns}"
             );

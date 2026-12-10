@@ -39,10 +39,6 @@ MATCH_RECOGNIZE (
 )
 ORDER BY part, match_no",
         expected_rows: &["1 1 1 4 5", "1 2 5 7 5", "2 1 1 3 5"],
-        match_number_check: MatchNumberCheck::Dense(DenseCheck {
-            key_columns: 1,
-            match_number_column: 1,
-        }),
         expected_plan_fragments: &[
             "MatchRecognizePatternExec",
             "C: Incremental",
@@ -54,17 +50,7 @@ ORDER BY part, match_no",
         RoundTripConfig::RuntimeAbsentSymbolPruningDisabled,
     ] {
         let context = setup_context(configuration).await?;
-        let rows = run_query_lines_sorted(&context, case.query, case.name).await?;
-        assert_eq!(rows, sorted_rows(case.expected_rows));
-        assert_match_numbers(&rows, case.name, case.match_number_check);
-        assert_plan_fragments(
-            case.name,
-            &explain_text(&context, case.query, case.name).await?,
-            case.expected_plan_fragments,
-        );
-        for optimized in [false, true] {
-            assert_substrait_roundtrip_matches(&context, &case, &rows, optimized).await?;
-        }
+        assert_roundtrip_case(&context, &case, &[false, true]).await?;
     }
     Ok(())
 }

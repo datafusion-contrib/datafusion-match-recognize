@@ -17,7 +17,7 @@
 # Check the public facade on the minimum compiler declared by the workspace.
 set -euo pipefail
 msrv=$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["rust-version"])')
-if ! rustup toolchain list | awk '{print $1}' | grep -q "^${msrv}"; then
+if ! rustup which --toolchain "$msrv" cargo >/dev/null 2>&1; then
     rustup toolchain install "$msrv" --profile minimal
 fi
 cargo +"$msrv" check --locked -p datafusion-match-recognize --no-default-features

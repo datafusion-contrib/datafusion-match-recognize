@@ -28,15 +28,8 @@ pub(crate) struct RowLocation {
 
 /// Provides row-level predicate results. Membership uses SQL `IS TRUE`.
 pub(crate) trait BoolColumnProvider {
-    /// Locate a row while reporting every runtime-sized search iteration.
-    ///
-    /// Implementations with constant-time lookup may return directly. Any
-    /// input-sized traversal must report through `completed`.
-    fn locate_with_work(
-        &self,
-        row: usize,
-        completed: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<Option<RowLocation>>;
+    /// Locate a relative row in constant time, returning `None` if out of bounds.
+    fn locate(&self, row: usize) -> Option<RowLocation>;
     fn get_bool_with_loc(&self, symbol_id: SymbolId, loc: RowLocation) -> bool;
     /// Read a positive candidate precheck with SQL `IS TRUE` semantics.
     fn get_bool_from_col_with_loc(
@@ -70,7 +63,7 @@ pub(crate) trait BoolColumnProvider {
             );
         }
         for row in range {
-            let location = self.locate_with_work(row, completed)?.ok_or_else(|| {
+            let location = self.locate(row).ok_or_else(|| {
                 datafusion::common::internal_datafusion_err!(
                     "MATCH_RECOGNIZE absence scan row is missing from its Boolean provider"
                 )

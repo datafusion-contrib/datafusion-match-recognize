@@ -287,9 +287,7 @@ impl ActiveThread {
         self.navigation
             .as_ref()
             .map_or(super::NavigationReadView::Empty, |frame| {
-                super::NavigationReadView::Packed(
-                    layout.view(frame.0.as_slice()).expect("exact frame width"),
-                )
+                layout.view(frame.0.as_slice()).expect("exact frame width")
             })
     }
 

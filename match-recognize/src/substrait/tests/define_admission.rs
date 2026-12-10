@@ -13,7 +13,7 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Wire declaration and executable admission share semantic requirements.
+//! DEFINE decoding, admission, and round trips.
 
 use super::*;
 use datafusion::logical_expr::{Volatility, create_udf};
@@ -32,21 +32,33 @@ fn candidate_payload() -> payload::MatchRecognizeRel {
     payload
 }
 
-fn candidate_payload_with_marker() -> payload::MatchRecognizeRel {
-    candidate_payload()
-}
-
 #[tokio::test]
 async fn inspection_decodes_match_aware_definitions() -> Result<()> {
-    let ctx = context_with_input().await?;
-    let payload = candidate_payload();
-    let state = ctx.state();
+    let state = test_state();
     let extensions = Extensions::default();
     let consumer = MatchRecognizeSubstraitConsumer::new(&extensions, &state);
-    let decoded =
-        decode_match_recognize_detail(&consumer, &encode_detail(payload), &test_schema())
-            .await?;
+    let decoded = decode_match_recognize_detail(
+        &consumer,
+        &encode_detail(candidate_payload()),
+        &test_schema(),
+    )
+    .await?;
     assert_eq!(decoded.spec.definitions.len(), 2);
+    assert_eq!(decoded.spec.definitions[1].symbol, "B");
+    assert_eq!(
+        decoded.spec.definitions[1].predicate,
+        BoundMatchExpr::Binary {
+            left: Box::new(BoundMatchExpr::PatternField(MatchPatternFieldRef {
+                symbol: "B".to_string(),
+                column: Column::from_name("price"),
+            })),
+            op: Operator::Gt,
+            right: Box::new(BoundMatchExpr::PatternField(MatchPatternFieldRef {
+                symbol: "A".to_string(),
+                column: Column::from_name("price"),
+            })),
+        }
+    );
 
     Ok(())
 }

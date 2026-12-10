@@ -338,11 +338,19 @@ impl PackedNavigationLayout {
             .checked_add(size_of_val(self.prev_buffers.as_ref()))
     }
 
-    pub(crate) fn view<'a>(
-        &'a self,
-        words: &'a [u64],
-    ) -> Result<PackedNavigationFrameView<'a>> {
-        PackedNavigationFrameView::try_new(self, words)
+    #[inline]
+    pub(crate) fn view<'a>(&'a self, words: &'a [u64]) -> Result<NavigationReadView<'a>> {
+        if words.len() != self.frame_words {
+            return Err(DataFusionError::Internal(format!(
+                "MATCH_RECOGNIZE packed navigation frame has {} words, expected {}",
+                words.len(),
+                self.frame_words
+            )));
+        }
+        Ok(NavigationReadView::Packed(PackedNavigationFrameView {
+            layout: self,
+            words,
+        }))
     }
 
     pub(crate) fn view_mut<'a>(
@@ -463,48 +471,6 @@ pub(crate) struct PackedNavigationFrameView<'a> {
     words: &'a [u64],
 }
 
-impl<'a> PackedNavigationFrameView<'a> {
-    #[inline]
-    pub(crate) fn try_new(
-        layout: &'a PackedNavigationLayout,
-        words: &'a [u64],
-    ) -> Result<Self> {
-        if words.len() != layout.frame_words {
-            return Err(DataFusionError::Internal(format!(
-                "MATCH_RECOGNIZE packed navigation frame has {} words, expected {}",
-                words.len(),
-                layout.frame_words
-            )));
-        }
-        Ok(Self { layout, words })
-    }
-
-    #[inline]
-    fn primitive(self, lookup: NavigationLookup) -> NavigationDatum<u64> {
-        self.read_words::<1>(lookup).map(|words| words[0])
-    }
-
-    #[inline]
-    fn words128(self, lookup: NavigationLookup) -> NavigationDatum<(u64, u64)> {
-        self.read_words::<2>(lookup)
-            .map(|words| (words[0], words[1]))
-    }
-
-    #[inline]
-    fn read_words<const W: usize>(
-        self,
-        lookup: NavigationLookup,
-    ) -> NavigationDatum<[u64; W]> {
-        self.resolve(lookup)
-            .map_or(NavigationDatum::Missing, |read| read.read_words(self.words))
-    }
-
-    #[inline]
-    fn resolve(self, lookup: NavigationLookup) -> Option<PackedNavigationRead> {
-        self.layout.resolve(lookup)
-    }
-}
-
 /// Mutable checked view used to apply navigation stores to one scratch frame.
 pub(crate) struct PackedNavigationFrameMut<'a> {
     layout: &'a PackedNavigationLayout,
@@ -571,11 +537,24 @@ impl NavigationReadView<'_> {
     }
 
     #[inline]
-    pub(crate) fn primitive(self, lookup: NavigationLookup) -> NavigationDatum<u64> {
+    fn read_words<const W: usize>(
+        self,
+        lookup: NavigationLookup,
+    ) -> NavigationDatum<[u64; W]> {
         match self {
             Self::Empty => NavigationDatum::Missing,
-            Self::Packed(frame) => frame.primitive(lookup),
+            Self::Packed(frame) => frame
+                .layout
+                .resolve(lookup)
+                .map_or(NavigationDatum::Missing, |read| {
+                    read.read_words(frame.words)
+                }),
         }
+    }
+
+    #[inline]
+    pub(crate) fn primitive(self, lookup: NavigationLookup) -> NavigationDatum<u64> {
+        self.read_words::<1>(lookup).map(|[word]| word)
     }
 
     #[inline]
@@ -583,10 +562,7 @@ impl NavigationReadView<'_> {
         self,
         lookup: NavigationLookup,
     ) -> NavigationDatum<(u64, u64)> {
-        match self {
-            Self::Empty => NavigationDatum::Missing,
-            Self::Packed(frame) => frame.words128(lookup),
-        }
+        self.read_words::<2>(lookup).map(|[lo, hi]| (lo, hi))
     }
 }
 
@@ -668,43 +644,8 @@ fn invalid_update(label: &str, index: usize) -> DataFusionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::vm::{NavSlotInfo, PrevBufferInfo};
-
-    fn buffer(buffer_idx: usize, domain: NavigationValueDomain) -> PrevBufferInfo {
-        PrevBufferInfo {
-            symbol_idx: Some(0),
-            depth: 2,
-            buffer_idx,
-            value_idx: 0,
-            domain,
-        }
-    }
-
-    fn assert_primitive_values(
-        packed: &PackedNavigationLayout,
-        words: &[u64],
-        lookups: &[NavigationLookup],
-        expected: &[NavigationDatum<u64>],
-    ) {
-        let packed = NavigationReadView::Packed(packed.view(words).unwrap());
-        assert_eq!(lookups.len(), expected.len());
-        for (&lookup, &expected) in lookups.iter().zip(expected) {
-            assert_eq!(packed.primitive(lookup), expected, "packed {lookup:?}");
-        }
-    }
-
-    fn assert_d128_values(
-        packed: &PackedNavigationLayout,
-        words: &[u64],
-        lookups: &[NavigationLookup],
-        expected: &[NavigationDatum<(u64, u64)>],
-    ) {
-        let packed = NavigationReadView::Packed(packed.view(words).unwrap());
-        assert_eq!(lookups.len(), expected.len());
-        for (&lookup, &expected) in lookups.iter().zip(expected) {
-            assert_eq!(packed.decimal128(lookup), expected, "packed {lookup:?}");
-        }
-    }
+    use crate::core::vm::{MAX_PREV_DEPTH, NavSlotInfo, PrevBufferInfo};
+    use std::collections::VecDeque;
 
     fn slot(nav_slot: usize, domain: NavigationValueDomain) -> NavSlotInfo {
         NavSlotInfo {
@@ -715,273 +656,77 @@ mod tests {
         }
     }
 
-    #[test]
-    fn packed_first_retains_large_offsets_without_truncation() {
-        let layout = NavigationLayout {
-            num_nav_slots: 1,
-            first_slots: vec![slot(0, NavigationValueDomain::Primitive)],
-            first_offsets: vec![300],
-            ..Default::default()
-        };
-        let packed = PackedNavigationLayout::try_new(&layout).unwrap();
-        let mut words = vec![0; packed.frame_words()];
-        let lookup = NavigationLookup::First { nav_slot: 0 };
-        for value in 0..=300 {
-            packed
-                .view_mut(&mut words)
-                .unwrap()
-                .apply_update(
-                    NavigationUpdate {
-                        kind: NavigationKind::First,
-                        storage_idx: 0,
-                        domain: NavigationValueDomain::Primitive,
-                        value_idx: 0,
-                        first_offset: 0,
-                    },
-                    [value, 0],
-                    false,
-                )
-                .unwrap();
-            assert_eq!(
-                packed.view(&words).unwrap().primitive(lookup),
-                if value < 300 {
-                    NavigationDatum::Missing
-                } else {
-                    NavigationDatum::Value(300)
-                }
-            );
+    fn update(
+        kind: NavigationKind,
+        storage_idx: usize,
+        domain: NavigationValueDomain,
+    ) -> NavigationUpdate {
+        NavigationUpdate {
+            kind,
+            storage_idx: storage_idx as u8,
+            value_idx: 0,
+            domain,
+            first_offset: 0,
         }
     }
 
+    fn expected_words<const W: usize>(
+        width: usize,
+        entry: NavigationDatum<[u64; 2]>,
+    ) -> NavigationDatum<[u64; W]> {
+        if width != W {
+            return NavigationDatum::Missing;
+        }
+        entry.map(|value| {
+            let mut words = [0; W];
+            words.copy_from_slice(&value[..W]);
+            words
+        })
+    }
+
     #[test]
-    fn packed_first_distinguishes_missing_null_and_value() {
+    fn packed_first_distinguishes_missing_null_and_value() -> Result<()> {
         let layout = NavigationLayout {
             num_nav_slots: 1,
             first_slots: vec![slot(0, NavigationValueDomain::Primitive)],
             ..Default::default()
         };
-        let packed = PackedNavigationLayout::try_new(&layout).unwrap();
+        let packed = PackedNavigationLayout::try_new(&layout)?;
         assert_eq!(packed.frame_words(), 2);
         let mut words = vec![0; packed.frame_words()];
+        let lookup = NavigationLookup::First { nav_slot: 0 };
+        let writer = update(NavigationKind::First, 0, NavigationValueDomain::Primitive);
+
         assert_eq!(
-            packed
-                .view(&words)
-                .unwrap()
-                .primitive(NavigationLookup::First { nav_slot: 0 }),
+            packed.view(&words)?.primitive(lookup),
             NavigationDatum::Missing
         );
         packed
-            .view_mut(&mut words)
-            .unwrap()
-            .apply_update(
-                NavigationUpdate {
-                    kind: NavigationKind::First,
-                    storage_idx: 0,
-                    domain: NavigationValueDomain::Primitive,
-                    value_idx: 0,
-                    first_offset: 0,
-                },
-                [99, 0],
-                true,
-            )
-            .unwrap();
+            .view_mut(&mut words)?
+            .apply_update(writer, [99, 0], true)?;
         assert_eq!(
-            packed
-                .view(&words)
-                .unwrap()
-                .primitive(NavigationLookup::First { nav_slot: 0 }),
+            packed.view(&words)?.primitive(lookup),
             NavigationDatum::Null
         );
         packed
-            .view_mut(&mut words)
-            .unwrap()
-            .apply_update(
-                NavigationUpdate {
-                    kind: NavigationKind::First,
-                    storage_idx: 0,
-                    domain: NavigationValueDomain::Primitive,
-                    value_idx: 0,
-                    first_offset: 0,
-                },
-                [7, 0],
-                false,
-            )
-            .unwrap();
+            .view_mut(&mut words)?
+            .apply_update(writer, [7, 0], false)?;
         assert_eq!(
-            packed
-                .view(&words)
-                .unwrap()
-                .primitive(NavigationLookup::First { nav_slot: 0 }),
+            packed.view(&words)?.primitive(lookup),
             NavigationDatum::Null
         );
+        Ok(())
     }
 
     #[test]
-    fn packed_views_preserve_all_domains() {
-        use NavigationKind::{First, Prev, PrevBuffer};
-        use NavigationValueDomain::{Decimal128, Primitive};
-        let first_and_previous = [
-            (First, [11, 12], false),
-            (Prev, [21, 22], false),
-            (Prev, [23, 24], false),
-        ];
-        let null_and_buffer = [
-            (Prev, [0, 0], true),
-            (PrevBuffer, [31, 32], false),
-            (PrevBuffer, [0, 0], true),
-            (PrevBuffer, [33, 34], false),
-        ];
-        let after_null_update = [(Prev, [35, 36], false)];
-        let lookups = |last_slot| {
-            [
-                NavigationLookup::First { nav_slot: 0 },
-                NavigationLookup::Last {
-                    nav_slot: last_slot,
-                },
-                NavigationLookup::Prev {
-                    nav_slot: last_slot,
-                },
-                NavigationLookup::PrevBuffer {
-                    buffer_idx: 0,
-                    offset: 1,
-                },
-                NavigationLookup::PrevBuffer {
-                    buffer_idx: 0,
-                    offset: 2,
-                },
-                NavigationLookup::PrevBuffer {
-                    buffer_idx: 0,
-                    offset: 3,
-                },
-                NavigationLookup::PrevBuffer {
-                    buffer_idx: 0,
-                    offset: 4,
-                },
-            ]
-        };
-
-        for (domain, last_slot) in [(Primitive, 1u8), (Decimal128, 2)] {
-            let width = domain.storage_width();
-            let last = slot(usize::from(last_slot), domain);
-            let layout = NavigationLayout {
-                num_nav_slots: usize::from(last_slot) + width,
-                num_prev_buffers: width,
-                first_slots: vec![slot(0, domain)],
-                first_offsets: vec![],
-                last_slots: vec![last],
-                prev_slots: vec![last],
-                prev_buffer_slots: vec![buffer(0, domain)],
-            };
-            let packed = PackedNavigationLayout::try_new(&layout).unwrap();
-            let mut words = vec![0; packed.frame_words()];
-            let apply =
-                |words: &mut [u64], updates: &[(NavigationKind, [u64; 2], bool)]| {
-                    let mut frame = packed.view_mut(words).unwrap();
-                    for &(kind, value, is_null) in updates {
-                        let writer = NavigationUpdate {
-                            kind,
-                            storage_idx: if kind == Prev { last_slot } else { 0 },
-                            domain,
-                            value_idx: 0,
-                            first_offset: 0,
-                        };
-                        frame.apply_update(writer, value, is_null).unwrap();
-                    }
-                };
-            let lookups = lookups(usize::from(last_slot));
-            match domain {
-                Primitive | NavigationValueDomain::Classifier => {
-                    assert_primitive_values(
-                        &packed,
-                        &words,
-                        &lookups,
-                        &[NavigationDatum::Missing; 7],
-                    );
-                    apply(&mut words, &first_and_previous);
-                    assert_primitive_values(
-                        &packed,
-                        &words,
-                        &lookups,
-                        &[
-                            NavigationDatum::Value(11),
-                            NavigationDatum::Value(23),
-                            NavigationDatum::Value(21),
-                            NavigationDatum::Missing,
-                            NavigationDatum::Missing,
-                            NavigationDatum::Missing,
-                            NavigationDatum::Missing,
-                        ],
-                    );
-                    apply(&mut words, &null_and_buffer);
-                    let expected = [
-                        NavigationDatum::Value(11),
-                        NavigationDatum::Null,
-                        NavigationDatum::Value(23),
-                        NavigationDatum::Value(33),
-                        NavigationDatum::Null,
-                        NavigationDatum::Value(31),
-                        NavigationDatum::Missing,
-                    ];
-                    assert_primitive_values(&packed, &words, &lookups, &expected);
-                    apply(&mut words, &after_null_update);
-                    let mut after_null = expected;
-                    after_null[1] = NavigationDatum::Value(35);
-                    after_null[2] = NavigationDatum::Null;
-                    assert_primitive_values(&packed, &words, &lookups, &after_null);
-                }
-
-                Decimal128 => {
-                    assert_d128_values(
-                        &packed,
-                        &words,
-                        &lookups,
-                        &[NavigationDatum::Missing; 7],
-                    );
-                    apply(&mut words, &first_and_previous);
-                    assert_d128_values(
-                        &packed,
-                        &words,
-                        &lookups,
-                        &[
-                            NavigationDatum::Value((11, 12)),
-                            NavigationDatum::Value((23, 24)),
-                            NavigationDatum::Value((21, 22)),
-                            NavigationDatum::Missing,
-                            NavigationDatum::Missing,
-                            NavigationDatum::Missing,
-                            NavigationDatum::Missing,
-                        ],
-                    );
-                    apply(&mut words, &null_and_buffer);
-                    let expected = [
-                        NavigationDatum::Value((11, 12)),
-                        NavigationDatum::Null,
-                        NavigationDatum::Value((23, 24)),
-                        NavigationDatum::Value((33, 34)),
-                        NavigationDatum::Null,
-                        NavigationDatum::Value((31, 32)),
-                        NavigationDatum::Missing,
-                    ];
-                    assert_d128_values(&packed, &words, &lookups, &expected);
-                    apply(&mut words, &after_null_update);
-                    let mut after_null = expected;
-                    after_null[1] = NavigationDatum::Value((35, 36));
-                    after_null[2] = NavigationDatum::Null;
-                    assert_d128_values(&packed, &words, &lookups, &after_null);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn arena_and_packed_views_agree_for_offsetted_first() {
+    fn packed_first_offsets_isolate_adjacent_slots() -> Result<()> {
+        use NavigationDatum::{Missing, Null, Value};
         use NavigationValueDomain::{Decimal128, Primitive};
 
         struct Case {
             offsets: [u8; 2],
             updates: [([u64; 2], bool); 4],
-            expected_prim: [[NavigationDatum<u64>; 2]; 4],
-            expected_dec: [[NavigationDatum<(u64, u64)>; 2]; 4],
+            expected: [[NavigationDatum<[u64; 2]>; 2]; 4],
         }
 
         let cases = [
@@ -989,52 +734,32 @@ mod tests {
             Case {
                 offsets: [1, 2],
                 updates: [
-                    ([10, 11], false), // 1st seen (offset 0) -> neither latches
-                    ([20, 21], false), // 2nd seen (offset 1) -> slot 0 latches value
-                    ([0, 0], true),    // 3rd seen (offset 2) -> slot 1 latches NULL
-                    ([40, 41], false), // 4th seen -> both stay latched
+                    ([10, 11], false),
+                    ([20, 21], false),
+                    ([0, 0], true),
+                    ([40, 41], false),
                 ],
-                expected_prim: [
-                    [NavigationDatum::Missing, NavigationDatum::Missing],
-                    [NavigationDatum::Value(20), NavigationDatum::Missing],
-                    [NavigationDatum::Value(20), NavigationDatum::Null],
-                    [NavigationDatum::Value(20), NavigationDatum::Null],
-                ],
-                expected_dec: [
-                    [NavigationDatum::Missing, NavigationDatum::Missing],
-                    [NavigationDatum::Value((20, 21)), NavigationDatum::Missing],
-                    [NavigationDatum::Value((20, 21)), NavigationDatum::Null],
-                    [NavigationDatum::Value((20, 21)), NavigationDatum::Null],
+                expected: [
+                    [Missing, Missing],
+                    [Value([20, 21]), Missing],
+                    [Value([20, 21]), Null],
+                    [Value([20, 21]), Null],
                 ],
             },
-            // Reversed offsets with non-null latches on both slots: slot 1 latches
-            // first, then slot 0 latches on the next row, verifying adjacent-slot
-            // isolation for single-word Primitive and two-word Decimal128 stores.
+            // Reversed offsets verify adjacent-slot isolation across 1- and 2-word stores.
             Case {
                 offsets: [2, 1],
                 updates: [
-                    ([10, 11], false), // 1st seen (offset 0) -> neither latches
-                    ([20, 21], false), // 2nd seen (offset 1) -> slot 1 latches value
-                    ([30, 31], false), // 3rd seen (offset 2) -> slot 0 latches value
-                    ([40, 41], false), // 4th seen -> both stay latched
+                    ([10, 11], false),
+                    ([20, 21], false),
+                    ([30, 31], false),
+                    ([40, 41], false),
                 ],
-                expected_prim: [
-                    [NavigationDatum::Missing, NavigationDatum::Missing],
-                    [NavigationDatum::Missing, NavigationDatum::Value(20)],
-                    [NavigationDatum::Value(30), NavigationDatum::Value(20)],
-                    [NavigationDatum::Value(30), NavigationDatum::Value(20)],
-                ],
-                expected_dec: [
-                    [NavigationDatum::Missing, NavigationDatum::Missing],
-                    [NavigationDatum::Missing, NavigationDatum::Value((20, 21))],
-                    [
-                        NavigationDatum::Value((30, 31)),
-                        NavigationDatum::Value((20, 21)),
-                    ],
-                    [
-                        NavigationDatum::Value((30, 31)),
-                        NavigationDatum::Value((20, 21)),
-                    ],
+                expected: [
+                    [Missing, Missing],
+                    [Missing, Value([20, 21])],
+                    [Value([30, 31]), Value([20, 21])],
+                    [Value([30, 31]), Value([20, 21])],
                 ],
             },
         ];
@@ -1049,62 +774,42 @@ mod tests {
             for case in &cases {
                 let layout = NavigationLayout {
                     num_nav_slots: width * 2,
-                    num_prev_buffers: 0,
                     first_slots: vec![slot(0, domain), slot(width, domain)],
-                    first_offsets: case
-                        .offsets
-                        .iter()
-                        .map(|&offset| usize::from(offset))
-                        .collect(),
-                    last_slots: vec![],
-                    prev_slots: vec![],
-                    prev_buffer_slots: vec![],
+                    first_offsets: case.offsets.map(usize::from).to_vec(),
+                    ..Default::default()
                 };
-                let packed = PackedNavigationLayout::try_new(&layout).unwrap();
+                let packed = PackedNavigationLayout::try_new(&layout)?;
                 let mut words = vec![0; packed.frame_words()];
 
-                for (step, &(val, is_null)) in case.updates.iter().enumerate() {
-                    for (storage_idx, target_offset) in
-                        [(0usize, case.offsets[0]), (width, case.offsets[1])]
+                for ((val, is_null), expected_row) in
+                    case.updates.into_iter().zip(case.expected)
+                {
+                    let mut frame = packed.view_mut(&mut words)?;
+                    for (storage_idx, first_offset) in
+                        [(0, case.offsets[0]), (width, case.offsets[1])]
                     {
                         let writer = NavigationUpdate {
-                            kind: NavigationKind::First,
-                            storage_idx: storage_idx as u8,
-                            domain,
-                            value_idx: 0,
-                            first_offset: target_offset,
+                            first_offset,
+                            ..update(NavigationKind::First, storage_idx, domain)
                         };
-                        packed
-                            .view_mut(&mut words)
-                            .unwrap()
-                            .apply_update(writer, val, is_null)
-                            .unwrap();
+                        frame.apply_update(writer, val, is_null)?;
                     }
-                    match domain {
-                        Primitive => assert_primitive_values(
-                            &packed,
-                            &words,
-                            &lookups,
-                            &case.expected_prim[step],
-                        ),
-                        Decimal128 => assert_d128_values(
-                            &packed,
-                            &words,
-                            &lookups,
-                            &case.expected_dec[step],
-                        ),
-                        NavigationValueDomain::Classifier => unreachable!(),
+                    let view = packed.view(&words)?;
+                    for (lookup, expected) in lookups.into_iter().zip(expected_row) {
+                        assert_eq!(
+                            view.primitive(lookup),
+                            expected_words::<1>(width, expected).map(|[v]| v),
+                        );
+                        assert_eq!(
+                            view.decimal128(lookup),
+                            expected_words::<2>(width, expected).map(|[lo, hi]| (lo, hi)),
+                        );
                     }
                 }
             }
         }
+        Ok(())
     }
-}
-
-#[cfg(test)]
-mod resolved_tests {
-    use super::*;
-    use crate::core::vm::{NavSlotInfo, PrevBufferInfo};
 
     #[test]
     fn resolved_reads_and_writes_match_logical_lookup_for_every_domain() -> Result<()> {
@@ -1114,20 +819,14 @@ mod resolved_tests {
             NavigationValueDomain::Classifier,
         ] {
             let width = domain.storage_width();
-            let slot = |index| NavSlotInfo {
-                symbol_idx: None,
-                nav_slot: index,
-                value_idx: 0,
-                domain,
-            };
             for first_offset in [0, 2, 300] {
                 let layout = NavigationLayout {
                     num_nav_slots: 3 * width,
                     num_prev_buffers: width,
-                    first_slots: vec![slot(0)],
+                    first_slots: vec![slot(0, domain)],
                     first_offsets: vec![first_offset],
-                    last_slots: vec![slot(width), slot(2 * width)],
-                    prev_slots: vec![slot(2 * width)],
+                    last_slots: vec![slot(width, domain), slot(2 * width, domain)],
+                    prev_slots: vec![slot(2 * width, domain)],
                     prev_buffer_slots: vec![PrevBufferInfo {
                         symbol_idx: None,
                         buffer_idx: 0,
@@ -1143,13 +842,7 @@ mod resolved_tests {
                     (NavigationKind::Prev, 2 * width),
                     (NavigationKind::PrevBuffer, 0),
                 ]
-                .map(|(kind, index)| NavigationUpdate {
-                    kind,
-                    storage_idx: index as u8,
-                    value_idx: 0,
-                    domain,
-                    first_offset: 0,
-                });
+                .map(|(kind, index)| update(kind, index, domain));
                 let resolved = updates.map(|u| packed.resolve_update(u).unwrap());
                 let mut logical = vec![0; packed.frame_words()];
                 let mut direct = logical.clone();
@@ -1176,41 +869,38 @@ mod resolved_tests {
                     },
                 ];
                 // Independent model: FIRST latches its ordinal, while the ring
-                // retains four newest rows. Outer None is Missing, inner None is NULL.
-                let mut first: Option<Option<[u64; 2]>> = None;
-                let mut history = std::collections::VecDeque::new();
+                // retains four newest rows.
+                let mut first = NavigationDatum::Missing;
+                let mut history = VecDeque::new();
                 for row in 0..=306 {
+                    let at = |idx| {
+                        history
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(NavigationDatum::Missing)
+                    };
                     let expected = [
                         first,
-                        history.front().copied(),
-                        history.front().copied(),
-                        history.get(1).copied(),
-                        history.front().copied(),
-                        history.get(2).copied(),
-                        None, // Offset 5 is outside the four-row ring.
+                        at(0),
+                        at(0),
+                        at(1),
+                        at(0),
+                        at(2),
+                        NavigationDatum::Missing, // Offset 5 is outside the four-row ring.
                     ];
                     for (lookup, expected) in lookups.into_iter().zip(expected) {
-                        let expected_one = match (width, expected) {
-                            (1, Some(Some(value))) => NavigationDatum::Value([value[0]]),
-                            (1, Some(None)) => NavigationDatum::Null,
-                            _ => NavigationDatum::Missing,
-                        };
-                        let expected_two = match (width, expected) {
-                            (2, Some(Some(value))) => NavigationDatum::Value(value),
-                            (2, Some(None)) => NavigationDatum::Null,
-                            _ => NavigationDatum::Missing,
-                        };
+                        let expected_one = expected_words::<1>(width, expected);
+                        let expected_two = expected_words::<2>(width, expected);
                         for words in [&logical, &direct] {
-                            let frame = packed.view(words)?;
-                            let view = NavigationReadView::Packed(frame);
+                            let view = packed.view(words)?;
                             let read = packed.resolve(lookup);
                             assert_eq!(
-                                frame.read_words::<1>(lookup),
+                                view.read_words::<1>(lookup),
                                 expected_one,
                                 "{domain:?} FIRST({first_offset}) row {row} {lookup:?}"
                             );
                             assert_eq!(
-                                frame.read_words::<2>(lookup),
+                                view.read_words::<2>(lookup),
                                 expected_two,
                                 "{domain:?} FIRST({first_offset}) row {row} {lookup:?}"
                             );
@@ -1226,6 +916,16 @@ mod resolved_tests {
                                 expected_two,
                                 "{domain:?} FIRST({first_offset}) row {row} {lookup:?}"
                             );
+                            assert_eq!(
+                                view.primitive(lookup),
+                                expected_one.map(|[v]| v),
+                                "{domain:?} FIRST({first_offset}) row {row} {lookup:?}"
+                            );
+                            assert_eq!(
+                                view.decimal128(lookup),
+                                expected_two.map(|[lo, hi]| (lo, hi)),
+                                "{domain:?} FIRST({first_offset}) row {row} {lookup:?}"
+                            );
                         }
                     }
                     if row == 306 {
@@ -1233,15 +933,19 @@ mod resolved_tests {
                     }
                     let value = [row as u64, u64::MAX - row as u64];
                     let is_null = row % 3 == 1 || row == 2 || row == 305;
-                    for (update, resolved) in updates.into_iter().zip(resolved) {
+                    for (writer, resolved) in updates.into_iter().zip(resolved) {
                         packed
                             .view_mut(&mut logical)?
-                            .apply_update(update, value, is_null)?;
+                            .apply_update(writer, value, is_null)?;
                         resolved.apply(&mut direct, value, is_null);
                     }
-                    let entry = if is_null { None } else { Some(value) };
+                    let entry = if is_null {
+                        NavigationDatum::Null
+                    } else {
+                        NavigationDatum::Value(value)
+                    };
                     if row == first_offset {
-                        first = Some(entry);
+                        first = entry;
                     }
                     history.push_front(entry);
                     history.truncate(4);
@@ -1253,13 +957,11 @@ mod resolved_tests {
 
     #[test]
     fn prev_buffer_supports_deep_history_up_to_max_prev_depth() -> Result<()> {
-        use crate::core::vm::{MAX_PREV_DEPTH, PrevBufferInfo};
-
         for domain in [
             NavigationValueDomain::Primitive,
             NavigationValueDomain::Decimal128,
         ] {
-            for depth in [10usize, MAX_PREV_DEPTH] {
+            for depth in [10, MAX_PREV_DEPTH] {
                 let width = domain.storage_width();
                 let layout = NavigationLayout {
                     prev_buffer_slots: vec![PrevBufferInfo {
@@ -1270,25 +972,26 @@ mod resolved_tests {
                         domain,
                     }],
                     num_prev_buffers: width,
-                    ..NavigationLayout::default()
+                    ..Default::default()
                 };
                 let packed = PackedNavigationLayout::try_new(&layout)?;
-                let update = NavigationUpdate {
-                    kind: NavigationKind::PrevBuffer,
+                let resolved = packed.resolve_update(update(
+                    NavigationKind::PrevBuffer,
+                    0,
                     domain,
-                    storage_idx: 0,
-                    value_idx: 0,
-                    first_offset: 0,
-                };
-                let resolved = packed.resolve_update(update)?;
-                let mut words = vec![0u64; packed.frame_words()];
-                let mut history = std::collections::VecDeque::new();
+                ))?;
+                let mut words = vec![0; packed.frame_words()];
+                let mut history = VecDeque::new();
                 let total_rows = depth + 15;
                 for row in 0..total_rows {
                     let val = [row as u64 + 1, u64::MAX - row as u64];
                     let is_null = row % 5 == 2;
                     resolved.apply(&mut words, val, is_null);
-                    history.push_front(if is_null { None } else { Some(val) });
+                    history.push_front(if is_null {
+                        NavigationDatum::Null
+                    } else {
+                        NavigationDatum::Value(val)
+                    });
                     history.truncate(depth + 1);
 
                     let frame = packed.view(&words)?;
@@ -1297,33 +1000,18 @@ mod resolved_tests {
                             buffer_idx: 0,
                             offset: check_depth + 1,
                         };
-                        match (width, history.get(check_depth).copied()) {
-                            (1, Some(Some(v))) => assert_eq!(
-                                frame.read_words::<1>(lookup),
-                                NavigationDatum::Value([v[0]])
-                            ),
-                            (1, Some(None)) => assert_eq!(
-                                frame.read_words::<1>(lookup),
-                                NavigationDatum::Null
-                            ),
-                            (1, None) => assert_eq!(
-                                frame.read_words::<1>(lookup),
-                                NavigationDatum::Missing
-                            ),
-                            (2, Some(Some(v))) => assert_eq!(
-                                frame.read_words::<2>(lookup),
-                                NavigationDatum::Value(v)
-                            ),
-                            (2, Some(None)) => assert_eq!(
-                                frame.read_words::<2>(lookup),
-                                NavigationDatum::Null
-                            ),
-                            (2, None) => assert_eq!(
-                                frame.read_words::<2>(lookup),
-                                NavigationDatum::Missing
-                            ),
-                            _ => unreachable!(),
-                        }
+                        let expected = history
+                            .get(check_depth)
+                            .copied()
+                            .unwrap_or(NavigationDatum::Missing);
+                        assert_eq!(
+                            frame.read_words::<1>(lookup),
+                            expected_words::<1>(width, expected),
+                        );
+                        assert_eq!(
+                            frame.read_words::<2>(lookup),
+                            expected_words::<2>(width, expected),
+                        );
                     }
                 }
             }

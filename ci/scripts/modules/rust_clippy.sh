@@ -16,4 +16,4 @@
 
 set -e
 
-cargo clippy --all-targets --workspace --all-features -- -D warnings
+cargo clippy --all-targets --workspace --all-features "$@" -- -D warnings

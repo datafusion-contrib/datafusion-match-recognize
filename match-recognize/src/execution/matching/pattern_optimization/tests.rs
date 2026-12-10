@@ -20,6 +20,7 @@ use crate::config::MatchRecognizeConfig;
 use crate::core::{
     AbsoluteRow, NormalizedPattern, Pattern, RepetitionQuantifier, Symbol, SymbolId,
 };
+use crate::execution::matching::program::contracts::ExecutableMatchProgramInput;
 use crate::execution::matching::row_loop::compiled_program::{
     StartCondition, StaticStartWindow,
 };
@@ -74,10 +75,11 @@ fn matcher_for_pattern(
     matcher_for_normalized(NormalizedPattern::Ast(pattern), symbols, config)
 }
 
-fn matcher_for_normalized(
+fn matcher_for_normalized_with(
     normalized_pattern: NormalizedPattern,
     symbols: &[&str],
     config: &MatchRecognizeConfig,
+    configure: impl FnOnce(&mut ExecutableMatchProgramInput),
 ) -> PatternMatcher {
     let symbols = symbols
         .iter()
@@ -96,8 +98,39 @@ fn matcher_for_normalized(
         )
     }));
     let schema = Arc::new(Schema::new(fields));
-    build_test_matcher(schema, normalized_pattern, automaton, config, |_| {})
+    build_test_matcher(schema, normalized_pattern, automaton, config, configure)
         .expect("matcher should build")
+}
+
+fn matcher_for_normalized(
+    normalized_pattern: NormalizedPattern,
+    symbols: &[&str],
+    config: &MatchRecognizeConfig,
+) -> PatternMatcher {
+    matcher_for_normalized_with(normalized_pattern, symbols, config, |_| {})
+}
+
+fn compact_matcher_for_normalized(
+    normalized_pattern: NormalizedPattern,
+    symbols: &[&str],
+) -> PatternMatcher {
+    use crate::core::vm::RegisterLayout;
+    use crate::execution::matching::test_symbol_programs_with_vm_for_automaton;
+
+    matcher_for_normalized_with(
+        normalized_pattern,
+        symbols,
+        &MatchRecognizeConfig::default(),
+        |input| {
+            input.symbols.symbol_programs = test_symbol_programs_with_vm_for_automaton(
+                input.symbols.automaton.as_ref(),
+                &[],
+                &[],
+                vec![Vec::new(); symbols.len()],
+                RegisterLayout::empty_compact(0),
+            );
+        },
+    )
 }
 
 fn single_symbol_matcher(config: &MatchRecognizeConfig) -> PatternMatcher {
@@ -107,12 +140,8 @@ fn single_symbol_matcher(config: &MatchRecognizeConfig) -> PatternMatcher {
 struct PresenceProvider<'a>(&'a [bool]);
 
 impl BoolColumnProvider for PresenceProvider<'_> {
-    fn locate_with_work(
-        &self,
-        _row: usize,
-        _completed: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<Option<RowLocation>> {
-        Ok(None)
+    fn locate(&self, _row: usize) -> Option<RowLocation> {
+        None
     }
 
     fn get_bool_with_loc(&self, _symbol_id: SymbolId, _loc: RowLocation) -> bool {
@@ -207,26 +236,12 @@ fn absent_symbol_pruning_requires_a_complete_final_window() {
     let disabled_matcher = single_symbol_matcher(&disabled);
     assert!(!disabled_matcher.should_prune_absent_symbols(true, 0, 4, 4));
 
-    let no_skip_matcher = {
-        let pattern = NormalizedPattern::Ast(named("A"));
-        let symbols = vec!["A".to_string()];
-        let automaton = Arc::new(
-            CompiledAutomaton::compile(&pattern, &symbols)
-                .expect("compiled automaton should build"),
-        );
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::UInt32, false),
-            Field::new(crate::core::symbol_col_name("A"), DataType::Boolean, false),
-        ]));
-        build_test_matcher(
-            schema,
-            pattern,
-            automaton,
-            &MatchRecognizeConfig::default(),
-            |input| input.has_deferred_history_operations = true,
-        )
-        .expect("matcher should build")
-    };
+    let no_skip_matcher = matcher_for_normalized_with(
+        NormalizedPattern::Ast(named("A")),
+        &["A"],
+        &MatchRecognizeConfig::default(),
+        |input| input.has_deferred_history_operations = true,
+    );
     assert!(!no_skip_matcher.program.can_skip_candidate_evaluation());
     assert!(!no_skip_matcher.should_prune_absent_symbols(true, 0, 4, 4));
 }
@@ -641,7 +656,10 @@ fn pruning_scans_only_static_symbols_and_preserves_evaluator_facts() {
         .user()
         .expect("base symbol must keep its executable program");
     assert_eq!(a_program.id(), a_id);
-    assert_eq!(a_program.mode(), crate::core::SymbolEvalMode::Incremental);
+    assert_eq!(
+        a_program.evaluator().mode(),
+        crate::core::SymbolEvalMode::Incremental
+    );
     assert!(Arc::ptr_eq(
         a_program.evaluator().source_expr().unwrap(),
         &predicate
@@ -697,52 +715,13 @@ fn pruned_recompile_uses_matcher_compile_limits() {
 
 #[test]
 fn runtime_absence_variant_lease_survives_cache_and_configured_aliases() {
-    use crate::core::vm::{RegisterLayout, VmTier};
-    use crate::execution::matching::test_symbol_programs_with_vm_for_automaton;
-
     for (inline_lane, replace_variant) in [(false, false), (true, false), (true, true)] {
         let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
             Pattern::Repetition(Box::new(named("A")), RepetitionQuantifier::OneOrMore),
             Pattern::Repetition(Box::new(named("B")), RepetitionQuantifier::ZeroOrMore),
             named("C"),
         ]));
-        let symbols = ["A", "B", "C"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        let automaton = Arc::new(
-            CompiledAutomaton::compile(&pattern, &symbols)
-                .expect("compiled automaton should build"),
-        );
-        let mut fields = vec![Field::new("id", DataType::UInt32, false)];
-        fields.extend(symbols.iter().map(|symbol| {
-            Field::new(
-                crate::core::symbol_col_name(symbol),
-                DataType::Boolean,
-                false,
-            )
-        }));
-        let schema = Arc::new(Schema::new(fields));
-        let symbol_programs = test_symbol_programs_with_vm_for_automaton(
-            automaton.as_ref(),
-            &[],
-            &[],
-            vec![Vec::new(); symbols.len()],
-            RegisterLayout::builder(0, vec![])
-                .vm_tier(VmTier::Compact)
-                .try_build()
-                .unwrap(),
-        );
-        let mut matcher = build_test_matcher(
-            schema,
-            pattern,
-            automaton,
-            &MatchRecognizeConfig::default(),
-            |input| {
-                input.symbols.symbol_programs = symbol_programs;
-            },
-        )
-        .expect("matcher should build");
+        let mut matcher = compact_matcher_for_normalized(pattern, &["A", "B", "C"]);
         matcher.services.absent_symbol_cache = AbsentSymbolCache::with_capacity(1);
         let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
         let memory = MemoryConsumer::new("full-absence-variant-test").register(&pool);
@@ -826,12 +805,8 @@ struct Provider {
     reads: Cell<usize>,
 }
 impl BoolColumnProvider for Provider {
-    fn locate_with_work(
-        &self,
-        row: usize,
-        _: &mut dyn FnMut(usize) -> Result<()>,
-    ) -> Result<Option<RowLocation>> {
-        Ok((row < self.num_rows()).then_some(RowLocation { local_row: row }))
+    fn locate(&self, row: usize) -> Option<RowLocation> {
+        (row < self.num_rows()).then_some(RowLocation { local_row: row })
     }
     fn get_bool_with_loc(&self, symbol: SymbolId, row: RowLocation) -> bool {
         self.get_bool_from_col_with_loc(
@@ -938,9 +913,6 @@ fn cache_eviction_preserves_a_live_graph_lease() {
 
 #[test]
 fn runtime_specialization_omits_optional_probe_remap_on_finite_pool() {
-    use crate::core::vm::{RegisterLayout, VmTier};
-    use crate::execution::matching::test_symbol_programs_with_vm_for_automaton;
-
     let perm4 =
         Pattern::Permute(["A", "B", "C", "D"].map(|n| Symbol::Named(n.into())).into());
     let pattern = Pattern::Concat(vec![
@@ -954,33 +926,11 @@ fn runtime_specialization_omits_optional_probe_remap_on_finite_pool() {
         Pattern::Symbol(Symbol::Start),
         perm4,
     ]));
-    let symbols: Vec<String> = ["A", "B", "C", "D", "Z", "Q"].map(String::from).into();
     let build_matcher = |infinite_pool: bool| {
-        let normalized = NormalizedPattern::Ast(pattern.clone());
-        let automaton =
-            Arc::new(CompiledAutomaton::compile(&normalized, &symbols).unwrap());
-        let mut fields = vec![Field::new("id", DataType::UInt32, false)];
-        fields.extend(symbols.iter().map(|s| {
-            Field::new(crate::core::symbol_col_name(s), DataType::Boolean, false)
-        }));
-        let symbol_programs = test_symbol_programs_with_vm_for_automaton(
-            automaton.as_ref(),
-            &[],
-            &[],
-            vec![Vec::new(); symbols.len()],
-            RegisterLayout::builder(0, vec![])
-                .vm_tier(VmTier::Compact)
-                .try_build()
-                .unwrap(),
-        );
-        build_test_matcher(
-            Arc::new(Schema::new(fields)),
-            normalized,
-            automaton,
-            &MatchRecognizeConfig::default(),
-            |input| input.symbols.symbol_programs = symbol_programs,
+        compact_matcher_for_normalized(
+            NormalizedPattern::Ast(pattern.clone()),
+            &["A", "B", "C", "D", "Z", "Q"],
         )
-        .unwrap()
         .with_infinite_memory_pool(infinite_pool)
     };
     let measure = |matcher: &PatternMatcher, pool: &Arc<dyn MemoryPool>| {

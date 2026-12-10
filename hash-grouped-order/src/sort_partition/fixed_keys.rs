@@ -126,8 +126,6 @@ pub(super) struct FixedColSpec {
     pub(super) flip: u64,
     pub(super) null_rank: u8,
     pub(super) valid_rank: u8,
-    /// Bit shift within a packed `u128` key (used only when `total_bits <= 128`).
-    pub(super) u128_shift: u32,
 }
 
 /// Storage abstraction unifying single-batch slice access (`BatchFixedCol`) and
@@ -462,15 +460,9 @@ pub(super) enum MultiPackMode {
     PackedU64,
     /// Total encoded bits <= 128 (`24 bytes/row` in `[u64; 2]`).
     PackedU128,
-    /// Three columns, each fitting in one `u64` (`width + has_nulls <= 64`),
-    /// with 129..=192 total encoded bits (`32 bytes/row` in `[u64; 3]`).
-    PerWordU192,
-    /// Four columns, each fitting in one `u64` (`width + has_nulls <= 64`),
-    /// with 193..=256 total encoded bits (`40 bytes/row` in `[u64; 4]`).
-    PerWordU256,
-    /// Total encoded bits <= 192 (even with nullable 64-bit columns) (`32 bytes/row` in `[u64; 3]`).
+    /// Total encoded bits <= 192 (`32 bytes/row` in `[u64; 3]`).
     PackedU192,
-    /// Total encoded bits <= 256 (even with nullable 64-bit columns) (`40 bytes/row` in `[u64; 4]`).
+    /// Total encoded bits <= 256 (`40 bytes/row` in `[u64; 4]`).
     PackedU256,
     PackedU320,
     PackedU384,
@@ -480,14 +472,6 @@ pub(super) enum MultiPackMode {
     FullNullable,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(super) struct WordEncSpec {
-    has_nulls: bool,
-    flip: u64,
-    valid_rank_shifted: u64,
-    null_rank_shifted: u64,
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct PackedNullableFieldSpec {
     has_nulls: bool,
@@ -495,7 +479,7 @@ pub(super) struct PackedNullableFieldSpec {
     flip: u64,
     valid_hi: u128,
     null_hi: u128,
-    pub(super) lsb_shift: u32,
+    lsb_shift: u32,
 }
 
 /// Derive an 8-bit per-column nullability mask from prepared fixed columns.
@@ -516,24 +500,7 @@ pub(super) fn prepared_null_mask(
 }
 
 #[inline(always)]
-pub(super) fn encode_word<S: FixedStorage>(
-    col: &FixedCol<S>,
-    pos: S::Pos,
-    spec: &WordEncSpec,
-) -> u64 {
-    if spec.has_nulls {
-        if col.is_valid(pos) {
-            spec.valid_rank_shifted | col.sortable_key(pos, spec.flip)
-        } else {
-            spec.null_rank_shifted
-        }
-    } else {
-        col.sortable_key(pos, spec.flip)
-    }
-}
-
-#[inline(always)]
-pub(super) fn packed_field_value<S: FixedStorage>(
+fn packed_field_value<S: FixedStorage>(
     col: &FixedCol<S>,
     spec: &PackedNullableFieldSpec,
     pos: S::Pos,
@@ -542,49 +509,6 @@ pub(super) fn packed_field_value<S: FixedStorage>(
         return spec.null_hi;
     }
     spec.valid_hi | u128::from(col.sortable_key(pos, spec.flip))
-}
-
-pub(super) fn build_word_enc_specs(
-    cols: &[FixedColSpec],
-    null_mask: u8,
-) -> [WordEncSpec; MAX_FIXED_MULTI_COLS] {
-    let mut specs = [WordEncSpec {
-        has_nulls: false,
-        flip: 0,
-        valid_rank_shifted: 0,
-        null_rank_shifted: 0,
-    }; MAX_FIXED_MULTI_COLS];
-    for (i, spec) in cols.iter().enumerate() {
-        let has_nulls = (null_mask & (1u8 << i)) != 0;
-        specs[i] = WordEncSpec {
-            has_nulls,
-            flip: spec.flip,
-            valid_rank_shifted: if has_nulls {
-                u64::from(spec.valid_rank) << spec.width
-            } else {
-                0
-            },
-            null_rank_shifted: if has_nulls {
-                u64::from(spec.null_rank) << spec.width
-            } else {
-                0
-            },
-        };
-    }
-    specs
-}
-
-pub(super) fn build_packed_u64_spec(
-    cols: &[FixedColSpec],
-    null_mask: u8,
-) -> [(WordEncSpec, u32); MAX_FIXED_MULTI_COLS] {
-    let mut enc = build_word_enc_specs(cols, null_mask).map(|spec| (spec, 0));
-    let mut shift = 0;
-    for (col, (spec, offset)) in cols.iter().zip(&mut enc).rev() {
-        *offset = shift;
-        shift += col.width + u32::from(spec.has_nulls);
-    }
-    enc
 }
 
 pub(super) fn build_packed_nullable_spec(
@@ -633,27 +557,6 @@ pub(super) fn extract_single<K>(
     move |rows, out| out.extend(rows.iter().map(|&r| (key(r), r)))
 }
 
-pub(super) fn sort_single_scratch<K: Copy + Ord>(
-    rows: &mut [RowRef],
-    scratch: &mut Vec<(K, RowRef)>,
-    key: impl Fn(RowRef) -> K,
-) -> SortOutcome {
-    scratch.clear();
-    scratch.reserve(rows.len());
-    let mut previous = None;
-    let mut ordered = true;
-    for &r in rows.iter() {
-        let k = key(r);
-        ordered &= previous.is_none_or(|prev| prev <= (k, r));
-        previous = Some((k, r));
-        scratch.push((k, r));
-    }
-    if ordered {
-        return SortOutcome::SkippedAlreadyOrdered;
-    }
-    sort_and_copy_rows(rows, scratch)
-}
-
 pub(super) fn try_sort_scratch<K: Copy + Ord>(
     rows: &mut [RowRef],
     scratch: &mut Vec<(K, RowRef)>,
@@ -692,95 +595,16 @@ fn sort_and_copy_rows<K: Ord>(
 }
 
 #[inline]
-pub(super) fn extract_packed_u64(
-    prepared: &[PreparedFixedCol],
-    enc: &[(WordEncSpec, u32)],
-    chunk: &[RowRef],
-    out: &mut Vec<(u64, RowRef)>,
-) {
-    out.extend(chunk.iter().map(|&r| {
-        let pos = (r.batch_idx as usize, r.row_idx as usize);
-        let mut key = 0_u64;
-        for (col, (spec, shift)) in prepared.iter().zip(enc) {
-            key |= encode_word(col, pos, spec) << shift;
-        }
-        (key, r)
-    }));
-}
-
-#[inline]
-pub(super) fn extract_packed_u128_non_null(
-    prepared: &[PreparedFixedCol],
-    cols: &[FixedColSpec],
-    chunk: &[RowRef],
-    out: &mut Vec<([u64; 2], RowRef)>,
-) {
-    match cols.len() {
-        2 => {
-            let (c0, c1) = (&prepared[0], &prepared[1]);
-            let (f0, s0, f1) = (cols[0].flip, cols[0].u128_shift, cols[1].flip);
-            out.extend(chunk.iter().map(|&r| {
-                let pos = (r.batch_idx as usize, r.row_idx as usize);
-                let raw = (u128::from(c0.sortable_key(pos, f0)) << s0)
-                    | u128::from(c1.sortable_key(pos, f1));
-                ([(raw >> 64) as u64, raw as u64], r)
-            }));
-        }
-        3 => {
-            let (c0, c1, c2) = (&prepared[0], &prepared[1], &prepared[2]);
-            let (f0, s0) = (cols[0].flip, cols[0].u128_shift);
-            let (f1, s1) = (cols[1].flip, cols[1].u128_shift);
-            let f2 = cols[2].flip;
-            out.extend(chunk.iter().map(|&r| {
-                let pos = (r.batch_idx as usize, r.row_idx as usize);
-                let raw = (u128::from(c0.sortable_key(pos, f0)) << s0)
-                    | (u128::from(c1.sortable_key(pos, f1)) << s1)
-                    | u128::from(c2.sortable_key(pos, f2));
-                ([(raw >> 64) as u64, raw as u64], r)
-            }));
-        }
-        _ => {
-            out.extend(chunk.iter().map(|&r| {
-                let pos = (r.batch_idx as usize, r.row_idx as usize);
-                let mut raw = 0_u128;
-                for (col, spec) in prepared.iter().zip(cols.iter()) {
-                    raw |=
-                        u128::from(col.sortable_key(pos, spec.flip)) << spec.u128_shift;
-                }
-                ([(raw >> 64) as u64, raw as u64], r)
-            }));
-        }
-    }
-}
-
-#[inline]
-pub(super) fn extract_packed_u128_nullable(
-    prepared: &[PreparedFixedCol],
+pub(super) fn packed_key_u64<S: FixedStorage>(
+    cols: &[FixedCol<S>],
     enc: &[PackedNullableFieldSpec],
-    chunk: &[RowRef],
-    out: &mut Vec<([u64; 2], RowRef)>,
-) {
-    out.extend(chunk.iter().map(|&r| {
-        let pos = (r.batch_idx as usize, r.row_idx as usize);
-        let mut raw = 0_u128;
-        for (col, spec) in prepared.iter().zip(enc) {
-            raw |= packed_field_value(col, spec, pos) << spec.lsb_shift;
-        }
-        ([(raw >> 64) as u64, raw as u64], r)
-    }));
-}
-
-pub(super) fn extract_per_word_u64<const N: usize>(
-    prepared: &[PreparedFixedCol],
-    specs: &[WordEncSpec; MAX_FIXED_MULTI_COLS],
-    chunk: &[RowRef],
-    out: &mut Vec<([u64; N], RowRef)>,
-) {
-    out.extend(chunk.iter().map(|&r| {
-        let pos = (r.batch_idx as usize, r.row_idx as usize);
-        let key = std::array::from_fn(|i| encode_word(&prepared[i], pos, &specs[i]));
-        (key, r)
-    }));
+    pos: S::Pos,
+) -> u64 {
+    let mut key = 0_u64;
+    for (col, spec) in cols.iter().zip(enc) {
+        key |= (packed_field_value(col, spec, pos) as u64) << spec.lsb_shift;
+    }
+    key
 }
 
 /// Pack fields into most-significant-word-first keys for lexicographic comparison.
@@ -804,57 +628,25 @@ pub(super) fn packed_key<const W: usize, S: FixedStorage>(
     key
 }
 
-#[inline]
-pub(super) fn extract_packed<const W: usize>(
-    prepared: &[PreparedFixedCol],
-    enc: &[PackedNullableFieldSpec],
-    chunk: &[RowRef],
-    out: &mut Vec<([u64; W], RowRef)>,
-) {
-    out.extend(chunk.iter().map(|&r| {
-        (
-            packed_key(prepared, enc, (r.batch_idx as usize, r.row_idx as usize)),
-            r,
-        )
-    }));
-}
-
 pub(super) fn select_multi_pack_mode(
     cols: &[FixedColSpec],
     null_mask: u8,
 ) -> MultiPackMode {
-    let mut total_bits = 0u32;
-    let mut all_fit_u64_word = true;
-    for (i, spec) in cols.iter().enumerate() {
-        let col_nullable = (null_mask & (1u8 << i)) != 0;
-        let enc_width = spec.width + u32::from(col_nullable);
-        total_bits += enc_width;
-        if enc_width > 64 {
-            all_fit_u64_word = false;
-        }
-    }
-    if total_bits <= 64 {
-        MultiPackMode::PackedU64
-    } else if total_bits <= 128 {
-        MultiPackMode::PackedU128
-    } else if all_fit_u64_word && cols.len() == 3 {
-        MultiPackMode::PerWordU192
-    } else if total_bits <= 192 {
-        MultiPackMode::PackedU192
-    } else if all_fit_u64_word && cols.len() == 4 {
-        MultiPackMode::PerWordU256
-    } else if total_bits <= 256 {
-        MultiPackMode::PackedU256
-    } else if total_bits <= 320 {
-        MultiPackMode::PackedU320
-    } else if total_bits <= 384 {
-        MultiPackMode::PackedU384
-    } else if total_bits <= 448 {
-        MultiPackMode::PackedU448
-    } else if total_bits <= 512 {
-        MultiPackMode::PackedU512
-    } else {
-        MultiPackMode::FullNullable
+    let total_bits: u32 = cols
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| spec.width + u32::from((null_mask & (1u8 << i)) != 0))
+        .sum();
+    match total_bits {
+        0..=64 => MultiPackMode::PackedU64,
+        65..=128 => MultiPackMode::PackedU128,
+        129..=192 => MultiPackMode::PackedU192,
+        193..=256 => MultiPackMode::PackedU256,
+        257..=320 => MultiPackMode::PackedU320,
+        321..=384 => MultiPackMode::PackedU384,
+        385..=448 => MultiPackMode::PackedU448,
+        449..=512 => MultiPackMode::PackedU512,
+        _ => MultiPackMode::FullNullable,
     }
 }
 

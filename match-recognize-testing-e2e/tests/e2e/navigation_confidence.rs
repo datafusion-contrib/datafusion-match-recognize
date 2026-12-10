@@ -26,8 +26,18 @@ async fn navigation_outputs_match_literals_across_execution_variants() -> TestRe
             let label = format!("{} {}", case.name, variant.name);
             // These test_cases either have a total output order or return one row.
             // Sorting here would hide wrong match/sequence delivery order.
-            let rows = run_query_lines(&ctx, case.query, &label).await?;
+            let (rows, plan) =
+                confidence::run_query_with_plan(&ctx, case.query, &label).await?;
             assert_eq!(rows, case.expected_rows, "{label}");
+            if case.name == "downstream_first_last_respect_qualifying_nulls" {
+                let display = datafusion::physical_plan::displayable(plan.as_ref())
+                    .indent(true)
+                    .to_string();
+                assert!(
+                    display.contains("AggregateExec"),
+                    "{label}: expected downstream AggregateExec\n{display}"
+                );
+            }
         }
     }
     Ok(())

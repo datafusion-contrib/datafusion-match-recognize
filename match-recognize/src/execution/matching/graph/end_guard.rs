@@ -71,7 +71,7 @@ pub(crate) fn can_finish(
     if row >= provider.num_rows() {
         return Ok(true);
     }
-    let Some(location) = provider.locate_with_work(row, completed)? else {
+    let Some(location) = provider.locate(row) else {
         return Ok(true);
     };
     for &symbol in symbols {

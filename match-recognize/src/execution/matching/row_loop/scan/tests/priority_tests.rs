@@ -86,14 +86,13 @@ impl OrderedHarness {
             })
             .unwrap();
         matcher.force_generic_scan_for_test(!compact);
-        let provider = MultiBatchBoolColumns::with_offsets(
-            std::iter::once(vec![BooleanArray::from(vec![false; rows])])
-                .chain(arrays.into_iter().map(|array| vec![array]))
+        let provider = MultiBatchBoolColumns::from_columns(
+            std::iter::once(Some(BooleanArray::from(vec![false; rows])))
+                .chain(arrays.into_iter().map(Some))
                 .collect(),
             vec![],
             vec![],
-            vec![rows],
-            vec![0],
+            rows,
         );
         Self {
             matcher,
@@ -134,7 +133,7 @@ impl OrderedHarness {
         panic!("ordered scan did not finish");
     }
     fn labels(&self, ctx: &ScanContext) -> Vec<Sym> {
-        let mut node = Some(ctx.scan_state.incumbent.unwrap().best_match.path_end);
+        let mut node = Some(ctx.scan_state.incumbent.unwrap().path_end);
         let mut labels = Vec::new();
         while let Some(index) = node {
             let entry = &ctx.thread_store.node_arena[index as usize];

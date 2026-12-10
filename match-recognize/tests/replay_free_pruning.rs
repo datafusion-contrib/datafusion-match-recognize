@@ -404,6 +404,12 @@ fn metrics(plan: &Arc<dyn ExecutionPlan>) -> Replay {
     r
 }
 
+fn scan_routes(plan: &Arc<dyn ExecutionPlan>) -> (usize, usize) {
+    let m = find_mr(plan).metrics().expect("matcher metrics");
+    let g = |k| m.sum_by_name(k).map_or(0, |v| v.as_usize());
+    (g("route.scan.specialized"), g("route.scan.generic"))
+}
+
 fn replay_tag(m: Replay) -> String {
     let fl = if m.2 > 0 { ">0" } else { "0" };
     format!("replay={}/{} floor={fl}", m.0, m.1)
@@ -438,6 +444,25 @@ async fn run_raw(
     run_raw_opts(bs, sort, sql, cap, off, None).await
 }
 
+async fn run_raw_with_routes(
+    bs: &[RecordBatch],
+    sort: &[&str],
+    sql: &str,
+    cap: usize,
+    off: bool,
+    yield_us: Option<usize>,
+) -> Result<(Vec<RecordBatch>, Replay, (usize, usize))> {
+    let (ctx, pool) = ctx_opts(off, bs, sort, cap, yield_us)?;
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let res = collect(plan.clone(), ctx.task_ctx()).await;
+    let (m, routes) = (metrics(&plan), scan_routes(&plan));
+    drop(plan);
+    if let Some(p) = &pool {
+        assert_eq!(p.reserved(), 0, "pool leaked bytes");
+    }
+    Ok((res?, m, routes))
+}
+
 async fn run_raw_opts(
     bs: &[RecordBatch],
     sort: &[&str],
@@ -446,15 +471,8 @@ async fn run_raw_opts(
     off: bool,
     yield_us: Option<usize>,
 ) -> Result<(Vec<RecordBatch>, Replay)> {
-    let (ctx, pool) = ctx_opts(off, bs, sort, cap, yield_us)?;
-    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
-    let res = collect(plan.clone(), ctx.task_ctx()).await;
-    let m = metrics(&plan);
-    drop(plan);
-    if let Some(p) = &pool {
-        assert_eq!(p.reserved(), 0, "pool leaked bytes");
-    }
-    Ok((res?, m))
+    let (res, m, _) = run_raw_with_routes(bs, sort, sql, cap, off, yield_us).await?;
+    Ok((res, m))
 }
 
 async fn run(
@@ -626,7 +644,7 @@ early_cancel => post_reserved=0"
 async fn open_key_compaction_admission_and_layout_gates() -> Result<()> {
     {
         let probe = LargeAllocGuard::start();
-        let buf = Vec::<u8>::with_capacity(2 << 20);
+        let buf = std::hint::black_box(Vec::<u8>::with_capacity(2 << 20));
         assert!(probe.count() >= 1);
         drop(buf);
     }
@@ -896,18 +914,18 @@ async fn negative_controls_cached_freeze_and_open_head_zero_replay() -> Result<(
         ("ambiguous_ab", &amb, &sql_amb, 256 * 1024),
         ("short_tail_128x1", &alt, &sql_dj, 256 * 1024),
     ] {
-        let (on, m_on) = run(bs, &["ts"], sql, cap, false).await?;
+        let (on_bs, m_on, (specialized, generic)) =
+            run_raw_with_routes(bs, &["ts"], sql, cap, false, None).await?;
+        let on = rows_i64(&on_bs);
         let (off, m_off) = run(bs, &["ts"], sql, 0, true).await?;
         let detail = match lbl {
-            "in_batch_boundary" => format!(
-                "matches={} route={}",
-                on.len(),
-                if m_on == (0, 0, 0) {
-                    "DirectLinear"
-                } else {
-                    "LaneRunner"
-                }
-            ),
+            "in_batch_boundary" => {
+                // Static execution registers `route.scan.{specialized,generic}`
+                // (stateful-only `route.scan.{direct_linear,continuous}` stay
+                // unregistered); DirectLinear vs LaneRunner is verified in
+                // `candidates` unit tests.
+                format!("matches={} scan={specialized}/{generic}", on.len())
+            }
             "ambiguous_ab" => format!("rows={on:?}"),
             "short_tail_128x1" => {
                 format!("matches={} off_re_prepared={}", on.len(), m_off.1)
@@ -933,7 +951,7 @@ overlap_alt_3 => rows=[[0, 1], [1, 1], [2, 2]] parity=true
 bounded_rep => rows=[[2, 11]] parity=true
 freeze/off=false => rows=0 mode=pruned re_prepared=0 floor=>0
 freeze/off=true => rows=0 mode=buffered re_prepared=2176 floor=0
-in_batch_boundary => matches=256 route=DirectLinear parity=true replay=0/0 floor=0
+in_batch_boundary => matches=256 scan=256/0 parity=true replay=0/0 floor=0
 split_limit_10 => matches=10 parity=true replay=0/0 floor=>0
 ambiguous_ab => rows=[[1, 701]] parity=true replay=0/0 floor=>0
 short_tail_128x1 => matches=64 off_re_prepared=64 parity=true replay=0/0 floor=>0"

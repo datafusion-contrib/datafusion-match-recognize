@@ -169,9 +169,10 @@ fn build_match_aware_test_exec(
         after_match_skip: prepared.spec.after_match_skip.clone(),
         deferred_evaluator_factory: None,
     })?;
-    // These fixtures supply infallible predicates. Mirror the logical planner's
-    // proof rather than the conservative programmatic constructor default.
-    program.can_skip_candidate_evaluation = true;
+    // These fixtures supply infallible local predicates. Mirror
+    // `LogicalMatchProgram::can_skip_candidate_evaluation`, which stays false
+    // for deferred or lookahead predicates.
+    program.can_skip_candidate_evaluation = !has_lookahead_defines && aware.is_empty();
     let display = MatchPlanDisplay::new(
         prepared.pattern.display_pattern.clone(),
         prepared.symbols.clone(),
@@ -190,7 +191,7 @@ fn optional_define_state_retains_its_stream_and_halo_policy() -> Result<()> {
             empty_symbol_programs(0),
             false,
             PartitionRetention::LogicalPartitionBoundaryOnly,
-            Some(1),
+            None,
         ),
         (
             "managed bounded state",
@@ -247,6 +248,46 @@ fn optional_define_state_retains_its_stream_and_halo_policy() -> Result<()> {
             "{name}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn needs_complete_partition_alone_rejects_halo_qualification() -> Result<()> {
+    let build = |has_lookahead_defines| -> Result<ExecutableMatchProgram> {
+        let exec = build_match_aware_test_exec(
+            TestPlanSpec::new(Arc::new(EmptyExec::new(test_input_schema()))),
+            empty_symbol_programs(0),
+            has_lookahead_defines,
+            Vec::new(),
+        )?;
+        let mut program = exec.program().as_ref().clone();
+        // Force skippable evaluation so `needs_complete_partition` is the only
+        // Halo disqualifier.
+        program.can_skip_candidate_evaluation = true;
+        Ok(program)
+    };
+
+    let baseline = build(false)?;
+    assert!(baseline.stream_requirements().independent_candidate_starts);
+    assert!(!baseline.stream_requirements().needs_complete_partition);
+    assert_eq!(
+        HaloQualification::for_program(&baseline).map(HaloQualification::max_match_len),
+        Some(1)
+    );
+
+    let complete_partition = build(true)?;
+    assert!(complete_partition.can_skip_candidate_evaluation);
+    assert!(
+        complete_partition
+            .stream_requirements()
+            .independent_candidate_starts
+    );
+    assert!(
+        complete_partition
+            .stream_requirements()
+            .needs_complete_partition
+    );
+    assert!(HaloQualification::for_program(&complete_partition).is_none());
     Ok(())
 }
 

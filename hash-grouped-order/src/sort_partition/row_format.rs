@@ -95,14 +95,6 @@ fn cmp_opt_bytes(a: Option<&[u8]>, b: Option<&[u8]>, options: SortOptions) -> Or
     }
 }
 
-/// Memory retained by the gathered sort columns.
-pub(super) fn selected_gather_bytes(columns: &[ArrayRef]) -> usize {
-    columns
-        .iter()
-        .map(|array| array.get_array_memory_size())
-        .sum()
-}
-
 /// Pass only touched sources to Arrow, including when rows outnumber batches.
 /// This avoids retaining unrelated dictionary values and list-view children.
 pub(super) fn gather_selected_columns(
@@ -139,7 +131,11 @@ impl From<Vec<ArrayRef>> for SortColumns {
 
 impl SortColumns {
     pub(super) fn size(&self) -> usize {
-        self.0.iter().map(|cols| selected_gather_bytes(cols)).sum()
+        self.0
+            .iter()
+            .flat_map(|cols| cols.iter())
+            .map(|array| array.get_array_memory_size())
+            .sum()
     }
 
     pub(super) fn convert(&self, converter: &RowConverter) -> Result<Rows> {
@@ -173,11 +169,6 @@ pub(super) fn gather_sort_columns(
     Ok(SortColumns(groups))
 }
 
-/// Actual retained row storage. Keep the historical helper name for module callers.
-pub(super) fn estimated_row_encoded_bytes(rows: &Rows) -> usize {
-    rows.size()
-}
-
 pub(super) fn sort_with_row_converter(
     rows: &mut [RowRef],
     order_columns: &[Vec<ArrayRef>],
@@ -199,7 +190,7 @@ pub(super) fn sort_with_row_converter(
     }
     let encoded = gathered_cols.convert(converter)?;
     if let Some(scratch) = &mut scratch {
-        scratch.try_grow(estimated_row_encoded_bytes(&encoded))?;
+        scratch.try_grow(encoded.size())?;
     }
     let mut already_sorted = true;
     for i in 1..rows.len() {
@@ -238,9 +229,8 @@ pub(super) fn sort_with_row_converter(
 mod tests {
     use super::*;
     use datafusion::arrow::array::{
-        BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, Int32Array,
-        LargeBinaryArray, LargeStringArray, ListArray, NullArray, StringArray,
-        StringViewArray, StructArray, UInt32Array,
+        BooleanArray, DictionaryArray, Int32Array, ListArray, NullArray, StringArray,
+        StructArray, UInt32Array,
     };
     use datafusion::arrow::datatypes::{DataType, Field, Int32Type};
     use datafusion::arrow::row::SortField;
@@ -337,18 +327,21 @@ mod tests {
                 Int32Array::from(vec![0; count]),
                 Arc::new(StringArray::from(vec!["wide dictionary value"; 32 * 1024])),
             )?);
+        let sliced_strings = strings.slice(1, count - 1);
         for column in [
             booleans,
             nulls,
             nested,
             strings,
+            sliced_strings,
             dictionary,
             nested_with_dictionary,
             sparse_dictionary,
         ] {
+            let len = column.len();
             let columns = vec![vec![Arc::clone(&column)]];
-            let template: Vec<_> = (0..count).map(|r| RowRef::new(0, r as u32)).collect();
-            let mut indices: Vec<_> = (0..count).map(|r| (0, r)).collect();
+            let template: Vec<_> = (0..len).map(|r| RowRef::new(0, r as u32)).collect();
+            let mut indices: Vec<_> = (0..len).map(|r| (0, r)).collect();
             let gathered =
                 crate::gather::columns(1, 1, &mut indices, |_, _| column.as_ref())?;
             let converter =
@@ -406,63 +399,6 @@ mod tests {
             )?;
             assert_eq!(rows, expected);
             assert_eq!(pool.reserved(), 7);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn variable_width_sort_accounts_for_sliced_arrays_and_rows() -> Result<()> {
-        // Exercise mini-block and full-block boundaries as well as long values
-        // whose continuation bytes exceed the original array's framing overhead.
-        let strings: Vec<_> = [0, 1, 8, 9, 32, 33, 4096, 65_537]
-            .into_iter()
-            .map(|len| "x".repeat(len))
-            .collect();
-        let values: Vec<_> = std::iter::once(None)
-            .chain(strings.iter().map(|s| Some(s.as_str())))
-            .collect();
-        let bytes: Vec<_> = values.iter().map(|v| v.map(str::as_bytes)).collect();
-        let arrays: [ArrayRef; 6] = [
-            Arc::new(StringArray::from(values.clone())),
-            Arc::new(LargeStringArray::from(values.clone())),
-            Arc::new(StringViewArray::from(values)),
-            Arc::new(BinaryArray::from(bytes.clone())),
-            Arc::new(LargeBinaryArray::from(bytes.clone())),
-            Arc::new(BinaryViewArray::from(bytes)),
-        ];
-        for array in arrays {
-            // Single NULL/empty rows also check row-storage overhead and the
-            // minimum payload allocation; the tail checks sliced array offsets.
-            for (offset, len) in [(0, array.len()), (0, 1), (1, 1), (7, 2)] {
-                let array = array.slice(offset, len);
-                let columns = vec![vec![Arc::clone(&array)]];
-                let mut indices: Vec<_> = (0..len).map(|row| (0, row)).collect();
-                let gathered = gather_selected_columns(&columns, &mut indices)?;
-                let converter =
-                    RowConverter::new(vec![SortField::new(array.data_type().clone())])?;
-                let encoded = converter.convert_columns(&gathered)?;
-                let bytes = selected_gather_bytes(&gathered) + encoded.size();
-                let mut rows: Vec<_> =
-                    (0..len).map(|row| RowRef::new(0, row as u32)).collect();
-                let mut expected = rows.clone();
-                expected.sort_by(|a, b| {
-                    encoded
-                        .row(a.row_idx as usize)
-                        .cmp(&encoded.row(b.row_idx as usize))
-                });
-                let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
-                let memory = MemoryConsumer::new("sliced row format").register(&pool);
-                sort_with_row_converter(
-                    &mut rows,
-                    &columns,
-                    &converter,
-                    &mut indices,
-                    &mut Vec::new(),
-                    Some(&memory),
-                )?;
-                assert_eq!(rows, expected);
-                assert_eq!(pool.reserved(), 0);
-            }
         }
         Ok(())
     }

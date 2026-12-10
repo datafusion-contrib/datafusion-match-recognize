@@ -506,10 +506,8 @@ async fn computed_partition_keys_roundtrip_without_exposing_preparation() -> Res
                     .requires_match_aware_defines()
             );
         }
-        let optimized = ctx.state().optimize(&direct)?;
-        for plan in [direct, optimized] {
-            assert_roundtrip_output(&ctx, plan, &columns, &rows).await?;
-        }
+        assert_direct_and_optimized_roundtrip_output(&ctx, direct, &columns, &rows)
+            .await?;
     }
     Ok(())
 }
@@ -659,11 +657,7 @@ async fn partition_key_measures_roundtrip_with_preserved_nullability() -> Result
             2_i64.into(),
         ],
     ];
-    let optimized = ctx.state().optimize(&direct)?;
-    for plan in [direct, optimized] {
-        assert_roundtrip_output(&ctx, plan, &columns, &rows).await?;
-    }
-    Ok(())
+    assert_direct_and_optimized_roundtrip_output(&ctx, direct, &columns, &rows).await
 }
 
 #[tokio::test]

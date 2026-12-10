@@ -347,9 +347,7 @@ impl InMemoryGroupedEngine {
                             bounded::sort(
                                 &mut csr_rows[start..end],
                                 fields,
-                                |rows, scratch| {
-                                    bounded::gather(rows, &self.order_columns, scratch)
-                                },
+                                |rows| bounded::gather(rows, &self.order_columns),
                                 budget,
                                 clock,
                                 &self.reservation,
@@ -369,37 +367,26 @@ impl InMemoryGroupedEngine {
     fn init_gather_and_zero_buf(&mut self, output: usize) -> Result<()> {
         self.reservation.try_grow(output * size_of::<RowRef>())?;
         self.gather_rows = Vec::with_capacity(output);
-        if let Some(skip) = &mut self.skip_gather {
-            let needed_bytes = skip
-                .iter()
-                .enumerate()
-                .filter(|&(_, &s)| s)
-                .filter_map(|(i, _)| {
-                    let f = self.input_schema.field(i);
-                    (!f.is_nullable()).then(|| {
-                        crate::gather::non_null_placeholder_bytes(f.data_type(), output)
-                    })?
-                })
-                .max()
-                .unwrap_or(0);
-            if needed_bytes > 0 {
-                let words = needed_bytes.div_ceil(size_of::<u128>());
-                let bytes = words * size_of::<u128>();
-                match self.reservation.try_grow(bytes) {
-                    Ok(()) => {
-                        self.zero_buf = Some(Buffer::from_vec(vec![0_u128; words]));
-                        self.zero_buf_rows = output;
-                    }
-                    Err(err) if is_resources_exhausted(&err) => {
-                        // Tight pool: gather non-nullable skipped columns normally.
+        let needed_bytes = self.max_placeholder_bytes(output, false);
+        if needed_bytes > 0 {
+            let words = needed_bytes.div_ceil(size_of::<u128>());
+            let bytes = words * size_of::<u128>();
+            match self.reservation.try_grow(bytes) {
+                Ok(()) => {
+                    self.zero_buf = Some(Buffer::from_vec(vec![0_u128; words]));
+                    self.zero_buf_rows = output;
+                }
+                Err(err) if is_resources_exhausted(&err) => {
+                    // Tight pool: gather non-nullable skipped columns normally.
+                    if let Some(skip) = &mut self.skip_gather {
                         for (i, s) in skip.iter_mut().enumerate() {
                             if *s && !self.input_schema.field(i).is_nullable() {
                                 *s = false;
                             }
                         }
                     }
-                    Err(err) => return Err(err),
                 }
+                Err(err) => return Err(err),
             }
         }
         Ok(())
@@ -545,13 +532,9 @@ impl InMemoryGroupedEngine {
         bounded::sort(
             &mut surviving,
             fields,
-            |chunk, scratch| {
+            |chunk| {
                 let ids = chunk.iter().map(|&g| g as usize).collect::<Vec<_>>();
-                let arrays =
-                    gv.values_preserving(GroupSelection::try_from_indices(&ids, len)?)?;
-                scratch
-                    .try_grow(arrays.iter().map(|a| a.get_array_memory_size()).sum())?;
-                Ok(arrays)
+                gv.values_preserving(GroupSelection::try_from_indices(&ids, len)?)
             },
             budget,
             clock,

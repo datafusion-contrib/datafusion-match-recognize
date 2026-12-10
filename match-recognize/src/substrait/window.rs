@@ -17,11 +17,13 @@
 
 use super::schema::to_substrait_type;
 use super::*;
-use datafusion::logical_expr::ExprSchemable;
 use datafusion::logical_expr::expr::{
     NullTreatment, WindowFunction as DataFusionWindowFunction,
 };
-use datafusion_substrait::logical_plan::consumer::from_window_function as decode_standard_window;
+use datafusion::logical_expr::{ExprSchemable, WindowFunctionDefinition};
+use datafusion_substrait::logical_plan::consumer::{
+    from_window_function as decode_standard_window, substrait_fun_name,
+};
 use datafusion_substrait::logical_plan::producer::from_window_function as encode_standard_window;
 use datafusion_substrait::substrait::proto::expression::RexType;
 use datafusion_substrait::substrait::proto::expression::WindowFunction as SubstraitWindowFunction;
@@ -45,6 +47,14 @@ pub(super) fn encode_window_function(
     schema: &DFSchemaRef,
 ) -> Result<Expression> {
     let params = &window_fn.params;
+    if (params.filter.is_some() || params.distinct)
+        && !matches!(window_fn.fun, WindowFunctionDefinition::AggregateUDF(_))
+    {
+        return plan_err!(
+            "MATCH_RECOGNIZE Substrait window FILTER or DISTINCT requires an aggregate window function, got '{}'",
+            window_fn.fun.name()
+        );
+    }
     let has_private_modifiers =
         params.filter.is_some() || params.null_treatment.is_some();
     if !has_private_modifiers {
@@ -118,7 +128,19 @@ pub(super) async fn decode_window_function(
 
     let Some(original_signature) = wrapped_original else {
         validate_unwrapped_options(&window.options)?;
-        return decode_standard_window(consumer, window, input_schema).await;
+        let mut decoded = decode_standard_window(consumer, window, input_schema).await?;
+        let Expr::WindowFunction(decoded_window) = &mut decoded else {
+            return plan_err!(
+                "standard Substrait window decoder returned a non-window expression"
+            );
+        };
+        rebind_aggregate_window_if_needed(
+            consumer,
+            &wrapper_signature,
+            false,
+            decoded_window,
+        )?;
+        return Ok(decoded);
     };
     if original_signature.is_empty() {
         return plan_err!("MATCH_RECOGNIZE window wrapper has no function name");
@@ -181,10 +203,40 @@ pub(super) async fn decode_window_function(
     if modifiers.filter_argument_count.is_none() && modifiers.null_treatment.is_none() {
         return plan_err!("MATCH_RECOGNIZE window wrapper has no modifiers");
     }
+    rebind_aggregate_window_if_needed(
+        consumer,
+        original_signature,
+        filter.is_some(),
+        decoded_window,
+    )?;
     decoded_window.params.filter = filter.map(Box::new);
     decoded_window.params.null_treatment = modifiers.null_treatment;
     validate_output_type(consumer, &window, &decoded, input_schema)?;
     Ok(decoded)
+}
+
+// Upstream `from_window_function` prefers `WindowUDF` over `AggregateUDF`
+// for dual-registered names such as `first_value`, `last_value`, and
+// `nth_value`, but DataFusion executes `FILTER` and `DISTINCT` only on
+// aggregate window functions.
+fn rebind_aggregate_window_if_needed(
+    consumer: &impl SubstraitConsumer,
+    signature: &str,
+    has_filter: bool,
+    decoded_window: &mut DataFusionWindowFunction,
+) -> Result<()> {
+    if (has_filter || decoded_window.params.distinct)
+        && matches!(decoded_window.fun, WindowFunctionDefinition::WindowUDF(_))
+    {
+        let fn_name = substrait_fun_name(signature);
+        let Ok(udaf) = consumer.get_function_registry().udaf(fn_name) else {
+            return plan_err!(
+                "MATCH_RECOGNIZE Substrait window function '{fn_name}' requires an aggregate window function for FILTER or DISTINCT"
+            );
+        };
+        decoded_window.fun = WindowFunctionDefinition::AggregateUDF(udaf);
+    }
+    Ok(())
 }
 
 fn validate_unwrapped_options(options: &[FunctionOption]) -> Result<()> {

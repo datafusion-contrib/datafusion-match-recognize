@@ -75,7 +75,7 @@ pub(crate) use symbol_program::{
 };
 #[cfg(test)]
 pub(crate) use tests::harness::{
-    SelectedLane, TestCompiledAutomaton, build_test_executable, build_test_task_context,
+    SelectedLane, build_test_executable, build_test_task_context,
     deterministic_test_config, scan_test_lane, seal_test_executable, static_test_program,
     test_executable_input, test_executable_symbol_programs_for_static,
     test_symbol_columns, test_symbol_programs_for_automaton,

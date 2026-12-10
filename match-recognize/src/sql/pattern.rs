@@ -13,8 +13,7 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Converts sqlparser row-pattern nodes to the shared `Pattern` type.
-#![doc(hidden)]
+//! Validates and converts sqlparser row-pattern nodes to the shared `Pattern` type.
 
 use crate::core::{Pattern, RepetitionQuantifier, Symbol};
 use datafusion::common::Result;

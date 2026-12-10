@@ -138,14 +138,12 @@ impl VmPredicateInputColumn {
 pub struct VmCompileContext {
     managed: Vec<VmManagedPredicateColumn>,
     inputs: Vec<VmPredicateInputColumn>,
-    limits: VmCompileLimits,
-    program_limits: PredicateProgramLimits,
+    limits: PredicateProgramLimits,
 }
 impl VmCompileContext {
     pub fn try_new(
         managed: Vec<VmManagedPredicateColumn>,
         inputs: Vec<VmPredicateInputColumn>,
-        limits: VmCompileLimits,
     ) -> Result<Self, VmCompileError> {
         use VmCompileError::*;
         let mut names = std::collections::HashSet::new();
@@ -181,14 +179,13 @@ impl VmCompileContext {
         Ok(Self {
             managed,
             inputs,
-            limits: limits.bounded(),
-            program_limits: Default::default(),
+            limits: Default::default(),
         })
     }
 
     #[cfg(test)]
     pub fn with_program_limits(mut self, limits: PredicateProgramLimits) -> Self {
-        self.program_limits = limits.bounded();
+        self.limits = limits.bounded();
         self
     }
 }
@@ -226,10 +223,10 @@ pub fn compile_direct_predicate(
     if ty != VmScalarType::Bool {
         return Err(VmCompileError::TypeResolutionFailure);
     }
-    if work + 1 > context.program_limits.max_operations {
+    if work + 1 > context.limits.max_operations {
         return Err(VmCompileError::ProgramTooLarge);
     }
-    if slots > context.program_limits.max_eval_stack {
+    if slots > context.limits.max_eval_stack {
         return Err(VmCompileError::StackDepthExceeded);
     }
     Ok(DirectPredicatePlan {

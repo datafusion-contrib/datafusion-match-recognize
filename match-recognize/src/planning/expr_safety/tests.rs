@@ -42,21 +42,29 @@ fn dict(value: DataType) -> DataType {
     DataType::Dictionary(Box::new(DataType::Int32), Box::new(value))
 }
 
-fn map_of(value: DataType) -> DataType {
+fn map_with_nullability(
+    value: DataType,
+    entries_nullable: bool,
+    key_nullable: bool,
+) -> DataType {
     DataType::Map(
         Arc::new(Field::new(
             "entries",
             DataType::Struct(
                 vec![
-                    Field::new("key", DataType::Utf8, false),
+                    Field::new("key", DataType::Utf8, key_nullable),
                     Field::new("value", value, true),
                 ]
                 .into(),
             ),
-            false,
+            entries_nullable,
         )),
         false,
     )
+}
+
+fn map_of(value: DataType) -> DataType {
+    map_with_nullability(value, false, false)
 }
 
 fn simple_case(base: Expr, probe: Expr) -> Expr {
@@ -64,6 +72,37 @@ fn simple_case(base: Expr, probe: Expr) -> Expr {
         .when(probe, lit(1_i64))
         .otherwise(lit(0_i64))
         .unwrap()
+}
+
+fn assert_case_and_coalesce_safety(
+    cases: impl IntoIterator<Item = (&'static str, DataType, bool)>,
+) {
+    let coalesce = datafusion::functions::core::coalesce();
+    for (label, data_type, safe) in cases {
+        let schema = nullable_schema([
+            ("flag", DataType::Boolean),
+            ("a", data_type.clone()),
+            ("b", data_type),
+        ]);
+        for (kind, expr) in [
+            (
+                "CASE with ELSE",
+                when(col("flag"), col("a")).otherwise(col("b")).unwrap(),
+            ),
+            (
+                "CASE without ELSE",
+                when(col("flag"), col("a")).end().unwrap(),
+            ),
+            ("COALESCE", coalesce.call(vec![col("a"), col("b")])),
+        ] {
+            assert_eq!(can_precompute(&expr, &schema), safe, "{label}: {kind}");
+            assert_eq!(
+                can_discard_scalar(&expr, Some(&schema)),
+                safe,
+                "{label}: {kind} (discard)"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1022,32 +1061,20 @@ fn run_end_encoded_results_are_rejected_in_case_coalesce_and_null_casts() {
     let list_ree = DataType::new_list(ree_i16.clone(), true);
     let struct_ree =
         DataType::Struct(vec![Field::new("r", ree_i16.clone(), true)].into());
-    let coalesce = datafusion::functions::core::coalesce();
-
-    for (label, data_type) in [
-        ("ree_i16", ree_i16.clone()),
-        ("ree_non_null", ree_non_null),
-        ("list_ree", list_ree),
-        ("struct_ree", struct_ree),
-    ] {
-        let schema = nullable_schema([
-            ("flag", DataType::Boolean),
-            ("a", data_type.clone()),
-            ("b", data_type.clone()),
-        ]);
-        let case_expr = when(col("flag"), col("a")).end().unwrap();
-        let coalesce_expr = coalesce.call(vec![col("a"), col("b")]);
+    let cases = [
+        ("ree_i16", ree_i16.clone(), false),
+        ("ree_non_null", ree_non_null, false),
+        ("list_ree", list_ree, false),
+        ("struct_ree", struct_ree, false),
+    ];
+    assert_case_and_coalesce_safety(cases.iter().cloned());
+    for (label, data_type, _) in cases {
         let null_cast = Expr::Cast(Cast::new(
             Box::new(lit(ScalarValue::Null)),
             data_type.clone(),
         ));
-        assert!(!can_precompute(&case_expr, &schema), "{label}: CASE");
         assert!(
-            !can_precompute(&coalesce_expr, &schema),
-            "{label}: COALESCE"
-        );
-        assert!(
-            !can_precompute(&null_cast, &schema),
+            !can_precompute(&null_cast, &DFSchema::empty()),
             "{label}: CAST(NULL AS REE)"
         );
         assert!(
@@ -1341,9 +1368,7 @@ fn union_results_are_rejected_in_case_and_coalesce() {
     let list_union = DataType::new_list(non_null_union.clone(), true);
     let plain_struct =
         DataType::Struct(vec![Field::new("i", DataType::Int64, true)].into());
-    let coalesce = datafusion::functions::core::coalesce();
-
-    for (label, data_type, safe) in [
+    assert_case_and_coalesce_safety([
         ("empty_union", empty_union, false),
         ("non_null_union", non_null_union, false),
         ("nullable_union", nullable_union, false),
@@ -1351,29 +1376,7 @@ fn union_results_are_rejected_in_case_and_coalesce() {
         ("struct_non_null_union", struct_non_null_union, false),
         ("list_union", list_union, false),
         ("plain_struct", plain_struct, true),
-    ] {
-        let schema = nullable_schema([
-            ("flag", DataType::Boolean),
-            ("a", data_type.clone()),
-            ("b", data_type),
-        ]);
-        let case_with_else = when(col("flag"), col("a")).otherwise(col("b")).unwrap();
-        let case_without_else = when(col("flag"), col("a")).end().unwrap();
-        let coalesce_expr = coalesce.call(vec![col("a"), col("b")]);
-
-        for (kind, expr) in [
-            ("CASE with ELSE", case_with_else),
-            ("CASE without ELSE", case_without_else),
-            ("COALESCE", coalesce_expr),
-        ] {
-            assert_eq!(can_precompute(&expr, &schema), safe, "{label}: {kind}");
-            assert_eq!(
-                can_discard_scalar(&expr, Some(&schema)),
-                safe,
-                "{label}: {kind} (discard)"
-            );
-        }
-    }
+    ]);
 }
 
 #[test]
@@ -1462,28 +1465,14 @@ fn literal_and_null_cast_validate_decimal_bounds_map_nullability_and_fixed_binar
 
     // Map types with nullable entries or nullable keys must be rejected in
     // both scalar_value_type_is_safe / Expr::Literal and CAST(NULL AS Map).
-    let make_map = |entries_nullable: bool, key_nullable: bool| {
-        DataType::Map(
-            Arc::new(Field::new(
-                "entries",
-                DataType::Struct(
-                    vec![
-                        Field::new("key", DataType::Utf8, key_nullable),
-                        Field::new("value", DataType::Int64, true),
-                    ]
-                    .into(),
-                ),
-                entries_nullable,
-            )),
-            false,
-        )
-    };
-    for (label, map_type, safe) in [
-        ("valid map", make_map(false, false), true),
-        ("nullable entries map", make_map(true, false), false),
-        ("nullable key map", make_map(false, true), false),
-        ("nullable entries and key map", make_map(true, true), false),
+    for (label, entries_nullable, key_nullable, safe) in [
+        ("valid map", false, false, true),
+        ("nullable entries map", true, false, false),
+        ("nullable key map", false, true, false),
+        ("nullable entries and key map", true, true, false),
     ] {
+        let map_type =
+            map_with_nullability(DataType::Int64, entries_nullable, key_nullable);
         assert_eq!(scalar_value_type_is_safe(&map_type), safe, "{label}: type");
         assert_eq!(
             cast_is_safe(&DataType::Null, &map_type),
@@ -1556,27 +1545,7 @@ fn literal_and_null_cast_validate_decimal_bounds_map_nullability_and_fixed_binar
 
 #[test]
 fn type_bounds_are_validated_in_ordering_case_coalesce_abs_and_octet_length() {
-    let make_map = |entries_nullable: bool, key_nullable: bool| {
-        DataType::Map(
-            Arc::new(Field::new(
-                "entries",
-                DataType::Struct(
-                    vec![
-                        Field::new("key", DataType::Utf8, key_nullable),
-                        Field::new("value", DataType::Int64, true),
-                    ]
-                    .into(),
-                ),
-                entries_nullable,
-            )),
-            false,
-        )
-    };
-
-    // scalar_ordering_type_is_safe and comparison_type_is_safe must enforce
-    // scalar_value_type_is_safe bounds for decimals, Time32/Time64 units,
-    // and FixedSizeBinary/FixedSizeList lengths.
-    for (label, data_type, safe) in [
+    let decimal_cases = [
         ("d32 valid", DataType::Decimal32(9, 2), true),
         ("d32 prec=10", DataType::Decimal32(10, 0), false),
         ("d32 scale>p", DataType::Decimal32(5, 6), false),
@@ -1588,6 +1557,12 @@ fn type_bounds_are_validated_in_ordering_case_coalesce_abs_and_octet_length() {
         ("d128 scale>p", DataType::Decimal128(10, 11), false),
         ("d256 valid", DataType::Decimal256(76, 4), true),
         ("d256 prec=77", DataType::Decimal256(77, 0), false),
+    ];
+
+    // scalar_ordering_type_is_safe and comparison_type_is_safe must enforce
+    // scalar_value_type_is_safe bounds for decimals, Time32/Time64 units,
+    // and FixedSizeBinary/FixedSizeList lengths.
+    for (label, data_type, safe) in decimal_cases.iter().cloned().chain([
         ("time32 s", DataType::Time32(TimeUnit::Second), true),
         ("time32 ms", DataType::Time32(TimeUnit::Millisecond), true),
         ("time32 us", DataType::Time32(TimeUnit::Microsecond), false),
@@ -1598,7 +1573,7 @@ fn type_bounds_are_validated_in_ordering_case_coalesce_abs_and_octet_length() {
         ("time64 ms", DataType::Time64(TimeUnit::Millisecond), false),
         ("fsb valid", DataType::FixedSizeBinary(4), true),
         ("fsb negative", DataType::FixedSizeBinary(-1), false),
-    ] {
+    ]) {
         assert_eq!(
             scalar_ordering_type_is_safe(&data_type),
             safe,
@@ -1638,17 +1613,11 @@ fn type_bounds_are_validated_in_ordering_case_coalesce_abs_and_octet_length() {
 
     // CASE and COALESCE must enforce scalar_value_type_is_safe(&target)
     // even when all branches share the same type.
-    let coalesce = datafusion::functions::core::coalesce();
-    for (label, data_type, safe) in [
-        ("valid map", make_map(false, false), true),
-        ("nullable entries map", make_map(true, false), false),
-        ("nullable key map", make_map(false, true), false),
-        ("d128 valid", DataType::Decimal128(15, 2), true),
-        ("d128 prec=39", DataType::Decimal128(39, 0), false),
-        ("d128 scale>p", DataType::Decimal128(10, 11), false),
-        ("d32 prec=10", DataType::Decimal32(10, 0), false),
-        ("d64 prec=19", DataType::Decimal64(19, 0), false),
-        ("d256 prec=77", DataType::Decimal256(77, 0), false),
+    let int_map = |entries, key| map_with_nullability(DataType::Int64, entries, key);
+    assert_case_and_coalesce_safety(decimal_cases.iter().cloned().chain([
+        ("valid map", int_map(false, false), true),
+        ("nullable entries map", int_map(true, false), false),
+        ("nullable key map", int_map(false, true), false),
         ("time32 valid", DataType::Time32(TimeUnit::Second), true),
         ("time32 ns", DataType::Time32(TimeUnit::Nanosecond), false),
         ("time64 s", DataType::Time64(TimeUnit::Second), false),
@@ -1664,43 +1633,11 @@ fn type_bounds_are_validated_in_ordering_case_coalesce_abs_and_octet_length() {
             DataType::new_fixed_size_list(DataType::Int64, -1, true),
             false,
         ),
-    ] {
-        let schema = nullable_schema([
-            ("flag", DataType::Boolean),
-            ("a", data_type.clone()),
-            ("b", data_type),
-        ]);
-        let case_with_else = when(col("flag"), col("a")).otherwise(col("b")).unwrap();
-        let case_without_else = when(col("flag"), col("a")).end().unwrap();
-        let coalesce_expr = coalesce.call(vec![col("a"), col("b")]);
-        for (kind, expr) in [
-            ("CASE with ELSE", case_with_else),
-            ("CASE without ELSE", case_without_else),
-            ("COALESCE", coalesce_expr),
-        ] {
-            assert_eq!(can_precompute(&expr, &schema), safe, "{label}: {kind}");
-            assert_eq!(
-                can_discard_scalar(&expr, Some(&schema)),
-                safe,
-                "{label}: {kind} (discard)"
-            );
-        }
-    }
+    ]));
 
     // abs must reject invalid decimal precision/scale bounds.
     let abs = datafusion::functions::math::abs();
-    for (label, data_type, safe) in [
-        ("d32 valid", DataType::Decimal32(9, 2), true),
-        ("d32 prec=10", DataType::Decimal32(10, 0), false),
-        ("d64 valid", DataType::Decimal64(18, 2), true),
-        ("d64 prec=19", DataType::Decimal64(19, 0), false),
-        ("d128 valid", DataType::Decimal128(38, 2), true),
-        ("d128 prec=39", DataType::Decimal128(39, 0), false),
-        ("d128 prec=0", DataType::Decimal128(0, 0), false),
-        ("d128 scale>p", DataType::Decimal128(10, 11), false),
-        ("d256 valid", DataType::Decimal256(76, 4), true),
-        ("d256 prec=77", DataType::Decimal256(77, 0), false),
-    ] {
+    for (label, data_type, safe) in decimal_cases {
         let schema = nullable_schema([("d", data_type)]);
         let expr = abs.call(vec![col("d")]);
         assert_eq!(can_precompute(&expr, &schema), safe, "{label}: abs");

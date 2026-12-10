@@ -25,17 +25,12 @@ use datafusion::physical_expr::expressions::Column;
 use std::sync::Arc;
 
 #[test]
-fn equal_keys_sort_by_row_ref_in_both_scratch_paths() {
+fn equal_keys_sort_by_row_ref_in_scratch_path() {
     let earlier = RowRef::new(0, 1);
     let later = RowRef::new(1, 0);
     let mut scratch = Vec::new();
     let mut rows = [later, earlier];
-    let outcome = sort_single_scratch(&mut rows, &mut scratch, |_| 0);
-    assert_eq!(outcome, SortOutcome::Sorted);
-    assert_eq!(rows, [earlier, later]);
-
-    rows = [later, earlier];
-    let outcome = sort_scratch(&mut rows, &mut scratch, extract_single(|_| 0));
+    let outcome = sort_scratch(&mut rows, &mut scratch, extract_single(|_| 0_u64));
     assert_eq!(outcome, SortOutcome::Sorted);
     assert_eq!(rows, [earlier, later]);
 }
@@ -226,11 +221,10 @@ fn byte_sort_scratch_respects_spillable_fair_pool_headroom() -> Result<()> {
 }
 
 #[test]
-fn row_format_scratch_respects_spillable_fair_pool_headroom() -> Result<()> {
+fn row_format_admits_gathered_and_encoded_keys_together() -> Result<()> {
     let schema = Schema::new(vec![Field::new("key", DataType::Utf8, false)]);
     let order = PhysicalSortExpr::new_default(Arc::new(Column::new("key", 0)));
-    let mut sorter = PartitionSorter::try_new(&[order.clone(), order], &schema)?;
-    assert!(sorter.uses_row_format());
+    let orders = [order.clone(), order];
     let column =
         Arc::new(StringArray::from(vec!["z".repeat(4096), "a".into()])) as ArrayRef;
     let columns = vec![vec![Arc::clone(&column), column]];
@@ -243,41 +237,56 @@ fn row_format_scratch_respects_spillable_fair_pool_headroom() -> Result<()> {
     let peak = gathered_bytes + converter.convert_columns(&gathered)?.size();
     drop(gathered);
     let limit = peak * 4;
-    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(limit));
-    let memory = MemoryConsumer::new("spillable row format")
-        .with_can_spill(true)
-        .register(&pool);
-    memory.try_grow(7)?;
-    sorter.reserve_small(template.len(), false, &memory)?;
-    let retained = memory.size();
-    let pressure = limit - retained - (peak - 1);
-    memory.try_grow(pressure)?;
-    let mut rows = template;
-    assert!(matches!(
-        sorter.sort_partition_prepared(&mut rows, &columns, false, Some(&memory)),
-        Err(DataFusionError::ResourcesExhausted(_))
-    ));
-    assert_eq!(rows, template);
-    assert_eq!(memory.size(), retained + pressure);
-    assert_eq!(pool.reserved(), retained + pressure);
-    memory.shrink(pressure);
-    assert_eq!(
-        sorter.sort_partition_prepared(&mut rows, &columns, false, Some(&memory))?,
-        SortOutcome::Sorted
-    );
-    assert_eq!(rows, [RowRef::new(0, 1), RowRef::new(0, 0)]);
-    assert_eq!(memory.size(), retained);
-    assert_eq!(
-        sorter.sort_partition_prepared(&mut rows, &columns, false, Some(&memory))?,
-        SortOutcome::SkippedAlreadyOrdered
-    );
-    assert_eq!(memory.size(), retained);
-    let scratch_bytes = sorter.scratch_allocated_bytes();
-    drop(sorter);
-    memory.shrink(scratch_bytes);
-    assert_eq!(memory.size(), 7);
-    drop(memory);
-    assert_eq!(pool.reserved(), 0);
+    for (pool, can_spill) in [
+        (
+            Arc::new(FairSpillPool::new(limit)) as Arc<dyn MemoryPool>,
+            true,
+        ),
+        (
+            Arc::new(GreedyMemoryPool::new(limit)) as Arc<dyn MemoryPool>,
+            false,
+        ),
+    ] {
+        let mut sorter = PartitionSorter::try_new(&orders, &schema)?;
+        assert!(sorter.uses_row_format());
+        let memory = MemoryConsumer::new("row format sort")
+            .with_can_spill(can_spill)
+            .register(&pool);
+        memory.try_grow(7)?;
+        sorter.reserve_small(template.len(), false, &memory)?;
+        let retained = memory.size();
+        // Leave enough room for either representation alone, not both together.
+        let pressure = MemoryConsumer::new("pool pressure").register(&pool);
+        pressure.try_grow(limit - retained - (peak - 1))?;
+        let mut rows = template;
+        assert!(matches!(
+            sorter.sort_partition_prepared(&mut rows, &columns, false, Some(&memory)),
+            Err(DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(rows, template);
+        assert_eq!(memory.size(), retained);
+        assert_eq!(pool.reserved(), retained + pressure.size());
+        pressure.free();
+        assert_eq!(
+            sorter.sort_partition_prepared(&mut rows, &columns, false, Some(&memory))?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(rows, [RowRef::new(0, 1), RowRef::new(0, 0)]);
+        assert_eq!(memory.size(), retained);
+        assert_eq!(pool.reserved(), retained);
+        assert_eq!(
+            sorter.sort_partition_prepared(&mut rows, &columns, false, Some(&memory))?,
+            SortOutcome::SkippedAlreadyOrdered
+        );
+        assert_eq!(memory.size(), retained);
+        let scratch_bytes = sorter.scratch_allocated_bytes();
+        drop(sorter);
+        memory.shrink(scratch_bytes);
+        assert_eq!(memory.size(), 7);
+        drop(memory);
+        drop(pressure);
+        assert_eq!(pool.reserved(), 0);
+    }
     Ok(())
 }
 
@@ -329,7 +338,8 @@ fn gather_compacts_untouched_dictionaries_even_for_dense_selections() -> Result<
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
     let memory = MemoryConsumer::new("only touched dictionaries").register(&pool);
     let mut scratch = ScratchReservation::new(&memory);
-    let gathered = bounded::gather(&rows, &columns, &mut scratch)?;
+    let gathered = bounded::gather(&rows, &columns)?;
+    scratch.try_grow(gathered.size())?;
     assert_eq!(
         gathered.0[0][0].as_dictionary::<Int32Type>().values().len(),
         1
@@ -338,47 +348,6 @@ fn gather_compacts_untouched_dictionaries_even_for_dense_selections() -> Result<
     drop(gathered);
     drop(scratch);
     assert_eq!(pool.reserved(), 0);
-    Ok(())
-}
-
-#[test]
-fn row_format_admits_gathered_and_encoded_keys_together() -> Result<()> {
-    let schema = Schema::new(vec![Field::new("key", DataType::Utf8, false)]);
-    let order = PhysicalSortExpr::new_default(Arc::new(Column::new("key", 0)));
-    let mut sorter = PartitionSorter::try_new(&[order.clone(), order], &schema)?;
-    let long_key = "z".repeat(4096);
-    let column = Arc::new(StringArray::from(vec![long_key.as_str(), "a"])) as ArrayRef;
-    let columns = vec![vec![Arc::clone(&column), column]];
-    let mut rows = [RowRef::new(0, 0), RowRef::new(0, 1)];
-    let gathered = crate::gather::columns(1, 2, &mut [(0, 0), (0, 1)], |batch, col| {
-        columns[batch][col].as_ref()
-    })?;
-    let gathered_bytes: usize =
-        gathered.iter().map(|col| col.get_array_memory_size()).sum();
-    let converter = RowConverter::new(vec![SortField::new(DataType::Utf8); 2])?;
-    let peak = gathered_bytes + converter.convert_columns(&gathered)?.size();
-    drop(gathered);
-    let pool_size = peak * 4;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
-    let memory = MemoryConsumer::new("row format sort").register(&pool);
-    sorter.reserve_small(rows.len(), false, &memory)?;
-    let retained = memory.size();
-    let pressure = MemoryConsumer::new("pool pressure").register(&pool);
-    // Leave enough room for either representation alone.
-    pressure.try_grow(pool_size - retained - (peak - 1))?;
-    assert!(matches!(
-        sorter.sort_partition_prepared(&mut rows, &columns, false, Some(&memory)),
-        Err(DataFusionError::ResourcesExhausted(_))
-    ));
-    assert_eq!(rows, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-    assert_eq!(pool.reserved(), retained + pressure.size());
-    pressure.free();
-    assert_eq!(
-        sorter.sort_partition_prepared(&mut rows, &columns, false, Some(&memory))?,
-        SortOutcome::Sorted
-    );
-    assert_eq!(rows, [RowRef::new(0, 1), RowRef::new(0, 0)]);
-    assert_eq!(pool.reserved(), retained);
     Ok(())
 }
 
@@ -427,7 +396,7 @@ async fn dictionary_row_format_charges_expanded_values_after_conversion() -> Res
         bounded::sort(
             &mut rows,
             vec![SortField::new(dict_type.clone())],
-            |chunk, scratch| bounded::gather(chunk, &columns, scratch),
+            |chunk| bounded::gather(chunk, &columns),
             CooperativeBudget::default(),
             &mut Instant::now(),
             &memory,
@@ -460,7 +429,7 @@ async fn dictionary_row_format_charges_expanded_values_after_conversion() -> Res
         bounded::sort(
             &mut rows,
             vec![SortField::new(dict_type)],
-            |chunk, scratch| bounded::gather(chunk, &columns, scratch),
+            |chunk| bounded::gather(chunk, &columns),
             CooperativeBudget::default(),
             &mut Instant::now(),
             &generous_mem,
@@ -470,6 +439,72 @@ async fn dictionary_row_format_charges_expanded_values_after_conversion() -> Res
     );
     assert_eq!(rows[0], RowRef::new(0, 63));
     assert_eq!(generous_pool.reserved(), 0);
+    Ok(())
+}
+
+fn check_equal_keys_break_ties_by_row_ref(
+    schema: &Schema,
+    columns: &[Vec<ArrayRef>],
+    check_strategy: impl Fn(&SortStrategy),
+) -> Result<()> {
+    for descending in [false, true] {
+        let options = SortOptions {
+            descending,
+            nulls_first: true,
+        };
+        let order: Vec<_> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                PhysicalSortExpr::new(Arc::new(Column::new(field.name(), idx)), options)
+            })
+            .collect();
+        let mut sorter = PartitionSorter::try_new(&order, schema)?;
+        check_strategy(&sorter.strategy);
+
+        // Same-batch equal keys with out-of-order RowRefs must sort.
+        let mut pair = [RowRef::new(0, 1), RowRef::new(0, 0)];
+        assert_eq!(
+            sorter.sort_partition(&mut pair, columns, true)?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
+
+        // Already ordered equal keys still fast-skip.
+        assert_eq!(
+            sorter.sort_partition(&mut pair, columns, true)?,
+            SortOutcome::SkippedAlreadyOrdered
+        );
+        assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
+
+        // Cross-batch equal values and equal nulls break ties by ascending RowRef.
+        let mut rows = [
+            RowRef::new(0, 3),
+            RowRef::new(0, 2),
+            RowRef::new(1, 0),
+            RowRef::new(0, 1),
+            RowRef::new(0, 0),
+        ];
+        assert_eq!(
+            sorter.sort_partition(&mut rows, columns, true)?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(
+            rows,
+            [
+                RowRef::new(0, 2),
+                RowRef::new(0, 3),
+                RowRef::new(0, 0),
+                RowRef::new(0, 1),
+                RowRef::new(1, 0),
+            ]
+        );
+        assert_eq!(
+            sorter.sort_partition(&mut rows, columns, true)?,
+            SortOutcome::SkippedAlreadyOrdered
+        );
+    }
     Ok(())
 }
 
@@ -506,62 +541,12 @@ fn equal_byte_keys_break_ties_by_row_ref() -> Result<()> {
 
     for (data_type, expected_kind, columns) in cases {
         let schema = Schema::new(vec![Field::new("k", data_type, true)]);
-        for descending in [false, true] {
-            let order = PhysicalSortExpr::new(
-                Arc::new(Column::new("k", 0)),
-                SortOptions {
-                    descending,
-                    nulls_first: true,
-                },
-            );
-            let mut sorter = PartitionSorter::try_new(&[order], &schema)?;
+        check_equal_keys_break_ties_by_row_ref(&schema, &columns, |strategy| {
             assert!(matches!(
-                sorter.strategy,
-                SortStrategy::SingleColumn { kind, .. } if kind == expected_kind
+                strategy,
+                SortStrategy::SingleColumn { kind, .. } if *kind == expected_kind
             ));
-
-            // Same-batch equal keys with out-of-order RowRefs must sort.
-            let mut pair = [RowRef::new(0, 1), RowRef::new(0, 0)];
-            assert_eq!(
-                sorter.sort_partition(&mut pair, &columns, true)?,
-                SortOutcome::Sorted
-            );
-            assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-
-            // Already ordered equal keys still fast-skip.
-            assert_eq!(
-                sorter.sort_partition(&mut pair, &columns, true)?,
-                SortOutcome::SkippedAlreadyOrdered
-            );
-            assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-
-            // Cross-batch equal values and equal nulls break ties by ascending RowRef.
-            let mut rows = [
-                RowRef::new(0, 3),
-                RowRef::new(0, 2),
-                RowRef::new(1, 0),
-                RowRef::new(0, 1),
-                RowRef::new(0, 0),
-            ];
-            assert_eq!(
-                sorter.sort_partition(&mut rows, &columns, true)?,
-                SortOutcome::Sorted
-            );
-            assert_eq!(
-                rows,
-                [
-                    RowRef::new(0, 2),
-                    RowRef::new(0, 3),
-                    RowRef::new(0, 0),
-                    RowRef::new(0, 1),
-                    RowRef::new(1, 0),
-                ]
-            );
-            assert_eq!(
-                sorter.sort_partition(&mut rows, &columns, true)?,
-                SortOutcome::SkippedAlreadyOrdered
-            );
-        }
+        })?;
     }
     Ok(())
 }
@@ -588,61 +573,9 @@ fn equal_row_format_keys_break_ties_by_row_ref() -> Result<()> {
     let col1_b1 = Arc::new(StringArray::from(vec![Some("tie")])) as ArrayRef;
     let columns = [vec![col0_b0, col1_b0], vec![col0_b1, col1_b1]];
 
-    for descending in [false, true] {
-        let options = SortOptions {
-            descending,
-            nulls_first: true,
-        };
-        let order = [
-            PhysicalSortExpr::new(Arc::new(Column::new("k0", 0)), options),
-            PhysicalSortExpr::new(Arc::new(Column::new("k1", 1)), options),
-        ];
-        let mut sorter = PartitionSorter::try_new(&order, &schema)?;
-        assert!(matches!(sorter.strategy, SortStrategy::RowFormat { .. }));
-
-        // Same-batch equal keys with out-of-order RowRefs must sort.
-        let mut pair = [RowRef::new(0, 1), RowRef::new(0, 0)];
-        assert_eq!(
-            sorter.sort_partition(&mut pair, &columns, true)?,
-            SortOutcome::Sorted
-        );
-        assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-
-        // Already ordered equal keys still fast-skip.
-        assert_eq!(
-            sorter.sort_partition(&mut pair, &columns, true)?,
-            SortOutcome::SkippedAlreadyOrdered
-        );
-        assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-
-        // Cross-batch equal non-nulls and equal nulls break ties by ascending RowRef.
-        let mut rows = [
-            RowRef::new(0, 3),
-            RowRef::new(0, 2),
-            RowRef::new(1, 0),
-            RowRef::new(0, 1),
-            RowRef::new(0, 0),
-        ];
-        assert_eq!(
-            sorter.sort_partition(&mut rows, &columns, true)?,
-            SortOutcome::Sorted
-        );
-        assert_eq!(
-            rows,
-            [
-                RowRef::new(0, 2),
-                RowRef::new(0, 3),
-                RowRef::new(0, 0),
-                RowRef::new(0, 1),
-                RowRef::new(1, 0),
-            ]
-        );
-        assert_eq!(
-            sorter.sort_partition(&mut rows, &columns, true)?,
-            SortOutcome::SkippedAlreadyOrdered
-        );
-    }
-    Ok(())
+    check_equal_keys_break_ties_by_row_ref(&schema, &columns, |strategy| {
+        assert!(matches!(strategy, SortStrategy::RowFormat { .. }));
+    })
 }
 
 #[test]
@@ -1255,7 +1188,7 @@ async fn narrow_dictionary_sort_keys_span_batches() -> Result<()> {
     };
     let mut rows = original;
     let fields = vec![SortField::new(dtype)];
-    let gather = |r: &[_], s: &mut ScratchReservation<'_>| bounded::gather(r, &cols, s);
+    let gather = |r: &[_]| bounded::gather(r, &cols);
     let mut clock = Instant::now();
     bounded::sort(&mut rows, fields, gather, budget, &mut clock, &memory).await?;
     assert_eq!(rows, expected);

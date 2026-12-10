@@ -101,6 +101,7 @@ pub(crate) struct HaloQualification {
 impl HaloQualification {
     fn for_program(program: &ExecutableMatchProgram) -> Option<Self> {
         let automaton = program.compiled_automaton();
+        let requirements = program.stream_requirements();
         // Halo duplicates rows and changes physical neighbor boundaries.
         if !program.can_skip_candidate_evaluation
             || program.offset_columns.is_some()
@@ -109,7 +110,8 @@ impl HaloQualification {
                 .as_ref()
                 .is_some_and(|c| c.needs_neighbors())
             || automaton.has_anchors()
-            || !program.stream_requirements().independent_candidate_starts
+            || !requirements.independent_candidate_starts
+            || requirements.needs_complete_partition
             || automaton.min_match_rows() == 0
         {
             return None;

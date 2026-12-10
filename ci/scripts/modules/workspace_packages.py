@@ -59,11 +59,29 @@ def publishable_names(packages: list[dict]) -> list[str]:
 
 def parse_semver(version: str) -> tuple[int, int, int, str]:
     core = version.split("+", 1)[0]
-    base, _, pre = core.partition("-")
+    base, sep, pre = core.partition("-")
     parts = base.split(".")
-    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+    if (
+        len(parts) != 3
+        or not all(part.isascii() and part.isdigit() for part in parts)
+        or (sep and any(not ident for ident in pre.split(".")))
+    ):
         raise RuntimeError(f"unsupported SemVer version: {version!r}")
     return (int(parts[0]), int(parts[1]), int(parts[2]), pre)
+
+
+def semver_key(
+    major: int, minor: int, patch: int, pre: str
+) -> tuple[int, int, int, int, tuple[tuple[int, int | str], ...]]:
+    identifiers = (
+        tuple(
+            (0, int(ident)) if ident.isascii() and ident.isdigit() else (1, ident)
+            for ident in pre.split(".")
+        )
+        if pre
+        else ()
+    )
+    return (major, minor, patch, 0 if pre else 1, identifiers)
 
 
 def published_versions(name: str) -> list[dict] | None:
@@ -107,17 +125,17 @@ def has_semver_baseline(name: str, current_version: str) -> bool:
     versions = published_versions(name)
     if versions is None:
         return False
-    cur_major, cur_minor, cur_patch, cur_pre = parse_semver(current_version)
-    cur_core = (cur_major, cur_minor, cur_patch)
+    cur = parse_semver(current_version)
+    cur_key = semver_key(*cur)
+    cur_pre = cur[3]
     for entry in versions:
         if entry.get("yanked", False):
             continue
-        ver_major, ver_minor, ver_patch, ver_pre = parse_semver(entry["num"])
-        ver_core = (ver_major, ver_minor, ver_patch)
+        ver = parse_semver(entry["num"])
         # Match cargo-semver-checks: ignore prereleases for stable releases.
-        if ver_pre and not cur_pre:
+        if ver[3] and not cur_pre:
             continue
-        if ver_core < cur_core or (ver_core == cur_core and (not ver_pre or cur_pre)):
+        if semver_key(*ver) <= cur_key:
             return True
     return False
 

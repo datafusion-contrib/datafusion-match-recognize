@@ -20,9 +20,7 @@ use super::*;
 #[tokio::test]
 async fn volatile_define_evaluates_each_candidate_with_the_same_match_start()
 -> TestResult<()> {
-    let ctx = ConfidenceContextBuilder::new(8, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(8, 1).await?;
     let calls = Arc::new(AtomicUsize::new(0));
     let candidate_calls = Arc::clone(&calls);
     ctx.register_udf(create_udf(
@@ -162,9 +160,7 @@ async fn volatile_deferred_accumulators_preserve_candidate_state() -> TestResult
             "D: Deferred",
         ),
     ] {
-        let ctx = ConfidenceContextBuilder::new(8, 1, MatchRecognizeConfig::default())
-            .build()
-            .await?;
+        let ctx = RouteConfig::Default.context(8, 1).await?;
         let tickets = Arc::new(AtomicI64::new(0));
         let shared_tickets = Arc::clone(&tickets);
         // MAX is a managed family name, but this opaque volatile UDAF must
@@ -337,9 +333,7 @@ MATCH_RECOGNIZE (
         (RouteConfig::Default, "@B:Registers[Compact]"),
         (RouteConfig::NoVmAgg, "@B:Accumulator"),
     ] {
-        let ctx = ConfidenceContextBuilder::new(2, 1, route.match_recognize_config())
-            .build()
-            .await?;
+        let ctx = route.context(2, 1).await?;
         ctx.register_batch("exact_history_events", exact_history_batch()?)?;
         let case_name = format!("sixth exact history {route:?}");
         let rows = run_query_lines_sorted(&ctx, QUERY, &case_name).await?;
@@ -716,21 +710,9 @@ MATCH_RECOGNIZE (
 ORDER BY matched_part, matched_ord"#;
 
     let test_case = singleton_statistics_batch()?;
-    let default_ctx = ConfidenceContextBuilder::new(
-        2,
-        1,
-        RouteConfig::Default.match_recognize_config(),
-    )
-    .build()
-    .await?;
+    let default_ctx = RouteConfig::Default.context(2, 1).await?;
     default_ctx.register_batch("vm_singleton_statistics", test_case.clone())?;
-    let deferred_ctx = ConfidenceContextBuilder::new(
-        2,
-        1,
-        RouteConfig::NoManagedAggregates.match_recognize_config(),
-    )
-    .build()
-    .await?;
+    let deferred_ctx = RouteConfig::NoManagedAggregates.context(2, 1).await?;
     deferred_ctx.register_batch("vm_singleton_statistics", test_case.clone())?;
     for (name, query) in [
         ("finite singleton correlation", CORRELATION),
@@ -769,13 +751,7 @@ ORDER BY matched_part, matched_ord"#;
         "REGR_COUNT singleton must remain true for every nonnull pair"
     );
 
-    let nan_ctx = ConfidenceContextBuilder::new(
-        2,
-        1,
-        RouteConfig::Default.match_recognize_config(),
-    )
-    .build()
-    .await?;
+    let nan_ctx = RouteConfig::Default.context(2, 1).await?;
     let nan_schema = Arc::new(Schema::new(vec![
         Field::new("part", DataType::Int32, false),
         Field::new("ord", DataType::Int32, false),
@@ -851,10 +827,7 @@ fn singleton_statistics_batch() -> TestResult<RecordBatch> {
 async fn demanded_static_defines_preserve_short_tails_and_wide_domains() -> TestResult<()>
 {
     for batch_size in [1, 8] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch_size, 1, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch_size, 1).await?;
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
         ctx.register_udf(create_udf(
@@ -931,10 +904,7 @@ async fn demanded_static_defines_preserve_short_tails_and_wide_domains() -> Test
 #[tokio::test]
 async fn projected_static_functions_and_casts_keep_packed_lane_input() -> TestResult<()> {
     for batch_size in [1, 8] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch_size, 1, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch_size, 1).await?;
         for (source, predicate) in [
             (
                 "SELECT * FROM (VALUES (1,'bill'),(2,'BILLED'),(3,'other'),(4,'Bill')) t(ord,v)",

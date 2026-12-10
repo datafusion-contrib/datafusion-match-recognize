@@ -24,34 +24,28 @@ authors.workspace = true
 rust-version.workspace = true
 publish = false
 
-[dependencies]
-# Internal
+[dev-dependencies]
+async-trait = { workspace = true }
+clap = { version = "4.5.47", features = ["derive"] }
+datafusion = { workspace = true }
+datafusion-distributed = "6.0.0"
+datafusion-hash-grouped-order = { workspace = true }
 datafusion-match-recognize = { workspace = true, default-features = false, features = [
     "proto",
     "sql",
     "substrait",
     "test-support",
 ] }
-match-recognize-test-utils = { workspace = true, default-features = false, features = ["substrait"] }
-
-# DataFusion
-datafusion = { workspace = true }
 datafusion-sqllogictest = { workspace = true }
-
-# Runtime
-clap = { version = "4.5.47", features = ["derive", "env"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
-
-# Utilities
-indicatif = "0.18"
-
-[dev-dependencies]
-async-trait = { workspace = true }
-datafusion-distributed = "6.0.0"
-datafusion-hash-grouped-order = { workspace = true }
 futures = { workspace = true }
 hyper-util = "0.1"
+indicatif = "0.18"
+match-recognize-test-utils = { workspace = true, default-features = false, features = ["substrait"] }
+prost-build = { version = "0.14", default-features = false }
+substrait = { version = "0.63", features = ["embed-descriptor"] }
+syn = { version = "2", features = ["full"] }
 tempfile = "3.17"
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tonic = { version = "0.14", features = ["transport"] }
 tower = "0.5"

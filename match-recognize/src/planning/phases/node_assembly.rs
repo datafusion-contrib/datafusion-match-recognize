@@ -16,9 +16,8 @@
 //! Builds the `MatchRecognize` logical node from prepared input and processed
 //! `DEFINE` conditions.
 //!
-//! Assembly binds the canonical source and validated match program together.
-//! It leaves the final table output to a separate phase, passing along the
-//! partition, ordering, measure, and exclusion information that phase needs.
+//! Assembly binds the canonical source and validated match program together,
+//! leaving final table output to a separate phase.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -28,7 +27,6 @@ use crate::core::{
     AfterMatchSkip, MatchMetadataColumn, MatchRecognizeOutputSpec, NavigationOffsets,
     Pattern, RowsPerMatch, classifier_bits_col_name,
 };
-use crate::planning::NamedExpr;
 use crate::planning::logical::{
     BoundMatchSource, LogicalMatchOutput, LogicalMatchProgramInput,
     LogicalSelectedMatchSummary, LogicalSymbolInput, MatchRecognize,
@@ -36,7 +34,7 @@ use crate::planning::logical::{
 use datafusion::common::Result;
 use datafusion::logical_expr::{Expr, SortExpr};
 
-use super::{AssembledNode, ProcessedDefines, SymbolPlan, SymbolPlanPredicate};
+use super::{ProcessedDefines, SymbolPlan, SymbolPlanPredicate};
 
 /// Pattern, ordering, navigation, and source information for the matcher node.
 pub(crate) struct MatcherNodeSpec {
@@ -55,21 +53,11 @@ pub(crate) enum MatcherOutputMode {
     SelectedSummaries(Vec<LogicalSelectedMatchSummary>),
 }
 
-/// Information needed after the matcher node has been built.
-pub(crate) struct NodeOutputSpec {
-    pub measures_exprs: Vec<NamedExpr>,
-    pub has_exclusions: bool,
-}
-
-struct AssembledCore {
-    matcher: MatchRecognize,
-    logical_partition_by: Vec<Expr>,
-}
-
-fn assemble_match_recognize_core(
+/// Build and validate the `MatchRecognize` logical node.
+pub(crate) fn assemble_node_from_logical_parts(
     processed: ProcessedDefines,
     matcher: MatcherNodeSpec,
-) -> Result<AssembledCore> {
+) -> Result<MatchRecognize> {
     let MatcherNodeSpec {
         partition_by,
         order_by,
@@ -101,23 +89,14 @@ fn assemble_match_recognize_core(
         .map(|symbol| classifier_bits_col_name(symbol))
         .collect::<BTreeSet<_>>();
 
-    let logical_partition_by = partition_by.clone();
-    let matcher_partition_by = partition_by;
-
-    let passthrough_indices: Vec<usize> = input
+    let passthrough_indices = input
         .schema()
         .fields()
         .iter()
         .enumerate()
         .filter(|(_, field)| {
-            let name = field.name();
-            if MatchMetadataColumn::from_str(name).is_ok() {
-                return false;
-            }
-            if classifier_columns.contains(name) {
-                return false;
-            }
-            true
+            MatchMetadataColumn::from_str(field.name()).is_err()
+                && !classifier_columns.contains(field.name())
         })
         .map(|(i, _)| i)
         .collect();
@@ -125,7 +104,7 @@ fn assemble_match_recognize_core(
     let output_spec = MatchRecognizeOutputSpec::with_validated_navigation_offsets(
         passthrough_indices,
         MatchMetadataColumn::public_output().to_vec(),
-        classifier_bitsets.clone(),
+        classifier_bitsets,
         navigation_offsets,
     );
     let output = match output {
@@ -139,7 +118,7 @@ fn assemble_match_recognize_core(
     };
 
     let program = LogicalMatchProgramInput {
-        partition_by: matcher_partition_by,
+        partition_by,
         order_by,
         after_skip: after_match_skip,
         pattern,
@@ -151,13 +130,10 @@ fn assemble_match_recognize_core(
         output,
         symbol_relationships,
     };
-    let matcher = MatchRecognize::try_new_with_source(input, program, bound_source)?
-        .with_prepared_exprs(prepared_exprs);
-
-    Ok(AssembledCore {
-        matcher,
-        logical_partition_by,
-    })
+    Ok(
+        MatchRecognize::try_new_with_source(input, program, bound_source)?
+            .with_prepared_exprs(prepared_exprs),
+    )
 }
 
 fn logical_symbol_input(plan: SymbolPlan) -> LogicalSymbolInput {
@@ -168,21 +144,4 @@ fn logical_symbol_input(plan: SymbolPlan) -> LogicalSymbolInput {
         SymbolPlanPredicate::Static(expr) => LogicalSymbolInput::static_(plan.name, expr),
         SymbolPlanPredicate::MatchAware(predicate) => predicate.into_logical(plan.name),
     }
-}
-
-/// Build and validate the matcher node, retaining the facts needed for final
-/// output.
-pub fn assemble_node_from_logical_parts(
-    processed: ProcessedDefines,
-    matcher: MatcherNodeSpec,
-    output: NodeOutputSpec,
-) -> Result<AssembledNode> {
-    let core = assemble_match_recognize_core(processed, matcher)?;
-
-    Ok(AssembledNode {
-        matcher: core.matcher,
-        measures_exprs: output.measures_exprs,
-        logical_partition_by: core.logical_partition_by,
-        has_exclusions: output.has_exclusions,
-    })
 }

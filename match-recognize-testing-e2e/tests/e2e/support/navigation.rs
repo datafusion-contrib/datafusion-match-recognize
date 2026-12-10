@@ -232,7 +232,7 @@ WITH edge_nulls(part, ord, phase, value) AS (
         (1, 5, 'B', CAST(NULL AS BOOLEAN)),
         (1, 6, 'X', CAST(FALSE AS BOOLEAN))
 )
-SELECT first_a, last_b, last_a, first_b, first_a_ord, last_b_ord
+SELECT first_a, last_b, last_a, first_b, first_a_ord, last_b_ord, d_ord
 FROM edge_nulls
 MATCH_RECOGNIZE (
     PARTITION BY part
@@ -243,7 +243,8 @@ MATCH_RECOGNIZE (
         LAST(A.value) AS last_a,
         FIRST(B.value) AS first_b,
         FIRST(A.ord) AS first_a_ord,
-        LAST(B.ord) AS last_b_ord
+        LAST(B.ord) AS last_b_ord,
+        COUNT(DISTINCT ord) AS d_ord
     ONE ROW PER MATCH
     PATTERN (X A+ B+ X)
     DEFINE
@@ -251,7 +252,7 @@ MATCH_RECOGNIZE (
         A AS phase = 'A',
         B AS phase = 'B'
 )",
-            expected_rows: &["NULL NULL false true 2 5"],
+            expected_rows: &["NULL NULL false true 2 5 6"],
         },
         NavCase {
             name: "dictionary_first_last_restore_type_and_nulls",

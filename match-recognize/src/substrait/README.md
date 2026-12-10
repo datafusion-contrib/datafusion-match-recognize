@@ -65,10 +65,11 @@ Run `cargo test -p datafusion-match-recognize --all-features --lib substrait::` 
 `cargo sqltest --substrait execution/synthetic` from the workspace root for
 package tests, external-input test files, and SQL-to-plan round trips.
 
-Package unit tests compare the wire declarations with Prost output from the
-`.proto` schema, including tags, types, presence, oneofs, and enum numbers.
-This keeps the schema authoritative while retaining the custom bounded
-`SourceExpression` decoder. The check uses the contributor's `protoc` tool.
+The E2E schema conformance test (`substrait_schema_conformance`) compares the
+wire declarations with Prost output from the `.proto` schema, including tags,
+types, presence, oneofs, and enum numbers. This keeps the schema authoritative
+while retaining the custom bounded `SourceExpression` decoder, without requiring
+`protoc` for default-feature builds of `datafusion-match-recognize`.
 
 [crate-root]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/match-recognize/README.md
 [planning]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/docs/query_lifecycle.md#resolve-names

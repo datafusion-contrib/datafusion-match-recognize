@@ -22,10 +22,9 @@ mod register_layout;
 mod words;
 
 pub use register_layout::{AggregateLayout, RegisterLayout};
-pub(crate) use words::i128_from_words;
+pub(crate) use words::{i128_from_words, i128_to_words};
 pub use words::{
-    compare_i128, is_temporal_word_type, temporal_scalar_from_bits,
-    temporal_scalar_to_bits, wrapping_add_i128_to_registers,
+    is_temporal_word_type, temporal_scalar_from_bits, temporal_scalar_to_bits,
 };
 
 /// Number of registers stored inline inside `ActiveNFAState` and

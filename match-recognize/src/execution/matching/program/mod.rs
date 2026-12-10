@@ -421,7 +421,11 @@ impl ExecutableMatchProgram {
             .vm_program
             .symbol_programs()
             .iter()
-            .map(ExecutableSymbolProgram::mode)
+            .map(|program| {
+                program
+                    .user()
+                    .map_or(SymbolEvalMode::Static, |user| user.evaluator().mode())
+            })
             .collect()
     }
 

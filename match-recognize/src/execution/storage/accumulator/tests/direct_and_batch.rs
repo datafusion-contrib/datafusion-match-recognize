@@ -14,6 +14,11 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use super::*;
+use crate::config::{CancellationPolicy, YieldPolicy};
+use crate::execution::common::work::WorkGovernor;
+use crate::execution::matching::SelectedLane;
+use crate::execution::matching::row_loop::lane_scan::CompactSelection;
+use std::cell::Cell;
 
 #[test]
 fn direct_winners_share_a_batch_with_a_resumable_boundary_winner() -> Result<()> {
@@ -22,8 +27,6 @@ fn direct_winners_share_a_batch_with_a_resumable_boundary_winner() -> Result<()>
 }
 
 fn check_direct_winners_across_flush(passthrough: bool) -> Result<()> {
-    use crate::config::YieldPolicy;
-    use crate::execution::common::work::WorkGovernor;
     use datafusion::execution::memory_pool::{
         GreedyMemoryPool, MemoryConsumer, MemoryPool,
     };
@@ -187,7 +190,8 @@ fn check_direct_winners_across_flush(passthrough: bool) -> Result<()> {
 
 #[test]
 fn classified_rows_preserve_metadata_across_flush_thresholds() {
-    use datafusion::arrow::array::StringArray;
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::Int64Type;
 
     let (mut test_case, first) = compact_cycle_harness(4, 0);
     let (_, second) = compact_cycle_harness(4, 2);
@@ -254,31 +258,11 @@ fn classified_rows_preserve_metadata_across_flush_thresholds() {
         }
         let mut rows = Vec::new();
         while let Some(batch) = pending.pop_front() {
-            let vals = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let cls = batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .unwrap();
-            let mnum = batch
-                .column(2)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let seq = batch
-                .column(3)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let b_bit = batch
-                .column(4)
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .unwrap();
+            let vals = batch.column(0).as_primitive::<Int64Type>();
+            let cls = batch.column(1).as_string::<i32>();
+            let mnum = batch.column(2).as_primitive::<Int64Type>();
+            let seq = batch.column(3).as_primitive::<Int64Type>();
+            let b_bit = batch.column(4).as_boolean();
             for r in 0..batch.num_rows() {
                 rows.push((
                     vals.value(r),
@@ -308,231 +292,115 @@ fn classified_rows_preserve_metadata_across_flush_thresholds() {
     );
 }
 
-#[test]
-fn wide_classified_rows_account_for_columns_and_poll_cancellation() -> Result<()> {
-    use crate::config::{CancellationPolicy, YieldPolicy};
-    use crate::execution::common::work::WorkGovernor;
-    use crate::execution::matching::{
-        ResolvedAfterMatchSkip, ResolvedBoolColumn, SymbolColumn, scan_test_lane,
-        static_test_program,
-    };
-    use std::cell::Cell;
-
-    const WIDTH: usize = 32;
-    const POPULATED_COLUMNS: usize = 1 + 4 + WIDTH;
-    for rows in [4usize, 64] {
-        let mut test_case = NamedAccumulatorHarness::new(
-            "v",
-            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
-            BooleanArray::from(vec![true; rows]),
-            EmptyMatchesMode::Omit,
-        );
-        let names = std::iter::once("A".to_owned())
-            .chain((1..WIDTH).map(|i| format!("S{i}")))
-            .collect::<Vec<_>>();
-        let pattern = NormalizedPattern::Ast(Pattern::Repetition(
-            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
-            RepetitionQuantifier::OneOrMore,
-        ));
-        test_case.compiled = Arc::new(CompiledAutomaton::compile(&pattern, &names)?);
-        let ids = (1..=WIDTH)
-            .map(|i| SymbolId::try_new(i, test_case.compiled.num_symbols()).unwrap())
-            .collect::<Vec<_>>();
-        let plan = ExecutableOutputPlan::try_rows(
-            &test_case.schema,
-            MatchRecognizeOutputSpec::new(
-                vec![0],
-                vec![
-                    MatchMetadataColumn::Classifier,
-                    MatchMetadataColumn::MatchNumber,
-                    MatchMetadataColumn::MatchSequenceNumber,
-                    MatchMetadataColumn::Excluded,
-                ],
-                names,
-            ),
-            Arc::from(ids.clone()),
-            RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-            &test_case.compiled,
-        )?;
-        let program = static_test_program(
-            Arc::clone(&test_case.schema),
-            pattern,
-            Arc::clone(&test_case.compiled),
-            ids.into_iter()
-                .map(|id| SymbolColumn {
-                    id,
-                    column: ResolvedBoolColumn::new_validated(1),
-                })
-                .collect(),
-            ResolvedAfterMatchSkip::PastLastRow,
-            Arc::clone(&plan),
-            crate::planning::SymbolRelationships::default(),
-        )?;
-        let scan = scan_test_lane(&program, &test_case.batches, 0);
-        let selected = scan.selected_runs()?.unwrap();
-        let history = selected.history()?;
-        // `A+` encodes its entry edge separately from its period-1 self-loop.
-        assert_eq!(history.runs.len(), 2);
-        assert_eq!(history.edge_and_period(0, 0)?.1, 1);
-        assert_eq!(history.edge_and_period(1, 0)?.1, 1);
-        let make_acc = || {
-            MatchAccumulator::try_new_unbounded(
-                Arc::clone(&test_case.compiled),
-                rows + 1,
-                Arc::clone(&plan),
-            )
-        };
-        let expected_direct_work = rows * POPULATED_COLUMNS + 1;
-        let expected_resumable_work = rows * POPULATED_COLUMNS + history.runs.len();
-        let mut results = Vec::new();
-        for try_direct in [true, false] {
-            let mut acc = make_acc()?;
-            let mut governor = WorkGovernor::default();
-            let direct = try_direct
-                && acc.try_publish_direct_winner(
-                    1,
-                    &selected,
-                    0..rows,
-                    0,
-                    &test_case.batches,
-                    &mut governor,
-                    || false,
-                    |_, _| None,
-                )?;
-            assert_eq!(direct, try_direct && rows == 4);
-            if !direct {
-                assert_eq!(governor.progress_epoch_for_observation(), 0);
-                let mut staged = PendingOutput::default();
-                let mut progress = acc.begin_compact_match(
-                    1,
-                    &selected,
-                    &test_case.emission_context(0..rows, 0, &mut staged),
-                    &mut |units| governor.record_completed(units, || false),
-                )?;
-                let done = progress
-                    .advance(
-                        &mut acc,
-                        &selected,
-                        test_case.emission_context(0..rows, 0, &mut staged),
-                        &mut governor,
-                        YieldPolicy::Disabled,
-                        || false,
-                    )?
-                    .expect("two runs fit without flushing");
-                acc.commit_prepared_match(done);
-                assert!(staged.is_empty());
-            }
-            assert_eq!(
-                governor.progress_epoch_for_observation(),
-                if direct {
-                    expected_direct_work
-                } else {
-                    expected_resumable_work
-                } as u64
-            );
-            results.push(
-                acc.flush_collection(&test_case.batches, 0, None, false)?
-                    .unwrap(),
-            );
-        }
-        assert_eq!(results[0], results[1]);
-
-        let mut acc = make_acc()?;
-        let mut governor = WorkGovernor::default();
-        governor
-            .bind_cancellation_policy(CancellationPolicy::try_from_configured(256, 0)?)?;
-        if rows == 4 {
-            // Make the exact direct charge reach the poll at its pre-mutation gate.
-            governor.record_completed(256 - expected_direct_work, || false)?;
-        }
-        let aborted = Cell::new(false);
-        let is_aborted = || {
-            aborted.set(true);
-            true
-        };
-        let result = acc.try_publish_direct_winner(
-            1,
-            &selected,
-            0..rows,
-            0,
-            &test_case.batches,
-            &mut governor,
-            is_aborted,
-            |_, _| None,
-        );
-        let error = if rows == 4 {
-            assert_eq!(acc.output.len(), 0);
-            result.unwrap_err()
-        } else {
-            assert!(!result?);
-            assert!(!aborted.get());
-            let mut staged = PendingOutput::default();
-            let mut progress = acc.begin_compact_match(
-                1,
-                &selected,
-                &test_case.emission_context(0..rows, 0, &mut staged),
-                &mut |units| governor.record_completed(units, is_aborted),
-            )?;
-            let error = progress
-                .advance(
-                    &mut acc,
-                    &selected,
-                    test_case.emission_context(0..rows, 0, &mut staged),
-                    &mut governor,
-                    YieldPolicy::Disabled,
-                    is_aborted,
-                )
-                .err()
-                .expect("wide output must poll cancellation");
-            assert!(staged.is_empty());
-            error
-        };
-        assert!(aborted.get());
-        assert!(error.to_string().contains("cancelled"));
-        assert_eq!(acc.matches_emitted, 0);
-    }
-    Ok(())
+struct APlusRowsCase {
+    harness: NamedAccumulatorHarness,
+    plan: Arc<ExecutableOutputPlan>,
+    scan: SelectedLane,
+    rows: usize,
 }
 
-#[test]
-fn non_classifier_compact_rows_poll_cancellation_before_mutation() -> Result<()> {
-    use crate::config::{CancellationPolicy, YieldPolicy};
-    use crate::execution::matching::row_loop::state::WorkGovernor;
+impl APlusRowsCase {
+    fn accumulator(&self) -> Result<MatchAccumulator> {
+        MatchAccumulator::try_new_unbounded(
+            Arc::clone(&self.harness.compiled),
+            self.rows + 1,
+            Arc::clone(&self.plan),
+        )
+    }
+
+    fn try_publish_direct(
+        &self,
+        acc: &mut MatchAccumulator,
+        selected: &CompactSelection<'_>,
+        governor: &mut WorkGovernor,
+        is_aborted: impl Fn() -> bool,
+    ) -> Result<bool> {
+        acc.try_publish_direct_winner(
+            1,
+            selected,
+            0..self.rows,
+            0,
+            &self.harness.batches,
+            governor,
+            is_aborted,
+            |_, _| None,
+        )
+    }
+
+    fn advance_resumable(
+        &self,
+        acc: &mut MatchAccumulator,
+        selected: &CompactSelection<'_>,
+        governor: &mut WorkGovernor,
+        precharge: usize,
+        is_aborted: impl Fn() -> bool,
+    ) -> Result<Option<PreparedMatchEmission>> {
+        let mut staged = PendingOutput::default();
+        let mut progress = acc.begin_compact_match(
+            1,
+            selected,
+            &self.harness.emission_context(0..self.rows, 0, &mut staged),
+            &mut |units| governor.record_completed(units, &is_aborted),
+        )?;
+        if precharge > 0 {
+            governor.record_completed(precharge, || false)?;
+        }
+        let prepared = progress.advance(
+            acc,
+            selected,
+            self.harness.emission_context(0..self.rows, 0, &mut staged),
+            governor,
+            YieldPolicy::Disabled,
+            &is_aborted,
+        );
+        assert!(staged.is_empty());
+        prepared
+    }
+}
+
+fn a_plus_rows_case(
+    rows: usize,
+    width: usize,
+    metadata: Vec<MatchMetadataColumn>,
+    with_bitsets: bool,
+) -> Result<APlusRowsCase> {
     use crate::execution::matching::{
         ResolvedAfterMatchSkip, ResolvedBoolColumn, SymbolColumn, scan_test_lane,
         static_test_program,
     };
 
-    const POPULATED_COLUMNS: usize = 2; // input gather + match number
-    let rows = 4usize;
-    let mut test_case = NamedAccumulatorHarness::new(
+    let mut harness = NamedAccumulatorHarness::new(
         "v",
         Arc::new(Int64Array::from_iter_values(0..rows as i64)),
         BooleanArray::from(vec![true; rows]),
         EmptyMatchesMode::Omit,
     );
-    let names = vec!["A".to_owned()];
+    let names = std::iter::once("A".to_owned())
+        .chain((1..width).map(|i| format!("S{i}")))
+        .collect::<Vec<_>>();
     let pattern = NormalizedPattern::Ast(Pattern::Repetition(
         Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
         RepetitionQuantifier::OneOrMore,
     ));
-    test_case.compiled = Arc::new(CompiledAutomaton::compile(&pattern, &names)?);
-    let ids = vec![SymbolId::try_new(1, test_case.compiled.num_symbols()).unwrap()];
+    harness.compiled = Arc::new(CompiledAutomaton::compile(&pattern, &names)?);
+    let ids = (1..=width)
+        .map(|i| SymbolId::try_new(i, harness.compiled.num_symbols()).unwrap())
+        .collect::<Vec<_>>();
     let plan = ExecutableOutputPlan::try_rows(
-        &test_case.schema,
+        &harness.schema,
         MatchRecognizeOutputSpec::new(
             vec![0],
-            vec![MatchMetadataColumn::MatchNumber],
-            vec![],
+            metadata,
+            if with_bitsets { names } else { vec![] },
         ),
-        Arc::from(Vec::new()),
+        Arc::from(if with_bitsets { ids.as_slice() } else { &[] }),
         RowsPerMatch::AllRows(EmptyMatchesMode::Omit),
-        &test_case.compiled,
+        &harness.compiled,
     )?;
     let program = static_test_program(
-        Arc::clone(&test_case.schema),
+        Arc::clone(&harness.schema),
         pattern,
-        Arc::clone(&test_case.compiled),
+        Arc::clone(&harness.compiled),
         ids.into_iter()
             .map(|id| SymbolColumn {
                 id,
@@ -543,73 +411,155 @@ fn non_classifier_compact_rows_poll_cancellation_before_mutation() -> Result<()>
         Arc::clone(&plan),
         crate::planning::SymbolRelationships::default(),
     )?;
-    let scan = scan_test_lane(&program, &test_case.batches, 0);
-    let selected = scan.selected_runs()?.unwrap();
+    let scan = scan_test_lane(&program, &harness.batches, 0);
+    Ok(APlusRowsCase {
+        harness,
+        plan,
+        scan,
+        rows,
+    })
+}
 
-    // Direct fast path: pre-mutation cancellation leaves output empty and floor unset.
-    let mut acc = MatchAccumulator::try_new_unbounded(
-        Arc::clone(&test_case.compiled),
-        rows + 1,
-        Arc::clone(&plan),
-    )?;
-    assert!(!acc.output.needs_compact_classifier());
+fn assert_direct_cancelled(
+    case: &APlusRowsCase,
+    selected: &CompactSelection<'_>,
+    precharge: usize,
+) -> Result<MatchAccumulator> {
+    let mut acc = case.accumulator()?;
     let mut governor = WorkGovernor::default();
     governor
         .bind_cancellation_policy(CancellationPolicy::try_from_configured(256, 0)?)?;
-    let expected_work = rows * POPULATED_COLUMNS + 1;
-    governor.record_completed(256 - expected_work, || false)?;
-    let error = acc
-        .try_publish_direct_winner(
-            1,
-            &selected,
-            0..rows,
-            0,
-            &test_case.batches,
-            &mut governor,
-            || true,
-            |_, _| None,
-        )
+    governor.record_completed(precharge, || false)?;
+    let aborted = Cell::new(false);
+    let error = case
+        .try_publish_direct(&mut acc, selected, &mut governor, || {
+            aborted.set(true);
+            true
+        })
         .unwrap_err();
+    assert!(aborted.get());
     assert!(error.to_string().contains("cancelled"));
     assert_eq!(acc.output.len(), 0);
     assert_eq!(acc.min_buffered_row(), None);
     assert_eq!(acc.matches_emitted, 0);
+    Ok(acc)
+}
 
-    // Resumable compact path: pre-mutation cancellation leaves output empty and progress untouched.
-    let mut acc = MatchAccumulator::try_new_unbounded(
-        Arc::clone(&test_case.compiled),
-        rows + 1,
-        Arc::clone(&plan),
-    )?;
+fn assert_resumable_cancelled(
+    case: &APlusRowsCase,
+    selected: &CompactSelection<'_>,
+    precharge: usize,
+    reject_direct_first: bool,
+) -> Result<MatchAccumulator> {
+    let mut acc = case.accumulator()?;
     let mut governor = WorkGovernor::default();
     governor
         .bind_cancellation_policy(CancellationPolicy::try_from_configured(256, 0)?)?;
-    let mut staged = PendingOutput::default();
-    let mut progress = acc.begin_compact_match(
-        1,
-        &selected,
-        &test_case.emission_context(0..rows, 0, &mut staged),
-        &mut |units| governor.record_completed(units, || false),
-    )?;
-    // First run of `A+` has 1 row; reach the poll right at its pre-mutation gate.
-    let first_run_work = POPULATED_COLUMNS + 1;
-    governor.record_completed(256 - first_run_work, || false)?;
-    let error = progress
-        .advance(
+    let aborted = Cell::new(false);
+    let is_aborted = || {
+        aborted.set(true);
+        true
+    };
+    if reject_direct_first {
+        assert!(!case.try_publish_direct(
             &mut acc,
-            &selected,
-            test_case.emission_context(0..rows, 0, &mut staged),
+            selected,
             &mut governor,
-            YieldPolicy::Disabled,
-            || true,
-        )
+            is_aborted
+        )?);
+        assert!(!aborted.get());
+    }
+    let error = case
+        .advance_resumable(&mut acc, selected, &mut governor, precharge, is_aborted)
         .err()
         .expect("resumable compact append must poll cancellation");
+    assert!(aborted.get());
     assert!(error.to_string().contains("cancelled"));
-    assert_eq!(acc.output.len(), 0);
-    assert_eq!(acc.min_buffered_row(), None);
     assert_eq!(acc.matches_emitted, 0);
-    assert!(staged.is_empty());
+    Ok(acc)
+}
+
+#[test]
+fn wide_classified_rows_account_for_columns_and_poll_cancellation() -> Result<()> {
+    const WIDTH: usize = 32;
+    const POPULATED_COLUMNS: usize = 1 + 4 + WIDTH;
+    for rows in [4usize, 64] {
+        let case = a_plus_rows_case(
+            rows,
+            WIDTH,
+            MatchMetadataColumn::public_output().to_vec(),
+            true,
+        )?;
+        let selected = case.scan.selected_runs()?.unwrap();
+        let history = selected.history()?;
+        // `A+` encodes its entry edge separately from its period-1 self-loop.
+        assert_eq!(history.runs.len(), 2);
+        assert_eq!(history.edge_and_period(0, 0)?.1, 1);
+        assert_eq!(history.edge_and_period(1, 0)?.1, 1);
+        let expected_direct_work = rows * POPULATED_COLUMNS + 1;
+        let expected_resumable_work = rows * POPULATED_COLUMNS + history.runs.len();
+        let mut results = Vec::new();
+        for try_direct in [true, false] {
+            let mut acc = case.accumulator()?;
+            let mut governor = WorkGovernor::default();
+            let direct = try_direct
+                && case
+                    .try_publish_direct(&mut acc, &selected, &mut governor, || false)?;
+            assert_eq!(direct, try_direct && rows == 4);
+            if !direct {
+                assert_eq!(governor.progress_epoch_for_observation(), 0);
+                let done = case
+                    .advance_resumable(&mut acc, &selected, &mut governor, 0, || false)?
+                    .expect("two runs fit without flushing");
+                acc.commit_prepared_match(done);
+            }
+            assert_eq!(
+                governor.progress_epoch_for_observation(),
+                if direct {
+                    expected_direct_work
+                } else {
+                    expected_resumable_work
+                } as u64
+            );
+            results.push(
+                acc.flush_collection(&case.harness.batches, 0, None, false)?
+                    .unwrap(),
+            );
+        }
+        assert_eq!(results[0], results[1]);
+
+        if rows == 4 {
+            // Make the exact direct charge reach the poll at its pre-mutation gate.
+            assert_direct_cancelled(&case, &selected, 256 - expected_direct_work)?;
+        } else {
+            assert_resumable_cancelled(&case, &selected, 0, true)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn non_classifier_compact_rows_poll_cancellation_before_mutation() -> Result<()> {
+    const POPULATED_COLUMNS: usize = 2; // input gather + match number
+    let rows = 4usize;
+    let case = a_plus_rows_case(rows, 1, vec![MatchMetadataColumn::MatchNumber], false)?;
+    let selected = case.scan.selected_runs()?.unwrap();
+
+    // Direct fast path: pre-mutation cancellation leaves output empty and floor unset.
+    let direct =
+        assert_direct_cancelled(&case, &selected, 256 - (rows * POPULATED_COLUMNS + 1))?;
+    assert!(!direct.output.needs_compact_classifier());
+
+    // Resumable compact path: pre-mutation cancellation leaves output empty and progress untouched.
+    // First run of `A+` has 1 row; reach the poll right at its pre-mutation gate.
+    let resumable = assert_resumable_cancelled(
+        &case,
+        &selected,
+        256 - (POPULATED_COLUMNS + 1),
+        false,
+    )?;
+    assert_eq!(resumable.output.len(), 0);
+    assert_eq!(resumable.min_buffered_row(), None);
     Ok(())
 }
 
@@ -769,8 +719,8 @@ fn compact_publication_cancellation_and_pool_denial_keep_output_private() {
                         &mut accumulator,
                         &selected,
                         context,
-                        &mut crate::execution::common::work::WorkGovernor::default(),
-                        crate::config::YieldPolicy::Disabled,
+                        &mut WorkGovernor::default(),
+                        YieldPolicy::Disabled,
                         || false,
                     )
                 });

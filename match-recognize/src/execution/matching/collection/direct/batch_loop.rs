@@ -705,9 +705,9 @@ impl ClosedDirectDriver<'_> {
                                                 lane.selected_runs()?
                                             } else {
                                                 CompactSelection::from_extent(
-                                                    incumbent.best_match.match_start_row,
+                                                    incumbent.match_start_row,
                                                     incumbent.end_row,
-                                                    incumbent.best_match.row,
+                                                    incumbent.row,
                                                 )?
                                             };
                                             let regs = lane

@@ -52,7 +52,6 @@ pub(crate) fn finalize_output_with_navigation_offsets(
     let AssembledNode {
         matcher,
         mut measures_exprs,
-        mut logical_partition_by,
         has_exclusions,
     } = assembled;
     if rows_per_match == &RowsPerMatch::AllRows(EmptyMatchesMode::Omit)
@@ -63,6 +62,11 @@ pub(crate) fn finalize_output_with_navigation_offsets(
     }
     let matcher_finalizes_summaries =
         matcher.program().output().finalizes_selected_summaries();
+    let mut logical_partition_by = if matches!(rows_per_match, RowsPerMatch::OneRow) {
+        matcher.program().partition_by().to_vec()
+    } else {
+        Vec::new()
+    };
     let plan = LogicalPlan::Extension(Extension {
         node: Arc::new(matcher),
     });

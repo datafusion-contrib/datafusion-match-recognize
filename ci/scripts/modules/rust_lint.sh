@@ -27,6 +27,18 @@ if ! command -v taplo >/dev/null 2>&1; then
     cargo install --locked "taplo-cli@$TAPLO_VERSION"
 fi
 
+run_fmt_check() {
+    local fix_cmd="$1"
+    shift
+    echo "$*"
+    if ! "$@"; then
+        echo "===================================================="
+        echo "Check failed! Run '$fix_cmd' to fix formatting"
+        echo "===================================================="
+        exit 1
+    fi
+}
+
 "$ROOT/ci/scripts/hawkeye_fmt.sh"
-"$ROOT/ci/scripts/modules/rust_fmt.sh"
-"$ROOT/ci/scripts/modules/rust_toml_fmt.sh"
+run_fmt_check "cargo fmt --all" cargo fmt --all -- --check
+run_fmt_check "taplo format" taplo format --check

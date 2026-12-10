@@ -15,13 +15,13 @@
 
 //! SQL-visible results, route selection and demanded errors for direct predicates.
 
+use super::RouteConfig;
 use super::confidence::{
-    ConfidenceContextBuilder, TestResult, collect_dataframe_with_plan, explain_text,
-    run_query_lines, run_query_with_plan,
+    TestResult, collect_dataframe_with_plan, explain_text, run_query_lines,
+    run_query_with_plan,
 };
 use datafusion::common::{ScalarValue, tree_node::TreeNode};
 use datafusion::physical_plan::displayable;
-use datafusion_match_recognize::MatchRecognizeConfig;
 
 #[tokio::test]
 async fn direct_predicate_sql_rows_and_demanded_errors() -> TestResult<()> {
@@ -37,9 +37,7 @@ async fn direct_predicate_sql_rows_and_demanded_errors() -> TestResult<()> {
         DEFINE A AS kind = 'A', B AS {predicate}) ORDER BY part, ord"
         )
     };
-    let ctx = ConfidenceContextBuilder::new(2, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(2, 1).await?;
     // An exact decimal comparison and nullable COUNT use independent managed slots.
     let sql = query("SUM(A.price) > CAST(100 AS DECIMAL(9,2)) OR COUNT(A.price) = 0");
     let (batches, plan) = collect_dataframe_with_plan(ctx.sql(&sql).await?).await?;
@@ -151,9 +149,7 @@ async fn proposed_last_preserves_nulls_and_only_evaluates_demanded_rows() -> Tes
         PATTERN (A+ B) DEFINE A AS kind='A', B AS kind='B' AND LAST(A.qty)>0
         AND CASE WHEN LAST(B.qty) IS NULL THEN TRUE ELSE 10 / LAST(B.qty) = 5 END)
         ORDER BY ord";
-    let ctx = ConfidenceContextBuilder::new(2, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(2, 1).await?;
     let (rows, plan) = run_query_with_plan(&ctx, sql, "proposed LAST").await?;
     assert_eq!(rows, ["2", "3", "4", "5", "6"]);
     let display = displayable(plan.as_ref()).indent(true).to_string();
@@ -181,10 +177,7 @@ async fn selected_measures_agree_with_sql_groups_on_nullable_inputs() -> TestRes
     use datafusion::arrow::compute::concat_batches;
 
     for batch_size in [2, 8192] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch_size, 2, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch_size, 2).await?;
         for ty in [
             "Int32",
             "Int64",
@@ -251,13 +244,8 @@ async fn selected_measures_agree_with_sql_groups_on_nullable_inputs() -> TestRes
 
 #[tokio::test]
 async fn abs_sibling_overflow_follows_ordered_acceptance() -> TestResult<()> {
-    for route in [
-        super::RouteConfig::Default,
-        super::RouteConfig::NoManagedAggregates,
-    ] {
-        let ctx = ConfidenceContextBuilder::new(8, 1, route.match_recognize_config())
-            .build()
-            .await?;
+    for route in [RouteConfig::Default, RouteConfig::NoManagedAggregates] {
+        let ctx = route.context(8, 1).await?;
         for rows in [1, 2] {
             for complete_prefix in [false, true] {
                 let tail = if rows == 2 { ", (2, 0)" } else { "" };

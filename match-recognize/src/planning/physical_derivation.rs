@@ -385,16 +385,12 @@ fn predicate_compile_context(
     program: &LogicalMatchProgram,
     input_columns: &[VmPredicateInputColumn],
 ) -> Result<VmCompileContext> {
-    VmCompileContext::try_new(
-        managed_predicate_columns(program)?,
-        input_columns.to_vec(),
-        Default::default(),
-    )
-    .map_err(|error| {
-        DataFusionError::Internal(format!(
-            "MATCH_RECOGNIZE predicate inputs failed validation: {error:?}"
-        ))
-    })
+    VmCompileContext::try_new(managed_predicate_columns(program)?, input_columns.to_vec())
+        .map_err(|error| {
+            DataFusionError::Internal(format!(
+                "MATCH_RECOGNIZE predicate inputs failed validation: {error:?}"
+            ))
+        })
 }
 
 fn managed_predicate_columns(

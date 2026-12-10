@@ -75,7 +75,7 @@ pub(super) fn validate_clause_source_expr(
         match expr {
             BoundMatchExpr::InputExpr(expr) => {
                 if !clause.allows_input_expr_windows()
-                    && input_expr_contains_window(expr)?
+                    && expr.exists(|node| Ok(matches!(node, Expr::WindowFunction(_))))?
                 {
                     return plan_err!(
                         "MATCH_RECOGNIZE source {} expression cannot contain window expressions",
@@ -168,18 +168,6 @@ pub(super) fn validate_clause_source_expr(
         pending[child_start..].reverse();
     }
     Ok(())
-}
-
-fn input_expr_contains_window(expr: &Expr) -> Result<bool> {
-    let mut contains_window = false;
-    expr.apply(|node| {
-        if matches!(node, Expr::WindowFunction(_)) {
-            contains_window = true;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(contains_window)
 }
 
 pub(super) fn validate_input_expr(

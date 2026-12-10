@@ -250,6 +250,11 @@ async fn packed_text_comparisons_preserve_nulls_and_close_thresholds() {
                         higher_label AS 'shipping-002'<=label, unknown_label AS id>0)
              ORDER BY id"
         );
+        let plan = physical_plan_text(&ctx, &sql).await;
+        assert!(
+            plan.contains("static_input=PackedComparisons"),
+            "{ty}:\n{plan}"
+        );
         assert_eq!(
             rows(&ctx, &sql).await,
             [

@@ -13,7 +13,6 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-use super::BestMatch;
 use super::*;
 use super::{EpsilonSource, ResumeFrame, TransitionLoopState};
 use crate::config::MatchRecognizeConfig;
@@ -542,12 +541,10 @@ fn live_end_anchor_retains_candidate_representative() {
 
 fn test_incumbent(row: AbsoluteRow, start: AbsoluteRow) -> AcceptingCandidate {
     AcceptingCandidate {
-        best_match: BestMatch {
-            path_end: 0,
-            state_id: test_automaton_state_id(1),
-            row,
-            match_start_row: start,
-        },
+        path_end: 0,
+        state_id: test_automaton_state_id(1),
+        row,
+        match_start_row: start,
         end_row: row,
     }
 }
@@ -994,28 +991,10 @@ fn transition_loop_state_binds_and_validates_active_identity() {
     );
     let mut loops = TransitionLoopState::default();
 
-    assert!(
-        loops
-            .cached_active_match_sequence()
-            .expect_err("an unbound cursor must not expose cached metadata")
-            .to_string()
-            .contains("unbound active cursor")
-    );
+    assert_eq!(loops.active_identity(), None);
     loops.bind_or_validate_active_identity(first).unwrap();
     loops.bind_or_validate_active_identity(first).unwrap();
     assert_eq!(loops.active_identity(), Some(first));
-    assert_eq!(loops.cached_active_match_sequence().unwrap(), None);
-    loops.publish_active_match_sequence(17).unwrap();
-    loops.publish_active_match_sequence(17).unwrap();
-    let cache_error = loops
-        .publish_active_match_sequence(18)
-        .expect_err("one active identity cannot publish two sequence values");
-    assert!(
-        cache_error
-            .to_string()
-            .contains("match-sequence cache conflict")
-    );
-    assert_eq!(loops.cached_active_match_sequence().unwrap(), Some(17));
 
     for different in [different_index, different_generation] {
         let error = loops
@@ -1026,13 +1005,7 @@ fn transition_loop_state_binds_and_validates_active_identity() {
                 .to_string()
                 .contains("active cursor identity mismatch")
         );
-        assert_eq!(
-            (
-                loops.active_identity(),
-                loops.cached_active_match_sequence().unwrap()
-            ),
-            (Some(first), Some(17))
-        );
+        assert_eq!(loops.active_identity(), Some(first));
     }
 
     loops.advance_active_state();
@@ -1040,7 +1013,7 @@ fn transition_loop_state_binds_and_validates_active_identity() {
     loops
         .bind_or_validate_active_identity(different_index)
         .unwrap();
-    assert_eq!(loops.cached_active_match_sequence().unwrap(), None);
+    assert_eq!(loops.active_identity(), Some(different_index));
 
     let mut frame = ResumeFrame::StartRow;
     assert!(

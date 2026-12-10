@@ -37,6 +37,19 @@ pub(super) fn match_recognize_node(plan: &LogicalPlan) -> Option<&MatchRecognize
     plan.inputs().into_iter().find_map(match_recognize_node)
 }
 
+fn native_one_row_node(plan: &LogicalPlan) -> Result<LogicalPlan> {
+    let source = match_recognize_node(plan)
+        .expect("one-row matcher")
+        .bound_source()
+        .expect("bound source");
+    plan_match_recognize_native_one_row_node_from_source_with_capabilities(
+        &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
+        source.input().clone(),
+        source.canonical_spec().as_spec().clone(),
+        source.capabilities(),
+    )
+}
+
 async fn export_context() -> Result<SessionContext> {
     let ctx = context_with_input().await?;
     for (name, columns) in [
@@ -133,6 +146,19 @@ pub(super) async fn assert_roundtrip_output(
                     Box::new(error),
                 )
             })?;
+    }
+    Ok(())
+}
+
+async fn assert_direct_and_optimized_roundtrip_output(
+    ctx: &SessionContext,
+    plan: LogicalPlan,
+    columns: &[(&str, DataType, bool)],
+    expected_rows: &[Vec<datafusion::common::ScalarValue>],
+) -> Result<()> {
+    let optimized = ctx.state().optimize(&plan)?;
+    for candidate in [plan, optimized] {
+        assert_roundtrip_output(ctx, candidate, columns, expected_rows).await?;
     }
     Ok(())
 }

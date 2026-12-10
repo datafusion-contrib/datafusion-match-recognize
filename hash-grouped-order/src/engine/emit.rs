@@ -197,7 +197,11 @@ impl InMemoryGroupedEngine {
         }
     }
 
-    fn tail_placeholder_bytes(&self, num_rows: usize, has_open_group: bool) -> usize {
+    pub(super) fn max_placeholder_bytes(
+        &self,
+        num_rows: usize,
+        has_open_group: bool,
+    ) -> usize {
         self.skip_gather.as_ref().map_or(0, |flags| {
             flags
                 .iter()
@@ -276,7 +280,7 @@ impl InMemoryGroupedEngine {
         if let Some(shared_zero_buf) = self.zero_buf.as_ref()
             && num_rows.saturating_mul(2) < self.zero_buf_rows
         {
-            let tail_bytes = self.tail_placeholder_bytes(num_rows, has_open_group);
+            let tail_bytes = self.max_placeholder_bytes(num_rows, has_open_group);
             let words = tail_bytes.div_ceil(size_of::<u128>());
             let alloc_bytes = words * size_of::<u128>();
             if tail_bytes > 0 && alloc_bytes < shared_zero_buf.capacity() {

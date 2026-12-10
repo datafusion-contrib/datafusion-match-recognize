@@ -13,21 +13,29 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
+use std::ops::Range;
+use std::sync::LazyLock;
+
 use crate::core::{
     AbsoluteRow, AfterMatchSkip, MatchRecognizeOutputSpec, NavigationOffset, Pattern,
     RowsPerMatch, Symbol,
 };
+use crate::execution::common::memory::new_unbounded_state_memory;
+use crate::execution::matching::path::{PathNode, PathStep, Sym};
+use crate::execution::storage::collection::BatchCollection;
+use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
 use crate::planning::logical::{
     ExecutableMatchProgramInput, LogicalMatchOutput, LogicalMatchProgramInput,
-    LogicalSymbolInput, MatchRecognize,
+    LogicalSymbolInput, MatchRecognize, valid_match_row_expr,
 };
 use crate::planning::{MatchCompilerOptions, SymbolRelationships, compile_match_program};
 use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, FieldRef, Metadata};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Column, ScalarValue, TableReference};
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
+use datafusion::functions_aggregate::sum::sum_udaf;
 use datafusion::logical_expr::execution_props::ExecutionProps;
 use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionDefinition};
 use datafusion::logical_expr::function::AccumulatorArgs;
@@ -38,12 +46,24 @@ use datafusion::logical_expr::{
 use datafusion::physical_expr::create_physical_expr;
 use datafusion::physical_planner::DefaultPhysicalPlanner;
 use datafusion::prelude::SessionContext;
-use std::sync::LazyLock;
-
-use crate::execution::matching::path::{PathNode, PathStep, Sym};
-use crate::execution::storage::collection::BatchCollection;
 
 use super::*;
+
+fn agg_window(udaf: Arc<AggregateUDF>, args: Vec<Expr>) -> Expr {
+    Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(udaf),
+        args,
+    )))
+}
+
+fn concat_symbols(names: &[&str]) -> Pattern {
+    Pattern::Concat(
+        names
+            .iter()
+            .map(|&name| Pattern::Symbol(Symbol::Named(name.into())))
+            .collect(),
+    )
+}
 
 fn compile_deferred_spec(
     logical_field: Field,
@@ -90,32 +110,80 @@ fn compile_deferred_symbols(
     Ok(routed.deferred().expect("deferred program").clone())
 }
 
+fn build_factory(
+    spec: &DeferredProgramSpec,
+    physical_schema: &SchemaRef,
+    symbol_names: &[&str],
+) -> Result<DeferredEvaluatorFactory> {
+    let total = symbol_names.len() + 1;
+    let symbols = (1..total)
+        .map(|index| SymbolId::try_new(index, total).unwrap())
+        .collect::<Vec<_>>();
+    let names = std::iter::once(None)
+        .chain(symbol_names.iter().map(|&name| Some(name.to_owned())))
+        .collect::<Vec<_>>();
+    DeferredEvaluatorFactory::try_from_spec(
+        spec,
+        &DefaultPhysicalPlanner::default(),
+        &SessionContext::new().state(),
+        &PhysicalPlanningContext::default(),
+        physical_schema,
+        &symbols,
+        &names,
+    )
+}
+
+fn path_node(row: usize, sym: usize, prev: Option<u32>, depth: u32) -> PathNode {
+    PathNode {
+        step: PathStep {
+            row: AbsoluteRow::new(row as u64),
+            sym: Sym::from_index(sym),
+            excluded: false,
+        },
+        prev,
+        depth,
+    }
+}
+
+fn eval_history(
+    factory: &DeferredEvaluatorFactory,
+    collection: &BatchCollection,
+    nodes: &[PathNode],
+    match_number: u64,
+    head: usize,
+    partition: Range<usize>,
+) -> Result<(bool, u64)> {
+    let memory = new_unbounded_state_memory();
+    let mut history = factory.candidate_history(&memory)?;
+    let node = (nodes.len() - 1) as u32;
+    let symbol = SymbolId::try_new(
+        nodes[node as usize].step.sym.to_index(),
+        factory.program.predicates.len(),
+    )
+    .unwrap();
+    history.begin(node, symbol, match_number)?;
+    loop {
+        if let Some(accepted) = history.advance(
+            collection,
+            nodes,
+            head,
+            partition.start,
+            partition.end,
+            &mut |_| Ok(()),
+        )? {
+            return Ok((accepted, history.gathered_rows()));
+        }
+    }
+}
+
 fn eval_single_row(
     factory: &DeferredEvaluatorFactory,
     batch: RecordBatch,
 ) -> Result<bool> {
     let schema = batch.schema();
     let collection = BatchCollection::try_new(vec![batch], schema)?;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 << 20));
-    let reservation = MemoryConsumer::new("compiler-test").register(&pool);
-    let mut history = factory.candidate_history(&reservation)?;
-    let nodes = [PathNode {
-        step: PathStep {
-            row: AbsoluteRow::new(0),
-            sym: Sym::from_index(1),
-            excluded: false,
-        },
-        prev: None,
-        depth: 0,
-    }];
-    history.begin(0, SymbolId::try_new(1, 2).unwrap(), 1)?;
-    loop {
-        if let Some(accepted) =
-            history.advance(&collection, &nodes, 0, 0, 1, &mut |_| Ok(()))?
-        {
-            return Ok(accepted);
-        }
-    }
+    let nodes = [path_node(0, 1, None, 0)];
+    Ok(eval_history(factory, &collection, &nodes, 1, 0, 0..1)?.0)
 }
 
 #[derive(Debug)]
@@ -186,33 +254,16 @@ impl AggregateUDFImpl for PropagateNullabilityAgg {
 #[test]
 fn plan_operation_allows_physical_metadata_preservation_on_edge_aggregates() -> Result<()>
 {
-    let planner = DefaultPhysicalPlanner::default();
-    let state = SessionContext::new().state();
-    let planning_ctx = PhysicalPlanningContext::default();
-    let symbols = [SymbolId::try_new(1, 2).unwrap()];
-    let symbol_names = [None, Some("A".to_owned())];
     let physical_schema = Arc::new(Schema::new(vec![
         Field::new("value", DataType::Int64, true)
             .with_metadata(Metadata::new().with("source", "physical")),
     ]));
 
     for udaf in [first_value_udaf(), last_value_udaf()] {
-        let predicate = Expr::WindowFunction(Box::new(WindowFunction::new(
-            WindowFunctionDefinition::AggregateUDF(udaf),
-            vec![col("value")],
-        )))
-        .eq(lit(42_i64));
+        let predicate = agg_window(udaf, vec![col("value")]).eq(lit(42_i64));
         let spec =
             compile_deferred_spec(Field::new("value", DataType::Int64, true), predicate)?;
-        let factory = DeferredEvaluatorFactory::try_from_spec(
-            &spec,
-            &planner,
-            &state,
-            &planning_ctx,
-            &physical_schema,
-            &symbols,
-            &symbol_names,
-        )?;
+        let factory = build_factory(&spec, &physical_schema, &["A"])?;
         let batch = RecordBatch::try_new(
             Arc::clone(&physical_schema),
             vec![Arc::new(Int64Array::from(vec![Some(42)]))],
@@ -224,17 +275,8 @@ fn plan_operation_allows_physical_metadata_preservation_on_edge_aggregates() -> 
 
 #[test]
 fn plan_operation_allows_widened_nullability_and_rejects_narrowing() -> Result<()> {
-    let planner = DefaultPhysicalPlanner::default();
-    let state = SessionContext::new().state();
-    let planning_ctx = PhysicalPlanningContext::default();
-    let symbols = [SymbolId::try_new(1, 2).unwrap()];
-    let symbol_names = [None, Some("A".to_owned())];
     let udaf = Arc::new(AggregateUDF::new_from_impl(PropagateNullabilityAgg));
-    let predicate = Expr::WindowFunction(Box::new(WindowFunction::new(
-        WindowFunctionDefinition::AggregateUDF(udaf),
-        vec![col("value")],
-    )))
-    .is_null();
+    let predicate = agg_window(udaf, vec![col("value")]).is_null();
 
     // Conservative nullability widening (non-nullable logical -> nullable physical)
     // succeeds and builds a nullable predicate batch that accepts NULL results.
@@ -247,15 +289,7 @@ fn plan_operation_allows_widened_nullability_and_rejects_narrowing() -> Result<(
         Field::new("value", DataType::Int64, true)
             .with_metadata(Metadata::new().with("widened", "true")),
     ]));
-    let factory = DeferredEvaluatorFactory::try_from_spec(
-        &widened_spec,
-        &planner,
-        &state,
-        &planning_ctx,
-        &widened_physical_schema,
-        &symbols,
-        &symbol_names,
-    )?;
+    let factory = build_factory(&widened_spec, &widened_physical_schema, &["A"])?;
     let null_batch = RecordBatch::try_new(
         Arc::clone(&widened_physical_schema),
         vec![Arc::new(Int64Array::from(vec![None]))],
@@ -272,16 +306,8 @@ fn plan_operation_allows_widened_nullability_and_rejects_narrowing() -> Result<(
         DataType::Int64,
         false,
     )]));
-    let err = DeferredEvaluatorFactory::try_from_spec(
-        &narrowed_spec,
-        &planner,
-        &state,
-        &planning_ctx,
-        &narrowed_physical_schema,
-        &symbols,
-        &symbol_names,
-    )
-    .expect_err("narrowing operation result nullability must fail");
+    let err = build_factory(&narrowed_spec, &narrowed_physical_schema, &["A"])
+        .expect_err("narrowing operation result nullability must fail");
     assert!(
         err.to_string()
             .contains("Deferred operation 0 lowered to field"),
@@ -328,11 +354,7 @@ fn qualified_duplicate_columns_rebase_by_position() -> Result<()> {
 #[test]
 fn plan_history_rejects_missing_and_mismatched_physical_inputs() -> Result<()> {
     let symbols = [SymbolId::try_new(1, 2).unwrap()];
-    let predicate = Expr::WindowFunction(Box::new(WindowFunction::new(
-        WindowFunctionDefinition::AggregateUDF(first_value_udaf()),
-        vec![col("value")],
-    )))
-    .is_not_null();
+    let predicate = agg_window(first_value_udaf(), vec![col("value")]).is_not_null();
     let spec =
         compile_deferred_spec(Field::new("value", DataType::Int64, true), predicate)?;
     // A checked logical program still needs to verify its physical child:
@@ -357,9 +379,6 @@ fn plan_history_rejects_missing_and_mismatched_physical_inputs() -> Result<()> {
 
 #[test]
 fn scalar_wrapped_aggregate_inputs_use_physical_nullability() -> Result<()> {
-    let planner = DefaultPhysicalPlanner::default();
-    let state = SessionContext::new().state();
-    let planning_ctx = PhysicalPlanningContext::default();
     let propagate = Arc::new(AggregateUDF::new_from_impl(PropagateNullabilityAgg));
     for (ty, argument, values) in [
         (
@@ -374,24 +393,12 @@ fn scalar_wrapped_aggregate_inputs_use_physical_nullability() -> Result<()> {
             Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
         ),
     ] {
-        let predicate = Expr::WindowFunction(Box::new(WindowFunction::new(
-            WindowFunctionDefinition::AggregateUDF(Arc::clone(&propagate)),
-            vec![argument],
-        )))
-        .is_null();
+        let predicate = agg_window(Arc::clone(&propagate), vec![argument]).is_null();
         let spec =
             compile_deferred_spec(Field::new("value", ty.clone(), false), predicate)?;
         assert!(!spec.operations()[0].result_field().is_nullable());
         let physical_schema = Arc::new(Schema::new(vec![Field::new("value", ty, true)]));
-        let factory = DeferredEvaluatorFactory::try_from_spec(
-            &spec,
-            &planner,
-            &state,
-            &planning_ctx,
-            &physical_schema,
-            &[SymbolId::try_new(1, 2).unwrap()],
-            &[None, Some("A".into())],
-        )?;
+        let factory = build_factory(&spec, &physical_schema, &["A"])?;
         assert!(
             factory.program.operations[0]
                 .planned
@@ -425,15 +432,7 @@ fn array_agg_lower_ignore_nulls_uses_widened_physical_field() -> Result<()> {
     )?;
     let physical_schema =
         Arc::new(Schema::new(vec![Field::new("s", DataType::Utf8, true)]));
-    let factory = DeferredEvaluatorFactory::try_from_spec(
-        &spec,
-        &DefaultPhysicalPlanner::default(),
-        &SessionContext::new().state(),
-        &PhysicalPlanningContext::default(),
-        &physical_schema,
-        &[SymbolId::try_new(1, 2).unwrap()],
-        &[None, Some("A".into())],
-    )?;
+    let factory = build_factory(&spec, &physical_schema, &["A"])?;
     let argument = &factory.program.operations[0].planned.input_exprs[0];
     assert!(
         argument
@@ -478,25 +477,13 @@ fn coalesce_preserves_physical_field_metadata_through_aggregate_lowering() -> Re
     ));
     let argument =
         datafusion::functions::core::coalesce().call(vec![col("value"), col("value")]);
-    let predicate = Expr::WindowFunction(Box::new(WindowFunction::new(
-        WindowFunctionDefinition::AggregateUDF(first_value_udaf()),
-        vec![argument],
-    )))
-    .eq(lit(42_i64));
+    let predicate = agg_window(first_value_udaf(), vec![argument]).eq(lit(42_i64));
     let spec = compile_deferred_spec(
         Field::new("value", DataType::Int64, true)
             .with_metadata(Metadata::new().with("source", "logical")),
         predicate,
     )?;
-    let factory = DeferredEvaluatorFactory::try_from_spec(
-        &spec,
-        &DefaultPhysicalPlanner::default(),
-        &SessionContext::new().state(),
-        &PhysicalPlanningContext::default(),
-        &physical_schema,
-        &[SymbolId::try_new(1, 2).unwrap()],
-        &[None, Some("A".into())],
-    )?;
+    let factory = build_factory(&spec, &physical_schema, &["A"])?;
     let operation = &factory.program.operations[0].planned;
     assert_eq!(
         operation.input_exprs[0]
@@ -576,18 +563,7 @@ fn checking_a_does_not_evaluate_unreached_b_operations() -> Result<()> {
         )?;
         let physical_schema =
             Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-        let factory = DeferredEvaluatorFactory::try_from_spec(
-            &spec,
-            &DefaultPhysicalPlanner::default(),
-            &SessionContext::new().state(),
-            &PhysicalPlanningContext::default(),
-            &physical_schema,
-            &[
-                SymbolId::try_new(1, 3).unwrap(),
-                SymbolId::try_new(2, 3).unwrap(),
-            ],
-            &[None, Some("A".into()), Some("B".into())],
-        )?;
+        let factory = build_factory(&spec, &physical_schema, &["A", "B"])?;
         assert_eq!(
             factory.program.predicates[1]
                 .as_ref()
@@ -649,28 +625,12 @@ async fn sql_unreached_deferred_symbol_cannot_raise_divide_by_zero() -> Result<(
 
 #[test]
 fn shared_operations_keep_symbol_local_accumulators_and_replay() -> Result<()> {
-    let sum = Expr::WindowFunction(Box::new(WindowFunction::new(
-        WindowFunctionDefinition::AggregateUDF(
-            datafusion::functions_aggregate::sum::sum_udaf(),
-        ),
-        vec![col("x")],
-    )));
-    let count = Expr::WindowFunction(Box::new(WindowFunction::new(
-        WindowFunctionDefinition::AggregateUDF(
-            datafusion::functions_aggregate::count::count_udaf(),
-        ),
-        vec![col("x")],
-    )));
+    let sum = agg_window(sum_udaf(), vec![col("x")]);
+    let count = agg_window(count_udaf(), vec![col("x")]);
     let sequence = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
-    let pattern = Pattern::Concat(
-        ["A", "B", "A"]
-            .into_iter()
-            .map(|name| Pattern::Symbol(Symbol::Named(name.into())))
-            .collect(),
-    );
     let spec = compile_deferred_symbols(
         Field::new("x", DataType::Int64, false),
-        pattern,
+        concat_symbols(&["A", "B", "A"]),
         vec![
             LogicalSymbolInput::deferred("A", sum.clone().eq(sequence.clone())),
             LogicalSymbolInput::deferred(
@@ -680,19 +640,8 @@ fn shared_operations_keep_symbol_local_accumulators_and_replay() -> Result<()> {
         ],
     )?;
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-    let symbols = [
-        SymbolId::try_new(1, 3).unwrap(),
-        SymbolId::try_new(2, 3).unwrap(),
-    ];
-    let mut factory = DeferredEvaluatorFactory::try_from_spec(
-        &spec,
-        &DefaultPhysicalPlanner::default(),
-        &SessionContext::new().state(),
-        &PhysicalPlanningContext::default(),
-        &schema,
-        &symbols,
-        &[None, Some("A".into()), Some("B".into())],
-    )?;
+    let symbols = [1, 2].map(|i| SymbolId::try_new(i, 3).unwrap());
+    let mut factory = build_factory(&spec, &schema, &["A", "B"])?;
     assert_eq!(spec.operations().len(), 2);
     assert_eq!(
         spec.predicates()[0].as_ref().unwrap().operation_indices(),
@@ -709,23 +658,12 @@ fn shared_operations_keep_symbol_local_accumulators_and_replay() -> Result<()> {
         )?],
         schema,
     )?;
-    let nodes = [1, 2, 1, 1]
-        .into_iter()
-        .enumerate()
-        .map(|(index, symbol)| PathNode {
-            step: PathStep {
-                row: AbsoluteRow::new(index.min(2) as u64),
-                sym: Sym::from_index(symbol),
-                excluded: false,
-            },
-            prev: match index {
-                0 => None,
-                1 => Some(0),
-                _ => Some(1),
-            },
-            depth: index.min(2) as u32,
-        })
-        .collect::<Vec<_>>();
+    let nodes = [
+        path_node(0, 1, None, 0),
+        path_node(1, 2, Some(0), 1),
+        path_node(2, 1, Some(1), 2),
+        path_node(2, 1, Some(1), 2),
+    ];
     // Exercise both deterministic reconstruction and the saved-input replay
     // used for volatile operations, including a fork after the B prefix.
     for save_inputs in [false, true] {
@@ -737,7 +675,7 @@ fn shared_operations_keep_symbol_local_accumulators_and_replay() -> Result<()> {
         {
             predicate.save_history_inputs = save_inputs;
         }
-        let memory = crate::execution::common::memory::new_unbounded_state_memory();
+        let memory = new_unbounded_state_memory();
         let mut history = factory.candidate_history(&memory)?;
         for (node, symbol) in [
             (0, symbols[0]),
@@ -761,30 +699,20 @@ fn shared_operations_keep_symbol_local_accumulators_and_replay() -> Result<()> {
 
 #[test]
 fn symbol_lookahead_and_predicate_extras_are_narrow() -> Result<()> {
-    let sum = Expr::WindowFunction(Box::new(WindowFunction::new(
-        WindowFunctionDefinition::AggregateUDF(
-            datafusion::functions_aggregate::sum::sum_udaf(),
-        ),
-        vec![col("x")],
-    )));
-    let next = Expr::WindowFunction(Box::new(WindowFunction::new(
-        WindowFunctionDefinition::AggregateUDF(crate::functions::udaf::mr_next_udaf()),
+    let sum = agg_window(sum_udaf(), vec![col("x")]);
+    let next = agg_window(
+        mr_next_udaf(),
         vec![
             col("x"),
             lit(1_u64),
             lit(0_i64),
             col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
-            crate::planning::logical::valid_match_row_expr(),
+            valid_match_row_expr(),
         ],
-    )));
+    );
     let spec = compile_deferred_symbols(
         Field::new("x", DataType::Int64, false),
-        Pattern::Concat(
-            ["A", "B"]
-                .into_iter()
-                .map(|name| Pattern::Symbol(Symbol::Named(name.into())))
-                .collect(),
-        ),
+        concat_symbols(&["A", "B"]),
         vec![
             LogicalSymbolInput::deferred("A", sum.eq(col("x"))),
             LogicalSymbolInput::deferred(
@@ -796,18 +724,7 @@ fn symbol_lookahead_and_predicate_extras_are_narrow() -> Result<()> {
     )?;
     assert_eq!(spec.max_lookahead_rows(), NavigationOffset::ONE);
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
-    let factory = DeferredEvaluatorFactory::try_from_spec(
-        &spec,
-        &DefaultPhysicalPlanner::default(),
-        &SessionContext::new().state(),
-        &PhysicalPlanningContext::default(),
-        &schema,
-        &[
-            SymbolId::try_new(1, 3).unwrap(),
-            SymbolId::try_new(2, 3).unwrap(),
-        ],
-        &[None, Some("A".into()), Some("B".into())],
-    )?;
+    let factory = build_factory(&spec, &schema, &["A", "B"])?;
     for (symbol, lookahead, extra) in [
         (1, NavigationOffset::ZERO, "x"),
         (
@@ -837,72 +754,37 @@ fn symbol_lookahead_and_predicate_extras_are_narrow() -> Result<()> {
         )?],
         schema,
     )?;
-    let memory = crate::execution::common::memory::new_unbounded_state_memory();
-    let mut history = factory.candidate_history(&memory)?;
-    let nodes = [PathNode {
-        step: PathStep {
-            row: AbsoluteRow::new(0),
-            sym: Sym::from_index(1),
-            excluded: false,
-        },
-        prev: None,
-        depth: 0,
-    }];
-    history.begin(0, SymbolId::try_new(1, 3).unwrap(), 1)?;
-    loop {
-        if let Some(accepted) =
-            history.advance(&collection, &nodes, 0, 0, 2, &mut |_| Ok(()))?
-        {
-            assert!(accepted);
-            break;
-        }
-    }
-    assert_eq!(
-        history.gathered_rows(),
-        1,
-        "A must not gather B's lookahead"
-    );
+    let nodes = [path_node(0, 1, None, 0)];
+    let (accepted, gathered) = eval_history(&factory, &collection, &nodes, 1, 0, 0..2)?;
+    assert!(accepted);
+    assert_eq!(gathered, 1, "A must not gather B's lookahead");
     Ok(())
 }
 
 #[test]
 fn deferred_prev_reads_pre_match_halo_clamped_to_partition_without_polluting_causal_ops()
 -> Result<()> {
-    use crate::execution::common::memory::new_unbounded_state_memory;
-    use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
-    use WindowFunctionDefinition::AggregateUDF as Agg;
-    use datafusion::functions_aggregate::{count::count_udaf, sum::sum_udaf};
     use datafusion::logical_expr::when;
 
-    let (x, v) = (col("x"), crate::planning::logical::valid_match_row_expr());
+    let (x, v) = (col("x"), valid_match_row_expr());
     let m = col(MatchMetadataColumn::Classifier.as_ref()).is_not_null();
-    let agg = |f, a| Expr::WindowFunction(Box::new(WindowFunction::new(Agg(f), a)));
-    let sum = agg(sum_udaf(), vec![x.clone()]);
-    let cnt = agg(count_udaf(), vec![x.clone()]);
-    let nav =
-        |f, o: u64, d: i64| agg(f, vec![x.clone(), lit(o), lit(d), m.clone(), v.clone()]);
+    let sum = agg_window(sum_udaf(), vec![x.clone()]);
+    let cnt = agg_window(count_udaf(), vec![x.clone()]);
+    let nav = |f, o: u64, d: i64| {
+        agg_window(f, vec![x.clone(), lit(o), lit(d), m.clone(), v.clone()])
+    };
     let score =
         nav(mr_prev_udaf(), 2, -1) + nav(mr_next_udaf(), 1, -2) + sum.clone() + cnt;
     let want_b = when(x.clone().eq(lit(40_i64)), lit(142_i64)).otherwise(lit(81_i64))?;
     let xf = Field::new("x", DataType::Int64, false);
-    let sym = |s: &str| Pattern::Symbol(Symbol::Named(s.into()));
     let def = LogicalSymbolInput::deferred;
     let spec = compile_deferred_symbols(
         xf.clone(),
-        Pattern::Concat(vec![sym("A"), sym("B")]),
+        concat_symbols(&["A", "B"]),
         vec![def("A", sum.eq(x)), def("B", score.eq(want_b))],
     )?;
     let schema = Arc::new(Schema::new(vec![xf]));
-    let syms = [1, 2].map(|i| SymbolId::try_new(i, 3).unwrap());
-    let f = DeferredEvaluatorFactory::try_from_spec(
-        &spec,
-        &DefaultPhysicalPlanner::default(),
-        &SessionContext::new().state(),
-        &PhysicalPlanningContext::default(),
-        &schema,
-        &syms,
-        &[None, Some("A".into()), Some("B".into())],
-    )?;
+    let f = build_factory(&spec, &schema, &["A", "B"])?;
     let (zero, one) = (NavigationOffset::ZERO, NavigationOffset::ONE);
     let two = NavigationOffset::try_new(2).unwrap();
     let lb = |i: usize| {
@@ -920,54 +802,39 @@ fn deferred_prev_reads_pre_match_halo_clamped_to_partition_without_polluting_cau
     let vals: ArrayRef = Arc::new(Int64Array::from(vec![999, 30, 10, 20, 30, 40, 50]));
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![vals])?;
     let coll = BatchCollection::try_new(vec![batch], schema)?;
-    let node = |r: usize, s, prev, depth| PathNode {
-        step: PathStep {
-            row: AbsoluteRow::new(r as u64),
-            sym: Sym::from_index(s),
-            excluded: false,
-        },
-        prev,
-        depth,
-    };
-    let run = |nodes: &[PathNode], idx, sym, head| -> Result<(bool, u64)> {
-        let mem = new_unbounded_state_memory();
-        let mut h = f.candidate_history(&mem)?;
-        h.begin(idx, sym, 1)?;
-        let mut noop = |_: usize| -> Result<()> { Ok(()) };
-        loop {
-            if let Some(ok) =
-                h.advance(&coll, nodes, head, head + 2, head + 7, &mut noop)?
-            {
-                return Ok((ok, h.gathered_rows()));
-            }
-        }
-    };
     // +4 B: 10+40+30+1=81; +3 B: clamps to part_start -> default -1 (not 30) => 50!=81;
     // +4 A: causal only (no halo); [+4 A, +5 B]: 20+50+70+2=142.
     for head in [0usize, 100usize] {
         for (off, s, want) in [(4, 2, (true, 4)), (3, 2, (false, 3)), (4, 1, (true, 1))] {
-            let n = [node(head + off, s, None, 0)];
-            assert_eq!(run(&n, 0, syms[s - 1], head)?, want);
+            let n = [path_node(head + off, s, None, 0)];
+            assert_eq!(
+                eval_history(&f, &coll, &n, 1, head, head + 2..head + 7)?,
+                want
+            );
         }
-        let two_rows = [node(head + 4, 1, None, 0), node(head + 5, 2, Some(0), 1)];
-        assert_eq!(run(&two_rows, 1, syms[1], head)?, (true, 5));
+        let two_rows = [
+            path_node(head + 4, 1, None, 0),
+            path_node(head + 5, 2, Some(0), 1),
+        ];
+        assert_eq!(
+            eval_history(&f, &coll, &two_rows, 1, head, head + 2..head + 7)?,
+            (true, 5)
+        );
     }
     Ok(())
 }
 
 #[test]
 fn deferred_prev_match_number_and_mixed_fallible_halo_isolation() -> Result<()> {
-    use crate::execution::common::memory::new_unbounded_state_memory;
-    use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
-    use WindowFunctionDefinition::AggregateUDF as Agg;
-
-    let (x, pr) = (col("x"), crate::planning::logical::valid_match_row_expr());
+    let (x, pr) = (col("x"), valid_match_row_expr());
     let cls = col(MatchMetadataColumn::Classifier.as_ref());
     let mn = col(MatchMetadataColumn::MatchNumber.as_ref());
     let div = lit(100_i64) / x.clone();
     let nav = |f, val, d| {
-        let args = vec![val, lit(1_u64), d, cls.clone().is_not_null(), pr.clone()];
-        Expr::WindowFunction(Box::new(WindowFunction::new(Agg(f), args)))
+        agg_window(
+            f,
+            vec![val, lit(1_u64), d, cls.clone().is_not_null(), pr.clone()],
+        )
     };
     let a = nav(mr_prev_udaf(), x.clone() + mn, lit(0_i64))
         .eq(lit(17_i64))
@@ -978,24 +845,14 @@ fn deferred_prev_match_number_and_mixed_fallible_halo_isolation() -> Result<()> 
     let c = (nav(mr_prev_udaf(), x, lit(99_i64)) + nav(mr_next_udaf(), div, lit(99_i64)))
         .eq(lit(20_i64));
     let xf = Field::new("x", DataType::Int64, false);
-    let sym = |s: &str| Pattern::Symbol(Symbol::Named(s.into()));
     let def = LogicalSymbolInput::deferred;
     let spec = compile_deferred_symbols(
         xf.clone(),
-        Pattern::Concat(["A", "B", "C"].map(sym).into()),
+        concat_symbols(&["A", "B", "C"]),
         vec![def("A", a), def("B", b), def("C", c)],
     )?;
     let schema = Arc::new(Schema::new(vec![xf]));
-    let syms = [1, 2, 3].map(|i| SymbolId::try_new(i, 4).unwrap());
-    let f = DeferredEvaluatorFactory::try_from_spec(
-        &spec,
-        &DefaultPhysicalPlanner::default(),
-        &SessionContext::new().state(),
-        &PhysicalPlanningContext::default(),
-        &schema,
-        &syms,
-        &[None, Some("A".into()), Some("B".into()), Some("C".into())],
-    )?;
+    let f = build_factory(&spec, &schema, &["A", "B", "C"])?;
     let vals: ArrayRef = Arc::new(Int64Array::from(vec![5, 10, 0, 10, 5]));
     let batch = RecordBatch::try_new(Arc::clone(&schema), vec![vals])?;
     let coll = BatchCollection::try_new(vec![batch], schema)?;
@@ -1005,25 +862,8 @@ fn deferred_prev_match_number_and_mixed_fallible_halo_isolation() -> Result<()> 
         (1, 2, 1, true),
         (3, 3, 1, true),
     ] {
-        let step = PathStep {
-            row: AbsoluteRow::new(row),
-            sym: Sym::from_index(s),
-            excluded: false,
-        };
-        let nodes = [PathNode {
-            step,
-            prev: None,
-            depth: 0,
-        }];
-        let mem = new_unbounded_state_memory();
-        let mut h = f.candidate_history(&mem)?;
-        h.begin(0, syms[s - 1], match_no)?;
-        let ok = loop {
-            if let Some(ok) = h.advance(&coll, &nodes, 0, 0, 5, &mut |_| Ok(()))? {
-                break ok;
-            }
-        };
-        assert_eq!(ok, want);
+        let nodes = [path_node(row, s, None, 0)];
+        assert_eq!(eval_history(&f, &coll, &nodes, match_no, 0, 0..5)?.0, want);
     }
     Ok(())
 }
@@ -1031,7 +871,6 @@ fn deferred_prev_match_number_and_mixed_fallible_halo_isolation() -> Result<()> 
 #[test]
 fn deferred_non_nullable_ree_edges_evaluate_null_and_matched_rows() -> Result<()> {
     use crate::core::classifier_bits_col_name;
-    use crate::execution::common::memory::new_unbounded_state_memory;
     use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
     use datafusion::arrow::array::{Int16Array, RunArray, make_array};
     use datafusion::arrow::datatypes::Int16Type;
@@ -1056,27 +895,13 @@ fn deferred_non_nullable_ree_edges_evaluate_null_and_matched_rows() -> Result<()
         vec![RecordBatch::try_new(Arc::clone(&schema), vec![arr])?],
         Arc::clone(&schema),
     )?;
-    let syms = [1, 2].map(|i| SymbolId::try_new(i, 3).unwrap());
-    let node = |r, s, prev, depth| PathNode {
-        step: PathStep {
-            row: AbsoluteRow::new(r),
-            sym: Sym::from_index(s),
-            excluded: false,
-        },
-        prev,
-        depth,
-    };
-    let zero_a = [node(0, 2, None, 0)];
+    let zero_a = [path_node(0, 2, None, 0)];
     let matched_a = [
-        node(0, 1, None, 0),
-        node(1, 1, Some(0), 1),
-        node(2, 2, Some(1), 2),
+        path_node(0, 1, None, 0),
+        path_node(1, 1, Some(0), 1),
+        path_node(2, 2, Some(1), 2),
     ];
-    let pat = Pattern::Concat(
-        ["A", "B"]
-            .map(|s| Pattern::Symbol(Symbol::Named(s.into())))
-            .into(),
-    );
+    let pat = concat_symbols(&["A", "B"]);
 
     for udwf in [mr_first_udwf(), mr_last_udwf()] {
         let pred = Expr::WindowFunction(Box::new(WindowFunction::new(
@@ -1092,25 +917,9 @@ fn deferred_non_nullable_ree_edges_evaluate_null_and_matched_rows() -> Result<()
                 LogicalSymbolInput::deferred("B", pred),
             ],
         )?;
-        let factory = DeferredEvaluatorFactory::try_from_spec(
-            &spec,
-            &DefaultPhysicalPlanner::default(),
-            &SessionContext::new().state(),
-            &PhysicalPlanningContext::default(),
-            &schema,
-            &syms,
-            &[None, Some("A".into()), Some("B".into())],
-        )?;
-        for (nodes, idx, want) in [(&zero_a[..], 0, true), (&matched_a[..], 2, false)] {
-            let mem = new_unbounded_state_memory();
-            let mut h = factory.candidate_history(&mem)?;
-            h.begin(idx, syms[1], 1)?;
-            let ok = loop {
-                if let Some(ok) = h.advance(&coll, nodes, 0, 0, 3, &mut |_| Ok(()))? {
-                    break ok;
-                }
-            };
-            assert_eq!(ok, want);
+        let factory = build_factory(&spec, &schema, &["A", "B"])?;
+        for (nodes, want) in [(&zero_a[..], true), (&matched_a[..], false)] {
+            assert_eq!(eval_history(&factory, &coll, nodes, 1, 0, 0..3)?.0, want);
         }
     }
     Ok(())
