@@ -398,37 +398,6 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
             .take_yield_if_due_hot(self.ctx.scratch.yield_policy)
     }
 
-    /// Whether this candidate can accept before its first row-consuming step.
-    ///
-    /// Transition destinations publish acceptance as they are created. The
-    /// initial source is the exception: its empty-path acceptance is examined
-    /// after transitions, so it must remain live until that scan.
-    #[inline]
-    fn source_has_unpublished_acceptance(
-        &self,
-        active_idx: usize,
-        current_match_sequence_number: i64,
-    ) -> bool {
-        if current_match_sequence_number != 1 {
-            return false;
-        }
-
-        let source_state_id = self.active_states[active_idx].state_id();
-        if let Some(environment) = self.anchor_policy.anchor_environment() {
-            self.ctx
-                .program
-                .automaton()
-                .anchor_first_accepting_state(environment, source_state_id)
-                .is_some()
-        } else {
-            self.ctx
-                .program
-                .automaton()
-                .unconditional_first_accepting_state()[source_state_id.index()]
-            .is_some()
-        }
-    }
-
     fn bind_active(&mut self, index: usize) -> Result<AutomatonStateId> {
         let active = self.active_states.get(index).ok_or_else(|| {
             datafusion::common::internal_datafusion_err!(
@@ -449,27 +418,20 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         Ok(active.state_id())
     }
 
-    fn has_primary(&mut self, state: AutomatonStateId) -> Result<bool> {
+    fn has_enabled_symbol(
+        &mut self,
+        state: AutomatonStateId,
+        bitmap: u64,
+        symbols: &[SymbolId],
+    ) -> Result<bool> {
         let matcher = self.ctx.matcher;
         let compiled = self.ctx.program.automaton();
         let governor = &mut *self.ctx.scratch.governor;
         state_has_enabled_symbol(
             compiled,
             compiled.nfa().state(state),
-            self.ctx.matched_bitmap,
-            self.ctx.matched_symbols,
-            &mut |units| governor.record_completed(units, || matcher.is_aborted()),
-        )
-    }
-    fn has_extra(&mut self, state: AutomatonStateId) -> Result<bool> {
-        let matcher = self.ctx.matcher;
-        let compiled = self.ctx.program.automaton();
-        let governor = &mut *self.ctx.scratch.governor;
-        state_has_enabled_symbol(
-            compiled,
-            compiled.nfa().state(state),
-            matcher.program.match_aware_bitmap(),
-            matcher.program.match_aware_symbols(),
+            bitmap,
+            symbols,
             &mut |units| governor.record_completed(units, || matcher.is_aborted()),
         )
     }
@@ -481,6 +443,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         symbol: SymbolId,
         target: AutomatonStateId,
         may_consume_source: bool,
+        source_can_accept: bool,
     ) -> Result<TransitionStep> {
         let Some(user_program) =
             self.ctx.program.symbol_programs()[symbol.index()].user()
@@ -493,40 +456,30 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         };
         let active = &self.active_states[active_idx];
         let current_match_sequence_number =
-            match self.ctx.scratch.loops.cached_active_match_sequence()? {
-                Some(value) => value,
-                None => {
-                    let value =
-                        if self.ctx.program.path_representation().uses_compact_paths() {
-                            resolve_compact_match_sequence_number(
-                                absolute_transition_row(
-                                    self.ctx.agg_engine.current_row,
-                                    self.ctx.agg_engine.partition_start_row,
-                                    self.ctx.partition_len,
-                                    self.ctx.agg_engine.global_row_offset,
-                                )?,
-                                active.match_start_row(),
-                            )?
-                        } else {
-                            resolve_active_match_sequence_number(
-                                active.state_id(),
-                                active.path(),
-                                self.ctx.scratch.node_arena,
-                            )?
-                        };
-                    self.ctx
-                        .scratch
-                        .loops
-                        .publish_active_match_sequence(value)?;
-                    value
-                }
+            if self.ctx.program.path_representation().uses_compact_paths() {
+                resolve_compact_match_sequence_number(
+                    absolute_transition_row(
+                        self.ctx.agg_engine.current_row,
+                        self.ctx.agg_engine.partition_start_row,
+                        self.ctx.partition_len,
+                        self.ctx.agg_engine.global_row_offset,
+                    )?,
+                    active.match_start_row(),
+                )?
+            } else {
+                resolve_active_match_sequence_number(
+                    active.state_id(),
+                    active.path(),
+                    self.ctx.scratch.node_arena,
+                )?
             };
+        // Transition destinations publish acceptance on creation; the Row 0
+        // initial source is the exception whose empty-path acceptance is
+        // examined after transitions, so it must fork and stay live until then.
         let disposition = if may_consume_source
             && !user_program.evaluator().may_read_history()
-            && !self.source_has_unpublished_acceptance(
-                active_idx,
-                current_match_sequence_number,
-            ) {
+            && !(source_can_accept && current_match_sequence_number == 1)
+        {
             TransitionDisposition::ConsumeSource
         } else {
             TransitionDisposition::Fork
@@ -626,6 +579,11 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
 
     fn advance(&mut self) -> Result<ComputeStep> {
         let is_virtual_row = self.ctx.agg_engine.current_row >= self.ctx.partition_len;
+        let matcher = self.ctx.matcher;
+        let matched_bitmap = self.ctx.matched_bitmap;
+        let matched_symbols = self.ctx.matched_symbols;
+        let match_aware_bitmap = matcher.program.match_aware_bitmap();
+        let match_aware_symbols = matcher.program.match_aware_symbols();
         'sources: while self.ctx.scratch.loops.active_idx < self.active_states.len() {
             let active_idx = self.ctx.scratch.loops.active_idx;
             let source = self.bind_active(active_idx)?;
@@ -663,32 +621,31 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                     break;
                 }
                 let dispatch = self.current_epsilon_state_id(source)?;
-                let primary = self.has_primary(dispatch)?;
-                let extra = !self.ctx.matcher.program.match_aware_symbols().is_empty()
-                    && self.has_extra(dispatch)?;
+                let primary =
+                    self.has_enabled_symbol(dispatch, matched_bitmap, matched_symbols)?;
+                let extra = !match_aware_symbols.is_empty()
+                    && self.has_enabled_symbol(
+                        dispatch,
+                        match_aware_bitmap,
+                        match_aware_symbols,
+                    )?;
                 if primary || extra {
                     // Exhaust ordinary symbols first, then match-aware symbols.
                     // Both groups retain the same target cursor across suspension.
                     loop {
                         let match_aware = !(primary
-                            && self.ctx.scratch.loops.sym_idx
-                                < self.ctx.matched_symbols.len());
+                            && self.ctx.scratch.loops.sym_idx < matched_symbols.len());
                         let symbol = if match_aware {
                             if !extra
                                 || self.ctx.scratch.loops.match_aware_sym_idx
-                                    >= self
-                                        .ctx
-                                        .matcher
-                                        .program
-                                        .match_aware_symbols()
-                                        .len()
+                                    >= match_aware_symbols.len()
                             {
                                 break;
                             }
-                            self.ctx.matcher.program.match_aware_symbols()
+                            match_aware_symbols
                                 [self.ctx.scratch.loops.match_aware_sym_idx]
                         } else {
-                            self.ctx.matched_symbols[self.ctx.scratch.loops.sym_idx]
+                            matched_symbols[self.ctx.scratch.loops.sym_idx]
                         };
                         let target_len = self
                             .ctx
@@ -731,7 +688,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                             let may_consume_source = !match_aware
                                 && !extra
                                 && eps_idx + 1 == dispatch_len
-                                && sym_idx + 1 == self.ctx.matched_symbols.len()
+                                && sym_idx + 1 == matched_symbols.len()
                                 && next_idx + 1 == target_len
                                 && (accept_info.is_none()
                                     || active_idx + 1 == self.active_states.len());
@@ -741,6 +698,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                                 symbol,
                                 target,
                                 may_consume_source,
+                                accept_info.is_some(),
                             )? {
                                 TransitionStep::Pending => return Ok(ComputeStep::Yield),
                                 TransitionStep::RowComplete => {

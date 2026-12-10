@@ -17,7 +17,7 @@
 
 use crate::execution::matching::path::PathNodeIndex;
 use crate::nfa::{AnchorEnvironment, AutomatonStateId};
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::Result;
 
 pub(crate) use crate::execution::common::work::WorkGovernor;
 pub(crate) use crate::execution::matching::selection::AcceptingCandidate;
@@ -63,22 +63,6 @@ impl ActiveResumeIdentity {
             container_generation,
             state_id,
             path,
-        }
-    }
-}
-
-/// An active cursor identity and its row-local match sequence, once resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ActiveCursorBinding {
-    identity: ActiveResumeIdentity,
-    match_sequence: Option<i64>,
-}
-
-impl ActiveCursorBinding {
-    fn new(identity: ActiveResumeIdentity) -> Self {
-        Self {
-            identity,
-            match_sequence: None,
         }
     }
 }
@@ -132,7 +116,7 @@ pub(crate) struct TransitionLoopState {
     /// Index into match-aware symbols, retained across yields.
     pub match_aware_sym_idx: usize,
     /// Active element addressed by the nested cursors.
-    pub(crate) active_cursor: Option<ActiveCursorBinding>,
+    pub(crate) active_cursor: Option<ActiveResumeIdentity>,
 }
 
 /// Stable row-local values published after symbol evaluation.
@@ -386,7 +370,7 @@ impl TransitionLoopState {
     ) -> Result<()> {
         match self.active_identity() {
             None => {
-                self.active_cursor = Some(ActiveCursorBinding::new(expected));
+                self.active_cursor = Some(expected);
                 Ok(())
             }
             Some(bound) if bound == expected => Ok(()),
@@ -399,44 +383,7 @@ impl TransitionLoopState {
     }
 
     pub(crate) const fn active_identity(&self) -> Option<ActiveResumeIdentity> {
-        match self.active_cursor {
-            Some(cursor) => Some(cursor.identity),
-            None => None,
-        }
-    }
-
-    /// Return the metadata value correlated with the bound active cursor.
-    pub(crate) fn cached_active_match_sequence(&self) -> Result<Option<i64>> {
-        let cursor = self.active_cursor.as_ref().ok_or_else(|| {
-            DataFusionError::Internal(
-                "MATCH_RECOGNIZE cannot read match-sequence metadata for an unbound active cursor"
-                    .to_string(),
-            )
-        })?;
-        Ok(cursor.match_sequence)
-    }
-
-    /// Publish a successfully resolved value for the exact bound identity.
-    pub(crate) fn publish_active_match_sequence(&mut self, value: i64) -> Result<()> {
-        let cursor = self.active_cursor.as_mut().ok_or_else(|| {
-            DataFusionError::Internal(
-                "MATCH_RECOGNIZE cannot publish match-sequence metadata for an unbound active cursor"
-                    .to_string(),
-            )
-        })?;
-        match cursor.match_sequence {
-            None => {
-                cursor.match_sequence = Some(value);
-                Ok(())
-            }
-            Some(cached) if cached == value => Ok(()),
-            Some(cached) => datafusion::common::internal_err!(
-                "MATCH_RECOGNIZE active match-sequence cache conflict for {:?}: cached value {}, new value {}",
-                cursor.identity,
-                cached,
-                value
-            ),
-        }
+        self.active_cursor
     }
 
     /// Whether an unbound outer cursor is at a safe between-state boundary.

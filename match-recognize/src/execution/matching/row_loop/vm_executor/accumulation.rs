@@ -43,11 +43,7 @@ fn write_register(reg_slice: &mut [u64], slot: RegisterId, offset: usize, value:
 
 #[inline(always)]
 fn apply_variance_update(reg_slice: &mut [u64], state_slot: RegisterId, value: f64) {
-    let mut state = VarianceState {
-        mean: f64::from_bits(read_register(reg_slice, state_slot, 0)),
-        m2: f64::from_bits(read_register(reg_slice, state_slot, 1)),
-        count: read_register(reg_slice, state_slot, 2),
-    };
+    let mut state = VarianceState::from_registers(reg_slice, state_slot.index());
     state.update(value);
     write_register(reg_slice, state_slot, 0, state.mean.to_bits());
     write_register(reg_slice, state_slot, 1, state.m2.to_bits());
@@ -141,61 +137,29 @@ fn apply_decimal(
 
 #[inline]
 fn retained_row_bytes(array: &dyn Array, row: usize) -> Result<&[u8]> {
+    macro_rules! bytes {
+        ($ty:ty) => {
+            Ok(array
+                .as_any()
+                .downcast_ref::<$ty>()
+                .ok_or_else(|| {
+                    datafusion::common::internal_datafusion_err!(concat!(
+                        "expected ",
+                        stringify!($ty)
+                    ))
+                })?
+                .value(row)
+                .as_ref())
+        };
+    }
     match array.data_type() {
-        DataType::Utf8 => Ok(array
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected StringArray")
-            })?
-            .value(row)
-            .as_bytes()),
-        DataType::LargeUtf8 => Ok(array
-            .as_any()
-            .downcast_ref::<LargeStringArray>()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected LargeStringArray")
-            })?
-            .value(row)
-            .as_bytes()),
-        DataType::Utf8View => Ok(array
-            .as_any()
-            .downcast_ref::<StringViewArray>()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected StringViewArray")
-            })?
-            .value(row)
-            .as_bytes()),
-        DataType::Binary => Ok(array
-            .as_any()
-            .downcast_ref::<BinaryArray>()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected BinaryArray")
-            })?
-            .value(row)),
-        DataType::LargeBinary => Ok(array
-            .as_any()
-            .downcast_ref::<LargeBinaryArray>()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected LargeBinaryArray")
-            })?
-            .value(row)),
-        DataType::BinaryView => Ok(array
-            .as_any()
-            .downcast_ref::<BinaryViewArray>()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!("expected BinaryViewArray")
-            })?
-            .value(row)),
-        DataType::FixedSizeBinary(_) => Ok(array
-            .as_any()
-            .downcast_ref::<FixedSizeBinaryArray>()
-            .ok_or_else(|| {
-                datafusion::common::internal_datafusion_err!(
-                    "expected FixedSizeBinaryArray"
-                )
-            })?
-            .value(row)),
+        DataType::Utf8 => bytes!(StringArray),
+        DataType::LargeUtf8 => bytes!(LargeStringArray),
+        DataType::Utf8View => bytes!(StringViewArray),
+        DataType::Binary => bytes!(BinaryArray),
+        DataType::LargeBinary => bytes!(LargeBinaryArray),
+        DataType::BinaryView => bytes!(BinaryViewArray),
+        DataType::FixedSizeBinary(_) => bytes!(FixedSizeBinaryArray),
         other => datafusion::common::internal_err!(
             "MATCH_RECOGNIZE retained-row MIN/MAX does not support Arrow type {other}"
         ),
