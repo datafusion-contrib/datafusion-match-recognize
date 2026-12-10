@@ -217,7 +217,7 @@ pub(crate) fn evaluate_direct_payload<const NO_NULLS: bool>(
             ExecutableIncrementalEvaluator::Direct { predicate, .. },
         ) => {
             let nav = if let Some(layout) = program.navigation_layout.as_deref() {
-                NavigationReadView::Packed(layout.view(navigation)?)
+                layout.view(navigation)?
             } else {
                 NavigationReadView::Empty
             };

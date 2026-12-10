@@ -38,9 +38,7 @@ use crate::execution::matching::row_loop::predicate_decision::{
 use crate::execution::matching::row_loop::scan::{RowLoopSession, ScanCoordinates};
 use crate::execution::matching::row_loop::state::WorkGovernor;
 use crate::execution::matching::row_loop::symbol_evaluator::{LaneRow, LaneRowMasks};
-use crate::execution::matching::row_loop::types::{
-    NavigationReadView, PackedNavigationFrameView,
-};
+use crate::execution::matching::row_loop::types::NavigationReadView;
 use crate::execution::matching::row_loop::vm_executor;
 use crate::execution::matching::symbols::BoolColumnProvider;
 use crate::execution::matching::{
@@ -732,11 +730,7 @@ impl MatchAwareLaneEffects<'_, '_, '_, '_> {
                 |engine| {
                     let scratch = lane.scratch();
                     let navigation = match program.navigation_layout.as_deref() {
-                        Some(layout) => {
-                            let frame: PackedNavigationFrameView<'_> =
-                                layout.view(scratch.navigation)?;
-                            NavigationReadView::Packed(frame)
-                        }
+                        Some(layout) => layout.view(scratch.navigation)?,
                         None => NavigationReadView::Empty,
                     };
                     // Clean private classification can leave shifted columns

@@ -1228,7 +1228,7 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
         direct_payload::{DirectRow, evaluate_direct_payload},
     };
     use crate::execution::matching::row_loop::types::{
-        NavigationDatum, NavigationLookup, NavigationReadView,
+        NavigationDatum, NavigationLookup,
     };
     use crate::execution::storage::accumulator::MatchAccumulator;
     use crate::planning::predicate::{VmPredicateInputColumn, VmPredicateInputRole};
@@ -1544,7 +1544,9 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
                 );
             }
             assert_eq!(
-                NavigationReadView::Packed(layout.view(&nav).unwrap())
+                layout
+                    .view(&nav)
+                    .unwrap()
                     .primitive(NavigationLookup::Last { nav_slot: 0 }),
                 NavigationDatum::Null
             );

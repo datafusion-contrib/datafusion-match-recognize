@@ -925,7 +925,7 @@ fn resolved_navigation_sources_preserve_missing_defaults_nulls_and_classifiers()
                     match_number: 1,
                 },
                 registers: &[],
-                nav: NavigationReadView::Packed(layout.view(&words).unwrap()),
+                nav: layout.view(&words).unwrap(),
                 candidate: None,
                 batch: None,
                 aggregates: &[],

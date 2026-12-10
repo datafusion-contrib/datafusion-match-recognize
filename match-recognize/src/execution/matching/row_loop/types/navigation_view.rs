@@ -338,11 +338,19 @@ impl PackedNavigationLayout {
             .checked_add(size_of_val(self.prev_buffers.as_ref()))
     }
 
-    pub(crate) fn view<'a>(
-        &'a self,
-        words: &'a [u64],
-    ) -> Result<PackedNavigationFrameView<'a>> {
-        PackedNavigationFrameView::try_new(self, words)
+    #[inline]
+    pub(crate) fn view<'a>(&'a self, words: &'a [u64]) -> Result<NavigationReadView<'a>> {
+        if words.len() != self.frame_words {
+            return Err(DataFusionError::Internal(format!(
+                "MATCH_RECOGNIZE packed navigation frame has {} words, expected {}",
+                words.len(),
+                self.frame_words
+            )));
+        }
+        Ok(NavigationReadView::Packed(PackedNavigationFrameView {
+            layout: self,
+            words,
+        }))
     }
 
     pub(crate) fn view_mut<'a>(
@@ -463,48 +471,6 @@ pub(crate) struct PackedNavigationFrameView<'a> {
     words: &'a [u64],
 }
 
-impl<'a> PackedNavigationFrameView<'a> {
-    #[inline]
-    pub(crate) fn try_new(
-        layout: &'a PackedNavigationLayout,
-        words: &'a [u64],
-    ) -> Result<Self> {
-        if words.len() != layout.frame_words {
-            return Err(DataFusionError::Internal(format!(
-                "MATCH_RECOGNIZE packed navigation frame has {} words, expected {}",
-                words.len(),
-                layout.frame_words
-            )));
-        }
-        Ok(Self { layout, words })
-    }
-
-    #[inline]
-    fn primitive(self, lookup: NavigationLookup) -> NavigationDatum<u64> {
-        self.read_words::<1>(lookup).map(|words| words[0])
-    }
-
-    #[inline]
-    fn words128(self, lookup: NavigationLookup) -> NavigationDatum<(u64, u64)> {
-        self.read_words::<2>(lookup)
-            .map(|words| (words[0], words[1]))
-    }
-
-    #[inline]
-    fn read_words<const W: usize>(
-        self,
-        lookup: NavigationLookup,
-    ) -> NavigationDatum<[u64; W]> {
-        self.resolve(lookup)
-            .map_or(NavigationDatum::Missing, |read| read.read_words(self.words))
-    }
-
-    #[inline]
-    fn resolve(self, lookup: NavigationLookup) -> Option<PackedNavigationRead> {
-        self.layout.resolve(lookup)
-    }
-}
-
 /// Mutable checked view used to apply navigation stores to one scratch frame.
 pub(crate) struct PackedNavigationFrameMut<'a> {
     layout: &'a PackedNavigationLayout,
@@ -571,11 +537,24 @@ impl NavigationReadView<'_> {
     }
 
     #[inline]
-    pub(crate) fn primitive(self, lookup: NavigationLookup) -> NavigationDatum<u64> {
+    fn read_words<const W: usize>(
+        self,
+        lookup: NavigationLookup,
+    ) -> NavigationDatum<[u64; W]> {
         match self {
             Self::Empty => NavigationDatum::Missing,
-            Self::Packed(frame) => frame.primitive(lookup),
+            Self::Packed(frame) => frame
+                .layout
+                .resolve(lookup)
+                .map_or(NavigationDatum::Missing, |read| {
+                    read.read_words(frame.words)
+                }),
         }
+    }
+
+    #[inline]
+    pub(crate) fn primitive(self, lookup: NavigationLookup) -> NavigationDatum<u64> {
+        self.read_words::<1>(lookup).map(|[word]| word)
     }
 
     #[inline]
@@ -583,10 +562,7 @@ impl NavigationReadView<'_> {
         self,
         lookup: NavigationLookup,
     ) -> NavigationDatum<(u64, u64)> {
-        match self {
-            Self::Empty => NavigationDatum::Missing,
-            Self::Packed(frame) => frame.words128(lookup),
-        }
+        self.read_words::<2>(lookup).map(|[lo, hi]| (lo, hi))
     }
 }
 
@@ -818,7 +794,7 @@ mod tests {
                         };
                         frame.apply_update(writer, val, is_null)?;
                     }
-                    let view = NavigationReadView::Packed(packed.view(&words)?);
+                    let view = packed.view(&words)?;
                     for (lookup, expected) in lookups.into_iter().zip(expected_row) {
                         assert_eq!(
                             view.primitive(lookup),
@@ -916,16 +892,15 @@ mod tests {
                         let expected_one = expected_words::<1>(width, expected);
                         let expected_two = expected_words::<2>(width, expected);
                         for words in [&logical, &direct] {
-                            let frame = packed.view(words)?;
-                            let view = NavigationReadView::Packed(frame);
+                            let view = packed.view(words)?;
                             let read = packed.resolve(lookup);
                             assert_eq!(
-                                frame.read_words::<1>(lookup),
+                                view.read_words::<1>(lookup),
                                 expected_one,
                                 "{domain:?} FIRST({first_offset}) row {row} {lookup:?}"
                             );
                             assert_eq!(
-                                frame.read_words::<2>(lookup),
+                                view.read_words::<2>(lookup),
                                 expected_two,
                                 "{domain:?} FIRST({first_offset}) row {row} {lookup:?}"
                             );

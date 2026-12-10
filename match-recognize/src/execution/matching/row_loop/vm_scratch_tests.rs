@@ -923,7 +923,7 @@ impl TestNavigation {
         }
     }
     fn view(&self) -> NavigationReadView<'_> {
-        NavigationReadView::Packed(self.layout.view(&self.words).unwrap())
+        self.layout.view(&self.words).unwrap()
     }
     fn store(
         &mut self,

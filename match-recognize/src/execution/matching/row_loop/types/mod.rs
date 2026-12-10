@@ -33,8 +33,8 @@ pub use active_thread::ActiveNFAState;
 pub use active_thread::ActiveThread;
 
 pub(crate) use navigation_view::{
-    NavigationDatum, NavigationLookup, NavigationReadView, PackedNavigationFrameView,
-    PackedNavigationLayout, PackedNavigationRead, PackedNavigationUpdate,
+    NavigationDatum, NavigationLookup, NavigationReadView, PackedNavigationLayout,
+    PackedNavigationRead, PackedNavigationUpdate,
 };
 pub use shared_sets::{
     AccumulatorSet, LabeledPositionTrackingSet, PositionTrackingSet, PrimitiveValueSet,
