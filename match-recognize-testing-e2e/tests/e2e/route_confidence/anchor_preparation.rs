@@ -26,10 +26,7 @@ async fn context_with_rows(
     partitions: usize,
     route: RouteConfig,
 ) -> TestResult<SessionContext> {
-    let ctx =
-        ConfidenceContextBuilder::new(1, partitions, route.match_recognize_config())
-            .build()
-            .await?;
+    let ctx = route.context(1, partitions).await?;
     ctx.register_table(
         "anchor_events",
         Arc::new(MemTable::try_new(schema, vec![batches])?),
@@ -330,20 +327,10 @@ async fn declined_anchor_shapes_retain_original_evaluation_scope() -> TestResult
             anchor_events AS (SELECT part,ord,phase,{value} AS value,{probe} AS probe FROM raw)
             {}", anchor_query(predicate));
         for partitions in [1, 2] {
-            let prepared = ConfidenceContextBuilder::new(
-                1,
-                partitions,
-                RouteConfig::Default.match_recognize_config(),
-            )
-            .build()
-            .await?;
-            let original = ConfidenceContextBuilder::new(
-                1,
-                partitions,
-                RouteConfig::NoManagedAggregates.match_recognize_config(),
-            )
-            .build()
-            .await?;
+            let prepared = RouteConfig::Default.context(1, partitions).await?;
+            let original = RouteConfig::NoManagedAggregates
+                .context(1, partitions)
+                .await?;
             let actual = run_query_lines_sorted(&prepared, &query, label).await?;
             assert_eq!(actual, sorted_rows(&["1 1 1 2 1"]), "{label}");
             assert_eq!(
@@ -370,9 +357,7 @@ async fn unsupported_anchor_null_treatment_remains_an_explicit_planning_error()
         anchor_query("probe <= (FIRST(A.value) IGNORE NULLS) * CAST(1.05 AS DOUBLE)")
     );
     for route in [RouteConfig::Default, RouteConfig::NoManagedAggregates] {
-        let ctx = ConfidenceContextBuilder::new(1, 1, route.match_recognize_config())
-            .build()
-            .await?;
+        let ctx = route.context(1, 1).await?;
         let error = ctx
             .sql(&query)
             .await

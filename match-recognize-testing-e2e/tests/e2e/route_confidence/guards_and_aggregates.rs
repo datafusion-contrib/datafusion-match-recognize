@@ -32,9 +32,7 @@ async fn optimizer_tier_test_cases_use_direct_expressions() -> TestResult<()> {
     let tpch = parse_test_case_file(&root.join(
         "tpch/clause/optimizer_tiers/optimizer_tiers__extended_variants__match_aware.slt",
     ))?;
-    let context = ConfidenceContextBuilder::new(2, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(2, 2).await?;
     for command in synthetic.unowned_commands {
         run_statement(&context, &command.sql, "optimizer tiers setup").await?;
     }
@@ -357,13 +355,7 @@ async fn hybrid_guards_preserve_nullable_negation() -> TestResult<()> {
         RouteConfig::NoManagedAggregates,
     ] {
         for batch_size in [1, 8] {
-            let ctx = ConfidenceContextBuilder::new(
-                batch_size,
-                1,
-                route.match_recognize_config(),
-            )
-            .build()
-            .await?;
+            let ctx = route.context(batch_size, 1).await?;
             for predicate in ["NOT flag OR SUM(A.x) > 100", "NOT (flag AND SUM(A.x) = 0)"]
             {
                 for flag in ["TRUE", "FALSE", "CAST(NULL AS BOOLEAN)"] {
@@ -404,9 +396,7 @@ async fn hybrid_guards_preserve_order_for_fallible_terms() -> TestResult<()> {
         RouteConfig::NoVmAgg,
         RouteConfig::NoManagedAggregates,
     ] {
-        let ctx = ConfidenceContextBuilder::new(8, 1, route.match_recognize_config())
-            .build()
-            .await?;
+        let ctx = route.context(8, 1).await?;
         for (values, predicate, divides_by_zero) in [
             ("(1,'A',0), (2,'B',1)", "10 / SUM(A.x) > 0 OR ord = 2", true),
             ("(1,'A',1), (2,'B',0)", "SUM(A.x) > 0 OR 10 / x > 0", false),
@@ -520,10 +510,7 @@ ORDER BY part"#;
                 RouteConfig::NoVmAgg,
                 RouteConfig::NoManagedAggregates,
             ] {
-                let config = route.match_recognize_config();
-                let ctx = ConfidenceContextBuilder::new(batch_size, 2, config)
-                    .build()
-                    .await?;
+                let ctx = route.context(batch_size, 2).await?;
                 ctx.register_batch("sum_widening_events", batch.clone())?;
                 for filtered in [false, true] {
                     let case = format!(
@@ -594,9 +581,7 @@ ORDER BY part"#;
             }
         }
     }
-    let ctx = ConfidenceContextBuilder::new(8, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(8, 1).await?;
     for (selected, fails) in [(1, false), (65536, true)] {
         let query = format!(
             r#"
@@ -654,13 +639,7 @@ ORDER BY part"#;
     for batch_size in [1, 8] {
         for route in [RouteConfig::Default, RouteConfig::NoManagedAggregates] {
             let case = format!("nested decimal SUM {route:?}/{batch_size}");
-            let ctx = ConfidenceContextBuilder::new(
-                batch_size,
-                2,
-                route.match_recognize_config(),
-            )
-            .build()
-            .await?;
+            let ctx = route.context(batch_size, 2).await?;
             let (rows, plan) = run_query_with_plan(&ctx, QUERY, &case).await?;
             assert_eq!(rows, ["1 1 3 2 130.0000", "3 1 4 3 120.0000"], "{case}");
             let explain = DisplayableExecutionPlan::with_metrics(plan.as_ref())
@@ -696,13 +675,7 @@ async fn aggregate_arithmetic_preserves_candidate_evaluation_scope() -> TestResu
         RouteConfig::NoManagedAggregates,
     ] {
         for batch_size in [1, 8] {
-            let ctx = ConfidenceContextBuilder::new(
-                batch_size,
-                1,
-                route.match_recognize_config(),
-            )
-            .build()
-            .await?;
+            let ctx = route.context(batch_size, 1).await?;
             for (argument, rejected, valid, error_fragment) in [
                 ("10 / A.den", "0", "2", "divide by zero"),
                 ("10 % A.den", "0", "2", "divide by zero"),
@@ -730,9 +703,7 @@ async fn aggregate_arithmetic_preserves_candidate_evaluation_scope() -> TestResu
             }
         }
     }
-    let ctx = ConfidenceContextBuilder::new(1, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(1, 1).await?;
     // The additional preparation entry points must retain the same error scope.
     for function in ["AVG", "MIN", "MAX", "COUNT"] {
         for (selected, fails) in [(2, false), (0, true)] {
@@ -808,13 +779,7 @@ ORDER BY part, first_ord"#;
             RouteConfig::NoVmAgg,
             RouteConfig::NoManagedAggregates,
         ] {
-            let ctx = ConfidenceContextBuilder::new(
-                batch_size,
-                1,
-                route.match_recognize_config(),
-            )
-            .build()
-            .await?;
+            let ctx = route.context(batch_size, 1).await?;
             for (function, bound, expected, output_type) in [
                 (
                     "sum",
@@ -909,13 +874,7 @@ async fn filtered_aggregate_preparation_preserves_history_path_order() -> TestRe
             RouteConfig::NoVmAgg,
             RouteConfig::NoManagedAggregates,
         ] {
-            let ctx = ConfidenceContextBuilder::new(
-                batch_size,
-                1,
-                route.match_recognize_config(),
-            )
-            .build()
-            .await?;
+            let ctx = route.context(batch_size, 1).await?;
             for function in ["sum", "count", "min", "max"] {
                 let case = format!("filtered {function} {route:?}/{batch_size}");
                 // Same branching structure as the 32-row history explosion. The
@@ -985,13 +944,7 @@ async fn unsafe_filtered_aggregate_expressions_keep_their_evaluation_scope()
             RouteConfig::NoVmAgg,
             RouteConfig::NoManagedAggregates,
         ] {
-            let ctx = ConfidenceContextBuilder::new(
-                batch_size,
-                1,
-                route.match_recognize_config(),
-            )
-            .build()
-            .await?;
+            let ctx = route.context(batch_size, 1).await?;
             for function in ["sum", "count", "min", "max"] {
                 let case = format!("filtered {function} {route:?}/{batch_size}");
                 // Unsafe expressions must keep their existing evaluation scope:

@@ -360,20 +360,8 @@ MATCH_RECOGNIZE (
             AND LAST(A.amount) = CAST(3 AS DECIMAL(50, 2))
 )
 "#;
-    let native = ConfidenceContextBuilder::new(
-        2,
-        1,
-        RouteConfig::Default.match_recognize_config(),
-    )
-    .build()
-    .await?;
-    let deferred = ConfidenceContextBuilder::new(
-        2,
-        1,
-        RouteConfig::NoManagedAggregates.match_recognize_config(),
-    )
-    .build()
-    .await?;
+    let native = RouteConfig::Default.context(2, 1).await?;
+    let deferred = RouteConfig::NoManagedAggregates.context(2, 1).await?;
     // Both predicates use Physical evaluation over Decimal256 accumulator state.
     // The base query rejects a Decimal256 source; SQRT rejects the unsupported
     // function before visiting its Decimal256 argument.

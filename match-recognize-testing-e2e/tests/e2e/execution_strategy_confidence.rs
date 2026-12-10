@@ -1182,9 +1182,26 @@ async fn terminal_suffix_reuse_preserves_skip_output_and_navigation_contracts()
         }
         // Named skips advance into a suffix, then reject a non-advancing or absent
         // variable exactly as the ordinary execution path does.
-        for skip in ["TO FIRST B", "TO LAST B", "TO FIRST C", "TO LAST C"] {
+        for (skip, expected_fragment) in [
+            (
+                "TO FIRST B",
+                "skip target at row 1 does not advance past the first row 1",
+            ),
+            (
+                "TO LAST B",
+                "skip target at row 2 does not advance past the first row 2",
+            ),
+            ("TO FIRST C", "symbol not found in match"),
+            ("TO LAST C", "symbol not found in match"),
+        ] {
             let query = format!(
-                "SELECT * FROM strategy_partitioned_runs MATCH_RECOGNIZE (
+                "WITH runs(part, ord, tag) AS (VALUES
+                    (1, 1, 'A'),
+                    (1, 2, 'B'),
+                    (1, 3, 'B'),
+                    (1, 4, 'X')
+                )
+                SELECT * FROM runs MATCH_RECOGNIZE (
                 PARTITION BY part ORDER BY ord MEASURES COUNT(*) AS n ONE ROW PER MATCH
                 AFTER MATCH SKIP {skip} PATTERN ((A|B|C)+)
                 DEFINE A AS tag = 'A', B AS tag = 'B', C AS FALSE)"
@@ -1196,6 +1213,10 @@ async fn terminal_suffix_reuse_preserves_skip_output_and_navigation_contracts()
                 .await
                 .unwrap_err()
                 .to_string();
+            assert!(
+                expected.contains(expected_fragment),
+                "batch_size={batch_size}, skip={skip}: {expected}"
+            );
             let actual = direct
                 .sql(&query)
                 .await?

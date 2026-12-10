@@ -27,9 +27,7 @@ async fn mixed_aggregate_route_rejects_rows_on_the_typed_route() -> TestResult<(
         query.contains(base_guard) && query.contains(distinct_guard),
         "{case_id}: expected mixed count guards in fixture"
     );
-    let context = ConfidenceContextBuilder::new(2, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(2, 2).await?;
     // Keep the fixture query and add three variants where only one guard rejects ord = 4
     // so neither Registers nor Accumulator can mask a broken sibling guard.
     for (variant, count_b, count_all, count_distinct) in [
@@ -73,9 +71,7 @@ async fn mixed_aggregate_route_rejects_rows_on_the_typed_route() -> TestResult<(
 #[tokio::test(flavor = "multi_thread")]
 async fn deep_predicate_sources_use_direct_expressions_without_reordering()
 -> TestResult<()> {
-    let context = ConfidenceContextBuilder::new(2, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(2, 2).await?;
     for (domain, a_backend, direct) in [
         ("BIGINT", "@A:Registers", true),
         ("REAL", "@A:Registers", false),
@@ -177,9 +173,7 @@ async fn deep_predicate_sources_use_direct_expressions_without_reordering()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn predicate_budget_preserves_typed_and_physical_routes() -> TestResult<()> {
-    let context = ConfidenceContextBuilder::new(8, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(8, 1).await?;
     for (terms, has_accumulator, typed) in [
         (43, true, true),
         (57, true, true),
@@ -283,9 +277,7 @@ async fn direct_predicate_preserves_nested_boolean_ordering_and_nulls() -> TestR
 #[tokio::test(flavor = "multi_thread")]
 async fn physical_fallback_preserves_nested_expression_errors() -> TestResult<()> {
     let sql = mixed_predicate_test_helper_sql("EXS-VME-BOOL-002")?;
-    let context = ConfidenceContextBuilder::new(2, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(2, 1).await?;
     let case = "nested_expression_error";
     let explain = explain_text(&context, &sql, case).await?;
     assert_plan_fragments(
@@ -313,9 +305,7 @@ async fn integer_remainders_preserve_physical_nulls_and_short_circuits() -> Test
 {
     let case_id = "EXS-VME-INT-001";
     let sql = mixed_predicate_test_helper_sql(case_id)?;
-    let context = ConfidenceContextBuilder::new(2, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(2, 1).await?;
     let (rows, plan) = run_query_with_plan(&context, &sql, case_id).await?;
     assert_eq!(rows, ["1 1 3 2", "2 1 3 1", "5 1 3 2", "6 1 3 0"]);
     let analyze = DisplayableExecutionPlan::with_metrics(plan.as_ref())
@@ -362,9 +352,7 @@ fn mixed_predicate_test_helper_sql(case_id: &str) -> TestResult<String> {
 #[tokio::test(flavor = "multi_thread")]
 async fn typed_strings_and_physical_ordering_preserve_aggregate_results() -> TestResult<()>
 {
-    let context = ConfidenceContextBuilder::new(8, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(8, 1).await?;
     for (comparison, pattern, typed, expected) in [
         ("=", "'x'", true, &["1 1 6"][..]),
         (">=", "'x'", true, &["1 1 6", "2 1 6", "3 1 6"][..]),
@@ -438,10 +426,7 @@ async fn direct_linear_sum_restarts_with_nullable_signed_values() -> TestResult<
           ONE ROW PER MATCH PATTERN (A+) DEFINE A AS SUM(A.qty) <= 7
         ) ORDER BY part, lo";
     for batch_size in [1, 32] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch_size, 2, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch_size, 2).await?;
         let (rows, plan) = run_query_with_plan(&ctx, sql, "nullable SUM restart").await?;
         // Row 4 starts with a fresh sum after the first match rejected it.
         // Partition 2 begins with an unknown predicate and ends with a real zero.
@@ -511,10 +496,7 @@ async fn compact_overlapping_windows_match_sql_across_batch_boundaries() -> Test
       FROM counts a JOIN counts b ON b.seq >= a.seq AND b.upto - a.prior <= 2
       GROUP BY a.seq ORDER BY a.seq";
     for batch_size in [1, 32] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch_size, 1, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch_size, 1).await?;
         let batches = (0..readings.num_rows())
             .step_by(batch_size)
             .map(|i| readings.slice(i, batch_size.min(readings.num_rows() - i)))
@@ -580,10 +562,7 @@ async fn compact_terminal_sibling_keeps_its_classifier_on_flush_and_at_eof()
         ),
     ])?;
     for batch_size in [1, 2, 3, 7, 8192] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch_size, 1, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch_size, 1).await?;
         let batches = (0..batch.num_rows())
             .step_by(batch_size)
             .map(|i| batch.slice(i, batch_size.min(batch.num_rows() - i)))
@@ -638,9 +617,7 @@ async fn compact_terminal_sibling_keeps_its_classifier_on_flush_and_at_eof()
 #[tokio::test]
 async fn winning_register_values_ignore_rejected_fourth_row_on_general() -> TestResult<()>
 {
-    let ctx = ConfidenceContextBuilder::new(1, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(1, 1).await?;
     for suffix in ["", ",(4,3)"] {
         let sql = format!(
             "WITH t(pos,v) AS (VALUES (1,CAST(2 AS BIGINT)),(2,2),(3,5){suffix})
@@ -684,10 +661,7 @@ async fn winning_register_values_match_only_the_elected_symbol_and_column()
             DEFINE X AS SUM(X.w) <= 5
         )";
     for batch_size in [1, 8192] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch_size, 1, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch_size, 1).await?;
         let (rows, plan) = run_query_with_plan(&ctx, sql, "excluded rest").await?;
         // Rows 1, 2 and 4 belong to X. Only its SUM(w) can use the DEFINE register.
         assert_eq!(rows, ["5 2 17"], "batch size {batch_size}");
@@ -710,9 +684,7 @@ async fn ordered_register_choices_keep_first_accept_and_drop_excluded_rows()
           PATTERN ((P | Q | {- R -})+)
           DEFINE P AS SUM(P.score) <= 5, Q AS COUNT(Q.*) <= 2
         ) ORDER BY ord";
-    let ctx = ConfidenceContextBuilder::new(1, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(1, 2).await?;
     let (rows, plan) = run_query_with_plan(&ctx, sql, "ordered register choices").await?;
     assert_eq!(rows, ["1 P", "2 P", "3 Q", "4 P", "5 Q", "7 P"]);
     assert!(
@@ -739,9 +711,7 @@ async fn lone_static_continuations_preserve_rows_and_the_anchor_on_resume()
             S AS phase = 'open', P AS phase <> 'close',
             E AS phase = 'close' AND E.score >= FIRST(S.score)
         ) ORDER BY ord";
-    let ctx = ConfidenceContextBuilder::new(1, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(1, 2).await?;
     let (rows, plan) =
         run_query_with_plan(&ctx, sql, "lone static continuations").await?;
     assert_eq!(rows, ["1 S", "2 P", "3 P", "4 E", "8 S", "9 E"]);
@@ -771,9 +741,7 @@ async fn optional_prefix_keeps_first_on_its_observed_symbol() -> TestResult<()> 
             PATTERN (P? S E) DEFINE P AS kind = 'p', S AS kind = 's',
             E AS kind = 'e' AND E.value = FIRST(S.value)
         ) ORDER BY ord";
-    let ctx = ConfidenceContextBuilder::new(1, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(1, 2).await?;
     let (rows, plan) = run_query_with_plan(&ctx, sql, "optional prefix FIRST").await?;
     assert_eq!(rows, ["1 P", "2 S", "3 E", "4 S", "5 E"]);
     let display = DisplayableExecutionPlan::new(plan.as_ref())
@@ -1002,9 +970,7 @@ async fn bounded_sum_with_match_number_uses_direct_expression() -> TestResult<()
         .expect("bounded sum with match number test_case");
     assert_eq!(case.commands.len(), 1, "{case_id}");
 
-    let context = ConfidenceContextBuilder::new(2, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(2, 2).await?;
     for command in setup.unowned_commands {
         run_statement(&context, &command.sql, case_id).await?;
     }
@@ -1027,9 +993,7 @@ async fn batch_boundary_test_cases_execute_deferred_and_hybrid() -> TestResult<(
     let test_case = parse_test_case_file(&Path::new(env!("CARGO_MANIFEST_DIR")).join(
         "test_files/execution/synthetic/clause/define/define__deferred_hybrid_batch_boundaries__exs_def_100_exs_def_108__match_aware.slt",
     ))?;
-    let context = ConfidenceContextBuilder::new(8192, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let context = RouteConfig::Default.context(8192, 2).await?;
     for command in test_case.unowned_commands {
         run_statement(&context, &command.sql, "batch boundary setup").await?;
     }

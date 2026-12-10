@@ -30,6 +30,7 @@ use confidence::{
 const BASELINE_BATCH_SIZE: usize = 8192;
 const DIFFERENTIAL_BATCH_SIZES: &[usize] = &[1, 2, 3, 4, 7];
 const REFERENCE_TABLE: &str = "deferred_reference_events";
+const REFERENCE_INCREMENTAL_MIN_B_QTY: i32 = 3;
 const EXHAUSTIVE_TABLE: &str = "deferred_exhaustive_events";
 const FUZZ_TABLE: &str = "deferred_fuzz_events";
 
@@ -1766,6 +1767,7 @@ INSERT INTO {table_name} VALUES
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_reference_comparisons() -> TestResult<()> {
     let events = reference_events();
+    assert_incremental_threshold_selectivity(&events);
     let variants: Vec<_> = std::iter::once(BASELINE_BATCH_SIZE)
         .chain(DIFFERENTIAL_BATCH_SIZES.iter().copied())
         .map(|batch_size| (batch_size, 4, MrConfigVariant::Default))
@@ -1787,7 +1789,21 @@ async fn deferred_reference_comparisons() -> TestResult<()> {
     };
     let query = reference_query(REFERENCE_TABLE, &overlap);
     let (rows, plan) = run_query_with_plan(&plan_ctx, &query, overlap.name).await?;
-    assert_eq!(rows, evaluate_reference_case(&events, &overlap));
+    let expected_overlap = evaluate_reference_case(&events, &overlap);
+    assert!(
+        expected_overlap
+            .iter()
+            .any(|row| row.split_whitespace().nth(7) == Some("1")),
+        "StaticOverlap corpus must exercise the {{- B -}} branch: {expected_overlap:?}"
+    );
+    assert!(
+        expected_overlap.iter().any(|row| {
+            let mut tail = row.split_whitespace().skip(7);
+            tail.next() == Some("0") && tail.next() == Some("0")
+        }),
+        "StaticOverlap corpus must exercise the | A fallback branch: {expected_overlap:?}"
+    );
+    assert_eq!(rows, expected_overlap);
     let analyze = DisplayableExecutionPlan::with_metrics(plan.as_ref())
         .indent(true)
         .to_string();
@@ -1872,6 +1888,7 @@ async fn deferred_route_equivalence_matrix() -> TestResult<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_generated_edge_corpus() -> TestResult<()> {
     let events = edge_corpus_events();
+    assert_incremental_threshold_selectivity(&events);
     let variants = [BASELINE_BATCH_SIZE, 1, 2, 3]
         .map(|batch_size| (batch_size, 4, MrConfigVariant::Default));
     run_reference_corpus(
@@ -1978,6 +1995,30 @@ async fn run_reference_corpus(
     );
     failures.finish()?;
     Ok(plan_ctx)
+}
+
+fn assert_incremental_threshold_selectivity(events: &[Event]) {
+    let count = |route| {
+        evaluate_reference_case(
+            events,
+            &ReferenceCase {
+                name: "selectivity_check",
+                pattern: ReferencePattern::AbPlusC,
+                route,
+            },
+        )
+        .len()
+    };
+    let static_matches = count(ReferenceRoute::StaticClassifierB);
+    let terminal_matches = count(ReferenceRoute::IncrementalTerminalC);
+    let running_matches = count(ReferenceRoute::IncrementalBRunningSum);
+    assert!(
+        running_matches > 0
+            && running_matches < terminal_matches
+            && terminal_matches < static_matches,
+        "expected incremental thresholds to both match and reject: \
+         running={running_matches}, terminal={terminal_matches}, static={static_matches}"
+    );
 }
 
 fn route_equivalent_groups() -> &'static [RouteEquivalentGroup] {
@@ -2137,25 +2178,34 @@ fn reference_query(table_name: &str, case: &ReferenceCase) -> String {
         _ => "FIRST",
     };
     let (b_define, c_define) = match case.route {
-        ReferenceRoute::StaticClassifierB => {
-            ("phase = 'B' AND CLASSIFIER() = 'B'", "phase = 'C'")
-        }
-        ReferenceRoute::StaticClassifierC => {
-            ("phase = 'B'", "phase = 'C' AND CLASSIFIER() = 'C'")
-        }
+        ReferenceRoute::StaticClassifierB => (
+            "phase = 'B' AND CLASSIFIER() = 'B'".to_string(),
+            "phase = 'C'".to_string(),
+        ),
+        ReferenceRoute::StaticClassifierC => (
+            "phase = 'B'".to_string(),
+            "phase = 'C' AND CLASSIFIER() = 'C'".to_string(),
+        ),
         ReferenceRoute::IncrementalBRunningSum => (
-            "phase = 'B' AND SUM(B.qty) >= 1 AND CLASSIFIER() IS NOT NULL",
-            "phase = 'C'",
+            format!(
+                "phase = 'B' AND SUM(B.qty) >= {REFERENCE_INCREMENTAL_MIN_B_QTY} AND CLASSIFIER() IS NOT NULL"
+            ),
+            "phase = 'C'".to_string(),
         ),
         ReferenceRoute::IncrementalBFilteredSum => (
-            "phase = 'B' AND SUM(B.qty) FILTER (WHERE B.flag) >= 1 AND CLASSIFIER() IS NOT NULL",
-            "phase = 'C'",
+            "phase = 'B' AND SUM(B.qty) FILTER (WHERE B.flag) >= 1 AND CLASSIFIER() IS NOT NULL"
+                .to_string(),
+            "phase = 'C'".to_string(),
         ),
         ReferenceRoute::IncrementalTerminalC => (
-            "phase = 'B'",
-            "phase = 'C' AND SUM(B.qty) >= 1 AND CLASSIFIER() = 'C'",
+            "phase = 'B'".to_string(),
+            format!(
+                "phase = 'C' AND SUM(B.qty) >= {REFERENCE_INCREMENTAL_MIN_B_QTY} AND CLASSIFIER() = 'C'"
+            ),
         ),
-        ReferenceRoute::StaticOverlap => ("phase = 'A' AND flag", "phase = 'C'"),
+        ReferenceRoute::StaticOverlap => {
+            ("phase = 'A' AND flag".to_string(), "phase = 'C'".to_string())
+        }
     };
 
     format!(
@@ -2289,7 +2339,7 @@ fn reference_b_accepts(
         ReferenceRoute::IncrementalBRunningSum => {
             let running_sum = accepted_b_rows.iter().map(|event| event.qty).sum::<i32>()
                 + candidate.qty;
-            candidate.phase == Some("B") && running_sum >= 1
+            candidate.phase == Some("B") && running_sum >= REFERENCE_INCREMENTAL_MIN_B_QTY
         }
         ReferenceRoute::IncrementalBFilteredSum => {
             let running_sum = accepted_b_rows
@@ -2300,7 +2350,9 @@ fn reference_b_accepts(
                 + if candidate.flag { candidate.qty } else { 0 };
             candidate.phase == Some("B") && running_sum >= 1
         }
-        ReferenceRoute::StaticOverlap => candidate.phase == Some("A"),
+        ReferenceRoute::StaticOverlap => {
+            unreachable!("StaticOverlap only pairs with ExcludedBOrACPlus (max_b == 0)")
+        }
     }
 }
 
@@ -2317,7 +2369,7 @@ fn reference_c_accepts(
         | ReferenceRoute::StaticOverlap => candidate.phase == Some("C"),
         ReferenceRoute::IncrementalTerminalC => {
             let b_qty = accepted_b_rows.iter().map(|event| event.qty).sum::<i32>();
-            candidate.phase == Some("C") && b_qty >= 1
+            candidate.phase == Some("C") && b_qty >= REFERENCE_INCREMENTAL_MIN_B_QTY
         }
     }
 }
@@ -2351,6 +2403,10 @@ fn reference_events() -> Vec<Event> {
         2,
         &["A", "B", "B", "C", "A", "C", "A", "B", "C"],
     );
+    // Starts with an A (ord=1, flag=false) before C+ so StaticOverlap hits the
+    // `| A` fallback, followed by an A B B C run with B qtys [2, 2] so running
+    // SUM(B.qty) >= 3 rejects on the first B while terminal C accepts total 4.
+    append_sequence(&mut events, 3, 2, &["A", "C", "C", "A", "B", "B", "C"]);
 
     events
 }

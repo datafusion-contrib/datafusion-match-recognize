@@ -78,20 +78,8 @@ FROM src MATCH_RECOGNIZE (
     DEFINE A AS phase = 0 AND PREV(B.value, 0, CAST(7 AS DECIMAL(60,2))) = 7,
         B AS phase = 1
 ) ORDER BY part, match_no"#;
-    let native = ConfidenceContextBuilder::new(
-        2,
-        1,
-        RouteConfig::Default.match_recognize_config(),
-    )
-    .build()
-    .await?;
-    let deferred = ConfidenceContextBuilder::new(
-        2,
-        1,
-        RouteConfig::NoManagedAggregates.match_recognize_config(),
-    )
-    .build()
-    .await?;
+    let native = RouteConfig::Default.context(2, 1).await?;
+    let deferred = RouteConfig::NoManagedAggregates.context(2, 1).await?;
     for (label, query, expected, evaluator, backend) in [
         (
             "Decimal256 NULL and deep PREV history",
@@ -136,9 +124,7 @@ async fn upstream_accumulator_families_keep_typed_predicates_and_null_pair_seman
         (3, 1, 'A', NULL, 9.0, 0), (3, 2, 'A', 1.0, 3.0, 1),
         (3, 3, 'A', 4.0, NULL, NULL), (3, 4, 'A', 3.0, 7.0, 3),
         (3, 5, 'C', NULL, NULL, NULL))";
-    let ctx = ConfidenceContextBuilder::new(2, 2, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(2, 2).await?;
     for (aggregate, threshold) in [
         ("COVAR_POP(A.x, A.y)", "0.5"),
         ("COVAR_SAMP(A.x, A.y)", "0.5"),
@@ -254,13 +240,7 @@ async fn navigation_capacity_falls_back_without_limiting_sql_or_null_semantics()
             for partitions in [1, 2] {
                 for route in [RouteConfig::Default, RouteConfig::NoVmAgg] {
                     let label = format!("{data_type:?}/{count}/{partitions}/{route:?}");
-                    let ctx = ConfidenceContextBuilder::new(
-                        1,
-                        partitions,
-                        route.match_recognize_config(),
-                    )
-                    .build()
-                    .await?;
+                    let ctx = route.context(1, partitions).await?;
                     let table = MemTable::try_new(
                         Arc::clone(&schema),
                         vec![(0..8).map(|row| batch.slice(row, 1)).collect()],
@@ -295,10 +275,7 @@ async fn navigation_capacity_falls_back_without_limiting_sql_or_null_semantics()
 async fn mixed_navigation_classifies_the_ordered_partition_across_batches()
 -> TestResult<()> {
     for batch in [1, 2, 3, 7, 16, 8192] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch, 2, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch, 2).await?;
         for distance in 1..=5 {
             for keyed in [false, true] {
                 let (filter, partition) = if keyed {
@@ -472,10 +449,7 @@ async fn nullable_bin_totals_and_counts_use_compact_register_and_slice_reduction
           ONE ROW PER MATCH PATTERN (X+) DEFINE X AS SUM(X.qty) <= 8
         ) ORDER BY first_seq";
     for batch_size in [1, 32] {
-        let ctx =
-            ConfidenceContextBuilder::new(batch_size, 1, MatchRecognizeConfig::default())
-                .build()
-                .await?;
+        let ctx = RouteConfig::Default.context(batch_size, 1).await?;
         let (rows, plan) =
             run_query_with_plan(&ctx, sql, "native winner publication").await?;
         assert_eq!(rows, ["1 6 1", "3 8 3", "6 2 0"]);
@@ -515,9 +489,7 @@ async fn bounded_slice_counts_qualifying_rows_across_long_excluded_runs() -> Tes
         SELECT total, n FROM t MATCH_RECOGNIZE (
         ORDER BY i MEASURES SUM(X.weight) AS total, COUNT(X.item) AS n
         ONE ROW PER MATCH PATTERN ((X | {- REST -})+) DEFINE X AS SUM(X.weight) <= 3)";
-    let ctx = ConfidenceContextBuilder::new(128, 1, MatchRecognizeConfig::default())
-        .build()
-        .await?;
+    let ctx = RouteConfig::Default.context(128, 1).await?;
     let (rows, plan) = run_query_with_plan(&ctx, sql, "long excluded suffix").await?;
     assert_eq!(rows, ["3 2"]);
     for key in ["output.winning_register_values", "output.compact_matches"] {
@@ -530,17 +502,10 @@ async fn bounded_slice_counts_qualifying_rows_across_long_excluded_runs() -> Tes
 async fn string_ordered_direct_predicates_retained_row_extrema_and_window_absorption()
 -> TestResult<()> {
     for batch_size in [2, 32] {
-        let local =
-            ConfidenceContextBuilder::new(batch_size, 1, MatchRecognizeConfig::default())
-                .build()
-                .await?;
-        let deferred = ConfidenceContextBuilder::new(
-            batch_size,
-            1,
-            RouteConfig::NoManagedAggregates.match_recognize_config(),
-        )
-        .build()
-        .await?;
+        let local = RouteConfig::Default.context(batch_size, 1).await?;
+        let deferred = RouteConfig::NoManagedAggregates
+            .context(batch_size, 1)
+            .await?;
 
         for cast_type in ["Utf8", "Utf8View"] {
             let sql = format!(
@@ -715,17 +680,10 @@ MATCH_RECOGNIZE (
     DEFINE A AS ";
 
     for batch_size in [1, 32] {
-        let local =
-            ConfidenceContextBuilder::new(batch_size, 1, MatchRecognizeConfig::default())
-                .build()
-                .await?;
-        let deferred = ConfidenceContextBuilder::new(
-            batch_size,
-            1,
-            RouteConfig::NoManagedAggregates.match_recognize_config(),
-        )
-        .build()
-        .await?;
+        let local = RouteConfig::Default.context(batch_size, 1).await?;
+        let deferred = RouteConfig::NoManagedAggregates
+            .context(batch_size, 1)
+            .await?;
 
         // Pattern navigation and native input windows inside DEFINE aggregate
         // ORDER BY or FILTER must be rejected cleanly on every route.
@@ -809,13 +767,7 @@ MATCH_RECOGNIZE (
             ("default", RouteConfig::Default),
             ("no_static_extraction", RouteConfig::NoStaticExtraction),
         ] {
-            let ctx = ConfidenceContextBuilder::new(
-                batch_size,
-                1,
-                route_cfg.match_recognize_config(),
-            )
-            .build()
-            .await?;
+            let ctx = route_cfg.context(batch_size, 1).await?;
 
             let explain = explain_text(
                 &ctx,
