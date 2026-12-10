@@ -47,7 +47,7 @@ use datafusion::physical_expr_common::sort_expr::PhysicalSortExpr;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_hash_grouped_order::{GroupedBatch, GroupedBatchStream, PartitionRange};
-use futures::channel::mpsc::{UnboundedReceiver, unbounded};
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::{Stream, StreamExt};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -144,72 +144,59 @@ fn assert_match_one(batches: &[RecordBatch]) {
     assert_eq!(match_numbers, vec![1; MIN_MATCH_ROWS]);
 }
 
+enum GatedSender {
+    Ordered(UnboundedSender<Result<RecordBatch>>),
+    Grouped(UnboundedSender<Result<GroupedBatch>>),
+}
+
+impl GatedSender {
+    fn send(&self, batch: RecordBatch, is_complete: bool) {
+        match self {
+            Self::Ordered(tx) => tx.unbounded_send(Ok(batch)).unwrap(),
+            Self::Grouped(tx) => {
+                let end = batch.num_rows();
+                tx.unbounded_send(Ok(GroupedBatch {
+                    batch,
+                    partition_ranges: vec![PartitionRange {
+                        start: 0,
+                        end,
+                        is_complete,
+                    }],
+                }))
+                .unwrap();
+            }
+        }
+    }
+}
+
 #[test]
 fn open_candidate_emits_before_eof_when_min_match_rows_exceeds_flush_threshold()
 -> Result<()> {
     let head1_flags = [false, true, true, true, true, true, true, true, true, true];
     let head1_ids: Vec<u32> = (0..10).collect();
 
-    // 1. Unpartitioned stream: head 1 retains a 9-row candidate; a full 4-row
-    //    continuation batch (< min_match_rows) must still emit match [1..=10]
-    //    immediately before EOF.
-    {
-        let schema = symbol_schema(&["id"], &["A"]);
-        let (program, matcher) = build_program(&schema, 0)?;
-        let (pool, task_context) = make_task_context();
-        let metrics = PatternMetrics::new_stateful(&ExecutionPlanMetricsSet::new(), 0);
-        let buffer = PartitionedBuffer::new(Arc::clone(&schema), vec![], FLUSH_THRESHOLD);
-        let (source, waits, mut stream) = gated_test_stream(
-            buffer,
-            &[],
-            matcher,
-            program.as_ref(),
-            task_context,
-            &metrics,
-            FLUSH_THRESHOLD,
-            SliceControl::default(),
-            None,
-        )?;
-
-        source
-            .unbounded_send(Ok(symbol_batch(
-                &schema,
-                [UInt32Array::from(head1_ids.clone())],
-                [BooleanArray::from(head1_flags.to_vec())],
-            )))
-            .unwrap();
-        let mut before_match = Vec::new();
-        drain_until_input_or_end(&mut stream, &waits, false, &mut before_match)?;
-        assert!(before_match.is_empty());
-
-        source
-            .unbounded_send(Ok(symbol_batch(
-                &schema,
-                [UInt32Array::from(vec![10, 11, 12, 13])],
-                [BooleanArray::from(vec![true; 4])],
-            )))
-            .unwrap();
-        let mut emitted = Vec::new();
-        drain_until_input_or_end(&mut stream, &waits, false, &mut emitted)?;
-        assert_match_one(&emitted);
-
-        source.close_channel();
-        let mut tail = Vec::new();
-        drain_until_input_or_end(&mut stream, &waits, true, &mut tail)?;
-        assert!(tail.is_empty());
-        drop((emitted, tail, stream));
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    // 2. Partitioned stream: splitting the 4-row continuation into [2, 2]
-    //    must emit before EOF identically to a single 4-row continuation batch.
-    for continuation in [std::slice::from_ref(&(10..14)), &[10..12, 12..14]] {
-        let schema = symbol_schema(&["partition", "id"], &["A"]);
-        let sort_keys = vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
-            "partition",
-            0,
-        )))];
-        let (program, matcher) = build_program(&schema, 1)?;
+    // Head 1 retains a 9-row candidate; a 4-row continuation (< min_match_rows)
+    // must still emit match [1..=10] immediately before EOF across unpartitioned,
+    // partitioned (single or split [2, 2]), and grouped (`open_start < origin`) streams.
+    for (partitioned, grouped, continuation) in [
+        (false, false, &[(10_u32, 14)][..]),
+        (true, false, &[(10, 14)][..]),
+        (true, false, &[(10, 12), (12, 14)][..]),
+        (true, true, &[(10, 14)][..]),
+    ] {
+        let (schema, sort_keys, id_col) = if partitioned {
+            (
+                symbol_schema(&["partition", "id"], &["A"]),
+                vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
+                    "partition",
+                    0,
+                )))],
+                1,
+            )
+        } else {
+            (symbol_schema(&["id"], &["A"]), vec![], 0)
+        };
+        let (program, matcher) = build_program(&schema, id_col)?;
         let (pool, task_context) = make_task_context();
         let metrics = PatternMetrics::new_stateful(&ExecutionPlanMetricsSet::new(), 0);
         let buffer = PartitionedBuffer::new(
@@ -217,42 +204,74 @@ fn open_candidate_emits_before_eof_when_min_match_rows_exceeds_flush_threshold()
             sort_keys.clone(),
             FLUSH_THRESHOLD,
         );
-        let (source, waits, mut stream) = gated_test_stream(
-            buffer,
-            &sort_keys,
-            matcher,
-            program.as_ref(),
-            task_context,
-            &metrics,
-            FLUSH_THRESHOLD,
-            SliceControl::default(),
-            None,
-        )?;
+        let (sender, waits, mut stream) = if grouped {
+            let memory = MemoryConsumer::new("grouped-streaming-regression")
+                .register(&task_context.runtime_env().memory_pool);
+            let slice = SliceControl::default();
+            let input_batch_size = task_context.session_config().batch_size();
+            let engine = AwareEngine::try_new(
+                buffer,
+                matcher,
+                program.as_ref(),
+                task_context,
+                0,
+                metrics.clone(),
+                FLUSH_THRESHOLD,
+                slice.clone(),
+                1,
+                None,
+                Arc::new(memory),
+            )?;
+            let (tx, rx) = unbounded();
+            let waits = Arc::new(AtomicUsize::new(0));
+            let grouped_input = MatchInput::Grouped(Box::pin(GatedGroupedStream {
+                schema: Arc::clone(&schema),
+                rx,
+                waits: Arc::clone(&waits),
+            }));
+            let stream: SendableRecordBatchStream = Box::pin(matcher_stream(
+                engine,
+                None,
+                slice,
+                Arc::clone(program.output_schema()),
+                metrics.clone(),
+                grouped_input,
+                input_batch_size,
+            ));
+            (GatedSender::Grouped(tx), waits, stream)
+        } else {
+            let (source, waits, stream) = gated_test_stream(
+                buffer,
+                &sort_keys,
+                matcher,
+                program.as_ref(),
+                task_context,
+                &metrics,
+                FLUSH_THRESHOLD,
+                SliceControl::default(),
+                None,
+            )?;
+            (GatedSender::Ordered(source), waits, stream)
+        };
 
-        source
-            .unbounded_send(Ok(symbol_batch(
-                &schema,
-                [
-                    UInt32Array::from(vec![1; head1_ids.len()]),
-                    UInt32Array::from(head1_ids.clone()),
-                ],
-                [BooleanArray::from(head1_flags.to_vec())],
-            )))
-            .unwrap();
+        let make_batch = |ids: Vec<u32>, flags: Vec<bool>| {
+            let mut cols = Vec::with_capacity(1 + usize::from(partitioned));
+            if partitioned {
+                cols.push(UInt32Array::from(vec![1; ids.len()]));
+            }
+            cols.push(UInt32Array::from(ids));
+            symbol_batch(&schema, cols, [BooleanArray::from(flags)])
+        };
+
+        sender.send(make_batch(head1_ids.clone(), head1_flags.to_vec()), false);
         let mut emitted = Vec::new();
         drain_until_input_or_end(&mut stream, &waits, false, &mut emitted)?;
         assert!(emitted.is_empty());
 
-        for (idx, range) in continuation.iter().enumerate() {
-            let ids: Vec<u32> = range.clone().collect();
+        for (idx, &(start, end)) in continuation.iter().enumerate() {
+            let ids: Vec<u32> = (start..end).collect();
             let len = ids.len();
-            source
-                .unbounded_send(Ok(symbol_batch(
-                    &schema,
-                    [UInt32Array::from(vec![1; len]), UInt32Array::from(ids)],
-                    [BooleanArray::from(vec![true; len])],
-                )))
-                .unwrap();
+            sender.send(make_batch(ids, vec![true; len]), false);
             drain_until_input_or_end(&mut stream, &waits, false, &mut emitted)?;
             if idx + 1 < continuation.len() {
                 assert!(emitted.is_empty());
@@ -260,119 +279,11 @@ fn open_candidate_emits_before_eof_when_min_match_rows_exceeds_flush_threshold()
         }
         assert_match_one(&emitted);
 
-        source.close_channel();
-        let mut tail = Vec::new();
-        drain_until_input_or_end(&mut stream, &waits, true, &mut tail)?;
-        assert!(tail.is_empty());
-        drop((emitted, tail, stream));
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    // 3. Grouped stream: an open continuation batch (`open_start < origin`)
-    //    sets `same_key = true` and must still emit as soon as flush_threshold
-    //    is reached.
-    {
-        let schema = symbol_schema(&["partition", "id"], &["A"]);
-        let sort_keys = vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
-            "partition",
-            0,
-        )))];
-        let (program, matcher) = build_program(&schema, 1)?;
-        let (pool, task_context) = make_task_context();
-        let metrics = PatternMetrics::new_stateful(&ExecutionPlanMetricsSet::new(), 0);
-        let buffer = PartitionedBuffer::new(
-            Arc::clone(&schema),
-            sort_keys.clone(),
-            FLUSH_THRESHOLD,
-        );
-        let memory = MemoryConsumer::new("grouped-streaming-regression")
-            .register(&task_context.runtime_env().memory_pool);
-        let slice = SliceControl::default();
-        let input_batch_size = task_context.session_config().batch_size();
-        let engine = AwareEngine::try_new(
-            buffer,
-            matcher,
-            program.as_ref(),
-            task_context,
-            0,
-            metrics.clone(),
-            FLUSH_THRESHOLD,
-            slice.clone(),
-            1,
-            None,
-            Arc::new(memory),
-        )?;
-        let (tx, rx) = unbounded();
-        let waits = Arc::new(AtomicUsize::new(0));
-        let grouped_input = MatchInput::Grouped(Box::pin(GatedGroupedStream {
-            schema: Arc::clone(&schema),
-            rx,
-            waits: Arc::clone(&waits),
-        }));
-        let mut stream: SendableRecordBatchStream = Box::pin(matcher_stream(
-            engine,
-            None,
-            slice,
-            Arc::clone(program.output_schema()),
-            metrics.clone(),
-            grouped_input,
-            input_batch_size,
-        ));
-
-        tx.unbounded_send(Ok(GroupedBatch {
-            batch: symbol_batch(
-                &schema,
-                [
-                    UInt32Array::from(vec![1; head1_ids.len()]),
-                    UInt32Array::from(head1_ids),
-                ],
-                [BooleanArray::from(head1_flags.to_vec())],
-            ),
-            partition_ranges: vec![PartitionRange {
-                start: 0,
-                end: 10,
-                is_complete: false,
-            }],
-        }))
-        .unwrap();
-        let mut emitted = Vec::new();
-        drain_until_input_or_end(&mut stream, &waits, false, &mut emitted)?;
-        assert!(emitted.is_empty());
-
-        tx.unbounded_send(Ok(GroupedBatch {
-            batch: symbol_batch(
-                &schema,
-                [
-                    UInt32Array::from(vec![1; 4]),
-                    UInt32Array::from(vec![10, 11, 12, 13]),
-                ],
-                [BooleanArray::from(vec![true; 4])],
-            ),
-            partition_ranges: vec![PartitionRange {
-                start: 0,
-                end: 4,
-                is_complete: false,
-            }],
-        }))
-        .unwrap();
-        drain_until_input_or_end(&mut stream, &waits, false, &mut emitted)?;
-        assert_match_one(&emitted);
-
-        // Close the grouped partition cleanly before EOF.
-        tx.unbounded_send(Ok(GroupedBatch {
-            batch: symbol_batch(
-                &schema,
-                [UInt32Array::from(vec![1]), UInt32Array::from(vec![14])],
-                [BooleanArray::from(vec![false])],
-            ),
-            partition_ranges: vec![PartitionRange {
-                start: 0,
-                end: 1,
-                is_complete: true,
-            }],
-        }))
-        .unwrap();
-        tx.close_channel();
+        if grouped {
+            // Close the grouped partition cleanly before EOF.
+            sender.send(make_batch(vec![14], vec![false]), true);
+        }
+        drop(sender);
         let mut tail = Vec::new();
         drain_until_input_or_end(&mut stream, &waits, true, &mut tail)?;
         assert!(tail.is_empty());

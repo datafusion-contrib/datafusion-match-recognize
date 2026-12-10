@@ -1212,7 +1212,6 @@ fn static_ambiguous_reachability_matches_general_across_all_batch_splits() {
 
 #[test]
 fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
-    use crate::config::YieldPolicy;
     use crate::core::MatchSummaryField;
     use crate::core::vm::{
         NavSlotInfo, NavigationKind, NavigationLayout, NavigationLocation,
@@ -1556,18 +1555,7 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
             for budget in [0, 1] {
                 let mut driver = make_driver();
                 driver.matcher.force_generic_scan_for_test(generic);
-                let mut done = false;
-                for _ in 0..10000 {
-                    if driver
-                        .step(YieldPolicy::from_test_budget(budget), None)
-                        .unwrap()
-                        == MrComputeStep::Complete
-                    {
-                        done = true;
-                        break;
-                    }
-                }
-                assert!(done);
+                finish_local_collection(&mut driver, budget, 10_000);
                 if generic {
                     assert!(driver.metrics.route_scan_generic.value() > 0);
                 } else if budget == 0 {
@@ -1577,34 +1565,10 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
                 driver.flush_output(batch.num_rows(), true, None).unwrap();
                 let actual = driver.concat_output();
                 assert_eq!(actual.num_rows(), 1);
-                assert_eq!(
-                    actual
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .unwrap()
-                        .value(0),
-                    10
-                );
+                assert_eq!(array_at::<Int64Array>(&actual, 0).value(0), 10);
                 assert!(actual.column(1).is_null(0));
-                assert_eq!(
-                    actual
-                        .column(2)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .unwrap()
-                        .value(0),
-                    6
-                );
-                assert_eq!(
-                    actual
-                        .column(3)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .unwrap()
-                        .value(0),
-                    100
-                );
+                assert_eq!(array_at::<Int64Array>(&actual, 2).value(0), 6);
+                assert_eq!(array_at::<Int64Array>(&actual, 3).value(0), 100);
                 assert_eq!(array_at::<Int64Array>(&actual, 4).value(0), 2);
                 if let Some(expected) = &expected {
                     assert_eq!(&actual, expected);
@@ -1804,8 +1768,16 @@ fn extent_only_cyclic_lane_matches_disable_compact_paths_and_forced_general() {
 
 #[test]
 fn remapped_static_probe_matches_general_on_permute_and_after_accept() {
-    use crate::config::YieldPolicy;
     use datafusion::arrow::array::UInt64Array;
+
+    #[derive(Clone, Copy, Debug)]
+    struct RouteSnapshot {
+        specialized: usize,
+        direct: usize,
+        continuous: usize,
+        generic: usize,
+        compact_matches: usize,
+    }
 
     let mut transcript = Vec::new();
     let mut run_scenario = |label: &str,
@@ -1814,6 +1786,8 @@ fn remapped_static_probe_matches_general_on_permute_and_after_accept() {
                             batch: RecordBatch,
                             packed_col: Option<usize>,
                             skip: ResolvedAfterMatchSkip,
+                            expected_remap: Option<usize>,
+                            expect_direct: bool,
                             configs: &[(bool, bool, usize)]| {
         let compiled = compile_test_pattern(pattern.clone(), syms);
         transcript.push(format!("{label} raw={}", compiled.nfa().state_count()));
@@ -1855,17 +1829,26 @@ fn remapped_static_probe_matches_general_on_permute_and_after_accept() {
                 matcher,
             )
             .unwrap();
-            let policy = YieldPolicy::from_test_budget(budget);
-            for _ in 0..10_000 {
-                if driver.step(policy, None).unwrap() == MrComputeStep::Complete {
-                    break;
-                }
-            }
+            driver.enable_matcher_metrics();
+            finish_local_collection(&mut driver, budget, 100_000);
+            let routes = RouteSnapshot {
+                specialized: driver.metrics.route_scan_specialized.value(),
+                direct: driver.metrics.route_scan_direct_linear.value(),
+                continuous: driver.metrics.route_scan_continuous.value(),
+                generic: driver.metrics.route_scan_generic.value(),
+                compact_matches: driver.metrics.output_compact_matches.value(),
+            };
             driver.flush_output(batch.num_rows(), true, None).unwrap();
-            (driver.concat_output(), probe, remap)
+            (driver.concat_output(), probe, remap, routes)
         };
 
-        let (baseline, _, _) = run(true, false, 0);
+        let (baseline, _, _, base_routes) = run(true, false, 0);
+        assert!(base_routes.generic > 0, "{label} baseline must run General");
+        assert_eq!(base_routes.specialized, 0, "{label} baseline route");
+        assert_eq!(base_routes.direct, 0, "{label} baseline route");
+        assert_eq!(base_routes.continuous, 0, "{label} baseline route");
+        assert_eq!(base_routes.compact_matches, 0, "{label} baseline output");
+
         let ids = u32_values(&baseline, "id");
         let mns = i64_values(&baseline, MatchMetadataColumn::MatchNumber.as_ref());
         let seqs =
@@ -1874,9 +1857,11 @@ fn remapped_static_probe_matches_general_on_permute_and_after_accept() {
             &baseline,
             MatchMetadataColumn::Classifier.as_ref(),
         );
+        let mut match_count = 0usize;
         let mut i = 0;
         while i < baseline.num_rows() {
             let mn = mns[i];
+            match_count += 1;
             let mut rows = Vec::new();
             let mut seq = 1;
             while i < baseline.num_rows() && mns[i] == mn {
@@ -1889,22 +1874,31 @@ fn remapped_static_probe_matches_general_on_permute_and_after_accept() {
         }
 
         for &(generic, disable_compact, budget) in configs {
-            let (actual, probe, remap) = run(generic, disable_compact, budget);
-            assert_eq!(
-                actual, baseline,
-                "{label} mismatch for generic={generic} disable_compact={disable_compact} budget={budget}"
+            let (actual, probe, remap, routes) = run(generic, disable_compact, budget);
+            let ctx = format!(
+                "{label} generic={generic} disable_compact={disable_compact} budget={budget} routes={routes:?}"
             );
-            let compact = if disable_compact { "off" } else { "on" };
-            let detail = if generic {
-                "forced_generic".to_string()
-            } else if disable_compact {
-                "direct_bypassed".to_string()
+            assert_eq!(actual, baseline, "{ctx}");
+            assert_eq!(routes.generic > 0, generic, "{ctx}");
+            assert_eq!(routes.specialized > 0, !generic, "{ctx}");
+            assert_eq!(
+                routes.compact_matches,
+                if !generic && !disable_compact {
+                    match_count
+                } else {
+                    0
+                },
+                "{ctx}"
+            );
+            if generic || disable_compact {
+                assert_eq!(routes.direct, 0, "{ctx}");
+                assert_eq!(routes.continuous, 0, "{ctx}");
             } else {
-                format!("probe={probe} remap={remap:?}")
-            };
-            transcript.push(format!(
-                "{label} generic={generic} compact={compact} budget={budget}: {detail} parity=ok"
-            ));
+                assert!(probe, "{ctx}");
+                assert_eq!(remap, expected_remap, "{ctx}");
+                assert_eq!(routes.direct > 0, expect_direct && budget > 0, "{ctx}");
+                assert_eq!(routes.continuous, 0, "{ctx}");
+            }
         }
     };
 
@@ -1932,15 +1926,13 @@ fn remapped_static_probe_matches_general_on_permute_and_after_accept() {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
     run_scenario(
         "permute",
-        Pattern::Permute(
-            ["S1", "S2", "S3", "S4"]
-                .map(|s| Symbol::Named(s.into()))
-                .into(),
-        ),
+        permute_pattern(&["S1", "S2", "S3", "S4"]),
         &["S1", "S2", "S3", "S4"],
         perm_batch,
         Some(packed_col),
         ResolvedAfterMatchSkip::ToNextRow,
+        Some(41),
+        false,
         &[
             (false, false, 0),
             (false, false, 1),
@@ -1969,6 +1961,8 @@ fn remapped_static_probe_matches_general_on_permute_and_after_accept() {
         aa_batch,
         None,
         ResolvedAfterMatchSkip::PastLastRow,
+        None,
+        true,
         &[(false, false, 0), (false, false, 1), (false, true, 0)],
     );
 
@@ -1983,14 +1977,7 @@ permute m4: (4, 5, S4) (4, 6, S1) (4, 7, S2) (4, 8, S3)
 permute m5: (5, 6, S2) (5, 7, S3) (5, 8, S4) (5, 9, S1)
 permute m6: (6, 7, S3) (6, 8, S4) (6, 9, S1) (6, 10, S2)
 permute m7: (7, 8, S4) (7, 9, S1) (7, 10, S2) (7, 11, S3)
-permute generic=false compact=on budget=0: probe=true remap=Some(41) parity=ok
-permute generic=false compact=on budget=1: probe=true remap=Some(41) parity=ok
-permute generic=false compact=off budget=0: direct_bypassed parity=ok
-permute generic=true compact=on budget=1: forced_generic parity=ok
 after_accept raw=13
-after_accept m1: (1, 10, A)
-after_accept generic=false compact=on budget=0: probe=true remap=None parity=ok
-after_accept generic=false compact=on budget=1: probe=true remap=None parity=ok
-after_accept generic=false compact=off budget=0: direct_bypassed parity=ok"
+after_accept m1: (1, 10, A)"
     );
 }

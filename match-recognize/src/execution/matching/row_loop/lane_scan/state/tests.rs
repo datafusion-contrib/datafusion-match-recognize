@@ -852,10 +852,15 @@ fn check_terminal_sibling<const TRACK_HISTORY: bool>() -> Result<()> {
             |edge, regs, nav| {
                 let symbol = edge.symbol_id.index();
                 seen.push(symbol);
-                assert_eq!(regs[0], 4 * i as u64);
+                assert_eq!(regs, &[4 * i as u64, i as u64]);
                 assert_eq!(nav[0], i as u64);
                 nav[0] += 1;
-                regs[0] += if symbol == 1 { 4 } else { 8 };
+                regs[0] += if symbol == 1 { 4 } else { 101 };
+                regs[1] = if symbol == 1 {
+                    i as u64 + 1
+                } else {
+                    200 + i as u64
+                };
                 Ok(Some(if symbol == 1 { accept_j } else { accept_l }))
             },
         )?;
@@ -879,7 +884,7 @@ fn check_terminal_sibling<const TRACK_HISTORY: bool>() -> Result<()> {
             AbsoluteRow::new(6)
         )
     );
-    assert_eq!(regs[0], 12);
+    assert_eq!(regs, &[105, 201]);
     if !TRACK_HISTORY {
         assert!(winner.runs.is_none());
         return Ok(());

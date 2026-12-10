@@ -36,41 +36,53 @@ fn retained_inputs_respect_pool_limits_and_release_on_drop() -> Result<()> {
         ),
     ])?;
     let input_bytes = get_record_batch_memory_size(&batch);
-    // Exercise denial of retained arrays and, separately, retained scalar payload.
+    let aggregate_min_bytes = batch.column(0).get_buffer_memory_size();
+    assert!(aggregate_min_bytes >= 512 * size_of::<i64>());
+    // Exercise denial of retained scalar payload and, separately, retained aggregate arrays.
     for with_aggregate in [false, true] {
-        let operations = if with_aggregate {
-            vec![DeferredAggregateOperation::new(LoweredAggregate {
-                aggregate: Arc::new(
-                    AggregateExprBuilder::new(
-                        datafusion::functions_aggregate::sum::sum_udaf(),
-                        vec![Arc::new(Column::new("i", 0))],
-                    )
-                    .schema(batch.schema())
-                    .alias("sum_i")
-                    .build()?,
-                ),
-                filter: None,
-                order_bys: vec![],
-            })]
-        } else {
-            vec![]
-        };
-        let mut fields = operations
-            .iter()
-            .map(|operation| operation.lowered.aggregate.field())
-            .collect::<Vec<_>>();
-        fields.push(Arc::new(Field::new("text", DataType::Utf8, false)));
+        let (operations, fields, extra_columns, predicate_row, min_reserved) =
+            if with_aggregate {
+                let operation = DeferredAggregateOperation::new(LoweredAggregate {
+                    aggregate: Arc::new(
+                        AggregateExprBuilder::new(
+                            datafusion::functions_aggregate::sum::sum_udaf(),
+                            vec![Arc::new(Column::new("i", 0))],
+                        )
+                        .schema(batch.schema())
+                        .alias("sum_i")
+                        .build()?,
+                    ),
+                    filter: None,
+                    order_bys: vec![],
+                });
+                let field = operation.lowered.aggregate.field();
+                (
+                    vec![operation],
+                    vec![field],
+                    vec![],
+                    None,
+                    aggregate_min_bytes,
+                )
+            } else {
+                (
+                    vec![],
+                    vec![Arc::new(Field::new("text", DataType::Utf8, false))],
+                    vec![1],
+                    Some(0),
+                    payload.len(),
+                )
+            };
         let program = BoundHistoryProgram::try_new(
             operations,
             DeferredPredicateProgram {
                 expressions: vec![None, None],
                 schema: Arc::new(Schema::new(fields)),
-                extra_columns: vec![1],
+                extra_columns,
             },
             DeferredSchemaColumnPlan::try_new(batch.schema())?,
             &[None, Some("A".into())],
         )?;
-        for available in [1024, 1 << 20] {
+        for available in [min_reserved - 1, 1 << 20] {
             let pool: Arc<dyn MemoryPool> =
                 Arc::new(GreedyMemoryPool::new(input_bytes + available));
             let memory = MemoryConsumer::new("retained preparation").register(&pool);
@@ -81,30 +93,37 @@ fn retained_inputs_respect_pool_limits_and_release_on_drop() -> Result<()> {
                 &memory,
                 PreparedHistoryBatch {
                     batch: batch.clone(),
-                    predicate_row: Some(0),
+                    predicate_row,
                     memory: input_memory,
                 },
                 &mut |_| Ok(()),
             );
-            if available == 1024 {
+            if available < min_reserved {
                 assert!(matches!(
                     prepared,
                     Err(DataFusionError::ResourcesExhausted(_))
                 ));
             } else {
                 let prepared = prepared?;
-                assert_eq!(
-                    prepared.extras.as_ref().unwrap().values,
-                    [ScalarValue::Utf8(Some(payload.clone()))]
-                );
-                assert!(pool.reserved() > 0);
+                assert!(pool.reserved() >= min_reserved);
                 if with_aggregate {
+                    assert!(prepared.extras.is_none());
+                    #[expect(clippy::used_underscore_binding)]
+                    let delta_reserved = prepared.delta._local_memory.size();
+                    assert_eq!(pool.reserved(), delta_reserved);
                     let DeferredOperationDelta::Values(arguments) =
                         &prepared.delta.operations[0]
                     else {
                         panic!("expected retained aggregate arguments");
                     };
                     assert_eq!(arguments[0].len(), 512);
+                } else {
+                    assert!(prepared.delta.operations.is_empty());
+                    let extras = prepared.extras.as_ref().unwrap();
+                    assert_eq!(extras.values, [ScalarValue::Utf8(Some(payload.clone()))]);
+                    #[expect(clippy::used_underscore_binding)]
+                    let extras_reserved = extras._memory.size();
+                    assert_eq!(pool.reserved(), extras_reserved);
                 }
                 drop(prepared);
             }

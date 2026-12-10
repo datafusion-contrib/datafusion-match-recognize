@@ -406,6 +406,36 @@ mod input_tests {
         }
     }
 
+    fn assert_prepare_aggregate_arg(
+        schema: &DFSchema,
+        call: Expr,
+        expected_projection: Option<&Expr>,
+        context: impl std::fmt::Display,
+    ) -> Option<NamedExpr> {
+        let original = managed_aggregate(0, call, "A");
+        let mut aggregates = [original.clone()];
+        let mut planner = ExprBindings::new(schema, []);
+        prepare_aggregate_args(&mut aggregates, &mut planner, schema);
+        let projections = planner.into_named_exprs();
+        assert_eq!(
+            projections.len(),
+            usize::from(expected_projection.is_some()),
+            "{context}"
+        );
+        let projection = expected_projection.map(|expected| {
+            assert_eq!(projections[0].expr, *expected, "{context}");
+            assert_eq!(
+                aggregates[0].func.params.args,
+                [col(&projections[0].name)],
+                "{context}"
+            );
+            aggregates[0].func.params.args = original.func.params.args.clone();
+            projections.into_iter().next().unwrap()
+        });
+        assert_eq!(aggregates[0].func, original.func, "{context}");
+        projection
+    }
+
     fn planned_symbol(name: &str, expr: Expr) -> NamedExpr {
         NamedExpr {
             name: name.into(),
@@ -1435,38 +1465,22 @@ mod input_tests {
                     if name != "sum" && op != Operator::Multiply {
                         continue;
                     }
-                    let Expr::AggregateFunction(func) = aggregate(expr.clone()) else {
-                        unreachable!()
-                    };
-                    let mut aggregates = [ManagedAggregate {
-                        id: 0,
-                        func,
-                        symbol: Some("A".into()),
-                    }];
-                    let mut planner = ExprBindings::new(&schema, []);
-                    prepare_aggregate_args(&mut aggregates, &mut planner, &schema);
-                    let projections = planner.into_named_exprs();
-                    assert_eq!(projections.len(), usize::from(safe), "{expr}");
-                    if safe {
-                        let expected = if name == "avg" && column == "qty" {
+                    let expected = safe.then(|| {
+                        if name == "avg" && column == "qty" {
                             Expr::Cast(Cast::new(
                                 Box::new(expr.clone()),
                                 DataType::Float64,
                             ))
                         } else {
                             expr.clone()
-                        };
-                        assert_eq!(projections[0].expr, expected);
-                        assert_eq!(
-                            aggregates[0].func.params.args,
-                            [col(&projections[0].name)]
-                        );
-                    } else {
-                        assert_eq!(
-                            aggregates[0].func.params.args.as_slice(),
-                            std::slice::from_ref(&expr)
-                        );
-                    }
+                        }
+                    });
+                    assert_prepare_aggregate_arg(
+                        &schema,
+                        aggregate(expr.clone()),
+                        expected.as_ref(),
+                        &expr,
+                    );
                 }
             }
         }
@@ -1550,39 +1564,19 @@ mod input_tests {
                 if widens && !safe && label != "throwing value" {
                     continue;
                 }
-                let Expr::AggregateFunction(func) = expr else {
-                    unreachable!()
-                };
-                let mut aggregates = [ManagedAggregate {
-                    id: 0,
-                    func,
-                    symbol: Some("A".into()),
-                }];
-                let mut planner = ExprBindings::new(&schema, []);
-                prepare_aggregate_args(&mut aggregates, &mut planner, &schema);
-                let projections = planner.into_named_exprs();
-                assert_eq!(
-                    projections.len(),
-                    usize::from(safe),
-                    "{label}: {arg}, widens={widens}"
-                );
-                if safe {
-                    let expected = if widens {
+                let expected = safe.then(|| {
+                    if widens {
                         arg.clone().cast_to(&DataType::Int64, &schema).unwrap()
                     } else {
                         arg.clone()
-                    };
-                    assert_eq!(projections[0].expr, expected);
-                    assert_eq!(
-                        aggregates[0].func.params.args,
-                        [col(&projections[0].name)]
-                    );
-                } else {
-                    assert_eq!(
-                        aggregates[0].func.params.args.as_slice(),
-                        std::slice::from_ref(&arg)
-                    );
-                }
+                    }
+                });
+                assert_prepare_aggregate_arg(
+                    &schema,
+                    expr,
+                    expected.as_ref(),
+                    format_args!("{label}: {arg}, widens={widens}"),
+                );
             }
         }
         let case = Expr::Case(Case::new(
@@ -1707,28 +1701,12 @@ mod input_tests {
                     NoArgs => func.params.args.clear(),
                     Plain => {}
                 }
-                let mut aggregates = [ManagedAggregate {
-                    id: 0,
-                    func: func.clone(),
-                    symbol: Some("A".into()),
-                }];
-                let mut planner = ExprBindings::new(&schema, []);
-                prepare_aggregate_args(&mut aggregates, &mut planner, &schema);
-                let projections = planner.into_named_exprs();
-                assert_eq!(
-                    projections.len(),
-                    usize::from(prepares),
-                    "{name}, shape={shape:?}"
+                assert_prepare_aggregate_arg(
+                    &schema,
+                    Expr::AggregateFunction(func),
+                    prepares.then_some(&expected_projection),
+                    format_args!("{name}, shape={shape:?}"),
                 );
-                if prepares {
-                    assert_eq!(
-                        aggregates[0].func.params.args,
-                        [col(&projections[0].name)]
-                    );
-                    assert_eq!(projections[0].expr, expected_projection);
-                    aggregates[0].func.params.args = func.params.args.clone();
-                }
-                assert_eq!(aggregates[0].func, func);
             }
         }
     }
@@ -2081,16 +2059,14 @@ mod input_tests {
             cases.push((avg(f.call(vec![col("i"), col("d")])), dec.clone()));
         }
         for (call, expected) in cases {
-            let mut aggs = [managed_aggregate(0, call, "A")];
-            let orig = aggs[0].func.params.args[0].clone();
-            let mut bindings = ExprBindings::new(&schema, []);
-            prepare_aggregate_args(&mut aggs, &mut bindings, &schema);
-            let projs = bindings.into_named_exprs();
-            assert_eq!(projs.len(), 1, "{orig}");
-            assert_eq!(projs[0].expr, orig);
-            assert_eq!(aggs[0].func.params.args, [col(&projs[0].name)]);
+            let Expr::AggregateFunction(func) = &call else {
+                unreachable!()
+            };
+            let orig = func.params.args[0].clone();
+            let proj =
+                assert_prepare_aggregate_arg(&schema, call, Some(&orig), &orig).unwrap();
             assert_eq!(
-                probe_coerced_field(&projs[0].expr, &schema)?.1.data_type(),
+                probe_coerced_field(&proj.expr, &schema)?.1.data_type(),
                 &expected
             );
         }

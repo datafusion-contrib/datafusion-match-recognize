@@ -87,6 +87,27 @@ fn run(expr: &Expr) -> VmIrEvalOutcome {
     );
     VmIrEvalOutcome::new(result, stats)
 }
+fn eval_batch(
+    predicate: &BoundPredicate,
+    batch: &RecordBatch,
+    row: usize,
+) -> Result<VmTriBool, VmError> {
+    let inputs = Inputs {
+        row: DirectRow {
+            current: None,
+            candidate_start: None,
+            sequence: 1,
+            match_number: 1,
+        },
+        registers: &[],
+        nav: NavigationReadView::Empty,
+        candidate: None,
+        batch: Some((batch, row)),
+        aggregates: &[],
+        symbols: &[],
+    };
+    predicate.evaluate(|s| inputs.load(s), &mut VmIrEvalStats::default())
+}
 #[test]
 fn comparisons_match_pinned_datafusion_including_nan_payloads_and_signed_zero() {
     let floats = [
@@ -556,22 +577,7 @@ fn decimal_arithmetic_matches_physical_expr_beyond_declared_precision() {
         .unwrap()
         .evaluate(&batch);
         let predicate = bound(&expr.clone().eq(col("expected")), &schema);
-        let inputs = Inputs {
-            row: DirectRow {
-                current: None,
-                candidate_start: None,
-                sequence: 1,
-                match_number: 1,
-            },
-            registers: &[],
-            nav: NavigationReadView::Empty,
-            candidate: None,
-            batch: Some((&batch, 0)),
-            aggregates: &[],
-            symbols: &[],
-        };
-        let direct =
-            predicate.evaluate(|s| inputs.load(s), &mut VmIrEvalStats::default());
+        let direct = eval_batch(&predicate, &batch, 0);
         if expected.is_some() {
             let actual = physical.unwrap().into_array(1).unwrap();
             assert_eq!(
@@ -657,23 +663,7 @@ fn strings_are_borrowed_across_all_arrow_layouts_and_nulls() {
                     .unwrap();
             let predicate = bound(&col("s").eq(lit(b.clone())), &schema);
             for row in 0..2 {
-                let inputs = Inputs {
-                    row: DirectRow {
-                        current: None,
-                        candidate_start: None,
-                        sequence: 1,
-                        match_number: 1,
-                    },
-                    registers: &[],
-                    nav: NavigationReadView::Empty,
-                    candidate: None,
-                    batch: Some((&batch, row)),
-                    aggregates: &[],
-                    symbols: &[],
-                };
-                let result = predicate
-                    .evaluate(|s| inputs.load(s), &mut VmIrEvalStats::default())
-                    .unwrap();
+                let result = eval_batch(&predicate, &batch, row).unwrap();
                 assert_eq!(
                     result,
                     if row == 0 {
@@ -997,26 +987,7 @@ fn column_binding_accepts_nullability_changes_and_checks_nulls_at_runtime() {
         .into_iter()
         .enumerate()
         {
-            let inputs = Inputs {
-                row: DirectRow {
-                    current: None,
-                    candidate_start: None,
-                    sequence: 1,
-                    match_number: 1,
-                },
-                registers: &[],
-                nav: NavigationReadView::Empty,
-                candidate: None,
-                batch: Some((&batch, row)),
-                aggregates: &[],
-                symbols: &[],
-            };
-            assert_eq!(
-                predicate
-                    .evaluate(|s| inputs.load(s), &mut VmIrEvalStats::default())
-                    .unwrap(),
-                expected
-            );
+            assert_eq!(eval_batch(&predicate, &batch, row).unwrap(), expected);
         }
         let wrong_type =
             Schema::new(vec![Field::new("x", DataType::Float64, actual_nullable)]);
@@ -1333,28 +1304,10 @@ fn temporal_interval_arithmetic_matches_arrow_across_dates_and_naive_timestamps(
 
 #[test]
 fn float32_comparisons_and_widening_integer_arithmetic_work_directly() {
-    // Float32 comparisons (including -0.0 == +0.0, NaN total order, and NULLs).
+    // Finite Float32 comparison (NaN payloads, signed zero, and NULLs are covered below).
     assert_eq!(
         run(&lit(1.5_f32).lt(lit(2.5_f32))).result.unwrap(),
         VmTriBool::True
-    );
-    assert_eq!(
-        run(&lit(-0.0_f32).eq(lit(0.0_f32))).result.unwrap(),
-        VmTriBool::True
-    );
-    assert_eq!(
-        run(&lit(f32::NAN).eq(lit(f32::NAN))).result.unwrap(),
-        VmTriBool::True
-    );
-    assert_eq!(
-        run(&lit(f32::INFINITY).lt(lit(f32::NAN))).result.unwrap(),
-        VmTriBool::True
-    );
-    assert_eq!(
-        run(&lit(ScalarValue::Float32(None)).lt(lit(1.0_f32)))
-            .result
-            .unwrap(),
-        VmTriBool::Unknown
     );
     // Float32 arithmetic still falls back to preserve single-precision rounding.
     assert!(
@@ -1513,20 +1466,6 @@ fn float32_nan_payloads_and_signed_zero_match_pinned_datafusion() {
         ],
     )
     .unwrap();
-    let inputs = Inputs {
-        row: DirectRow {
-            current: None,
-            candidate_start: None,
-            sequence: 1,
-            match_number: 1,
-        },
-        registers: &[],
-        nav: NavigationReadView::Empty,
-        candidate: None,
-        batch: Some((&batch, 0)),
-        aggregates: &[],
-        symbols: &[],
-    };
     for (expr, expected) in [
         (col("a").eq(col("b")), VmTriBool::False),
         (col("a").lt(col("b")), VmTriBool::True),
@@ -1536,10 +1475,11 @@ fn float32_nan_payloads_and_signed_zero_match_pinned_datafusion() {
         ),
     ] {
         let predicate = bound(&expr, &schema);
-        let actual = predicate
-            .evaluate(|s| inputs.load(s), &mut VmIrEvalStats::default())
-            .unwrap();
-        assert_eq!(actual, expected, "{expr}");
+        assert_eq!(
+            eval_batch(&predicate, &batch, 0).unwrap(),
+            expected,
+            "{expr}"
+        );
     }
 
     // Explicit Float32 -> Float64 cast widens cleanly while unsupported casts reject.

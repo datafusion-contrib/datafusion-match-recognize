@@ -214,37 +214,54 @@ fn int64_literal_offset_comparison_replays_overflow() {
         assert!(expr.int64_compare.is_some());
         let mut nav = StaticNavigation::default();
         nav.add(StaticRule::Expr(expr), bit).unwrap();
-        let mut safe = [16; 2];
-        nav.classify(&history, input, (0, &batch), 0, &mut safe, &no_scratch)
-            .unwrap();
-        assert_eq!(safe, [16 | bit, 16]);
-        safe.fill(16);
-        nav.classify_current(&batch, 0, &mut safe).unwrap();
-        assert_eq!(safe, [16 | bit, 16]);
-
-        let mut masks = [16; 5];
-        if checked {
-            assert!(
-                nav.classify(&history, input, (0, &batch), 0, &mut masks, &memory)
-                    .is_err()
-            );
-            assert_eq!(masks, [16; 5]);
+        let check =
+            |start: usize,
+             expected: &[u64],
+             expect_err: bool,
+             applied: usize,
+             resv: &datafusion::execution::memory_pool::MemoryReservation| {
+                for current in [false, true] {
+                    let mut masks = vec![16; expected.len()];
+                    int64_compare::take_applied_rows();
+                    let result = if current {
+                        nav.classify_current(&batch, start, &mut masks)
+                    } else {
+                        nav.classify(
+                            &history,
+                            input,
+                            (0, &batch),
+                            start,
+                            &mut masks,
+                            resv,
+                        )
+                    };
+                    if expect_err {
+                        let err = result.unwrap_err();
+                        assert!(
+                            !matches!(
+                                err,
+                                datafusion::common::DataFusionError::ResourcesExhausted(
+                                    _
+                                )
+                            ),
+                            "{err}"
+                        );
+                    } else {
+                        result.unwrap();
+                    }
+                    assert_eq!(int64_compare::take_applied_rows(), applied);
+                    assert_eq!(masks.as_slice(), expected);
+                }
+            };
+        check(0, &[16 | bit, 16], false, 2, &no_scratch);
+        let full_expected = if checked {
+            [16; 5]
         } else {
-            nav.classify(&history, input, (0, &batch), 0, &mut masks, &memory)
-                .unwrap();
-            assert_eq!(masks, [16 | bit, 16, 16 | bit, 16, 16]);
-        }
-        masks.fill(16);
-        let result = nav.classify_current(&batch, 0, &mut masks);
-        assert_eq!(result.is_err(), checked);
-        assert_eq!(
-            masks,
-            if checked {
-                [16; 5]
-            } else {
-                [16 | bit, 16, 16 | bit, 16, 16]
-            }
-        );
+            [16 | bit, 16, 16 | bit, 16, 16]
+        };
+        check(0, &full_expected, checked, 0, &memory);
+        // Isolate NULL-LHS overflow row 3 (`None > i64::MAX + 5`) from non-null row 2.
+        check(3, &[16; 2], checked, 0, &memory);
         assert_eq!(pool.reserved(), 0);
     }
 }

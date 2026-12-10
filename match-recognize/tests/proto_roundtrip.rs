@@ -522,7 +522,7 @@ async fn assert_sql_round_trip(
     sql: &str,
     expected_plan_substrings: &[&str],
     sort_rows: bool,
-) -> Result<()> {
+) -> Result<usize> {
     let plan = ctx.sql(sql).await?.create_physical_plan().await?;
     let plan_display = displayable(plan.as_ref()).indent(true).to_string();
     for needle in expected_plan_substrings {
@@ -533,6 +533,7 @@ async fn assert_sql_round_trip(
     }
 
     let expected_batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let expected_rows: usize = expected_batches.iter().map(RecordBatch::num_rows).sum();
     let expected = normalize_batches(&expected_batches, sort_rows)?;
     assert_plan_invariants(
         &plan,
@@ -577,7 +578,7 @@ async fn assert_sql_round_trip(
             "{name} output mismatch:\n{sql}\n\n{plan_display}"
         );
     }
-    Ok(())
+    Ok(expected_rows)
 }
 
 #[tokio::test]
@@ -775,7 +776,7 @@ async fn core_operators_and_sql_modes_round_trip() -> Result<()> {
             &[" WindowAggExec:"],
             false,
         ),
-        // Narrowed payload + RestoreFilter + offset columns + ClassifiedPartitionFilter<false>/<true>
+        // Offset columns + ClassifiedPartitionFilter<false>/<true> + narrowed payload with RestoreFilter
         (
             "narrowed_payload_offset_cols",
             "WITH src AS (SELECT k, ts, val, tag, 'prod' AS c_env FROM events)
@@ -796,21 +797,42 @@ async fn core_operators_and_sql_modes_round_trip() -> Result<()> {
                  PARTITION BY k ORDER BY ts
                  MEASURES MATCH_NUMBER() AS mn, LAST(val) AS last_val
                  ONE ROW PER MATCH PATTERN (A B)
-                 DEFINE A AS val < 15 AND c_tag = 'static_const', B AS val > 45
+                 DEFINE A AS val < 15 AND c_tag = 'static_const', B AS val >= 25
              ) ORDER BY k, mn",
             mr_prune,
             false,
         ),
         (
             "classified_filter_alternation",
-            "WITH src AS (SELECT k, ts, val, 'static_const' AS c_tag FROM events)
-             SELECT k, mn, last_val FROM src MATCH_RECOGNIZE (
+            "SELECT k, mn, last_val FROM events MATCH_RECOGNIZE (
                  PARTITION BY k ORDER BY ts
                  MEASURES MATCH_NUMBER() AS mn, LAST(val) AS last_val
                  ONE ROW PER MATCH PATTERN ((A | B) C)
-                 DEFINE A AS val < 15 AND c_tag = 'static_const', B AS val = 25, C AS val > 40
+                 DEFINE A AS val < 15, B AS val = 26, C AS val > 40
              ) ORDER BY k, mn",
-            mr_prune,
+            &[
+                "MatchRecognizePatternExec",
+                "HashGroupedOrderExec",
+                "prune=[packed_comparisons=",
+                "any_of=",
+            ],
+            false,
+        ),
+        (
+            "restore_filter_projected_classified",
+            "WITH src AS (SELECT k, ts, true AS flag, val FROM events)
+             SELECT k, mn, last_flag, last_val FROM src MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, LAST(flag) AS last_flag, LAST(val) AS last_val
+                 ONE ROW PER MATCH PATTERN (A B)
+                 DEFINE A AS val < 15, B AS val >= 25
+             ) ORDER BY k, mn",
+            &[
+                "MatchRecognizePatternExec",
+                "HashGroupedOrderExec",
+                "prune=[projected(packed_comparisons=",
+                "payload_columns=",
+            ],
             false,
         ),
         // MatchRecognizeBufferExec
@@ -868,11 +890,16 @@ async fn core_operators_and_sql_modes_round_trip() -> Result<()> {
     ];
 
     for (label, sql, needles, sort_rows) in cases {
-        assert_sql_round_trip(&ctx, &worker_ctx, sql, needles, *sort_rows)
+        let rows = assert_sql_round_trip(&ctx, &worker_ctx, sql, needles, *sort_rows)
             .await
             .map_err(|e| {
                 datafusion::common::DataFusionError::Execution(format!("{label}: {e}"))
             })?;
+        if *label == "never_one_row" {
+            assert_eq!(rows, 0, "{label}: expected empty matches");
+        } else {
+            assert!(rows > 0, "{label}: expected non-empty matches");
+        }
     }
     Ok(())
 }
@@ -884,9 +911,9 @@ async fn coalesce_not_in_and_like_direct_predicate_round_trip() -> Result<()> {
     let worker_ctx = build_worker_task_ctx(mr, 4)?;
     register_tables(&ctx, 40)?;
 
-    // 1. PR #16: COALESCE / NOT IN / boolean COALESCE navigation absorption into
-    //    PackedNavigation (StaticFormula + multi-symbol CSE nullable SymbolResult)
-    //    without leaving WindowAggExec upstream.
+    // 1. PR #16: COALESCE / NOT IN / boolean / arithmetic COALESCE navigation absorption
+    //    into PackedNavigation (StaticFormula, multi-symbol CSE nullable SymbolResult, and
+    //    StaticRule::Expr(OffsetExpression)) without leaving WindowAggExec upstream.
     for (label, sql) in [
         (
             "coalesce_not_in_navigation",
@@ -910,6 +937,15 @@ async fn coalesce_not_in_and_like_direct_predicate_round_trip() -> Result<()> {
                     B AS COALESCE(NEXT(tag, 1) = 'down_warn', true)
             ) ORDER BY k, mn",
         ),
+        (
+            "coalesce_arithmetic_offset_expr",
+            "SELECT k, mn, first_ts FROM events MATCH_RECOGNIZE (
+                PARTITION BY k ORDER BY ts
+                MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts
+                ONE ROW PER MATCH PATTERN (A)
+                DEFINE A AS COALESCE(NEXT(val, 1), 0) * 2 > val
+            ) ORDER BY k, mn",
+        ),
     ] {
         let nav_plan = ctx.sql(sql).await?.create_physical_plan().await?;
         let nav_display = displayable(nav_plan.as_ref()).indent(true).to_string();
@@ -918,16 +954,7 @@ async fn coalesce_not_in_and_like_direct_predicate_round_trip() -> Result<()> {
                 && !nav_display.contains("WindowAggExec"),
             "{label} must absorb into PackedNavigation:\n{nav_display}"
         );
-        assert!(
-            collect(nav_plan, ctx.task_ctx())
-                .await?
-                .iter()
-                .map(RecordBatch::num_rows)
-                .sum::<usize>()
-                > 0,
-            "{label} expected non-empty matches"
-        );
-        assert_sql_round_trip(
+        let rows = assert_sql_round_trip(
             &ctx,
             &worker_ctx,
             sql,
@@ -935,47 +962,10 @@ async fn coalesce_not_in_and_like_direct_predicate_round_trip() -> Result<()> {
             false,
         )
         .await?;
+        assert!(rows > 0, "{label} expected non-empty matches");
     }
 
-    // 2. PR #16: Primitive COALESCE inside arithmetic navigation expression lowers
-    //    through expression_rule into StaticRule::Expr(OffsetExpression).
-    let coalesce_expr_sql = "
-        SELECT k, mn, first_ts FROM events MATCH_RECOGNIZE (
-            PARTITION BY k ORDER BY ts
-            MEASURES MATCH_NUMBER() AS mn, FIRST(ts) AS first_ts
-            ONE ROW PER MATCH PATTERN (A)
-            DEFINE A AS COALESCE(NEXT(val, 1), 0) * 2 > val
-        ) ORDER BY k, mn";
-    let expr_plan = ctx
-        .sql(coalesce_expr_sql)
-        .await?
-        .create_physical_plan()
-        .await?;
-    let expr_display = displayable(expr_plan.as_ref()).indent(true).to_string();
-    assert!(
-        expr_display.contains("static_input=PackedNavigation")
-            && !expr_display.contains("WindowAggExec"),
-        "COALESCE arithmetic expression must absorb into PackedNavigation:\n{expr_display}"
-    );
-    assert!(
-        collect(expr_plan, ctx.task_ctx())
-            .await?
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum::<usize>()
-            > 0,
-        "expected non-empty matches for COALESCE arithmetic query"
-    );
-    assert_sql_round_trip(
-        &ctx,
-        &worker_ctx,
-        coalesce_expr_sql,
-        &["MatchRecognizePatternExec", "static_input=PackedNavigation"],
-        false,
-    )
-    .await?;
-
-    // 3. PR #16: Leading AND guard 3VL parity across proto round-trip:
+    // 2. PR #16: Leading AND guard 3VL parity across proto round-trip:
     //    non-null COALESCE fallback yields FALSE on NULL (short-circuits 1/0),
     //    whereas NULL fallback yields UNKNOWN (must still evaluate 1/0).
     let guard_schema = Arc::new(Schema::new(vec![
@@ -1064,7 +1054,7 @@ async fn coalesce_not_in_and_like_direct_predicate_round_trip() -> Result<()> {
         );
     }
 
-    // 4. PR #17: Match-aware LIKE / NOT LIKE / ILIKE / NOT ILIKE compiled to
+    // 3. PR #17: Match-aware LIKE / NOT LIKE / ILIKE / NOT ILIKE compiled to
     //    DirectPredicatePlan (VmBinaryOp::Like and VmBinaryOp::ILike).
     let like_schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, false),
@@ -1211,17 +1201,19 @@ async fn halo_and_config_variants_round_trip() -> Result<()> {
     let deferred_ctx = build_sql_ctx(deferred_mr.clone(), 4)?;
     let deferred_worker = build_worker_task_ctx(deferred_mr, 4)?;
     register_tables(&deferred_ctx, 16)?;
-    assert_sql_round_trip(
+    let rows = assert_sql_round_trip(
         &deferred_ctx,
         &deferred_worker,
         "SELECT k, mn, s_val FROM events MATCH_RECOGNIZE (
              PARTITION BY k ORDER BY ts MEASURES MATCH_NUMBER() AS mn, SUM(val) AS s_val
              ONE ROW PER MATCH PATTERN (A B+) DEFINE B AS val > PREV(val) AND SUM(val) < 180
          ) ORDER BY k, mn",
-        &["MatchRecognizePatternExec"],
+        &["MatchRecognizePatternExec", "B: Deferred"],
         false,
     )
-    .await
+    .await?;
+    assert!(rows > 0, "forced-deferred query expected non-empty matches");
+    Ok(())
 }
 
 #[tokio::test]
@@ -1328,7 +1320,7 @@ async fn decoder_registration_and_worker_limits() -> Result<()> {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("state limit") || err.contains("NFA") || err.contains("limit"),
+        err.contains("NFA states") && err.contains("> 8"),
         "expected worker NFA limit error, got: {err}"
     );
     Ok(())
@@ -2026,7 +2018,8 @@ async fn replay_free_policy_and_float_partition_round_trip() -> Result<()> {
         .map(|b| {
             let r = b * 8192..(b + 1) * 8192;
             let f: ArrayRef = Arc::new(Float64Array::from_iter_values(
-                r.clone().map(|i| if i == 0 { -0.0 } else { 0.0 }),
+                r.clone()
+                    .map(|i| if i == 0 || i == 24575 { -0.0 } else { 0.0 }),
             ));
             let t: ArrayRef =
                 Arc::new(Int64Array::from_iter_values(r.clone().map(|i| i as i64)));
@@ -2414,5 +2407,6 @@ async fn sixty_four_symbol_demanded_s64_round_trip() -> Result<()> {
         &["MatchRecognizePatternExec"],
         false,
     )
-    .await
+    .await?;
+    Ok(())
 }

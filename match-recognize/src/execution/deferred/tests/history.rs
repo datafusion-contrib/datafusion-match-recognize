@@ -13,13 +13,63 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::core::{MAX_VALID_MATCH_SEQUENCE_NUMBER, MatchMetadataColumn};
+use super::{HistoryPreparation, MetadataEncoder};
+use crate::core::{
+    AbsoluteRow, MAX_VALID_MATCH_SEQUENCE_NUMBER, MatchMetadataColumn, SymbolId,
+    classifier_bits_col_name,
+};
+use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::deferred::{
     DeferredMetadataColumnOwner, DeferredSchemaColumnPlan, HistorySource,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use crate::execution::matching::path::{PathNode, PathStep, Sym};
+use crate::execution::storage::collection::BatchCollection;
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, DictionaryArray, Int8Array, Int32Array,
+    Int64Array, RunArray, StringArray, StringViewArray, StructArray, make_array,
+};
+use datafusion::arrow::compute::{cast, take};
+use datafusion::arrow::datatypes::{
+    DataType, Field, Fields, Int8Type, Int32Type, Schema,
+};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::common::DataFusionError;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+
+fn gather_history_batch(
+    batches: Vec<RecordBatch>,
+    indices: Vec<usize>,
+    limit: usize,
+    check: impl FnOnce(&RecordBatch) -> datafusion::common::Result<()>,
+) -> datafusion::common::Result<()> {
+    let schema = batches[0].schema();
+    let width = schema.fields().len();
+    let collection = BatchCollection::try_new(batches, Arc::clone(&schema))?;
+    let plan =
+        DeferredSchemaColumnPlan::bind(schema, (0..width).map(HistorySource::Input))?;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
+    let memory = MemoryConsumer::new("history-gather").register(&pool);
+    memory.try_grow(indices.capacity() * size_of::<usize>())?;
+    let mut preparing =
+        HistoryPreparation::try_new(&plan, indices, Vec::new(), 0, memory)?;
+    assert!(
+        preparing
+            .advance(&plan, &collection, &mut |_| Ok(()))?
+            .is_none()
+    );
+    let prepared = preparing
+        .advance(&plan, &collection, &mut |_| Ok(()))?
+        .expect("history gather is complete");
+    check(&prepared.batch)?;
+    drop(preparing);
+    assert_eq!(pool.reserved(), prepared.memory.size());
+    drop(prepared);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
 
 #[test]
 fn history_schema_rejects_missing_mistyped_and_duplicate_metadata() {
@@ -75,18 +125,6 @@ fn history_schema_rejects_missing_mistyped_and_duplicate_metadata() {
 #[test]
 fn mixed_history_columns_move_in_order_through_cancel_and_resume()
 -> datafusion::common::Result<()> {
-    use super::{HistoryPreparation, MetadataEncoder};
-    use crate::core::AbsoluteRow;
-    use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
-    use crate::execution::matching::path::{PathNode, PathStep, Sym};
-    use crate::execution::storage::collection::BatchCollection;
-    use datafusion::arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::common::DataFusionError;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
-
     let values: ArrayRef = Arc::new(Int32Array::from(vec![None, Some(77)]));
     let source_schema =
         Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, true)]));
@@ -183,16 +221,6 @@ fn mixed_history_columns_move_in_order_through_cancel_and_resume()
 #[test]
 fn candidate_history_rejects_path_nodes_outside_retained_partition()
 -> datafusion::common::Result<()> {
-    use super::{HistoryPreparation, MetadataEncoder};
-    use crate::core::AbsoluteRow;
-    use crate::execution::matching::path::{PathNode, PathStep, Sym};
-    use crate::execution::storage::collection::BatchCollection;
-    use datafusion::arrow::array::Int32Array;
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
-
     let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, false)]));
     let collection = BatchCollection::try_new(
         vec![RecordBatch::try_new(
@@ -249,19 +277,6 @@ fn candidate_history_rejects_path_nodes_outside_retained_partition()
 #[test]
 fn same_batch_dictionary_history_fits_one_dictionary_copy()
 -> datafusion::common::Result<()> {
-    use super::HistoryPreparation;
-    use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
-    use crate::execution::storage::collection::BatchCollection;
-    use datafusion::arrow::array::{
-        ArrayRef, AsArray, DictionaryArray, Int32Array, StringArray, StructArray,
-    };
-    use datafusion::arrow::compute::take;
-    use datafusion::arrow::datatypes::Int32Type;
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
-
     let rows = COARSE_WORK_BATCH_SIZE;
     let values = Arc::new(StringArray::from(vec![
         "a".repeat(32 * 1024),
@@ -345,65 +360,24 @@ fn same_batch_dictionary_history_fits_one_dictionary_copy()
 
 #[test]
 fn history_does_not_admit_unselected_string_payload() -> datafusion::common::Result<()> {
-    use super::HistoryPreparation;
-    use crate::execution::storage::collection::BatchCollection;
-    use datafusion::arrow::array::{AsArray, StringArray};
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
-
     let jumbo = "x".repeat(1 << 20);
     let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Utf8, false)]));
     let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
+        schema,
         vec![Arc::new(StringArray::from(vec![
             jumbo.as_str(),
             "selected",
         ]))],
     )?;
-    let collection = BatchCollection::try_new(vec![batch], Arc::clone(&schema))?;
-    let plan =
-        DeferredSchemaColumnPlan::bind(schema, [HistorySource::Input(0)].into_iter())?;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
-    let memory = MemoryConsumer::new("small-selected-history").register(&pool);
-    let indices = vec![1];
-    memory.try_grow(indices.capacity() * size_of::<usize>())?;
-    let mut preparing =
-        HistoryPreparation::try_new(&plan, indices, Vec::new(), 0, memory)?;
-    assert!(
-        preparing
-            .advance(&plan, &collection, &mut |_| Ok(()))?
-            .is_none()
-    );
-    let prepared = preparing
-        .advance(&plan, &collection, &mut |_| Ok(()))?
-        .unwrap();
-    assert_eq!(
-        prepared.batch.column(0).as_string::<i32>().value(0),
-        "selected"
-    );
-    drop(preparing);
-    drop(prepared);
-    assert_eq!(pool.reserved(), 0);
-    Ok(())
+    gather_history_batch(vec![batch], vec![1], 4096, |batch| {
+        assert_eq!(batch.column(0).as_string::<i32>().value(0), "selected");
+        Ok(())
+    })
 }
 
 #[test]
 fn history_gather_preserves_custom_and_nested_run_end_encoded_fields()
 -> datafusion::common::Result<()> {
-    use super::HistoryPreparation;
-    use crate::execution::storage::collection::BatchCollection;
-    use datafusion::arrow::array::{
-        Array, ArrayRef, Int32Array, RunArray, StructArray, make_array,
-    };
-    use datafusion::arrow::datatypes::Fields;
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
-    use std::collections::HashMap;
-
     let mut ends_meta = HashMap::new();
     ends_meta.insert("ends_tag".to_string(), "custom_ends".to_string());
     let mut vals_meta = HashMap::new();
@@ -448,68 +422,27 @@ fn history_gather_preserves_custom_and_nested_run_end_encoded_fields()
     )?);
     let batch0 = RecordBatch::try_new(Arc::clone(&schema), vec![b0_top, b0_nested])?;
     let batch1 = RecordBatch::try_new(Arc::clone(&schema), vec![b1_top, b1_nested])?;
-    let collection = BatchCollection::try_new(vec![batch0, batch1], Arc::clone(&schema))?;
-    let plan = DeferredSchemaColumnPlan::bind(
-        Arc::clone(&schema),
-        [HistorySource::Input(0), HistorySource::Input(1)].into_iter(),
-    )?;
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-    let memory = MemoryConsumer::new("ree-history").register(&pool);
-    let indices = vec![0, 2, 4];
-    memory.try_grow(indices.capacity() * size_of::<usize>())?;
-    let mut preparing =
-        HistoryPreparation::try_new(&plan, indices, Vec::new(), 0, memory)?;
-    assert!(
-        preparing
-            .advance(&plan, &collection, &mut |_| Ok(()))?
-            .is_none()
-    );
-    let prepared = preparing
-        .advance(&plan, &collection, &mut |_| Ok(()))?
-        .unwrap();
-    assert_eq!(prepared.batch.schema(), schema);
-    assert_eq!(prepared.batch.column(0).data_type(), &ree_type);
-    assert_eq!(
-        prepared.batch.column(1).data_type(),
-        schema.field(1).data_type()
-    );
-    let top_vals =
-        datafusion::arrow::compute::cast(prepared.batch.column(0), &DataType::Int32)?;
-    assert_eq!(
-        top_vals.as_ref(),
-        &Int32Array::from(vec![10, 20, 30]) as &dyn Array
-    );
-    let nested_struct = prepared
-        .batch
-        .column(1)
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap();
-    let inner_vals =
-        datafusion::arrow::compute::cast(nested_struct.column(0), &DataType::Int32)?;
-    assert_eq!(
-        inner_vals.as_ref(),
-        &Int32Array::from(vec![100, 200, 300]) as &dyn Array
-    );
-    drop(preparing);
-    drop(prepared);
-    assert_eq!(pool.reserved(), 0);
-    Ok(())
+    gather_history_batch(vec![batch0, batch1], vec![0, 2, 4], 1 << 20, |batch| {
+        assert_eq!(batch.schema(), schema);
+        assert_eq!(batch.column(0).data_type(), &ree_type);
+        assert_eq!(batch.column(1).data_type(), schema.field(1).data_type());
+        let top_vals = cast(batch.column(0), &DataType::Int32)?;
+        assert_eq!(
+            top_vals.as_ref(),
+            &Int32Array::from(vec![10, 20, 30]) as &dyn Array
+        );
+        let nested_struct = batch.column(1).as_struct();
+        let inner_vals = cast(nested_struct.column(0), &DataType::Int32)?;
+        assert_eq!(
+            inner_vals.as_ref(),
+            &Int32Array::from(vec![100, 200, 300]) as &dyn Array
+        );
+        Ok(())
+    })
 }
 
 #[test]
 fn history_gathers_selected_narrow_view_dictionaries() -> datafusion::common::Result<()> {
-    use super::HistoryPreparation;
-    use crate::execution::storage::collection::BatchCollection;
-    use datafusion::arrow::array::{
-        ArrayRef, AsArray, DictionaryArray, Int8Array, StringViewArray, StructArray,
-    };
-    use datafusion::arrow::datatypes::Int8Type;
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
-
     for nested in [false, true] {
         let sources: Vec<ArrayRef> = (0..2)
             .map(|source| {
@@ -543,45 +476,26 @@ fn history_gathers_selected_narrow_view_dictionaries() -> datafusion::common::Re
             .iter()
             .map(|a| RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(a)]))
             .collect::<Result<Vec<_>, _>>()?;
-        let collection = BatchCollection::try_new(batches, Arc::clone(&schema))?;
-        let plan = DeferredSchemaColumnPlan::bind(
-            Arc::clone(&schema),
-            [HistorySource::Input(0)].into_iter(),
-        )?;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let memory = MemoryConsumer::new("narrow dictionary history").register(&pool);
-        let indices = vec![1, 0];
-        memory.try_grow(indices.capacity() * size_of::<usize>())?;
-        let mut preparing =
-            HistoryPreparation::try_new(&plan, indices, Vec::new(), 0, memory)?;
-        assert!(
-            preparing
-                .advance(&plan, &collection, &mut |_| Ok(()))?
-                .is_none()
-        );
-        let prepared = preparing
-            .advance(&plan, &collection, &mut |_| Ok(()))?
-            .unwrap();
-        assert_eq!(prepared.batch.schema(), schema);
-        let array = prepared.batch.column(0);
-        let dict = if nested {
-            array.as_struct().column(0)
-        } else {
-            array
-        }
-        .as_dictionary::<Int8Type>();
-        assert_eq!(dict.values().len(), 2);
-        assert_eq!(
-            dict.values().as_string_view().value(dict.key(0).unwrap()),
-            "value-239"
-        );
-        assert_eq!(
-            dict.values().as_string_view().value(dict.key(1).unwrap()),
-            "value-119"
-        );
-        drop(preparing);
-        drop(prepared);
-        assert_eq!(pool.reserved(), 0);
+        gather_history_batch(batches, vec![1, 0], 1 << 20, |batch| {
+            assert_eq!(batch.schema(), schema);
+            let array = batch.column(0);
+            let dict = if nested {
+                array.as_struct().column(0)
+            } else {
+                array
+            }
+            .as_dictionary::<Int8Type>();
+            assert_eq!(dict.values().len(), 2);
+            assert_eq!(
+                dict.values().as_string_view().value(dict.key(0).unwrap()),
+                "value-239"
+            );
+            assert_eq!(
+                dict.values().as_string_view().value(dict.key(1).unwrap()),
+                "value-119"
+            );
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -589,20 +503,6 @@ fn history_gathers_selected_narrow_view_dictionaries() -> datafusion::common::Re
 #[test]
 fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
 -> datafusion::common::Result<()> {
-    use super::{HistoryPreparation, MetadataEncoder};
-    use crate::core::{AbsoluteRow, SymbolId, classifier_bits_col_name};
-    use crate::execution::matching::path::{PathNode, PathStep, Sym};
-    use crate::execution::storage::collection::BatchCollection;
-    use DeferredMetadataColumnOwner as Owner;
-    use HistorySource::{Encoded, Input};
-    use datafusion::arrow::array::{
-        ArrayRef, BooleanArray, Int32Array, Int64Array, StringArray,
-    };
-    use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool,
-    };
-
     let vf = Arc::new(Field::new("v", DataType::Int32, false));
     let ss = Arc::new(Schema::new(vec![Arc::clone(&vf)]));
     let v: ArrayRef = Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50, 60]));
@@ -613,9 +513,13 @@ fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
     fields.extend(meta.map(MatchMetadataColumn::arrow_field));
     let cf = Field::new(classifier_bits_col_name("A"), DataType::Boolean, true);
     fields.push(Arc::new(cf));
-    let mut sources = vec![Input(0)];
-    sources.extend(meta.map(|c| Encoded(Owner::Metadata(c))));
-    sources.push(Encoded(Owner::Classifier(sym_a)));
+    let mut sources = vec![HistorySource::Input(0)];
+    sources.extend(
+        meta.map(|c| HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(c))),
+    );
+    sources.push(HistorySource::Encoded(
+        DeferredMetadataColumnOwner::Classifier(sym_a),
+    ));
     let schema = Arc::new(Schema::new(fields));
     let plan = DeferredSchemaColumnPlan::try_new_history(Arc::clone(&schema), sources)?;
     let encoder = MetadataEncoder::try_new(&plan, &[None, Some("A".into())])?;

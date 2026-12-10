@@ -64,16 +64,7 @@ ORDER BY company, row_count, total_price
     // The explicit one-row contract can request a representative source column as well
     // as stable summary slots. Recreate this boundary just as an older producer
     // did, and verify that a current importer can still execute its projection.
-    let source = match_recognize_node(&ordinary)
-        .unwrap()
-        .bound_source()
-        .unwrap();
-    let legacy = plan_match_recognize_native_one_row_node_from_source_with_capabilities(
-        &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
-        source.input().clone(),
-        source.canonical_spec().as_spec().clone(),
-        source.capabilities(),
-    )?;
+    let legacy = native_one_row_node(&ordinary)?;
     let legacy = LogicalPlanBuilder::from(legacy)
         .project(vec![
             col("price").alias("representative_price"),

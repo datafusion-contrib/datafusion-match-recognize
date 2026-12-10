@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use crate::config::MatchRecognizeConfig;
 use crate::core::{
-    AfterMatchSkip, MatchRecognizeOutputSpec, NavigationOffset, NormalizedPattern,
-    RowsPerMatch, SymbolEvalMode, SymbolId,
+    MatchRecognizeOutputSpec, NavigationOffset, NormalizedPattern, RowsPerMatch,
+    SymbolEvalMode, SymbolId,
 };
 use crate::execution::matching::bindings::{
     ResolvedAfterMatchSkip, ResolvedBoolColumn, SymbolColumn,
@@ -104,44 +104,6 @@ pub(crate) fn test_executable_input(
         output,
         after_match_skip,
         deferred_evaluator_factory: None,
-    }
-}
-
-/// Test-only prepared pattern with its execution-owned source and skip policy.
-pub(crate) struct TestCompiledAutomaton {
-    normalized_pattern: NormalizedPattern,
-    automaton: Arc<CompiledAutomaton>,
-    after_match_skip: ResolvedAfterMatchSkip,
-}
-
-impl TestCompiledAutomaton {
-    pub(crate) fn try_new(
-        normalized_pattern: NormalizedPattern,
-        automaton: Arc<CompiledAutomaton>,
-        after_match_skip: AfterMatchSkip,
-        target: Option<SymbolId>,
-    ) -> Result<Self> {
-        let after_match_skip =
-            ResolvedAfterMatchSkip::try_new(&after_match_skip, target)?;
-        Ok(Self {
-            normalized_pattern,
-            automaton,
-            after_match_skip,
-        })
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        NormalizedPattern,
-        Arc<CompiledAutomaton>,
-        ResolvedAfterMatchSkip,
-    ) {
-        (
-            self.normalized_pattern,
-            self.automaton,
-            self.after_match_skip,
-        )
     }
 }
 

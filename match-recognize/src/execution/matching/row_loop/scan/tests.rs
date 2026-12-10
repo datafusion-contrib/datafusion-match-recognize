@@ -557,21 +557,9 @@ fn final_edge_move_commits_active_cursor_before_normal_governor_yield() {
         .transition()
         .is_some_and(|frame| frame.loops().active_idx == 0)
     {
-        if let Some(buffers) = &yielded.thread_store.buffers
-            && let Some(pending) = buffers.pending_transition.as_ref()
-        {
-            assert!(buffers.active[pending.active_idx].is_consumed());
-            assert!(
-                yielded
-                    .scan_state
-                    .resume
-                    .transition()
-                    .unwrap()
-                    .loops()
-                    .active_identity()
-                    .is_some()
-            );
-        }
+        let buffers = yielded.thread_store.buffers.as_ref().unwrap();
+        assert!(buffers.pending_transition.is_none());
+        assert!(!buffers.active[0].is_consumed());
         let mut session = test_session(&matcher, &provider, &input, &mut yielded);
         session.yield_policy = YieldPolicy::from_test_budget(1);
         assert_eq!(
@@ -584,6 +572,9 @@ fn final_edge_move_commits_active_cursor_before_normal_governor_yield() {
     let loops = yielded.scan_state.resume.transition().unwrap().loops();
     assert_eq!(loops.active_idx, 1);
     assert!(loops.is_clean_unbound_active_cursor());
+    let buffers = yielded.thread_store.buffers.as_ref().unwrap();
+    assert!(buffers.pending_transition.is_none());
+    assert!(buffers.active[0].is_consumed());
     // A terminal winner owns its path receipt, so its navigation is released.
     assert_eq!(yielded.thread_store.navigation_frame_count(), 0);
 

@@ -294,6 +294,7 @@ async fn packed_match_aware_predicates_classify_after_grouping() -> Result<()> {
 #[tokio::test]
 async fn packed_nullable_guard_preserves_reached_candidate_errors() -> Result<()> {
     use datafusion::arrow::array::{Decimal128Array, Float64Array, Int32Array};
+    use datafusion::arrow::datatypes::DataType;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::physical_plan::displayable;
 
@@ -351,7 +352,25 @@ async fn packed_nullable_guard_preserves_reached_candidate_errors() -> Result<()
         &ConfigOptions::default(),
     )?;
     let narrow_group = group(&narrow_plan).expect("HashGroupedOrderExec");
-    assert_eq!(narrow_group.schema().fields().len(), 5);
+    let narrow_schema = narrow_group.schema();
+    assert_eq!(narrow_schema.fields().len(), 5, "{narrow_schema:?}");
+    assert!(
+        narrow_schema.column_with_name("level").is_none()
+            && narrow_schema.column_with_name("temperature").is_none(),
+        "narrow Boolean projection should drop predicate-only operands: {narrow_schema:?}"
+    );
+    let projected_predicates: Vec<_> = narrow_schema
+        .fields()
+        .iter()
+        .filter(|f| f.name().starts_with("__mr_"))
+        .collect();
+    assert_eq!(projected_predicates.len(), 2, "{narrow_schema:?}");
+    assert!(
+        projected_predicates
+            .iter()
+            .all(|f| f.data_type() == &DataType::Boolean),
+        "{narrow_schema:?}"
+    );
     assert!(narrow_group.partition_filter().is_none());
     let narrow_err = collect(narrow_plan, ctx.task_ctx()).await.unwrap_err();
     assert!(
@@ -544,16 +563,15 @@ async fn upstream_window_feeding_matcher_rewrites_sort_while_downstream_does_not
     Ok(())
 }
 
-async fn roundtrip_window() -> Result<(datafusion::prelude::SessionContext, Plan)> {
-    use crate::execution::physical::running_window::StreamingMatchWindowExec;
-
-    fn window(plan: &Plan) -> Option<&Plan> {
-        if plan.is::<StreamingMatchWindowExec>() {
-            Some(plan)
-        } else {
-            plan.children().into_iter().find_map(window)
-        }
+fn find_streaming_window(plan: &Plan) -> Option<&Plan> {
+    if plan.is::<crate::execution::physical::running_window::StreamingMatchWindowExec>() {
+        Some(plan)
+    } else {
+        plan.children().into_iter().find_map(find_streaming_window)
     }
+}
+
+async fn roundtrip_window() -> Result<(datafusion::prelude::SessionContext, Plan)> {
     let ctx = context()?;
     ctx.sql("SET datafusion.execution.target_partitions = 1")
         .await?
@@ -569,7 +587,8 @@ async fn roundtrip_window() -> Result<(datafusion::prelude::SessionContext, Plan
         .await?
         .create_physical_plan()
         .await?;
-    let window = Arc::clone(window(&plan).expect("streaming running measure"));
+    let window =
+        Arc::clone(find_streaming_window(&plan).expect("streaming running measure"));
     assert_eq!(window.output_partitioning().partition_count(), 1);
     Ok((ctx, window))
 }
@@ -753,6 +772,7 @@ async fn roundtrip_collapse_preserves_copartitioned_siblings() -> Result<()> {
 async fn roundtrip_collapse_keeps_reversed_sort_below_projection_and_offset() -> Result<()>
 {
     use super::collapse_roundrobin_window_roundtrip;
+    use datafusion::arrow::array::Int32Array;
     use datafusion::physical_expr::{PhysicalExpr, expressions::Column};
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -771,65 +791,42 @@ async fn roundtrip_collapse_keeps_reversed_sort_below_projection_and_offset() ->
     let offset: Plan = Arc::new(CoalescePartitionsExec::new(Arc::new(
         GlobalLimitExec::new(reversed, 1, Some(2)),
     )));
+    let mut outputs = Vec::new();
     for root in [projected, offset] {
         assert!(root.output_ordering().is_none());
         assert!(super::input_requirements_hold(&root));
         check_plan_tree_sanity(&root, &ConfigOptions::default().optimizer)?;
         let result = collapse_roundrobin_window_roundtrip(root.clone())?;
         assert!(Arc::ptr_eq(&root, &result));
-        let expected = collect(reset_plan_states(root)?, ctx.task_ctx()).await?;
-        let actual = collect(reset_plan_states(result.clone())?, ctx.task_ctx()).await?;
-        assert_eq!(
-            concat_batches(&result.schema(), &actual)?,
-            concat_batches(&result.schema(), &expected)?
-        );
+        let batches = collect(reset_plan_states(result.clone())?, ctx.task_ctx()).await?;
+        outputs.push(concat_batches(&result.schema(), &batches)?);
     }
+    // `p DESC` orders partition 2 (`seq = 1..=4`) ahead of partition 1 (`seq = 1, 2, 4`).
+    assert_eq!(
+        outputs[0].column(0).as_ref(),
+        &Int32Array::from(vec![1, 2, 3, 4, 1, 2, 4])
+    );
+    let offset_schema = outputs[1].schema();
+    assert_eq!(
+        outputs[1].column(offset_schema.index_of("p")?).as_ref(),
+        &Int32Array::from(vec![2, 2])
+    );
+    assert_eq!(
+        outputs[1].column(offset_schema.index_of("seq")?).as_ref(),
+        &Int32Array::from(vec![2, 3])
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn streaming_window_over_order_preserving_repartition_keeps_ordering_requirement()
 -> Result<()> {
-    use crate::execution::physical::running_window::StreamingMatchWindowExec;
     use datafusion::arrow::array::{ArrayRef, Int32Array};
     use datafusion::arrow::record_batch::RecordBatch;
-    use datafusion::arrow::util::display::array_value_to_string;
-    use datafusion::execution::TaskContext;
     use datafusion::physical_expr::Distribution;
     use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
-
-    fn find_streaming_window(plan: &Plan) -> Option<&Plan> {
-        if plan.is::<StreamingMatchWindowExec>() {
-            Some(plan)
-        } else {
-            plan.children().into_iter().find_map(find_streaming_window)
-        }
-    }
-
-    async fn collect_sorted_rows(
-        plan: Plan,
-        task_ctx: Arc<TaskContext>,
-    ) -> Result<Vec<Vec<String>>> {
-        let batches = collect(reset_plan_states(plan)?, task_ctx).await?;
-        let mut rows = Vec::new();
-        for batch in &batches {
-            for row in 0..batch.num_rows() {
-                rows.push(
-                    batch
-                        .columns()
-                        .iter()
-                        .map(|col| {
-                            array_value_to_string(col.as_ref(), row).map_err(Into::into)
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                );
-            }
-        }
-        rows.sort();
-        Ok(rows)
-    }
 
     let ctx = context()?;
     ctx.sql("SET datafusion.execution.target_partitions = 1")
@@ -886,10 +883,11 @@ async fn streaming_window_over_order_preserving_repartition_keeps_ordering_requi
     );
     assert!(rewritten.children()[0].required_input_ordering()[0].is_some());
     check_plan_tree_sanity(&rewritten, &cfg.optimizer)?;
-    let expected = collect_sorted_rows(root, ctx.task_ctx()).await?;
+    let expected =
+        sorted_rows(&collect(reset_plan_states(root)?, ctx.task_ctx()).await?)?;
     assert_eq!(expected.len(), 3);
     assert_eq!(
-        collect_sorted_rows(rewritten, ctx.task_ctx()).await?,
+        sorted_rows(&collect(reset_plan_states(rewritten)?, ctx.task_ctx()).await?)?,
         expected
     );
 
@@ -906,7 +904,9 @@ async fn streaming_window_over_order_preserving_repartition_keeps_ordering_requi
     assert!(rewritten_direct.children()[0].required_input_ordering()[0].is_none());
     check_plan_tree_sanity(&rewritten_direct, &cfg.optimizer)?;
     assert_eq!(
-        collect_sorted_rows(rewritten_direct, ctx.task_ctx()).await?,
+        sorted_rows(
+            &collect(reset_plan_states(rewritten_direct)?, ctx.task_ctx()).await?
+        )?,
         expected
     );
     Ok(())
@@ -1009,10 +1009,9 @@ async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_o
 -> Result<()> {
     use super::collapse_roundrobin_window_roundtrip;
     use datafusion::arrow::array::{ArrayRef, Int64Array};
-    use datafusion::arrow::compute::concat_batches;
     use datafusion::arrow::record_batch::RecordBatch;
     use datafusion::physical_expr::expressions::Column;
-    use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
+    use datafusion::physical_expr::{PhysicalExpr, PhysicalSortExpr};
     use datafusion::physical_plan::Partitioning;
     use datafusion::physical_plan::aggregates::{
         AggregateExec, AggregateMode, PhysicalGroupBy,
@@ -1021,7 +1020,6 @@ async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_o
     use datafusion::physical_plan::limit::GlobalLimitExec;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_plan::repartition::RepartitionExec;
-    use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::prelude::SessionConfig;
 
     let ctx = crate::new_match_recognize_context(
@@ -1034,11 +1032,12 @@ async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_o
         RecordBatch::try_from_iter([
             (
                 "ts",
-                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8])) as ArrayRef,
             ),
             (
                 "v",
-                Arc::new(Int64Array::from(vec![10, 20, 30, 40, 50, 60])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![10, 10, 20, 30, 40, 40, 50, 60]))
+                    as ArrayRef,
             ),
         ])?,
     )?;
@@ -1055,13 +1054,8 @@ async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_o
         .await?
         .create_physical_plan()
         .await?;
-    fn find_single_agg(plan: &Plan) -> Option<&AggregateExec> {
-        if let Some(agg) = plan.downcast_ref::<AggregateExec>() {
-            return Some(agg);
-        }
-        plan.children().into_iter().find_map(find_single_agg)
-    }
-    let orig_agg = find_single_agg(&base_plan).expect("aggregate over matcher");
+    let orig_agg =
+        find_exec::<AggregateExec>(&base_plan).expect("aggregate over matcher");
     assert_eq!(orig_agg.mode(), &AggregateMode::Single);
     let matcher_input = Arc::clone(orig_agg.input());
     assert_eq!(matcher_input.output_partitioning().partition_count(), 1);
@@ -1113,6 +1107,7 @@ async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_o
 
     // Place a key-dropping ProjectionExec and an OFFSET/LIMIT above `final_agg`
     // so the root exposes no output_ordering while still observing group order.
+    let final_mn_idx = final_agg.schema().index_of("__mr_match_number")?;
     let total_idx = final_agg.schema().fields().len() - 1;
     let total_name = final_agg.schema().field(total_idx).name().clone();
     let projected: Plan = Arc::new(ProjectionExec::try_new(
@@ -1125,6 +1120,7 @@ async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_o
     let offset: Plan = Arc::new(CoalescePartitionsExec::new(Arc::new(
         GlobalLimitExec::new(final_agg, 1, Some(1)),
     )));
+    let mut outputs = Vec::new();
     for root in [projected, offset] {
         assert!(root.output_ordering().is_none());
         assert!(super::input_requirements_hold(&root));
@@ -1134,14 +1130,24 @@ async fn aggregate_roundtrip_collapse_keeps_reversed_sort_below_projection_and_o
             Arc::ptr_eq(&root, &result),
             "reversed SortExec below Final AggregateExec must not be dropped"
         );
-        let expected = collect(reset_plan_states(root)?, ctx.task_ctx()).await?;
-        let actual =
+        let batches =
             collect(reset_plan_states(Arc::clone(&result))?, ctx.task_ctx()).await?;
-        assert_eq!(
-            concat_batches(&result.schema(), &actual)?,
-            concat_batches(&result.schema(), &expected)?
-        );
+        outputs.push(concat_batches(&result.schema(), &batches)?);
     }
+    // `mn DESC` orders matches 4..=1 (`COUNT(DISTINCT v)` = `[2, 1, 2, 1]`),
+    // distinct from `mn ASC` (`[1, 2, 1, 2]`), and OFFSET 1 LIMIT 1 yields match 3.
+    assert_eq!(
+        outputs[0].column(0).as_ref(),
+        &Int64Array::from(vec![2, 1, 2, 1])
+    );
+    assert_eq!(
+        outputs[1].column(final_mn_idx).as_ref(),
+        &Int64Array::from(vec![3])
+    );
+    assert_eq!(
+        outputs[1].column(total_idx).as_ref(),
+        &Int64Array::from(vec![1])
+    );
     Ok(())
 }
 

@@ -1963,7 +1963,7 @@ fn count_large_literal_never_expands_payload() -> Result<()> {
     let batch = lookahead_batch(Arc::new(Int64Array::from(vec![0; ROWS])), 0)?
         .project(&[0, 1])?;
     for literal in [
-        ScalarValue::Utf8(Some("x".repeat(64 * 1024))),
+        ScalarValue::Utf8(Some("x".repeat(1024 * 1024))),
         ScalarValue::Utf8(None),
     ] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(3 * 1024 * 1024));
@@ -2513,6 +2513,8 @@ fn streaming_min_max_supports_temporal_string_float32_and_boolean_across_batches
 
 #[tokio::test]
 async fn streaming_match_window_reports_baseline_metrics_and_cardinality() -> Result<()> {
+    use datafusion::physical_plan::metrics::MetricValue;
+
     let schema = Arc::new(Schema::new(vec![
         Field::new("mn", DataType::Int64, true),
         Field::new("seq", DataType::Int64, false),
@@ -2541,10 +2543,18 @@ async fn streaming_match_window_reports_baseline_metrics_and_cardinality() -> Re
             .metrics()
             .expect("StreamingMatchWindowExec must expose baseline metrics");
         assert_eq!(metrics.output_rows(), Some(3));
+        // Inspect the raw `ElapsedCompute` timer rather than `MetricsSet::elapsed_compute()`,
+        // which sums via `Time::add_duration(.max(1))` and masks an untouched 0-ns timer.
+        let raw_elapsed: Vec<usize> = metrics
+            .iter()
+            .filter_map(|metric| match metric.value() {
+                MetricValue::ElapsedCompute(time) => Some(time.value()),
+                _ => None,
+            })
+            .collect();
         assert!(
-            metrics.elapsed_compute().is_some_and(|ns| ns > 0),
-            "expected positive elapsed_compute, got {:?}",
-            metrics.elapsed_compute()
+            !raw_elapsed.is_empty() && raw_elapsed.iter().all(|&ns| ns > 0),
+            "expected positive raw elapsed_compute timer, got {raw_elapsed:?}"
         );
     }
     Ok(())
@@ -2664,6 +2674,7 @@ async fn unbounded_filtered_window_keeps_streaming_parity() -> Result<()> {
     use datafusion::logical_expr::col;
     use datafusion::physical_plan::sorts::sort::SortExec;
     use datafusion::physical_plan::streaming::PartitionStream;
+    use datafusion::physical_plan::windows::BoundedWindowAggExec;
     use datafusion::prelude::SessionConfig;
 
     #[derive(Debug)]
@@ -2692,6 +2703,32 @@ async fn unbounded_filtered_window_keeps_streaming_parity() -> Result<()> {
             .with_default_features()
             .with_config(SessionConfig::new().with_target_partitions(1)),
     )?;
+
+    async fn collect_sorted_triples(
+        task_ctx: Arc<TaskContext>,
+        plan: Arc<dyn ExecutionPlan>,
+    ) -> Result<Vec<(i64, i64, Option<i64>)>> {
+        let batches = datafusion::physical_plan::collect(plan, task_ctx).await?;
+        let mut rows = Vec::new();
+        for batch in batches {
+            let col_i64 = |i| {
+                batch
+                    .column(i)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+            };
+            for ((a, b), s) in col_i64(0)
+                .iter()
+                .zip(col_i64(1).iter())
+                .zip(col_i64(2).iter())
+            {
+                rows.push((a.unwrap(), b.unwrap(), s));
+            }
+        }
+        rows.sort_unstable();
+        Ok(rows)
+    }
 
     // 1. Plain non-MATCH_RECOGNIZE unbounded stream with a column named
     //    `__mr_match_number` must not be wrapped by `MatchWindow`.
@@ -2734,27 +2771,35 @@ async fn unbounded_filtered_window_keeps_streaming_parity() -> Result<()> {
         .await?
         .create_physical_plan()
         .await?;
+    let plain_display = datafusion::physical_plan::displayable(plain_plan.as_ref())
+        .indent(true)
+        .to_string();
     assert!(
         !plain_plan.exists(|n| Ok(n.is::<SortExec>()))?,
-        "plain unbounded stream regressed to SortExec:\n{}",
-        datafusion::physical_plan::displayable(plain_plan.as_ref()).indent(true)
+        "plain unbounded stream regressed to SortExec:\n{plain_display}"
     );
-    let plain_rows: usize = ctx
-        .sql(
-            "SELECT __mr_match_number, ts,
-                    SUM(val) FILTER (WHERE val > 10) OVER (
-                        PARTITION BY __mr_match_number ORDER BY ts
-                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                    ) AS s
-             FROM plain_stream LIMIT 4",
-        )
-        .await?
-        .collect()
-        .await?
-        .iter()
-        .map(RecordBatch::num_rows)
-        .sum();
-    assert_eq!(plain_rows, 4);
+    assert!(
+        !plain_plan.exists(|n| Ok(n.is::<StreamingMatchWindowExec>()))?,
+        "plain unbounded stream must not be wrapped by StreamingMatchWindowExec:\n{plain_display}"
+    );
+    #[cfg(feature = "proto")]
+    assert!(
+        !plain_plan.exists(|n| Ok(n.is::<FilteredWindowAggExec>()))?,
+        "plain unbounded stream must not be wrapped by FilteredWindowAggExec:\n{plain_display}"
+    );
+    assert!(
+        plain_plan.exists(|n| Ok(n.is::<BoundedWindowAggExec>()))?,
+        "plain unbounded stream should use native BoundedWindowAggExec:\n{plain_display}"
+    );
+    assert_eq!(
+        collect_sorted_triples(ctx.task_ctx(), plain_plan).await?,
+        vec![
+            (1, 1, None),
+            (1, 2, Some(20)),
+            (2, 3, Some(30)),
+            (2, 4, Some(70)),
+        ]
+    );
 
     // 2. Unbounded MATCH_RECOGNIZE stream with an outer filtered fallback window
     //    referencing `__mr_match_number` (wrapped in `FilteredWindowAggExec`
@@ -2796,25 +2841,37 @@ async fn unbounded_filtered_window_keeps_streaming_parity() -> Result<()> {
                       )
                   ) LIMIT 4";
     let mr_plan = ctx.sql(mr_sql).await?.create_physical_plan().await?;
+    let mr_display = datafusion::physical_plan::displayable(mr_plan.as_ref())
+        .indent(true)
+        .to_string();
     assert!(
         !mr_plan.exists(|n| Ok(n.is::<SortExec>()))?,
-        "unbounded MATCH_RECOGNIZE filtered window regressed to SortExec:\n{}",
-        datafusion::physical_plan::displayable(mr_plan.as_ref()).indent(true)
+        "unbounded MATCH_RECOGNIZE filtered window regressed to SortExec:\n{mr_display}"
+    );
+    assert!(
+        !mr_plan.exists(|n| Ok(n.is::<StreamingMatchWindowExec>()))?,
+        "fallback outer filtered window should not bind to StreamingMatchWindowExec:\n{mr_display}"
     );
     #[cfg(feature = "proto")]
     assert!(
-        mr_plan.exists(|n| Ok(n.is::<FilteredWindowAggExec>()))?,
-        "expected FilteredWindowAggExec in proto plan:\n{}",
-        datafusion::physical_plan::displayable(mr_plan.as_ref()).indent(true)
+        mr_plan.exists(|n| Ok(n
+            .downcast_ref::<FilteredWindowAggExec>()
+            .is_some_and(|f| f.inner().is::<BoundedWindowAggExec>())))?,
+        "expected FilteredWindowAggExec(BoundedWindowAggExec) in proto plan:\n{mr_display}"
     );
-    let mr_rows: usize = ctx
-        .sql(mr_sql)
-        .await?
-        .collect()
-        .await?
-        .iter()
-        .map(RecordBatch::num_rows)
-        .sum();
-    assert_eq!(mr_rows, 4);
+    #[cfg(not(feature = "proto"))]
+    assert!(
+        mr_plan.exists(|n| Ok(n.is::<BoundedWindowAggExec>()))?,
+        "expected BoundedWindowAggExec in non-proto plan:\n{mr_display}"
+    );
+    assert_eq!(
+        collect_sorted_triples(ctx.task_ctx(), mr_plan).await?,
+        vec![
+            (1, 1, None),
+            (2, 1, Some(30)),
+            (3, 2, None),
+            (4, 2, Some(40)),
+        ]
+    );
     Ok(())
 }

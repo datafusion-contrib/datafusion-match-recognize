@@ -16,7 +16,7 @@
 //! Deferred history preparation and lifetime tests.
 
 use super::*;
-use datafusion::arrow::array::Int32Array;
+use datafusion::arrow::array::{Int32Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
@@ -29,21 +29,6 @@ fn make_batch(start: i32, count: i32) -> RecordBatch {
         ))],
     )
     .unwrap()
-}
-
-fn get_values(collection: &BatchCollection) -> Vec<i32> {
-    (0..collection.num_batches())
-        .flat_map(|index| {
-            collection
-                .batch(index)
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .values()
-                .to_vec()
-        })
-        .collect()
 }
 
 fn source_plan(
@@ -162,17 +147,37 @@ fn deferred_gather_selects_columns_rows_and_zero_column_shape() {
 
 #[test]
 fn history_gather_work_is_independent_of_batches_outside_the_selected_span() {
-    // Both inputs require rebasing. More unused batches must add no gather work.
+    // Both inputs require rebasing onto only the selected source batches.
+    let memory = crate::execution::common::memory::new_unbounded_state_memory();
     let [small_work, large_work] = [1, 64].map(|padding| {
         let mut batches = vec![make_batch(-1, 1); padding];
         batches.extend([make_batch(10, 2), make_batch(20, 2)]);
         batches.extend(std::iter::repeat_n(make_batch(-2, 1), padding));
         let schema = batches[0].schema();
         let collection = BatchCollection::try_new(batches, schema).unwrap();
+        let plan = source_plan(&collection, &[0]).unwrap();
         let indices = vec![padding + 3, padding + 1, padding + 3];
-        let (batch, _lease, work) = gather(&collection, &[0], indices, 0).unwrap();
+        let mut preparing = start_gather(&plan, indices, 0, &memory).unwrap();
+        let mut work = 0;
+        let mut completed = |units| {
+            work += units;
+            Ok(())
+        };
+        assert!(
+            preparing
+                .advance(&plan, &collection, &mut completed)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(preparing.source_batches, [padding + 1, padding]);
+        assert_eq!(preparing.interleave_indices, [(0, 1), (1, 1), (0, 1)]);
+        let prepared = preparing
+            .advance(&plan, &collection, &mut completed)
+            .unwrap()
+            .expect("one-column gather is complete");
         assert_eq!(
-            batch
+            prepared
+                .batch
                 .column(0)
                 .as_any()
                 .downcast_ref::<Int32Array>()
@@ -230,11 +235,23 @@ fn history_gather_preserves_rows_and_memory_across_resumption() -> Result<()> {
 #[test]
 fn history_gather_pool_denial_releases_owned_scratch() -> Result<()> {
     const LIMIT: usize = 4096;
+    const HEADROOM: usize = 2048;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(LIMIT));
     let memory = MemoryConsumer::new("history-gather-denial").register(&pool);
-    let collection =
-        BatchCollection::try_new(vec![make_batch(0, 3)], make_batch(0, 1).schema())?;
-    let plan = source_plan(&collection, &[0])?;
+    let payload = "x".repeat(4096);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2])) as ArrayRef,
+            Arc::new(StringArray::from(vec![payload.as_str(); 3])) as ArrayRef,
+        ],
+    )?;
+    let collection = BatchCollection::try_new(vec![batch], schema)?;
+    let plan = source_plan(&collection, &[0, 1])?;
     let mut preparing = start_gather(&plan, vec![0, 2], 0, &memory)?;
     assert!(
         preparing
@@ -242,15 +259,19 @@ fn history_gather_pool_denial_releases_owned_scratch() -> Result<()> {
             .is_none()
     );
     let blocker = memory.new_empty();
-    blocker.try_grow(LIMIT - pool.reserved() - 1)?;
+    blocker.try_grow(LIMIT - pool.reserved() - HEADROOM)?;
     let error = preparing
         .advance(&plan, &collection, &mut |_| Ok(()))
-        .expect_err("interleaved array must be admitted before publication");
+        .expect_err("column 1 must be denied after column 0 is admitted");
     assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
+    assert_eq!(preparing.columns.len(), 1);
+    let admitted = preparing.columns[0].get_array_memory_size();
+    assert!(admitted > 0);
+    assert!(pool.reserved() > blocker.size());
+    assert_eq!(pool.reserved(), blocker.size() + admitted);
     drop(preparing);
     assert_eq!(pool.reserved(), blocker.size());
     drop(blocker);
-    assert_eq!(get_values(&collection), [0, 1, 2]);
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }

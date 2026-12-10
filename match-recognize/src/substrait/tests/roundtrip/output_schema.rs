@@ -190,16 +190,7 @@ async fn colliding_non_volatile_summaries_reject_excess_duplicate_identity() -> 
             DEFINE A AS price < 14, B AS price >= 14)",
     )
     .await?;
-    let source = match_recognize_node(&ordinary)
-        .expect("one-row matcher")
-        .bound_source()
-        .expect("bound source");
-    let native = plan_match_recognize_native_one_row_node_from_source_with_capabilities(
-        &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
-        source.input().clone(),
-        source.canonical_spec().as_spec().clone(),
-        source.capabilities(),
-    )?;
+    let native = native_one_row_node(&ordinary)?;
     let node = match_recognize_node(&native).expect("native one-row matcher");
     let summary_cols: Vec<String> = node
         .program()

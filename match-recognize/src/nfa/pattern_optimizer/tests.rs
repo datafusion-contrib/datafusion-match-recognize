@@ -442,11 +442,16 @@ fn test_always_true_alternation_keeps_later_length_fallbacks() {
         Pattern::Symbol(Symbol::End),
     ]);
     let map = status_map(&["B", "C"], &[]);
-    let opt = PatternOptimizer::new(&map);
-
-    let result = opt.optimize(&pattern);
-
-    assert_eq!(result, NormalizedPattern::Ast(pattern));
+    for allow_pruning in [false, true] {
+        let result = PatternOptimizer::new(&map)
+            .with_allow_pruning(allow_pruning)
+            .optimize(&pattern);
+        assert_eq!(
+            result,
+            NormalizedPattern::Ast(pattern.clone()),
+            "allow_pruning={allow_pruning}"
+        );
+    }
 }
 
 #[test]
@@ -1192,190 +1197,127 @@ fn chained_promotion_preserves_the_terminal_repetition() {
 
 #[test]
 fn test_possessive_promotion_through_optional_prefix_cases() {
-    struct Case {
-        label: &'static str,
-        pattern: Pattern,
-        disjoint: Vec<(String, String)>,
-        expected: Vec<(usize, RepetitionQuantifier)>,
-    }
-
-    let cases = vec![
-        Case {
-            label: "A+ B? C promotes when A is disjoint from B and C",
-            pattern: concat(vec![
-                rep_sym("A", RepetitionQuantifier::OneOrMore),
-                rep_sym("B", RepetitionQuantifier::AtMostOne),
-                sym("C"),
-            ]),
-            disjoint: disjoint_pairs(&[("A", "B"), ("A", "C")]),
-            expected: vec![(0, RepetitionQuantifier::OneOrMorePossessive)],
-        },
-        Case {
-            label: "A+ B* C promotes through zero-or-more",
-            pattern: concat(vec![
-                rep_sym("A", RepetitionQuantifier::OneOrMore),
-                rep_sym("B", RepetitionQuantifier::ZeroOrMore),
-                sym("C"),
-            ]),
-            disjoint: disjoint_pairs(&[("A", "B"), ("A", "C")]),
-            expected: vec![(0, RepetitionQuantifier::OneOrMorePossessive)],
-        },
-        Case {
-            label: "A+ B? C? D promotes through multiple optionals",
-            pattern: concat(vec![
-                rep_sym("A", RepetitionQuantifier::OneOrMore),
-                rep_sym("B", RepetitionQuantifier::AtMostOne),
-                rep_sym("C", RepetitionQuantifier::AtMostOne),
+    use RepetitionQuantifier::*;
+    let (a_plus, b_opt) = (rep_sym("A", OneOrMore), rep_sym("B", AtMostOne));
+    let ab_c = concat(vec![a_plus.clone(), b_opt.clone(), sym("C")]);
+    type PrefixCase<'a> = (&'a str, Pattern, &'a [(&'a str, &'a str)], &'a [usize]);
+    let cases: [PrefixCase<'_>; 8] = [
+        (
+            "A+ B? C promotes when A is disjoint from B and C",
+            ab_c.clone(),
+            &[("A", "B"), ("A", "C")],
+            &[0],
+        ),
+        (
+            "A+ B* C promotes through zero-or-more",
+            concat(vec![a_plus.clone(), rep_sym("B", ZeroOrMore), sym("C")]),
+            &[("A", "B"), ("A", "C")],
+            &[0],
+        ),
+        (
+            "A+ B? C? D promotes through multiple optionals",
+            concat(vec![
+                a_plus.clone(),
+                b_opt.clone(),
+                rep_sym("C", AtMostOne),
                 sym("D"),
             ]),
-            disjoint: disjoint_pairs(&[("A", "B"), ("A", "C"), ("A", "D")]),
-            expected: vec![(0, RepetitionQuantifier::OneOrMorePossessive)],
-        },
-        Case {
-            label: "missing required-element disjointness keeps A+ greedy",
-            pattern: concat(vec![
-                rep_sym("A", RepetitionQuantifier::OneOrMore),
-                rep_sym("B", RepetitionQuantifier::AtMostOne),
-                sym("C"),
-            ]),
-            disjoint: disjoint_pairs(&[("A", "B")]),
-            expected: vec![(0, RepetitionQuantifier::OneOrMore)],
-        },
-        Case {
-            label: "missing optional-element disjointness keeps A+ greedy",
-            pattern: concat(vec![
-                rep_sym("A", RepetitionQuantifier::OneOrMore),
-                rep_sym("B", RepetitionQuantifier::AtMostOne),
-                sym("C"),
-            ]),
-            disjoint: disjoint_pairs(&[("A", "C")]),
-            expected: vec![(0, RepetitionQuantifier::OneOrMore)],
-        },
-        Case {
-            label: "required C stops lookahead before non-disjoint D",
-            pattern: concat(vec![
-                rep_sym("A", RepetitionQuantifier::OneOrMore),
-                rep_sym("B", RepetitionQuantifier::AtMostOne),
-                sym("C"),
-                sym("D"),
-            ]),
-            disjoint: disjoint_pairs(&[("A", "B"), ("A", "C")]),
-            expected: vec![(0, RepetitionQuantifier::OneOrMorePossessive)],
-        },
-        Case {
-            label: "bounded repetition stays greedy through optional prefix",
-            pattern: concat(vec![
-                rep_sym("A", RepetitionQuantifier::Range(2, 5)),
-                rep_sym("B", RepetitionQuantifier::AtMostOne),
-                sym("C"),
-            ]),
-            disjoint: disjoint_pairs(&[("A", "B"), ("A", "C")]),
-            expected: vec![],
-        },
-        Case {
-            label: "chained A+ and C+ both promote through optionals",
-            pattern: concat(vec![
-                rep_sym("A", RepetitionQuantifier::OneOrMore),
-                rep_sym("B", RepetitionQuantifier::AtMostOne),
-                rep_sym("C", RepetitionQuantifier::OneOrMore),
-                sym("D"),
-            ]),
-            disjoint: disjoint_pairs(&[("A", "B"), ("A", "C"), ("C", "D")]),
-            expected: vec![
-                (0, RepetitionQuantifier::OneOrMorePossessive),
-                (2, RepetitionQuantifier::OneOrMorePossessive),
-            ],
-        },
+            &[("A", "B"), ("A", "C"), ("A", "D")],
+            &[0],
+        ),
+        (
+            "missing required-element disjointness keeps A+ greedy",
+            ab_c.clone(),
+            &[("A", "B")],
+            &[],
+        ),
+        (
+            "missing optional-element disjointness keeps A+ greedy",
+            ab_c,
+            &[("A", "C")],
+            &[],
+        ),
+        (
+            "required C stops lookahead before non-disjoint D",
+            concat(vec![a_plus.clone(), b_opt.clone(), sym("C"), sym("D")]),
+            &[("A", "B"), ("A", "C")],
+            &[0],
+        ),
+        (
+            "bounded repetition stays greedy through optional prefix",
+            concat(vec![rep_sym("A", Range(2, 5)), b_opt.clone(), sym("C")]),
+            &[("A", "B"), ("A", "C")],
+            &[],
+        ),
+        (
+            "chained A+ and C+ both promote through optionals",
+            concat(vec![a_plus, b_opt, rep_sym("C", OneOrMore), sym("D")]),
+            &[("A", "B"), ("A", "C"), ("C", "D")],
+            &[0, 2],
+        ),
     ];
 
-    for case in cases {
-        let map = HashMap::new();
-        let result = PatternOptimizer::new(&map)
-            .with_disjoint_symbols(&case.disjoint)
-            .optimize(&case.pattern);
-
-        let Pattern::Concat(mut expected) = case.pattern else {
+    for (label, pattern, disjoint, promoted) in cases {
+        let result = optimize_with_disjoint(&pattern, disjoint);
+        let Pattern::Concat(mut expected) = pattern else {
             unreachable!()
         };
-        for (index, quantifier) in case.expected {
-            let Pattern::Repetition(inner, _) = &expected[index] else {
+        for &index in promoted {
+            let Pattern::Repetition(inner, OneOrMore) = &expected[index] else {
                 unreachable!()
             };
-            expected[index] = Pattern::Repetition(inner.clone(), quantifier);
+            expected[index] = Pattern::Repetition(inner.clone(), OneOrMorePossessive);
         }
         assert_eq!(
             result,
             NormalizedPattern::Ast(Pattern::Concat(expected)),
-            "{}",
-            case.label
+            "{label}"
         );
     }
 }
 
 #[test]
-fn test_leading_symbols_through_optional_prefix() {
-    // Cached leading-symbol facts traverse optional prefixes.
-    let map = HashMap::new();
-    let opt = PatternOptimizer::new(&map);
-
-    // A? B C - leading symbols should be [A, B]
-    let pattern = Pattern::Concat(vec![
-        Pattern::Repetition(Box::new(sym("A")), RepetitionQuantifier::AtMostOne),
-        sym("B"),
-        sym("C"),
-    ]);
-    let symbols = opt.pattern_facts.fact(&pattern).leading_symbols;
-    assert!(symbols.contains(&"A".to_string()));
-    assert!(symbols.contains(&"B".to_string()));
-    assert!(!symbols.contains(&"C".to_string())); // B is required, so C is not a leading symbol
-
-    // A* B* C - leading symbols should be [A, B, C]
-    let pattern = Pattern::Concat(vec![
-        Pattern::Repetition(Box::new(sym("A")), RepetitionQuantifier::ZeroOrMore),
-        Pattern::Repetition(Box::new(sym("B")), RepetitionQuantifier::ZeroOrMore),
-        sym("C"),
-    ]);
-    let symbols = opt.pattern_facts.fact(&pattern).leading_symbols;
-    assert!(symbols.contains(&"A".to_string()));
-    assert!(symbols.contains(&"B".to_string()));
-    assert!(symbols.contains(&"C".to_string()));
-}
-
-#[test]
-fn cached_nullability_composes_through_concat_and_alternation() {
-    let statuses = HashMap::new();
-    let optimizer = PatternOptimizer::new(&statuses);
-    for (pattern, expected) in [
+fn cached_facts_compose_leading_symbols_and_nullability() {
+    use RepetitionQuantifier::{AtMostOne, ZeroOrMore};
+    let facts = PatternFacts::default();
+    let cases: [(Pattern, &[&str], bool); 6] = [
         (
-            concat(vec![
-                rep_sym("A", RepetitionQuantifier::AtMostOne),
-                rep_sym("B", RepetitionQuantifier::ZeroOrMore),
-            ]),
-            true,
-        ),
-        (
-            concat(vec![
-                rep_sym("A", RepetitionQuantifier::AtMostOne),
-                sym("B"),
-            ]),
+            concat(vec![rep_sym("A", AtMostOne), sym("B"), sym("C")]),
+            &["A", "B"],
             false,
         ),
         (
-            alt(vec![
-                sym("A"),
-                rep_sym("B", RepetitionQuantifier::AtMostOne),
+            concat(vec![
+                rep_sym("A", ZeroOrMore),
+                rep_sym("B", ZeroOrMore),
+                sym("C"),
             ]),
+            &["A", "B", "C"],
+            false,
+        ),
+        (
+            concat(vec![rep_sym("A", AtMostOne), rep_sym("B", ZeroOrMore)]),
+            &["A", "B"],
             true,
         ),
-        (alt(vec![sym("A"), sym("B")]), false),
-    ] {
+        (
+            concat(vec![rep_sym("A", AtMostOne), sym("B")]),
+            &["A", "B"],
+            false,
+        ),
+        (
+            alt(vec![sym("A"), rep_sym("B", AtMostOne)]),
+            &["A", "B"],
+            true,
+        ),
+        (alt(vec![sym("A"), sym("B")]), &["A", "B"], false),
+    ];
+    for (pattern, leading, can_match_empty) in cases {
+        let fact = facts.fact(&pattern);
+        assert_eq!(fact.leading_symbols, leading, "{pattern}");
         assert_eq!(
-            optimizer
-                .pattern_facts
-                .fact(&pattern)
-                .structural_info
-                .can_match_empty(),
-            expected,
+            fact.structural_info.can_match_empty(),
+            can_match_empty,
             "{pattern}"
         );
     }

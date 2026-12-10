@@ -925,6 +925,7 @@ async fn mandatory_start_anchor_drains_open_heads_without_losing_output() -> Res
         expected.sort();
         for (mode, threshold, cuts) in [
             (Mode::Optimized, 1024, &[][..]),
+            (Mode::NoOptimizer, 1024, &[][..]),
             (Mode::Optimized, 1, cuts.as_slice()),
             (Mode::NoOptimizer, 1, cuts.as_slice()),
         ] {

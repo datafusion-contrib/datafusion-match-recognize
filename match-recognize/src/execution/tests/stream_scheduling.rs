@@ -43,13 +43,9 @@ use crate::core::{
     RepetitionQuantifier, RowsPerMatch, Symbol, SymbolId,
 };
 use crate::execution::common::scheduling::SliceControl;
-use crate::execution::matching::TEST_OUTPUT_METADATA;
-use crate::execution::matching::program::contracts::{
-    ExecutableMatchProgramInput, ExecutableSymbolProgramInput,
-};
 use crate::execution::matching::{
-    ExecutableMatchProgram, RowOutputHarness, TestCompiledAutomaton,
-    build_test_task_context, seal_test_executable, test_symbol_programs_for_automaton,
+    ExecutableMatchProgram, ResolvedAfterMatchSkip, RowOutputHarness,
+    TEST_OUTPUT_METADATA, build_test_executable, build_test_task_context,
 };
 use crate::execution::physical::PartitionRetention;
 use crate::execution::stream::stateful_stream::match_aware_stream;
@@ -65,7 +61,9 @@ struct StreamTestPattern {
 }
 
 struct PreparedTestPattern {
-    automaton: TestCompiledAutomaton,
+    normalized_pattern: NormalizedPattern,
+    automaton: Arc<CompiledAutomaton>,
+    after_match_skip: ResolvedAfterMatchSkip,
     has_lookahead_defines: bool,
 }
 
@@ -87,14 +85,12 @@ impl StreamTestPattern {
     }
 
     fn try_with_target(self, target: Option<SymbolId>) -> Result<PreparedTestPattern> {
-        let automaton = TestCompiledAutomaton::try_new(
-            self.normalized_pattern,
-            self.automaton,
-            self.after_match_skip,
-            target,
-        )?;
+        let after_match_skip =
+            ResolvedAfterMatchSkip::try_new(&self.after_match_skip, target)?;
         Ok(PreparedTestPattern {
-            automaton,
+            normalized_pattern: self.normalized_pattern,
+            automaton: self.automaton,
+            after_match_skip,
             has_lookahead_defines: self.has_lookahead_defines,
         })
     }
@@ -205,28 +201,19 @@ fn prepare_stream_program(
     pattern: PreparedTestPattern,
     output: RowOutputHarness,
 ) -> Result<Arc<ExecutableMatchProgram>> {
-    let (normalized_pattern, automaton, after_match_skip) =
-        pattern.automaton.into_parts();
-    let output = output.try_build(&schema, &automaton)?;
-    let symbol_programs = test_symbol_programs_for_automaton(&automaton, &[], 0);
-    let program = seal_test_executable(ExecutableMatchProgramInput {
-        input_schema: schema,
-        normalized_pattern,
-        symbols: ExecutableSymbolProgramInput {
-            automaton,
-            symbol_programs,
-            relationships: Default::default(),
-            symbol_columns: vec![],
-            static_extractions: vec![],
-            vm_static_inputs: Default::default(),
+    let output = output.try_build(&schema, &pattern.automaton)?;
+    let program = build_test_executable(
+        schema,
+        pattern.normalized_pattern,
+        pattern.automaton,
+        |input| {
+            input.after_match_skip = pattern.after_match_skip;
+            input.output = output;
+            input.max_define_lookahead_rows =
+                test_lookahead_rows(pattern.has_lookahead_defines);
+            input.has_deferred_history_operations = pattern.has_lookahead_defines;
         },
-        after_match_skip,
-        output,
-        aggregate_programs: vec![],
-        max_define_lookahead_rows: test_lookahead_rows(pattern.has_lookahead_defines),
-        has_deferred_history_operations: pattern.has_lookahead_defines,
-        deferred_evaluator_factory: None,
-    })?;
+    )?;
     Ok(Arc::new(program))
 }
 
@@ -244,29 +231,9 @@ fn execute_partitioned_test_batches(
         input_stream,
         pattern,
         output,
-        flush_threshold,
-        MatchRecognizeConfig::default(),
+        StreamExecutionOptions::flush(flush_threshold),
     )?;
     collect_stream_batches(stream)
-}
-
-fn build_partitioned_test_stream(
-    schema: SchemaRef,
-    input_stream: SendableRecordBatchStream,
-    pattern: PreparedTestPattern,
-    output: RowOutputHarness,
-    flush_threshold: usize,
-    config: MatchRecognizeConfig,
-) -> Result<SendableRecordBatchStream> {
-    build_partitioned_test_stream_with_output_batch_size(
-        schema,
-        input_stream,
-        pattern,
-        output,
-        flush_threshold,
-        None,
-        config,
-    )
 }
 
 struct StreamExecutionOptions {
@@ -276,60 +243,45 @@ struct StreamExecutionOptions {
     slice: Option<SliceControl>,
 }
 
-fn build_partitioned_test_stream_with_output_batch_size(
-    schema: SchemaRef,
-    input_stream: SendableRecordBatchStream,
-    pattern: PreparedTestPattern,
-    output: RowOutputHarness,
-    flush_threshold: usize,
-    output_batch_size: Option<NonZeroUsize>,
-    config: MatchRecognizeConfig,
-) -> Result<SendableRecordBatchStream> {
-    build_partitioned_test_stream_with_options(
-        schema,
-        input_stream,
-        pattern,
-        output,
-        StreamExecutionOptions {
-            output_batch_size,
-            flush_threshold,
-            config,
-            slice: None,
-        },
-    )
-}
-
-fn build_partitioned_test_stream_with_slice(
-    schema: SchemaRef,
-    input_stream: SendableRecordBatchStream,
-    pattern: PreparedTestPattern,
-    output: RowOutputHarness,
-    flush_threshold: usize,
-    config: MatchRecognizeConfig,
-    slice: SliceControl,
-) -> Result<SendableRecordBatchStream> {
-    build_partitioned_test_stream_with_options(
-        schema,
-        input_stream,
-        pattern,
-        output,
-        StreamExecutionOptions {
+impl StreamExecutionOptions {
+    fn flush(flush_threshold: usize) -> Self {
+        Self {
             output_batch_size: None,
             flush_threshold,
-            config,
-            slice: Some(slice),
-        },
-    )
+            config: MatchRecognizeConfig::default(),
+            slice: None,
+        }
+    }
+
+    fn output_batch_size(mut self, output_batch_size: Option<NonZeroUsize>) -> Self {
+        self.output_batch_size = output_batch_size;
+        self
+    }
+
+    fn yield_slice_micros(mut self, micros: usize) -> Self {
+        self.config.limits.yield_slice_micros = micros;
+        self
+    }
+
+    fn slice(mut self, slice: SliceControl) -> Self {
+        self.slice = Some(slice);
+        self
+    }
+
+    fn with_config(mut self, configure: impl FnOnce(&mut MatchRecognizeConfig)) -> Self {
+        configure(&mut self.config);
+        self
+    }
 }
 
-fn build_partitioned_test_stream_with_options(
+fn build_partitioned_test_stream(
     schema: SchemaRef,
     input_stream: SendableRecordBatchStream,
     pattern: PreparedTestPattern,
     output: RowOutputHarness,
     options: StreamExecutionOptions,
 ) -> Result<SendableRecordBatchStream> {
-    let program = prepare_stream_program(Arc::clone(&schema), pattern, output)?;
+    let program = prepare_stream_program(schema, pattern, output)?;
     let partition_by_sort_keys = vec![PhysicalSortExpr::new_default(Arc::new(
         Column::new("partition", 0),
     ))];
@@ -344,20 +296,10 @@ fn build_no_partition_test_stream(
     input_stream: SendableRecordBatchStream,
     pattern: StreamTestPattern,
     output: RowOutputHarness,
-    config: MatchRecognizeConfig,
+    options: StreamExecutionOptions,
 ) -> Result<(SendableRecordBatchStream, Arc<dyn MemoryPool>)> {
     let program = prepare_stream_program(schema, pattern.try_untargeted()?, output)?;
-    execute_test_stream(
-        input_stream,
-        program,
-        vec![],
-        StreamExecutionOptions {
-            output_batch_size: None,
-            flush_threshold: 64,
-            config,
-            slice: None,
-        },
-    )
+    execute_test_stream(input_stream, program, vec![], options)
 }
 
 fn execute_test_stream(
@@ -656,14 +598,12 @@ fn production_stream_publishes_partial_output_before_polling_later_input() -> Re
         std::task::Poll::Ready(later.take().map(Ok))
     });
     let (input_stream, upstream_polls) = counted_input(&schema, input);
-    let mut stream = build_partitioned_test_stream_with_output_batch_size(
+    let mut stream = build_partitioned_test_stream(
         schema,
         input_stream,
         create_open_tail_pattern().try_untargeted()?,
         match_number_output_program(),
-        3,
-        NonZeroUsize::new(65_536),
-        MatchRecognizeConfig::default(),
+        StreamExecutionOptions::flush(3).output_batch_size(NonZeroUsize::new(65_536)),
     )?;
     let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
 
@@ -706,14 +646,12 @@ fn production_stream_partial_output_preserves_zero_column_rows() -> Result<()> {
         Arc::from([]),
         RowsPerMatch::OneRow,
     );
-    let stream = build_partitioned_test_stream_with_output_batch_size(
+    let stream = build_partitioned_test_stream(
         schema,
         input,
         create_open_tail_pattern().try_untargeted()?,
         output,
-        3,
-        NonZeroUsize::new(65_536),
-        MatchRecognizeConfig::default(),
+        StreamExecutionOptions::flush(3).output_batch_size(NonZeroUsize::new(65_536)),
     )?;
     let batches = collect_stream_batches(stream)?;
     assert_eq!(
@@ -737,14 +675,12 @@ fn production_stream_preserves_complete_output_batches() -> Result<()> {
         &[("A", vec![true; 5])],
     );
     let input_stream = batch_stream(&schema, [Ok(batch)]);
-    let stream = build_partitioned_test_stream_with_output_batch_size(
+    let stream = build_partitioned_test_stream(
         schema,
         input_stream,
         create_simple_pattern().try_untargeted()?,
         match_number_output_program(),
-        2,
-        NonZeroUsize::new(4),
-        MatchRecognizeConfig::default(),
+        StreamExecutionOptions::flush(2).output_batch_size(NonZeroUsize::new(4)),
     )?;
     let output = collect_stream_batches(stream)?;
     assert_eq!(
@@ -785,14 +721,12 @@ fn committed_output_precedes_upstream_error_with_and_without_coalescing() -> Res
                 Err(DataFusionError::Execution(marker.into())),
             ]),
         );
-        let mut stream = build_partitioned_test_stream_with_output_batch_size(
+        let mut stream = build_partitioned_test_stream(
             schema,
             input,
             create_open_tail_pattern().try_untargeted()?,
             match_number_output_program(),
-            3,
-            output_batch_size,
-            MatchRecognizeConfig::default(),
+            StreamExecutionOptions::flush(3).output_batch_size(output_batch_size),
         )?;
         let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
         let Some(Ok(output)) = next_ready_item(&mut stream, &mut cx) else {
@@ -856,14 +790,13 @@ fn upstream_error_poisons_stream_and_releases_resources() -> Result<()> {
         Arc::from([SymbolId::try_new(1, pattern.num_symbols()).unwrap()]),
         RowsPerMatch::OneRow,
     );
-    let (stream, pool) = build_no_partition_test_stream(
+    let (mut stream, pool) = build_no_partition_test_stream(
         Arc::clone(&schema),
         input,
         pattern,
         output,
-        MatchRecognizeConfig::default(),
+        StreamExecutionOptions::flush(64).yield_slice_micros(0),
     )?;
-    let mut stream = stream;
     let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
 
     assert!(matches!(
@@ -946,15 +879,12 @@ fn threshold_aligned_partitions_close_before_the_next_open_head() -> Result<()> 
         );
         let input_stream =
             batch_stream(&schema, input_batches.clone().into_iter().map(Ok));
-        let mut config = MatchRecognizeConfig::default();
-        config.limits.yield_slice_micros = slice_micros;
         let stream = build_partitioned_test_stream(
             Arc::clone(&schema),
             input_stream,
             pattern.try_untargeted()?,
             output,
-            4,
-            config,
+            StreamExecutionOptions::flush(4).yield_slice_micros(slice_micros),
         )?;
         let batches = collect_stream_batches_with_poll_limit(stream, 512)?;
         let mut actual = primitive_values::<UInt32Type>(&batches, 0)
@@ -999,14 +929,12 @@ fn an_endless_greedy_candidate_keeps_growing_history() -> Result<()> {
         AfterMatchSkip::PastLastRow,
     );
     let (upstream_tx, input) = channel_input(&schema);
-    let mut config = MatchRecognizeConfig::default();
-    config.limits.yield_slice_micros = 0;
     let (mut stream, pool) = build_no_partition_test_stream(
         Arc::clone(&schema),
         input,
         pattern,
         match_number_output_program(),
-        config,
+        StreamExecutionOptions::flush(64).yield_slice_micros(0),
     )?;
     let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
     let mut first_owner = None;
@@ -1078,15 +1006,12 @@ fn changed_partition_keys_close_buffered_and_suspended_tails() -> Result<()> {
                 rows_per_match,
             );
             let (tx, input) = channel_input(&schema);
-            let mut config = MatchRecognizeConfig::default();
-            config.limits.yield_slice_micros = 0;
             let mut stream = build_partitioned_test_stream(
                 Arc::clone(&schema),
                 input,
                 pattern.try_untargeted()?,
                 output,
-                64,
-                config,
+                StreamExecutionOptions::flush(64).yield_slice_micros(0),
             )?;
             let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
             tx.unbounded_send(Ok(batch(before, 1, old_rows)?)).unwrap();
@@ -1151,15 +1076,12 @@ fn changed_key_flushes_short_and_suspended_unmatched_tails() -> Result<()> {
             rows_per_match,
         );
         let (tx, input) = channel_input(&schema);
-        let mut config = MatchRecognizeConfig::default();
-        config.limits.yield_slice_micros = 0;
         let mut stream = build_partitioned_test_stream(
             Arc::clone(&schema),
             input,
             pattern.try_untargeted()?,
             output,
-            64,
-            config,
+            StreamExecutionOptions::flush(64).yield_slice_micros(0),
         )?;
         let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
         let first_rows = old_rows.min(64);
@@ -1233,15 +1155,12 @@ fn production_stream_buffers_open_lookahead_until_partition_boundary() -> Result
         compile_test_pattern(named("A"), vec!["A".into()], AfterMatchSkip::PastLastRow)
             .with_lookahead_defines();
     let (upstream_tx, input_stream) = channel_input(&schema);
-    let mut config = MatchRecognizeConfig::default();
-    config.limits.yield_slice_micros = 0;
     let mut stream = build_partitioned_test_stream(
         schema,
         input_stream,
         pattern.try_untargeted()?,
         match_number_output_program(),
-        3,
-        config,
+        StreamExecutionOptions::flush(3).yield_slice_micros(0),
     )?;
     let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
     upstream_tx.unbounded_send(Ok(open_batch)).unwrap();
@@ -1289,15 +1208,12 @@ fn production_stream_publishes_bounded_prefix_of_unbounded_alternation() -> Resu
         RowsPerMatch::OneRow,
     );
     let (upstream_tx, input_stream) = channel_input(&schema);
-    let mut config = MatchRecognizeConfig::default();
-    config.limits.yield_slice_micros = 0;
     let mut stream = build_partitioned_test_stream(
         Arc::clone(&schema),
         input_stream,
         pattern.try_untargeted()?,
         output,
-        3,
-        config,
+        StreamExecutionOptions::flush(3).yield_slice_micros(0),
     )?;
     let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
     upstream_tx
@@ -1352,16 +1268,14 @@ async fn ready_output_bursts_cooperate_with_slicing_disabled() -> Result<()> {
     );
     for output_batch_size in [None, NonZeroUsize::new(2)] {
         let input_stream = batch_stream(&schema, [Ok(batch.clone())]);
-        let mut config = MatchRecognizeConfig::default();
-        config.limits.yield_slice_micros = 0;
-        let mut stream = build_partitioned_test_stream_with_output_batch_size(
+        let mut stream = build_partitioned_test_stream(
             Arc::clone(&schema),
             input_stream,
             pattern.clone().try_untargeted()?,
             output.clone(),
-            1,
-            output_batch_size,
-            config,
+            StreamExecutionOptions::flush(1)
+                .output_batch_size(output_batch_size)
+                .yield_slice_micros(0),
         )?;
         let mut actual = Vec::new();
         let mut yielded_during_output = false;
@@ -1433,16 +1347,16 @@ fn false_a_end_anchor_preserves_output_modes_at_final_head() -> Result<()> {
     ] {
         let input: Vec<_> = input.iter().cloned().map(Ok).collect();
         let input = batch_stream(&schema, input);
-        let mut config = MatchRecognizeConfig::default();
-        config.limits.yield_slice_micros = slice;
-        config.diagnostics.disable_pattern_optimizer = true;
         let stream = build_partitioned_test_stream(
             Arc::clone(&schema),
             input,
             compile_false_a_end_anchor(skip).try_untargeted()?,
             end_anchor_output_program(mode),
-            2,
-            config,
+            StreamExecutionOptions::flush(2)
+                .yield_slice_micros(slice)
+                .with_config(|config| {
+                    config.diagnostics.disable_pattern_optimizer = true
+                }),
         )?;
         let outputs = collect_stream_batches_with_poll_limit(stream, 512)?;
         assert_eq!(sorted_end_anchor_rows(&outputs), expected, "{label}");
@@ -1455,18 +1369,14 @@ fn false_a_end_anchor_waits_for_finality_and_streams_known_partition_boundary()
 -> Result<()> {
     let schema = make_partitioned_schema(&["A"]);
     let (sender, input_stream) = channel_input(&schema);
-    let mut config = MatchRecognizeConfig::default();
     // This test_case uses Pending to identify a wait for input finality.
-    config.limits.yield_slice_micros = 0;
-    let stream = build_partitioned_test_stream(
+    let mut stream = build_partitioned_test_stream(
         schema.clone(),
         input_stream,
         compile_false_a_end_anchor(AfterMatchSkip::ToNextRow).try_untargeted()?,
         end_anchor_output_program(RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched)),
-        1,
-        config,
+        StreamExecutionOptions::flush(1).yield_slice_micros(0),
     )?;
-    let mut stream = stream;
     let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
 
     sender
@@ -1568,16 +1478,14 @@ fn retained_head_yields_do_not_poll_late_input_or_change_finality() -> Result<()
     sender.unbounded_send(Ok(first)).unwrap();
     sender.unbounded_send(Ok(late)).unwrap();
     let (input, upstream_polls) = counted_input(&schema, input);
-    let mut config = MatchRecognizeConfig::default();
-    config.diagnostics.disable_pattern_optimizer = true;
-    let mut stream = build_partitioned_test_stream_with_slice(
+    let mut stream = build_partitioned_test_stream(
         Arc::clone(&schema),
         input,
         compile_false_a_end_anchor(AfterMatchSkip::ToNextRow).try_untargeted()?,
         end_anchor_output_program(RowsPerMatch::AllRows(EmptyMatchesMode::WithUnmatched)),
-        64,
-        config,
-        SliceControl::for_test_budget(NonZeroUsize::MIN),
+        StreamExecutionOptions::flush(64)
+            .with_config(|config| config.diagnostics.disable_pattern_optimizer = true)
+            .slice(SliceControl::for_test_budget(NonZeroUsize::MIN)),
     )?;
     let wake_count = Arc::new(CountingWake(AtomicUsize::new(0)));
     let waker = std::task::Waker::from(Arc::clone(&wake_count));
@@ -1846,16 +1754,13 @@ fn reluctant_lane_emits_from_open_head_before_polling_upstream_error() -> Result
             vec!["A".into()],
             AfterMatchSkip::PastLastRow,
         );
-        let mut config = MatchRecognizeConfig::default();
-        config.diagnostics.disable_compact_paths = general;
-        let mut stream = build_partitioned_test_stream_with_output_batch_size(
+        let mut stream = build_partitioned_test_stream(
             schema,
             input,
             pattern.try_untargeted()?,
             match_number_output_program(),
-            1,
-            None,
-            config,
+            StreamExecutionOptions::flush(1)
+                .with_config(|config| config.diagnostics.disable_compact_paths = general),
         )?;
         let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
         let Some(Ok(output)) = next_ready_item(&mut stream, &mut cx) else {

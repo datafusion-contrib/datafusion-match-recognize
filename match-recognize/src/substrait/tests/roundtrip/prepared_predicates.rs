@@ -43,15 +43,13 @@ async fn prepared_string_coercion_preserves_source_and_rejects_changed_literals(
     .await?;
 
     let columns = [("k", DataType::Int64, true), ("n", DataType::Int64, false)];
-    for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-        assert_roundtrip_output(
-            &ctx,
-            plan,
-            &columns,
-            &[vec![1_i64.into(), 2_i64.into()]],
-        )
-        .await?;
-    }
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        direct.clone(),
+        &columns,
+        &[vec![1_i64.into(), 2_i64.into()]],
+    )
+    .await?;
     let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
         Ok(col("view_input.phase").eq(lit("B")))
     })?;
@@ -187,9 +185,13 @@ async fn prepared_integer_coercion_roundtrips_and_rejects_changed_predicates()
         vec![1_i64.into()],
         vec![1_i64.into()],
     ];
-    for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-        assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-    }
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        direct.clone(),
+        &columns,
+        &expected,
+    )
+    .await?;
     for (optimize, op, literal, rows) in [
         (
             false,
@@ -370,16 +372,13 @@ async fn prepared_literal_arithmetic_roundtrips() -> Result<()> {
             ),
         )
         .await?;
-        let optimized = ctx.state().optimize(&direct)?;
-        for plan in [direct, optimized] {
-            assert_roundtrip_output(
-                &ctx,
-                plan,
-                &[("n", DataType::Int64, false)],
-                &[vec![2_i64.into()]],
-            )
-            .await?;
-        }
+        assert_direct_and_optimized_roundtrip_output(
+            &ctx,
+            direct,
+            &[("n", DataType::Int64, false)],
+            &[vec![2_i64.into()]],
+        )
+        .await?;
     }
     let input = ctx.table("export_input").await?;
     let price = col("export_input.price");
@@ -512,14 +511,13 @@ async fn prepared_narrow_between_roundtrips_and_rejects_changed_bounds() -> Resu
             ),
         )
         .await?;
-        for optimize in [false, true] {
-            let plan = if optimize {
-                ctx.state().optimize(&direct)?
-            } else {
-                direct.clone()
-            };
-            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-        }
+        assert_direct_and_optimized_roundtrip_output(
+            &ctx,
+            direct.clone(),
+            &columns,
+            &expected,
+        )
+        .await?;
         let changed =
             rewrite_prepared_projection(direct, "__mr_symbol_a", |expression| {
                 let mut edited = false;
@@ -936,9 +934,13 @@ async fn prepared_narrow_in_list_and_null_define_roundtrip() -> Result<()> {
             ),
         )
         .await?;
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-        }
+        assert_direct_and_optimized_roundtrip_output(
+            &ctx,
+            direct.clone(),
+            &columns,
+            &expected,
+        )
+        .await?;
         if matches!(predicate, "v IN (1, 2, 3, 4)" | "s IN ('a', 'b')") {
             let changed =
                 rewrite_prepared_projection(direct, "__mr_symbol_a", |expression| {
@@ -1079,9 +1081,13 @@ async fn prepared_column_in_list_roundtrip() -> Result<()> {
         )
         .await?;
         let expected = counts.iter().map(|&n| vec![n.into()]).collect::<Vec<_>>();
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-        }
+        assert_direct_and_optimized_roundtrip_output(
+            &ctx,
+            direct.clone(),
+            &columns,
+            &expected,
+        )
+        .await?;
         if predicate == "price IN (bid, ask)" {
             let changed = rewrite_prepared_projection(direct, "__mr_symbol_a", |_| {
                 Ok(col("quotes.price")
@@ -1144,9 +1150,13 @@ async fn validate_prepared_projection_rejects_untracked_and_rewritten_placeholde
         vec![1_i64.into(), 3_i64.into()],
         vec![2_i64.into(), 3_i64.into()],
     ];
-    for plan in [match_aware.clone(), ctx.state().optimize(&match_aware)?] {
-        assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-    }
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        match_aware.clone(),
+        &columns,
+        &expected,
+    )
+    .await?;
 
     let rewritten_placeholder =
         rewrite_prepared_projection(match_aware, "__mr_managed_agg_0", |_| {
@@ -1290,9 +1300,8 @@ async fn prepared_widened_cast_and_safe_arithmetic_roundtrip() -> Result<()> {
         )
         .await?;
         let expected = counts.iter().map(|&n| vec![n.into()]).collect::<Vec<_>>();
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-        }
+        assert_direct_and_optimized_roundtrip_output(&ctx, direct, &columns, &expected)
+            .await?;
     }
     let df_schema = DFSchema::try_from(schema)?;
     let cast = |v, t| Expr::Cast(expr::Cast::new(Box::new(v), t));
@@ -1375,15 +1384,13 @@ async fn prepared_decimal128_widening_and_arithmetic_roundtrip() -> Result<()> {
             "SELECT n FROM dec_input MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (A+) DEFINE A AS {pred})"
         );
         let direct = sql_plan(&ctx, &sql).await?;
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(
-                &ctx,
-                plan,
-                &[("n", DataType::Int64, false)],
-                &[vec![n.into()]],
-            )
-            .await?;
-        }
+        assert_direct_and_optimized_roundtrip_output(
+            &ctx,
+            direct,
+            &[("n", DataType::Int64, false)],
+            &[vec![n.into()]],
+        )
+        .await?;
     }
     Ok(())
 }

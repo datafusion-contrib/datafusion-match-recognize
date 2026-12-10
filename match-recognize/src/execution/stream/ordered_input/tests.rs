@@ -24,22 +24,26 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion_hash_grouped_order::PartitionRange;
 
-fn setup(
-    threshold: usize,
-) -> Result<(
+type TestInput = (
     SchemaRef,
     Arc<dyn MemoryPool>,
     PhysicalInput,
     PatternMetrics,
-)> {
+);
+
+fn setup(threshold: usize) -> Result<TestInput> {
+    setup_input(threshold, true)
+}
+
+fn setup_input(threshold: usize, partitioned: bool) -> Result<TestInput> {
     let schema = Arc::new(Schema::new(vec![Field::new("p", DataType::Float64, true)]));
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
     let memory = MemoryConsumer::new("grouped input").register(&pool);
-    let buffer = PartitionedBuffer::new(
-        Arc::clone(&schema),
-        vec![PhysicalSortExpr::new_default(Arc::new(Column::new("p", 0)))],
-        threshold,
-    );
+    let keys = partitioned
+        .then(|| PhysicalSortExpr::new_default(Arc::new(Column::new("p", 0))))
+        .into_iter()
+        .collect();
+    let buffer = PartitionedBuffer::new(Arc::clone(&schema), keys, threshold);
     let history = SharedHistoryBuffer::new(Arc::clone(&schema), memory.new_empty());
     let input = PhysicalInput::new(
         OrderedInput { buffer, history },
@@ -346,116 +350,59 @@ async fn empty_batches_enforce_abort_and_execution_deadline() -> Result<()> {
 #[tokio::test]
 async fn full_open_tail_heads_select_across_unpartitioned_split_and_grouped_inputs()
 -> Result<()> {
-    // 1. Unpartitioned stream selects as soon as buffered rows reach flush_threshold.
-    {
-        let schema =
-            Arc::new(Schema::new(vec![Field::new("p", DataType::Float64, true)]));
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let memory = MemoryConsumer::new("unpartitioned input").register(&pool);
-        let buffer = PartitionedBuffer::new(Arc::clone(&schema), vec![], 4);
-        let history = SharedHistoryBuffer::new(Arc::clone(&schema), memory.new_empty());
-        let mut input = PhysicalInput::new(
-            OrderedInput { buffer, history },
-            WorkGovernor::default(),
-            SliceControl::default(),
-            memory,
-            None,
-        );
-        let metrics = PatternMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let ordered = |len| -> Result<InputBatch> {
-            Ok(InputBatch::Ordered(
-                RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![Arc::new(Float64Array::from(vec![Some(1.0); len]))],
-                )?,
-                None,
-            ))
+    // Full open-tail heads select as soon as buffered rows reach flush_threshold across
+    // unpartitioned, partitioned (single or split [2, 2]), and grouped (`open_start < origin`)
+    // inputs.
+    for (partitioned, is_grouped, split) in [
+        (false, false, &[2, 2][..]),
+        (true, false, &[4][..]),
+        (true, false, &[2, 2][..]),
+        (true, true, &[4][..]),
+    ] {
+        let (schema, pool, mut input, metrics) = setup_input(4, partitioned)?;
+        let make_batch = |len| -> Result<InputBatch> {
+            let keys = vec![Some(1.0); len];
+            if is_grouped {
+                grouped(&schema, &keys, &[(0, len, false)])
+            } else {
+                Ok(InputBatch::Ordered(
+                    RecordBatch::try_new(
+                        Arc::clone(&schema),
+                        vec![Arc::new(Float64Array::from(keys))],
+                    )?,
+                    None,
+                ))
+            }
         };
 
-        input.admit(Some(ordered(10)?), &metrics).await?;
+        input.admit(Some(make_batch(10)?), &metrics).await?;
         let head = selected(&mut input, None).await?;
         assert_eq!((head.origin, head.end), (0, 10));
-        drop(head);
-
-        input.admit(Some(ordered(2)?), &metrics).await?;
-        assert!(input.select(None).await?.is_pending());
-        input.admit(Some(ordered(2)?), &metrics).await?;
-        let head = selected(&mut input, None).await?;
-        assert_eq!((head.origin, head.end), (10, 14));
-        let (_, partitions) = head.raw.into_parts();
-        assert_eq!(partitions.ranges, vec![0..4]);
-        assert_eq!(partitions.end, PhysicalHeadEnd::OpenTail);
-        drop((partitions, head.memory, input));
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    // 2. Partitioned stream selects a 4-row continuation identically whether
-    //    admitted as one 4-row batch or split into two 2-row batches.
-    for split in [&[4][..], &[2, 2][..]] {
-        let (schema, pool, mut input, metrics) = setup(4)?;
-        let ordered = |len| -> Result<InputBatch> {
-            Ok(InputBatch::Ordered(
-                RecordBatch::try_new(
-                    Arc::clone(&schema),
-                    vec![Arc::new(Float64Array::from(vec![Some(1.0); len]))],
-                )?,
-                None,
-            ))
+        let key = if partitioned {
+            let (_, partitions) = head.raw.into_parts();
+            let key = partitions.open_key()?;
+            drop((partitions, head.memory));
+            Some(key)
+        } else {
+            drop(head);
+            None
         };
-
-        input.admit(Some(ordered(10)?), &metrics).await?;
-        let head = selected(&mut input, None).await?;
-        assert_eq!((head.origin, head.end), (0, 10));
-        let (_, partitions) = head.raw.into_parts();
-        let key = partitions.open_key()?;
-        drop((partitions, head.memory));
 
         for (idx, &len) in split.iter().enumerate() {
-            input.admit(Some(ordered(len)?), &metrics).await?;
+            input.admit(Some(make_batch(len)?), &metrics).await?;
             if idx + 1 < split.len() {
-                assert!(input.select(Some(&key)).await?.is_pending());
+                assert!(input.select(key.as_ref()).await?.is_pending());
             } else {
-                let head = selected(&mut input, Some(&key)).await?;
+                let head = selected(&mut input, key.as_ref()).await?;
                 assert_eq!((head.origin, head.end), (10, 14));
                 let (_, partitions) = head.raw.into_parts();
-                assert!(partitions.continues_tail);
+                assert_eq!(partitions.continues_tail, partitioned);
                 assert_eq!(partitions.ranges, vec![0..4]);
                 assert_eq!(partitions.end, PhysicalHeadEnd::OpenTail);
                 drop((partitions, head.memory));
             }
         }
         drop((key, input));
-        assert_eq!(pool.reserved(), 0);
-    }
-
-    // 3. Grouped stream selects a full open continuation (`open_start < origin`).
-    {
-        let (schema, pool, mut input, metrics) = setup(4)?;
-        input
-            .admit(
-                Some(grouped(&schema, &[Some(1.0); 10], &[(0, 10, false)])?),
-                &metrics,
-            )
-            .await?;
-        let head = selected(&mut input, None).await?;
-        assert_eq!((head.origin, head.end), (0, 10));
-        let (_, partitions) = head.raw.into_parts();
-        let key = partitions.open_key()?;
-        drop((partitions, head.memory));
-
-        input
-            .admit(
-                Some(grouped(&schema, &[Some(1.0); 4], &[(0, 4, false)])?),
-                &metrics,
-            )
-            .await?;
-        let head = selected(&mut input, Some(&key)).await?;
-        assert_eq!((head.origin, head.end), (10, 14));
-        let (_, partitions) = head.raw.into_parts();
-        assert!(partitions.continues_tail);
-        assert_eq!(partitions.ranges, vec![0..4]);
-        assert_eq!(partitions.end, PhysicalHeadEnd::OpenTail);
-        drop((partitions, head.memory, key, input));
         assert_eq!(pool.reserved(), 0);
     }
 

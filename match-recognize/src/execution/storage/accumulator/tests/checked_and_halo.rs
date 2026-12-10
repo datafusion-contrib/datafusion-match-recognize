@@ -15,6 +15,41 @@
 
 use super::*;
 
+fn seal_checked_path(
+    accumulator: &MatchAccumulator,
+    rows: usize,
+    steps: Vec<PathStep>,
+) -> CheckedSelectedPath {
+    let mut validator = accumulator
+        .selected_path_validator(&(0..rows), 0, rows, SelectedPathFillOrder::Forward)
+        .unwrap();
+    for &step in &steps {
+        validator.observe(step).unwrap();
+    }
+    let start = steps.first().unwrap().row;
+    let end = steps.last().unwrap().row;
+    validator.finish(steps, start, end, end).unwrap()
+}
+
+fn publish_and_flush(
+    accumulator: &mut MatchAccumulator,
+    prepared: PreparedMatchEmission,
+    staged: &mut PendingOutput,
+    pending: &mut PendingOutput,
+    batches: &BatchCollection,
+) {
+    accumulator
+        .prepare_match_publication(staged, pending)
+        .unwrap();
+    accumulator.publish_prepared_match(prepared, staged, pending);
+    if let Some(tail) = accumulator
+        .flush_collection(batches, 0, None, false)
+        .unwrap()
+    {
+        pending.push_back(tail).unwrap();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckedChunkRoute {
     Rows,
@@ -105,22 +140,8 @@ impl CheckedChunkCase {
                 sym: Sym::from_index(1),
                 excluded: row % 2 == 0,
             })
-            .collect::<Vec<_>>();
-        let mut validator = accumulator
-            .selected_path_validator(
-                &(0..self.rows),
-                0,
-                self.rows,
-                SelectedPathFillOrder::Forward,
-            )
-            .unwrap();
-        for step in &steps {
-            validator.observe(*step).unwrap();
-        }
-        let last = AbsoluteRow::new((self.rows - 1) as u64);
-        validator
-            .finish(steps, AbsoluteRow::ZERO, last, last)
-            .unwrap()
+            .collect();
+        seal_checked_path(accumulator, self.rows, steps)
     }
 
     fn assert_private_preparation_then_publication(
@@ -178,17 +199,14 @@ impl CheckedChunkCase {
                     .all(|batch| batch.num_rows() == Self::THRESHOLD)
             );
         }
-        accumulator
-            .prepare_match_publication(&staged, &mut pending)
-            .unwrap();
-        accumulator.publish_prepared_match(prepared, &mut staged, &mut pending);
+        publish_and_flush(
+            &mut accumulator,
+            prepared,
+            &mut staged,
+            &mut pending,
+            &self.input.batches,
+        );
         assert_eq!(accumulator.take_matches_total(), 1);
-        if let Some(tail) = accumulator
-            .flush_collection(&self.input.batches, 0, None, false)
-            .unwrap()
-        {
-            pending.push_back(tail).unwrap();
-        }
         self.assert_published_output(&accumulator, &mut pending);
         assert_eq!(accumulator.path_validation_observation(), (1, self.rows));
         accumulator.validate_no_pending_builder_tail().unwrap();
@@ -203,51 +221,53 @@ impl CheckedChunkCase {
         accumulator: &MatchAccumulator,
         pending: &mut PendingOutput,
     ) {
-        if self.route == CheckedChunkRoute::Rows {
-            let values = pending
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .unwrap()
-                        .values()
-                        .iter()
-                        .copied()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(
-                values,
-                (0..self.rows as i64).collect::<Vec<_>>(),
-                "{:?}, rows={}, fields={}",
-                self.route,
-                self.rows,
-                self.fields
-            );
-            for batch in pending.iter() {
-                for (index, column) in batch.columns()
-                    [batch.num_columns() - self.fields..]
+        match self.route {
+            CheckedChunkRoute::Rows => {
+                let values = pending
                     .iter()
-                    .enumerate()
-                {
-                    let bits = column.as_any().downcast_ref::<BooleanArray>().unwrap();
-                    assert!(bits.iter().all(|value| value == Some(index == 0)));
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .unwrap()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    values,
+                    (0..self.rows as i64).collect::<Vec<_>>(),
+                    "{:?}, rows={}, fields={}",
+                    self.route,
+                    self.rows,
+                    self.fields
+                );
+                for batch in pending.iter() {
+                    for (index, column) in batch.columns()
+                        [batch.num_columns() - self.fields..]
+                        .iter()
+                        .enumerate()
+                    {
+                        let bits =
+                            column.as_any().downcast_ref::<BooleanArray>().unwrap();
+                        assert!(bits.iter().all(|value| value == Some(index == 0)));
+                    }
                 }
             }
-        } else {
-            assert_eq!(pending.len(), 1);
-            let batch = pending.pop_front().unwrap();
-            assert_eq!(batch.num_rows(), 1);
-            let value =
-                |column: &str| output_column::<Int64Array>(&batch, column).value(0);
-            assert_eq!(
-                value("id"),
-                0,
-                "the first representative survives every chunk"
-            );
-            assert_eq!(value("__mr_count_summary_0"), self.rows as i64);
-            if self.route == CheckedChunkRoute::DirectCounts {
+            CheckedChunkRoute::DirectCounts => {
+                assert_eq!(pending.len(), 1);
+                let batch = pending.pop_front().unwrap();
+                assert_eq!(batch.num_rows(), 1);
+                let value =
+                    |column: &str| output_column::<Int64Array>(&batch, column).value(0);
+                assert_eq!(
+                    value("id"),
+                    0,
+                    "the first representative survives every chunk"
+                );
+                assert_eq!(value("__mr_count_summary_0"), self.rows as i64);
                 for index in 1..self.fields {
                     assert_eq!(
                         value(&format!("__mr_count_summary_{index}")),
@@ -353,39 +373,22 @@ fn checked_selected_path_seals_extent_and_is_validated_once() {
     );
     let a = SymbolId::try_new(1, test_case.compiled.num_symbols()).unwrap();
     let mut accumulator = test_case.accumulator(16, output_spec, &[a]);
-    let steps = vec![
-        PathStep {
-            row: AbsoluteRow::ZERO,
-            sym: Sym::from_index(1),
-            excluded: true,
-        },
-        PathStep {
-            row: AbsoluteRow::new(1),
-            sym: Sym::from_index(1),
-            excluded: false,
-        },
-    ];
-    let checked = {
-        let mut validator = accumulator
-            .selected_path_validator(
-                &(0..2),
-                0,
-                test_case.batches.num_rows(),
-                SelectedPathFillOrder::Forward,
-            )
-            .unwrap();
-        for step in &steps {
-            validator.observe(*step).unwrap();
-        }
-        validator
-            .finish(
-                steps,
-                AbsoluteRow::ZERO,
-                AbsoluteRow::new(1),
-                AbsoluteRow::new(1),
-            )
-            .unwrap()
-    };
+    let checked = seal_checked_path(
+        &accumulator,
+        test_case.batches.num_rows(),
+        vec![
+            PathStep {
+                row: AbsoluteRow::ZERO,
+                sym: Sym::from_index(1),
+                excluded: true,
+            },
+            PathStep {
+                row: AbsoluteRow::new(1),
+                sym: Sym::from_index(1),
+                excluded: false,
+            },
+        ],
+    );
     assert_eq!(accumulator.path_validation_observation(), (1, 2));
 
     let mut rejected_output = PendingOutput::default();
@@ -412,27 +415,25 @@ fn checked_selected_path_seals_extent_and_is_validated_once() {
         )
         .unwrap();
     let mut pending_output = PendingOutput::default();
-    accumulator
-        .prepare_match_publication(&staged_output, &mut pending_output)
-        .unwrap();
-    accumulator.publish_prepared_match(prepared, &mut staged_output, &mut pending_output);
+    publish_and_flush(
+        &mut accumulator,
+        prepared,
+        &mut staged_output,
+        &mut pending_output,
+        &test_case.batches,
+    );
     assert_eq!(
         accumulator.path_validation_observation(),
         (1, 2),
         "checked preparation must not validate its already sealed path again"
     );
     assert_eq!(accumulator.take_matches_total(), 1);
-
-    let output = accumulator
-        .flush_collection(&test_case.batches, 0, None, false)
-        .unwrap()
+    assert_eq!(pending_output.len(), 1);
+    let output = pending_output
+        .pop_front()
         .expect("the checked excluded path must emit both ALL rows");
-    let excluded = output
-        .column_by_name(MatchMetadataColumn::Excluded.as_ref())
-        .unwrap()
-        .as_any()
-        .downcast_ref::<BooleanArray>()
-        .unwrap();
+    let excluded =
+        output_column::<BooleanArray>(&output, MatchMetadataColumn::Excluded.as_ref());
     assert_eq!(
         excluded.iter().collect::<Vec<_>>(),
         vec![Some(true), Some(false)]
@@ -511,26 +512,11 @@ fn omitted_empty_match_with_navigation_offsets_emits_no_halo_rows() {
         &[],
     );
 
-    let steps = vec![path_step(1, Sym::Empty)];
-    let checked = {
-        let mut validator = accumulator
-            .selected_path_validator(
-                &(0..3),
-                0,
-                test_case.batches.num_rows(),
-                SelectedPathFillOrder::Forward,
-            )
-            .unwrap();
-        validator.observe(steps[0]).unwrap();
-        validator
-            .finish(
-                steps,
-                AbsoluteRow::new(1),
-                AbsoluteRow::new(1),
-                AbsoluteRow::new(1),
-            )
-            .unwrap()
-    };
+    let checked = seal_checked_path(
+        &accumulator,
+        test_case.batches.num_rows(),
+        vec![path_step(1, Sym::Empty)],
+    );
 
     let mut staged_output = PendingOutput::default();
     let prepared = accumulator
@@ -573,29 +559,11 @@ fn halo_phases_flush_incrementally_at_flush_threshold() {
     );
     let output_spec = MatchRecognizeOutputSpec::with_validated_navigation_offsets(
         vec![0],
-        vec![
-            MatchMetadataColumn::Classifier,
-            MatchMetadataColumn::MatchNumber,
-            MatchMetadataColumn::MatchSequenceNumber,
-            MatchMetadataColumn::Excluded,
-        ],
+        MatchMetadataColumn::public_output().to_vec(),
         vec![],
         NavigationOffsets::try_from_raw(PREV_OFFSET, NEXT_OFFSET).unwrap(),
     );
-    let plan = ExecutableOutputPlan::try_rows(
-        test_case.schema.as_ref(),
-        output_spec,
-        Arc::from([]),
-        test_case.rows_per_match.clone(),
-        test_case.compiled.as_ref(),
-    )
-    .unwrap();
-    let mut accumulator = MatchAccumulator::try_new_unbounded(
-        Arc::clone(&test_case.compiled),
-        FLUSH_THRESHOLD,
-        plan,
-    )
-    .unwrap();
+    let mut accumulator = test_case.accumulator(FLUSH_THRESHOLD, output_spec, &[]);
 
     let steps = (PREV_OFFSET..PREV_OFFSET + MATCH_ROWS)
         .map(|row| PathStep {
@@ -603,28 +571,8 @@ fn halo_phases_flush_incrementally_at_flush_threshold() {
             sym: Sym::from_index(1),
             excluded: row == PREV_OFFSET + 1,
         })
-        .collect::<Vec<_>>();
-    let checked = {
-        let mut validator = accumulator
-            .selected_path_validator(
-                &(0..TOTAL_ROWS),
-                0,
-                test_case.batches.num_rows(),
-                SelectedPathFillOrder::Forward,
-            )
-            .unwrap();
-        for &step in &steps {
-            validator.observe(step).unwrap();
-        }
-        validator
-            .finish(
-                steps,
-                AbsoluteRow::new(PREV_OFFSET as u64),
-                AbsoluteRow::new((PREV_OFFSET + MATCH_ROWS - 1) as u64),
-                AbsoluteRow::new((PREV_OFFSET + MATCH_ROWS - 1) as u64),
-            )
-            .unwrap()
-    };
+        .collect();
+    let checked = seal_checked_path(&accumulator, TOTAL_ROWS, steps);
 
     let mut staged = PendingOutput::default();
     let mut progress = accumulator
@@ -677,24 +625,26 @@ fn halo_phases_flush_incrementally_at_flush_threshold() {
     assert_eq!(accumulator.len(), TOTAL_ROWS % FLUSH_THRESHOLD);
 
     let mut pending = PendingOutput::default();
-    accumulator
-        .prepare_match_publication(&staged, &mut pending)
-        .unwrap();
-    accumulator.publish_prepared_match(prepared, &mut staged, &mut pending);
+    publish_and_flush(
+        &mut accumulator,
+        prepared,
+        &mut staged,
+        &mut pending,
+        &test_case.batches,
+    );
     assert_eq!(accumulator.take_matches_total(), 1);
-    if let Some(tail) = accumulator
-        .flush_collection(&test_case.batches, 0, None, false)
-        .unwrap()
-    {
-        pending.push_back(tail).unwrap();
-    }
     accumulator.validate_no_pending_builder_tail().unwrap();
 
-    let values = pending
-        .iter()
-        .flat_map(|batch| output_column::<Int64Array>(batch, "value").iter())
-        .collect::<Vec<_>>();
-    assert_eq!(values, (0..TOTAL_ROWS as i64).map(Some).collect::<Vec<_>>());
+    let i64_col = |name| {
+        pending
+            .iter()
+            .flat_map(|batch| output_column::<Int64Array>(batch, name).iter())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        i64_col("value"),
+        (0..TOTAL_ROWS as i64).map(Some).collect::<Vec<_>>()
+    );
 
     let classifiers = pending
         .iter()
@@ -712,25 +662,11 @@ fn halo_phases_flush_incrementally_at_flush_threshold() {
         .collect::<Vec<_>>();
     assert_eq!(classifiers, expected_classifiers);
 
-    let match_numbers = pending
-        .iter()
-        .flat_map(|batch| {
-            output_column::<Int64Array>(batch, MatchMetadataColumn::MatchNumber.as_ref())
-                .iter()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(match_numbers, vec![Some(7); TOTAL_ROWS]);
+    assert_eq!(
+        i64_col(MatchMetadataColumn::MatchNumber.as_ref()),
+        vec![Some(7); TOTAL_ROWS]
+    );
 
-    let sequences = pending
-        .iter()
-        .flat_map(|batch| {
-            output_column::<Int64Array>(
-                batch,
-                MatchMetadataColumn::MatchSequenceNumber.as_ref(),
-            )
-            .iter()
-        })
-        .collect::<Vec<_>>();
     let expected_sequences = (0..PREV_OFFSET)
         .map(|row| Some(-((PREV_OFFSET - row) as i64)))
         .chain((1..=MATCH_ROWS as i64).map(Some))
@@ -738,7 +674,10 @@ fn halo_phases_flush_incrementally_at_flush_threshold() {
             Some(crate::core::MAX_VALID_MATCH_SEQUENCE_NUMBER + 1 + rel as i64)
         }))
         .collect::<Vec<_>>();
-    assert_eq!(sequences, expected_sequences);
+    assert_eq!(
+        i64_col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
+        expected_sequences
+    );
 
     let excluded = pending
         .iter()
@@ -798,16 +737,13 @@ fn wide_non_reduction_direct_counts_scales_chunk_limit_by_summary_width() {
     };
     assert_eq!(chunks, ROWS);
     let mut pending = PendingOutput::default();
-    accumulator
-        .prepare_match_publication(&staged, &mut pending)
-        .unwrap();
-    accumulator.publish_prepared_match(prepared, &mut staged, &mut pending);
-    if let Some(tail) = accumulator
-        .flush_collection(&test_case.input.batches, 0, None, false)
-        .unwrap()
-    {
-        pending.push_back(tail).unwrap();
-    }
+    publish_and_flush(
+        &mut accumulator,
+        prepared,
+        &mut staged,
+        &mut pending,
+        &test_case.input.batches,
+    );
     test_case.assert_published_output(&accumulator, &mut pending);
     accumulator.validate_no_pending_builder_tail().unwrap();
 }

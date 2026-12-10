@@ -129,12 +129,13 @@ async fn chained_one_row_and_row_stream_matchers_roundtrip() -> Result<()> {
         vec![1_i64.into(), 1_i64.into(), "HIGH".into(), 30_i64.into()],
         vec![2_i64.into(), 1_i64.into(), "HIGH".into(), 11_i64.into()],
     ];
-    let optimized = ctx.state().optimize(&chained_all_rows)?;
-    for plan in [chained_all_rows, optimized] {
-        assert_roundtrip_output(&ctx, plan, &all_rows_columns, &all_rows_expected)
-            .await?;
-    }
-    Ok(())
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        chained_all_rows,
+        &all_rows_columns,
+        &all_rows_expected,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -174,21 +175,16 @@ async fn aliased_reserved_inputs_and_table_symbol_qualifiers_roundtrip() -> Resu
         "#,
     )
     .await?;
-    for plan in [
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
         aliased_reserved.clone(),
-        ctx.state().optimize(&aliased_reserved)?,
-    ] {
-        assert_roundtrip_output(
-            &ctx,
-            plan,
-            &[
-                ("last_v", DataType::Int64, true),
-                ("cnt", DataType::Int64, false),
-            ],
-            &[vec![30_i64.into(), 3_i64.into()]],
-        )
-        .await?;
-    }
+        &[
+            ("last_v", DataType::Int64, true),
+            ("cnt", DataType::Int64, false),
+        ],
+        &[vec![30_i64.into(), 3_i64.into()]],
+    )
+    .await?;
 
     // CTE hides table name `t` so pattern symbol `t` is valid in SQL;
     // Substrait drops `SubqueryAlias: clean` and restores qualifier `t`.
@@ -211,21 +207,16 @@ async fn aliased_reserved_inputs_and_table_symbol_qualifiers_roundtrip() -> Resu
         "#,
     )
     .await?;
-    for plan in [
-        aliased_qualifier.clone(),
-        ctx.state().optimize(&aliased_qualifier)?,
-    ] {
-        assert_roundtrip_output(
-            &ctx,
-            plan,
-            &[
-                ("company", DataType::Utf8, true),
-                ("cnt", DataType::Int64, false),
-            ],
-            &[vec!["acme".into(), 3_i64.into()]],
-        )
-        .await?;
-    }
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        aliased_qualifier,
+        &[
+            ("company", DataType::Utf8, true),
+            ("cnt", DataType::Int64, false),
+        ],
+        &[vec!["acme".into(), 3_i64.into()]],
+    )
+    .await?;
 
     // CompletePlan (semantic_node=false) continues to reject reserved __mr_*
     // columns on its input schema rather than renaming them silently.
@@ -428,9 +419,13 @@ async fn one_row_summary_roundtrip_preserves_identities_across_stored_column_shi
         ),
     ] {
         let direct = sql_plan(&ctx, sql).await?;
-        for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-            assert_roundtrip_output(&ctx, plan, &columns, &expected_rows).await?;
-        }
+        assert_direct_and_optimized_roundtrip_output(
+            &ctx,
+            direct,
+            &columns,
+            &expected_rows,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -709,13 +704,13 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
         ("without_else", DataType::Int64, true),
     ];
     let cast_null_expected = [vec![2_i64.into(), ScalarValue::Int64(None)]];
-    for plan in [
-        direct_cast_null.clone(),
-        ctx.state().optimize(&direct_cast_null)?,
-    ] {
-        assert_roundtrip_output(&ctx, plan, &cast_null_columns, &cast_null_expected)
-            .await?;
-    }
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        direct_cast_null,
+        &cast_null_columns,
+        &cast_null_expected,
+    )
+    .await?;
 
     // Direction 2: `CASE LAST(A.value) WHEN <Date64 literal> THEN ...` in OneRowNode.
     ctx.register_batch(
@@ -798,10 +793,13 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
         ("matched_without_else", DataType::Int64, true),
     ];
     let date64_expected = [vec![10_i64.into(), 10_i64.into()]];
-    for plan in [date64_plan.clone(), ctx.state().optimize(&date64_plan)?] {
-        assert_roundtrip_output(&ctx, plan, &date64_columns, &date64_expected).await?;
-    }
-    Ok(())
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        date64_plan,
+        &date64_columns,
+        &date64_expected,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -824,17 +822,7 @@ async fn one_row_unqualified_simple_case_over_not_null_columns_roundtrips() -> R
              ONE ROW PER MATCH PATTERN (A+) DEFINE A AS true)",
     )
     .await?;
-    let src = match_recognize_node(&ordinary)
-        .unwrap()
-        .bound_source()
-        .unwrap();
-    let mut pctx = crate::planning::DefaultMatchRecognizePlanningContext::new();
-    let native = plan_match_recognize_native_one_row_node_from_source_with_capabilities(
-        &mut pctx,
-        src.input().clone(),
-        src.canonical_spec().as_spec().clone(),
-        src.capabilities(),
-    )?;
+    let native = native_one_row_node(&ordinary)?;
     let node = match_recognize_node(&native).unwrap();
     assert!(node.program().output().finalizes_selected_summaries());
     let aliases = ["s_else", "s_no_else", "s_qual"];
@@ -868,7 +856,12 @@ async fn one_row_unqualified_simple_case_over_not_null_columns_roundtrips() -> R
         panic!()
     };
     let mut legacy = decode_detail_payload(ext.detail.as_ref().unwrap())?;
-    let src_s = src.input().schema();
+    let src_s = match_recognize_node(&ordinary)
+        .unwrap()
+        .bound_source()
+        .unwrap()
+        .input()
+        .schema();
     let leg_s = MatchRecognizeOutputSpec::full_from(src_s, &["A".into()])
         .build_df_schema(src_s)?;
     let b = Box::new;
@@ -937,16 +930,7 @@ async fn one_row_colliding_non_volatile_summaries_roundtrip() -> Result<()> {
     )";
 
     let ordinary = sql_plan(&ctx, &format!("SELECT s1, s2, b1, b2 {body}")).await?;
-    let source = match_recognize_node(&ordinary)
-        .expect("one-row matcher")
-        .bound_source()
-        .expect("bound source");
-    let native = plan_match_recognize_native_one_row_node_from_source_with_capabilities(
-        &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
-        source.input().clone(),
-        source.canonical_spec().as_spec().clone(),
-        source.capabilities(),
-    )?;
+    let native = native_one_row_node(&ordinary)?;
     let node = match_recognize_node(&native).expect("native one-row matcher");
     assert!(node.program().output().finalizes_selected_summaries());
     let summary_cols: Vec<String> = node
@@ -971,9 +955,8 @@ async fn one_row_colliding_non_volatile_summaries_roundtrip() -> Result<()> {
         ("b2", DataType::Int64, true),
     ];
     let expected = [vec![1_i64.into(), 1_i64.into(), 2_i64.into(), 2_i64.into()]];
-    for plan in [direct.clone(), ctx.state().optimize(&direct)?] {
-        assert_roundtrip_output(&ctx, plan, &columns, &expected).await?;
-    }
+    assert_direct_and_optimized_roundtrip_output(&ctx, direct, &columns, &expected)
+        .await?;
 
     let pruned = LogicalPlanBuilder::from(native)
         .project(vec![
@@ -1542,17 +1525,7 @@ async fn bare_decoded_wire_types_roundtrip_prepared_windows_and_one_row_summarie
              ORDER BY mn"
         );
         let ordinary = sql_plan(&ctx, &one_row_sql).await?;
-        let source = match_recognize_node(&ordinary)
-            .expect("one-row matcher")
-            .bound_source()
-            .expect("bound source");
-        let native =
-            plan_match_recognize_native_one_row_node_from_source_with_capabilities(
-                &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
-                source.input().clone(),
-                source.canonical_spec().as_spec().clone(),
-                source.capabilities(),
-            )?;
+        let native = native_one_row_node(&ordinary)?;
         let optimized_native = state.optimize(&native)?;
         for (stage, plan) in [("direct", native), ("optimized", optimized_native)] {
             let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
@@ -1669,16 +1642,7 @@ async fn compound_non_null_literal_defaults_roundtrip_prepared_windows_and_one_r
         )
         ORDER BY mn";
     let ordinary = sql_plan(&ctx, one_row_sql).await?;
-    let source = match_recognize_node(&ordinary)
-        .expect("one-row matcher")
-        .bound_source()
-        .expect("bound source");
-    let native = plan_match_recognize_native_one_row_node_from_source_with_capabilities(
-        &mut crate::planning::DefaultMatchRecognizePlanningContext::new(),
-        source.input().clone(),
-        source.canonical_spec().as_spec().clone(),
-        source.capabilities(),
-    )?;
+    let native = native_one_row_node(&ordinary)?;
     let optimized_native = state.optimize(&native)?;
     for (stage, plan) in [("direct", native), ("optimized", optimized_native)] {
         let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
@@ -1829,17 +1793,13 @@ async fn pre_window_factored_whole_and_partial_predicates_preserve_caller_window
         direct.display_indent()
     );
 
-    let state = ctx.state();
-    for plan in [direct.clone(), state.optimize(&direct)?] {
-        assert_roundtrip_output(
-            &ctx,
-            plan,
-            &[("out_rn", DataType::UInt64, true)],
-            &[vec![4_u64.into()]],
-        )
-        .await?;
-    }
-    Ok(())
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        direct,
+        &[("out_rn", DataType::UInt64, true)],
+        &[vec![4_u64.into()]],
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1909,9 +1869,11 @@ async fn filtered_dual_registered_window_measure_preserves_filter_on_roundtrip()
         vec![2_i64.into(), ScalarValue::Int64(None)],
         vec![3_i64.into(), 14_i64.into()],
     ];
-    let state = ctx.state();
-    for plan in [direct.clone(), state.optimize(&direct)?] {
-        assert_roundtrip_output(&ctx, plan, &expected_columns, &expected_rows).await?;
-    }
-    Ok(())
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        direct,
+        &expected_columns,
+        &expected_rows,
+    )
+    .await
 }

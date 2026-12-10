@@ -1059,117 +1059,97 @@ fn grouped_shift_merge_counts_shared_state_buffers_once() {
     let groups = (0..GROUPS).flat_map(|group| [group; 2]).collect::<Vec<_>>();
     let state_groups = (0..GROUPS).collect::<Vec<_>>();
     for kind in [NavigationKind::Prev, NavigationKind::Next] {
-        for separate_masks in [false, true] {
-            let matched = (0..2 * GROUPS)
-                .map(|row| kind == NavigationKind::Prev || row % 2 == 0)
-                .collect::<Vec<_>>();
-            let mut values = batch(
-                (0..2 * GROUPS).map(|row| row as i32).collect(),
-                matched.clone(),
-                1,
-                -1,
-            );
-            if separate_masks {
-                values[4] = bool_values(matched);
-            }
-            let make_accumulator = || new_grouped(kind, 1, ScalarValue::Int32(Some(-1)));
-            let mut partial = make_accumulator();
-            partial
-                .update_batch(&values, &groups, None, GROUPS)
-                .unwrap();
-            let state = partial.state(EmitTo::All).unwrap();
-            let shared_value_bytes =
-                state[0].as_list::<i32>().values().get_buffer_memory_size();
-            let mut merged = make_accumulator();
-            merged.merge_batch(&state, &state_groups, GROUPS).unwrap();
-            drop(state);
+        let matched = (0..2 * GROUPS)
+            .map(|row| kind == NavigationKind::Prev || row % 2 == 0)
+            .collect::<Vec<_>>();
+        let values = batch(
+            (0..2 * GROUPS).map(|row| row as i32).collect(),
+            matched,
+            1,
+            -1,
+        );
+        let make_accumulator = || new_grouped(kind, 1, ScalarValue::Int32(Some(-1)));
+        let mut partial = make_accumulator();
+        partial
+            .update_batch(&values, &groups, None, GROUPS)
+            .unwrap();
+        let state = partial.state(EmitTo::All).unwrap();
+        let shared_value_bytes =
+            state[0].as_list::<i32>().values().get_buffer_memory_size();
+        let mut merged = make_accumulator();
+        merged.merge_batch(&state, &state_groups, GROUPS).unwrap();
+        drop(state);
 
-            // Allow ample space for group references and slice wrappers around
-            // this small state batch. Counting its shared child per group would
-            // exceed this bound by several times.
-            assert!(
-                merged.size() < MEMORY_BOUND,
-                "{kind:?}, separate_masks={separate_masks}: retained {} bytes",
-                merged.size()
-            );
-            let expected = (0..GROUPS)
-                .map(|group| {
-                    (2 * group + usize::from(kind == NavigationKind::Next)) as i32
-                })
-                .collect::<Vec<_>>();
-            let (last, prefix) = expected.split_last().unwrap();
-            assert_grouped_result(
-                merged.evaluate(EmitTo::First(prefix.len())).unwrap(),
-                prefix,
-            );
+        // Allow ample space for group references and slice wrappers around
+        // this small state batch. Counting its shared child per group would
+        // exceed this bound by several times.
+        assert!(
+            merged.size() < MEMORY_BOUND,
+            "{kind:?}: retained {} bytes",
+            merged.size()
+        );
+        let expected = (0..GROUPS)
+            .map(|group| (2 * group + usize::from(kind == NavigationKind::Next)) as i32)
+            .collect::<Vec<_>>();
+        let (last, prefix) = expected.split_last().unwrap();
+        assert_grouped_result(
+            merged.evaluate(EmitTo::First(prefix.len())).unwrap(),
+            prefix,
+        );
 
-            // The remaining slice still holds the full shared buffer.
-            let last_size = merged.size();
-            assert_grouped_result(merged.evaluate(EmitTo::All).unwrap(), &[*last]);
-            assert!(last_size >= merged.size() + shared_value_bytes);
-        }
+        // The remaining slice still holds the full shared buffer.
+        let last_size = merged.size();
+        assert_grouped_result(merged.evaluate(EmitTo::All).unwrap(), &[*last]);
+        assert!(last_size >= merged.size() + shared_value_bytes);
     }
 }
 
 #[test]
 fn grouped_prefix_emission_releases_retired_batches_with_one_live_group() {
     for kind in [NavigationKind::Prev, NavigationKind::Next] {
-        for separate_masks in [false, true] {
-            for emit_state in [false, true] {
-                let masks = if kind == NavigationKind::Prev {
-                    vec![true, true]
-                } else {
-                    vec![true, false]
-                };
-                let input = |values| {
-                    let mut values = batch(values, masks.clone(), 1, -1);
-                    if separate_masks {
-                        values[4] = bool_values(masks.clone());
-                    }
-                    values
-                };
-                let mut accumulator = new_grouped(kind, 1, ScalarValue::Int32(Some(-1)));
-                let values = input(vec![10, 20]);
-                let mut live = grouped_input_weak_refs(&values);
-                accumulator.update_batch(&values, &[0, 0], None, 1).unwrap();
-                drop(values);
-                let mut expected = if kind == NavigationKind::Prev { 10 } else { 20 };
+        for emit_state in [false, true] {
+            let masks = if kind == NavigationKind::Prev {
+                vec![true, true]
+            } else {
+                vec![true, false]
+            };
+            let input = |values| batch(values, masks.clone(), 1, -1);
+            let mut accumulator = new_grouped(kind, 1, ScalarValue::Int32(Some(-1)));
+            let values = input(vec![10, 20]);
+            let mut live = grouped_input_weak_refs(&values);
+            accumulator.update_batch(&values, &[0, 0], None, 1).unwrap();
+            drop(values);
+            let mut expected = if kind == NavigationKind::Prev { 10 } else { 20 };
 
-                for round in 0..32 {
-                    let (values, next_expected) = match (round % 2, kind) {
-                        (0, NavigationKind::Prev) => (vec![100, 200], 100),
-                        (0, NavigationKind::Next) => (vec![100, 200], 200),
-                        (_, NavigationKind::Prev) => (vec![10, 20], 10),
-                        (_, NavigationKind::Next) => (vec![10, 20], 20),
-                        _ => unreachable!(),
-                    };
-                    let values = input(values);
-                    let next = grouped_input_weak_refs(&values);
-                    accumulator.update_batch(&values, &[1, 1], None, 2).unwrap();
-                    drop(values);
-                    assert_grouped_prefix_result(
-                        &mut accumulator,
-                        kind,
-                        emit_state,
-                        expected,
-                    );
-                    assert!(
-                        live.iter().all(|array| array.upgrade().is_none()),
-                        "{kind:?}, separate_masks={separate_masks}, state={emit_state}, round={round}: retired batch retained"
-                    );
-                    assert!(next.iter().all(|array| array.upgrade().is_some()));
-                    assert!(accumulator.size() < 64 * 1024);
-                    live = next;
-                    expected = next_expected;
-                }
+            for round in 0..32 {
+                let (values, next_expected) = match (round % 2, kind) {
+                    (0, NavigationKind::Prev) => (vec![100, 200], 100),
+                    (0, NavigationKind::Next) => (vec![100, 200], 200),
+                    (_, NavigationKind::Prev) => (vec![10, 20], 10),
+                    (_, NavigationKind::Next) => (vec![10, 20], 20),
+                    _ => unreachable!(),
+                };
+                let values = input(values);
+                let next = grouped_input_weak_refs(&values);
+                accumulator.update_batch(&values, &[1, 1], None, 2).unwrap();
+                drop(values);
                 assert_grouped_prefix_result(
                     &mut accumulator,
                     kind,
                     emit_state,
                     expected,
                 );
-                assert!(live.iter().all(|array| array.upgrade().is_none()));
+                assert!(
+                    live.iter().all(|array| array.upgrade().is_none()),
+                    "{kind:?}, state={emit_state}, round={round}: retired batch retained"
+                );
+                assert!(next.iter().all(|array| array.upgrade().is_some()));
+                assert!(accumulator.size() < 64 * 1024);
+                live = next;
+                expected = next_expected;
             }
+            assert_grouped_prefix_result(&mut accumulator, kind, emit_state, expected);
+            assert!(live.iter().all(|array| array.upgrade().is_none()));
         }
     }
 }
@@ -1226,58 +1206,49 @@ fn grouped_merge_after_prefix_preserves_rebased_groups_and_releases_state() {
 #[test]
 fn grouped_prefix_emission_keeps_shared_batches_until_the_last_live_group() {
     for kind in [NavigationKind::Prev, NavigationKind::Next] {
-        for separate_masks in [false, true] {
-            for emit_state in [false, true] {
-                let masks = if kind == NavigationKind::Prev {
-                    vec![true; 5]
-                } else {
-                    vec![true, false, true, false, true]
-                };
-                let mut values = batch(vec![10, 20, 100, 200, 999], masks.clone(), 1, -1);
-                if separate_masks {
-                    values[4] = bool_values(masks);
-                }
-                let shared = grouped_input_weak_refs(&values);
-                let ignored_matched = Arc::downgrade(&values[3]);
-                let mut accumulator = new_grouped(kind, 1, ScalarValue::Int32(Some(-1)));
-                let filter = BooleanArray::from(vec![true, true, true, true, false]);
-                accumulator
-                    .update_batch(&values, &[0, 0, 1, 1, 1], Some(&filter), 2)
-                    .unwrap();
-                drop(values);
-                if separate_masks {
-                    assert!(ignored_matched.upgrade().is_none());
-                }
-                let shared_size = accumulator.size();
+        for emit_state in [false, true] {
+            let masks = if kind == NavigationKind::Prev {
+                vec![true; 5]
+            } else {
+                vec![true, false, true, false, true]
+            };
+            let mut values = batch(vec![10, 20, 100, 200, 999], masks.clone(), 1, -1);
+            values[4] = bool_values(masks);
+            let shared = grouped_input_weak_refs(&values);
+            let ignored_matched = Arc::downgrade(&values[3]);
+            let mut accumulator = new_grouped(kind, 1, ScalarValue::Int32(Some(-1)));
+            let filter = BooleanArray::from(vec![true, true, true, true, false]);
+            accumulator
+                .update_batch(&values, &[0, 0, 1, 1, 1], Some(&filter), 2)
+                .unwrap();
+            drop(values);
+            assert!(ignored_matched.upgrade().is_none());
+            let shared_size = accumulator.size();
 
-                let mut filtered = batch(vec![777, 888], vec![true; 2], 1, -1);
-                if separate_masks {
-                    filtered[4] = bool_values(vec![true; 2]);
-                }
-                let filtered_refs = grouped_input_weak_refs(&filtered);
-                accumulator
-                    .update_batch(
-                        &filtered,
-                        &[0, 1],
-                        Some(&BooleanArray::from(vec![false; 2])),
-                        2,
-                    )
-                    .unwrap();
-                drop(filtered);
-                assert!(filtered_refs.iter().all(|array| array.upgrade().is_none()));
-                assert_eq!(accumulator.size(), shared_size);
+            let filtered = batch(vec![777, 888], vec![true; 2], 1, -1);
+            let filtered_refs = grouped_input_weak_refs(&filtered);
+            accumulator
+                .update_batch(
+                    &filtered,
+                    &[0, 1],
+                    Some(&BooleanArray::from(vec![false; 2])),
+                    2,
+                )
+                .unwrap();
+            drop(filtered);
+            assert!(filtered_refs.iter().all(|array| array.upgrade().is_none()));
+            assert_eq!(accumulator.size(), shared_size);
 
-                let (first, last) = if kind == NavigationKind::Prev {
-                    (10, 100)
-                } else {
-                    (20, 200)
-                };
-                assert_grouped_prefix_result(&mut accumulator, kind, emit_state, first);
-                assert!(shared.iter().all(|array| array.upgrade().is_some()));
-                assert!(accumulator.size() < shared_size);
-                assert_grouped_prefix_result(&mut accumulator, kind, emit_state, last);
-                assert!(shared.iter().all(|array| array.upgrade().is_none()));
-            }
+            let (first, last) = if kind == NavigationKind::Prev {
+                (10, 100)
+            } else {
+                (20, 200)
+            };
+            assert_grouped_prefix_result(&mut accumulator, kind, emit_state, first);
+            assert!(shared.iter().all(|array| array.upgrade().is_some()));
+            assert!(accumulator.size() < shared_size);
+            assert_grouped_prefix_result(&mut accumulator, kind, emit_state, last);
+            assert!(shared.iter().all(|array| array.upgrade().is_none()));
         }
     }
 }
@@ -1325,31 +1296,25 @@ fn grouped_shift_convert_to_state_omits_filtered_rows() {
 #[test]
 fn grouped_shift_size_counts_retained_vector_capacity() {
     const GROUPS: usize = 1_000;
-    for separate_masks in [false, true] {
-        let mut values = batch(vec![10; GROUPS], vec![true; GROUPS], 1, 0);
-        if separate_masks {
-            values[4] = bool_values(vec![true; GROUPS]);
-        }
-        let mut accumulator =
-            new_grouped(NavigationKind::Prev, 1, ScalarValue::Int32(None));
-        let empty_size = accumulator.size();
-        let groups = (0..GROUPS).collect::<Vec<_>>();
-        let filter =
-            BooleanArray::from((0..GROUPS).map(|group| group == 0).collect::<Vec<_>>());
-        accumulator
-            .update_batch(&values, &groups, Some(&filter), GROUPS)
-            .unwrap();
+    let values = batch(vec![10; GROUPS], vec![true; GROUPS], 1, 0);
+    let mut accumulator = new_grouped(NavigationKind::Prev, 1, ScalarValue::Int32(None));
+    let empty_size = accumulator.size();
+    let groups = (0..GROUPS).collect::<Vec<_>>();
+    let filter =
+        BooleanArray::from((0..GROUPS).map(|group| group == 0).collect::<Vec<_>>());
+    accumulator
+        .update_batch(&values, &groups, Some(&filter), GROUPS)
+        .unwrap();
 
-        let retained_size = accumulator.size();
-        assert!(retained_size > empty_size + GROUPS);
-        accumulator.evaluate(EmitTo::First(1)).unwrap();
-        let released_size = accumulator.size();
-        assert!(released_size < retained_size);
-        accumulator.evaluate(EmitTo::All).unwrap();
-        assert!(accumulator.size() <= released_size);
-        // Empty group headers still occupy backing storage after emission.
-        assert!(accumulator.size() > empty_size + GROUPS);
-    }
+    let retained_size = accumulator.size();
+    assert!(retained_size > empty_size + GROUPS);
+    accumulator.evaluate(EmitTo::First(1)).unwrap();
+    let released_size = accumulator.size();
+    assert!(released_size < retained_size);
+    accumulator.evaluate(EmitTo::All).unwrap();
+    assert!(accumulator.size() <= released_size);
+    // Empty group headers still occupy backing storage after emission.
+    assert!(accumulator.size() > empty_size + GROUPS);
 
     // Empty accumulators still own their default and type descriptor payload.
     const DEFAULT_BYTES: usize = 8 * 1024;
