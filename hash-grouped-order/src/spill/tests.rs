@@ -405,13 +405,25 @@ async fn radix_split_reuses_indices_without_extra_headroom() -> Result<()> {
     assert!(radix.bucket_counts.iter().all(|&count| count > 0));
     assert!(radix.buckets.iter().all(|b| b.staged.is_empty()));
     let indices_ptr = radix.row_indices.as_ptr();
-    let expected: Vec<Vec<u32>> = (0..radix.buckets.len())
-        .map(|b| {
-            let start = radix.bucket_offsets[b] as usize;
-            let end = radix.bucket_offsets[b + 1] as usize;
-            radix.row_indices[start..end].to_vec()
-        })
-        .collect();
+    let mut hashes = vec![0; batch.num_rows()];
+    create_hashes(
+        &[Arc::clone(batch.column(0))],
+        &radix.random_state,
+        &mut hashes,
+    )?;
+    let mut expected = vec![Vec::new(); radix.buckets.len()];
+    for (row, hash) in hashes.into_iter().enumerate() {
+        expected[((hash >> radix.shift) as usize) & radix.bucket_mask].push(row as u32);
+    }
+    assert!(expected.iter().all(|rows| !rows.is_empty()));
+    let mut all_expected: Vec<u32> = expected.iter().flatten().copied().collect();
+    all_expected.sort_unstable();
+    assert_eq!(all_expected, (0..32_u32).collect::<Vec<_>>());
+    for (b, expected_rows) in expected.iter().enumerate() {
+        let start = radix.bucket_offsets[b] as usize;
+        let end = radix.bucket_offsets[b + 1] as usize;
+        assert_eq!(&radix.row_indices[start..end], expected_rows.as_slice());
+    }
     assert_eq!(radix.append_batch(&batch)?, Some(()));
     assert_eq!(radix.row_indices.as_ptr(), indices_ptr);
     assert_eq!(radix.scratch_bytes, retained);
@@ -1095,11 +1107,8 @@ async fn dictionary_spill_file_handle_admission_and_peer_bucket_flush() -> Resul
 #[tokio::test]
 async fn dictionary_external_sort_fallback_releases_buffered_batches_incrementally()
 -> Result<()> {
-    use crate::config::{GroupEmitOrder, HashGroupedOrderConfig, InputOrderHint};
+    use crate::config::{GroupEmitOrder, InputOrderHint};
     use crate::engine::{InMemoryGroupedEngine, IngestOutcome};
-    use crate::stream::HashGroupedOrderStream;
-    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-    use datafusion::prelude::SessionConfig;
 
     let make_dict_batch = |payload_bytes: usize| -> Result<RecordBatch> {
         let payload = "d".repeat(payload_bytes);
@@ -1122,16 +1131,14 @@ async fn dictionary_external_sort_fallback_releases_buffered_batches_incremental
     for _ in 0..=num_buffered {
         batches.push(make_dict_batch(payload_bytes)?);
     }
-    let schema = batches[0].schema();
-    let partition_by: Vec<Arc<dyn PhysicalExpr>> = vec![Arc::new(Column::new("p", 0))];
 
     // Probe exact peak reservation after ingesting `num_buffered` batches so the
     // final batch triggers `NeedsSpill` while all earlier batches stay buffered.
     let probe_pool: Arc<dyn MemoryPool> =
         Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
     let mut probe_engine = InMemoryGroupedEngine::try_new(
-        Arc::clone(&schema),
-        partition_by.clone(),
+        batches[0].schema(),
+        vec![Arc::new(Column::new("p", 0))],
         vec![SortOptions::default()],
         vec![],
         GroupEmitOrder::PartitionKeyOrder,
@@ -1164,46 +1171,13 @@ async fn dictionary_external_sort_fallback_releases_buffered_batches_incremental
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_size));
     let drain_cap = MemoryConsumer::new("sort headroom cap").register(&pool);
     drain_cap.try_grow(sort_headroom)?;
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool))
-        .build_arc()?;
-    let session = SessionConfig::new().with_sort_spill_reservation_bytes(8 * 1024);
-    let task = Arc::new(
-        TaskContext::default()
-            .with_session_config(session)
-            .with_runtime(runtime),
-    );
-    let metrics_set = ExecutionPlanMetricsSet::new();
-    let metrics = HashGroupedOrderMetrics::new(&metrics_set, 0);
-    let upstream = Box::pin(RecordBatchStreamAdapter::new(
-        Arc::clone(&schema),
-        futures::stream::iter(batches.into_iter().map(Ok)),
-    ));
-    let mut stream = HashGroupedOrderStream::new(
-        upstream,
-        partition_by,
-        vec![SortOptions::default()],
+    let (mut stream, metrics) = test_hgo_stream(
+        batches.into_iter().map(Ok).collect(),
         vec![],
-        HashGroupedOrderConfig {
-            emit_order: GroupEmitOrder::PartitionKeyOrder,
-            target_batch_size: Some(4),
-            cooperative: CooperativeBudget {
-                rows_per_quantum: 4,
-                poll_time_slice: None,
-                yield_every_quantum: true,
-            },
-            spill: SpillConfig {
-                spill_buffer_rows: 4,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        None,
-        None,
-        metrics,
-        task,
-        0,
-    );
+        GroupEmitOrder::PartitionKeyOrder,
+        (4, 4, true),
+        &pool,
+    )?;
 
     // Polls 1..=num_buffered ingest the buffered batches (yielding once per batch).
     // Poll num_buffered + 1 hits NeedsSpill on the final batch, enters
@@ -1245,18 +1219,13 @@ async fn dictionary_external_sort_fallback_releases_buffered_batches_incremental
         .flat_map(|k| std::iter::repeat_n(k, num_buffered + 1))
         .collect();
     assert_eq!(actual_keys, expected_keys);
-    let fallbacks = metrics_set
-        .clone_inner()
-        .aggregate_by_name()
-        .sum_by_name("hash_group_external_sort_fallbacks")
-        .unwrap()
-        .as_usize();
-    assert_eq!(fallbacks, 1);
+    assert_eq!(metrics.external_sort_fallbacks.value(), 1);
     Ok(())
 }
 
-fn test_hgo_stream(
+fn test_hgo_stream_with(
     items: Vec<Result<RecordBatch>>,
+    partition_by: Vec<Arc<dyn PhysicalExpr>>,
     order_by: Vec<datafusion::physical_expr_common::sort_expr::PhysicalSortExpr>,
     emit_order: crate::config::GroupEmitOrder,
     (batch_rows, quantum_rows, yield_every): (usize, usize, bool),
@@ -1293,13 +1262,14 @@ fn test_hgo_stream(
         },
         ..Default::default()
     };
+    let sort_options = vec![SortOptions::default(); partition_by.len()];
     let stream = crate::stream::HashGroupedOrderStream::new(
         Box::pin(RecordBatchStreamAdapter::new(
             schema,
             futures::stream::iter(items),
         )),
-        vec![Arc::new(Column::new("p", 0))],
-        vec![SortOptions::default()],
+        partition_by,
+        sort_options,
         order_by,
         config,
         None,
@@ -1309,6 +1279,26 @@ fn test_hgo_stream(
         0,
     );
     Ok((stream, metrics))
+}
+
+fn test_hgo_stream(
+    items: Vec<Result<RecordBatch>>,
+    order_by: Vec<datafusion::physical_expr_common::sort_expr::PhysicalSortExpr>,
+    emit_order: crate::config::GroupEmitOrder,
+    budget: (usize, usize, bool),
+    pool: &Arc<dyn MemoryPool>,
+) -> Result<(
+    crate::stream::HashGroupedOrderStream,
+    HashGroupedOrderMetrics,
+)> {
+    test_hgo_stream_with(
+        items,
+        vec![Arc::new(Column::new("p", 0))],
+        order_by,
+        emit_order,
+        budget,
+        pool,
+    )
 }
 
 fn probe_first_batch_with(
@@ -1610,42 +1600,14 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
         ],
     ] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(part_err_limit));
-        let rt = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::clone(&pool))
-            .build_arc()?;
-        let task = Arc::new(
-            TaskContext::default()
-                .with_session_config(
-                    datafusion::prelude::SessionConfig::new().with_batch_size(20_480),
-                )
-                .with_runtime(rt),
-        );
-        let config = crate::config::HashGroupedOrderConfig {
-            emit_order: GroupEmitOrder::PartitionKeyOrder,
-            target_batch_size: Some(20_480),
-            spill: SpillConfig {
-                spill_buffer_rows: 20_480,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let metrics_set = ExecutionPlanMetricsSet::new();
-        let metrics = HashGroupedOrderMetrics::new(&metrics_set, 0);
-        let mut stream = crate::stream::HashGroupedOrderStream::new(
-            Box::pin(RecordBatchStreamAdapter::new(
-                Arc::clone(&schema),
-                futures::stream::iter(items),
-            )),
+        let (mut stream, metrics) = test_hgo_stream_with(
+            items,
             part_err.clone(),
-            vec![SortOptions::default(); 2],
             vec![],
-            config,
-            None,
-            None,
-            metrics.clone(),
-            task,
-            0,
-        );
+            GroupEmitOrder::PartitionKeyOrder,
+            (20_480, 20_480, false),
+            &pool,
+        )?;
         let err = stream.next().await.expect("must yield error").unwrap_err();
         drop(stream);
         assert!(

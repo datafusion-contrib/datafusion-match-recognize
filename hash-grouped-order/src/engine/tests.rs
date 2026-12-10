@@ -945,101 +945,6 @@ async fn wide_prekey_csr_and_tight_pool_row_fallback_match_arrow() -> Result<()>
 }
 
 #[tokio::test]
-async fn dictionary_non_nullable_ree_partition_key_with_nulls_normalizes() -> Result<()> {
-    use crate::gather::retype_gather_data;
-    use datafusion::arrow::array::{
-        Array, DictionaryArray, Int64Array, PrimitiveArray, RunArray, StructArray,
-        make_array,
-    };
-    use datafusion::arrow::datatypes::Int32Type;
-
-    let ends = PrimitiveArray::<Int32Type>::from(vec![1, 2]);
-    let values = Int64Array::from(vec![10, 20]);
-    let run = RunArray::<Int32Type>::try_new(&ends, &values)?;
-    let ree_dt = DataType::RunEndEncoded(
-        Arc::new(Field::new("run_ends", DataType::Int32, false)),
-        Arc::new(Field::new("val", DataType::Int64, false)),
-    );
-    let ree = make_array(retype_gather_data(run.to_data(), &ree_dt, false)?);
-    let keys = Int32Array::from(vec![Some(1), None, Some(0), None, Some(1)]);
-    let dict_ree: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
-        keys.clone(),
-        Arc::clone(&ree),
-    )?);
-    let struct_values: ArrayRef = Arc::new(StructArray::try_new(
-        vec![Field::new("r", ree_dt, false)].into(),
-        vec![ree],
-        None,
-    )?);
-    let dict_struct: ArrayRef =
-        Arc::new(DictionaryArray::<Int32Type>::try_new(keys, struct_values)?);
-
-    for key_col in [dict_ree, dict_struct] {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("p", key_col.data_type().clone(), true),
-            Field::new("ord", DataType::Int32, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![key_col, Arc::new(Int32Array::from(vec![5, 4, 3, 2, 1]))],
-        )?;
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let mut engine = test_engine(
-            &schema,
-            vec![PhysicalSortExpr::new_default(Arc::new(Column::new(
-                "ord", 1,
-            )))],
-            None,
-            &pool,
-        )?;
-        assert!(matches!(
-            engine.ingest_batch(batch)?,
-            IngestOutcome::Accepted
-        ));
-        assert!(
-            engine
-                .prepare_emission(16, CooperativeBudget::default(), &mut Instant::now())
-                .await?
-        );
-        let gb = engine.next_grouped_batch(16, 16)?.unwrap();
-        assert!(engine.next_grouped_batch(16, 16)?.is_none());
-        assert_eq!(gb.batch.schema(), schema);
-        for col in gb.batch.columns() {
-            col.to_data().validate_full()?;
-        }
-        let ord = gb
-            .batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .unwrap();
-        assert_eq!(ord.values().as_ref(), &[2, 4, 3, 1, 5]);
-        assert_eq!(
-            gb.partition_ranges,
-            vec![
-                PartitionRange {
-                    start: 0,
-                    end: 2,
-                    is_complete: true,
-                },
-                PartitionRange {
-                    start: 2,
-                    end: 3,
-                    is_complete: true,
-                },
-                PartitionRange {
-                    start: 3,
-                    end: 5,
-                    is_complete: true,
-                },
-            ]
-        );
-        assert_eq!(pool.reserved(), 0);
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn omitted_non_nullable_columns_do_not_double_charge_shared_zero_buf() -> Result<()>
 {
     use datafusion::arrow::array::{
@@ -1350,13 +1255,32 @@ fn computed_order_ingest_avoids_double_and_zombie_charge() -> Result<()> {
 }
 
 #[tokio::test]
-async fn dictionary_union_partition_key_with_nulls_normalizes() -> Result<()> {
-    use datafusion::arrow::array::{DictionaryArray, UnionArray};
+async fn dictionary_complex_partition_keys_with_nulls_normalize() -> Result<()> {
+    use crate::gather::retype_gather_data;
+    use datafusion::arrow::array::{
+        Array, DictionaryArray, Int64Array, RunArray, StructArray, UnionArray, make_array,
+    };
     use datafusion::arrow::datatypes::{Int32Type, UnionFields, UnionMode};
 
     let keys = Int32Array::from(vec![Some(1), None, Some(0), None, Some(1)]);
     let ord_col: ArrayRef = Arc::new(Int32Array::from(vec![5, 4, 3, 2, 1]));
     let ord_expr = PhysicalSortExpr::new_default(Arc::new(Column::new("ord", 1)));
+
+    let ends = Int32Array::from(vec![1, 2]);
+    let run_values = Int64Array::from(vec![10, 20]);
+    let run = RunArray::<Int32Type>::try_new(&ends, &run_values)?;
+    let ree_dt = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+        Arc::new(Field::new("val", DataType::Int64, false)),
+    );
+    let ree = make_array(retype_gather_data(run.to_data(), &ree_dt, false)?);
+    let struct_values: ArrayRef = Arc::new(StructArray::try_new(
+        vec![Field::new("r", ree_dt, false)].into(),
+        vec![Arc::clone(&ree)],
+        None,
+    )?);
+    let mut dict_values = vec![ree, struct_values];
+
     let sparse_c: Vec<ArrayRef> = vec![
         Arc::new(Int32Array::from(vec![10, 0])),
         Arc::new(StringArray::from(vec!["", "x"])),
@@ -1384,16 +1308,21 @@ async fn dictionary_union_partition_key_with_nulls_normalizes() -> Result<()> {
             off,
             children,
         )?;
-        let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::try_new(
-            keys.clone(),
-            Arc::new(union),
-        )?);
+        dict_values.push(Arc::new(union));
+    }
+
+    assert_eq!(dict_values.len(), 6);
+    for values in dict_values {
+        let key_col: ArrayRef =
+            Arc::new(DictionaryArray::<Int32Type>::try_new(keys.clone(), values)?);
         let schema = Arc::new(Schema::new(vec![
-            Field::new("p", dict.data_type().clone(), true),
+            Field::new("p", key_col.data_type().clone(), true),
             Field::new("ord", DataType::Int32, false),
         ]));
-        let batch =
-            RecordBatch::try_new(Arc::clone(&schema), vec![dict, Arc::clone(&ord_col)])?;
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![key_col, Arc::clone(&ord_col)],
+        )?;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 20));
         let mut eng = test_engine(&schema, vec![ord_expr.clone()], None, &pool)?;
         assert!(matches!(eng.ingest_batch(batch)?, IngestOutcome::Accepted));

@@ -16,7 +16,7 @@
 mod common;
 
 use common::TestMemoryExec;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
@@ -1193,6 +1193,131 @@ async fn range_partitioned_input_requires_zero_repartition_and_preserves_range_o
     Ok(())
 }
 
+fn p_seq_ordering() -> LexOrdering {
+    LexOrdering::new(vec![
+        PhysicalSortExpr::new_default(col_expr("p", 0)),
+        PhysicalSortExpr::new_default(col_expr("seq", 1)),
+    ])
+    .unwrap()
+}
+
+async fn verify_unordered_spill(
+    batches: Vec<RecordBatch>,
+    expected: &RecordBatch,
+    pool_bytes: usize,
+    session_cfg: SessionConfig,
+    config: HashGroupedOrderConfig,
+    expect_fallback: bool,
+) -> Result<()> {
+    assert_eq!(config.emit_order, GroupEmitOrder::Unordered);
+    let spill_cfg = config.spill;
+    let schema = expected.schema();
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(pool_bytes));
+    let ctx = task_context_with_pool_and_config(Arc::clone(&pool), session_cfg)?;
+    let source: Arc<dyn ExecutionPlan> =
+        Arc::new(TestMemoryExec::new(vec![batches], Arc::clone(&schema)));
+    let exec = HashGroupedOrderExec::try_new(
+        source,
+        vec![col_expr("p", 0)],
+        vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+        config,
+    )?;
+
+    let grouped = collect_grouped(&exec, 0, ctx).await?;
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "memory pool must return to 0 after completion ({spill_cfg:?}, pool_bytes={pool_bytes})"
+    );
+
+    let fallbacks = metric_value(&exec, "hash_group_external_sort_fallbacks");
+    let spills = exec
+        .metrics()
+        .expect("metrics present")
+        .spill_count()
+        .unwrap_or(0);
+    assert!(
+        spills > 0,
+        "tight memory pool must exercise spilling (spill_count={spills}, {spill_cfg:?})"
+    );
+    if expect_fallback {
+        assert!(
+            fallbacks > 0,
+            "expected external sort fallback ({spill_cfg:?}, fallbacks={fallbacks})"
+        );
+    } else {
+        assert_eq!(
+            fallbacks, 0,
+            "pure radix spill must not fall back to external sort ({spill_cfg:?})"
+        );
+    }
+
+    let mut total_rows = 0usize;
+    let mut out_batches = Vec::with_capacity(grouped.len());
+    let mut open_group: Option<(i64, i64)> = None;
+    let mut seen_keys = HashSet::new();
+    for gb in grouped {
+        let num_rows = gb.batch.num_rows();
+        assert!(num_rows > 0, "grouped batch must not be empty");
+        let p_arr = gb.batch.column(0).as_primitive::<Int64Type>();
+        let s_arr = gb.batch.column(1).as_primitive::<Int64Type>();
+        assert_eq!(p_arr.null_count(), 0);
+        assert_eq!(s_arr.null_count(), 0);
+        let ps = p_arr.values();
+        let seqs = s_arr.values();
+        let mut cursor = 0usize;
+        for (idx, r) in gb.partition_ranges.iter().enumerate() {
+            assert_eq!(r.start, cursor, "partition_ranges must be contiguous");
+            assert!(
+                r.start < r.end && r.end <= num_rows,
+                "partition range {r:?} out of bounds for {num_rows} rows"
+            );
+            cursor = r.end;
+            let pk = ps[r.start];
+            if let Some((open_pk, prev_seq)) = open_group.take() {
+                assert_eq!(pk, open_pk, "open group must continue with same key");
+                assert!(
+                    prev_seq <= seqs[r.start],
+                    "open group seq must remain sorted across batch boundary"
+                );
+            } else {
+                assert!(
+                    seen_keys.insert(pk),
+                    "partition key {pk} emitted in multiple disconnected ranges"
+                );
+            }
+            assert!(
+                ps[r.start..r.end].iter().all(|&p| p == pk),
+                "mixed partition keys inside range {r:?}"
+            );
+            assert!(
+                seqs[r.start..r.end].is_sorted(),
+                "rows within partition {pk} must be ordered by seq"
+            );
+            if !r.is_complete {
+                assert_eq!(
+                    idx + 1,
+                    gb.partition_ranges.len(),
+                    "only the final range in a batch may be incomplete"
+                );
+                open_group = Some((pk, seqs[r.end - 1]));
+            }
+        }
+        assert_eq!(
+            cursor, num_rows,
+            "partition_ranges must cover 0..{num_rows}"
+        );
+        total_rows += num_rows;
+        out_batches.push(gb.batch);
+    }
+    assert!(open_group.is_none(), "final partition must be complete");
+    assert_eq!(total_rows, expected.num_rows());
+
+    let actual = collect_sorted(&schema, out_batches, p_seq_ordering()).await?;
+    assert_eq!(&actual, expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn radix_spill_matches_in_memory_under_tight_memory_pool() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
@@ -1225,23 +1350,14 @@ async fn radix_spill_matches_in_memory_under_tight_memory_pool() -> Result<()> {
     }
 
     // Reference: SortExec([p ASC, seq ASC]) with unlimited memory.
-    let ordering = LexOrdering::new(vec![
-        PhysicalSortExpr::new_default(col_expr("p", 0)),
-        PhysicalSortExpr::new_default(col_expr("seq", 1)),
-    ])
-    .unwrap();
-    let expected = collect_sorted(&schema, batches.clone(), ordering.clone()).await?;
+    let expected = collect_sorted(&schema, batches.clone(), p_seq_ordering()).await?;
 
-    // Tight 256 KiB FairSpillPool forcing radix hash-partitioned spilling!
-    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(256 * 1024));
-    let tight_ctx = task_context_with_pool(Arc::clone(&pool))?;
-
-    let spill_source: Arc<dyn ExecutionPlan> =
-        Arc::new(TestMemoryExec::new(vec![batches], Arc::clone(&schema)));
-    let exec = HashGroupedOrderExec::try_new(
-        spill_source,
-        vec![col_expr("p", 0)],
-        vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+    // Tight 256 KiB FairSpillPool forcing radix hash-partitioned spilling.
+    verify_unordered_spill(
+        batches,
+        &expected,
+        256 * 1024,
+        SessionConfig::new(),
         HashGroupedOrderConfig {
             emit_order: GroupEmitOrder::Unordered,
             spill: SpillConfig {
@@ -1251,60 +1367,9 @@ async fn radix_spill_matches_in_memory_under_tight_memory_pool() -> Result<()> {
             },
             ..Default::default()
         },
-    )?;
-
-    let grouped = collect_grouped(&exec, 0, Arc::clone(&tight_ctx)).await?;
-    assert_eq!(
-        pool.reserved(),
-        0,
-        "memory pool must return to 0 after completion"
-    );
-    let spills = exec
-        .metrics()
-        .expect("metrics present")
-        .spill_count()
-        .unwrap_or(0);
-    assert!(
-        spills > 0,
-        "tight memory pool must exercise radix spilling (spill_count={spills})"
-    );
-
-    // Every emitted partition must be complete and internally ordered by seq;
-    // re-sorting the combined output by (p, seq) must match reference bit-for-bit.
-    let mut total_rows = 0;
-    let mut out_batches = Vec::new();
-    for gb in grouped {
-        let p_arr = gb
-            .batch
-            .column(0)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        let s_arr = gb
-            .batch
-            .column(1)
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        for r in &gb.partition_ranges {
-            assert!(r.is_complete);
-            let pk = p_arr.value(r.start);
-            for i in r.start..r.end {
-                assert_eq!(p_arr.value(i), pk);
-                if i > r.start {
-                    assert!(s_arr.value(i - 1) <= s_arr.value(i));
-                }
-            }
-        }
-        total_rows += gb.batch.num_rows();
-        out_batches.push(gb.batch);
-    }
-    assert_eq!(total_rows, 10_000);
-
-    // Canonicalize order across unordered partitions and compare exact rows.
-    let actual = collect_sorted(&schema, out_batches, ordering).await?;
-    assert_eq!(actual, expected);
-    Ok(())
+        false,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1416,12 +1481,7 @@ async fn radix_spill_resources_exhausted_falls_back_to_external_sort() -> Result
         )?);
     }
 
-    let ordering = LexOrdering::new(vec![
-        PhysicalSortExpr::new_default(col_expr("p", 0)),
-        PhysicalSortExpr::new_default(col_expr("seq", 1)),
-    ])
-    .unwrap();
-    let expected = collect_sorted(&schema, batches.clone(), ordering.clone()).await?;
+    let expected = collect_sorted(&schema, batches.clone(), p_seq_ordering()).await?;
 
     // Exercise both radix-spill tight-headroom paths under GroupEmitOrder::Unordered:
     // - 8192 buckets under 296 KiB exhausts pool headroom in `RadixSpillPartitioner::try_new`
@@ -1433,19 +1493,11 @@ async fn radix_spill_resources_exhausted_falls_back_to_external_sort() -> Result
     for (radix_buckets, spill_buffer_rows, pool_kib, expect_fallback) in
         [(8192, 256, 296, true), (64, 8192, 216, false)]
     {
-        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(pool_kib * 1024));
-        let session_cfg =
-            SessionConfig::new().with_sort_spill_reservation_bytes(16 * 1024);
-        let ctx = task_context_with_pool_and_config(Arc::clone(&pool), session_cfg)?;
-
-        let source: Arc<dyn ExecutionPlan> = Arc::new(TestMemoryExec::new(
-            vec![batches.clone()],
-            Arc::clone(&schema),
-        ));
-        let exec = HashGroupedOrderExec::try_new(
-            source,
-            vec![col_expr("p", 0)],
-            vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+        verify_unordered_spill(
+            batches.clone(),
+            &expected,
+            pool_kib * 1024,
+            SessionConfig::new().with_sort_spill_reservation_bytes(16 * 1024),
             HashGroupedOrderConfig {
                 emit_order: GroupEmitOrder::Unordered,
                 target_batch_size: Some(512),
@@ -1456,76 +1508,9 @@ async fn radix_spill_resources_exhausted_falls_back_to_external_sort() -> Result
                 },
                 ..Default::default()
             },
-        )?;
-
-        let grouped = collect_grouped(&exec, 0, ctx).await?;
-        assert_eq!(
-            pool.reserved(),
-            0,
-            "memory pool must return to 0 (radix_buckets={radix_buckets})"
-        );
-        let fallbacks = metric_value(&exec, "hash_group_external_sort_fallbacks");
-        if expect_fallback {
-            assert!(
-                fallbacks >= 1,
-                "radix exhaustion must fall back to external sort (radix_buckets={radix_buckets})"
-            );
-        } else {
-            assert_eq!(
-                fallbacks, 0,
-                "adaptive radix chunking should avoid external sort fallback (radix_buckets={radix_buckets})"
-            );
-            assert!(
-                exec.metrics()
-                    .expect("metrics present")
-                    .spill_count()
-                    .unwrap_or(0)
-                    > 0,
-                "tight pool must still exercise radix spilling (radix_buckets={radix_buckets})"
-            );
-        }
-
-        let mut total_rows = 0;
-        let mut out_batches = Vec::new();
-        let mut open_group: Option<(i64, i64)> = None;
-        for gb in grouped {
-            let p_arr = gb
-                .batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let s_arr = gb
-                .batch
-                .column(1)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            for r in &gb.partition_ranges {
-                let pk = p_arr.value(r.start);
-                if let Some((open_pk, prev_seq)) = open_group.take() {
-                    assert_eq!(pk, open_pk);
-                    assert!(prev_seq <= s_arr.value(r.start));
-                }
-                for i in r.start..r.end {
-                    assert_eq!(p_arr.value(i), pk);
-                    if i > r.start {
-                        assert!(s_arr.value(i - 1) <= s_arr.value(i));
-                    }
-                }
-                if !r.is_complete {
-                    open_group = Some((pk, s_arr.value(r.end - 1)));
-                }
-            }
-            total_rows += gb.batch.num_rows();
-            out_batches.push(gb.batch);
-        }
-        assert!(open_group.is_none());
-        let expected_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(total_rows, expected_rows);
-
-        let actual = collect_sorted(&schema, out_batches, ordering.clone()).await?;
-        assert_eq!(actual, expected);
+            expect_fallback,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1550,12 +1535,7 @@ async fn rejected_batch_with_empty_buffer_handles_tight_pool_without_error() -> 
             )),
         ],
     )?;
-    let ordering = LexOrdering::new(vec![
-        PhysicalSortExpr::new_default(col_expr("p", 0)),
-        PhysicalSortExpr::new_default(col_expr("seq", 1)),
-    ])
-    .unwrap();
-    let expected = collect_sorted(&schema, vec![batch.clone()], ordering.clone()).await?;
+    let expected = collect_sorted(&schema, vec![batch.clone()], p_seq_ordering()).await?;
 
     // - `(16, 4096)` (default): radix chunking splits `rejected_batch` into bounded
     //   4096-row chunks within 64 KiB.
@@ -1566,18 +1546,11 @@ async fn rejected_batch_with_empty_buffer_handles_tight_pool_without_error() -> 
     for (radix_buckets, spill_buffer_rows, expect_fallback) in
         [(16, 4096, false), (16, 8192, false), (512, 8192, true)]
     {
-        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(64 * 1024));
-        let session_cfg =
-            SessionConfig::new().with_sort_spill_reservation_bytes(8 * 1024);
-        let ctx = task_context_with_pool_and_config(Arc::clone(&pool), session_cfg)?;
-        let source: Arc<dyn ExecutionPlan> = Arc::new(TestMemoryExec::new(
-            vec![vec![batch.clone()]],
-            Arc::clone(&schema),
-        ));
-        let exec = HashGroupedOrderExec::try_new(
-            source,
-            vec![col_expr("p", 0)],
-            vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+        verify_unordered_spill(
+            vec![batch.clone()],
+            &expected,
+            64 * 1024,
+            SessionConfig::new().with_sort_spill_reservation_bytes(8 * 1024),
             HashGroupedOrderConfig {
                 emit_order: GroupEmitOrder::Unordered,
                 target_batch_size: Some(128),
@@ -1588,35 +1561,9 @@ async fn rejected_batch_with_empty_buffer_handles_tight_pool_without_error() -> 
                 },
                 ..Default::default()
             },
-        )?;
-        let out_batches = collect_grouped(&exec, 0, ctx)
-            .await?
-            .into_iter()
-            .map(|gb| gb.batch)
-            .collect();
-        assert_eq!(pool.reserved(), 0);
-        let fallbacks = metric_value(&exec, "hash_group_external_sort_fallbacks");
-        if expect_fallback {
-            assert!(
-                fallbacks >= 1,
-                "rejected_batch radix exhaustion must fall back to external sort"
-            );
-        } else {
-            assert_eq!(
-                fallbacks, 0,
-                "adaptive radix chunking should fit rejected_batch without external sort fallback (spill_buffer_rows={spill_buffer_rows})"
-            );
-            assert!(
-                exec.metrics()
-                    .expect("metrics present")
-                    .spill_count()
-                    .unwrap_or(0)
-                    > 0,
-                "tight pool must still exercise radix spilling (spill_buffer_rows={spill_buffer_rows})"
-            );
-        }
-        let actual = collect_sorted(&schema, out_batches, ordering.clone()).await?;
-        assert_eq!(actual, expected);
+            expect_fallback,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -1672,50 +1619,23 @@ async fn radix_spill_adapts_remaining_stream_large_multi_bucket_batch_under_tigh
     )?;
     let batches = vec![batch0, batch1, batch2];
 
-    let ordering = LexOrdering::new(vec![
-        PhysicalSortExpr::new_default(col_expr("p", 0)),
-        PhysicalSortExpr::new_default(col_expr("seq", 1)),
-    ])
-    .unwrap();
-    let expected = collect_sorted(&schema, batches.clone(), ordering.clone()).await?;
-
-    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(48 * 1024));
-    let session_cfg = SessionConfig::new()
-        .with_batch_size(128)
-        .with_sort_spill_reservation_bytes(8 * 1024);
-    let ctx = task_context_with_pool_and_config(Arc::clone(&pool), session_cfg)?;
-    let source: Arc<dyn ExecutionPlan> =
-        Arc::new(TestMemoryExec::new(vec![batches], Arc::clone(&schema)));
-    let exec = HashGroupedOrderExec::try_new(
-        source,
-        vec![col_expr("p", 0)],
-        vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+    let expected = collect_sorted(&schema, batches.clone(), p_seq_ordering()).await?;
+    verify_unordered_spill(
+        batches,
+        &expected,
+        48 * 1024,
+        SessionConfig::new()
+            .with_batch_size(128)
+            .with_sort_spill_reservation_bytes(8 * 1024),
         HashGroupedOrderConfig {
             emit_order: GroupEmitOrder::Unordered,
             target_batch_size: Some(128),
             spill: SpillConfig::default(),
             ..Default::default()
         },
-    )?;
-
-    let out_batches: Vec<RecordBatch> = collect_grouped(&exec, 0, ctx)
-        .await?
-        .into_iter()
-        .map(|gb| gb.batch)
-        .collect();
-    assert_eq!(pool.reserved(), 0);
-    assert_eq!(metric_value(&exec, "hash_group_external_sort_fallbacks"), 0);
-    assert!(
-        exec.metrics()
-            .expect("metrics present")
-            .spill_count()
-            .unwrap_or(0)
-            > 0,
-        "48 KiB pool must exercise radix spilling"
-    );
-    let actual = collect_sorted(&schema, out_batches, ordering).await?;
-    assert_eq!(actual, expected);
-    Ok(())
+        false,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1814,6 +1734,10 @@ async fn early_limit_drop_and_cooperative_yielding_release_all_memory() -> Resul
             .expect("at least one batch");
         assert!(first.batch.num_rows() > 0);
         assert!(first.batch.num_rows() <= 32);
+        assert!(
+            pool.reserved() > 0,
+            "unfinished stream must still hold buffered memory before early drop"
+        );
     }
     assert_eq!(
         pool.reserved(),
