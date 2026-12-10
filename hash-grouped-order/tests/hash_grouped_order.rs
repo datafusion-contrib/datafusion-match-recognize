@@ -1036,6 +1036,27 @@ async fn linear_mode_and_already_sorted_fast_skip() -> Result<()> {
         Field::new("p", DataType::Int64, false),
         Field::new("seq", DataType::Int64, false),
     ]));
+    let grouped_seqs = |batches: &[RecordBatch]| -> Result<BTreeMap<i64, Vec<i64>>> {
+        let out = concat_batches(&schema, batches)?;
+        let ps = out.column(0).as_primitive::<Int64Type>().values();
+        let seqs = out.column(1).as_primitive::<Int64Type>().values();
+        let mut by_part = BTreeMap::<i64, Vec<i64>>::new();
+        let mut prev = None;
+        for (&p, &seq) in ps.iter().zip(seqs.iter()) {
+            if prev != Some(p) {
+                assert!(
+                    !by_part.contains_key(&p),
+                    "partition {p} was split across non-contiguous runs"
+                );
+                prev = Some(p);
+            }
+            by_part.entry(p).or_default().push(seq);
+        }
+        Ok(by_part)
+    };
+    let expected_ordered =
+        BTreeMap::from([(1, vec![1, 3, 6]), (2, vec![2, 4]), (3, vec![5, 7])]);
+
     // Already monotonically ordered by seq across interleaved partitions!
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -1056,7 +1077,8 @@ async fn linear_mode_and_already_sorted_fast_skip() -> Result<()> {
         vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
         HashGroupedOrderConfig::default(),
     )?;
-    let _ = collect(exec1.execute(0, Arc::new(TaskContext::default()))?).await?;
+    let out1 = collect(exec1.execute(0, Arc::new(TaskContext::default()))?).await?;
+    assert_eq!(grouped_seqs(&out1)?, expected_ordered);
     assert_eq!(
         metric_value(&exec1, "hash_groups_sort_skipped_already_ordered"),
         3
@@ -1080,9 +1102,42 @@ async fn linear_mode_and_already_sorted_fast_skip() -> Result<()> {
         exec2.required_input_ordering(),
         vec![LexRequirement::new([expected]).map(OrderingRequirements::new)]
     );
-    let _ = collect(exec2.execute(0, Arc::new(TaskContext::default()))?).await?;
+    let out2 = collect(exec2.execute(0, Arc::new(TaskContext::default()))?).await?;
+    assert_eq!(grouped_seqs(&out2)?, expected_ordered);
     assert_eq!(
         metric_value(&exec2, "hash_groups_sort_skipped_already_ordered"),
+        3
+    );
+
+    // 3. Linear hint trusts input ordering without sorting keys, so unsorted input
+    //    still skips sorting and preserves per-partition arrival order.
+    let reversed = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 1, 2, 3, 1, 3])),
+            Arc::new(Int64Array::from(vec![7, 6, 5, 4, 3, 2, 1])),
+        ],
+    )?;
+    let source3: Arc<dyn ExecutionPlan> = Arc::new(TestMemoryExec::new(
+        vec![vec![reversed]],
+        Arc::clone(&schema),
+    ));
+    let exec3 = HashGroupedOrderExec::try_new(
+        source3,
+        vec![col_expr("p", 0)],
+        vec![PhysicalSortExpr::new_default(col_expr("seq", 1))],
+        HashGroupedOrderConfig {
+            input_order_hint: InputOrderHint::Linear,
+            ..Default::default()
+        },
+    )?;
+    let out3 = collect(exec3.execute(0, Arc::new(TaskContext::default()))?).await?;
+    assert_eq!(
+        grouped_seqs(&out3)?,
+        BTreeMap::from([(1, vec![7, 5, 2]), (2, vec![6, 4]), (3, vec![3, 1])])
+    );
+    assert_eq!(
+        metric_value(&exec3, "hash_groups_sort_skipped_already_ordered"),
         3
     );
     Ok(())
@@ -2874,25 +2929,108 @@ async fn large_partition_fixed_pack_modes_match_sort_exec() -> Result<()> {
 
 #[tokio::test]
 async fn large_partition_from_many_tiny_batches_fits_a_tight_pool() -> Result<()> {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("p", DataType::Int64, false),
-        Field::new("k", DataType::Int64, false),
-    ]));
+    use datafusion::arrow::buffer::{NullBuffer, ScalarBuffer};
+    use datafusion::common::utils::memory::RecordBatchMemoryCounter;
+    use datafusion::execution::memory_pool::{MemoryLimit, MemoryReservation};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct DenyCountingPool {
+        inner: GreedyMemoryPool,
+        denied_threshold: usize,
+        denied_large_grows: AtomicUsize,
+    }
+
+    impl fmt::Display for DenyCountingPool {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            fmt::Display::fmt(&self.inner, f)
+        }
+    }
+
+    impl MemoryPool for DenyCountingPool {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+            self.inner.grow(reservation, additional);
+        }
+
+        fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &MemoryReservation,
+            additional: usize,
+        ) -> Result<()> {
+            let res = self.inner.try_grow(reservation, additional);
+            if res.is_err() && additional >= self.denied_threshold {
+                self.denied_large_grows.fetch_add(1, Ordering::Relaxed);
+            }
+            res
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> MemoryLimit {
+            self.inner.memory_limit()
+        }
+    }
+
+    // 7 non-null Int64 order keys = 448 bits (`MultiPackMode::PackedU448`), so
+    // `pre_key_width()` is `None` (no pre-keyed CSR scatter) while
+    // `try_sort_large_fixed` still attempts `prepare_columns` before falling
+    // back to `bounded::sort` on pool admission denial.
+    let num_order_cols = 7usize;
+    let mut fields = vec![Field::new("p", DataType::Int64, false)];
+    fields.extend(
+        (0..num_order_cols).map(|c| Field::new(format!("k{c}"), DataType::Int64, false)),
+    );
+    let schema = Arc::new(Schema::new(fields));
     let n: usize = 1024;
-    let input = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int64Array::from(vec![0; n])),
-            Arc::new(Int64Array::from_iter_values((0..n as i64).rev())),
-        ],
-    )?;
+    let mut arrays: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(vec![0; n]))];
+    for c in 0..num_order_cols {
+        let shift = num_order_cols - 1 - c;
+        arrays.push(Arc::new(Int64Array::from_iter_values((0..n).map(|i| {
+            let v = (n - 1 - i) as i64;
+            if c == 0 { v >> shift } else { (v >> shift) & 1 }
+        }))));
+    }
+    let input = RecordBatch::try_new(Arc::clone(&schema), arrays)?;
     let batches = std::iter::once(input.slice(0, 2))
         .chain((2..n).map(|i| input.slice(i, 1)))
         .collect::<Vec<_>>();
-    // Enough for retained input, batch/column handles, per-batch order column
-    // vectors, and bounded row-key runs. Keeping a value and validity handle
-    // for every source batch would still exhaust this pool.
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(400 * 1024));
+    let order_by = (0..num_order_cols)
+        .map(|c| PhysicalSortExpr::new_default(col_expr(&format!("k{c}"), c + 1)))
+        .collect::<Vec<_>>();
+
+    let mut counter = RecordBatchMemoryCounter::new();
+    let retained_batch_bytes: usize = batches
+        .iter()
+        .map(|batch| counter.count_batch_with_array_overhead(batch))
+        .sum();
+    let order_meta_bytes = batches.len() * num_order_cols * size_of::<ArrayRef>()
+        + batches.len().next_power_of_two() * size_of::<Vec<ArrayRef>>()
+        + n * size_of::<datafusion_hash_grouped_order::RowRef>();
+    let handle_floor = num_order_cols
+        * batches.len()
+        * (size_of::<ScalarBuffer<u8>>() + size_of::<Option<NullBuffer>>());
+    // Enough headroom above retained input and CSR metadata for `bounded::sort`'s
+    // two row-key runs (~144 KiB), while strictly below `prepare_columns`'s
+    // per-batch value and validity handle reservation (~504 KiB).
+    let headroom = 256 * 1024;
+    assert!(handle_floor > headroom);
+    let pool_limit = retained_batch_bytes + order_meta_bytes + headroom;
+    let pool_impl = Arc::new(DenyCountingPool {
+        inner: GreedyMemoryPool::new(pool_limit),
+        denied_threshold: handle_floor,
+        denied_large_grows: AtomicUsize::new(0),
+    });
+    let pool = Arc::clone(&pool_impl) as Arc<dyn MemoryPool>;
     let runtime =
         RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool))
@@ -2901,9 +3039,12 @@ async fn large_partition_from_many_tiny_batches_fits_a_tight_pool() -> Result<()
             ))
             .build_arc()?;
     let exec = HashGroupedOrderExec::try_new(
-        Arc::new(TestMemoryExec::new(vec![batches], Arc::clone(&schema))),
+        Arc::new(TestMemoryExec::new(
+            vec![batches.clone()],
+            Arc::clone(&schema),
+        )),
         vec![col_expr("p", 0)],
-        vec![PhysicalSortExpr::new_default(col_expr("k", 1))],
+        order_by.clone(),
         HashGroupedOrderConfig {
             cooperative: CooperativeBudget {
                 rows_per_quantum: 1023,
@@ -2913,10 +3054,19 @@ async fn large_partition_from_many_tiny_batches_fits_a_tight_pool() -> Result<()
         },
     )?;
     let ctx = Arc::new(TaskContext::default().with_runtime(runtime));
-    let batches = collect(exec.execute(0, ctx)?).await?;
-    let out = concat_batches(&schema, &batches)?;
-    let keys = out.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-    assert!(keys.values().iter().copied().eq(0..n as i64));
+    let out_batches = collect(exec.execute(0, ctx)?).await?;
+    let out = concat_batches(&schema, &out_batches)?;
+
+    let mut all_order = vec![PhysicalSortExpr::new_default(col_expr("p", 0))];
+    all_order.extend(order_by);
+    let expected =
+        collect_sorted(&schema, batches, LexOrdering::new(all_order).unwrap()).await?;
+    assert_eq!(out, expected);
+    assert_eq!(
+        pool_impl.denied_large_grows.load(Ordering::Relaxed),
+        1,
+        "prepare_columns must be denied and fall back to bounded::sort"
+    );
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }

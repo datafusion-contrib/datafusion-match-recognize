@@ -22,7 +22,7 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::datatypes::{
-    BinaryType, DataType, Field, Int32Type, Schema, Utf8Type,
+    BinaryType, DataType, Field, Int32Type, Schema, SchemaRef, Utf8Type,
 };
 use datafusion::execution::memory_pool::{
     FairSpillPool, GreedyMemoryPool, MemoryConsumer, MemoryPool,
@@ -61,6 +61,59 @@ fn dictionary_batch(nested: bool, keep: bool) -> Result<(RecordBatch, [Buffer; 2
     Ok((batch, watched))
 }
 
+fn test_spill_manager(schema: SchemaRef) -> SpillManager {
+    SpillManager::new(
+        TaskContext::default().runtime_env(),
+        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0).spill,
+        schema,
+    )
+}
+
+fn test_radix<'a>(
+    spill: &SpillManager,
+    partition_by: Vec<Arc<dyn PhysicalExpr>>,
+    radix_buckets: usize,
+    spill_buffer_rows: usize,
+    memory: &'a MemoryReservation,
+) -> Result<RadixSpillPartitioner<'a>> {
+    RadixSpillPartitioner::try_new(
+        spill.clone(),
+        partition_by,
+        SpillConfig {
+            radix_buckets,
+            spill_buffer_rows,
+            ..Default::default()
+        },
+        0,
+        memory,
+    )
+}
+
+fn bucket_keys(state: &RandomState, shift: u32, num_buckets: usize) -> Result<Vec<i32>> {
+    assert!(num_buckets.is_power_of_two());
+    let count = (num_buckets * 128).max(64);
+    let candidates: ArrayRef = Arc::new(Int32Array::from_iter_values(0..count as i32));
+    let mut hashes = vec![0; count];
+    create_hashes(&[candidates], state, &mut hashes)?;
+    let mut keys = vec![None; num_buckets];
+    for (key, hash) in hashes.into_iter().enumerate() {
+        keys[((hash >> shift) as usize) & (num_buckets - 1)].get_or_insert(key as i32);
+    }
+    Ok(keys.into_iter().map(Option::unwrap).collect())
+}
+
+async fn collect_spill_batches(
+    spill: &SpillManager,
+    run: Arc<SpillRun>,
+) -> Result<Vec<RecordBatch>> {
+    let mut stream = open_spill_file_stream(spill.clone(), run);
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.next().await {
+        batches.push(batch?);
+    }
+    Ok(batches)
+}
+
 #[tokio::test]
 async fn dictionary_flush_releases_buffers_before_yield_and_cancel() -> Result<()> {
     for nested in [false, true] {
@@ -70,11 +123,7 @@ async fn dictionary_flush_releases_buffers_before_yield_and_cancel() -> Result<(
             let owner = MemoryConsumer::new("dictionary flush")
                 .with_can_spill(true)
                 .register(&pool);
-            let spill = SpillManager::new(
-                TaskContext::default().runtime_env(),
-                HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0).spill,
-                batch.schema(),
-            );
+            let spill = test_spill_manager(batch.schema());
             let mut writer = SequentialSpillWriter::new(spill.clone(), 8);
             writer.append_batch(batch, &owner)?;
             assert!(owner.size() >= 256 * 1024);
@@ -99,12 +148,10 @@ async fn dictionary_flush_releases_buffers_before_yield_and_cancel() -> Result<(
             assert_eq!(writer.files.len(), 2);
             if finish {
                 let run = writer.finish(&owner)?.unwrap();
-                let mut stream = open_spill_file_stream(spill.clone(), run);
                 let mut rows = 0;
-                while let Some(batch) = stream.next().await {
-                    rows += batch?.num_rows();
+                for batch in collect_spill_batches(&spill, run).await? {
+                    rows += batch.num_rows();
                 }
-                drop(stream);
                 assert_eq!(rows, 8);
                 assert_eq!(owner.size(), 0);
             }
@@ -130,31 +177,10 @@ async fn radix_dictionary_flush_releases_every_bucket_and_cancellation() -> Resu
         let owner = MemoryConsumer::new("dictionary buckets")
             .with_can_spill(true)
             .register(&pool);
-        let spill = SpillManager::new(
-            TaskContext::default().runtime_env(),
-            HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0).spill,
-            batch.schema(),
-        );
-        let mut radix = RadixSpillPartitioner::try_new(
-            spill.clone(),
-            vec![Arc::new(Column::new("p", 0))],
-            SpillConfig {
-                radix_buckets: 2,
-                spill_buffer_rows: 8,
-                ..Default::default()
-            },
-            0,
-            &owner,
-        )?;
-        let candidates: ArrayRef = Arc::new(Int32Array::from_iter_values(0..64));
-        let mut hashes = vec![0; 64];
-        create_hashes(&[candidates], &radix.random_state, &mut hashes)?;
-        let mut keys = [None; 2];
-        for (key, hash) in hashes.into_iter().enumerate() {
-            keys[((hash >> radix.shift) as usize) & radix.bucket_mask]
-                .get_or_insert(key as i32);
-        }
-        let keys = keys.map(Option::unwrap);
+        let spill = test_spill_manager(batch.schema());
+        let mut radix =
+            test_radix(&spill, vec![Arc::new(Column::new("p", 0))], 2, 8, &owner)?;
+        let keys = bucket_keys(&radix.random_state, radix.shift, radix.buckets.len())?;
         let mut columns = batch.columns().to_vec();
         columns[0] = Arc::new(Int32Array::from(vec![keys[0], keys[1], keys[0], keys[1]]));
         let schema = batch.schema();
@@ -175,9 +201,8 @@ async fn radix_dictionary_flush_releases_every_bucket_and_cancellation() -> Resu
                 .await?;
             let mut rows = 0;
             for bucket in buckets {
-                let mut stream = open_spill_file_stream(spill.clone(), bucket.file);
-                while let Some(batch) = stream.next().await {
-                    rows += batch?.num_rows();
+                for batch in collect_spill_batches(&spill, bucket.file).await? {
+                    rows += batch.num_rows();
                 }
             }
             assert_eq!(rows, 4);
@@ -205,11 +230,7 @@ async fn deferred_dictionary_filter_releases_old_allocations_at_yield() -> Resul
         }
         let schema = batches[0].schema();
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
-        let spill = SpillManager::new(
-            TaskContext::default().runtime_env(),
-            HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0).spill,
-            Arc::clone(&schema),
-        );
+        let spill = test_spill_manager(Arc::clone(&schema));
         let input = Box::pin(RecordBatchStreamAdapter::new(
             schema,
             futures::stream::iter(batches.into_iter().map(Ok)),
@@ -267,22 +288,9 @@ async fn wide_radix_gathers_flush_when_pool_is_full() -> Result<()> {
     let owner = MemoryConsumer::new("wide gather admission")
         .with_can_spill(true)
         .register(&pool);
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0).spill,
-        batch.schema(),
-    );
-    let mut radix = RadixSpillPartitioner::try_new(
-        spill.clone(),
-        vec![Arc::new(Column::new("p", 0))],
-        SpillConfig {
-            radix_buckets: 2,
-            spill_buffer_rows: 32,
-            ..Default::default()
-        },
-        0,
-        &owner,
-    )?;
+    let spill = test_spill_manager(batch.schema());
+    let mut radix =
+        test_radix(&spill, vec![Arc::new(Column::new("p", 0))], 2, 32, &owner)?;
     assert!(radix.reserve_chunk_scratch(16)?);
     let blocked = limit - owner.size();
     owner.try_grow(blocked)?;
@@ -297,9 +305,7 @@ async fn wide_radix_gathers_flush_when_pool_is_full() -> Result<()> {
         .await?;
     let mut ids = Vec::new();
     for bucket in buckets {
-        let mut stream = open_spill_file_stream(spill.clone(), bucket.file);
-        while let Some(batch) = stream.next().await {
-            let batch = batch?;
+        for batch in collect_spill_batches(&spill, bucket.file).await? {
             ids.extend_from_slice(batch.column(0).as_primitive::<Int32Type>().values());
             assert!(
                 batch
@@ -343,20 +349,12 @@ fn radix_bucket_storage_requires_pool_admission() {
     let limit = num_buckets * size_of::<Vec<u32>>();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
     let owner = MemoryConsumer::new("radix construction test").register(&pool);
-    let metrics = HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        metrics.spill,
-        Arc::new(Schema::empty()),
-    );
-    let result = RadixSpillPartitioner::try_new(
-        spill,
+    let spill = test_spill_manager(Arc::new(Schema::empty()));
+    let result = test_radix(
+        &spill,
         vec![],
-        SpillConfig {
-            radix_buckets: num_buckets,
-            ..Default::default()
-        },
-        0,
+        num_buckets,
+        SpillConfig::default().spill_buffer_rows,
         &owner,
     );
     assert!(matches!(
@@ -372,28 +370,12 @@ async fn radix_split_reuses_indices_without_extra_headroom() -> Result<()> {
         "id",
         Arc::new(Int32Array::from_iter_values(0..32)) as ArrayRef,
     )])?;
-    let metrics = HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        metrics.spill,
-        batch.schema(),
-    );
+    let spill = test_spill_manager(batch.schema());
     let limit = 16 * 1024;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
     let owner = MemoryConsumer::new("radix split test").register(&pool);
-    let new_partitioner = || {
-        RadixSpillPartitioner::try_new(
-            spill.clone(),
-            vec![Arc::new(Column::new("id", 0))],
-            SpillConfig {
-                radix_buckets: 2,
-                spill_buffer_rows: 32,
-                ..Default::default()
-            },
-            0,
-            &owner,
-        )
-    };
+    let new_partitioner =
+        || test_radix(&spill, vec![Arc::new(Column::new("id", 0))], 2, 32, &owner);
 
     let mut radix = new_partitioner()?;
     assert!(radix.reserve_chunk_scratch(32)?);
@@ -434,16 +416,10 @@ async fn radix_split_reuses_indices_without_extra_headroom() -> Result<()> {
     assert_eq!(pool.reserved(), input_bytes);
     assert_eq!(buckets.len(), expected.len());
     for (bucket, expected) in buckets.into_iter().zip(expected) {
-        let mut stream = open_spill_file_stream(spill.clone(), bucket.file);
         let mut rows = Vec::new();
-        while let Some(part) = stream.next().await {
-            let part = part?;
-            let ids = part
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap();
-            rows.extend(ids.values().iter().map(|&id| id as u32));
+        for part in collect_spill_batches(&spill, bucket.file).await? {
+            let ids = part.column(0).as_primitive::<Int32Type>().values();
+            rows.extend(ids.iter().map(|&id| id as u32));
         }
         assert_eq!(rows, expected.repeat(2));
     }
@@ -476,28 +452,14 @@ fn radix_flush_recovers_fair_pool_headroom() -> Result<()> {
         "id",
         Arc::new(Int32Array::from_iter_values(0..32)) as ArrayRef,
     )])?;
-    let metrics = HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        metrics.spill,
-        batch.schema(),
-    );
+    let spill = test_spill_manager(batch.schema());
     let limit = 64 * 1024;
     let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(limit));
     let owner = MemoryConsumer::new("staged radix split")
         .with_can_spill(true)
         .register(&pool);
-    let mut radix = RadixSpillPartitioner::try_new(
-        spill,
-        vec![Arc::new(Column::new("id", 0))],
-        SpillConfig {
-            radix_buckets: 2,
-            spill_buffer_rows: 64,
-            ..Default::default()
-        },
-        0,
-        &owner,
-    )?;
+    let mut radix =
+        test_radix(&spill, vec![Arc::new(Column::new("id", 0))], 2, 64, &owner)?;
     assert_eq!(radix.append_batch(&batch)?, Some(()));
     assert!(radix.buckets.iter().all(|b| b.staged.len() == 1));
     let staged: usize = radix.buckets.iter().map(|b| b.staged_bytes).sum();
@@ -536,12 +498,7 @@ async fn radix_wide_buckets_share_one_fair_pool_reservation() -> Result<()> {
         Field::new("id", DataType::Int32, false),
         Field::new("payload", DataType::Utf8, false),
     ]));
-    let metrics = HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        metrics.spill,
-        Arc::clone(&schema),
-    );
+    let spill = test_spill_manager(Arc::clone(&schema));
     let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(limit));
     let owner = MemoryConsumer::new("wide radix buckets")
         .with_can_spill(true)
@@ -550,28 +507,16 @@ async fn radix_wide_buckets_share_one_fair_pool_reservation() -> Result<()> {
     for finish in [false, true] {
         let input_bytes = 8 * 1024;
         owner.try_grow(input_bytes)?;
-        let mut radix = RadixSpillPartitioner::try_new(
-            spill.clone(),
+        let mut radix = test_radix(
+            &spill,
             vec![Arc::new(Column::new("id", 0))],
-            SpillConfig {
-                radix_buckets: num_buckets,
-                spill_buffer_rows: 64,
-                ..Default::default()
-            },
-            0,
+            num_buckets,
+            64,
             &owner,
         )?;
         // Select one distinct key per bucket so every bucket retains a wide
         // row under the old sibling-reservation implementation.
-        let candidates: ArrayRef = Arc::new(Int32Array::from_iter_values(0..4096));
-        let mut hashes = vec![0; 4096];
-        create_hashes(&[candidates], &radix.random_state, &mut hashes)?;
-        let mut keys = vec![None; num_buckets];
-        for (key, hash) in hashes.into_iter().enumerate() {
-            let bucket = ((hash >> radix.shift) as usize) & radix.bucket_mask;
-            keys[bucket].get_or_insert(key as i32);
-        }
-        let keys: Vec<i32> = keys.into_iter().map(Option::unwrap).collect();
+        let keys = bucket_keys(&radix.random_state, radix.shift, num_buckets)?;
         let payload = "x".repeat(8 * 1024);
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -594,20 +539,10 @@ async fn radix_wide_buckets_share_one_fair_pool_reservation() -> Result<()> {
                 .await?;
             assert_eq!(buckets.len(), num_buckets);
             for (bucket, key) in buckets.into_iter().zip(keys) {
-                let mut stream = open_spill_file_stream(spill.clone(), bucket.file);
                 let mut rows = 0;
-                while let Some(batch) = stream.next().await {
-                    let batch = batch?;
-                    let ids = batch
-                        .column(0)
-                        .as_any()
-                        .downcast_ref::<Int32Array>()
-                        .unwrap();
-                    let payloads = batch
-                        .column(1)
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .unwrap();
+                for batch in collect_spill_batches(&spill, bucket.file).await? {
+                    let ids = batch.column(0).as_primitive::<Int32Type>();
+                    let payloads = batch.column(1).as_bytes::<Utf8Type>();
                     for row in 0..batch.num_rows() {
                         assert_eq!(ids.value(row), key);
                         assert_eq!(payloads.value(row), payload);
@@ -650,17 +585,8 @@ fn radix_spill_creation_failure_preserves_staged_rows_and_is_fatal() -> Result<(
     let owner = MemoryConsumer::new("failed radix flush")
         .with_can_spill(true)
         .register(&pool);
-    let mut radix = RadixSpillPartitioner::try_new(
-        spill,
-        vec![Arc::new(Column::new("id", 0))],
-        SpillConfig {
-            radix_buckets: 2,
-            spill_buffer_rows: 64,
-            ..Default::default()
-        },
-        0,
-        &owner,
-    )?;
+    let mut radix =
+        test_radix(&spill, vec![Arc::new(Column::new("id", 0))], 2, 64, &owner)?;
     assert_eq!(radix.append_batch(&batch)?, Some(()));
     let staged: Vec<_> = radix.buckets.iter().map(|b| b.staged.clone()).collect();
     assert!(staged.iter().all(|b| !b.is_empty()));
@@ -700,12 +626,7 @@ async fn spill_staging_charges_shared_input_and_flushes_forward_under_denial()
     let limit = 256 * 1024;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
     let owner = MemoryConsumer::new("spill handoff").register(&pool);
-    let metrics = HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        metrics.spill.clone(),
-        Arc::clone(&schema),
-    );
+    let spill = test_spill_manager(Arc::clone(&schema));
     let mut engine = InMemoryGroupedEngine::try_new(
         Arc::clone(&schema),
         vec![Arc::new(Column::new("id", 0))],
@@ -715,7 +636,7 @@ async fn spill_staging_charges_shared_input_and_flushes_forward_under_denial()
         InputOrderHint::Unsorted,
         None,
         None,
-        metrics,
+        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
         owner.new_empty(),
     )?;
     assert!(matches!(
@@ -753,17 +674,9 @@ async fn spill_staging_charges_shared_input_and_flushes_forward_under_denial()
     assert_eq!(writer.staged_bytes, 0);
     let file = writer.finish(&buffered.memory)?.unwrap();
     drop(blocker);
-    let mut stream = open_spill_file_stream(spill, file);
     let mut values = Vec::new();
-    while let Some(item) = stream.next().await {
-        values.extend_from_slice(
-            item?
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .unwrap()
-                .values(),
-        );
+    for item in collect_spill_batches(&spill, file).await? {
+        values.extend_from_slice(item.column(0).as_primitive::<Int32Type>().values());
     }
     assert_eq!(values, (0..=100).collect::<Vec<_>>());
     assert_eq!(pool.reserved(), 0);
@@ -797,12 +710,7 @@ async fn filtered_external_group_replays_in_order_in_bounded_fragments_or_refund
             .collect::<Result<Vec<_>>>()?;
         let limit = 12 * 1024;
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-        let metrics = HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0);
-        let spill = SpillManager::new(
-            TaskContext::default().runtime_env(),
-            metrics.spill,
-            Arc::clone(&schema),
-        );
+        let spill = test_spill_manager(Arc::clone(&schema));
         let stream = Box::pin(RecordBatchStreamAdapter::new(
             Arc::clone(&schema),
             futures::stream::iter(batches.into_iter().map(Ok)),
@@ -891,31 +799,14 @@ async fn radix_computed_partition_by_flushes_chunks_or_returns_none() -> Result<
     ));
     let small = make_batch(0, 16)?;
 
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0).spill,
-        Arc::clone(&schema),
-    );
+    let spill = test_spill_manager(Arc::clone(&schema));
     let limit = 512 * 1024;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
     let owner = MemoryConsumer::new("computed partition_by radix").register(&pool);
-    let new_radix = |spill_buffer_rows| {
-        RadixSpillPartitioner::try_new(
-            spill.clone(),
-            vec![Arc::clone(&expr)],
-            SpillConfig {
-                radix_buckets: 2,
-                spill_buffer_rows,
-                ..Default::default()
-            },
-            0,
-            &owner,
-        )
-    };
 
     // (1) Tight pool with staged buckets: computed `partition_by` flushes staged
     // buckets to make room and preserves all rows.
-    let mut radix = new_radix(64)?;
+    let mut radix = test_radix(&spill, vec![Arc::clone(&expr)], 2, 64, &owner)?;
     assert_eq!(radix.append_batch(&small)?, Some(()));
     assert!(radix.buckets.iter().any(|b| b.staged_bytes > 0));
     let blocker = owner.new_empty();
@@ -929,9 +820,8 @@ async fn radix_computed_partition_by_flushes_chunks_or_returns_none() -> Result<
         .await?;
     let mut seen = Vec::new();
     for bucket in buckets {
-        let mut stream = open_spill_file_stream(spill.clone(), bucket.file);
-        while let Some(part) = stream.next().await {
-            seen.extend_from_slice(part?.column(0).as_primitive::<Int32Type>().values());
+        for part in collect_spill_batches(&spill, bucket.file).await? {
+            seen.extend_from_slice(part.column(0).as_primitive::<Int32Type>().values());
         }
     }
     seen.sort_unstable();
@@ -941,7 +831,7 @@ async fn radix_computed_partition_by_flushes_chunks_or_returns_none() -> Result<
     // (2) No staged buckets and zero headroom past fixed + chunk scratch:
     // computed `partition_by` admission fails and returns `Ok(None)` cleanly
     // without writing buckets or leaking scratch.
-    let mut radix = new_radix(64)?;
+    let mut radix = test_radix(&spill, vec![Arc::clone(&expr)], 2, 64, &owner)?;
     let fixed = radix.scratch_bytes;
     let chunk_scratch = small.num_rows() * (size_of::<u64>() + size_of::<u32>());
     let blocker = owner.new_empty();
@@ -964,17 +854,7 @@ async fn radix_computed_partition_by_flushes_chunks_or_returns_none() -> Result<
         Operator::Divide,
         Arc::new(Column::new("p", 0)),
     ));
-    let mut radix = RadixSpillPartitioner::try_new(
-        spill,
-        vec![div_zero],
-        SpillConfig {
-            radix_buckets: 2,
-            spill_buffer_rows: 16,
-            ..Default::default()
-        },
-        0,
-        &owner,
-    )?;
+    let mut radix = test_radix(&spill, vec![div_zero], 2, 16, &owner)?;
     let err = radix.append_batch(&small).unwrap_err();
     assert!(!crate::engine::is_resources_exhausted(&err));
     drop(radix);
@@ -986,11 +866,7 @@ async fn radix_computed_partition_by_flushes_chunks_or_returns_none() -> Result<
 async fn dictionary_spill_file_handle_admission_and_peer_bucket_flush() -> Result<()> {
     let (sample, _) = dictionary_batch(false, true)?;
     let schema = sample.schema();
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0).spill,
-        Arc::clone(&schema),
-    );
+    let spill = test_spill_manager(Arc::clone(&schema));
     let limit = 2 * 1024 * 1024;
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
     let owner = MemoryConsumer::new("dict file admission").register(&pool);
@@ -998,26 +874,9 @@ async fn dictionary_spill_file_handle_admission_and_peer_bucket_flush() -> Resul
     // (1) RadixSpillPartitioner flushes sibling buckets' staged batches when a
     // bucket cannot admit its completed dictionary file handle, and returns
     // `Ok(None)` when no staged memory remains to reclaim.
-    let mut radix = RadixSpillPartitioner::try_new(
-        spill.clone(),
-        vec![Arc::new(Column::new("p", 0))],
-        SpillConfig {
-            radix_buckets: 2,
-            spill_buffer_rows: 8,
-            ..Default::default()
-        },
-        0,
-        &owner,
-    )?;
-    let candidates: ArrayRef = Arc::new(Int32Array::from_iter_values(0..64));
-    let mut hashes = vec![0; 64];
-    create_hashes(&[candidates], &radix.random_state, &mut hashes)?;
-    let mut keys = [None; 2];
-    for (key, hash) in hashes.into_iter().enumerate() {
-        keys[((hash >> radix.shift) as usize) & radix.bucket_mask]
-            .get_or_insert(key as i32);
-    }
-    let keys = keys.map(Option::unwrap);
+    let mut radix =
+        test_radix(&spill, vec![Arc::new(Column::new("p", 0))], 2, 8, &owner)?;
+    let keys = bucket_keys(&radix.random_state, radix.shift, radix.buckets.len())?;
     let make_keyed_dict = |key: i32| -> Result<RecordBatch> {
         let (batch, _) = dictionary_batch(false, true)?;
         let mut columns = batch.columns().to_vec();
@@ -1066,15 +925,11 @@ async fn dictionary_spill_file_handle_admission_and_peer_bucket_flush() -> Resul
     let fair_owner = MemoryConsumer::new("fair dict finish")
         .with_can_spill(true)
         .register(&fair_pool);
-    let mut radix = RadixSpillPartitioner::try_new(
-        spill.clone(),
+    let mut radix = test_radix(
+        &spill,
         vec![Arc::new(Column::new("p", 0))],
-        SpillConfig {
-            radix_buckets: 2,
-            spill_buffer_rows: 16,
-            ..Default::default()
-        },
-        0,
+        2,
+        16,
         &fair_owner,
     )?;
     assert_eq!(radix.append_batch(&make_keyed_dict(keys[0])?)?, Some(()));
@@ -1094,9 +949,8 @@ async fn dictionary_spill_file_handle_admission_and_peer_bucket_flush() -> Resul
     drop(peer);
     let mut rows = 0;
     for bucket in buckets {
-        let mut stream = open_spill_file_stream(spill.clone(), bucket.file);
-        while let Some(part) = stream.next().await {
-            rows += part?.num_rows();
+        for part in collect_spill_batches(&spill, bucket.file).await? {
+            rows += part.num_rows();
         }
     }
     assert_eq!(rows, 12);
@@ -1361,11 +1215,7 @@ async fn dictionary_spill_run_uses_unspillable_memory_in_fair_pool() -> Result<(
         .register(&pool);
     let unspillable = MemoryConsumer::new("unspillable dict files").register(&pool);
     let sample = make_dict([0, 1, 2, 3], 64 * 1024)?;
-    let spill = SpillManager::new(
-        TaskContext::default().runtime_env(),
-        HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0).spill,
-        sample.schema(),
-    );
+    let spill = test_spill_manager(sample.schema());
     let mut writer = SequentialSpillWriter::new(spill, 4);
     writer.append_batch(sample, &spillable)?;
     let run = writer.finish_into(&spillable, &unspillable)?.unwrap();
@@ -1384,17 +1234,7 @@ async fn dictionary_spill_run_uses_unspillable_memory_in_fair_pool() -> Result<(
     // (2) Radix replay under FairSpillPool: 4 single-bucket 256 KiB batches spill
     // at depth 0; depth-1 dictionary gather (~772 KiB peak) fits in 880 KiB but
     // fails if halved to 440 KiB.
-    let mut hashes = vec![0; 64];
-    create_hashes(
-        &[Arc::new(Int32Array::from_iter_values(0..64)) as ArrayRef],
-        &RandomState::with_seed(0x9e37_79b9_7f4a_7c15_u64),
-        &mut hashes,
-    )?;
-    let mut bkeys = [None; 4];
-    for (k, h) in hashes.into_iter().enumerate() {
-        bkeys[((h >> 32) as usize) & 3].get_or_insert(k as i32);
-    }
-    let keys = bkeys.map(Option::unwrap);
+    let keys = bucket_keys(&RandomState::with_seed(0x9e37_79b9_7f4a_7c15_u64), 32, 4)?;
     let rpool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(880 * 1024));
     let (mut rstream, rmetrics) = test_hgo_stream(
         vec![
