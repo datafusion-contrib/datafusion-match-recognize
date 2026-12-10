@@ -15,26 +15,30 @@
 
 #![allow(dead_code)]
 pub(crate) use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-pub(crate) use datafusion::logical_expr::LogicalPlan;
 pub(crate) use datafusion::prelude::SessionContext;
-pub(crate) use datafusion_match_recognize::test_support::MatchRecognize;
-pub(crate) use datafusion_match_recognize::{
-    MatchRecognizeConfig,
-    substrait::{
-        MATCH_RECOGNIZE_TYPE_URL, from_substrait_plan_with_match_recognize,
-        to_substrait_plan_with_match_recognize,
-    },
-};
+pub(crate) use datafusion_match_recognize::MatchRecognizeConfig;
 pub(crate) use datafusion_sqllogictest::convert_batches;
-pub(crate) use std::collections::{BTreeMap, BTreeSet};
+pub(crate) use std::collections::BTreeSet;
 pub(crate) use tokio::time::timeout;
 
 pub(crate) use super::confidence;
 
 pub(crate) use confidence::{
-    ConfidenceContextBuilder, ConfidenceTableSetup, QUERY_TIMEOUT, TestResult,
-    assert_plan_fragments, collect_match_numbers, explain_text, run_query_lines_sorted,
-    sorted_rows, test_error, validate_dense_match_numbers,
+    ConfidenceContextBuilder, QUERY_TIMEOUT, TestResult, explain_text,
+    run_query_lines_sorted,
+};
+
+use confidence::{
+    ConfidenceTableSetup, assert_plan_fragments, collect_dataframe_with_plan,
+    sorted_rows, test_error,
+};
+use datafusion::logical_expr::LogicalPlan;
+use datafusion_match_recognize::{
+    substrait::{
+        MATCH_RECOGNIZE_TYPE_URL, from_substrait_plan_with_match_recognize,
+        to_substrait_plan_with_match_recognize,
+    },
+    test_support::MatchRecognize,
 };
 
 pub(crate) const CREATE_ROUNDTRIP_EVENTS_TABLE: &str = "
@@ -115,27 +119,7 @@ pub(crate) struct RoundTripCase {
     pub(crate) name: &'static str,
     pub(crate) query: &'static str,
     pub(crate) expected_rows: &'static [&'static str],
-    pub(crate) match_number_check: MatchNumberCheck,
     pub(crate) expected_plan_fragments: &'static [&'static str],
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum MatchNumberCheck {
-    Dense(DenseCheck),
-    Exact(ExactMatchNumbers),
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct DenseCheck {
-    pub(crate) key_columns: usize,
-    pub(crate) match_number_column: usize,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ExactMatchNumbers {
-    pub(crate) key_columns: usize,
-    pub(crate) match_number_column: usize,
-    pub(crate) expected_by_key: &'static [(&'static str, &'static [i64])],
 }
 
 pub(crate) fn roundtrip_cases() -> &'static [RoundTripCase] {
@@ -147,11 +131,6 @@ pub(crate) fn roundtrip_cases() -> &'static [RoundTripCase] {
                 ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (B*) DEFINE B AS phase = 'B')
                 WHERE cls IS NOT NULL ORDER BY part, ord",
             expected_rows: &["1 2 2", "1 3 2", "1 6 5", "2 2 2"],
-            match_number_check: MatchNumberCheck::Exact(ExactMatchNumbers {
-                key_columns: 1,
-                match_number_column: 2,
-                expected_by_key: &[("1", &[2, 5]), ("2", &[2])],
-            }),
             expected_plan_fragments: &["MatchRecognizePatternExec"],
         },
         RoundTripCase {
@@ -173,11 +152,6 @@ MATCH_RECOGNIZE (
 )
 ORDER BY part, match_no, seq_no, ord",
             expected_rows: &["1 2 B B 2 1", "1 3 B B 2 2", "1 6 B B 5 1", "2 2 B B 2 1"],
-            match_number_check: MatchNumberCheck::Exact(ExactMatchNumbers {
-                key_columns: 1,
-                match_number_column: 4,
-                expected_by_key: &[("1", &[2, 5]), ("2", &[2])],
-            }),
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",
                 "rows_per_match=[ALL ROWS PER MATCH OMIT EMPTY MATCHES]",
@@ -217,10 +191,6 @@ ORDER BY part, match_no, seq_no, ord",
                 "2 3 B B 1 3",
                 "2 4 C C 1 4",
             ],
-            match_number_check: MatchNumberCheck::Dense(DenseCheck {
-                key_columns: 1,
-                match_number_column: 4,
-            }),
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",
                 "after_skip=[TO NEXT ROW]",
@@ -228,6 +198,39 @@ ORDER BY part, match_no, seq_no, ord",
             ],
         },
     ]
+}
+
+pub(crate) async fn assert_roundtrip_case(
+    ctx: &SessionContext,
+    case: &RoundTripCase,
+    substrait_modes: &[bool],
+) -> TestResult<()> {
+    let rows = run_query_lines_sorted(ctx, case.query, case.name).await?;
+    assert_eq!(
+        rows,
+        sorted_rows(case.expected_rows),
+        "unexpected rows for {}",
+        case.name
+    );
+    if !case.expected_plan_fragments.is_empty() {
+        let plan_text = explain_text(ctx, case.query, case.name).await?;
+        assert_plan_fragments(case.name, &plan_text, case.expected_plan_fragments);
+    }
+    for &optimized in substrait_modes {
+        assert_substrait_roundtrip_matches(ctx, case, &rows, optimized).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn assert_roundtrip_cases(
+    config: RoundTripConfig,
+    substrait_modes: &[bool],
+) -> TestResult<()> {
+    let ctx = setup_context(config).await?;
+    for case in roundtrip_cases() {
+        assert_roundtrip_case(&ctx, case, substrait_modes).await?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn assert_substrait_roundtrip_matches(
@@ -250,60 +253,41 @@ pub(crate) async fn assert_substrait_roundtrip_matches(
     } else {
         df.logical_plan().clone()
     };
-    assert!(
-        plan_contains_match_recognize(&logical_plan),
-        "case {} logical plan did not contain MatchRecognize\n{}",
-        case.name,
-        logical_plan.display_indent()
-    );
+    let export = |plan: &LogicalPlan, stage: &str| -> datafusion::common::Result<_> {
+        assert!(
+            plan_contains_match_recognize(plan),
+            "case {} {stage} plan did not contain MatchRecognize\n{}",
+            case.name,
+            plan.display_indent()
+        );
+        let substrait = to_substrait_plan_with_match_recognize(plan, &state)?;
+        assert!(
+            substrait
+                .expected_type_urls
+                .iter()
+                .any(|url| url == MATCH_RECOGNIZE_TYPE_URL),
+            "case {} {stage} plan did not export a MATCH_RECOGNIZE Substrait extension",
+            case.name
+        );
+        Ok(substrait)
+    };
 
-    let substrait_plan = to_substrait_plan_with_match_recognize(&logical_plan, &state)?;
-    assert!(
-        substrait_plan
-            .expected_type_urls
-            .iter()
-            .any(|url| url == MATCH_RECOGNIZE_TYPE_URL),
-        "case {} did not export a MATCH_RECOGNIZE Substrait extension",
-        case.name
-    );
-
+    let substrait_plan = export(&logical_plan, "logical")?;
     let imported_plan =
         from_substrait_plan_with_match_recognize(&state, &substrait_plan).await?;
-    assert!(
-        plan_contains_match_recognize(&imported_plan),
-        "case {} imported Substrait plan did not contain MatchRecognize\n{}",
-        case.name,
-        imported_plan.display_indent()
-    );
+    export(&imported_plan, "imported")?;
 
-    let reexported_plan = to_substrait_plan_with_match_recognize(&imported_plan, &state)?;
-    assert!(
-        reexported_plan
-            .expected_type_urls
-            .iter()
-            .any(|url| url == MATCH_RECOGNIZE_TYPE_URL),
-        "case {} imported plan did not re-export a MATCH_RECOGNIZE Substrait extension",
-        case.name
-    );
-
-    let imported_df = timeout(QUERY_TIMEOUT, ctx.execute_logical_plan(imported_plan))
-        .await
-        .map_err(|_| {
-            test_error(format!(
-                "case {} imported execution planning timed out after {QUERY_TIMEOUT:?}",
-                case.name
-            ))
-        })??;
-    let schema = imported_df.schema().as_arrow().clone();
-    let batches = timeout(QUERY_TIMEOUT, imported_df.collect())
-        .await
-        .map_err(|_| {
-            test_error(format!(
-                "case {} imported execution timed out after {QUERY_TIMEOUT:?}",
-                case.name
-            ))
-        })??;
-    let mut imported_rows = convert_batches(schema.as_ref(), batches, false)?
+    let (batches, plan) = timeout(QUERY_TIMEOUT, async {
+        collect_dataframe_with_plan(ctx.execute_logical_plan(imported_plan).await?).await
+    })
+    .await
+    .map_err(|_| {
+        test_error(format!(
+            "case {} imported execution timed out after {QUERY_TIMEOUT:?}",
+            case.name
+        ))
+    })??;
+    let mut imported_rows = convert_batches(plan.schema().as_ref(), batches, false)?
         .into_iter()
         .map(|row| row.join(" "))
         .collect::<Vec<_>>();
@@ -313,7 +297,6 @@ pub(crate) async fn assert_substrait_roundtrip_matches(
         "Substrait imported execution changed rows for {}",
         case.name
     );
-    assert_match_numbers(&imported_rows, case.name, case.match_number_check);
 
     Ok(())
 }
@@ -349,74 +332,12 @@ impl RoundTripConfig {
     }
 }
 
-pub(crate) fn assert_match_numbers(
-    rows: &[String],
-    case_name: &str,
-    check: MatchNumberCheck,
-) {
-    match check {
-        MatchNumberCheck::Dense(check) => {
-            assert_dense_match_numbers(rows, case_name, check)
-        }
-        MatchNumberCheck::Exact(check) => {
-            assert_exact_match_numbers(rows, case_name, check)
-        }
-    }
-}
-
-pub(crate) fn assert_dense_match_numbers(
-    rows: &[String],
-    case_name: &str,
-    check: DenseCheck,
-) {
-    validate_dense_match_numbers(
-        rows,
-        case_name,
-        check.key_columns,
-        check.match_number_column,
-    )
-    .unwrap_or_else(|message| panic!("{message}"));
-}
-
-pub(crate) fn assert_exact_match_numbers(
-    rows: &[String],
-    case_name: &str,
-    check: ExactMatchNumbers,
-) {
-    let (by_key, failures) = collect_match_numbers(
-        rows,
-        case_name,
-        check.key_columns,
-        check.match_number_column,
-    );
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-    let expected = check
-        .expected_by_key
-        .iter()
-        .map(|(key, match_numbers)| {
-            (
-                (*key).to_string(),
-                match_numbers.iter().copied().collect::<BTreeSet<_>>(),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-
-    assert_eq!(
-        by_key, expected,
-        "case {case_name} emitted unexpected match numbers"
-    );
-}
-
 pub(crate) fn plan_contains_match_recognize(plan: &LogicalPlan) -> bool {
-    let mut found = false;
-    let _ = plan.apply(|node| {
-        if let LogicalPlan::Extension(extension) = node
-            && extension.node.as_any().is::<MatchRecognize>()
-        {
-            found = true;
-            return Ok(TreeNodeRecursion::Stop);
-        }
-        Ok(TreeNodeRecursion::Continue)
-    });
-    found
+    plan.exists(|node| {
+        Ok(matches!(
+            node,
+            LogicalPlan::Extension(ext) if ext.node.as_any().is::<MatchRecognize>()
+        ))
+    })
+    .unwrap_or(false)
 }

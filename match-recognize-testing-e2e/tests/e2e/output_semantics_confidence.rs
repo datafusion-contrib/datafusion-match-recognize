@@ -468,6 +468,36 @@ async fn output_exclusions_are_differentially_covered() -> TestResult<()> {
     run_output_cases(EXCLUSION_CASES, Some(OutputFixture::Pattern)).await
 }
 
+async fn assert_plan_and_rows(
+    ctx: &datafusion::prelude::SessionContext,
+    label: &str,
+    sql: &str,
+    fragments: &[&str],
+    expected: &[&str],
+) -> TestResult<()> {
+    let (rows, plan) = confidence::run_query_with_plan(ctx, sql, label).await?;
+    if !fragments.is_empty() {
+        let plan_text = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        for &frag in fragments {
+            if let Some(forbidden) = frag.strip_prefix('!') {
+                assert!(
+                    !plan_text.contains(forbidden),
+                    "{label}: unexpected `{forbidden}`\n{plan_text}"
+                );
+            } else {
+                assert!(
+                    plan_text.contains(frag),
+                    "{label}: missing `{frag}`\n{plan_text}"
+                );
+            }
+        }
+    }
+    assert_eq!(rows, expected, "{label}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn post_pruning_one_row_summaries_and_column_formula_packed_comparisons()
 -> TestResult<()> {
@@ -515,217 +545,86 @@ async fn post_pruning_one_row_summaries_and_column_formula_packed_comparisons()
                     C AS price >= CAST(250.00 AS DECIMAL(10, 2))
             )
         )";
-    let retained_sql = format!(
-        "{base} SELECT cust, m_start, m_end, m_cnt, m_sum, m_min, m_max, m_distinct
-         FROM matched ORDER BY cust"
-    );
-    let retained_plan =
-        explain_text(&context, &retained_sql, "retained DISTINCT measure").await?;
-    assert!(retained_plan.contains("AggregateExec:"), "{retained_plan}");
-    assert_eq!(
-        confidence::run_query_lines(&context, &retained_sql, "retained DISTINCT measure")
-            .await?,
-        [
-            "1 10 13 2 349.99 100.00 249.99 2",
-            "3 30 32 1 120.00 120.00 120.00 1",
-        ]
-    );
+    let base_cases: [(&str, &str, &[&str], &[&str]); 5] = [
+        (
+            "retained DISTINCT measure",
+            "SELECT cust, m_start, m_end, m_cnt, m_sum, m_min, m_max, m_distinct
+             FROM matched ORDER BY cust",
+            &["AggregateExec:"],
+            &[
+                "1 10 13 2 349.99 100.00 249.99 2",
+                "3 30 32 1 120.00 120.00 120.00 1",
+            ],
+        ),
+        // ORDER BY cust reuses HashGroupedOrderExec partition_key_order without SortExec.
+        (
+            "post-pruning summaries",
+            "SELECT cust, m_start, m_end, m_cnt, m_sum, m_min, m_max
+             FROM matched ORDER BY cust",
+            &[
+                "selected_summaries=[",
+                "static_input=PackedComparisons",
+                "!AggregateExec:",
+                "!SortExec:",
+            ],
+            &[
+                "1 10 13 2 349.99 100.00 249.99",
+                "3 30 32 1 120.00 120.00 120.00",
+            ],
+        ),
+        // Without ORDER BY cust (C47 GROUP BY shape), folding frees HashGroupedOrderExec to emit=unordered.
+        (
+            "C47 grouped post-pruning",
+            "SELECT cust % 2 AS bucket, COUNT(*) AS matches, SUM(m_sum) AS total
+             FROM matched GROUP BY cust % 2 ORDER BY bucket",
+            &["selected_summaries=[", "emit=unordered"],
+            &["1 2 469.99"],
+        ),
+        // Retained AVG uses the original Decimal128 column for a direct slice reduction.
+        (
+            "retained AVG widening",
+            "SELECT cust, m_cnt, m_sum, ROUND(m_avg, 2) FROM matched ORDER BY cust",
+            &[
+                "=AVG(B.price):DirectSliceAgg",
+                "static_input=PackedComparisons",
+                "!AggregateExec:",
+            ],
+            &["1 2 349.99 175", "3 1 120.00 120"],
+        ),
+        (
+            "zero surviving aggregates",
+            "SELECT cust FROM matched ORDER BY cust",
+            &["!AggregateExec:"],
+            &["1", "3"],
+        ),
+    ];
+    for (label, suffix, fragments, expected) in base_cases {
+        let sql = format!("{base} {suffix}");
+        assert_plan_and_rows(&context, label, &sql, fragments, expected).await?;
+    }
 
-    let pruned_sql = format!(
-        "{base} SELECT cust, m_start, m_end, m_cnt, m_sum, m_min, m_max
-         FROM matched ORDER BY cust"
-    );
-    let pruned_plan =
-        explain_text(&context, &pruned_sql, "post-pruning summaries").await?;
-    assert!(
-        pruned_plan.contains("selected_summaries=["),
-        "{pruned_plan}"
-    );
-    assert!(
-        pruned_plan.contains("static_input=PackedComparisons"),
-        "{pruned_plan}"
-    );
-    assert!(
-        !pruned_plan.contains("AggregateExec:"),
-        "folded ONE ROW summaries must not retain AggregateExec:\n{pruned_plan}"
-    );
-    assert!(
-        !pruned_plan.contains("SortExec:"),
-        "ORDER BY cust reuses HashGroupedOrderExec partition_key_order without SortExec:\n{pruned_plan}"
-    );
-    let pruned_rows =
-        confidence::run_query_lines(&context, &pruned_sql, "post-pruning summaries")
-            .await?;
-    assert_eq!(
-        pruned_rows,
-        [
-            "1 10 13 2 349.99 100.00 249.99",
-            "3 30 32 1 120.00 120.00 120.00",
-        ]
-    );
-
-    // Without ORDER BY cust (C47 GROUP BY shape), folding AggregateExec also
-    // frees HashGroupedOrderExec from emit=partition_key_order to emit=unordered.
-    let grouped_sql = format!(
-        "{base} SELECT cust % 2 AS bucket, COUNT(*) AS matches, SUM(m_sum) AS total
-         FROM matched GROUP BY cust % 2 ORDER BY bucket"
-    );
-    let grouped_plan =
-        explain_text(&context, &grouped_sql, "C47 grouped post-pruning").await?;
-    assert!(
-        grouped_plan.contains("selected_summaries=["),
-        "{grouped_plan}"
-    );
-    assert!(
-        grouped_plan.contains("emit=unordered"),
-        "folding match AggregateExec frees HashGroupedOrderExec to emit=unordered:\n{grouped_plan}"
-    );
-    assert_eq!(
-        confidence::run_query_lines(&context, &grouped_sql, "C47 grouped").await?,
-        ["1 2 469.99"]
-    );
-
-    // The retained AVG uses the original Decimal128 column for a direct slice reduction.
-    let avg_sql = format!(
-        "{base} SELECT cust, m_cnt, m_sum, ROUND(m_avg, 2) FROM matched ORDER BY cust"
-    );
-    let avg_plan = explain_text(&context, &avg_sql, "retained AVG widening").await?;
-    assert!(!avg_plan.contains("AggregateExec:"), "{avg_plan}");
-    assert!(
-        avg_plan.contains("=AVG(B.price):DirectSliceAgg"),
-        "{avg_plan}"
-    );
-    assert!(
-        avg_plan.contains("static_input=PackedComparisons"),
-        "{avg_plan}"
-    );
-    assert_eq!(
-        confidence::run_query_lines(&context, &avg_sql, "retained AVG widening").await?,
-        ["1 2 349.99 175", "3 1 120.00 120"]
-    );
-
-    // 2. C45 shape: single-column BETWEEN + <= / >= compiles into PackedComparisons
-    //    with NULLs and boundary values matching ordinary evaluation.
-    let range_sql = "
-        WITH rows(p, seq, qty) AS (
-            VALUES
-                (1, 1, 15), (1, 2, 16), (1, 3, 24), (1, 4, 25), (1, 5, 42), (1, 6, 43),
-                (2, 1, 20), (2, 2, NULL), (2, 3, 30), (2, 4, 40)
-        )
-        SELECT p, seq, role, running_qty
-        FROM rows MATCH_RECOGNIZE (
-            PARTITION BY p ORDER BY seq
-            MEASURES CLASSIFIER() AS role, SUM(BODY_ROW.qty) AS running_qty
-            ALL ROWS PER MATCH
-            PATTERN (OPEN_ROW BODY_ROW{1,6} CLOSE_ROW)
-            DEFINE
-                OPEN_ROW AS qty <= 24,
-                BODY_ROW AS qty BETWEEN 16 AND 42,
-                CLOSE_ROW AS qty >= 25
-        )
-        ORDER BY p, seq";
-    let range_plan = explain_text(&context, range_sql, "C45 packed range").await?;
-    assert!(
-        range_plan.contains("static_input=PackedComparisons"),
-        "{range_plan}"
-    );
-    assert_eq!(
-        confidence::run_query_lines(&context, range_sql, "C45 packed range").await?,
-        [
-            "1 1 OPEN_ROW NULL",
-            "1 2 BODY_ROW 16",
-            "1 3 BODY_ROW 40",
-            "1 4 BODY_ROW 65",
-            "1 5 BODY_ROW 107",
-            "1 6 CLOSE_ROW 107",
-        ]
-    );
-
-    // 3. Single-column IN list (4+ literals stays InListExpr) and OR disjunction
-    //    compile into PackedComparisons and preserve SQL 3VL semantics.
     let in_or_sql = "
         WITH ev(p, seq, tag) AS (
-            VALUES
-                (1, 1, 'A'), (1, 2, 'C'), (1, 3, 'B'), (1, 4, 'D'),
-                (1, 5, NULL), (1, 6, 'Z')
+            VALUES (1, 1, 'A'), (1, 2, 'C'), (1, 3, 'B'), (1, 4, 'D'),
+                   (1, 5, NULL), (1, 6, 'Z')
         )
-        SELECT p, seq, cls
-        FROM ev MATCH_RECOGNIZE (
-            PARTITION BY p ORDER BY seq
-            MEASURES CLASSIFIER() AS cls
-            ALL ROWS PER MATCH
-            PATTERN (X Y)
-            DEFINE
-                X AS tag IN ('A', 'B', 'E', 'F'),
-                Y AS tag = 'C' OR tag = 'D'
-        )
-        ORDER BY p, seq";
-    let in_or_plan = explain_text(&context, in_or_sql, "packed IN and OR").await?;
-    assert!(
-        in_or_plan.contains("static_input=PackedComparisons"),
-        "{in_or_plan}"
-    );
-    assert_eq!(
-        confidence::run_query_lines(&context, in_or_sql, "packed IN and OR").await?,
-        ["1 1 X", "1 2 Y", "1 3 X", "1 4 Y"]
-    );
-
-    // IN list with a NULL member (DataFusion keeps InListExpr for >=4 items)
-    // preserves SQL 3VL semantics on PackedComparisons as well.
+        SELECT p, seq, cls FROM ev MATCH_RECOGNIZE (
+            PARTITION BY p ORDER BY seq MEASURES CLASSIFIER() AS cls
+            ALL ROWS PER MATCH PATTERN (X Y)
+            DEFINE X AS tag IN ('A', 'B', 'E', 'F'), Y AS tag = 'C' OR tag = 'D'
+        ) ORDER BY p, seq";
     let in_null_sql = in_or_sql.replace(
         "tag IN ('A', 'B', 'E', 'F')",
         "tag IN ('A', 'B', 'E', 'F', NULL)",
     );
-    assert_eq!(
-        confidence::run_query_lines(&context, &in_null_sql, "IN with NULL member")
-            .await?,
-        ["1 1 X", "1 2 Y", "1 3 X", "1 4 Y"]
-    );
-
-    // 4. NOT IN and IN (NULL) preserve SQL 3VL semantics safely via fallback.
-    let not_in_sql = "
-        WITH ev(p, seq, tag) AS (
-            VALUES (1, 1, 'A'), (1, 2, 'B'), (1, 3, NULL), (1, 4, 'C')
-        )
-        SELECT seq, cls FROM ev MATCH_RECOGNIZE (
-            PARTITION BY p ORDER BY seq
-            MEASURES CLASSIFIER() AS cls
-            ALL ROWS PER MATCH
-            PATTERN (X | Y)
-            DEFINE X AS tag NOT IN ('A', 'B'), Y AS tag IN (NULL)
-        ) ORDER BY seq";
-    assert_eq!(
-        confidence::run_query_lines(&context, not_in_sql, "NOT IN and IN NULL").await?,
-        ["4 X"]
-    );
-
-    // 5. Post-pruning folding handles zero surviving aggregates, MATCH_NUMBER(),
-    //    and empty matches (PATTERN (A*)) identically to unpruned execution.
-    let zero_aggr_sql = format!("{base} SELECT cust FROM matched ORDER BY cust");
-    let zero_aggr_plan =
-        explain_text(&context, &zero_aggr_sql, "zero surviving aggregates").await?;
-    assert!(
-        !zero_aggr_plan.contains("AggregateExec:"),
-        "{zero_aggr_plan}"
-    );
-    assert_eq!(
-        confidence::run_query_lines(&context, &zero_aggr_sql, "zero aggr").await?,
-        ["1", "3"]
-    );
-
     let mn_empty_sql = "
         WITH ev(p, seq, v) AS (VALUES (1, 1, 10), (1, 2, 20), (1, 3, -5)),
         matched AS (
             SELECT p, mn, cnt, total, distinct_count FROM ev MATCH_RECOGNIZE (
                 PARTITION BY p ORDER BY seq
-                MEASURES
-                    MATCH_NUMBER() AS mn,
-                    COUNT(A.v) AS cnt,
-                    SUM(A.v) AS total,
-                    COUNT(DISTINCT A.v) AS distinct_count
-                ONE ROW PER MATCH
-                PATTERN (A*)
-                DEFINE A AS v > 0
+                MEASURES MATCH_NUMBER() AS mn, COUNT(A.v) AS cnt, SUM(A.v) AS total,
+                         COUNT(DISTINCT A.v) AS distinct_count
+                ONE ROW PER MATCH PATTERN (A*) DEFINE A AS v > 0
             )
         )
         SELECT p, mn, cnt, total FROM matched ORDER BY mn";
@@ -733,37 +632,77 @@ async fn post_pruning_one_row_summaries_and_column_formula_packed_comparisons()
         "SELECT p, mn, cnt, total FROM matched",
         "SELECT p, mn, cnt, total, distinct_count FROM matched",
     );
-    let mn_empty_retained_plan = explain_text(
-        &context,
-        &mn_empty_retained_sql,
-        "empty match + MATCH_NUMBER retained DISTINCT",
-    )
-    .await?;
-    assert!(
-        mn_empty_retained_plan.contains("AggregateExec:"),
-        "{mn_empty_retained_plan}"
-    );
-    assert_eq!(
-        confidence::run_query_lines(
-            &context,
+    let extra_cases: [(&str, &str, &[&str], &[&str]); 6] = [
+        // 2. C45 shape: single-column BETWEEN + <= / >= compiles into PackedComparisons
+        //    with NULLs and boundary values matching ordinary evaluation.
+        (
+            "C45 packed range",
+            "WITH rows(p, seq, qty) AS (
+                VALUES (1, 1, 15), (1, 2, 16), (1, 3, 24), (1, 4, 25), (1, 5, 42),
+                       (1, 6, 43), (2, 1, 20), (2, 2, NULL), (2, 3, 30), (2, 4, 40)
+            )
+            SELECT p, seq, role, running_qty FROM rows MATCH_RECOGNIZE (
+                PARTITION BY p ORDER BY seq
+                MEASURES CLASSIFIER() AS role, SUM(BODY_ROW.qty) AS running_qty
+                ALL ROWS PER MATCH PATTERN (OPEN_ROW BODY_ROW{1,6} CLOSE_ROW)
+                DEFINE OPEN_ROW AS qty <= 24, BODY_ROW AS qty BETWEEN 16 AND 42,
+                       CLOSE_ROW AS qty >= 25
+            ) ORDER BY p, seq",
+            &["static_input=PackedComparisons"],
+            &[
+                "1 1 OPEN_ROW NULL",
+                "1 2 BODY_ROW 16",
+                "1 3 BODY_ROW 40",
+                "1 4 BODY_ROW 65",
+                "1 5 BODY_ROW 107",
+                "1 6 CLOSE_ROW 107",
+            ],
+        ),
+        // 3. Single-column IN list (4+ literals) and OR disjunction compile into
+        //    PackedComparisons and preserve SQL 3VL semantics (including NULL member).
+        (
+            "packed IN and OR",
+            in_or_sql,
+            &["static_input=PackedComparisons"],
+            &["1 1 X", "1 2 Y", "1 3 X", "1 4 Y"],
+        ),
+        (
+            "IN with NULL member",
+            &in_null_sql,
+            &[],
+            &["1 1 X", "1 2 Y", "1 3 X", "1 4 Y"],
+        ),
+        // 4. NOT IN and IN (NULL) preserve SQL 3VL semantics safely via fallback.
+        (
+            "NOT IN and IN NULL",
+            "WITH ev(p, seq, tag) AS (
+                VALUES (1, 1, 'A'), (1, 2, 'B'), (1, 3, NULL), (1, 4, 'C')
+            )
+            SELECT seq, cls FROM ev MATCH_RECOGNIZE (
+                PARTITION BY p ORDER BY seq MEASURES CLASSIFIER() AS cls
+                ALL ROWS PER MATCH PATTERN (X | Y)
+                DEFINE X AS tag NOT IN ('A', 'B'), Y AS tag IN (NULL)
+            ) ORDER BY seq",
+            &[],
+            &["4 X"],
+        ),
+        // 5. Post-pruning folding handles MATCH_NUMBER() and empty matches (A*).
+        (
+            "empty match + MATCH_NUMBER retained DISTINCT",
             &mn_empty_retained_sql,
-            "empty match + mn retained DISTINCT",
-        )
-        .await?,
-        ["1 1 2 30 2", "1 2 0 NULL 0"]
-    );
-    let mn_empty_plan =
-        explain_text(&context, mn_empty_sql, "empty match + MATCH_NUMBER folding")
-            .await?;
-    assert!(
-        mn_empty_plan.contains("selected_summaries=["),
-        "{mn_empty_plan}"
-    );
-    assert!(!mn_empty_plan.contains("AggregateExec:"), "{mn_empty_plan}");
-    assert_eq!(
-        confidence::run_query_lines(&context, mn_empty_sql, "empty match + mn").await?,
-        ["1 1 2 30", "1 2 0 NULL"]
-    );
+            &["AggregateExec:"],
+            &["1 1 2 30 2", "1 2 0 NULL 0"],
+        ),
+        (
+            "empty match + MATCH_NUMBER folding",
+            mn_empty_sql,
+            &["selected_summaries=[", "!AggregateExec:"],
+            &["1 1 2 30", "1 2 0 NULL"],
+        ),
+    ];
+    for (label, sql, fragments, expected) in extra_cases {
+        assert_plan_and_rows(&context, label, sql, fragments, expected).await?;
+    }
 
     // 6. Overlapping PackedComparisons symbols across many partitions hand
     //    direct-loop ambiguity to Lane without restarting the candidate.
@@ -817,13 +756,23 @@ async fn post_pruning_one_row_summaries_and_column_formula_packed_comparisons()
     // 7. ALL ROWS PER MATCH WITH UNMATCHED ROWS with multiple running measures
     //    must flush unmatched rows across cooperative yield steps at a partition
     //    boundary, preserving NULL running measures through native windows.
+    let streaming_ctx =
+        ConfidenceContextBuilder::new(16, 1, MatchRecognizeConfig::default())
+            .build()
+            .await?;
     let unmatched_rows_sql = "
-        WITH ev AS (
-            SELECT 1 AS p, value AS seq,
-                   CAST(CASE WHEN value <= 3 THEN 200 ELSE 10 END AS DOUBLE) AS amt
-            FROM generate_series(1, 80)
+        WITH raw AS (
+            SELECT (value / 80) + 1 AS p,
+                   (value % 80) + 1 AS seq
+            FROM generate_series(0, 159)
+        ),
+        ev AS (
+            SELECT p, seq,
+                   CAST(CASE WHEN seq <= p + 2 THEN 200 ELSE 10 END AS DOUBLE) AS amt
+            FROM raw
         )
-        SELECT COUNT(*) AS total,
+        SELECT p,
+               COUNT(*) AS total,
                COUNT(mn) AS matched,
                COUNT(run_sum) AS with_sum,
                COUNT(run_avg) AS with_avg,
@@ -840,16 +789,17 @@ async fn post_pruning_one_row_summaries_and_column_formula_packed_comparisons()
             DEFINE
                 SEED AS amt > 150,
                 GROW AS amt > 150 AND SUM(GROW.amt) <= FIRST(SEED.amt) * 3
-        )";
-    assert_eq!(
-        confidence::run_query_lines(
-            &single_part,
-            unmatched_rows_sql,
-            "unmatched multi-chunk running measure flush",
         )
-        .await?,
-        ["80 3 3 3 600"]
-    );
+        GROUP BY p
+        ORDER BY p";
+    assert_plan_and_rows(
+        &streaming_ctx,
+        "unmatched multi-chunk running measure flush",
+        unmatched_rows_sql,
+        &["MatchRecognizePatternExec", "BoundedWindowAggExec"],
+        &["1 80 3 3 3 600", "2 80 4 4 4 800"],
+    )
+    .await?;
 
     Ok(())
 }

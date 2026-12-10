@@ -1766,23 +1766,19 @@ INSERT INTO {table_name} VALUES
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_reference_comparisons() -> TestResult<()> {
     let events = reference_events();
-    let cases = prepare_reference_cases(REFERENCE_TABLE, &events);
-    let baseline_ctx =
-        setup_generated_context(BASELINE_BATCH_SIZE, REFERENCE_TABLE, &events).await?;
-    let plan_ctx = setup_generated_context(2, REFERENCE_TABLE, &events).await?;
-
-    for (case, query, expected) in &cases {
-        let rows = run_query_lines(&baseline_ctx, query, case.name).await?;
-        assert_eq!(
-            &rows, expected,
-            "baseline rows did not match independent reference for case {}",
-            case.name
-        );
-        validate_dense_match_numbers(&rows, case.name, 2, 2)?;
-
-        let explain = explain_text(&plan_ctx, query, case.name).await?;
-        assert_plan_fragments(case.name, &explain, case.route.expected_plan_fragments());
-    }
+    let variants: Vec<_> = std::iter::once(BASELINE_BATCH_SIZE)
+        .chain(DIFFERENTIAL_BATCH_SIZES.iter().copied())
+        .map(|batch_size| (batch_size, 4, MrConfigVariant::Default))
+        .collect();
+    let plan_ctx = run_reference_corpus(
+        "deferred reference comparisons",
+        REFERENCE_TABLE,
+        &events,
+        &variants,
+        Some(2),
+    )
+    .await?
+    .expect("batch_size=2 plan context");
 
     let overlap = ReferenceCase {
         name: "reference_static_overlap_scc",
@@ -1809,19 +1805,6 @@ async fn deferred_reference_comparisons() -> TestResult<()> {
         matcher_metric(plan.as_ref(), "route.scan.specialized") > 0,
         "{analyze}"
     );
-
-    for &batch_size in DIFFERENTIAL_BATCH_SIZES {
-        let ctx = setup_generated_context(batch_size, REFERENCE_TABLE, &events).await?;
-        for (case, query, expected) in &cases {
-            let rows = run_query_lines(&ctx, query, case.name).await?;
-            assert_eq!(
-                &rows, expected,
-                "reference mismatch for case {} at batch size {}",
-                case.name, batch_size
-            );
-            validate_dense_match_numbers(&rows, case.name, 2, 2)?;
-        }
-    }
 
     Ok(())
 }
@@ -1889,114 +1872,46 @@ async fn deferred_route_equivalence_matrix() -> TestResult<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_generated_edge_corpus() -> TestResult<()> {
     let events = edge_corpus_events();
-    let cases = prepare_reference_cases(REFERENCE_TABLE, &events);
-    let baseline_ctx =
-        setup_generated_context(BASELINE_BATCH_SIZE, REFERENCE_TABLE, &events).await?;
-    let plan_ctx = setup_generated_context(2, REFERENCE_TABLE, &events).await?;
-    let mut failures = BoundedFailureCollector::new("deferred generated edge corpus");
-
-    for (case, query, expected) in &cases {
-        let rows = failures.capture(
-            format!("baseline query for case {}", case.name),
-            run_query_lines(&baseline_ctx, query, case.name).await,
-        );
-        if let Some(rows) = rows {
-            failures.check_eq(
-                format!("independent reference rows for case {}", case.name),
-                &rows,
-                expected,
-            );
-            failures.check(
-                format!("dense match-number invariant for case {}", case.name),
-                validate_dense_match_numbers(&rows, case.name, 2, 2),
-            );
-        }
-
-        let explain = failures.capture(
-            format!("plan query for case {}", case.name),
-            explain_text(&plan_ctx, query, case.name).await,
-        );
-        if let Some(explain) = explain {
-            failures.check(
-                format!("plan fragments for case {}", case.name),
-                validate_plan_fragments(
-                    case.name,
-                    &explain,
-                    case.route.expected_plan_fragments(),
-                ),
-            );
-        }
-    }
-
-    for &batch_size in &[1, 2, 3] {
-        let ctx = setup_generated_context(batch_size, REFERENCE_TABLE, &events).await?;
-        for (case, query, expected) in &cases {
-            let label = format!("{} batch_size_{batch_size}", case.name);
-            let rows = failures.capture(
-                format!("edge corpus query for {label}"),
-                run_query_lines(&ctx, query, &label).await,
-            );
-            if let Some(rows) = rows {
-                failures.check_eq(
-                    format!("independent reference rows for {label}"),
-                    &rows,
-                    expected,
-                );
-                failures.check(
-                    format!("dense match-number invariant for {label}"),
-                    validate_dense_match_numbers(&rows, &label, 2, 2),
-                );
-            }
-        }
-    }
-
-    failures.finish()
+    let variants = [BASELINE_BATCH_SIZE, 1, 2, 3]
+        .map(|batch_size| (batch_size, 4, MrConfigVariant::Default));
+    run_reference_corpus(
+        "deferred generated edge corpus",
+        REFERENCE_TABLE,
+        &events,
+        &variants,
+        Some(2),
+    )
+    .await?;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_exhaustive_small_reference_corpus() -> TestResult<()> {
     let events = exhaustive_small_events();
-    let cases = prepare_reference_cases(EXHAUSTIVE_TABLE, &events);
-    let mut failures =
-        BoundedFailureCollector::new("deferred exhaustive small reference corpus");
-
-    for variant in exhaustive_execution_variants() {
-        let ctx = setup_generated_context_variant(
-            variant.batch_size,
-            variant.target_partitions,
-            variant.mr_config,
-            EXHAUSTIVE_TABLE,
-            &events,
-        )
-        .await?;
-        for (case, query, expected) in &cases {
-            let label = format!("{} {}", case.name, variant.name);
-            let rows = failures.capture(
-                format!("exhaustive query for {label}"),
-                run_query_lines(&ctx, query, &label).await,
-            );
-            if let Some(rows) = rows {
-                failures.check_eq(
-                    format!("independent reference rows for {label}"),
-                    &rows,
-                    expected,
-                );
-                failures.check(
-                    format!("dense match-number invariant for {label}"),
-                    validate_dense_match_numbers(&rows, &label, 2, 2),
-                );
-            }
-        }
-    }
-
-    failures.finish()
+    run_reference_corpus(
+        "deferred exhaustive small reference corpus",
+        EXHAUSTIVE_TABLE,
+        &events,
+        &[
+            (1, 1, MrConfigVariant::Default),
+            (2, 4, MrConfigVariant::NoStaticExtraction),
+            (3, 2, MrConfigVariant::NoVmAgg),
+            (2, 1, MrConfigVariant::NoManagedAggregates),
+        ],
+        None,
+    )
+    .await?;
+    Ok(())
 }
 
-fn prepare_reference_cases(
+async fn run_reference_corpus(
+    scope: &str,
     table_name: &str,
     events: &[Event],
-) -> Vec<(ReferenceCase, String, Vec<String>)> {
-    reference_cases()
+    variants: &[(usize, usize, MrConfigVariant)],
+    plan_batch_size: Option<usize>,
+) -> TestResult<Option<SessionContext>> {
+    let cases: Vec<_> = reference_cases()
         .iter()
         .map(|&case| {
             (
@@ -2005,36 +1920,64 @@ fn prepare_reference_cases(
                 evaluate_reference_case(events, &case),
             )
         })
-        .collect()
-}
+        .collect();
+    let mut failures = BoundedFailureCollector::new(scope);
+    let mut plan_ctx = None;
 
-fn exhaustive_execution_variants() -> &'static [ExecutionVariant] {
-    &[
-        ExecutionVariant {
-            name: "exhaustive_batch_1_partitions_1_default",
-            batch_size: 1,
-            target_partitions: 1,
-            mr_config: MrConfigVariant::Default,
-        },
-        ExecutionVariant {
-            name: "exhaustive_batch_2_partitions_4_no_static_extraction",
-            batch_size: 2,
-            target_partitions: 4,
-            mr_config: MrConfigVariant::NoStaticExtraction,
-        },
-        ExecutionVariant {
-            name: "exhaustive_batch_3_partitions_2_no_vm_agg",
-            batch_size: 3,
-            target_partitions: 2,
-            mr_config: MrConfigVariant::NoVmAgg,
-        },
-        ExecutionVariant {
-            name: "exhaustive_batch_2_partitions_1_no_managed_aggregates",
-            batch_size: 2,
-            target_partitions: 1,
-            mr_config: MrConfigVariant::NoManagedAggregates,
-        },
-    ]
+    for &(batch_size, target_partitions, mr_config) in variants {
+        let ctx = setup_generated_context_variant(
+            batch_size,
+            target_partitions,
+            mr_config,
+            table_name,
+            events,
+        )
+        .await?;
+        let check_plan = plan_batch_size == Some(batch_size)
+            && mr_config == MrConfigVariant::Default
+            && plan_ctx.is_none();
+
+        for (case, query, expected) in &cases {
+            let label = format!(
+                "{} batch={batch_size} p={target_partitions} {mr_config:?}",
+                case.name
+            );
+            if let Some(rows) =
+                failures.capture(&label, run_query_lines(&ctx, query, &label).await)
+            {
+                failures.check_eq(format!("rows {label}"), &rows, expected);
+                failures.check(
+                    format!("match numbers {label}"),
+                    validate_dense_match_numbers(&rows, &label, 2, 2),
+                );
+            }
+            if check_plan
+                && let Some(explain) = failures.capture(
+                    format!("plan {}", case.name),
+                    explain_text(&ctx, query, case.name).await,
+                )
+            {
+                failures.check(
+                    format!("plan fragments {}", case.name),
+                    validate_plan_fragments(
+                        case.name,
+                        &explain,
+                        case.route.expected_plan_fragments(),
+                    ),
+                );
+            }
+        }
+        if check_plan {
+            plan_ctx = Some(ctx);
+        }
+    }
+
+    assert!(
+        plan_batch_size.is_none() || plan_ctx.is_some(),
+        "plan check batch {plan_batch_size:?} missing from variants"
+    );
+    failures.finish()?;
+    Ok(plan_ctx)
 }
 
 fn route_equivalent_groups() -> &'static [RouteEquivalentGroup] {

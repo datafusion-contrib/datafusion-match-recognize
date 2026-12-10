@@ -537,7 +537,7 @@ pub(crate) async fn explain_text(
         .map(|rows| rows.join("\n"))
 }
 
-pub(crate) async fn aggregate_matrix_context() -> TestResult<SessionContext> {
+async fn aggregate_matrix_context() -> TestResult<SessionContext> {
     ConfidenceContextBuilder::new(8192, 4, MatchRecognizeConfig::default())
         .with_table(ConfidenceTableSetup::new(
             "aggregate matrix",
@@ -584,7 +584,7 @@ pub(crate) const AGGREGATE_ONE_TWO_B_ROWS: &[&str] = &[
     "3 1 6 8 3",
 ];
 
-pub(crate) fn aggregate_matrix_query(
+fn aggregate_matrix_query(
     pattern: &str,
     after_skip: &str,
     define_b: &str,
@@ -612,6 +612,158 @@ SELECT part, match_no, start_ord, end_ord, row_count
     )
 ORDER BY part, match_no"
     )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PatternShape {
+    pub(crate) name: &'static str,
+    pub(crate) pattern: &'static str,
+    pub(crate) after_skip: &'static str,
+}
+
+const fn pattern_shape(
+    name: &'static str,
+    pattern: &'static str,
+    after_skip: &'static str,
+) -> PatternShape {
+    PatternShape {
+        name,
+        pattern,
+        after_skip,
+    }
+}
+
+pub(crate) const AGGREGATE_MATRIX_SHAPES: [PatternShape; 6] = [
+    pattern_shape("one_or_more", "A B+ C", "AFTER MATCH SKIP TO NEXT ROW"),
+    pattern_shape("bounded_one_two", "A B{1,2} C", ""),
+    pattern_shape("exact_pair", "A B{2} C", "AFTER MATCH SKIP TO NEXT ROW"),
+    pattern_shape("optional", "A B? C", ""),
+    pattern_shape("zero_or_more", "A B* C", "AFTER MATCH SKIP TO NEXT ROW"),
+    pattern_shape("bounded_one_three", "A B{1,3} C", ""),
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum MatrixSkipMode {
+    Default,
+    Shape,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DefineClause {
+    B(&'static str),
+    C(&'static str),
+    BStep(fn(i64) -> String),
+    CStep(fn(i64) -> String),
+}
+
+impl DefineClause {
+    fn definitions(self, shape_index: usize) -> (String, String) {
+        let step = i64::try_from(shape_index).expect("pattern shape index fits i64");
+        let (b_extra, c_extra) = match self {
+            Self::B(clause) => (Some(clause.to_string()), None),
+            Self::C(clause) => (None, Some(clause.to_string())),
+            Self::BStep(clause) => (Some(clause(step)), None),
+            Self::CStep(clause) => (None, Some(clause(step))),
+        };
+        let render = |phase, extra: Option<String>| match extra {
+            Some(clause) => format!("phase = '{phase}' AND {clause}"),
+            None => format!("phase = '{phase}'"),
+        };
+        (render('B', b_extra), render('C', c_extra))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AggregateMatrixFamily {
+    pub(crate) name: &'static str,
+    pub(crate) define: DefineClause,
+    pub(crate) cases: &'static [(usize, &'static [&'static str])],
+    pub(crate) evaluator: &'static str,
+    pub(crate) backend: &'static str,
+}
+
+impl AggregateMatrixFamily {
+    pub(crate) const fn new(
+        name: &'static str,
+        define: DefineClause,
+        cases: &'static [(usize, &'static [&'static str])],
+        evaluator: &'static str,
+        backend: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            define,
+            cases,
+            evaluator,
+            backend,
+        }
+    }
+}
+
+pub(crate) async fn run_aggregate_matrix(
+    suite_name: &str,
+    skip_mode: MatrixSkipMode,
+    families: &[AggregateMatrixFamily],
+) -> TestResult<()> {
+    let ctx = aggregate_matrix_context().await?;
+    let mut failures = Vec::new();
+
+    for family in families {
+        for &(shape_index, expected) in family.cases {
+            let shape = AGGREGATE_MATRIX_SHAPES[shape_index];
+            let case_name = format!("{}__{}", family.name, shape.name);
+            let (define_b, define_c) = family.define.definitions(shape_index);
+            let after_skip = match skip_mode {
+                MatrixSkipMode::Default => "",
+                MatrixSkipMode::Shape => shape.after_skip,
+            };
+            let query =
+                aggregate_matrix_query(shape.pattern, after_skip, &define_b, &define_c);
+            let (rows, plan) = run_query_with_plan(&ctx, &query, &case_name).await?;
+            if rows != expected {
+                failures.push(format!(
+                    "{case_name}: output {rows:?}, expected {expected:?}"
+                ));
+            }
+            let explain = displayable(plan.as_ref()).indent(true).to_string();
+            let (_, candidate_reads, direct_reads) = evaluator_read_counts(&plan)?;
+            assert!(
+                candidate_reads > 0,
+                "{case_name}: candidate-dependent evaluator never ran"
+            );
+            if family.evaluator.contains("vm:direct-expr") {
+                assert!(
+                    direct_reads > 0,
+                    "{case_name}: planned direct evaluator was never selected"
+                );
+            }
+            let matcher = match_recognize_line(&explain);
+            if !matcher.contains(family.evaluator) {
+                failures.push(format!(
+                    "{case_name}: missing evaluator {:?} in {matcher}",
+                    family.evaluator
+                ));
+            }
+            if family.backend == "@B:Registers" && matcher.contains("@B:Accumulator") {
+                failures.push(format!(
+                    "{case_name}: unexpected accumulator backend for B in {matcher}"
+                ));
+            }
+            if !matcher.contains(family.backend) {
+                failures.push(format!(
+                    "{case_name}: missing backend {:?} in {matcher}",
+                    family.backend
+                ));
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{suite_name} failures:\n{}",
+        failures.join("\n")
+    );
+    Ok(())
 }
 
 pub(crate) fn match_recognize_line(explain: &str) -> &str {
@@ -672,7 +824,7 @@ fn is_symbol_route_fragment(fragment: &str) -> bool {
 
 /// Groups strict integer match numbers, retaining row errors in input order.
 /// Valid rows remain available even when other rows fail to parse.
-pub(crate) fn collect_match_numbers(
+fn collect_match_numbers(
     rows: &[String],
     case_name: &str,
     key_columns: usize,

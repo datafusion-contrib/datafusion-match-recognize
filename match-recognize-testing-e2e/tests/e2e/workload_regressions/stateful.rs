@@ -131,6 +131,12 @@ async fn running_measures_share_one_worker_with_a_short_query() -> TestResult<()
     const MATCHES: usize = ROWS / 8;
     let (runtime, pool) = runtime(32 * 1024 * 1024)?;
     let ctx = context(runtime, ROWS, 1)?;
+    // Use a short slice so release builds also yield mid-batch rather than
+    // finishing all 32,768 rows within the default 1 ms slice.
+    ctx.sql("SET match_recognize.limits.yield_slice_micros = 1")
+        .await?
+        .collect()
+        .await?;
     let input = retained_events(ROWS)?;
     let table =
         MemTable::try_new(input.schema(), vec![vec![input]])?.with_sort_order(vec![
@@ -206,6 +212,8 @@ async fn running_measures_share_one_worker_with_a_short_query() -> TestResult<()
 
 #[tokio::test]
 async fn cse_stacked_running_measures_use_streaming_windows() -> TestResult<()> {
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+
     let (runtime, pool) = runtime(32 * 1024 * 1024)?;
     let ctx = context(runtime, 64, 1)?;
     let input = retained_events(16)?;
@@ -238,6 +246,40 @@ async fn cse_stacked_running_measures_use_streaming_windows() -> TestResult<()> 
     assert!(
         display.contains("StreamingMatchWindowExec"),
         "{display}\n{}",
+        logical.display_indent()
+    );
+    assert!(
+        !display.contains("WindowAggExec"),
+        "expected all running measures to stream without WindowAggExec fallback:\n{display}\n{}",
+        logical.display_indent()
+    );
+    let mut streaming_window_measures = 0usize;
+    let mut streaming_reads_cse_input = false;
+    plan.apply(|node| {
+        if node.name() == "StreamingMatchWindowExec" {
+            let child = &node.children()[0];
+            streaming_window_measures +=
+                node.schema().fields().len() - child.schema().fields().len();
+            if child
+                .schema()
+                .fields()
+                .iter()
+                .any(|f| f.name().starts_with("__common_expr_"))
+            {
+                streaming_reads_cse_input = true;
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert_eq!(
+        streaming_window_measures,
+        5,
+        "expected all five running measures in StreamingMatchWindowExec:\n{display}\n{}",
+        logical.display_indent()
+    );
+    assert!(
+        streaming_reads_cse_input,
+        "expected CSE __common_expr_ projection beneath StreamingMatchWindowExec:\n{display}\n{}",
         logical.display_indent()
     );
     let output = collect(plan, ctx.task_ctx()).await?;
@@ -285,6 +327,10 @@ async fn running_windows_release_memory_on_cancellation_and_pool_denial() -> Tes
         let first = timeout(QUERY_TIMEOUT, poll_fn(|cx| stream.as_mut().poll_next(cx)))
             .await?
             .expect("running window must emit before the gated tail")?;
+        assert!(
+            first.num_rows() > 0,
+            "running window must emit non-empty rows before gating"
+        );
         let expected = (1..=first.num_rows())
             .map(|ord| vec![ord.to_string(), ((ord - 1) % 8 + 1).to_string()])
             .collect::<Vec<_>>();

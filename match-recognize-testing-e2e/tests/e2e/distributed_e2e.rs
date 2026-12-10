@@ -1452,8 +1452,8 @@ async fn distributed_parallel_keyed_halo_matches_single_node() -> Result<()> {
         .map(|shard| {
             let mut rows = Vec::with_capacity(256);
             for (key, n) in [
-                (Some("hot_long_string_key_exceeding_inline_view"), 160_i64),
-                (Some("cold_key"), 48),
+                (Some("cold_key"), 48_i64),
+                (Some("hot_long_string_key_exceeding_inline_view"), 160),
                 (None, 48),
             ] {
                 for j in 0..n {
@@ -1489,7 +1489,8 @@ async fn distributed_parallel_keyed_halo_matches_single_node() -> Result<()> {
                     let is_nullable_k = plan.schema().field(idx).is_nullable();
                     let (ndv, nulls) = match (key, is_nullable_k) {
                         ("k_str", _) => (2, 192),
-                        (_, true) => (1, 128),
+                        ("k1", true) => (1, 128),
+                        ("k2", true) => (2, 128),
                         _ => (2, 0),
                     };
                     stats.column_statistics[idx] = ColumnStatistics::new_unknown()
@@ -1506,11 +1507,13 @@ async fn distributed_parallel_keyed_halo_matches_single_node() -> Result<()> {
     let single_ctx = build_single_node_ctx(single_mr)?;
     let mut dist_mr = MatchRecognizeConfig::default();
     dist_mr.scheduler.parallel_no_partition_min_rows_per_task = 16;
+    // 24 partitions gives composite-key headroom (24 / 4 = 6 >= 2 * 3 groups
+    // for skewed_2d) while keeping >= 2 chunks per worker (1024 / 16 / 24 = 2).
     let dist_ctx = build_distributed_ctx(
         &cluster,
         &DistOptions {
             mr_config: dist_mr.clone(),
-            target_partitions: 16,
+            target_partitions: 24,
             two_step_threshold: usize::MAX,
             batch_size: Some(16),
             statistics_registry: Some(registry.clone()),
@@ -1521,7 +1524,7 @@ async fn distributed_parallel_keyed_halo_matches_single_node() -> Result<()> {
         &cluster,
         &DistOptions {
             mr_config: dist_mr,
-            target_partitions: 16,
+            target_partitions: 24,
             two_step_threshold: 1,
             batch_size: Some(16),
             statistics_registry: Some(registry),

@@ -41,8 +41,7 @@ mod predicate_and_register_routes;
 use confidence::{
     AGGREGATE_ALL_ROWS, AGGREGATE_NONEMPTY_ROWS, AGGREGATE_ONE_TWO_B_ROWS,
     AGGREGATE_OPTIONAL_ROWS, AGGREGATE_PAIR_ROWS, AGGREGATE_SINGLE_B_ROWS,
-    ConfidenceContextBuilder, ConfidenceTableSetup, TestResult, aggregate_matrix_context,
-    aggregate_matrix_query as render_aggregate_matrix_query, assert_plan_fragments,
+    ConfidenceContextBuilder, ConfidenceTableSetup, TestResult, assert_plan_fragments,
     evaluator_read_counts, explain_text, match_recognize_line, matcher_metric,
     run_query_lines, run_query_lines_sorted, run_query_with_plan, run_statement,
     sorted_rows,
