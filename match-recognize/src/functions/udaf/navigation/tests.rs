@@ -20,7 +20,7 @@ use std::sync::{Arc, Weak};
 use datafusion::arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, DictionaryArray, Int8Array, Int16Array,
     Int32Array, Int64Array, ListArray, RunArray, StringArray, StringViewArray,
-    StructArray, UInt8Array, UInt64Array, UnionArray, new_null_array,
+    StructArray, UInt8Array, UInt64Array, UnionArray, make_array, new_null_array,
 };
 use datafusion::arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use datafusion::arrow::compute::{SortOptions, concat};
@@ -263,28 +263,66 @@ fn grouped_evaluate_normalizes_nested_dictionary_struct() -> datafusion::common:
 
 #[test]
 fn grouped_prefix_state_uses_only_referenced_batches() -> datafusion::common::Result<()> {
-    let input = dictionary_history_batch(custom_run_array(false));
+    let first_values = custom_run_array(false);
+    let data_type = first_values.data_type().clone();
+    let second_values = make_array(
+        RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 2]),
+            &Int32Array::from(vec![30, 40]),
+        )?
+        .to_data()
+        .into_builder()
+        .data_type(data_type.clone())
+        .build()?,
+    );
+    let mut group0 = dictionary_history_batch(first_values);
+    group0[4] = bool_values(vec![true, false]);
+    let mut group1 = dictionary_history_batch(second_values);
+    group1[4] = bool_values(vec![false, true]);
+    let assert_state = |state: &[ArrayRef],
+                        expected_input: &[ArrayRef]|
+     -> datafusion::common::Result<()> {
+        assert_eq!(state.len(), 2);
+        for (column, index) in state.iter().zip([0, 4]) {
+            let list = column.as_list::<i32>();
+            assert_eq!(list.len(), 1);
+            let dt = state_history_data_type(expected_input[index].data_type());
+            let expected = normalize_state_history_array(&expected_input[index], &dt)?;
+            assert_eq!(list.value(0).as_ref(), expected.as_ref());
+        }
+        Ok(())
+    };
+
     let mut acc = NavigationGroupsAccumulator::new(
         NavigationKind::Prev,
-        input[0].data_type().clone(),
+        data_type,
         1,
         ScalarValue::Null,
     );
     let mut baseline = None;
-    for _ in 0..2 {
-        acc.update_batch(&input, &[1, 1], None, 2)?;
-        acc.update_batch(&input, &[0, 0], None, 2)?;
-        assert!(acc.size() > baseline.unwrap_or(0));
-        let state = acc.state(EmitTo::First(1))?;
-        assert_eq!(state.len(), 2);
-        for (column, index) in state.iter().zip([0, 4]) {
-            let dt = state_history_data_type(input[index].data_type());
-            let expected = normalize_state_history_array(&input[index], &dt)?;
-            assert_eq!(column.as_list::<i32>().value(0).as_ref(), expected.as_ref());
+    for group0_first in [false, true, false, true] {
+        if group0_first {
+            // Slot 0 belongs to group 0 and slot 1 to group 1; emitting group 0
+            // leaves a `None` hole at slot 0 before group 1 is emitted from slot 1.
+            acc.update_batch(&group0, &[0, 0], None, 2)?;
+            acc.update_batch(&group1, &[1, 1], None, 2)?;
+        } else {
+            // Slot 0 belongs to group 1 and slot 1 to group 0; emitting group 0
+            // must select only slot 1 without touching unreferenced slot 0.
+            acc.update_batch(&group1, &[1, 1], None, 2)?;
+            acc.update_batch(&group0, &[0, 0], None, 2)?;
         }
-        acc.state(EmitTo::First(1))?;
-        acc.merge_batch(&state, &[0], 1)?;
-        assert_eq!(acc.state(EmitTo::First(1))?, state);
+        assert!(acc.size() > baseline.unwrap_or(0));
+        let state0 = acc.state(EmitTo::First(1))?;
+        assert_state(&state0, &group0)?;
+        let state1 = acc.state(EmitTo::First(1))?;
+        assert_state(&state1, &group1)?;
+        assert_ne!(state0, state1);
+
+        acc.merge_batch(&state0, &[0], 1)?;
+        assert_eq!(acc.state(EmitTo::First(1))?, state0);
+        acc.merge_batch(&state1, &[0], 1)?;
+        assert_eq!(acc.state(EmitTo::First(1))?, state1);
         assert_eq!(acc.size(), baseline.unwrap_or(acc.size()));
         baseline = Some(acc.size()); // First pass warms the retained vector capacities.
     }

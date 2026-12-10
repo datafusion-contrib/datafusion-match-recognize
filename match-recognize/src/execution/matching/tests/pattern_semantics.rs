@@ -806,8 +806,8 @@ pattern_semantics_tests! {
     quantifier_empty_fallback_survives_partial_alternative {
         &["B"], &["A", "B", "C"], 1;
         alt(vec![
-            rep(sym("A"), ZeroOrMore),
             concat(vec![sym("B"), sym("C")]),
+            rep(sym("A"), ZeroOrMore),
         ]);
         all_rows: true,
         ids: Some(&[1]),

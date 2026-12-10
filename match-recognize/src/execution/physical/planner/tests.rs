@@ -119,10 +119,7 @@ async fn semantic_fields_lower_to_structured_physical_contract() -> Result<()> {
         },
     )?);
 
-    let ctx = SessionContext::new();
-    let physical_plan = MatchRecognizeQueryPlanner::new()
-        .create_physical_plan(&logical_plan, &ctx.state())
-        .await?;
+    let (ctx, physical_plan, _) = plan_mr(&logical_plan, None).await?;
     let pattern_exec = physical_plan
         .downcast_ref::<MatchRecognizePatternExec>()
         .expect("MATCH_RECOGNIZE should lower to its physical operator");
@@ -443,6 +440,60 @@ fn match_window_expr(
     .alias(alias)
 }
 
+fn prev_window_expr(column: &str, alias: &str) -> Expr {
+    match_window_expr(
+        WindowFunctionDefinition::WindowUDF(crate::functions::udwf::mr_prev_udwf()),
+        vec![
+            col(column),
+            lit(1_i64),
+            lit(datafusion::common::ScalarValue::Int64(None)),
+        ],
+        WindowFrameBound::CurrentRow,
+        None,
+        alias,
+    )
+}
+
+fn running_sum_window_expr(column: &str, alias: &str) -> Expr {
+    match_window_expr(
+        WindowFunctionDefinition::AggregateUDF(
+            datafusion::functions_aggregate::sum::sum_udaf(),
+        ),
+        vec![col(column)],
+        WindowFrameBound::CurrentRow,
+        Some(col(MatchMetadataColumn::Classifier.as_ref()).is_not_null()),
+        alias,
+    )
+}
+
+async fn plan_mr(
+    plan: &LogicalPlan,
+    target_partitions: Option<usize>,
+) -> Result<(SessionContext, Arc<dyn ExecutionPlan>, String)> {
+    let ctx = match target_partitions {
+        Some(n) => SessionContext::new_with_config(
+            datafusion::prelude::SessionConfig::new().with_target_partitions(n),
+        ),
+        None => SessionContext::new(),
+    };
+    let physical = MatchRecognizeQueryPlanner::new()
+        .create_physical_plan(plan, &ctx.state())
+        .await?;
+    let display = plan_display(physical.as_ref());
+    Ok((ctx, physical, display))
+}
+
+async fn collect_concat(
+    ctx: &SessionContext,
+    plan: Arc<dyn ExecutionPlan>,
+) -> Result<datafusion::arrow::record_batch::RecordBatch> {
+    let schema = plan.schema();
+    let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx()).await?;
+    Ok(datafusion::arrow::compute::concat_batches(
+        &schema, &batches,
+    )?)
+}
+
 fn assert_int64_columns(
     batch: &datafusion::arrow::record_batch::RecordBatch,
     expected: &[(&str, &[Option<i64>])],
@@ -467,8 +518,6 @@ fn assert_int64_columns(
 
 #[tokio::test]
 async fn stacked_windows_preserve_column_reordering_projection() -> Result<()> {
-    use datafusion::functions_aggregate::sum::sum_udaf;
-
     let matcher = single_symbol_window_matcher(
         &[&[1, 10, 20]],
         &["a", "b"],
@@ -477,15 +526,6 @@ async fn stacked_windows_preserve_column_reordering_projection() -> Result<()> {
         EmptyMatchesMode::Show,
         (0, 0),
     )?;
-    let running_sum = |column: &str, alias: &str| {
-        match_window_expr(
-            WindowFunctionDefinition::AggregateUDF(sum_udaf()),
-            vec![col(column)],
-            WindowFrameBound::CurrentRow,
-            Some(col(MatchMetadataColumn::Classifier.as_ref()).is_not_null()),
-            alias,
-        )
-    };
 
     // Reorder `b` ahead of `a` between MatchRecognize and the inner Window.
     let outer_window = LogicalPlanBuilder::from(matcher)
@@ -496,18 +536,12 @@ async fn stacked_windows_preserve_column_reordering_projection() -> Result<()> {
             col(MatchMetadataColumn::MatchNumber.as_ref()),
             col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
         ])?
-        .window(vec![running_sum("a", "sum_a")])?
-        .window(vec![running_sum("b", "sum_b")])?
+        .window(vec![running_sum_window_expr("a", "sum_a")])?
+        .window(vec![running_sum_window_expr("b", "sum_b")])?
         .build()?;
 
-    let ctx = SessionContext::new();
     // create_physical_plan invokes running_window::wrap for both windows.
-    let physical = MatchRecognizeQueryPlanner::new()
-        .create_physical_plan(&outer_window, &ctx.state())
-        .await?;
-    let plan = datafusion::physical_plan::displayable(physical.as_ref())
-        .indent(true)
-        .to_string();
+    let (ctx, physical, plan) = plan_mr(&outer_window, None).await?;
     assert_eq!(
         plan.matches("StreamingMatchWindowExec:").count(),
         2,
@@ -517,8 +551,7 @@ async fn stacked_windows_preserve_column_reordering_projection() -> Result<()> {
     let schema = physical.schema();
     let fields: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     assert_eq!(&fields[..2], &["b", "a"]);
-    let batches = datafusion::physical_plan::collect(physical, ctx.task_ctx()).await?;
-    let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+    let batch = collect_concat(&ctx, physical).await?;
     assert_int64_columns(
         &batch,
         &[
@@ -535,10 +568,6 @@ async fn stacked_windows_preserve_column_reordering_projection() -> Result<()> {
 async fn navigation_windows_preserve_subsetting_projection_under_outer_window()
 -> Result<()> {
     use crate::core::MIN_VALID_MATCH_SEQUENCE_NUMBER;
-    use crate::functions::udwf::mr_prev_udwf;
-    use datafusion::common::ScalarValue;
-    use datafusion::functions_aggregate::sum::sum_udaf;
-    use datafusion::prelude::SessionConfig;
 
     let matcher = single_symbol_window_matcher(
         &[&[1, 10, 20], &[2, 30, 40]],
@@ -548,20 +577,6 @@ async fn navigation_windows_preserve_subsetting_projection_under_outer_window()
         EmptyMatchesMode::Show,
         (1, 0),
     )?;
-    let prev_a = match_window_expr(
-        WindowFunctionDefinition::WindowUDF(mr_prev_udwf()),
-        vec![col("a"), lit(1_i64), lit(ScalarValue::Int64(None))],
-        WindowFrameBound::CurrentRow,
-        None,
-        "prev_a",
-    );
-    let running_sum = match_window_expr(
-        WindowFunctionDefinition::AggregateUDF(sum_udaf()),
-        vec![col("a")],
-        WindowFrameBound::CurrentRow,
-        Some(col(MatchMetadataColumn::Classifier.as_ref()).is_not_null()),
-        "sum_a",
-    );
 
     // Subset out `b` between MatchRecognize and the navigation Window.
     let outer_window = LogicalPlanBuilder::from(matcher)
@@ -571,22 +586,15 @@ async fn navigation_windows_preserve_subsetting_projection_under_outer_window()
             col(MatchMetadataColumn::MatchNumber.as_ref()),
             col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
         ])?
-        .window(vec![prev_a])?
+        .window(vec![prev_window_expr("a", "prev_a")])?
         .filter(
             col(MatchMetadataColumn::MatchSequenceNumber.as_ref())
                 .gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER)),
         )?
-        .window(vec![running_sum])?
+        .window(vec![running_sum_window_expr("a", "sum_a")])?
         .build()?;
 
-    let ctx =
-        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-    let physical = MatchRecognizeQueryPlanner::new()
-        .create_physical_plan(&outer_window, &ctx.state())
-        .await?;
-    let plan = datafusion::physical_plan::displayable(physical.as_ref())
-        .indent(true)
-        .to_string();
+    let (ctx, physical, plan) = plan_mr(&outer_window, Some(1)).await?;
     assert_eq!(
         plan.matches("StreamingMatchWindowExec:").count(),
         2,
@@ -600,10 +608,8 @@ async fn navigation_windows_preserve_subsetting_projection_under_outer_window()
         outer < filter && filter < inner,
         "filter must remain between windows:\n{plan}"
     );
-    let schema = physical.schema();
-    assert!(schema.column_with_name("b").is_none());
-    let batches = datafusion::physical_plan::collect(physical, ctx.task_ctx()).await?;
-    let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+    assert!(physical.schema().column_with_name("b").is_none());
+    let batch = collect_concat(&ctx, physical).await?;
     assert_int64_columns(
         &batch,
         &[
@@ -618,9 +624,6 @@ async fn navigation_windows_preserve_subsetting_projection_under_outer_window()
 #[tokio::test]
 async fn navigation_windows_preserve_reordering_projection() -> Result<()> {
     use crate::core::MIN_VALID_MATCH_SEQUENCE_NUMBER;
-    use crate::functions::udwf::mr_prev_udwf;
-    use datafusion::common::ScalarValue;
-    use datafusion::prelude::SessionConfig;
 
     let matcher = single_symbol_window_matcher(
         &[&[1, 10, 20], &[2, 30, 40]],
@@ -630,13 +633,6 @@ async fn navigation_windows_preserve_reordering_projection() -> Result<()> {
         EmptyMatchesMode::Show,
         (1, 0),
     )?;
-    let prev_a = match_window_expr(
-        WindowFunctionDefinition::WindowUDF(mr_prev_udwf()),
-        vec![col("a"), lit(1_i64), lit(ScalarValue::Int64(None))],
-        WindowFrameBound::CurrentRow,
-        None,
-        "prev_a",
-    );
 
     // Reorder `b` ahead of `a` between MatchRecognize and the navigation Window.
     let filtered = LogicalPlanBuilder::from(matcher)
@@ -647,21 +643,14 @@ async fn navigation_windows_preserve_reordering_projection() -> Result<()> {
             col(MatchMetadataColumn::MatchNumber.as_ref()),
             col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
         ])?
-        .window(vec![prev_a])?
+        .window(vec![prev_window_expr("a", "prev_a")])?
         .filter(
             col(MatchMetadataColumn::MatchSequenceNumber.as_ref())
                 .gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER)),
         )?
         .build()?;
 
-    let ctx =
-        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
-    let physical = MatchRecognizeQueryPlanner::new()
-        .create_physical_plan(&filtered, &ctx.state())
-        .await?;
-    let plan = datafusion::physical_plan::displayable(physical.as_ref())
-        .indent(true)
-        .to_string();
+    let (ctx, physical, plan) = plan_mr(&filtered, Some(1)).await?;
     assert_eq!(
         plan.matches("StreamingMatchWindowExec:").count(),
         1,
@@ -676,8 +665,7 @@ async fn navigation_windows_preserve_reordering_projection() -> Result<()> {
     let schema = physical.schema();
     let fields: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     assert_eq!(&fields[..2], &["b", "a"]);
-    let batches = datafusion::physical_plan::collect(physical, ctx.task_ctx()).await?;
-    let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)?;
+    let batch = collect_concat(&ctx, physical).await?;
     assert_int64_columns(
         &batch,
         &[
@@ -693,8 +681,6 @@ async fn navigation_windows_preserve_reordering_projection() -> Result<()> {
 async fn navigation_window_retains_unmasked_prev_under_programmatic_with_unmatched()
 -> Result<()> {
     use crate::core::MIN_VALID_MATCH_SEQUENCE_NUMBER;
-    use crate::functions::udwf::mr_prev_udwf;
-    use datafusion::common::ScalarValue;
 
     let matcher = single_symbol_window_matcher(
         &[&[1, 10], &[2, 20]],
@@ -704,17 +690,10 @@ async fn navigation_window_retains_unmasked_prev_under_programmatic_with_unmatch
         EmptyMatchesMode::WithUnmatched,
         (1, 0),
     )?;
-    let prev_a = match_window_expr(
-        WindowFunctionDefinition::WindowUDF(mr_prev_udwf()),
-        vec![col("a"), lit(1_i64), lit(ScalarValue::Int64(None))],
-        WindowFrameBound::CurrentRow,
-        None,
-        "prev_a",
-    );
 
     let seq = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
     let filtered = LogicalPlanBuilder::from(matcher)
-        .window(vec![prev_a])?
+        .window(vec![prev_window_expr("a", "prev_a")])?
         .filter(
             seq.clone()
                 .is_null()
@@ -722,13 +701,7 @@ async fn navigation_window_retains_unmasked_prev_under_programmatic_with_unmatch
         )?
         .build()?;
 
-    let ctx = SessionContext::new();
-    let physical = MatchRecognizeQueryPlanner::new()
-        .create_physical_plan(&filtered, &ctx.state())
-        .await?;
-    let plan = datafusion::physical_plan::displayable(physical.as_ref())
-        .indent(true)
-        .to_string();
+    let (ctx, physical, plan) = plan_mr(&filtered, None).await?;
     assert!(
         plan.contains("WindowAggExec") && !plan.contains("StreamingMatchWindowExec"),
         "unmasked mr_prev with unmatched rows must keep DataFusion's window:\n{plan}"
@@ -738,8 +711,7 @@ async fn navigation_window_retains_unmasked_prev_under_programmatic_with_unmatch
             < plan.find("WindowAggExec").unwrap(),
         "navigation buffer filter must remain above the window:\n{plan}"
     );
-    let batches = datafusion::physical_plan::collect(physical, ctx.task_ctx()).await?;
-    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 2);
+    assert_eq!(collect_concat(&ctx, physical).await?.num_rows(), 2);
     Ok(())
 }
 
@@ -783,13 +755,8 @@ async fn navigation_windows_retain_unfiltered_aggregates_and_edges_with_prev_buf
         .window(vec![sum_v, first_v, last_v])?
         .filter(buffer_filter)?
         .build()?;
-    let ctx = SessionContext::new();
-    let physical = MatchRecognizeQueryPlanner::new()
-        .create_physical_plan(&combined, &ctx.state())
-        .await?;
-    let batches =
-        datafusion::physical_plan::collect(Arc::clone(&physical), ctx.task_ctx()).await?;
-    let batch = datafusion::arrow::compute::concat_batches(&physical.schema(), &batches)?;
+    let (ctx, physical, _) = plan_mr(&combined, None).await?;
+    let batch = collect_concat(&ctx, physical).await?;
     assert_int64_columns(
         &batch,
         &[
@@ -817,7 +784,6 @@ async fn navigation_windows_retain_unmasked_shift_under_programmatic_show_empty(
         RepetitionQuantifier::ZeroOrMore,
     );
     let seq = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
-    let ctx = SessionContext::new();
     // Empty matches carry no navigation anchor and emit no halo rows, so
     // programmatic PREV and NEXT shifts both evaluate to NULL for every empty
     // match while keeping the FilterExec -> window pipeline intact.
@@ -862,23 +828,14 @@ async fn navigation_windows_retain_unmasked_shift_under_programmatic_show_empty(
             .filter(buffer_filter)?
             .build()?;
 
-        let physical = MatchRecognizeQueryPlanner::new()
-            .create_physical_plan(&filtered, &ctx.state())
-            .await?;
-        let plan = datafusion::physical_plan::displayable(physical.as_ref())
-            .indent(true)
-            .to_string();
+        let (ctx, physical, plan) = plan_mr(&filtered, None).await?;
         assert!(
             plan.contains("FilterExec:")
                 && (plan.contains("StreamingMatchWindowExec:")
                     || plan.contains("WindowAggExec:")),
             "programmatic navigation pipeline must remain intact:\n{plan}"
         );
-        let batches =
-            datafusion::physical_plan::collect(Arc::clone(&physical), ctx.task_ctx())
-                .await?;
-        let batch =
-            datafusion::arrow::compute::concat_batches(&physical.schema(), &batches)?;
+        let batch = collect_concat(&ctx, physical).await?;
         let match_numbers = batch
             .column_by_name(MatchMetadataColumn::MatchNumber.as_ref())
             .unwrap()
@@ -1120,15 +1077,7 @@ async fn statistical_absence_pruning_preserves_fallible_and_volatile_match_aware
             }
             Outcome::PlanOnly => {}
             Outcome::Rows(expected) => {
-                let batches = datafusion::physical_plan::collect(
-                    Arc::clone(&physical),
-                    ctx.task_ctx(),
-                )
-                .await?;
-                let batch = datafusion::arrow::compute::concat_batches(
-                    &physical.schema(),
-                    &batches,
-                )?;
+                let batch = collect_concat(&ctx, physical).await?;
                 let seqs = batch
                     .column(0)
                     .as_any()
@@ -1162,9 +1111,7 @@ async fn collect_int64_pairs(
 ) -> Result<Vec<(i64, i64)>> {
     use datafusion::arrow::array::Int64Array;
 
-    let batches =
-        datafusion::physical_plan::collect(Arc::clone(&plan), ctx.task_ctx()).await?;
-    let batch = datafusion::arrow::compute::concat_batches(&plan.schema(), &batches)?;
+    let batch = collect_concat(ctx, plan).await?;
     let col_i64 = |name| {
         batch
             .column_by_name(name)
@@ -1544,9 +1491,7 @@ async fn non_static_disjointness_does_not_promote_possessive_over_fallible_defin
         RepetitionQuantifier::OneOrMorePossessive,
         "disjoint materialized BooleanAnd guards should retain possessive promotion"
     );
-    let batches =
-        datafusion::physical_plan::collect(Arc::clone(&ok_plan), ctx.task_ctx()).await?;
-    let batch = datafusion::arrow::compute::concat_batches(&ok_plan.schema(), &batches)?;
+    let batch = collect_concat(&ctx, ok_plan).await?;
     assert_int64_columns(&batch, &[("seq", &[Some(1), Some(2), Some(3)])]);
     Ok(())
 }
@@ -1795,15 +1740,7 @@ fn running_window_wrap_cow_borrows_when_no_match_window_present() -> Result<()> 
         EmptyMatchesMode::Show,
         (0, 0),
     )?;
-    let sum_a = match_window_expr(
-        WindowFunctionDefinition::AggregateUDF(
-            datafusion::functions_aggregate::sum::sum_udaf(),
-        ),
-        vec![col("a")],
-        WindowFrameBound::CurrentRow,
-        Some(col(MatchMetadataColumn::Classifier.as_ref()).is_not_null()),
-        "sum_a",
-    );
+    let sum_a = running_sum_window_expr("a", "sum_a");
     let windowed = LogicalPlanBuilder::from(matcher.clone())
         .window(vec![sum_a.clone()])?
         .build()?;
@@ -1916,7 +1853,6 @@ async fn grouped_selected_summaries_over_nested_materialized_ctes() -> Result<()
     use datafusion::logical_expr::{
         MaterializedCte, MaterializedCteId, MaterializedCtePlan, MaterializedCteScan,
     };
-    use datafusion::prelude::SessionConfig;
 
     let scan = |id, name, schema| {
         LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(MaterializedCteScan::new(
@@ -1949,13 +1885,7 @@ async fn grouped_selected_summaries_over_nested_materialized_ctes() -> Result<()
         .build()?;
 
     for target_partitions in [1, 2] {
-        let ctx = SessionContext::new_with_config(
-            SessionConfig::new().with_target_partitions(target_partitions),
-        );
-        let physical = MatchRecognizeQueryPlanner::new()
-            .create_physical_plan(&plan, &ctx.state())
-            .await?;
-        let plan_str = plan_display(physical.as_ref());
+        let (ctx, physical, plan_str) = plan_mr(&plan, Some(target_partitions)).await?;
         assert!(
             plan_str.contains("MaterializedCteExec: name=outer_cte")
                 && plan_str.contains("MaterializedCteExec: name=inner_cte")
@@ -1963,11 +1893,7 @@ async fn grouped_selected_summaries_over_nested_materialized_ctes() -> Result<()
                 && plan_str.contains("AggregateExec:"),
             "{plan_str}"
         );
-        let batches =
-            datafusion::physical_plan::collect(Arc::clone(&physical), ctx.task_ctx())
-                .await?;
-        let batch =
-            datafusion::arrow::compute::concat_batches(&physical.schema(), &batches)?;
+        let batch = collect_concat(&ctx, physical).await?;
         assert_int64_columns(
             &batch,
             &[
@@ -2301,9 +2227,7 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
             .get_value()
             .is_some_and(|&n| n <= 3)
     );
-    let out = datafusion::physical_plan::collect(Arc::clone(&limit_plan), ctx.task_ctx())
-        .await?;
-    assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    assert_eq!(collect_concat(&ctx, limit_plan).await?.num_rows(), 3);
     let metrics = matcher.metrics().unwrap();
     assert_eq!(metrics.output_rows(), Some(3));
     let input_rows = metrics
@@ -2327,9 +2251,7 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
             && c.min_value == Precision::Absent
             && c.max_value == Precision::Absent
     }));
-    let zout =
-        datafusion::physical_plan::collect(Arc::clone(&zero), ctx.task_ctx()).await?;
-    assert_eq!(zout.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    assert_eq!(collect_concat(&ctx, Arc::clone(&zero)).await?.num_rows(), 0);
     assert_eq!(
         zero.metrics()
             .and_then(|m| m.sum_by_name("input_rows"))
@@ -2350,11 +2272,7 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
         .create_physical_plan()
         .await?;
     assert_eq!(find_matcher(&offset_plan)?.fetch(), Some(8));
-    let ob = datafusion::arrow::compute::concat_batches(
-        &offset_plan.schema(),
-        &datafusion::physical_plan::collect(Arc::clone(&offset_plan), ctx.task_ctx())
-            .await?,
-    )?;
+    let ob = collect_concat(&ctx, offset_plan).await?;
     assert_int64_columns(
         &ob,
         &[("mn", &[Some(4), Some(5), Some(6), Some(7), Some(8)])],
@@ -2385,11 +2303,7 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
         (km.fetch(), km.output_partitioning().partition_count()),
         (Some(5), 1)
     );
-    let kb = datafusion::arrow::compute::concat_batches(
-        &keyed_plan.schema(),
-        &datafusion::physical_plan::collect(Arc::clone(&keyed_plan), ctx.task_ctx())
-            .await?,
-    )?;
+    let kb = collect_concat(&ctx, Arc::clone(&keyed_plan)).await?;
     assert_int64_columns(
         &kb,
         &[
@@ -2423,11 +2337,7 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
         );
         assert_eq!(plan.output_partitioning().partition_count(), 1, "{label}");
         assert_eq!(
-            datafusion::physical_plan::collect(plan, reopt_ctx.task_ctx())
-                .await?
-                .iter()
-                .map(RecordBatch::num_rows)
-                .sum::<usize>(),
+            collect_concat(&reopt_ctx, plan).await?.num_rows(),
             5,
             "{label}"
         );
@@ -2482,11 +2392,9 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
         Precision::Exact(0)
     );
     assert_eq!(
-        datafusion::physical_plan::collect(Arc::clone(&zm), multi_ctx.task_ctx())
+        collect_concat(&multi_ctx, Arc::clone(&zm))
             .await?
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum::<usize>(),
+            .num_rows(),
         0
     );
     assert_eq!(zm.metrics().unwrap().output_rows(), Some(0));
@@ -2549,10 +2457,7 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
         stream_matcher.with_fetch(None).unwrap().boundedness(),
         Boundedness::Unbounded { .. }
     ));
-    let stream_out = datafusion::arrow::compute::concat_batches(
-        &stream_agg_plan.schema(),
-        &datafusion::physical_plan::collect(stream_agg_plan, ctx.task_ctx()).await?,
-    )?;
+    let stream_out = collect_concat(&ctx, stream_agg_plan).await?;
     assert_int64_columns(&stream_out, &[("n", &[Some(5)])]);
 
     // 7. OOB partition execute rejection on fetch == Some(0) (both 1p and 4p plans).
@@ -2620,23 +2525,12 @@ async fn limit_pushdown_into_match_recognize_stops_early_and_preserves_grouped_o
 
 #[tokio::test]
 async fn attach_limit_bounds_preserves_grouped_output_plan() -> Result<()> {
-    use datafusion::prelude::SessionConfig;
-
     let (matcher, _) = grouped_selected_summary_matcher(seq_val_plan()?)?;
     let limited = LogicalPlanBuilder::from(logical_extension(matcher))
         .limit(0, Some(1))?
         .build()?;
-    let ctx =
-        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
-    let physical = MatchRecognizeQueryPlanner::new()
-        .create_physical_plan(&limited, &ctx.state())
-        .await?;
-    let total_rows: usize = datafusion::physical_plan::collect(physical, ctx.task_ctx())
-        .await?
-        .iter()
-        .map(|b| b.num_rows())
-        .sum();
-    assert_eq!(total_rows, 1);
+    let (ctx, physical, _) = plan_mr(&limited, Some(2)).await?;
+    assert_eq!(collect_concat(&ctx, physical).await?.num_rows(), 1);
     Ok(())
 }
 

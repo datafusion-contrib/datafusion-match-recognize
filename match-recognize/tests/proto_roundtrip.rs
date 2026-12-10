@@ -599,7 +599,7 @@ async fn core_operators_and_sql_modes_round_trip() -> Result<()> {
     ];
 
     let cases: &[(&str, &str, &[&str], bool)] = &[
-        // DEFINE tiers: Static, Incremental VM, Physical/Hybrid, Deferred (lookahead + ordered/distinct agg)
+        // DEFINE tiers: Static, Incremental VM, Physical fallback, Hybrid, Deferred
         (
             "static_defines",
             "SELECT k, mn, cnt, first_ts, last_val FROM events MATCH_RECOGNIZE (
@@ -618,19 +618,45 @@ async fn core_operators_and_sql_modes_round_trip() -> Result<()> {
                  ONE ROW PER MATCH PATTERN (A B+ C)
                  DEFINE B AS val > PREV(val) AND SUM(val) < 200, C AS val < LAST(B.val) AND val > FIRST(A.val)
              ) ORDER BY k, mn",
-            mr_exec,
+            &[
+                "MatchRecognizePatternExec",
+                "B: Incremental{vm:direct-expr}",
+                "C: Incremental{vm:direct-expr}",
+                "+DirectPredicateExpr",
+            ],
             false,
         ),
         (
-            "physical_fallback_hybrid",
+            "physical_fallback",
             "SELECT k, mn, last_tag, cnt FROM events MATCH_RECOGNIZE (
                  PARTITION BY k ORDER BY ts
                  MEASURES MATCH_NUMBER() AS mn, LAST(tag) AS last_tag, COUNT(*) AS cnt
                  ONE ROW PER MATCH PATTERN (A B+)
-                 DEFINE A AS tag LIKE '%start%' OR char_length(coalesce(tag, '')) = 3,
-                        B AS (val > PREV(val) AND tag LIKE '%err%') OR (val >= 30 AND NOT (tag LIKE '%warn%'))
+                 DEFINE A AS tag = 'start',
+                        B AS char_length(coalesce(FIRST(A.tag), '')) >= 3 AND SUM(B.val) < 200
              ) ORDER BY k, mn",
-            mr_exec,
+            &[
+                "MatchRecognizePatternExec",
+                "A: Static",
+                "B: Incremental{vm:fallback:function}",
+            ],
+            false,
+        ),
+        (
+            "hybrid_define",
+            "SELECT k, mn, cnt, sum_v FROM events MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt, SUM(val) AS sum_v
+                 ONE ROW PER MATCH PATTERN (A B+)
+                 DEFINE A AS val < 25 AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+                        B AS val > 20 AND (SUM(A.val) > 0 OR val = 999) AND SUM(B.val) < 200
+             ) ORDER BY k, mn",
+            &[
+                "MatchRecognizePatternExec",
+                "deferred_evaluator=[stateful]",
+                "A: Deferred",
+                "B: Hybrid [",
+            ],
             false,
         ),
         (
@@ -643,7 +669,13 @@ async fn core_operators_and_sql_modes_round_trip() -> Result<()> {
                         B AS COUNT(DISTINCT tag) >= 1 AND array_length(ARRAY_AGG(val ORDER BY ts DESC)) >= 1,
                         C AS val < PREV(val)
              ) ORDER BY k, mn",
-            mr_exec,
+            &[
+                "MatchRecognizePatternExec",
+                "deferred_evaluator=[stateful]",
+                "A: Static",
+                "B: Deferred",
+                "C: Static",
+            ],
             false,
         ),
         // Output modes, measures, SKIP modes, reluctant quantifiers, PERMUTE

@@ -15,106 +15,153 @@
 
 use super::*;
 use crate::substrait::schema::to_substrait_named_struct;
+use datafusion::arrow::array::Array;
 
 fn contract_plan(
     template: &Plan,
     payload: payload::MatchRecognizeRel,
-    input_schema: NamedStruct,
+    input_schema: Option<NamedStruct>,
 ) -> Plan {
     let mut plan = template.clone();
     plan.relations = plan_for_payload(payload).relations;
-    let Some(plan_rel::RelType::Rel(root)) = &mut plan.relations[0].rel_type else {
-        panic!("test_case root relation");
-    };
-    let Some(RelType::ExtensionSingle(extension)) = &mut root.rel_type else {
-        panic!("test_case extension relation");
-    };
-    let Some(RelType::Read(read)) = &mut extension.input.as_mut().unwrap().rel_type
-    else {
-        panic!("test_case input relation");
-    };
-    read.base_schema = Some(input_schema);
+    if let Some(input_schema) = input_schema {
+        let Some(plan_rel::RelType::Rel(root)) = &mut plan.relations[0].rel_type else {
+            panic!("test_case root relation");
+        };
+        let Some(RelType::ExtensionSingle(extension)) = &mut root.rel_type else {
+            panic!("test_case extension relation");
+        };
+        let Some(RelType::Read(read)) = &mut extension.input.as_mut().unwrap().rel_type
+        else {
+            panic!("test_case input relation");
+        };
+        read.base_schema = Some(input_schema);
+    }
     plan
 }
 
-#[tokio::test]
-async fn prepared_window_output_uses_declared_ordinals() -> Result<()> {
+async fn export_semantic(
+    sql: &str,
+) -> Result<(SessionContext, Box<Plan>, payload::MatchRecognizeRel)> {
     let ctx = context_with_input().await?;
-    let direct = sql_plan(
-        &ctx,
-        "SELECT ts FROM t MATCH_RECOGNIZE (
-            ORDER BY ts ALL ROWS PER MATCH PATTERN (A+)
-            DEFINE A AS PREV(ts) < ts AND PREV(price) < price)",
-    )
-    .await?;
-    let state = ctx.state();
-    let exported = to_substrait_plan_with_match_recognize(&direct, &state)?;
-    let mut semantic = root_payload(&exported)?;
-    let [first, second] = semantic.prepared_output_fields.as_slice() else {
-        panic!("expected two prepared window outputs");
-    };
-    assert_ne!(first.output_field, second.output_field);
-    assert_ne!(first.expression, second.expression);
+    let direct = sql_plan(&ctx, sql).await?;
+    let exported = to_substrait_plan_with_match_recognize(&direct, &ctx.state())?;
+    let semantic = root_payload(&exported)?;
+    Ok((ctx, exported, semantic))
+}
 
-    let input_schema = named_struct(vec![
-        ("company", string_type()),
-        ("ts", i64_type()),
-        ("price", i64_type()),
-    ]);
-    semantic.prepared_output_fields.reverse();
-    let reordered = contract_plan(&exported, semantic.clone(), input_schema.clone());
-    from_substrait_plan_with_match_recognize(&state, &reordered).await?;
+async fn import_contract(
+    state: &SessionState,
+    exported: &Plan,
+    payload: &payload::MatchRecognizeRel,
+) -> Result<LogicalPlan> {
+    let plan = contract_plan(exported, payload.clone(), None);
+    from_substrait_plan_with_match_recognize(state, &plan).await
+}
 
-    semantic.prepared_output_fields[1].expression =
-        semantic.prepared_output_fields[0].expression.clone();
-    let reused = contract_plan(&exported, semantic, input_schema);
-    let error = from_substrait_plan_with_match_recognize(&state, &reused)
-        .await
-        .unwrap_err();
+async fn assert_ambiguous_retained_field(
+    state: &SessionState,
+    exported: &Plan,
+    payload: &payload::MatchRecognizeRel,
+) {
+    let error = import_contract(state, exported, payload).await.unwrap_err();
     assert!(
         error
             .to_string()
             .contains("does not identify one unambiguous retained field"),
         "{error}"
     );
+}
+
+async fn assert_pair_ordinals(
+    ctx: &SessionContext,
+    exported: &Plan,
+    payloads: [&payload::MatchRecognizeRel; 3],
+    fields: (u32, u32),
+    expected: &[[i64; 2]],
+) -> Result<()> {
+    let state = ctx.state();
+    let baseline = import_contract(&state, exported, payloads[0]).await?;
+    let reordered = import_contract(&state, exported, payloads[1]).await?;
+    assert_eq!(reordered, baseline);
+    let swapped = import_contract(&state, exported, payloads[2]).await?;
+    let swapped_expected: Vec<[i64; 2]> = expected.iter().map(|&[a, b]| [b, a]).collect();
+    for (plan, want) in [
+        (reordered, expected),
+        (swapped, swapped_expected.as_slice()),
+    ] {
+        let mut rows = Vec::new();
+        for batch in ctx.execute_logical_plan(plan).await?.collect().await? {
+            let i64_col = |idx| {
+                batch
+                    .column(idx as usize)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("int64 column")
+            };
+            let (left, right) = (i64_col(fields.0), i64_col(fields.1));
+            for row in 0..batch.num_rows() {
+                assert!(!left.is_null(row) && !right.is_null(row));
+                rows.push([left.value(row), right.value(row)]);
+            }
+        }
+        assert_eq!(rows, want);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_window_output_uses_declared_ordinals() -> Result<()> {
+    let (ctx, exported, mut semantic) = export_semantic(
+        "SELECT ts FROM t MATCH_RECOGNIZE (
+            ORDER BY ts ALL ROWS PER MATCH PATTERN (A+)
+            DEFINE A AS PREV(ts) < ts AND PREV(price) < price)",
+    )
+    .await?;
+    let [first, second] = semantic.prepared_output_fields.as_slice() else {
+        panic!("expected two prepared window outputs");
+    };
+    let fields = (first.output_field, second.output_field);
+    assert_ne!(fields.0, fields.1);
+    assert_ne!(first.expression, second.expression);
+
+    let baseline = semantic.clone();
+    semantic.prepared_output_fields.reverse();
+    let mut swapped = semantic.clone();
+    swapped.prepared_output_fields[0].output_field = fields.0;
+    swapped.prepared_output_fields[1].output_field = fields.1;
+    let payloads = [&baseline, &semantic, &swapped];
+    assert_pair_ordinals(&ctx, &exported, payloads, fields, &[[1, 10], [2, 12]]).await?;
+
+    semantic.prepared_output_fields[1].expression =
+        semantic.prepared_output_fields[0].expression.clone();
+    assert_ambiguous_retained_field(&ctx.state(), &exported, &semantic).await;
     Ok(())
 }
 
 #[tokio::test]
 async fn equal_volatile_prepared_windows_roundtrip_as_distinct_fields() -> Result<()> {
-    let ctx = context_with_input().await?;
-    let direct = sql_plan(
-        &ctx,
+    let (ctx, exported, semantic) = export_semantic(
         "SELECT ts FROM t MATCH_RECOGNIZE (
             ORDER BY ts ALL ROWS PER MATCH PATTERN (A+)
             DEFINE A AS PREV(RANDOM() + price) <> PREV(RANDOM() + price))",
     )
     .await?;
-    let state = ctx.state();
-    let exported = to_substrait_plan_with_match_recognize(&direct, &state)?;
-    let semantic = root_payload(&exported)?;
     let [first, second] = semantic.prepared_output_fields.as_slice() else {
         panic!("expected separate prepared outputs for both volatile windows");
     };
     assert_ne!(first.output_field, second.output_field);
     assert_eq!(first.expression, second.expression);
 
-    let input_schema = named_struct(vec![
-        ("company", string_type()),
-        ("ts", i64_type()),
-        ("price", i64_type()),
-    ]);
-    let retained = contract_plan(&exported, semantic, input_schema);
-    from_substrait_plan_with_match_recognize(&state, &retained).await?;
+    let state = ctx.state();
+    import_contract(&state, &exported, &semantic).await?;
     from_substrait_plan_with_match_recognize(&state, &exported).await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn summary_output_fields_reject_omission_and_duplicate_identity() -> Result<()> {
-    let ctx = context_with_input().await?;
-    let direct = sql_plan(
-        &ctx,
+    let (ctx, exported, mut semantic) = export_semantic(
         "SELECT c1, c2 FROM t MATCH_RECOGNIZE (
             ORDER BY ts
             MEASURES COUNT(A.*) AS c1, COUNT(B.*) AS c2
@@ -123,53 +170,32 @@ async fn summary_output_fields_reject_omission_and_duplicate_identity() -> Resul
             DEFINE A AS price < 14, B AS price >= 14)",
     )
     .await?;
-    let state = ctx.state();
-    let exported = to_substrait_plan_with_match_recognize(&direct, &state)?;
-    let mut semantic = root_payload(&exported)?;
     let [first, second] = semantic.summary_output_fields.as_slice() else {
         panic!("expected two summary output identities");
     };
-    assert_ne!(first.output_field, second.output_field);
+    let fields = (first.output_field, second.output_field);
+    assert_ne!(fields.0, fields.1);
     assert_ne!(first.filter, second.filter);
 
-    let input_schema = named_struct(vec![
-        ("company", string_type()),
-        ("ts", i64_type()),
-        ("price", i64_type()),
-    ]);
+    let baseline = semantic.clone();
     semantic.summary_output_fields.reverse();
-    let reordered = contract_plan(&exported, semantic.clone(), input_schema.clone());
-    from_substrait_plan_with_match_recognize(&state, &reordered).await?;
+    let mut swapped = semantic.clone();
+    swapped.summary_output_fields[0].output_field = fields.0;
+    swapped.summary_output_fields[1].output_field = fields.1;
+    let payloads = [&baseline, &semantic, &swapped];
+    assert_pair_ordinals(&ctx, &exported, payloads, fields, &[[2, 1]]).await?;
 
+    let state = ctx.state();
     let mut duplicated = semantic.clone();
-    let first_summary = duplicated.summary_output_fields[0].clone();
-    let second_output_field = duplicated.summary_output_fields[1].output_field;
-    duplicated.summary_output_fields[1] = payload::SummaryOutputField {
-        output_field: second_output_field,
-        ..first_summary
+    let replacement = payload::SummaryOutputField {
+        output_field: duplicated.summary_output_fields[1].output_field,
+        ..duplicated.summary_output_fields[0].clone()
     };
-    let duplicated = contract_plan(&exported, duplicated, input_schema.clone());
-    let error = from_substrait_plan_with_match_recognize(&state, &duplicated)
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("does not identify one unambiguous retained field"),
-        "{error}"
-    );
+    duplicated.summary_output_fields[1] = replacement;
+    assert_ambiguous_retained_field(&state, &exported, &duplicated).await;
 
     semantic.summary_output_fields.clear();
-    let omitted = contract_plan(&exported, semantic, input_schema);
-    let error = from_substrait_plan_with_match_recognize(&state, &omitted)
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("does not identify one unambiguous retained field"),
-        "{error}"
-    );
+    assert_ambiguous_retained_field(&state, &exported, &semantic).await;
     Ok(())
 }
 
@@ -192,22 +218,17 @@ async fn colliding_non_volatile_summaries_reject_excess_duplicate_identity() -> 
     .await?;
     let native = native_one_row_node(&ordinary)?;
     let node = match_recognize_node(&native).expect("native one-row matcher");
-    let summary_cols: Vec<String> = node
+    let proj: Vec<_> = node
         .program()
         .selected_match_summaries()
         .iter()
-        .map(|summary| summary.column_name())
+        .enumerate()
+        .map(|(i, s)| col(s.column_name()).alias(format!("s{}", i + 1)))
         .collect();
-    let direct = LogicalPlanBuilder::from(native)
-        .project(vec![
-            col(&summary_cols[0]).alias("s1"),
-            col(&summary_cols[1]).alias("s2"),
-            col(&summary_cols[2]).alias("s3"),
-        ])?
-        .build()?;
+    let direct = LogicalPlanBuilder::from(native).project(proj)?.build()?;
     let state = ctx.state();
     let exported = to_substrait_plan_with_match_recognize(&direct, &state)?;
-    let semantic = root_payload(&exported)?;
+    let mut semantic = root_payload(&exported)?;
     let [first, second, third] = semantic.summary_output_fields.as_slice() else {
         panic!("expected three summary output identities");
     };
@@ -215,31 +236,13 @@ async fn colliding_non_volatile_summaries_reject_excess_duplicate_identity() -> 
     assert_eq!(first.filter, second.filter);
     assert_ne!(first.filter, third.filter);
 
-    let input_schema = named_struct(vec![
-        ("company", string_type()),
-        ("ts", i64_type()),
-        ("price", i64_type()),
-    ]);
-    let valid = contract_plan(&exported, semantic.clone(), input_schema.clone());
-    from_substrait_plan_with_match_recognize(&state, &valid).await?;
-
-    let mut duplicated = semantic;
-    let first_summary = duplicated.summary_output_fields[0].clone();
-    let third_output_field = duplicated.summary_output_fields[2].output_field;
-    duplicated.summary_output_fields[2] = payload::SummaryOutputField {
-        output_field: third_output_field,
-        ..first_summary
+    import_contract(&state, &exported, &semantic).await?;
+    let replacement = payload::SummaryOutputField {
+        output_field: semantic.summary_output_fields[2].output_field,
+        ..semantic.summary_output_fields[0].clone()
     };
-    let duplicated = contract_plan(&exported, duplicated, input_schema);
-    let error = from_substrait_plan_with_match_recognize(&state, &duplicated)
-        .await
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("does not identify one unambiguous retained field"),
-        "{error}"
-    );
+    semantic.summary_output_fields[2] = replacement;
+    assert_ambiguous_retained_field(&state, &exported, &semantic).await;
     Ok(())
 }
 
@@ -417,7 +420,7 @@ async fn output_contract_checks_recursive_wire_properties() -> Result<()> {
                 payload.output_schema =
                     Some(to_substrait_named_struct(&mut producer, actual_schema)?);
                 let valid =
-                    contract_plan(&exported, payload.clone(), input_schema.clone());
+                    contract_plan(&exported, payload.clone(), Some(input_schema.clone()));
                 let imported =
                     from_substrait_plan_with_match_recognize(&state, &valid).await?;
                 let batches = ctx.execute_logical_plan(imported).await?.collect().await?;
@@ -437,7 +440,7 @@ async fn output_contract_checks_recursive_wire_properties() -> Result<()> {
                 let declared = Arc::new(DFSchema::try_from(Schema::new(fields))?);
                 payload.output_schema =
                     Some(to_substrait_named_struct(&mut producer, &declared)?);
-                let changed = contract_plan(&exported, payload, input_schema);
+                let changed = contract_plan(&exported, payload, Some(input_schema));
                 let result =
                     from_substrait_plan_with_match_recognize(&state, &changed).await;
                 if admitted {

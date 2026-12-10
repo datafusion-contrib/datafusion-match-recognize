@@ -918,7 +918,7 @@ fn optimized_possessive_execution_matches_raw_reference() {
     let status = HashMap::new();
     let optimizer = PatternOptimizer::new(&status).with_disjoint_symbols(&disjoint);
     let mut seed = 0x9f26_1006_5d14_2026;
-    let mut retained_promotions = 0;
+    let mut seeded_promotions = 0;
     for case in 0..192 {
         let (pattern, rows) = if case == 0 {
             (
@@ -961,17 +961,17 @@ fn optimized_possessive_execution_matches_raw_reference() {
                     "the directed A* B case must consume a promoted loop"
                 );
             }
-            if matches!(route, Route::General) && actual.general_starts > 0 {
-                retained_promotions += promotions;
+            if case > 0 && matches!(route, Route::General) && actual.general_starts > 0 {
+                seeded_promotions += promotions;
             }
         }
     }
     assert!(
-        retained_promotions > 0,
+        seeded_promotions > 0,
         "the fixed seed must retain actual possessive promotions through execution"
     );
     println!(
-        "optimized execution reference: {retained_promotions} retained promotions in 192 cases"
+        "optimized execution reference: {seeded_promotions} retained seeded promotions in 191 cases"
     );
 }
 

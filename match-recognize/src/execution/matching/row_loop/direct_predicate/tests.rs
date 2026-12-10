@@ -108,6 +108,28 @@ fn eval_batch(
     };
     predicate.evaluate(|s| inputs.load(s), &mut VmIrEvalStats::default())
 }
+fn assert_cmp_matches_datafusion(
+    lhs: &ScalarValue,
+    rhs: &ScalarValue,
+    op: Operator,
+) -> VmIrEvalStats {
+    let expected = apply_cmp(
+        op,
+        &ColumnarValue::Scalar(lhs.clone()),
+        &ColumnarValue::Scalar(rhs.clone()),
+    )
+    .unwrap();
+    let ColumnarValue::Scalar(expected) = expected else {
+        panic!("scalar comparison");
+    };
+    let result = run(&binary_expr(lit(lhs.clone()), op, lit(rhs.clone())));
+    assert_eq!(
+        result.result.unwrap(),
+        Value::scalar(&expected).unwrap().boolean().unwrap(),
+        "{lhs:?} {op} {rhs:?}"
+    );
+    result.stats
+}
 #[test]
 fn comparisons_match_pinned_datafusion_including_nan_payloads_and_signed_zero() {
     let floats = [
@@ -153,22 +175,7 @@ fn comparisons_match_pinned_datafusion_including_nan_payloads_and_signed_zero() 
             Operator::Gt,
             Operator::GtEq,
         ] {
-            let expected = apply_cmp(
-                op,
-                &ColumnarValue::Scalar(a.clone()),
-                &ColumnarValue::Scalar(b.clone()),
-            )
-            .unwrap();
-            let ColumnarValue::Scalar(expected) = expected else {
-                panic!("scalar comparison")
-            };
-            let result = run(&binary_expr(lit(a.clone()), op, lit(b.clone())));
-            assert_eq!(
-                result.result.unwrap(),
-                Value::scalar(&expected).unwrap().boolean().unwrap(),
-                "{a:?} {op} {b:?}"
-            );
-            assert_eq!(result.stats.visited_ops, 4);
+            assert_eq!(assert_cmp_matches_datafusion(&a, &b, op).visited_ops, 4);
         }
     }
 }
@@ -236,10 +243,23 @@ fn three_valued_short_circuit_and_error_work_are_exact() {
 }
 #[test]
 fn wrapping_integer_arithmetic_matches_datafusion_binary_expr() {
+    use Operator::{Minus, Multiply, Plus};
     use datafusion::physical_expr::PhysicalExpr;
     use datafusion::physical_expr::expressions::{
         BinaryExpr as PhysicalBinaryExpr, Literal as PhysicalLiteral,
     };
+
+    fn pair<T: Into<ScalarValue>>(a: T, b: T) -> (ScalarValue, ScalarValue) {
+        (a.into(), b.into())
+    }
+    fn wrap_case<T: Into<ScalarValue>>(
+        l: T,
+        op: Operator,
+        r: T,
+        exp: T,
+    ) -> (ScalarValue, Operator, ScalarValue, ScalarValue) {
+        (l.into(), op, r.into(), exp.into())
+    }
 
     let empty_batch = RecordBatch::new_empty(Arc::new(Schema::empty()));
     let eval_df = |lhs: &ScalarValue, op: Operator, rhs: &ScalarValue| -> ScalarValue {
@@ -255,79 +275,31 @@ fn wrapping_integer_arithmetic_matches_datafusion_binary_expr() {
     };
 
     let cases = [
-        (ScalarValue::Int8(Some(i8::MAX)), ScalarValue::Int8(Some(1))),
-        (ScalarValue::Int8(Some(i8::MIN)), ScalarValue::Int8(Some(1))),
-        (ScalarValue::Int8(Some(i8::MAX)), ScalarValue::Int8(Some(2))),
-        (
-            ScalarValue::Int8(Some(i8::MIN)),
-            ScalarValue::Int8(Some(-1)),
-        ),
-        (ScalarValue::Int8(Some(100)), ScalarValue::Int8(Some(100))),
-        (
-            ScalarValue::Int16(Some(i16::MAX)),
-            ScalarValue::Int16(Some(1)),
-        ),
-        (
-            ScalarValue::Int16(Some(i16::MIN)),
-            ScalarValue::Int16(Some(1)),
-        ),
-        (
-            ScalarValue::Int16(Some(i16::MAX)),
-            ScalarValue::Int16(Some(2)),
-        ),
-        (
-            ScalarValue::Int16(Some(i16::MIN)),
-            ScalarValue::Int16(Some(-1)),
-        ),
-        (
-            ScalarValue::Int32(Some(i32::MAX)),
-            ScalarValue::Int32(Some(1)),
-        ),
-        (
-            ScalarValue::Int32(Some(i32::MIN)),
-            ScalarValue::Int32(Some(1)),
-        ),
-        (
-            ScalarValue::Int32(Some(i32::MAX)),
-            ScalarValue::Int32(Some(2)),
-        ),
-        (
-            ScalarValue::Int32(Some(i32::MIN)),
-            ScalarValue::Int32(Some(-1)),
-        ),
-        (
-            ScalarValue::Int64(Some(i64::MAX)),
-            ScalarValue::Int64(Some(1)),
-        ),
-        (
-            ScalarValue::Int64(Some(i64::MIN)),
-            ScalarValue::Int64(Some(1)),
-        ),
-        (
-            ScalarValue::Int64(Some(i64::MAX)),
-            ScalarValue::Int64(Some(2)),
-        ),
-        (
-            ScalarValue::Int64(Some(i64::MIN)),
-            ScalarValue::Int64(Some(-1)),
-        ),
-        (
-            ScalarValue::UInt64(Some(u64::MAX)),
-            ScalarValue::UInt64(Some(1)),
-        ),
-        (ScalarValue::UInt64(Some(0)), ScalarValue::UInt64(Some(1))),
-        (
-            ScalarValue::UInt64(Some(u64::MAX)),
-            ScalarValue::UInt64(Some(2)),
-        ),
-        (
-            ScalarValue::UInt64(Some(u64::MAX)),
-            ScalarValue::UInt64(Some(u64::MAX)),
-        ),
+        pair(i8::MAX, 1),
+        pair(i8::MIN, 1),
+        pair(i8::MAX, 2),
+        pair(i8::MIN, -1),
+        pair(100_i8, 100),
+        pair(i16::MAX, 1),
+        pair(i16::MIN, 1),
+        pair(i16::MAX, 2),
+        pair(i16::MIN, -1),
+        pair(i32::MAX, 1),
+        pair(i32::MIN, 1),
+        pair(i32::MAX, 2),
+        pair(i32::MIN, -1),
+        pair(i64::MAX, 1),
+        pair(i64::MIN, 1),
+        pair(i64::MAX, 2),
+        pair(i64::MIN, -1),
+        pair(u64::MAX, 1),
+        pair(0_u64, 1),
+        pair(u64::MAX, 2),
+        pair(u64::MAX, u64::MAX),
     ];
 
     for (lhs, rhs) in cases {
-        for op in [Operator::Plus, Operator::Minus, Operator::Multiply] {
+        for op in [Plus, Minus, Multiply] {
             let expected = eval_df(&lhs, op, &rhs);
             let expr = binary_expr(lit(lhs.clone()), op, lit(rhs.clone()))
                 .eq(lit(expected.clone()));
@@ -341,42 +313,12 @@ fn wrapping_integer_arithmetic_matches_datafusion_binary_expr() {
 
     // Explicit width-wrapping boundary checks.
     for (lhs, op, rhs, expected) in [
-        (
-            ScalarValue::Int8(Some(i8::MAX)),
-            Operator::Plus,
-            ScalarValue::Int8(Some(1)),
-            ScalarValue::Int8(Some(i8::MIN)),
-        ),
-        (
-            ScalarValue::Int16(Some(i16::MAX)),
-            Operator::Plus,
-            ScalarValue::Int16(Some(1)),
-            ScalarValue::Int16(Some(i16::MIN)),
-        ),
-        (
-            ScalarValue::Int32(Some(i32::MAX)),
-            Operator::Plus,
-            ScalarValue::Int32(Some(1)),
-            ScalarValue::Int32(Some(i32::MIN)),
-        ),
-        (
-            ScalarValue::Int64(Some(i64::MAX)),
-            Operator::Plus,
-            ScalarValue::Int64(Some(1)),
-            ScalarValue::Int64(Some(i64::MIN)),
-        ),
-        (
-            ScalarValue::UInt64(Some(u64::MAX)),
-            Operator::Plus,
-            ScalarValue::UInt64(Some(1)),
-            ScalarValue::UInt64(Some(0)),
-        ),
-        (
-            ScalarValue::UInt64(Some(0)),
-            Operator::Minus,
-            ScalarValue::UInt64(Some(1)),
-            ScalarValue::UInt64(Some(u64::MAX)),
-        ),
+        wrap_case(i8::MAX, Plus, 1, i8::MIN),
+        wrap_case(i16::MAX, Plus, 1, i16::MIN),
+        wrap_case(i32::MAX, Plus, 1, i32::MIN),
+        wrap_case(i64::MAX, Plus, 1, i64::MIN),
+        wrap_case(u64::MAX, Plus, 1, 0),
+        wrap_case(0_u64, Minus, 1, u64::MAX),
     ] {
         assert_eq!(eval_df(&lhs, op, &rhs), expected);
         assert_eq!(
@@ -644,10 +586,17 @@ fn strings_are_borrowed_across_all_arrow_layouts_and_nulls() {
         ])
         .unwrap()
         .slice(1, 2);
+        let arrow_ptr = match array.data_type() {
+            DataType::Utf8 => array.as_string::<i32>().value(1).as_ptr(),
+            DataType::LargeUtf8 => array.as_string::<i64>().value(1).as_ptr(),
+            DataType::Utf8View => array.as_string_view().value(1).as_ptr(),
+            other => unreachable!("unexpected string type: {other}"),
+        };
         let Value::Str(value) = array_value(array.as_ref(), 1).unwrap() else {
             unreachable!()
         };
         let pointer = value.as_ptr();
+        assert_eq!(pointer, arrow_ptr);
         for b in [
             ScalarValue::Utf8(Some("anchor".into())),
             ScalarValue::LargeUtf8(Some("anchor".into())),
@@ -676,8 +625,11 @@ fn strings_are_borrowed_across_all_arrow_layouts_and_nulls() {
                 );
             }
         }
-        assert_eq!(array_value(array.as_ref(), 1).unwrap(), Value::Str(value));
-        assert_eq!(value.as_ptr(), pointer);
+        let Value::Str(reread) = array_value(array.as_ref(), 1).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(reread, value);
+        assert_eq!(reread.as_ptr(), pointer);
     }
 }
 
@@ -1042,215 +994,107 @@ fn date32_bound(mut lo: i64, mut hi: i64, want_max: bool) -> i64 {
 
 #[test]
 fn temporal_interval_arithmetic_matches_arrow_across_dates_and_naive_timestamps() {
+    use Operator::{Minus, Plus};
     use datafusion::arrow::compute::kernels::numeric::{
         add as arrow_add, sub as arrow_sub,
     };
     use datafusion::arrow::datatypes::{IntervalDayTime, IntervalMonthDayNano};
 
+    let d32 = |v| ScalarValue::Date32(Some(v));
+    let d64 = |v| ScalarValue::Date64(Some(v));
+    let ts_s = |v| ScalarValue::TimestampSecond(Some(v), None);
+    let ts_ms = |v| ScalarValue::TimestampMillisecond(Some(v), None);
+    let ts_us = |v| ScalarValue::TimestampMicrosecond(Some(v), None);
+    let ts_ns = |v| ScalarValue::TimestampNanosecond(Some(v), None);
     let day_time =
         |d, ms| ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(d, ms)));
     let mdn = |m, d, ns| {
         ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(m, d, ns)))
     };
+    let arrow_eval = |lhs: &ScalarValue, rhs: &ScalarValue, op| {
+        let l = lhs.to_array_of_size(1).unwrap();
+        let r = rhs.to_array_of_size(1).unwrap();
+        match op {
+            Plus => arrow_add(&l, &r),
+            Minus => arrow_sub(&l, &r),
+            _ => unreachable!(),
+        }
+    };
+    let check_matches =
+        |lhs: &ScalarValue, op, rhs: &ScalarValue, expected: &ScalarValue| {
+            let arith = binary_expr(lit(lhs.clone()), op, lit(rhs.clone()));
+            let check = if expected.is_null() {
+                arith.is_null()
+            } else {
+                arith.eq(lit(expected.clone()))
+            };
+            assert_eq!(
+                run(&check).result.unwrap(),
+                VmTriBool::True,
+                "mismatch for {lhs:?} {op} {rhs:?} -> expected {expected:?}"
+            );
+        };
     let max_days = date32_bound(0, i64::from(i32::MAX), true);
     let min_days = date32_bound(i64::from(i32::MIN), 0, false);
 
     // Valid (base, interval, op) cases tested directly against Arrow's kernels.
     let cases = [
-        (
-            ScalarValue::Date32(Some(19_000)),
-            day_time(14, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date32(Some(19_000)),
-            day_time(14, 0),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::Date32(Some(19_000)),
-            mdn(0, -7, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date32(Some(19_000)),
-            ScalarValue::IntervalDayTime(None),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date64(Some(19_000 * 86_400_000)),
-            day_time(14, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date64(Some(19_000 * 86_400_000)),
-            mdn(0, 7, 0),
-            Operator::Minus,
-        ),
+        (d32(19_000), day_time(14, 0), Plus),
+        (d32(19_000), day_time(14, 0), Minus),
+        (d32(19_000), mdn(0, -7, 0), Plus),
+        (d32(19_000), ScalarValue::IntervalDayTime(None), Plus),
+        (d64(19_000 * 86_400_000), day_time(14, 0), Plus),
+        (d64(19_000 * 86_400_000), mdn(0, 7, 0), Minus),
         // Non-midnight Date64 values (positive and negative) must match Arrow's normalization.
-        (
-            ScalarValue::Date64(Some(12_345)),
-            day_time(1, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date64(Some(-1)),
-            day_time(0, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date64(Some(-86_399_999)),
-            day_time(1, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date64(Some(-86_400_001)),
-            day_time(2, 0),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::TimestampSecond(Some(1_700_000_000), None),
-            day_time(2, 5_000),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::TimestampSecond(Some(1_700_000_000), None),
-            mdn(0, 1, 3_000_000_000),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::TimestampMillisecond(Some(1_700_000_000_123), None),
-            day_time(1, 250),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::TimestampMillisecond(Some(1_700_000_000_123), None),
-            mdn(0, 0, 5_000_000),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::TimestampMicrosecond(Some(1_700_000_000_123_456), None),
-            day_time(1, 500),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::TimestampMicrosecond(Some(1_700_000_000_123_456), None),
-            mdn(0, 0, 7_000),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::TimestampNanosecond(Some(1_700_000_000_000_000_001), None),
-            mdn(0, 3, 42),
-            Operator::Plus,
-        ),
+        (d64(12_345), day_time(1, 0), Plus),
+        (d64(-1), day_time(0, 0), Plus),
+        (d64(-86_399_999), day_time(1, 0), Plus),
+        (d64(-86_400_001), day_time(2, 0), Minus),
+        (ts_s(1_700_000_000), day_time(2, 5_000), Plus),
+        (ts_s(1_700_000_000), mdn(0, 1, 3_000_000_000), Minus),
+        (ts_ms(1_700_000_000_123), day_time(1, 250), Plus),
+        (ts_ms(1_700_000_000_123), mdn(0, 0, 5_000_000), Minus),
+        (ts_us(1_700_000_000_123_456), day_time(1, 500), Plus),
+        (ts_us(1_700_000_000_123_456), mdn(0, 0, 7_000), Minus),
+        (ts_ns(1_700_000_000_000_000_001), mdn(0, 3, 42), Plus),
         // Valid values at exact calendar bounds (exercising the cold Arrow-delegated path)
         // must still succeed and match Arrow.
-        (
-            ScalarValue::Date32(Some(max_days as i32 - 1)),
-            day_time(1, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date32(Some(min_days as i32 + 1)),
-            day_time(1, 0),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::TimestampSecond(Some(max_days * 86_400), None),
-            day_time(0, 1_000),
-            Operator::Plus,
-        ),
+        (d32(max_days as i32 - 1), day_time(1, 0), Plus),
+        (d32(min_days as i32 + 1), day_time(1, 0), Minus),
+        (ts_s(max_days * 86_400), day_time(0, 1_000), Plus),
     ];
 
     for (base, interval, op) in cases {
-        let lhs_arr = base.to_array_of_size(1).unwrap();
-        let rhs_arr = interval.to_array_of_size(1).unwrap();
-        let expected_arr = match op {
-            Operator::Plus => arrow_add(&lhs_arr, &rhs_arr).unwrap(),
-            Operator::Minus => arrow_sub(&lhs_arr, &rhs_arr).unwrap(),
-            _ => unreachable!(),
-        };
+        let expected_arr = arrow_eval(&base, &interval, op).unwrap();
         let expected_scalar = ScalarValue::try_from_array(&expected_arr, 0).unwrap();
-
-        let arith = binary_expr(lit(base.clone()), op, lit(interval.clone()));
-        let check = if expected_scalar.is_null() {
-            arith.is_null()
-        } else {
-            arith.eq(lit(expected_scalar.clone()))
-        };
-        assert_eq!(
-            run(&check).result.unwrap(),
-            VmTriBool::True,
-            "mismatch for {base:?} {op} {interval:?} -> expected {expected_scalar:?}"
-        );
-
+        check_matches(&base, op, &interval, &expected_scalar);
         // Commutative `interval + base` must also compile and match for Plus.
-        if op == Operator::Plus {
-            let comm =
-                binary_expr(lit(interval.clone()), Operator::Plus, lit(base.clone()));
-            let check = if expected_scalar.is_null() {
-                comm.is_null()
-            } else {
-                comm.eq(lit(expected_scalar))
-            };
-            assert_eq!(run(&check).result.unwrap(), VmTriBool::True);
+        if op == Plus {
+            check_matches(&interval, Plus, &base, &expected_scalar);
         }
     }
 
     // Chrono calendar boundary checks for Date32, Date64, and TimestampSecond/Millisecond/Microsecond.
     let overflow_cases = [
+        (d32(max_days as i32), mdn(0, 1, 0), Plus),
+        (d32(min_days as i32), mdn(0, 1, 0), Minus),
+        (ts_s(max_days * 86_400 + 86_399), day_time(0, 1_000), Plus),
+        (ts_s(min_days * 86_400), day_time(0, 1_000), Minus),
         (
-            ScalarValue::Date32(Some(max_days as i32)),
-            mdn(0, 1, 0),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::Date32(Some(min_days as i32)),
-            mdn(0, 1, 0),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::TimestampSecond(Some(max_days * 86_400 + 86_399), None),
-            day_time(0, 1_000),
-            Operator::Plus,
-        ),
-        (
-            ScalarValue::TimestampSecond(Some(min_days * 86_400), None),
-            day_time(0, 1_000),
-            Operator::Minus,
-        ),
-        (
-            ScalarValue::TimestampMillisecond(
-                Some(max_days * 86_400_000 + 86_399_999),
-                None,
-            ),
+            ts_ms(max_days * 86_400_000 + 86_399_999),
             day_time(0, 1),
-            Operator::Plus,
+            Plus,
         ),
         (
-            ScalarValue::TimestampMicrosecond(
-                Some(max_days * 86_400_000_000 + 86_399_999_999),
-                None,
-            ),
+            ts_us(max_days * 86_400_000_000 + 86_399_999_999),
             mdn(0, 0, 1_000),
-            Operator::Plus,
+            Plus,
         ),
-        (
-            ScalarValue::Date64(Some(max_days * 86_400_000)),
-            mdn(0, 1, 0),
-            Operator::Plus,
-        ),
+        (d64(max_days * 86_400_000), mdn(0, 1, 0), Plus),
     ];
     for (base, interval, op) in overflow_cases {
-        let lhs_arr = base.to_array_of_size(1).unwrap();
-        let rhs_arr = interval.to_array_of_size(1).unwrap();
-        let arrow_res = match op {
-            Operator::Plus => arrow_add(&lhs_arr, &rhs_arr),
-            Operator::Minus => arrow_sub(&lhs_arr, &rhs_arr),
-            _ => unreachable!(),
-        };
         assert!(
-            arrow_res.is_err(),
+            arrow_eval(&base, &interval, op).is_err(),
             "expected Arrow overflow for {base:?} {op} {interval:?}"
         );
         let expr = binary_expr(lit(base.clone()), op, lit(interval.clone())).is_null();
@@ -1262,38 +1106,17 @@ fn temporal_interval_arithmetic_matches_arrow_across_dates_and_naive_timestamps(
 
     // Calendar-dependent (months != 0), sub-unit remainder, mixed-sign, or timezone-aware
     // intervals must remain rejected by compile_direct_predicate.
-    for expr in [
-        binary_expr(
-            lit(ScalarValue::Date32(Some(10))),
-            Operator::Plus,
-            lit(mdn(1, 0, 0)),
-        )
-        .is_null(),
-        binary_expr(
-            lit(ScalarValue::Date32(Some(10))),
-            Operator::Plus,
-            lit(day_time(0, 500)),
-        )
-        .is_null(),
-        binary_expr(
-            lit(ScalarValue::TimestampSecond(Some(10), None)),
-            Operator::Plus,
-            lit(day_time(0, 500)),
-        )
-        .is_null(),
-        binary_expr(
-            lit(ScalarValue::TimestampSecond(Some(10), None)),
-            Operator::Plus,
-            lit(day_time(1, -1_000)),
-        )
-        .is_null(),
-        binary_expr(
-            lit(ScalarValue::TimestampSecond(Some(10), Some("UTC".into()))),
-            Operator::Plus,
-            lit(day_time(1, 0)),
-        )
-        .is_null(),
+    for (lhs, rhs) in [
+        (d32(10), mdn(1, 0, 0)),
+        (d32(10), day_time(0, 500)),
+        (ts_s(10), day_time(0, 500)),
+        (ts_s(10), day_time(1, -1_000)),
+        (
+            ScalarValue::TimestampSecond(Some(10), Some("UTC".into())),
+            day_time(1, 0),
+        ),
     ] {
+        let expr = binary_expr(lit(lhs), Plus, lit(rhs)).is_null();
         assert!(
             compile_direct_predicate(&expr, &VmCompileContext::default()).is_err(),
             "expected compile rejection for {expr}"
@@ -1384,26 +1207,9 @@ fn float32_nan_payloads_and_signed_zero_match_pinned_datafusion() {
     ];
     for a in values {
         for b in values {
-            let lhs = ScalarValue::Float32(a);
-            let rhs = ScalarValue::Float32(b);
+            let (lhs, rhs) = (ScalarValue::Float32(a), ScalarValue::Float32(b));
             for op in ops {
-                let expected = apply_cmp(
-                    op,
-                    &ColumnarValue::Scalar(lhs.clone()),
-                    &ColumnarValue::Scalar(rhs.clone()),
-                )
-                .unwrap();
-                let ColumnarValue::Scalar(expected) = expected else {
-                    panic!("scalar comparison");
-                };
-                let actual = run(&binary_expr(lit(lhs.clone()), op, lit(rhs.clone())))
-                    .result
-                    .unwrap();
-                assert_eq!(
-                    actual,
-                    Value::scalar(&expected).unwrap().boolean().unwrap(),
-                    "{lhs:?} {op} {rhs:?}"
-                );
+                assert_cmp_matches_datafusion(&lhs, &rhs, op);
             }
         }
     }

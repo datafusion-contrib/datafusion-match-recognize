@@ -2206,7 +2206,14 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
         (3, (Column::new("x", 1), -1, None)),
         (4, (Column::new("x", 1), 1, None)),
         (5, (Column::new("p", 0), 1, None)),
-        (6, (Column::new("s", 2), 1, None)),
+        (
+            6,
+            (
+                Column::new("s", 2),
+                1,
+                Some(Arc::new(ScalarValue::Utf8View(Some("D".into())))),
+            ),
+        ),
     ]);
 
     // Infallible primitive CASE / COALESCE compound expressions bind via expression_rule.
@@ -2238,8 +2245,18 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
         expression_rule(&fallible, &shifts, 3, &mut Vec::new(), &schema, true).is_some()
     );
 
-    // Text intermediate CASE / COALESCE stays out of OffsetExpression (bounded scratch).
-    let text_case = bin_p(
+    // Leaf-only text comparisons bind when a shifted input supplies a default,
+    // while text intermediate CASE / COALESCE nodes stay out of OffsetExpression.
+    let text_leaf = bin_p(
+        col_p("next_s", 6),
+        Operator::Eq,
+        lit_p(ScalarValue::Utf8View(Some("O".into()))),
+    );
+    assert!(matches!(
+        expression_rule(&text_leaf, &shifts, 3, &mut Vec::new(), &schema, false),
+        Some(StaticRule::Expr(_))
+    ));
+    let text_coalesce = bin_p(
         coalesce_p(
             col_p("next_s", 6),
             ScalarValue::Utf8View(Some("O".into())),
@@ -2248,10 +2265,34 @@ fn expression_rule_handles_primitive_case_and_coalesce_safely() -> Result<()> {
         Operator::Eq,
         lit_p(ScalarValue::Utf8View(Some("O".into()))),
     );
-    assert!(
-        expression_rule(&text_case, &shifts, 3, &mut Vec::new(), &schema, false)
-            .is_none()
+    let text_case = bin_p(
+        Arc::new(CaseExpr::try_new(
+            None,
+            vec![(
+                Arc::new(IsNotNullExpr::new(col_p("next_s", 6))),
+                col_p("next_s", 6),
+            )],
+            Some(lit_p(ScalarValue::Utf8View(Some("O".into())))),
+        )?),
+        Operator::Eq,
+        lit_p(ScalarValue::Utf8View(Some("O".into()))),
     );
+    for expr in [text_coalesce, text_case] {
+        for allow_fallible in [false, true] {
+            assert!(
+                expression_rule(
+                    &expr,
+                    &shifts,
+                    3,
+                    &mut Vec::new(),
+                    &schema,
+                    allow_fallible
+                )
+                .is_none(),
+                "text intermediate must stay out of OffsetExpression (allow_fallible={allow_fallible}): {expr}"
+            );
+        }
+    }
 
     // Programmatic uncoerced physical CASE, COALESCE, and binary trees must be rejected.
     let bad_case: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(

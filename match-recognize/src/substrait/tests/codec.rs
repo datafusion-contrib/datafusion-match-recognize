@@ -2333,7 +2333,10 @@ fn like_respects_source_depth_budget() -> Result<()> {
 async fn like_ilike_similar_to_escape_roundtrip() -> Result<()> {
     let ctx = context_with_input().await?;
     let batch = RecordBatch::try_from_iter(vec![
-        ("ts", Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])) as _),
+        (
+            "ts",
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7])) as _,
+        ),
         (
             "name",
             Arc::new(StringArray::from(vec![
@@ -2341,6 +2344,8 @@ async fn like_ilike_similar_to_escape_roundtrip() -> Result<()> {
                 Some("x_one"),
                 Some("X2"),
                 Some("y_end"),
+                Some("a_two"),
+                Some("xa"),
                 None,
             ])) as _,
         ),
@@ -2352,6 +2357,8 @@ async fn like_ilike_similar_to_escape_roundtrip() -> Result<()> {
                 Some("a%"),
                 Some("x%"),
                 Some("a%"),
+                Some("a%"),
+                Some("a%"),
             ])) as _,
         ),
     ])?;
@@ -2360,21 +2367,24 @@ async fn like_ilike_similar_to_escape_roundtrip() -> Result<()> {
     let structured_queries = [
         // ONE ROW PER MATCH covering LIKE, NOT LIKE, ILIKE, NOT ILIKE, ESCAPE '\'
         // in DEFINE, PREV(), LAST(), and dynamic pattern column in MEASURES.
+        // Each LIKE/ILIKE branch and measure is escape- or case-sensitive:
+        // "x_one" matches only via ESCAPE '\', "xa" is rejected by it, "X2" needs
+        // case-insensitive ILIKE, and "y_end" is excluded by case-insensitive NOT ILIKE.
         "SELECT m_like, m_nlike, m_ilike, m_nilike, m_dyn
          FROM t_like MATCH_RECOGNIZE (
              ORDER BY ts
              MEASURES
                  LAST(b.name) LIKE 'x%' AS m_like,
-                 LAST(b.name) NOT LIKE 'z%' AS m_nlike,
-                 LAST(b.name) ILIKE 'X%' AS m_ilike,
-                 LAST(b.name) NOT ILIKE 'Z%' AS m_nilike,
+                 LAST(b.name) NOT LIKE 'x%' AS m_nlike,
+                 LAST(b.name) ILIKE 'x%' AS m_ilike,
+                 LAST(b.name) NOT ILIKE 'x%' AS m_nilike,
                  a.name LIKE b.mask AS m_dyn
              ONE ROW PER MATCH
              PATTERN (a b+)
              DEFINE
                  a AS a.name LIKE 'a%' AND a.name NOT LIKE 'z%',
-                 b AS (b.name LIKE 'x\\_%' ESCAPE '\\' OR b.name ILIKE 'X%')
-                     AND b.name NOT ILIKE 'Z%'
+                 b AS (b.name LIKE 'x\\_%' ESCAPE '\\' OR b.name ILIKE 'x2' OR b.name LIKE 'y%')
+                     AND b.name NOT ILIKE 'Y%'
                      AND PREV(name) LIKE '%'
          )",
         // ALL ROWS PER MATCH covering SIMILAR TO and NOT SIMILAR TO in DEFINE plus
@@ -2393,6 +2403,15 @@ async fn like_ilike_similar_to_escape_roundtrip() -> Result<()> {
                  b AS b.name SIMILAR TO '(x|X|y)%'
          ) ORDER BY ts",
     ];
+    assert_eq!(
+        pretty_format_batches(&ctx.sql(structured_queries[0]).await?.collect().await?)?
+            .to_string(),
+        "+--------+---------+---------+----------+-------+\n\
+         | m_like | m_nlike | m_ilike | m_nilike | m_dyn |\n\
+         +--------+---------+---------+----------+-------+\n\
+         | false  | true    | true    | false    | true  |\n\
+         +--------+---------+---------+----------+-------+"
+    );
     for sql in structured_queries {
         assert_sql_roundtrip_matches(&ctx, sql).await?;
     }
