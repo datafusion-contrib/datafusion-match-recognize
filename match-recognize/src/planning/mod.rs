@@ -55,8 +55,6 @@ pub(crate) use routed_program::{
     AccumulatorInputMode, MatchCompilerOptions, RoutedAggregate, RoutedEvaluator,
     RoutedHistoryGuard, RoutedMatchProgram, RoutedPredicate, RoutedSymbol,
 };
-#[allow(deprecated)]
-pub use source::validate_pattern_qualifiers;
 pub use source::{
     BoundMatchAggregateCall, BoundMatchExpr, BoundMatchExprSort, BoundMatchNavigation,
     BoundMatchSpec, CanonicalBoundMatchSpec, MatchAggregateCall, MatchExpr,

@@ -930,7 +930,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-hash-grouped-order"
-version = "0.56.1"
+version = "0.56.2"
 dependencies = [
  "datafusion",
  "futures",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-match-recognize"
-version = "0.56.1"
+version = "0.56.2"
 dependencies = [
  "arrayvec",
  "async-trait",

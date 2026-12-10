@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-hash-grouped-order"
-version = "0.56.1"
+version = "0.56.2"
 dependencies = [
  "datafusion",
  "datafusion-proto",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "datafusion-match-recognize"
-version = "0.56.1"
+version = "0.56.2"
 dependencies = [
  "arrayvec",
  "async-trait",
@@ -3101,7 +3101,7 @@ dependencies = [
 
 [[package]]
 name = "match-recognize-devtools"
-version = "0.56.1"
+version = "0.56.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3128,7 +3128,7 @@ dependencies = [
 
 [[package]]
 name = "match-recognize-test-utils"
-version = "0.56.1"
+version = "0.56.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "match-recognize-testing-e2e"
-version = "0.56.1"
+version = "0.56.2"
 dependencies = [
  "async-trait",
  "clap",
