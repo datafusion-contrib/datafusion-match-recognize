@@ -80,6 +80,7 @@ fn run(expr: &Expr) -> VmIrEvalOutcome {
     let mut stats = VmIrEvalStats::default();
     let result = predicate.evaluate(
         |s| match s {
+            Source::Const(v) => Ok(v.into_value()),
             Source::Literal(v) => Value::scalar(v),
             _ => panic!("literal"),
         },
@@ -786,6 +787,7 @@ fn direct_small_and_large_stacks_agree_with_instrumented_evaluation() {
                 let expected = predicate
                     .evaluate(
                         |s| match s {
+                            Source::Const(v) => Ok(v.into_value()),
                             Source::Literal(v) => Value::scalar(v),
                             _ => unreachable!(),
                         },
@@ -1544,6 +1546,7 @@ fn direct_sql_like_matches_arrow_kernels_across_ascii_utf8_escapes_and_long_patt
         predicate
             .evaluate(
                 |s| match s {
+                    Source::Const(v) => Ok(v.into_value()),
                     Source::Literal(v) => Value::scalar(v),
                     _ => unreachable!(),
                 },

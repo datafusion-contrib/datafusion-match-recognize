@@ -15,97 +15,217 @@
 
 //! Ordered instructions charge each reached source, operator, guard and final result.
 use super::*;
-use arrayvec::ArrayVec;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Unary {
     Operator(VmUnaryOp, VmScalarType),
     Cast(VmScalarType),
     NullTest(bool),
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(super) enum Op {
-    Read(Source),
+    Read(u32),
     Unary(Unary),
     Binary(VmBinaryOp, VmScalarType),
-    Guard { decisive: bool, resume: usize },
-    GuardNotNull { resume: usize },
+    Guard { decisive: bool, resume: u32 },
+    GuardNotNull { resume: u32 },
     Pop,
 }
+
+const _: () = assert!(size_of::<Op>() <= 8);
+
+#[inline(always)]
+fn load_primitive(
+    source: &Source,
+    row: DirectRow<'_>,
+    registers: &[u64],
+    nav: NavigationReadView<'_>,
+) -> Option<PrimitiveValue> {
+    match source {
+        Source::Const(v) => Some(*v),
+        Source::MatchNumber => Some(PrimitiveValue::I64(
+            checked_match_number(row.match_number).ok()?,
+        )),
+        Source::MatchSequenceNumber => Some(PrimitiveValue::I64(row.sequence)),
+        Source::Column(col, ty) => match row.current?.read_word_checked(*col, false)? {
+            Some(w) => PrimitiveValue::word(w, *ty).ok(),
+            None => Some(PrimitiveValue::Null),
+        },
+        Source::Managed(_, cell, ty) => {
+            if cell.has_no_nonnull_rows(registers) {
+                return Some(PrimitiveValue::Null);
+            }
+            match cell.source() {
+                BoundStateSource::Register { slot } => {
+                    PrimitiveValue::word(registers[slot.index()], *ty).ok()
+                }
+                BoundStateSource::Avg {
+                    sum_slot,
+                    count_slot,
+                } => Some(
+                    register_average(
+                        registers[sum_slot.index()],
+                        registers[count_slot.index()],
+                    )
+                    .map_or(PrimitiveValue::Null, PrimitiveValue::F64),
+                ),
+                BoundStateSource::CandidateStart { column } => {
+                    match row
+                        .candidate_start?
+                        .read_word_checked(column.index(), false)?
+                    {
+                        Some(w) => PrimitiveValue::word(w, *ty).ok(),
+                        None => Some(PrimitiveValue::Null),
+                    }
+                }
+                _ => None,
+            }
+        }
+        Source::Navigation(read, resolved, ty, count) => {
+            if count.is_some_and(|slot| registers[slot.index()] == 0) {
+                return Some(PrimitiveValue::Null);
+            }
+            let datum = resolved.map_or_else(
+                || nav.primitive(read.lookup()),
+                |r| match nav.resolved::<1>(r) {
+                    NavigationDatum::Value([word]) => NavigationDatum::Value(word),
+                    NavigationDatum::Null => NavigationDatum::Null,
+                    NavigationDatum::Missing => NavigationDatum::Missing,
+                },
+            );
+            match datum {
+                NavigationDatum::Value(word) => PrimitiveValue::word(word, *ty).ok(),
+                NavigationDatum::Null => Some(PrimitiveValue::Null),
+                NavigationDatum::Missing => read
+                    .default_value
+                    .as_ref()
+                    .map_or(Some(PrimitiveValue::Null), PrimitiveValue::from_scalar),
+            }
+        }
+        Source::Literal(_) => None,
+    }
+}
+
+macro_rules! eval_ops {
+    ($self:expr, $val:ident, $stack:expr, $track:expr, $stats:expr, $load:expr, $invalid:expr) => {{
+        let mut stack = $stack;
+        let mut sp = 0usize;
+        let mut pc = 0usize;
+        let ops: &[Op] = &$self.ops;
+        let sources: &[Source] = &$self.sources;
+        while pc < ops.len() {
+            if $track {
+                $stats.visit_op();
+            }
+            let op = ops[pc];
+            pc += 1;
+            match op {
+                Op::Read(idx) => {
+                    stack[sp] = ($load)(&sources[idx as usize])?;
+                    sp += 1;
+                }
+                Op::Unary(op) => {
+                    sp -= 1;
+                    let v = stack[sp];
+                    stack[sp] = match op {
+                        Unary::NullTest(null) => {
+                            $val::Bool(matches!(v, $val::Null) == null)
+                        }
+                        Unary::Cast(target) => v.cast(target)?,
+                        Unary::Operator(VmUnaryOp::Not, _) => {
+                            $val::truth(v.boolean()?.not())
+                        }
+                        Unary::Operator(op, ty) => v.unary(op, ty)?,
+                    };
+                    sp += 1;
+                }
+                Op::Binary(op, ty) => {
+                    sp -= 2;
+                    stack[sp] = stack[sp].binary(op, ty, stack[sp + 1])?;
+                    sp += 1;
+                }
+                Op::Guard { decisive, resume } => {
+                    let target = if decisive {
+                        VmTriBool::True
+                    } else {
+                        VmTriBool::False
+                    };
+                    if stack[sp - 1].boolean()? == target {
+                        pc = resume as usize;
+                        #[cfg(test)]
+                        if $track {
+                            if decisive {
+                                $stats.or_short_circuits += 1;
+                            } else {
+                                $stats.and_short_circuits += 1;
+                            }
+                        }
+                    }
+                }
+                Op::GuardNotNull { resume } => {
+                    if !matches!(stack[sp - 1], $val::Null) {
+                        pc = resume as usize;
+                    }
+                }
+                Op::Pop => sp -= 1,
+            }
+        }
+        if $track {
+            $stats.visit_op();
+        }
+        if sp == 0 {
+            return Err($invalid);
+        }
+        stack[sp - 1].boolean()
+    }};
+}
+
 impl BoundPredicate {
     pub(super) fn evaluate<'a>(
         &'a self,
         load: impl FnMut(&'a Source) -> Result<Value<'a>, VmError>,
         stats: &mut VmIrEvalStats,
     ) -> Result<VmTriBool, VmError> {
-        self.evaluate_inner::<true, 64>(load, stats)
+        self.evaluate_value::<true, 64>(load, stats)
     }
 
-    fn evaluate_inner<'a, const TRACK_STATS: bool, const STACK: usize>(
+    #[inline]
+    fn evaluate_value<'a, const TRACK_STATS: bool, const STACK: usize>(
         &'a self,
         mut load: impl FnMut(&'a Source) -> Result<Value<'a>, VmError>,
         stats: &mut VmIrEvalStats,
     ) -> Result<VmTriBool, VmError> {
-        let mut stack = ArrayVec::<Value<'a>, STACK>::new();
-        let mut pc = 0;
-        while let Some(op) = self.ops.get(pc) {
-            if TRACK_STATS {
-                stats.visit_op();
-            }
-            pc += 1;
-            match op {
-                Op::Read(s) => stack.push(load(s)?),
-                Op::Unary(op) => {
-                    let v = stack.pop().expect("operand");
-                    stack.push(match op {
-                        Unary::NullTest(null) => {
-                            Value::Bool(matches!(v, Value::Null) == *null)
-                        }
-                        Unary::Cast(target) => v.cast(*target)?,
-                        Unary::Operator(VmUnaryOp::Not, _) => {
-                            Value::truth(v.boolean()?.not())
-                        }
-                        Unary::Operator(op, ty) => v.unary(*op, *ty)?,
-                    });
-                }
-                Op::Binary(op, ty) => {
-                    let right = stack.pop().expect("right");
-                    let left = stack.pop().expect("left");
-                    stack.push(left.binary(*op, *ty, right)?);
-                }
-                Op::Guard { decisive, resume } => {
-                    if stack.last().expect("guard").boolean()?
-                        == if *decisive {
-                            VmTriBool::True
-                        } else {
-                            VmTriBool::False
-                        }
-                    {
-                        pc = *resume;
-                        #[cfg(test)]
-                        if TRACK_STATS {
-                            if *decisive {
-                                stats.or_short_circuits += 1;
-                            } else {
-                                stats.and_short_circuits += 1;
-                            }
-                        }
-                    }
-                }
-                Op::GuardNotNull { resume } => {
-                    if !matches!(stack.last().expect("coalesce guard"), Value::Null) {
-                        pc = *resume;
-                    }
-                }
-                Op::Pop => {
-                    stack.pop().expect("pop");
-                }
-            }
-        }
-        if TRACK_STATS {
-            stats.visit_op();
-        }
-        stack.pop().ok_or(VmError::InvalidSource)?.boolean()
+        eval_ops!(
+            self,
+            Value,
+            [Value::Null; STACK],
+            TRACK_STATS,
+            stats,
+            load,
+            VmError::InvalidSource
+        )
     }
+
+    #[inline]
+    fn evaluate_primitive(
+        &self,
+        row: DirectRow<'_>,
+        registers: &[u64],
+        nav: NavigationReadView<'_>,
+    ) -> Result<VmTriBool, PrimitiveError> {
+        let mut stats = VmIrEvalStats::default();
+        eval_ops!(
+            self,
+            PrimitiveValue,
+            [PrimitiveValue::Null; 8],
+            false,
+            stats,
+            |s| load_primitive(s, row, registers, nav)
+                .ok_or(PrimitiveError::TypeMismatch),
+            PrimitiveError::TypeMismatch
+        )
+    }
+
     #[inline]
     pub(crate) fn evaluate_direct_row(
         &self,
@@ -115,6 +235,12 @@ impl BoundPredicate {
     ) -> Option<bool> {
         if !self.has_direct_readers() {
             return None;
+        }
+        if self.primitive_direct {
+            return self
+                .evaluate_primitive(row, registers, nav)
+                .ok()
+                .map(|v| v == VmTriBool::True);
         }
         let inputs = Inputs {
             row,
@@ -126,10 +252,10 @@ impl BoundPredicate {
             symbols: &[],
         };
         let mut stats = VmIrEvalStats::default();
-        let result = if self.ops.len() <= 8 {
-            self.evaluate_inner::<false, 8>(|s| inputs.load(s), &mut stats)
+        let result = if self.max_stack <= 8 {
+            self.evaluate_value::<false, 8>(|s| inputs.load(s), &mut stats)
         } else {
-            self.evaluate_inner::<false, 64>(|s| inputs.load(s), &mut stats)
+            self.evaluate_value::<false, 64>(|s| inputs.load(s), &mut stats)
         };
         result.ok().map(|v| v == VmTriBool::True)
     }
