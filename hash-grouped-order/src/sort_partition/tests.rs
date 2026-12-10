@@ -442,6 +442,72 @@ async fn dictionary_row_format_charges_expanded_values_after_conversion() -> Res
     Ok(())
 }
 
+fn check_equal_keys_break_ties_by_row_ref(
+    schema: &Schema,
+    columns: &[Vec<ArrayRef>],
+    check_strategy: impl Fn(&SortStrategy),
+) -> Result<()> {
+    for descending in [false, true] {
+        let options = SortOptions {
+            descending,
+            nulls_first: true,
+        };
+        let order: Vec<_> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(idx, field)| {
+                PhysicalSortExpr::new(Arc::new(Column::new(field.name(), idx)), options)
+            })
+            .collect();
+        let mut sorter = PartitionSorter::try_new(&order, schema)?;
+        check_strategy(&sorter.strategy);
+
+        // Same-batch equal keys with out-of-order RowRefs must sort.
+        let mut pair = [RowRef::new(0, 1), RowRef::new(0, 0)];
+        assert_eq!(
+            sorter.sort_partition(&mut pair, columns, true)?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
+
+        // Already ordered equal keys still fast-skip.
+        assert_eq!(
+            sorter.sort_partition(&mut pair, columns, true)?,
+            SortOutcome::SkippedAlreadyOrdered
+        );
+        assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
+
+        // Cross-batch equal values and equal nulls break ties by ascending RowRef.
+        let mut rows = [
+            RowRef::new(0, 3),
+            RowRef::new(0, 2),
+            RowRef::new(1, 0),
+            RowRef::new(0, 1),
+            RowRef::new(0, 0),
+        ];
+        assert_eq!(
+            sorter.sort_partition(&mut rows, columns, true)?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(
+            rows,
+            [
+                RowRef::new(0, 2),
+                RowRef::new(0, 3),
+                RowRef::new(0, 0),
+                RowRef::new(0, 1),
+                RowRef::new(1, 0),
+            ]
+        );
+        assert_eq!(
+            sorter.sort_partition(&mut rows, columns, true)?,
+            SortOutcome::SkippedAlreadyOrdered
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn equal_byte_keys_break_ties_by_row_ref() -> Result<()> {
     let utf8_batch0 = Arc::new(StringArray::from(vec![
@@ -475,62 +541,12 @@ fn equal_byte_keys_break_ties_by_row_ref() -> Result<()> {
 
     for (data_type, expected_kind, columns) in cases {
         let schema = Schema::new(vec![Field::new("k", data_type, true)]);
-        for descending in [false, true] {
-            let order = PhysicalSortExpr::new(
-                Arc::new(Column::new("k", 0)),
-                SortOptions {
-                    descending,
-                    nulls_first: true,
-                },
-            );
-            let mut sorter = PartitionSorter::try_new(&[order], &schema)?;
+        check_equal_keys_break_ties_by_row_ref(&schema, &columns, |strategy| {
             assert!(matches!(
-                sorter.strategy,
-                SortStrategy::SingleColumn { kind, .. } if kind == expected_kind
+                strategy,
+                SortStrategy::SingleColumn { kind, .. } if *kind == expected_kind
             ));
-
-            // Same-batch equal keys with out-of-order RowRefs must sort.
-            let mut pair = [RowRef::new(0, 1), RowRef::new(0, 0)];
-            assert_eq!(
-                sorter.sort_partition(&mut pair, &columns, true)?,
-                SortOutcome::Sorted
-            );
-            assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-
-            // Already ordered equal keys still fast-skip.
-            assert_eq!(
-                sorter.sort_partition(&mut pair, &columns, true)?,
-                SortOutcome::SkippedAlreadyOrdered
-            );
-            assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-
-            // Cross-batch equal values and equal nulls break ties by ascending RowRef.
-            let mut rows = [
-                RowRef::new(0, 3),
-                RowRef::new(0, 2),
-                RowRef::new(1, 0),
-                RowRef::new(0, 1),
-                RowRef::new(0, 0),
-            ];
-            assert_eq!(
-                sorter.sort_partition(&mut rows, &columns, true)?,
-                SortOutcome::Sorted
-            );
-            assert_eq!(
-                rows,
-                [
-                    RowRef::new(0, 2),
-                    RowRef::new(0, 3),
-                    RowRef::new(0, 0),
-                    RowRef::new(0, 1),
-                    RowRef::new(1, 0),
-                ]
-            );
-            assert_eq!(
-                sorter.sort_partition(&mut rows, &columns, true)?,
-                SortOutcome::SkippedAlreadyOrdered
-            );
-        }
+        })?;
     }
     Ok(())
 }
@@ -557,61 +573,9 @@ fn equal_row_format_keys_break_ties_by_row_ref() -> Result<()> {
     let col1_b1 = Arc::new(StringArray::from(vec![Some("tie")])) as ArrayRef;
     let columns = [vec![col0_b0, col1_b0], vec![col0_b1, col1_b1]];
 
-    for descending in [false, true] {
-        let options = SortOptions {
-            descending,
-            nulls_first: true,
-        };
-        let order = [
-            PhysicalSortExpr::new(Arc::new(Column::new("k0", 0)), options),
-            PhysicalSortExpr::new(Arc::new(Column::new("k1", 1)), options),
-        ];
-        let mut sorter = PartitionSorter::try_new(&order, &schema)?;
-        assert!(matches!(sorter.strategy, SortStrategy::RowFormat { .. }));
-
-        // Same-batch equal keys with out-of-order RowRefs must sort.
-        let mut pair = [RowRef::new(0, 1), RowRef::new(0, 0)];
-        assert_eq!(
-            sorter.sort_partition(&mut pair, &columns, true)?,
-            SortOutcome::Sorted
-        );
-        assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-
-        // Already ordered equal keys still fast-skip.
-        assert_eq!(
-            sorter.sort_partition(&mut pair, &columns, true)?,
-            SortOutcome::SkippedAlreadyOrdered
-        );
-        assert_eq!(pair, [RowRef::new(0, 0), RowRef::new(0, 1)]);
-
-        // Cross-batch equal non-nulls and equal nulls break ties by ascending RowRef.
-        let mut rows = [
-            RowRef::new(0, 3),
-            RowRef::new(0, 2),
-            RowRef::new(1, 0),
-            RowRef::new(0, 1),
-            RowRef::new(0, 0),
-        ];
-        assert_eq!(
-            sorter.sort_partition(&mut rows, &columns, true)?,
-            SortOutcome::Sorted
-        );
-        assert_eq!(
-            rows,
-            [
-                RowRef::new(0, 2),
-                RowRef::new(0, 3),
-                RowRef::new(0, 0),
-                RowRef::new(0, 1),
-                RowRef::new(1, 0),
-            ]
-        );
-        assert_eq!(
-            sorter.sort_partition(&mut rows, &columns, true)?,
-            SortOutcome::SkippedAlreadyOrdered
-        );
-    }
-    Ok(())
+    check_equal_keys_break_ties_by_row_ref(&schema, &columns, |strategy| {
+        assert!(matches!(strategy, SortStrategy::RowFormat { .. }));
+    })
 }
 
 #[test]
