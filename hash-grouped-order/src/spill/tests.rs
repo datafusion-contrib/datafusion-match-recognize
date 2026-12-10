@@ -1311,15 +1311,17 @@ fn test_hgo_stream(
     Ok((stream, metrics))
 }
 
-fn probe_first_batch(
+fn probe_first_batch_with(
     batch: &RecordBatch,
+    partition_by: Vec<Arc<dyn PhysicalExpr>>,
     order_by: &[datafusion::physical_expr_common::sort_expr::PhysicalSortExpr],
 ) -> Result<usize> {
+    let sort_options = vec![SortOptions::default(); partition_by.len()];
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
     let mut engine = crate::engine::InMemoryGroupedEngine::try_new(
         batch.schema(),
-        vec![Arc::new(Column::new("p", 0))],
-        vec![SortOptions::default()],
+        partition_by,
+        sort_options,
         order_by.to_vec(),
         crate::config::GroupEmitOrder::Unordered,
         crate::config::InputOrderHint::Unsorted,
@@ -1335,6 +1337,13 @@ fn probe_first_batch(
         crate::engine::IngestOutcome::Accepted
     ));
     Ok(pool.reserved())
+}
+
+fn probe_first_batch(
+    batch: &RecordBatch,
+    order_by: &[datafusion::physical_expr_common::sort_expr::PhysicalSortExpr],
+) -> Result<usize> {
+    probe_first_batch_with(batch, vec![Arc::new(Column::new("p", 0))], order_by)
 }
 
 #[tokio::test]
@@ -1516,7 +1525,7 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
     let limit = probe_first_batch(&b0, &order_single)? + 24 * 1024;
     for emit_order in [GroupEmitOrder::Unordered, GroupEmitOrder::PartitionKeyOrder] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
-        let (mut stream, _) = test_hgo_stream(
+        let (mut stream, metrics) = test_hgo_stream(
             vec![Ok(b0.clone()), Ok(b1.clone()), Ok(b2.clone())],
             order_single.clone(),
             emit_order,
@@ -1542,6 +1551,10 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
         }
         drop(stream);
         assert!(open.is_none() && total == 256 + 4096 + 20_480 && pool.reserved() == 0);
+        assert!(metrics.spill.spill_file_count.value() > 0);
+        if emit_order == GroupEmitOrder::PartitionKeyOrder {
+            assert_eq!(metrics.external_sort_fallbacks.value(), 1);
+        }
     }
 
     // (2) SQL error timing: `o + 1` rejects `b1_div0` into overflow before `100 / o`
@@ -1554,7 +1567,7 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
     let b1_div0 = make_batch(4096, 0, true)?;
     for emit_order in [GroupEmitOrder::Unordered, GroupEmitOrder::PartitionKeyOrder] {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(err_limit));
-        let (mut stream, _) = test_hgo_stream(
+        let (mut stream, metrics) = test_hgo_stream(
             vec![
                 Ok(b0.clone()),
                 Ok(b1_div0.clone()),
@@ -1571,11 +1584,18 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
             err.to_string().to_lowercase().contains("divide by zero"),
             "{err}"
         );
+        assert!(metrics.spill.spill_file_count.value() > 0);
+        assert_eq!(
+            metrics.external_sort_fallbacks.value(),
+            usize::from(emit_order == GroupEmitOrder::PartitionKeyOrder),
+        );
         assert_eq!(pool.reserved(), 0);
     }
 
     // (3) External-sort overflow also validates fallible PARTITION BY keys on both
     // `rejected_batch` and `remaining_stream` ahead of later upstream errors.
+    let part_err = vec![Arc::clone(&o_plus_1), Arc::clone(&div_by_o)];
+    let part_err_limit = probe_first_batch_with(&b0, part_err.clone(), &[])? + 24 * 1024;
     for items in [
         vec![
             Ok(b0.clone()),
@@ -1589,7 +1609,7 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
             Err(DataFusionError::Execution("sentinel upstream error".into())),
         ],
     ] {
-        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(err_limit));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(part_err_limit));
         let rt = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
             .with_memory_pool(Arc::clone(&pool))
             .build_arc()?;
@@ -1609,18 +1629,20 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
             },
             ..Default::default()
         };
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let metrics = HashGroupedOrderMetrics::new(&metrics_set, 0);
         let mut stream = crate::stream::HashGroupedOrderStream::new(
             Box::pin(RecordBatchStreamAdapter::new(
                 Arc::clone(&schema),
                 futures::stream::iter(items),
             )),
-            vec![Arc::clone(&o_plus_1), Arc::clone(&div_by_o)],
+            part_err.clone(),
             vec![SortOptions::default(); 2],
             vec![],
             config,
             None,
             None,
-            HashGroupedOrderMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
+            metrics.clone(),
             task,
             0,
         );
@@ -1630,6 +1652,8 @@ async fn overflow_order_by_validation_runs_post_spill_and_preserves_errors() -> 
             err.to_string().to_lowercase().contains("divide by zero"),
             "{err}"
         );
+        assert_eq!(metrics.external_sort_fallbacks.value(), 1);
+        assert!(metrics.spill.spill_file_count.value() > 0);
         assert_eq!(pool.reserved(), 0);
     }
     Ok(())

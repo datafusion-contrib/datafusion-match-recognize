@@ -1299,7 +1299,7 @@ fn check_primitive_gather<T: ArrowPrimitiveType>(dt: DataType) -> Result<()> {
                         if nullable && b % 2 == 0 && r % 7 == 0 {
                             None
                         } else {
-                            Some(T::Native::from_usize(b * 1030 + r).unwrap_or_default())
+                            Some(T::Native::usize_as(b * 1030 + r + 1))
                         }
                     });
                     let array = PrimitiveArray::<T>::from_iter(values)

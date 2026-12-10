@@ -2609,11 +2609,10 @@ async fn oversized_input_stops_filter_work_at_the_first_quantum() -> Result<()> 
     Ok(())
 }
 
-fn packing_mode_fixture(
-    nullable_partition_keys: bool,
-) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let mut fields = vec![
-        Field::new("p", DataType::Int32, nullable_partition_keys),
+fn packing_mode_fixture() -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("p", DataType::Int32, true),
+        Field::new("d32_nn", DataType::Date32, false),
         Field::new("d32_opt", DataType::Date32, true),
         Field::new("i64_nn", DataType::Int64, false),
         Field::new("i32_nn", DataType::Int32, false),
@@ -2627,59 +2626,36 @@ fn packing_mode_fixture(
         Field::new("i64_opt6", DataType::Int64, true),
         Field::new("i64_opt7", DataType::Int64, true),
         Field::new("i64_opt8", DataType::Int64, true),
-    ];
-    if !nullable_partition_keys {
-        fields.insert(1, Field::new("d32_nn", DataType::Date32, false));
-    }
-    let schema = Arc::new(Schema::new(fields));
+    ]));
 
-    let (num_batches, batch_size, partitions, date_period, i64_period) =
-        if nullable_partition_keys {
-            (3, 200, 5, 5, 6)
-        } else {
-            (6, 40, 3, 6, 5)
-        };
-    let mut batches = Vec::new();
+    let (num_batches, batch_size) = (3_i32, 200_i32);
+    let mut batches = Vec::with_capacity(num_batches as usize);
     for batch in 0..num_batches {
         let rows = batch * batch_size..(batch + 1) * batch_size;
-        let p = Int32Array::from_iter(rows.clone().map(|i| {
-            (!(nullable_partition_keys && i % 7 == 0)).then_some(i % partitions)
-        }));
-        let d32_opt = Date32Array::from_iter(rows.clone().map(|i| {
-            (i % date_period != 0).then_some(if nullable_partition_keys {
-                (i * 13) % 17 - 8
-            } else {
-                10_000 + (i * 7) % 13
-            })
-        }));
-        let i64_nn = Int64Array::from_iter_values(rows.clone().map(|i| {
-            i64::from(if nullable_partition_keys {
-                (i * 29) % 23 - 11
-            } else {
-                (i * 13) % 17 - 8
-            })
-        }));
-        let i32_nn = Int32Array::from_iter_values(rows.clone().map(|i| {
-            let multiplier = if nullable_partition_keys { 7 } else { 5 };
-            (i * multiplier) % 11 - 5
-        }));
-        let i64_opt = Int64Array::from_iter(rows.clone().map(|i| {
-            (i % i64_period != 0).then_some(if nullable_partition_keys {
-                match i % 9 {
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from_iter(
+                rows.clone().map(|i| (i % 7 != 0).then_some(i % 5)),
+            )),
+            Arc::new(Date32Array::from_iter_values(
+                rows.clone().map(|i| 10_000 + (i * 19) % 23),
+            )),
+            Arc::new(Date32Array::from_iter(
+                rows.clone()
+                    .map(|i| (i % 5 != 0).then_some((i * 13) % 17 - 8)),
+            )),
+            Arc::new(Int64Array::from_iter_values(
+                rows.clone().map(|i| i64::from((i * 29) % 23 - 11)),
+            )),
+            Arc::new(Int32Array::from_iter_values(
+                rows.clone().map(|i| (i * 7) % 11 - 5),
+            )),
+            Arc::new(Int64Array::from_iter(rows.clone().map(|i| {
+                (i % 6 != 0).then_some(match i % 9 {
                     0 => i64::MIN,
                     1 => i64::MAX,
                     _ => i64::from((i * 19) % 15 - 7),
-                }
-            } else {
-                i64::from((i * 17) % 19 - 9)
-            })
-        }));
-        let mut columns: Vec<ArrayRef> = vec![
-            Arc::new(p),
-            Arc::new(d32_opt),
-            Arc::new(i64_nn),
-            Arc::new(i32_nn),
-            Arc::new(i64_opt),
+                })
+            }))),
             Arc::new(Int32Array::from_iter(
                 rows.clone()
                     .map(|i| (i % 4 != 0).then_some((i * 11) % 9 - 4)),
@@ -2705,14 +2681,6 @@ fn packing_mode_fixture(
                 (i % (c + 5) != 0).then_some(i64::from((i * (2 * c + 1)) % (c + 7) - c))
             }))));
         }
-        if !nullable_partition_keys {
-            columns.insert(
-                1,
-                Arc::new(Date32Array::from_iter_values(
-                    rows.map(|i| 10_000 + (i * 19) % 23),
-                )),
-            );
-        }
         batches.push(RecordBatch::try_new(Arc::clone(&schema), columns)?);
     }
     Ok((schema, batches))
@@ -2720,14 +2688,65 @@ fn packing_mode_fixture(
 
 type SortKey = (&'static str, bool, bool);
 
-async fn assert_packing_modes_match_sort(
-    schema: &SchemaRef,
-    batches: &[RecordBatch],
-    cases: &[&[SortKey]],
-    cooperative: CooperativeBudget,
-) -> Result<()> {
+const PACKING_MODE_CASES: &[&[SortKey]] = &[
+    // SingleColumn non-null
+    &[("i64_nn", true, false)],
+    // SingleColumn nullable <64b
+    &[("d32_opt", false, true)],
+    // SingleColumn nullable 64b
+    &[("i64_opt", true, false)],
+    // PackedU64: nullable Int16 DESC NULLS FIRST, non-null Int32 ASC
+    &[("i16_opt", true, true), ("i32_nn", false, false)],
+    // PackedU128 non-null (C19 layout: Date32, Int64, Int32)
+    &[
+        ("d32_nn", false, false),
+        ("i64_nn", false, false),
+        ("i32_nn", false, false),
+    ],
+    // PackedU128 nullable: nullable Int64 ASC NULLS LAST, non-null Int32 DESC
+    &[("i64_opt", false, false), ("i32_nn", true, true)],
+    // PerWordU192 (C26 layout): nullable Date32 ASC NULLS LAST, Int64 ASC, Int32 ASC
+    &[
+        ("d32_opt", false, false),
+        ("i64_nn", false, false),
+        ("i32_nn", false, false),
+    ],
+    // PerWordU192 (DESC + NULLS FIRST mix)
+    &[
+        ("d32_opt", true, true),
+        ("i64_nn", true, false),
+        ("i32_nn", false, true),
+    ],
+    // PackedU192: all 3 columns nullable including 64-bit middle column
+    &[
+        ("d32_opt", false, false),
+        ("i64_opt", true, true),
+        ("i32_opt", false, true),
+    ],
+    // PackedU320: 4 nullable 64-bit columns (260 encoded bits)
+    &[
+        ("i64_opt", false, false),
+        ("i64_opt2", true, true),
+        ("i64_opt3", false, true),
+        ("i64_opt4", true, false),
+    ],
+    // FullNullable: 8 distinct nullable 64-bit columns (520 encoded bits).
+    &[
+        ("i64_opt", false, false),
+        ("i64_opt2", true, true),
+        ("i64_opt3", false, true),
+        ("i64_opt4", true, false),
+        ("i64_opt5", false, true),
+        ("i64_opt6", true, false),
+        ("i64_opt7", false, false),
+        ("i64_opt8", true, true),
+    ],
+];
+
+async fn assert_packing_modes_match_sort(cooperative: CooperativeBudget) -> Result<()> {
+    let (schema, batches) = packing_mode_fixture()?;
     let partition_key = col_expr("p", 0);
-    for case in cases {
+    for case in PACKING_MODE_CASES {
         let order_columns = case
             .iter()
             .map(|&(name, _, _)| schema.index_of(name))
@@ -2756,12 +2775,12 @@ async fn assert_packing_modes_match_sort(
             .chain(order_exprs.iter().cloned()),
         )
         .unwrap();
-        let expected = collect_sorted(schema, batches.to_vec(), reference_order).await?;
+        let expected = collect_sorted(&schema, batches.clone(), reference_order).await?;
 
         let exec = HashGroupedOrderExec::try_new(
             Arc::new(TestMemoryExec::new(
-                vec![batches.to_vec()],
-                Arc::clone(schema),
+                vec![batches.clone()],
+                Arc::clone(&schema),
             )),
             vec![Arc::clone(&partition_key)],
             order_exprs,
@@ -2772,7 +2791,7 @@ async fn assert_packing_modes_match_sort(
             },
         )?;
         let grouped = collect_grouped(&exec, 0, Arc::new(TaskContext::default())).await?;
-        let actual = concat_batches(schema, grouped.iter().map(|gb| &gb.batch))?;
+        let actual = concat_batches(&schema, grouped.iter().map(|gb| &gb.batch))?;
 
         let partition_rows = |batch: &RecordBatch| {
             let keys = batch
@@ -2820,57 +2839,7 @@ async fn assert_packing_modes_match_sort(
 #[tokio::test]
 async fn compact_nullable_multi_column_sort_matches_reference_across_packing_modes()
 -> Result<()> {
-    let cases: &[&[SortKey]] = &[
-        // PackedU64: nullable Int16 DESC NULLS FIRST, non-null Int32 ASC
-        &[("i16_opt", true, true), ("i32_nn", false, false)],
-        // PackedU128: nullable Int64 ASC NULLS LAST, non-null Int32 DESC
-        &[("i64_opt", false, false), ("i32_nn", true, true)],
-        // PerWordU192 (C26 layout): nullable Date32 ASC NULLS LAST, Int64 ASC, Int32 ASC
-        &[
-            ("d32_opt", false, false),
-            ("i64_nn", false, false),
-            ("i32_nn", false, false),
-        ],
-        // PerWordU192 (DESC + NULLS FIRST mix)
-        &[
-            ("d32_opt", true, true),
-            ("i64_nn", true, false),
-            ("i32_nn", false, true),
-        ],
-        // PackedU192: all 3 columns nullable including 64-bit middle column
-        &[
-            ("d32_opt", false, false),
-            ("i64_opt", true, true),
-            ("i32_opt", false, true),
-        ],
-        // PackedU320: 4 nullable 64-bit columns (260 encoded bits)
-        &[
-            ("i64_opt", false, false),
-            ("i64_opt2", true, true),
-            ("i64_opt3", false, true),
-            ("i64_opt4", true, false),
-        ],
-        // FullNullable: 8 distinct nullable 64-bit columns (520 encoded bits).
-        &[
-            ("i64_opt", false, false),
-            ("i64_opt2", true, true),
-            ("i64_opt3", false, true),
-            ("i64_opt4", true, false),
-            ("i64_opt5", false, true),
-            ("i64_opt6", true, false),
-            ("i64_opt7", false, false),
-            ("i64_opt8", true, true),
-        ],
-    ];
-
-    let (schema, batches) = packing_mode_fixture(true)?;
-    assert_packing_modes_match_sort(
-        &schema,
-        &batches,
-        cases,
-        CooperativeBudget::default(),
-    )
-    .await
+    assert_packing_modes_match_sort(CooperativeBudget::default()).await
 }
 
 #[test]
@@ -2969,63 +2938,14 @@ fn prepared_column_handles_are_accounted_in_sorter_scratch() -> Result<()> {
 
 #[tokio::test]
 async fn large_partition_fixed_pack_modes_match_sort_exec() -> Result<()> {
-    let cases: &[&[SortKey]] = &[
-        // SingleColumn non-null
-        &[("i64_nn", true, false)],
-        // SingleColumn nullable <64b
-        &[("d32_opt", false, true)],
-        // SingleColumn nullable 64b
-        &[("i64_opt", true, false)],
-        // PackedU64
-        &[("i16_opt", true, true), ("i32_nn", false, false)],
-        // PackedU128 non-null (C19 layout: Date32, Int64, Int32)
-        &[
-            ("d32_nn", false, false),
-            ("i64_nn", false, false),
-            ("i32_nn", false, false),
-        ],
-        // PackedU128 nullable
-        &[("i64_opt", false, false), ("i32_nn", true, true)],
-        // PerWordU192 (3-col nullable Date32, Int64, Int32)
-        &[
-            ("d32_opt", false, false),
-            ("i64_nn", true, false),
-            ("i32_nn", false, false),
-        ],
-        // PackedU192
-        &[
-            ("d32_opt", false, false),
-            ("i64_opt", true, true),
-            ("i32_opt", false, true),
-        ],
-        // PackedU320: 4 nullable 64-bit columns
-        &[
-            ("i64_opt", false, false),
-            ("i64_opt2", true, true),
-            ("i64_opt3", false, true),
-            ("i64_opt4", true, false),
-        ],
-        // FullNullable: 8 distinct nullable 64-bit columns (520 encoded bits).
-        &[
-            ("i64_opt", false, false),
-            ("i64_opt2", true, true),
-            ("i64_opt3", false, true),
-            ("i64_opt4", true, false),
-            ("i64_opt5", false, true),
-            ("i64_opt6", true, false),
-            ("i64_opt7", false, false),
-            ("i64_opt8", true, true),
-        ],
-    ];
-
-    // Each 80-row partition enters the large-partition sort path.
-    let cooperative = CooperativeBudget {
-        rows_per_quantum: 17,
+    // 3 batches * 200 rows -> 24 sliced chunks (<= 27) while every partition has
+    // 86..=103 rows (> 27), exercising the packed large-partition sort path.
+    assert_packing_modes_match_sort(CooperativeBudget {
+        rows_per_quantum: 27,
         poll_time_slice: None,
         yield_every_quantum: true,
-    };
-    let (schema, batches) = packing_mode_fixture(false)?;
-    assert_packing_modes_match_sort(&schema, &batches, cases, cooperative).await
+    })
+    .await
 }
 
 #[tokio::test]

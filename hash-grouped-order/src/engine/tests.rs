@@ -273,122 +273,40 @@ async fn prekeyed_csr_matches_sort_across_types_nulls_large_groups_and_tight_poo
         Ok(batches)
     };
 
-    let order_cases: Vec<(PreKeyWidth, Vec<PhysicalSortExpr>)> = vec![
+    let sort = |name, descending, nulls_first| {
+        PhysicalSortExpr::new(
+            Arc::new(Column::new(name, schema.index_of(name).unwrap())),
+            SortOptions {
+                descending,
+                nulls_first,
+            },
+        )
+    };
+    let asc = |name| sort(name, false, true);
+    let order_cases = [
         // Single nullable <64-bit -> KeyedU64
-        (
-            PreKeyWidth::U64,
-            vec![PhysicalSortExpr::new(
-                Arc::new(Column::new("d", 1)),
-                SortOptions {
-                    descending: true,
-                    nulls_first: true,
-                },
-            )],
-        ),
+        (PreKeyWidth::U64, vec![sort("d", true, true)]),
         // Single nullable 64-bit float with NaN/-0.0 -> KeyedU128
-        (
-            PreKeyWidth::U128,
-            vec![PhysicalSortExpr::new(
-                Arc::new(Column::new("f", 3)),
-                SortOptions {
-                    descending: false,
-                    nulls_first: false,
-                },
-            )],
-        ),
+        (PreKeyWidth::U128, vec![sort("f", false, false)]),
         // 2-col non-null 64-bit -> KeyedU64
         (
             PreKeyWidth::U64,
-            vec![
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("d_nn", 5)),
-                    SortOptions::default(),
-                ),
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("seq", 4)),
-                    SortOptions {
-                        descending: true,
-                        nulls_first: false,
-                    },
-                ),
-            ],
+            vec![asc("d_nn"), sort("seq", true, false)],
         ),
         // 3-col non-null 128-bit (D03/C45 shape) -> KeyedU128
         (
             PreKeyWidth::U128,
-            vec![
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("d_nn", 5)),
-                    SortOptions::default(),
-                ),
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("k_nn", 6)),
-                    SortOptions {
-                        descending: true,
-                        nulls_first: false,
-                    },
-                ),
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("seq", 4)),
-                    SortOptions::default(),
-                ),
-            ],
+            vec![asc("d_nn"), sort("k_nn", true, false), asc("seq")],
         ),
         // 2-col nullable <=128-bit (33 + 64 = 97 bits) -> KeyedU128 nullable
-        (
-            PreKeyWidth::U128,
-            vec![
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("d", 1)),
-                    SortOptions {
-                        descending: false,
-                        nulls_first: true,
-                    },
-                ),
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("k_nn", 6)),
-                    SortOptions {
-                        descending: true,
-                        nulls_first: false,
-                    },
-                ),
-            ],
-        ),
+        (PreKeyWidth::U128, vec![asc("d"), sort("k_nn", true, false)]),
         // 2-col non-null 128-bit with float -> KeyedU128
         (
             PreKeyWidth::U128,
-            vec![
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("k_nn", 6)),
-                    SortOptions::default(),
-                ),
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("f_nn", 7)),
-                    SortOptions {
-                        descending: true,
-                        nulls_first: true,
-                    },
-                ),
-            ],
+            vec![asc("k_nn"), sort("f_nn", true, true)],
         ),
         // 3-col nullable 130-bit -> KeyedU192
-        (
-            PreKeyWidth::U192,
-            vec![
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("d", 1)),
-                    SortOptions::default(),
-                ),
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("k", 2)),
-                    SortOptions::default(),
-                ),
-                PhysicalSortExpr::new(
-                    Arc::new(Column::new("seq", 4)),
-                    SortOptions::default(),
-                ),
-            ],
-        ),
+        (PreKeyWidth::U192, vec![asc("d"), asc("k"), asc("seq")]),
     ];
 
     for (expected_width, order_by) in order_cases {
