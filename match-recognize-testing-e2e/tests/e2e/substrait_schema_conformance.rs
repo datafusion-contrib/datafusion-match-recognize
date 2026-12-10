@@ -201,7 +201,9 @@ fn generated_reference() -> io::Result<String> {
     let descriptor = directory.path().join("substrait.pb");
     fs::write(&descriptor, substrait::proto::FILE_DESCRIPTOR_SET)?;
     let schema = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("proto/match_recognize.proto");
+        .parent()
+        .expect("workspace root")
+        .join("match-recognize/proto/match_recognize.proto");
     prost_build::Config::new()
         .out_dir(directory.path())
         .extern_path(".substrait", "::datafusion_substrait::substrait::proto")
@@ -210,7 +212,7 @@ fn generated_reference() -> io::Result<String> {
             std::slice::from_ref(&schema),
             &[schema.parent().expect("schema directory")],
         )?;
-    let package = crate::substrait::MATCH_RECOGNIZE_TYPE_URL
+    let package = datafusion_match_recognize::substrait::MATCH_RECOGNIZE_TYPE_URL
         .rsplit_once('.')
         .expect("message type")
         .0
@@ -224,7 +226,7 @@ fn generated_reference() -> io::Result<String> {
 fn wire_declarations_match_proto_and_detect_drift()
 -> Result<(), Box<dyn std::error::Error>> {
     let expected = wire_contract(&generated_reference()?)?;
-    let source = include_str!("payload.rs");
+    let source = include_str!("../../../match-recognize/src/substrait/payload.rs");
     assert_eq!(wire_contract(source)?, expected);
     for (from, to) in [
         ("tag = \"1\"", "tag = \"99\""),

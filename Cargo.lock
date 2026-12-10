@@ -1684,13 +1684,9 @@ dependencies = [
  "parking_lot 0.12.5",
  "pbjson-types",
  "prost",
- "prost-build",
  "serde",
  "serde_json",
  "smallvec",
- "substrait",
- "syn 2.0.119",
- "tempfile",
  "tokio",
 ]
 
@@ -3183,6 +3179,9 @@ dependencies = [
  "hyper-util",
  "indicatif",
  "match-recognize-test-utils",
+ "prost-build",
+ "substrait",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
  "tokio-stream",

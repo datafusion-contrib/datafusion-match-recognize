@@ -46,6 +46,7 @@ mod reluctant_quantifiers;
 mod route_confidence;
 mod selected_summary_filters;
 mod static_defines;
+mod substrait_schema_conformance;
 mod temporal_route_confidence;
 mod union_type_confidence;
 mod upstream_count_ordering;
