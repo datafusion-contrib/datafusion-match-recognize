@@ -35,8 +35,6 @@ pub use expr::{
     MatchPatternFieldRef, MatchPredicateKind, MatchUnaryOperator,
 };
 pub use spec::{BoundMatchSpec, CanonicalBoundMatchSpec};
-#[allow(deprecated)]
-pub use validate::validate_pattern_qualifiers;
 #[cfg(test)]
 pub(crate) use validate::validate_source_pattern_quantifiers;
 

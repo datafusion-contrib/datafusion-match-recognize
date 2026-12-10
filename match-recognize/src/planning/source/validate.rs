@@ -13,8 +13,6 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-use std::collections::BTreeSet;
-
 use crate::core::{Pattern, is_reserved_internal_column_name};
 use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
@@ -342,35 +340,6 @@ pub(crate) fn validate_source_pattern_quantifiers(pattern: &Pattern) -> Result<(
         }
         Pattern::Symbol(_) | Pattern::Exclude(_) | Pattern::Permute(_) => Ok(()),
     }
-}
-
-/// Reject pattern symbols that coincide with an input table qualifier, ignoring
-/// ASCII case. The first collision in `symbols` determines the diagnostic.
-///
-/// Retained for SemVer compatibility with `0.56.0`; `MATCH_RECOGNIZE` now
-/// resolves pattern variables and input table qualifiers per clause.
-#[deprecated(
-    since = "0.56.1",
-    note = "MATCH_RECOGNIZE now resolves pattern variables and input table qualifiers per clause; this helper is no longer called by the planner"
-)]
-pub fn validate_pattern_qualifiers<'a>(
-    input_schema: &DFSchema,
-    symbols: impl IntoIterator<Item = &'a str>,
-) -> Result<()> {
-    let input_qualifiers = input_schema
-        .iter()
-        .filter_map(|(qualifier, _)| qualifier)
-        .map(|qualifier| qualifier.table().to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    for symbol in symbols {
-        if input_qualifiers.contains(&symbol.to_ascii_lowercase()) {
-            return plan_err!(
-                "MATCH_RECOGNIZE pattern symbol '{}' is ambiguous with an input qualifier; rename the pattern symbol or table alias",
-                symbol
-            );
-        }
-    }
-    Ok(())
 }
 
 pub(super) fn validate_input_schema_identifiers(input_schema: &DFSchema) -> Result<()> {

@@ -25,7 +25,7 @@ resolver = "2"
 
 [workspace.package]
 description = "SQL MATCH_RECOGNIZE row-pattern matching for Apache DataFusion"
-version = "0.56.1"
+version = "0.56.2"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/datafusion-contrib/datafusion-match-recognize"
@@ -36,9 +36,9 @@ categories = ["database-implementations", "algorithms"]
 
 [workspace.dependencies]
 # Workspace members
-datafusion-hash-grouped-order = { path = "hash-grouped-order", version = "0.56.1", default-features = false }
-datafusion-match-recognize = { path = "match-recognize", version = "0.56.1", default-features = false }
-match-recognize-test-utils = { path = "match-recognize-test-utils", version = "0.56.1", default-features = false }
+datafusion-hash-grouped-order = { path = "hash-grouped-order", version = "0.56.2", default-features = false }
+datafusion-match-recognize = { path = "match-recognize", version = "0.56.2", default-features = false }
+match-recognize-test-utils = { path = "match-recognize-test-utils", version = "0.56.2", default-features = false }
 
 # DataFusion
 datafusion = { version = "56.0.0", default-features = false }
