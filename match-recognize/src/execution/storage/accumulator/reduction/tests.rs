@@ -691,6 +691,33 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
         acc.compact_demand(),
         ClassifierDemand::AllWithCaptures(a.packed_membership_bit().unwrap())
     );
+    // When a DirectRegister satisfies summary 0, only summary 1's edge demand remains.
+    let reg_plan = ExecutableOutputPlan::try_direct_counts(
+        f.schema.as_ref(),
+        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+        Arc::from([]),
+        vec![ExecutableDirectCountSummary::new_reduction(
+            MatchSummaryField::new(0, Arc::new(Field::new("sum_a", DataType::Int64, true))),
+            Some(a),
+            ExecutableReduction {
+                op: crate::execution::matching::SelectedReductionOp::Sum,
+                input_column: 0,
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+                managed_aggregate: Some(0),
+            },
+        )],
+        f.compiled.as_ref(),
+    )?;
+    let reg_acc = MatchAccumulator::try_new_unbounded(f.compiled.clone(), 8, reg_plan)?;
+    assert_eq!(
+        reg_acc.compact_demand_for_registers(|id, _| id == 0),
+        ClassifierDemand::Symbols(0)
+    );
+    assert_eq!(
+        reg_acc.compact_demand_for_registers(|_, _| false),
+        ClassifierDemand::AllWithCaptures(a.packed_membership_bit().unwrap())
+    );
     let base_selected = scan.selected_runs()?.unwrap();
     let mut cap_mem =
         crate::execution::common::memory::new_unbounded_state_memory().new_empty();

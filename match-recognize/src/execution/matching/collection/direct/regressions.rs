@@ -210,6 +210,7 @@ fn park_at_flush(candidates: &mut MatchAwareCandidates<'_, '_>) -> Result<usize>
             max_next_offset: 0,
             yield_mid_as_handoff: true,
             open_direct_exit_mask: 0,
+            open_direct_max_rows: None,
         },
         &mut match_number,
         candidates.out,

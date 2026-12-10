@@ -304,14 +304,16 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         let variant = self.variant();
         let lane_program = variant.enabled_lane_scan_program(self.matcher);
         // Keep closed heads and non-replay-free heads on `DirectLinear`. On open
-        // replay-free heads, also keep disjoint static `P{m,} T`-shape programs
-        // on `DirectLinear` so completed in-batch matches stay on the fast loop
-        // while unfinished tails hand off cleanly to `LaneRunner`.
+        // replay-free heads, keep bounded-length patterns (resolving starts at
+        // least `max_match_rows` before `batch_span_end` without double-scanning)
+        // and disjoint static `P{m,} T`-shape programs on `DirectLinear`, while
+        // unfinished tails hand off cleanly to `LaneRunner`.
         let supports_direct = lane_program.is_some_and(|program| {
             program.supports_direct_loop()
                 && !program.requires_partition_end()
                 && (self.setup.final_flush
                     || !self.replay_free_pruning_active()
+                    || variant.automaton().max_match_rows().is_some()
                     || (program.direct_open_head_exit_mask != 0
                         && self.matcher.program.is_purely_static_skippable()))
         });
@@ -1619,9 +1621,15 @@ mod tests {
             ("exit_free_tail", tail_a, tail_b, true),
         ];
         let mut transcript = Vec::new();
-        for (name, a, b, disjoint) in cases {
+        let run_case = |name: &str,
+                        a: Vec<bool>,
+                        b: Vec<bool>,
+                        pattern: Pattern,
+                        disjoint: bool,
+                        min_rows: usize|
+         -> Result<String> {
             let len = a.len();
-            let mut driver = ab_pattern_fixture(a, b, ab_pattern(), |input| {
+            let mut driver = ab_pattern_fixture(a, b, pattern, |input| {
                 if disjoint {
                     input.symbols.relationships = SymbolRelationships {
                         disjoint: vec![("A".into(), "B".into())],
@@ -1663,13 +1671,13 @@ mod tests {
                 .install_active_variant(ActiveVariant::base(base));
             let mut scan = candidates(&mut driver);
             scan.setup.final_flush = false;
-            scan.min_match_rows = 2;
+            scan.min_match_rows = min_rows;
             assert_eq!(scan.run()?.0, ComputeStep::Complete, "{name}");
 
             let scratch = driver.scratch.as_ref().unwrap();
             let direct = driver.metrics.route_scan_continuous.value();
             let starts = driver.metrics.candidate_starts.value();
-            let line = if disjoint {
+            Ok(if disjoint || name == "bounded_ab2" {
                 let work = scan_work(scratch);
                 assert!(work <= (len as u64) * 32, "{name}: quadratic work {work}");
                 let extra = match name {
@@ -1681,15 +1689,35 @@ mod tests {
                         " floor_adv={}",
                         driver.metrics.replay_floor_advances.value() > 0
                     ),
+                    "bounded_ab2" => format!(" matches={}", driver.accumulator.len()),
                     _ => String::new(),
                 };
                 let live = scratch.has_live_continuation();
                 format!("{name}: direct={direct} starts={starts} live={live}{extra}")
             } else {
                 format!("{name}: direct={direct} starts_gt_0={}", starts > 0)
-            };
-            transcript.push(line);
+            })
+        };
+        for (name, a, b, disjoint) in cases {
+            transcript.push(run_case(name, a, b, ab_pattern(), disjoint, 2)?);
         }
+        // Non-disjoint bounded `A B{2}` (`max_match_rows = 3`) has no exit mask,
+        // yet resolves all in-batch starts up to `batch_end - 2` directly.
+        let bounded = Pattern::Concat(vec![
+            Pattern::Symbol(Symbol::Named("A".into())),
+            Pattern::Repetition(
+                Box::new(Pattern::Symbol(Symbol::Named("B".into()))),
+                RepetitionQuantifier::Exactly(2),
+            ),
+        ]);
+        transcript.push(run_case(
+            "bounded_ab2",
+            (0..32).map(|i| i % 3 == 0).collect(),
+            vec![true; 32],
+            bounded,
+            false,
+            3,
+        )?);
         assert_eq!(
             transcript.join("\n"),
             "\
@@ -1699,7 +1727,8 @@ b1a: direct=0 starts=1 live=true floor_adv=true
 ambiguous: direct=0 starts_gt_0=true
 short_tail: direct=16 starts=1 live=true retained=65
 exit_free_head: direct=0 starts=170 live=false
-exit_free_tail: direct=1 starts=170 live=false"
+exit_free_tail: direct=1 starts=170 live=false
+bounded_ab2: direct=10 starts=1 live=true matches=10"
         );
         Ok(())
     }

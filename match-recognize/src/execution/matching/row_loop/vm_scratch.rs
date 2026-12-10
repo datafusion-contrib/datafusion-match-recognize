@@ -98,6 +98,22 @@ impl BoundStateCell {
             .is_some_and(|slot| reg_slice[slot.index()] == 0)
     }
 
+    /// Whether [`Self::winning_value`] always returns `Some` for any register frame.
+    pub(crate) fn always_has_winning_value(&self, output_type: &DataType) -> bool {
+        self.output_type == *output_type
+            && matches!(
+                (&self.source, output_type),
+                (
+                    BoundStateSource::Register { .. },
+                    DataType::Int32 | DataType::Int64 | DataType::Float64
+                ) | (BoundStateSource::Avg { .. }, DataType::Float64)
+                    | (
+                        BoundStateSource::RegisterD128 { .. },
+                        DataType::Decimal128(..)
+                    )
+            )
+    }
+
     /// Decode a physically matched aggregate from the elected lane. A missing
     /// value here requests selected-row reduction, while a SQL NULL is a
     /// successfully forwarded typed scalar.
