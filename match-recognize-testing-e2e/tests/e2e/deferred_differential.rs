@@ -212,10 +212,10 @@ async fn identity_wrappers_preserve_optimized_matcher_programs() -> TestResult<(
         "contract_deferred_classifier_history_static_extraction",
     ] {
         let case = contract_cases()
-            .iter()
+            .into_iter()
             .find(|case| case.name == name)
             .unwrap();
-        let direct = context.sql(case.query).await?.into_optimized_plan()?;
+        let direct = context.sql(&case.query).await?.into_optimized_plan()?;
         for sql in [
             format!("SELECT * FROM ({}) mr_outer_projection", case.query),
             format!(
@@ -379,7 +379,7 @@ async fn unreached_optional_tail_does_not_finalize_decimal256_avg() -> TestResul
 #[tokio::test(flavor = "multi_thread")]
 async fn selected_case_errors_on_typed_and_deferred_routes() -> TestResult<()> {
     let case = contract_cases()
-        .iter()
+        .into_iter()
         .find(|case| case.name == "contract_case_untaken_error")
         .expect("untaken CASE error control");
     let query = case.query.replace("SUM(B.qty) < 0", "SUM(B.qty) >= 0");
@@ -777,188 +777,42 @@ MATCH_RECOGNIZE (
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_lookahead_respects_offset_partition_and_causal_state() -> TestResult<()>
 {
-    const OFFSET_THREE: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'B', 10), (1, 2, 'A', 20),
-           (1, 3, 'X', 30), (1, 4, 'X', 40)
-)
-SELECT part, b_ord, a_ord
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(B.ord) AS b_ord, FIRST(A.ord) AS a_ord
-    ONE ROW PER MATCH
-    PATTERN (B A)
-    DEFINE
-        B AS kind = 'B',
-        A AS kind = 'A' AND NEXT(B.x, 3, -1) = 40
-)
-ORDER BY part, b_ord";
-    const PARTITION_BOUNDARY: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'B', 10), (1, 2, 'A', 20),
-           (2, 1, 'X', 99), (3, 1, 'X', 0)
-)
-SELECT part, b_ord, a_ord
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(B.ord) AS b_ord, FIRST(A.ord) AS a_ord
-    ONE ROW PER MATCH
-    PATTERN (B A)
-    DEFINE
-        B AS kind = 'B',
-        A AS kind = 'A' AND NEXT(B.x, 2, -1) = -1
-)
-ORDER BY part, b_ord";
-    const MIXED_CAUSAL_AND_NEXT: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'B', 10), (1, 2, 'A', 20)
-)
-SELECT part, b_ord, a_ord
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(B.ord) AS b_ord, FIRST(A.ord) AS a_ord
-    ONE ROW PER MATCH
-    AFTER MATCH SKIP TO NEXT ROW
-    PATTERN (B A)
-    DEFINE
-        B AS kind = 'B' AND COUNT(DISTINCT x) = 1,
-        A AS kind = 'A' AND NEXT(B.x, 1, -1) = 20
-)
-ORDER BY part, b_ord";
-    const ABSENT_ANCHOR: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'B', 5), (1, 2, 'X', 99)
-)
-SELECT part, b_ord
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(B.ord) AS b_ord
-    ONE ROW PER MATCH
-    PATTERN (A? B)
-    DEFINE
-        A AS kind = 'A',
-        B AS kind = 'B' AND NEXT(A.x, 1, 7) = 7
-)
-ORDER BY part, b_ord";
-    const NULL_TARGET: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'A', 10), (1, 2, 'B', NULL)
-)
-SELECT part, a_ord, b_ord
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(A.ord) AS a_ord, FIRST(B.ord) AS b_ord
-    ONE ROW PER MATCH
-    PATTERN (A B)
-    DEFINE
-        A AS kind = 'A',
-        B AS kind = 'B' AND NEXT(A.x, 1, 7) IS NULL
-)
-ORDER BY part, a_ord";
-    const REPEATED_VALUE_EXPR: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'A', 10), (1, 2, 'B', 20),
-           (1, 3, 'A', 30), (1, 4, 'B', 40)
-)
-SELECT part, start_ord, end_ord
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(A.ord) AS start_ord, LAST(B.ord) AS end_ord
-    ONE ROW PER MATCH
-    PATTERN ((A B)+)
-    DEFINE
-        A AS kind = 'A',
-        B AS kind = 'B' AND NEXT(A.x * 2, 1, 0) = x * 2
-)
-ORDER BY part, start_ord";
-    const DECIMAL_DOMAINS: &str = "
-WITH input(part, ord, kind, d128, d256) AS (
-    VALUES
-        (1, 1, 'B', CAST(5 AS DECIMAL(20, 2)), CAST(6 AS DECIMAL(50, 2))),
-        (1, 2, 'X', CAST(55 AS DECIMAL(20, 2)), CAST(66 AS DECIMAL(50, 2))),
-        (2, 1, 'A', CAST(1 AS DECIMAL(20, 2)), CAST(2 AS DECIMAL(50, 2))),
-        (2, 2, 'B', CAST(3 AS DECIMAL(20, 2)), CAST(4 AS DECIMAL(50, 2)))
-)
-SELECT part, b_ord
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(B.ord) AS b_ord
-    ONE ROW PER MATCH
-    PATTERN (A? B)
-    DEFINE
-        A AS kind = 'A',
-        B AS kind = 'B'
-             AND NEXT(A.d128, 1, CAST(7 AS DECIMAL(20, 2))) =
-                 CASE WHEN part = 1 THEN CAST(7 AS DECIMAL(20, 2))
-                      ELSE CAST(3 AS DECIMAL(20, 2)) END
-             AND NEXT(A.d256, 1, CAST(9 AS DECIMAL(50, 2))) =
-                 CASE WHEN part = 1 THEN CAST(9 AS DECIMAL(50, 2))
-                      ELSE CAST(4 AS DECIMAL(50, 2)) END
-)
-ORDER BY part, b_ord";
-    const METADATA_VALUE: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'A', 10), (1, 2, 'B', 11)
-)
-SELECT part, a_ord, b_ord
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(A.ord) AS a_ord, FIRST(B.ord) AS b_ord
-    ONE ROW PER MATCH
-    PATTERN (A B)
-    DEFINE
-        A AS kind = 'A',
-        B AS kind = 'B' AND NEXT(A.x + MATCH_NUMBER(), 1, 0) = 12
-)
-ORDER BY part, a_ord";
-    const VOLATILE_VALUE: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'A', 10.0), (1, 2, 'B', 11.0)
-)
-SELECT part
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(A.ord) AS a_ord
-    ONE ROW PER MATCH
-    PATTERN (A B)
-    DEFINE
-        A AS kind = 'A',
-        B AS kind = 'B' AND NEXT(A.x + random(), 1, 0.0) > 0.0
-)";
-    const ROW_DEFAULT: &str = "
-WITH input(part, ord, kind, x) AS (
-    VALUES (1, 1, 'A', 10), (1, 2, 'B', 11)
-)
-SELECT part
-FROM input
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES FIRST(A.ord) AS a_ord
-    ONE ROW PER MATCH
-    PATTERN (A B)
-    DEFINE
-        A AS kind = 'A',
-        B AS kind = 'B' AND NEXT(A.x, 1, x) > 0
-)";
+    const BA_OUT: (&str, &str) = (
+        "part, b_ord, a_ord",
+        "FIRST(B.ord) AS b_ord, FIRST(A.ord) AS a_ord",
+    );
+    const AB_OUT: (&str, &str) = (
+        "part, a_ord, b_ord",
+        "FIRST(A.ord) AS a_ord, FIRST(B.ord) AS b_ord",
+    );
+    const B_OUT: (&str, &str) = ("part, b_ord", "FIRST(B.ord) AS b_ord");
+    const PART_OUT: (&str, &str) = ("part", "FIRST(A.ord) AS a_ord");
+    fn lookahead_sql(
+        cols: &str,
+        values: &str,
+        (select, measures): (&str, &str),
+        pattern_clause: &str,
+        define: &str,
+    ) -> String {
+        let order_by = match select.split(", ").nth(1) {
+            Some(col) => format!(" ORDER BY part, {col}"),
+            None => String::new(),
+        };
+        format!(
+            "WITH input(part, ord, kind, {cols}) AS (VALUES {values}) \
+             SELECT {select} FROM input MATCH_RECOGNIZE (\
+             PARTITION BY part ORDER BY ord MEASURES {measures} \
+             ONE ROW PER MATCH {pattern_clause} DEFINE {define}){order_by}"
+        )
+    }
+
+    let x_sql = |v, out, p, d| lookahead_sql("x", v, out, p, d);
+    let mixed_causal_and_next = x_sql(
+        "(1, 1, 'B', 10), (1, 2, 'A', 20)",
+        BA_OUT,
+        "AFTER MATCH SKIP TO NEXT ROW PATTERN (B A)",
+        "B AS kind = 'B' AND COUNT(DISTINCT x) = 1, A AS kind = 'A' AND NEXT(B.x, 1, -1) = 20",
+    );
 
     let context = ConfidenceContextBuilder::new(
         1,
@@ -969,7 +823,7 @@ MATCH_RECOGNIZE (
     .await?;
     let deferred_mixed = run_query_lines(
         &context,
-        MIXED_CAUSAL_AND_NEXT,
+        &mixed_causal_and_next,
         "Deferred mixed causal and NEXT",
     )
     .await?;
@@ -979,7 +833,7 @@ MATCH_RECOGNIZE (
             .await?;
     let default_mixed = run_query_lines(
         &default_context,
-        MIXED_CAUSAL_AND_NEXT,
+        &mixed_causal_and_next,
         "managed mixed causal and NEXT",
     )
     .await?;
@@ -989,37 +843,81 @@ MATCH_RECOGNIZE (
     for (name, query, expected, physical_offsets) in [
         (
             "NEXT offset",
-            OFFSET_THREE,
+            x_sql(
+                "(1, 1, 'B', 10), (1, 2, 'A', 20), (1, 3, 'X', 30), (1, 4, 'X', 40)",
+                BA_OUT,
+                "PATTERN (B A)",
+                "B AS kind = 'B', A AS kind = 'A' AND NEXT(B.x, 3, -1) = 40",
+            ),
             &["1 1 2"][..],
             Some("physical_offsets=[__mr_expr_0=NEXT(x, 3, -1)]"),
         ),
         (
             "NEXT partition boundary",
-            PARTITION_BOUNDARY,
+            x_sql(
+                "(1, 1, 'B', 10), (1, 2, 'A', 20), (2, 1, 'X', 99), (3, 1, 'X', 0)",
+                BA_OUT,
+                "PATTERN (B A)",
+                "B AS kind = 'B', A AS kind = 'A' AND NEXT(B.x, 2, -1) = -1",
+            ),
             &["1 1 2"][..],
             Some("physical_offsets=[__mr_expr_0=NEXT(x, 2, -1)]"),
         ),
         (
             "NEXT absent anchor",
-            ABSENT_ANCHOR,
+            x_sql(
+                "(1, 1, 'B', 5), (1, 2, 'X', 99)",
+                B_OUT,
+                "PATTERN (A? B)",
+                "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x, 1, 7) = 7",
+            ),
             &["1 1"][..],
             Some("physical_offsets=[__mr_expr_0=NEXT(x, 1, 7)]"),
         ),
         (
             "NEXT preserves target NULL",
-            NULL_TARGET,
+            x_sql(
+                "(1, 1, 'A', 10), (1, 2, 'B', NULL)",
+                AB_OUT,
+                "PATTERN (A B)",
+                "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x, 1, 7) IS NULL",
+            ),
             &["1 1 2"][..],
             Some("physical_offsets=[__mr_expr_0=NEXT(x, 1, 7)]"),
         ),
         (
             "NEXT repeated value expression",
-            REPEATED_VALUE_EXPR,
+            x_sql(
+                "(1, 1, 'A', 10), (1, 2, 'B', 20), (1, 3, 'A', 30), (1, 4, 'B', 40)",
+                (
+                    "part, start_ord, end_ord",
+                    "FIRST(A.ord) AS start_ord, LAST(B.ord) AS end_ord",
+                ),
+                "PATTERN ((A B)+)",
+                "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x * 2, 1, 0) = x * 2",
+            ),
             &["1 1 4"][..],
             None,
         ),
         (
             "NEXT decimal domains",
-            DECIMAL_DOMAINS,
+            lookahead_sql(
+                "d128, d256",
+                "(1, 1, 'B', CAST(5 AS DECIMAL(20, 2)), CAST(6 AS DECIMAL(50, 2))), \
+                 (1, 2, 'X', CAST(55 AS DECIMAL(20, 2)), CAST(66 AS DECIMAL(50, 2))), \
+                 (2, 1, 'A', CAST(1 AS DECIMAL(20, 2)), CAST(2 AS DECIMAL(50, 2))), \
+                 (2, 2, 'B', CAST(3 AS DECIMAL(20, 2)), CAST(4 AS DECIMAL(50, 2)))",
+                B_OUT,
+                "PATTERN (A? B)",
+                "A AS kind = 'A', \
+                 B AS kind = 'B' \
+                      AND NEXT(A.d128, 1, CAST(7 AS DECIMAL(20, 2))) = \
+                          CASE WHEN part = 1 THEN CAST(7 AS DECIMAL(20, 2)) \
+                               ELSE CAST(3 AS DECIMAL(20, 2)) END \
+                      AND NEXT(A.d256, 1, CAST(9 AS DECIMAL(50, 2))) = \
+                          CASE WHEN part = 1 THEN CAST(9 AS DECIMAL(50, 2)) \
+                               ELSE CAST(4 AS DECIMAL(50, 2)) END",
+            ),
             &["1 1", "2 2"][..],
             Some(
                 "physical_offsets=[__mr_expr_0=NEXT(d128, 1, 7.00), __mr_expr_1=NEXT(d256, 1, 9.00)]",
@@ -1027,11 +925,11 @@ MATCH_RECOGNIZE (
         ),
     ] {
         let deferred =
-            run_query_lines(&context, query, &format!("{name} control")).await?;
-        let optimized = run_query_lines(&default_context, query, name).await?;
+            run_query_lines(&context, &query, &format!("{name} control")).await?;
+        let optimized = run_query_lines(&default_context, &query, name).await?;
         assert_eq!(deferred, expected, "{name} control output");
         assert_eq!(optimized, deferred, "{name} optimized output");
-        let explain = explain_text(&default_context, query, name).await?;
+        let explain = explain_text(&default_context, &query, name).await?;
         assert_plan_fragments(name, &explain, &[": Incremental", "__mr_prev_agg"]);
         if let Some(offsets) = physical_offsets {
             assert_plan_fragments(name, &explain, &[offsets]);
@@ -1045,24 +943,48 @@ MATCH_RECOGNIZE (
         );
     }
 
+    let metadata_value = x_sql(
+        "(1, 1, 'A', 10), (1, 2, 'B', 11)",
+        AB_OUT,
+        "PATTERN (A B)",
+        "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x + MATCH_NUMBER(), 1, 0) = 12",
+    );
     assert_eq!(
-        run_query_lines(&default_context, METADATA_VALUE, "metadata-valued NEXT").await?,
+        run_query_lines(&default_context, &metadata_value, "metadata-valued NEXT")
+            .await?,
         ["1 1 2"]
     );
     for (name, query) in [
-        ("metadata-valued NEXT", METADATA_VALUE),
-        ("volatile-valued NEXT", VOLATILE_VALUE),
+        ("metadata-valued NEXT", metadata_value),
+        (
+            "volatile-valued NEXT",
+            x_sql(
+                "(1, 1, 'A', 10.0), (1, 2, 'B', 11.0)",
+                PART_OUT,
+                "PATTERN (A B)",
+                "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x + random(), 1, 0.0) > 0.0",
+            ),
+        ),
     ] {
         assert_plan_fragments(
             name,
-            &explain_text(&default_context, query, name).await?,
+            &explain_text(&default_context, &query, name).await?,
             &["B: Deferred", "deferred_evaluator=[stateful]"],
         );
     }
 
-    let error = explain_text(&default_context, ROW_DEFAULT, "row-dependent NEXT default")
-        .await
-        .expect_err("row-dependent NEXT defaults must fail during planning");
+    let error = explain_text(
+        &default_context,
+        &x_sql(
+            "(1, 1, 'A', 10), (1, 2, 'B', 11)",
+            PART_OUT,
+            "PATTERN (A B)",
+            "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x, 1, x) > 0",
+        ),
+        "row-dependent NEXT default",
+    )
+    .await
+    .expect_err("row-dependent NEXT defaults must fail during planning");
     assert!(error.to_string().contains(
         "NEXT default must be a constant expression that simplifies to a literal"
     ));
@@ -1160,13 +1082,13 @@ async fn deferred_plan_contract_matrix() -> TestResult<()> {
     let cases = contract_cases();
     let plan_ctx = setup_context_variant(2, 4, MrConfigVariant::Default).await?;
 
-    for case in cases {
-        let explain = explain_text(&plan_ctx, case.query, case.name).await?;
+    for case in &cases {
+        let explain = explain_text(&plan_ctx, &case.query, case.name).await?;
         assert_plan_fragments(case.name, &explain, case.expected_plan_fragments);
     }
 
-    assert_static_extraction_diagnostic_plan(cases).await?;
-    assert_managed_aggregate_fallback_contract(cases).await?;
+    assert_static_extraction_diagnostic_plan(&cases).await?;
+    assert_managed_aggregate_fallback_contract(&cases).await?;
 
     for variant in execution_variants() {
         let ctx = setup_context_variant(
@@ -1176,12 +1098,12 @@ async fn deferred_plan_contract_matrix() -> TestResult<()> {
         )
         .await?;
 
-        for case in cases {
+        for case in &cases {
             let expected = sorted_rows(case.expected_rows);
             let label = format!("{} {}", case.name, variant.name);
-            let rows = run_query_lines_sorted(&ctx, case.query, &label).await?;
+            let rows = run_query_lines_sorted(&ctx, &case.query, &label).await?;
             if rows != expected {
-                let explain = explain_text(&ctx, case.query, &label).await?;
+                let explain = explain_text(&ctx, &case.query, &label).await?;
                 panic!(
                     "contract case {} changed under variant {}\nactual: {:?}\nexpected: {:?}\n{}",
                     case.name, variant.name, rows, expected, explain
@@ -1194,7 +1116,7 @@ async fn deferred_plan_contract_matrix() -> TestResult<()> {
 }
 
 async fn assert_static_extraction_diagnostic_plan(
-    cases: &[DifferentialCase],
+    cases: &[DifferentialCase<String>],
 ) -> TestResult<()> {
     let case = cases
         .iter()
@@ -1203,7 +1125,7 @@ async fn assert_static_extraction_diagnostic_plan(
         })
         .expect("static extraction contract case must exist");
     let ctx = setup_context_variant(2, 4, MrConfigVariant::NoStaticExtraction).await?;
-    let explain = explain_text(&ctx, case.query, "static extraction disabled").await?;
+    let explain = explain_text(&ctx, &case.query, "static extraction disabled").await?;
 
     assert_plan_fragments(
         "static extraction disabled",
@@ -1219,7 +1141,7 @@ async fn assert_static_extraction_diagnostic_plan(
 }
 
 async fn assert_managed_aggregate_fallback_contract(
-    cases: &[DifferentialCase],
+    cases: &[DifferentialCase<String>],
 ) -> TestResult<()> {
     let case = cases
         .iter()
@@ -1243,12 +1165,12 @@ async fn assert_managed_aggregate_fallback_contract(
             MrConfigVariant::NoManagedAggregates,
         )
         .await?;
-        let rows = run_query_lines_sorted(&ctx, case.query, &label).await?;
+        let rows = run_query_lines_sorted(&ctx, &case.query, &label).await?;
         assert_eq!(rows, expected, "{label} changed accepting-repeat output");
 
         if batch_size == 2 {
             for case in [case, nonterminal_case] {
-                let explain = explain_text(&ctx, case.query, case.name).await?;
+                let explain = explain_text(&ctx, &case.query, case.name).await?;
                 assert_plan_fragments(
                     case.name,
                     &explain,
@@ -1270,127 +1192,101 @@ async fn assert_managed_aggregate_fallback_contract(
     Ok(())
 }
 
-fn contract_cases() -> &'static [DifferentialCase] {
-    &[
+fn contract_cases() -> Vec<DifferentialCase<String>> {
+    fn contract_query(
+        cte: Option<(&str, &str)>,
+        extra_measures: &[(&str, &str)],
+        pattern: &str,
+        define: &str,
+    ) -> String {
+        let (with_clause, from) = match cte {
+            Some((cols, values)) => (
+                format!("WITH events({cols}) AS (VALUES {values}) "),
+                "events",
+            ),
+            None => (String::new(), "deferred_diff_events"),
+        };
+        let extra_select: String = extra_measures
+            .iter()
+            .map(|(alias, _)| format!(", {alias}"))
+            .collect();
+        let extra_measure_sql: String = extra_measures
+            .iter()
+            .map(|(alias, expr)| format!(", {expr} AS {alias}"))
+            .collect();
+        format!(
+            "{with_clause}SELECT part, match_no{extra_select} FROM {from} \
+             MATCH_RECOGNIZE (PARTITION BY part ORDER BY ord \
+             MEASURES MATCH_NUMBER() AS match_no{extra_measure_sql} \
+             ONE ROW PER MATCH PATTERN ({pattern}) DEFINE {define}) \
+             ORDER BY part, match_no"
+        )
+    }
+
+    fn std_b_contract(
+        name: &'static str,
+        b_cond: &str,
+        expected_plan_fragments: &'static [&'static str],
+    ) -> DifferentialCase<String> {
+        let define =
+            format!("A AS phase = 'A', B AS phase = 'B' AND {b_cond}, C AS phase = 'C'");
         DifferentialCase {
-            name: "contract_coalesce_managed_sum",
-            query: "
-SELECT part, match_no FROM deferred_diff_events
-MATCH_RECOGNIZE (
-    PARTITION BY part ORDER BY ord
-    MEASURES MATCH_NUMBER() AS match_no
-    ONE ROW PER MATCH PATTERN (A B+ C)
-    DEFINE A AS phase = 'A',
-           B AS phase = 'B' AND COALESCE(SUM(B.qty), 0) >= 1,
-           C AS phase = 'C'
-)
-ORDER BY part, match_no",
+            name,
+            query: contract_query(None, &[], "A B+ C", &define),
             expected_rows: &["1 1", "1 2", "2 1", "2 2"],
-            expected_plan_fragments: &[
-                "B: Incremental{vm:direct-expr}",
-                "@B:Registers[Compact]",
-            ],
-        },
-        DifferentialCase {
-            name: "contract_case_untaken_error",
-            query: "
-SELECT part, match_no FROM deferred_diff_events
-MATCH_RECOGNIZE (
-    PARTITION BY part ORDER BY ord
-    MEASURES MATCH_NUMBER() AS match_no
-    ONE ROW PER MATCH PATTERN (A B+ C)
-    DEFINE A AS phase = 'A',
-           B AS phase = 'B' AND (CASE WHEN SUM(B.qty) < 0 THEN SUM(B.qty) / (qty - qty) ELSE SUM(B.qty) END) >= 1,
-           C AS phase = 'C'
-)
-ORDER BY part, match_no",
-            expected_rows: &["1 1", "1 2", "2 1", "2 2"],
-            expected_plan_fragments: &[
+            expected_plan_fragments,
+        }
+    }
+
+    vec![
+        std_b_contract(
+            "contract_coalesce_managed_sum",
+            "COALESCE(SUM(B.qty), 0) >= 1",
+            &["B: Incremental{vm:direct-expr}", "@B:Registers[Compact]"],
+        ),
+        std_b_contract(
+            "contract_case_untaken_error",
+            "(CASE WHEN SUM(B.qty) < 0 THEN SUM(B.qty) / (qty - qty) ELSE SUM(B.qty) END) >= 1",
+            &[
                 "B: Incremental{vm:fallback:emission}",
                 "@B:Registers[Compact]",
             ],
-        },
-        DifferentialCase {
-            name: "contract_deferred_classifier_history_static_extraction",
-            query: "
-SELECT part, match_no
-FROM deferred_diff_events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no
-    ONE ROW PER MATCH
-    PATTERN (A B+ C)
-    DEFINE
-        A AS phase = 'A',
-        B AS phase = 'B' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
-        C AS phase = 'C'
-)
-ORDER BY part, match_no",
-            expected_rows: &["1 1", "1 2", "2 1", "2 2"],
-            expected_plan_fragments: &[
+        ),
+        std_b_contract(
+            "contract_deferred_classifier_history_static_extraction",
+            "COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1",
+            &[
                 "MatchRecognizePatternExec",
                 "B: Deferred",
                 "deferred_evaluator=[stateful]",
                 "+static_predicate:and(__mr_static_predicate_and_0=",
             ],
-        },
+        ),
         DifferentialCase {
             name: "contract_partition_next_with_local_classifier",
-            query: "
-WITH events(part, ord, phase) AS (
-    VALUES (1, 1, 'A'), (1, 2, 'B')
-)
-SELECT part, match_no, start_ord, end_ord
-FROM events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no,
-        FIRST(A.ord) AS start_ord,
-        LAST(B.ord) AS end_ord
-    ONE ROW PER MATCH
-    PATTERN (A B)
-    DEFINE
-        A AS NEXT(phase, 1, 'X') = 'B' AND CLASSIFIER() = 'A',
-        B AS phase = 'B'
-)
-ORDER BY part, match_no",
+            query: contract_query(
+                Some(("part, ord, phase", "(1, 1, 'A'), (1, 2, 'B')")),
+                &[("start_ord", "FIRST(A.ord)"), ("end_ord", "LAST(B.ord)")],
+                "A B",
+                "A AS NEXT(phase, 1, 'X') = 'B' AND CLASSIFIER() = 'A', B AS phase = 'B'",
+            ),
             expected_rows: &["1 1 1 2"],
             expected_plan_fragments: &["MatchRecognizePatternExec", "A: Static"],
         },
         DifferentialCase {
             name: "contract_deferred_lookahead_child_rebuilds_full_history",
-            query: "
-WITH events(part, ord, phase) AS (
-    VALUES
-        (1, 1, 'A'),
-        (1, 2, 'B'),
-        (1, 3, 'B'),
-        (1, 4, 'C')
-)
-SELECT part, match_no, start_ord, end_ord
-FROM events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no,
-        FIRST(A.ord) AS start_ord,
-        LAST(C.ord) AS end_ord
-    ONE ROW PER MATCH
-    PATTERN (A B+ C)
-    DEFINE
-        A AS phase = 'A',
-        B AS phase = 'B'
-             AND COALESCE(PREV(ord, 1), -1) < ord
-             AND NEXT(A.ord + MATCH_NUMBER(), 1, 0) = 3
-             AND CLASSIFIER() = 'B',
-        C AS phase = 'C'
-)
-ORDER BY part, match_no",
+            query: contract_query(
+                Some((
+                    "part, ord, phase",
+                    "(1, 1, 'A'), (1, 2, 'B'), (1, 3, 'B'), (1, 4, 'C')",
+                )),
+                &[("start_ord", "FIRST(A.ord)"), ("end_ord", "LAST(C.ord)")],
+                "A B+ C",
+                "A AS phase = 'A', \
+                 B AS phase = 'B' AND COALESCE(PREV(ord, 1), -1) < ord \
+                      AND NEXT(A.ord + MATCH_NUMBER(), 1, 0) = 3 AND CLASSIFIER() = 'B', \
+                 C AS phase = 'C'",
+            ),
             expected_rows: &["1 1 1 4"],
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",
@@ -1398,52 +1294,23 @@ ORDER BY part, match_no",
                 "deferred_evaluator=[stateful]",
             ],
         },
-        DifferentialCase {
-            name: "contract_incremental_managed_placeholder_projection",
-            query: "
-SELECT part, match_no
-FROM deferred_diff_events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no
-    ONE ROW PER MATCH
-    PATTERN (A B+ C)
-    DEFINE
-        A AS phase = 'A',
-        B AS phase = 'B'
-             AND SUM(B.qty) >= 1
-             AND CLASSIFIER() IS NOT NULL,
-        C AS phase = 'C'
-)
-ORDER BY part, match_no",
-            expected_rows: &["1 1", "1 2", "2 1", "2 2"],
-            expected_plan_fragments: &[
+        std_b_contract(
+            "contract_incremental_managed_placeholder_projection",
+            "SUM(B.qty) >= 1 AND CLASSIFIER() IS NOT NULL",
+            &[
                 "MatchRecognizePatternExec",
                 "B: Incremental",
                 "__mr_managed_agg_0",
             ],
-        },
+        ),
         DifferentialCase {
             name: "contract_accepting_deferred_repeat_rollback",
-            query: "
-SELECT part, match_no, start_ord, end_ord
-FROM deferred_diff_events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no,
-        FIRST(A.ord) AS start_ord,
-        LAST(B.ord) AS end_ord
-    ONE ROW PER MATCH
-    PATTERN (A B+)
-    DEFINE
-        A AS phase = 'A',
-        B AS MIN(B.qty) > FIRST(A.qty)
-)
-ORDER BY part, match_no",
+            query: contract_query(
+                None,
+                &[("start_ord", "FIRST(A.ord)"), ("end_ord", "LAST(B.ord)")],
+                "A B+",
+                "A AS phase = 'A', B AS MIN(B.qty) > FIRST(A.qty)",
+            ),
             expected_rows: &["1 1 1 3", "1 2 5 7", "2 1 1 2", "2 2 4 6"],
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",
@@ -1453,22 +1320,14 @@ ORDER BY part, match_no",
         },
         DifferentialCase {
             name: "contract_dedup_cancelled_candidate_is_not_restored",
-            query: "
-SELECT part, match_no
-FROM deferred_diff_events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no
-    ONE ROW PER MATCH
-    PATTERN ((A | C) B)
-    DEFINE
-        A AS COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
-        B AS COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) = 0,
-        C AS COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1
-)
-ORDER BY part, match_no",
+            query: contract_query(
+                None,
+                &[],
+                "(A | C) B",
+                "A AS COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1, \
+                 B AS COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) = 0, \
+                 C AS COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1",
+            ),
             expected_rows: &[],
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",
@@ -1480,30 +1339,19 @@ ORDER BY part, match_no",
         },
         DifferentialCase {
             name: "contract_dedup_loser_with_true_deferred_ancestor_is_restored",
-            query: "
-WITH events(part, ord) AS (
-    VALUES (1, 1), (1, 2), (1, 3)
-)
-SELECT part, match_no, a_line, b_line, g_line
-FROM events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no,
-        FIRST(A.ord) AS a_line,
-        LAST(B.ord) AS b_line,
-        LAST(G.ord) AS g_line
-    ONE ROW PER MATCH
-    PATTERN (((C D) | (A B)) G)
-    DEFINE
-        C AS part = 1 AND ord = 1,
-        D AS ord = 2 AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) = 0,
-        A AS part = 1 AND ord = 1 AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
-        B AS ord = 2,
-        G AS ord = 3
-)
-ORDER BY part, match_no",
+            query: contract_query(
+                Some(("part, ord", "(1, 1), (1, 2), (1, 3)")),
+                &[
+                    ("a_line", "FIRST(A.ord)"),
+                    ("b_line", "LAST(B.ord)"),
+                    ("g_line", "LAST(G.ord)"),
+                ],
+                "((C D) | (A B)) G",
+                "C AS part = 1 AND ord = 1, \
+                 D AS ord = 2 AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) = 0, \
+                 A AS part = 1 AND ord = 1 AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1, \
+                 B AS ord = 2, G AS ord = 3",
+            ),
             expected_rows: &["1 1 1 2 3"],
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",
@@ -1514,27 +1362,15 @@ ORDER BY part, match_no",
         },
         DifferentialCase {
             name: "contract_dedup_loser_with_true_deferred_terminal_is_restored",
-            query: "
-WITH events(part, ord, a_flag, c_flag) AS (
-    VALUES (1, 1, true, true), (1, 2, false, false)
-)
-SELECT part, match_no, c_line, b_line
-FROM events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no,
-        FIRST(C.ord) AS c_line,
-        LAST(B.ord) AS b_line
-    ONE ROW PER MATCH
-    PATTERN ((A | C) B)
-    DEFINE
-        A AS a_flag,
-        C AS c_flag,
-        B AS ord = 2 AND FIRST(C.ord) = 1
-)
-ORDER BY part, match_no",
+            query: contract_query(
+                Some((
+                    "part, ord, a_flag, c_flag",
+                    "(1, 1, true, true), (1, 2, false, false)",
+                )),
+                &[("c_line", "FIRST(C.ord)"), ("b_line", "LAST(B.ord)")],
+                "(A | C) B",
+                "A AS a_flag, C AS c_flag, B AS ord = 2 AND FIRST(C.ord) = 1",
+            ),
             expected_rows: &["1 1 1 2"],
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",
@@ -1544,31 +1380,15 @@ ORDER BY part, match_no",
         },
         DifferentialCase {
             name: "contract_dedup_loser_with_true_deferred_nonterminal_is_restored",
-            query: "
-WITH events(part, ord, a_flag, c_flag) AS (
-    VALUES
-        (1, 1, true, true),
-        (1, 2, false, false),
-        (1, 3, false, false)
-)
-SELECT part, match_no, c_line, d_line
-FROM events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no,
-        FIRST(C.ord) AS c_line,
-        LAST(D.ord) AS d_line
-    ONE ROW PER MATCH
-    PATTERN ((A | C) B D)
-    DEFINE
-        A AS a_flag,
-        C AS c_flag,
-        B AS ord = 2 AND FIRST(C.ord) = 1,
-        D AS ord = 3
-)
-ORDER BY part, match_no",
+            query: contract_query(
+                Some((
+                    "part, ord, a_flag, c_flag",
+                    "(1, 1, true, true), (1, 2, false, false), (1, 3, false, false)",
+                )),
+                &[("c_line", "FIRST(C.ord)"), ("d_line", "LAST(D.ord)")],
+                "(A | C) B D",
+                "A AS a_flag, C AS c_flag, B AS ord = 2 AND FIRST(C.ord) = 1, D AS ord = 3",
+            ),
             expected_rows: &["1 1 1 3"],
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",
@@ -1578,26 +1398,15 @@ ORDER BY part, match_no",
         },
         DifferentialCase {
             name: "contract_incremental_filtered_first_b_reject",
-            query: "
-SELECT part, match_no, start_ord, end_ord
-FROM deferred_diff_events
-MATCH_RECOGNIZE (
-    PARTITION BY part
-    ORDER BY ord
-    MEASURES
-        MATCH_NUMBER() AS match_no,
-        FIRST(A.ord) AS start_ord,
-        FIRST(C.ord) AS end_ord
-    ONE ROW PER MATCH
-    PATTERN (A B+ C)
-    DEFINE
-        A AS phase = 'A',
-        B AS phase = 'B'
-             AND SUM(B.qty) FILTER (WHERE B.flag AND B.qty > 2) >= 1
-             AND CLASSIFIER() IS NOT NULL,
-        C AS phase = 'C'
-)
-ORDER BY part, match_no",
+            query: contract_query(
+                None,
+                &[("start_ord", "FIRST(A.ord)"), ("end_ord", "FIRST(C.ord)")],
+                "A B+ C",
+                "A AS phase = 'A', \
+                 B AS phase = 'B' AND SUM(B.qty) FILTER (WHERE B.flag AND B.qty > 2) >= 1 \
+                      AND CLASSIFIER() IS NOT NULL, \
+                 C AS phase = 'C'",
+            ),
             expected_rows: &["1 1 5 8", "2 1 1 3", "2 2 4 7"],
             expected_plan_fragments: &[
                 "MatchRecognizePatternExec",

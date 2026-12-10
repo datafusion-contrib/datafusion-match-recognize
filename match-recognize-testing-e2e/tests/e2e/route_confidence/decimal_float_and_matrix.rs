@@ -430,26 +430,6 @@ MATCH_RECOGNIZE (
             AND MAX(B.value) > PREV(B.value)
 )
 "#;
-    let extrema_batches = ctx.sql(extrema_query).await?.collect().await?;
-    let extrema_bits = single_float32_bits(&extrema_batches, 2);
-    assert_eq!(
-        extrema_bits, 0x7fc0_0002,
-        "register-backed Float32 MAX should preserve the selected NaN payload"
-    );
-    let extrema_explain =
-        explain_text(&ctx, extrema_query, "exact Float32 extrema plan").await?;
-    assert_plan_fragments(
-        "exact Float32 extrema plan",
-        &extrema_explain,
-        &[
-            "@B:Registers",
-            "MinF32",
-            "MaxF32",
-            "StoreLast",
-            "physical_offsets=[__mr_expr_0=PREV(value, 1)]",
-        ],
-    );
-
     let navigation_query = r#"
 SELECT part, match_no, first_value, last_value
 FROM vm_exact_float32_navigation
@@ -471,79 +451,63 @@ MATCH_RECOGNIZE (
             AND CAST(1.0 AS REAL) / LAST(B.value) < CAST(0.0 AS REAL)
 )
 "#;
-    let navigation_explain =
-        explain_text(&ctx, navigation_query, "exact Float32 navigation plan").await?;
-    assert_plan_fragments(
-        "exact Float32 navigation plan",
-        &navigation_explain,
-        &[
-            "@B:Registers",
-            "StoreFirst",
-            "StoreLast",
-            "physical_offsets=[__mr_expr_0=PREV(value, 1)]",
-        ],
-    );
-    let navigation_batches = ctx.sql(navigation_query).await?.collect().await?;
-    let first_bits = single_float32_bits(&navigation_batches, 2);
-    let last_bits = single_float32_bits(&navigation_batches, 3);
-    assert_eq!(first_bits, 0x0000_0000);
-    assert_eq!(last_bits, 0x8000_0000);
 
+    const EXTREMA_NAN_BITS: u32 = 0x7fc0_0002;
+    const DEFERRED_FRAGMENTS: &[&str] = &[
+        "MatchRecognizePatternExec",
+        "C: Deferred",
+        "deferred_evaluator=[stateful]",
+    ];
     let deferred_ctx =
         setup_exact_domain_context(RouteConfig::NoManagedAggregates).await?;
-    let deferred_extrema_batches =
-        deferred_ctx.sql(extrema_query).await?.collect().await?;
-    assert_eq!(
-        single_float32_bits(&deferred_extrema_batches, 2),
-        extrema_bits,
-        "Deferred Float32 extrema changed the selected NaN payload"
-    );
-    let deferred_extrema_explain = explain_text(
-        &deferred_ctx,
-        extrema_query,
-        "exact Float32 extrema Deferred reference",
-    )
-    .await?;
-    assert_plan_fragments(
-        "exact Float32 extrema Deferred reference",
-        &deferred_extrema_explain,
-        &[
-            "MatchRecognizePatternExec",
-            "C: Deferred",
-            "deferred_evaluator=[stateful]",
-        ],
-    );
-
-    let deferred_navigation_batches =
-        deferred_ctx.sql(navigation_query).await?.collect().await?;
-    assert_eq!(
-        single_float32_bits(&deferred_navigation_batches, 2),
-        first_bits,
-        "Deferred FIRST changed the Float32 signed-zero payload"
-    );
-    assert_eq!(
-        single_float32_bits(&deferred_navigation_batches, 3),
-        last_bits,
-        "Deferred LAST changed the Float32 signed-zero payload"
-    );
-    let deferred_navigation_explain = explain_text(
-        &deferred_ctx,
-        navigation_query,
-        "exact Float32 navigation Deferred reference",
-    )
-    .await?;
-    assert_plan_fragments(
-        "exact Float32 navigation Deferred reference",
-        &deferred_navigation_explain,
-        &[
-            "MatchRecognizePatternExec",
-            "C: Deferred",
-            "deferred_evaluator=[stateful]",
-        ],
-    );
+    for (name, query, expected_bits, register_fragments) in [
+        (
+            "extrema",
+            extrema_query,
+            &[(2, EXTREMA_NAN_BITS, "Float32 MAX NaN payload")][..],
+            &[
+                "@B:Registers",
+                "MinF32",
+                "MaxF32",
+                "StoreLast",
+                "physical_offsets=[__mr_expr_0=PREV(value, 1)]",
+            ][..],
+        ),
+        (
+            "navigation",
+            navigation_query,
+            &[
+                (2, 0x0000_0000, "FIRST Float32 signed-zero payload"),
+                (3, 0x8000_0000, "LAST Float32 signed-zero payload"),
+            ][..],
+            &[
+                "@B:Registers",
+                "StoreFirst",
+                "StoreLast",
+                "physical_offsets=[__mr_expr_0=PREV(value, 1)]",
+            ][..],
+        ),
+    ] {
+        for (context, suffix, fragments) in [
+            (&ctx, "plan", register_fragments),
+            (&deferred_ctx, "Deferred reference", DEFERRED_FRAGMENTS),
+        ] {
+            let label = format!("exact Float32 {name} {suffix}");
+            let batches = context.sql(query).await?.collect().await?;
+            for &(column, expected, detail) in expected_bits {
+                assert_eq!(
+                    single_float32_bits(&batches, column),
+                    expected,
+                    "{label}: {detail}"
+                );
+            }
+            let explain = explain_text(context, query, &label).await?;
+            assert_plan_fragments(&label, &explain, fragments);
+        }
+    }
     // Ord 2 is +0.0 and ord 3 is -0.0. Dropping -0.0 makes MIN's
     // reciprocal positive, so the sole C row rejects the candidate.
-    for (excluded_ord, expected_bits) in [(2, Some(extrema_bits)), (3, None)] {
+    for (excluded_ord, expected_bits) in [(2, Some(EXTREMA_NAN_BITS)), (3, None)] {
         let filter = format!("FILTER (WHERE B.ord != {excluded_ord})");
         let filtered = extrema_query
             .replace("MIN(B.value)", &format!("MIN(B.value) {filter}"))
