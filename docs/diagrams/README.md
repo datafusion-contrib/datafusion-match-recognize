@@ -21,6 +21,7 @@ and text clipping in both light and dark themes.
 
 | Figure | Used in | What it explains |
 | --- | --- | --- |
+| [Core benchmark summary](benchmarks-core-sf1.svg) | [README](../../README.md#performance) | Relative SF=1 Core p50 runtime (Overall and all 12 workload groups, log scale) for DataFusion, DuckDB, and Trino. |
 | [Row-pattern overview](row-pattern-overview.svg) | [README](../../README.md) | `DOWN+ UP+` selects rows 2–5 while keeping row 1 as context. |
 | [Complete quickstart](quickstart-matches.svg) | [Getting started](../getting_started.md) | Nine prices produce three matches with start, bottom, and end timestamps. |
 | [Overlapping matches](skip-overlap.svg) | [SQL overview](../sql/README.md) | `AFTER MATCH SKIP` decides whether matches overlap. |

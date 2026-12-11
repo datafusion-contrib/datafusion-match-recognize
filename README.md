@@ -21,10 +21,10 @@ Find ordered sequences such as falling then rising prices, events in a session,
 or a failure followed by a recovery. Return one summary per match or the
 individual rows in each match.
 
+[Performance](#performance) ·
 [Quickstart](#try-it) ·
 [Application integration](docs/integration.md) ·
 [SQL support](docs/sql/reference.md) ·
-[Performance](#performance) ·
 [Runtime design and verification](#runtime-design-and-verification) ·
 [Workspace layout](#workspace-layout) ·
 [Status](#status) ·
@@ -59,6 +59,88 @@ individual rows in each match.
   [Substrait](docs/substrait/README.md)
 - **Validation.** Compare query results with Trino and DuckDB, fuzz generated
   SQL, and check golden plans and results.
+
+## Performance
+
+![Relative query time normalized to DataFusion = 1.0x across Overall (47 queries: 3.5x DuckDB, 35.9x Trino) and 12 workload groups (log scale, lower is better).](docs/diagrams/benchmarks-core-sf1.svg)
+
+Across 47 portable `MATCH_RECOGNIZE` queries, DataFusion is **3.5×** faster
+total (**2.9×** geometric mean, faster on 46/47 queries) than DuckDB and
+**35.9×** faster total (**39.6×** geometric mean, faster on 47/47 queries) than
+Trino.
+
+<details>
+<summary>Reproduce locally</summary>
+
+Measured on generated TPC-H data (scale factor 1, 6M-row `lineitem`; not an
+official TPC benchmark). Each ratio compares the sum of per-query median (p50)
+runtimes across 5 counterbalanced iterations. DataFusion and DuckDB run
+embedded over cached Parquet; Trino runs as a local single-node server over its
+in-memory catalog. Two queries (`C06`, `C23`) differ by ≤3 rows out of >220k
+due to floating-point/decimal rounding and are included in all totals.
+
+```bash
+cargo mt bench -e df -e duckdb -e trino --tier portable --counterbalanced -s 1 -n 5
+```
+
+See the [benchmark corpus](match-recognize-testing-e2e/test_files/benchmarks/README.md)
+and [measurement guide](docs/workflows/benchmarking.md) for prerequisites and
+suite details.
+
+</details>
+
+<details>
+<summary>How it stays fast</summary>
+
+`datafusion-match-recognize` is built for high throughput on large Arrow
+datasets: it avoids global sorts, per-row heap churn, and unnecessary
+backtracking wherever the query allows it, while keeping every route inspectable
+in `EXPLAIN` and backed by a general fallback:
+
+- **Per-partition ordering and pruning.** For `PARTITION BY` queries,
+  `HashGroupedOrderExec` hash-groups rows and sorts per partition instead of
+  globally sorting the full input, bypassing sorts on already-ordered groups and
+  using pre-sort presence masks and partition row-count bounds to drop
+  partitions that cannot match. [EXPLAIN plans](docs/explain.md)
+- **Pattern and scanner specialization.** Simplifies eligible patterns
+  (possessive promotion from disjoint `DEFINE`s, homogeneous runs,
+  unreachable-branch and exact column-statistics absence pruning) and dispatches
+  them to direct linear or single-lane scanners instead of general backtracking
+  NFA search. [Matching strategies](docs/runtime/matching.md)
+- **Compact stateful evaluation.** Evaluates eligible candidate-dependent `DEFINE`
+  predicates with typed direct expressions and inline register state, falling
+  back to DataFusion `PhysicalExpr` and `Accumulator` backends when needed.
+  [Predicates and match state](docs/runtime/predicates.md)
+- **Direct output and projection pushdown.** Pushes down projections, narrows
+  constant sort payloads, and summarizes eligible `ONE ROW PER MATCH` counts and
+  endpoints inside the matcher without full row expansion or downstream
+  aggregation. [Output assembly](docs/runtime/output.md)
+- **Bounded parallel matching on single-partition inputs.** Splits eligible large
+  single-partition inputs into overlapping Halo chunks across DataFusion workers
+  while preserving match ownership and global `MATCH_NUMBER()`.
+  [Parallel matching](docs/runtime/parallel_matching.md)
+
+For example, `EXPLAIN` on [`quickstart.rs`](match-recognize/examples/quickstart.rs)
+shows `HashGroupedOrderExec` replacing a global sort, possessive promotion
+(`DOWN++`), `PackedNavigation` absorbing `PREV(price)` without a separate window
+operator, and `DirectEdge` computing `FIRST`/`LAST` summaries inside the
+matcher:
+
+```text
+ProjectionExec: expr=[ticker@0 as ticker, __mr_count_summary_0@2 as start_ts, ...]
+  MatchRecognizePatternExec: pattern=[DOWN++ UP+], input_mode=HashGrouped,
+    defines=[DOWN: Static, UP: Static], static_input=PackedNavigation,
+    selected_summaries=[__mr_count_summary_0=FIRST(DOWN.ts):DirectEdge, ...]
+    output={passthrough_columns=[ticker], metadata=[__mr_match_number], native_one_row=[...]}
+    HashGroupedOrderExec: partition=[ticker@0], order=[ts@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
+```
+
+Inspect selected routes and operator counters on your own queries with
+`EXPLAIN ANALYZE`, benchmark custom SQL with `cargo mt bench -q <file>`, or
+verify complete typed results against DuckDB or Trino with
+`cargo mt run --compare`.
+
+</details>
 
 ## Try It
 
@@ -202,58 +284,6 @@ sustained outage, and a receding spike with a one-minute `down` flap on
 ```bash
 cargo run -p datafusion-match-recognize --example incident_escalation
 ```
-
-## Performance
-
-`datafusion-match-recognize` is built for high throughput on large Arrow
-datasets: it avoids global sorts, per-row heap churn, and unnecessary
-backtracking wherever the query allows it, while keeping every route inspectable
-in `EXPLAIN` and backed by a general fallback:
-
-- **Per-partition ordering and pruning.** For `PARTITION BY` queries,
-  `HashGroupedOrderExec` hash-groups rows and sorts per partition instead of
-  globally sorting the full input, bypassing sorts on already-ordered groups and
-  using pre-sort presence masks and partition row-count bounds to drop
-  partitions that cannot match. [EXPLAIN plans](docs/explain.md)
-- **Pattern and scanner specialization.** Simplifies eligible patterns
-  (possessive promotion from disjoint `DEFINE`s, homogeneous runs,
-  unreachable-branch and exact column-statistics absence pruning) and dispatches
-  them to direct linear or single-lane scanners instead of general backtracking
-  NFA search. [Matching strategies](docs/runtime/matching.md)
-- **Compact stateful evaluation.** Evaluates eligible candidate-dependent `DEFINE`
-  predicates with typed direct expressions and inline register state, falling
-  back to DataFusion `PhysicalExpr` and `Accumulator` backends when needed.
-  [Predicates and match state](docs/runtime/predicates.md)
-- **Direct output and projection pushdown.** Pushes down projections, narrows
-  constant sort payloads, and summarizes eligible `ONE ROW PER MATCH` counts and
-  endpoints inside the matcher without full row expansion or downstream
-  aggregation. [Output assembly](docs/runtime/output.md)
-- **Bounded parallel matching on single-partition inputs.** Splits eligible large
-  single-partition inputs into overlapping Halo chunks across DataFusion workers
-  while preserving match ownership and global `MATCH_NUMBER()`.
-  [Parallel matching](docs/runtime/parallel_matching.md)
-
-For example, `EXPLAIN` on [`quickstart.rs`](match-recognize/examples/quickstart.rs)
-shows `HashGroupedOrderExec` replacing a global sort, possessive promotion
-(`DOWN++`), `PackedNavigation` absorbing `PREV(price)` without a separate window
-operator, and `DirectEdge` computing `FIRST`/`LAST` summaries inside the
-matcher:
-
-```text
-ProjectionExec: expr=[ticker@0 as ticker, __mr_count_summary_0@2 as start_ts, ...]
-  MatchRecognizePatternExec: pattern=[DOWN++ UP+], input_mode=HashGrouped,
-    defines=[DOWN: Static, UP: Static], static_input=PackedNavigation,
-    selected_summaries=[__mr_count_summary_0=FIRST(DOWN.ts):DirectEdge, ...]
-    output={passthrough_columns=[ticker], metadata=[__mr_match_number], native_one_row=[...]}
-    HashGroupedOrderExec: partition=[ticker@0], order=[ts@1 ASC NULLS LAST], emit=partition_key_order, input=unsorted
-```
-
-Inspect selected routes and operator counters on your own queries with
-`EXPLAIN ANALYZE`, or benchmark custom SQL (`cargo mt bench -q <file>`) and the
-checked-in TPC-H, TPC-DS, and diagnostic suites with `cargo mt bench`
-(comparing timings and row counts against DuckDB or Trino; verify complete typed
-results with `cargo mt run --compare`).
-[Performance measurement guide](docs/workflows/benchmarking.md)
 
 ## Runtime design and verification
 
