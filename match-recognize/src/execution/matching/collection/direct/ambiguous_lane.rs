@@ -30,7 +30,11 @@ use datafusion::arrow::array::{BooleanArray, RecordBatch};
 use datafusion::common::Result;
 
 pub(super) enum InlineLaneOutcome {
-    Resolved,
+    Resolved {
+        /// First unread row after resolving the candidate.
+        end: usize,
+        rejected_payload: bool,
+    },
     Yield,
     Handoff,
 }
@@ -68,7 +72,9 @@ impl ClosedDirectDriver<'_> {
             .seed_lane::<TRACK_HISTORY>(lane, work)
             .unwrap_or(row_idx);
 
+        let mut rejected_payload = false;
         while row < batch_span_end && lane.active_len() > 0 {
+            rejected_payload = false;
             if *work >= quantum {
                 governor
                     .record_completed(std::mem::take(work), || matcher.is_aborted())?;
@@ -153,7 +159,10 @@ impl ClosedDirectDriver<'_> {
                             |value| Ok(Some(value)),
                         ) {
                             Ok(Some(true)) => {}
-                            Ok(Some(false)) => continue,
+                            Ok(Some(false)) => {
+                                rejected_payload = true;
+                                continue;
+                            }
                             Ok(None) | Err(_) => return Ok(InlineLaneOutcome::Handoff),
                         }
                     }
@@ -195,6 +204,9 @@ impl ClosedDirectDriver<'_> {
         if !is_eof && row >= batch_span_end && lane.active_len() > 0 {
             return Ok(InlineLaneOutcome::Handoff);
         }
-        Ok(InlineLaneOutcome::Resolved)
+        Ok(InlineLaneOutcome::Resolved {
+            end: row,
+            rejected_payload,
+        })
     }
 }

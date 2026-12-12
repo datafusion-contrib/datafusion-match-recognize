@@ -15,16 +15,20 @@
 
 //! Share Lane failure searches without selecting a match path.
 //!
-//! At a fixed row and automaton state, the earliest start dominates every later
-//! start: static predicates give them identical possible continuations. Once a
-//! start accepts, only earlier live starts can improve it. The ordinary scanner
-//! still resolves the returned start's preferences, captures, and output.
+//! At a fixed row and automaton state all starts have the same possible
+//! continuations under static eligibility. For stateful predicates this is
+//! a superset: we allow every edge whose guard has not ruled it out. Keeping
+//! the earliest start per state is safe for this search only. The ordinary
+//! scanner evaluates the returned start with its own aggregates and history.
 
 use super::LaneScanProgram;
 use crate::config::YieldPolicy;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::common::{memory::try_reserve_accounted, work::WorkGovernor};
+use crate::execution::matching::PatternMatcher;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
+use crate::execution::matching::row_loop::symbol_evaluator::LaneRowMasks;
+use crate::execution::matching::symbol_columns::MultiBatchBoolColumns;
 use crate::execution::matching::symbols::BoolColumnProvider;
 use crate::execution::storage::collection::BatchCollection;
 use crate::nfa::AutomatonStateId;
@@ -38,8 +42,8 @@ const UNSEEN: usize = usize::MAX;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StaticSearchStep {
     Yield,
-    /// Earliest accepted start, or the earliest still-live start at an open
-    /// input boundary. The ordinary scanner resolves its match or input need.
+    /// Earliest possible match or still-live start at the search boundary.
+    /// The ordinary scanner resolves its match or input need.
     Found(usize),
     Exhausted,
 }
@@ -52,14 +56,31 @@ enum PackedFrontier {
 }
 
 /// Setup cost used by the caller to avoid sharing short, inexpensive failures.
-pub(crate) fn graph_work_threshold(graph: &LaneScanProgram) -> Option<usize> {
-    if graph.requires_partition_start() || graph.requires_partition_end() {
+pub(crate) fn graph_work_threshold(
+    variant: &ExecutablePatternVariant,
+    matcher: &PatternMatcher,
+) -> Option<usize> {
+    let graph = variant.enabled_lane_scan_program(matcher)?;
+    if graph.requires_partition_start()
+        || graph.requires_partition_end()
+        || !matcher.program.can_skip_candidate_evaluation()
+    {
         return None;
     }
-    graph
+    let setup = graph
         .closure_accepting
         .len()
-        .checked_add(graph.transitions.edge_count())
+        .checked_add(graph.transitions.edge_count())?;
+    // A stateful failure can still be a possible match under static guards.
+    // Avoid paying for a second pass over short, inconclusive runs.
+    if graph.payload_symbols == 0 {
+        return Some(setup);
+    }
+    let plan = variant.symbol_execution_plan();
+    if plan.physical_symbols().is_empty() && plan.static_precheck_ids().is_empty() {
+        return None;
+    }
+    Some(setup.max(COARSE_WORK_BATCH_SIZE))
 }
 
 /// A search over one fixed readable input window.
@@ -75,21 +96,19 @@ pub(crate) struct StaticStartSearch {
     active: Vec<AutomatonStateId>,
     next_active: Vec<AutomatonStateId>,
     row: usize,
-    // Exclusive bounds on eligible starts and readable rows, respectively.
+    // Keep the original window bounds for validating a resumed search.
     start_end: usize,
     end: usize,
+    probe_end: usize,
     final_input: bool,
     best: Option<usize>,
     source: usize,
-    known: u64,
-    physical_mask: u64,
-    eager: u64,
     eligible: u64,
     previous_word: Option<u64>,
     packed_frontier: PackedFrontier,
     // Drop graph and scratch owners before their accounting leases.
     _memory: MemoryReservation,
-    _variant: Arc<ExecutablePatternVariant>,
+    variant: Arc<ExecutablePatternVariant>,
 }
 
 impl StaticStartSearch {
@@ -97,24 +116,34 @@ impl StaticStartSearch {
     /// retained candidate scanner available to advance from its current start.
     pub(crate) fn try_new(
         variant: &Arc<ExecutablePatternVariant>,
-        start: usize,
-        start_end: usize,
+        starts: std::ops::Range<usize>,
         end: usize,
         final_input: bool,
+        scan_end: usize,
         memory: &MemoryReservation,
     ) -> Result<Option<Self>> {
-        if start > start_end || start_end > end {
+        let start = starts.start;
+        let start_end = starts.end;
+        if start > start_end || start_end > end || scan_end < start {
             return Err(invalid("starts beyond its input window"));
         }
         let Some(graph) = variant.lane_scan_program() else {
             return Ok(None);
         };
         if variant.automaton().min_match_rows() == 0
-            || graph.payload_symbols != 0
-            || (graph.requires_partition_start() || graph.requires_partition_end())
+            || graph.requires_partition_start()
+            || graph.requires_partition_end()
         {
             return Ok(None);
         }
+        // A stateful candidate may fail long before static eligibility runs
+        // out. Never walk the remaining partition on each such failure. Treat
+        // the end of the attempted span as open, even on a closed partition.
+        let probe_end = if graph.payload_symbols == 0 {
+            end
+        } else {
+            scan_end.min(end)
+        };
         let states = graph.closure_accepting.len();
         let reservation = memory.new_empty();
         let mut current = Vec::new();
@@ -161,11 +190,6 @@ impl StaticStartSearch {
             current[initial.index()] = start;
             active.push(initial);
         }
-        let physical_mask = variant
-            .symbol_execution_plan()
-            .physical_symbols()
-            .iter()
-            .fold(0, |mask, s| mask | (1u64 << s.id.index()));
         Ok(Some(Self {
             graph: Arc::clone(graph),
             current,
@@ -175,17 +199,15 @@ impl StaticStartSearch {
             row: start,
             start_end,
             end,
-            final_input,
+            probe_end,
+            final_input: final_input && probe_end == end,
             best: None,
             source: 0,
-            known: !physical_mask,
-            physical_mask,
-            eager: variant.symbol_execution_plan().eager_bitmap,
-            eligible: variant.symbol_execution_plan().eager_bitmap,
+            eligible: 0,
             previous_word: None,
             packed_frontier: PackedFrontier::Ordinary,
             _memory: reservation,
-            _variant: Arc::clone(variant),
+            variant: Arc::clone(variant),
         }))
     }
 
@@ -202,9 +224,9 @@ impl StaticStartSearch {
         let word = words[0];
         let repeated = self.previous_word.replace(word) == Some(word);
         let boundary = if self.row < self.start_end {
-            self.start_end
+            self.start_end.min(self.probe_end)
         } else {
-            self.end
+            self.probe_end
         };
         let interior = boundary - self.row - 1;
         if repeated && self.packed_frontier == PackedFrontier::Fixed && interior > 0 {
@@ -233,7 +255,6 @@ impl StaticStartSearch {
             PackedFrontier::Ordinary
         };
         // The prepared Lane column reserves bit zero and indexes SymbolId directly.
-        self.known = u64::MAX;
         self.eligible = word;
         governor.record_completed(1, is_aborted)?;
         Ok(false)
@@ -269,7 +290,8 @@ impl StaticStartSearch {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn advance(
         &mut self,
-        provider: &impl BoolColumnProvider,
+        provider: &MultiBatchBoolColumns,
+        masks: &mut LaneRowMasks,
         provider_origin: usize,
         start_end: usize,
         packed_input: Option<(&BatchCollection, usize, usize)>,
@@ -286,9 +308,6 @@ impl StaticStartSearch {
         {
             return Err(invalid("input window changed across suspension"));
         }
-        // Providers may be rebuilt across calls and keep private location
-        // caches, so a RowLocation is borrowed only within this call.
-        let mut location = None;
         let mut packed: Option<&[u64]> = Some(&[]);
         loop {
             if self.source == 0 {
@@ -313,7 +332,7 @@ impl StaticStartSearch {
                 if self.row >= self.start_end && minimum_live == UNSEEN {
                     return Ok(StaticSearchStep::Exhausted);
                 }
-                if self.row == self.end {
+                if self.row == self.probe_end {
                     // An open boundary cannot disprove a live start. Return
                     // it to the exact scanner, which owns input suspension.
                     if !self.final_input && minimum_live != UNSEEN {
@@ -350,6 +369,15 @@ impl StaticStartSearch {
                 } else {
                     self.previous_word = None;
                     self.packed_frontier = PackedFrontier::Ordinary;
+                    self.eligible = masks
+                        .evaluate(
+                            self.row - provider_origin,
+                            self.variant.symbol_execution_plan(),
+                            self.variant.symbol_programs(),
+                            provider,
+                            &mut |units| governor.record_completed(units, &is_aborted),
+                        )?
+                        .eligible;
                 }
             }
             while self.source < self.active.len() {
@@ -360,24 +388,6 @@ impl StaticStartSearch {
                     for edge_id in range {
                         let edge = self.graph.transitions.sealed_edge(edge_id);
                         let bit = 1u64 << edge.symbol_id.index();
-                        if self.known & bit == 0 {
-                            let located = if let Some(location) = location {
-                                location
-                            } else {
-                                let found = provider
-                                    .locate(self.row - provider_origin)
-                                    .ok_or_else(|| {
-                                    invalid("provider omitted a row")
-                                })?;
-                                location = Some(found);
-                                found
-                            };
-                            if provider.get_bool_with_loc(edge.symbol_id, located) {
-                                self.eligible |= bit;
-                            }
-                            self.known |= bit;
-                            governor.record_completed(1, &is_aborted)?;
-                        }
                         if self.eligible & bit != 0 {
                             let target = edge.next_state_id;
                             let previous = &mut self.next[target.index()];
@@ -417,9 +427,6 @@ impl StaticStartSearch {
             self.next_active.clear();
             self.row = next_row;
             self.source = 0;
-            self.known = !self.physical_mask;
-            self.eligible = self.eager;
-            location = None;
             governor.record_completed(1, &is_aborted)?;
             if governor.take_yield_if_due_hot(policy) {
                 return Ok(StaticSearchStep::Yield);

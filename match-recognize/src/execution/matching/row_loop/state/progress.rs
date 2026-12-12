@@ -386,6 +386,9 @@ impl TransitionLoopState {
 pub(crate) struct ScanState {
     /// Current row being processed in the NFA simulation
     pub current_row: usize,
+    /// Lane can yield after the final row, before collection decides whether
+    /// static eligibility can rule out other starts.
+    pub(crate) rejected_payload: bool,
     /// Typed row-loop continuation and the invariants required to resume it.
     pub(crate) resume: ResumeFrame,
     /// Best resolved accepting path found so far.
@@ -398,6 +401,7 @@ impl ScanState {
     /// Reset for a new scan starting at `start_row`
     pub fn reset(&mut self, start_row: usize) {
         self.current_row = start_row;
+        self.rejected_payload = false;
         self.resume = ResumeFrame::StartRow;
         self.incumbent = None;
         // Sampling, cancellation, and the progress epoch survive candidate resets.

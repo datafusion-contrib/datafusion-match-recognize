@@ -362,11 +362,27 @@ matches remain committed. See [scan metrics](../explain.md#interpret-work-counts
 
 <a id="static-start-search"></a>
 
-Pure static failures that traverse at least the graph's state-and-edge work
-threshold can share a start search. It retains the earliest start at each graph
-state, yields cooperatively, and falls back to candidate scanning if the memory
-pool declines its scratch allocation. On open input it returns the earliest
-still-live start; the ordinary scanner continues to decide preference and output.
+After a long failed scan, the matcher can search many remaining starts together
+using static eligibility. It retains the earliest start at each graph state,
+yields cooperatively, and falls back to ordinary scanning if the memory pool
+declines its scratch allocation.
+
+For example, consider `A+ B` with a running aggregate on `A`. In
+`A A A . A B`, the fourth row can satisfy neither symbol. No start in the
+first run can reach `B`. The search can eliminate the whole run even if the
+final `B` is already visible in the same partition.
+
+For eligible stateful scans, the search uses the same packed or Boolean
+eligibility checks as the scanner. It ignores aggregate conditions and stops
+at the end of the failed scan. If more input follows, that boundary stays
+open because a later start can have different aggregate values and continue
+past it. The ordinary matcher evaluates the earliest possible start with fresh
+state and decides precedence and output. If a stateful predicate rejected
+an eligible transition on the last physical row of the scan, the matcher
+skips the shared search because that transition would still look possible.
+Skipping candidate evaluations requires that they cannot raise errors or
+have observable effects.
+
 For closed end-anchored searches, an interior-reachability proof can also skip
 starts before the contiguous trailing suffix of the pattern's static alphabet.
 
