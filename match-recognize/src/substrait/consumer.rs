@@ -25,11 +25,12 @@ use crate::core::{
 use crate::planning::can_have_nulls_outside_bitmap;
 use crate::planning::logical::{LogicalMatchOutput, LogicalSelectedMatchSummary};
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::logical_expr::{
     ExprSchemable, Projection, SortExpr, TableType, WindowFrameBound,
 };
+use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion_substrait::logical_plan::consumer::{
     DefaultSubstraitLambdaConsumer, from_scalar_function, from_substrait_func_args,
 };
@@ -443,9 +444,7 @@ fn align_semantic_output(
             .map(|(position, summary)| {
                 Ok((
                     *position,
-                    normalize_summary_aggregate(summary.clone(), |expr| {
-                        normalize_wire_expr(expr, &summary_schema)
-                    })?,
+                    normalize_summary_aggregate(summary.clone(), &summary_schema, Ok)?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -1118,17 +1117,23 @@ async fn decode_summary_output_fields(
 
 fn normalize_summary_aggregate(
     summary: DecodedSummaryAggregate,
-    normalize: impl Fn(Expr) -> Result<Expr>,
+    schema: &DFSchema,
+    expand: impl Fn(Expr) -> Result<Expr>,
 ) -> Result<DecodedSummaryAggregate> {
+    let normalize = |expr| normalize_wire_expr(expand(expr)?, schema);
+    // A prepared DEFINE input expands to its original expression, while
+    // MEASURES may already have implicit casts. Compare both arguments
+    // under the same coercion rules as selected-match summary planning.
+    let mut coercer = TypeCoercionRewriter::new(schema);
     Ok(DecodedSummaryAggregate {
         function_name: summary.function_name,
         args: summary
             .args
             .into_iter()
-            .map(&normalize)
+            .map(|arg| normalize(arg)?.rewrite(&mut coercer).data())
             .collect::<Result<Vec<_>>>()?,
         distinct: summary.distinct,
-        filter: summary.filter.map(&normalize).transpose()?,
+        filter: summary.filter.map(normalize).transpose()?,
         order_by: summary
             .order_by
             .into_iter()
@@ -1161,11 +1166,8 @@ fn planned_summary_identity(
             order_by: params.order_by.clone(),
             null_treatment: params.null_treatment,
         },
-        |expr| {
-            let expanded =
-                producer::expand_prepared_source_exprs(expr, node, source_schema)?;
-            normalize_wire_expr(expanded, summary_schema)
-        },
+        summary_schema,
+        |expr| producer::expand_prepared_source_exprs(expr, node, source_schema),
     )
 }
 

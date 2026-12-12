@@ -204,6 +204,31 @@ async fn cte_qualified_source_rejects_unaliased_window_above_preparation() -> Re
 }
 
 #[tokio::test]
+async fn shared_widened_sum_roundtrips_in_define_and_measures() -> Result<()> {
+    let ctx = export_context().await?;
+    // The integer literal widens price. A prepared DEFINE input and its
+    // source expression in MEASURES must agree. Only k=1 exceeds 1500.
+    let plan = sql_plan(
+        &ctx,
+        "WITH ticks AS (SELECT k, ts, price::INT AS price FROM export_input)
+         SELECT net FROM ticks MATCH_RECOGNIZE (
+             PARTITION BY k ORDER BY ts
+             MEASURES SUM(B.price * (100 - B.price)) AS net
+             ONE ROW PER MATCH PATTERN (B+ C)
+             DEFINE B AS ts < 3, C AS SUM(B.price * (100 - B.price)) > 1500
+         )",
+    )
+    .await?;
+    assert_direct_and_optimized_roundtrip_output(
+        &ctx,
+        plan,
+        &[("net", DataType::Int64, true)],
+        &[vec![2500_i64.into()]],
+    )
+    .await
+}
+
+#[tokio::test]
 async fn lifted_sum_inputs_preserve_their_expression() -> Result<()> {
     let ctx = export_context().await?;
     let direct = sql_plan(
