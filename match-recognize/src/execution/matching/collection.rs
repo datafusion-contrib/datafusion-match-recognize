@@ -59,8 +59,12 @@ pub(crate) enum SkipDirect {
     AtRow(usize),
     /// An open replay-free reverse probe proved no exit row exists before this row.
     Until(usize),
-    /// A long static scan already proved this candidate has no winner.
-    StaticFailure(usize),
+    /// A long direct scan proved this start has no winner. For stateful
+    /// scans the exclusive end includes the rejecting row.
+    Failed {
+        start: usize,
+        end: usize,
+    },
 }
 
 struct MatchAwareCandidates<'a, 'matcher> {

@@ -200,6 +200,15 @@ impl ClosedDirectDriver<'_> {
         let quantum = self.quantum;
         let yield_policy = self.yield_policy;
         let start_anchored = program.requires_partition_start();
+        let threshold = lane_scan::start_search::graph_work_threshold(variant, matcher);
+        let share_failure = |start: usize, end: usize| {
+            (end - start >= threshold?).then_some(BatchOutcome::Done(
+                ClosedSegmentOutcome::Handoff {
+                    row_idx: start,
+                    skip_direct: SkipDirect::Failed { start, end },
+                },
+            ))
+        };
         let can_skip_start = self.min_match_rows > 0
             && (packed.is_some()
                 || (!bool_slice.is_empty()
@@ -500,6 +509,7 @@ impl ClosedDirectDriver<'_> {
             let cand_start = *row_idx;
             let candidate = cand_start - batch_origin;
             let candidate_row = bound.and_then(|b| b.row(candidate));
+            let mut rejected_payload = false;
             loop {
                 let row = self.cursor.next_row();
                 let mut eval_handoff = false;
@@ -513,6 +523,8 @@ impl ClosedDirectDriver<'_> {
                     }
                     DirectLinearStep::Finished
                 } else {
+                    // EOF must preserve the last physical row's rejection.
+                    rejected_payload = false;
                     if *work != 0
                         && work.saturating_add(self.cursor.step_work_bound(program))
                             > quantum
@@ -583,6 +595,7 @@ impl ClosedDirectDriver<'_> {
                                         |c| c.cached_demand(arrow, local, edge.symbol_id),
                                     )
                                 {
+                                    rejected_payload |= !accepted;
                                     return Ok(Some(accepted));
                                 }
                                 let user = symbol_programs[edge.symbol_id.index()]
@@ -594,8 +607,10 @@ impl ClosedDirectDriver<'_> {
                                 let res = evaluate_direct_payload::<NO_NULLS>(
                                     program, user, operands, or_pass, regs, nav,
                                 );
-                                if !matches!(res, Ok(Some(_))) {
-                                    eval_handoff = true;
+                                match res {
+                                    Ok(Some(true)) => {}
+                                    Ok(Some(false)) => rejected_payload = true,
+                                    Ok(None) | Err(_) => eval_handoff = true,
                                 }
                                 res
                             },
@@ -648,23 +663,8 @@ impl ClosedDirectDriver<'_> {
                                     ));
                                 }
                                 StaticProbe::NoMatch(r) | StaticProbe::Boundary(r) => {
-                                    if !start_anchored
-                                        && matcher.program.can_skip_candidate_evaluation()
-                                        && lane_scan::start_search::graph_work_threshold(
-                                            program,
-                                        )
-                                        .is_some_and(|threshold| {
-                                            r - cand_start >= threshold
-                                        })
-                                    {
-                                        return Ok(BatchOutcome::Done(
-                                            ClosedSegmentOutcome::Handoff {
-                                                row_idx: cand_start,
-                                                skip_direct: SkipDirect::StaticFailure(
-                                                    cand_start,
-                                                ),
-                                            },
-                                        ));
+                                    if let Some(outcome) = share_failure(cand_start, r) {
+                                        return Ok(outcome);
                                     }
                                     *row_idx = cand_start + 1;
                                     self.routes
@@ -703,8 +703,11 @@ impl ClosedDirectDriver<'_> {
                                 governor,
                                 work,
                             );
-                        let resolved = match inline_res {
-                            Ok(InlineLaneOutcome::Resolved) => {
+                        match inline_res {
+                            Ok(InlineLaneOutcome::Resolved {
+                                end,
+                                rejected_payload,
+                            }) => {
                                 let publish_res =
                                     if let Some(incumbent) = lane.incumbent() {
                                         (|| -> Result<DirectPublish> {
@@ -740,7 +743,7 @@ impl ClosedDirectDriver<'_> {
                                         Ok(None)
                                     };
                                 lane.discard_candidate();
-                                match publish_res? {
+                                let matched = match publish_res? {
                                     Some(DirectPublish::Published {
                                         next_match_number,
                                         next_row,
@@ -758,6 +761,13 @@ impl ClosedDirectDriver<'_> {
                                             ClosedSegmentOutcome::handoff_at(cand_start),
                                         ));
                                     }
+                                };
+                                self.routes.record_inline_lane(matched, bound.is_some());
+                                if !matched
+                                    && !rejected_payload
+                                    && let Some(outcome) = share_failure(cand_start, end)
+                                {
+                                    return Ok(outcome);
                                 }
                             }
                             Ok(InlineLaneOutcome::Yield) => {
@@ -774,8 +784,7 @@ impl ClosedDirectDriver<'_> {
                                 lane.discard_candidate();
                                 return Err(err);
                             }
-                        };
-                        self.routes.record_inline_lane(resolved, bound.is_some());
+                        }
                         break;
                     }
                     DirectLinearStep::Advanced => {
@@ -794,23 +803,27 @@ impl ClosedDirectDriver<'_> {
                                 ClosedSegmentOutcome::handoff_at(cand_start),
                             ));
                         }
-                        // Share expensive static failures in the retained candidate
-                        // driver, whose search survives work-budget suspension.
-                        if !start_anchored
-                            && program.payload_symbols == 0
-                            && matcher.program.can_skip_candidate_evaluation()
+                        // Stateful searches stop at the failed span. Include
+                        // the rejecting row so a gap can kill all earlier starts.
+                        let mut end = self.cursor.next_row();
+                        if program.payload_symbols != 0 && end < batch_span_end {
+                            end += 1;
+                        }
+                        // A rejected payload left a statically eligible edge.
+                        // Probing that same run on every retry can double the work.
+                        if !rejected_payload
                             && self.cursor.has_no_winner()
-                            && lane_scan::start_search::graph_work_threshold(program)
-                                .is_some_and(|threshold| {
-                                    self.cursor.next_row() - cand_start >= threshold
-                                })
+                            && let Some(outcome) = share_failure(cand_start, end)
                         {
-                            return Ok(BatchOutcome::Done(
-                                ClosedSegmentOutcome::Handoff {
-                                    row_idx: cand_start,
-                                    skip_direct: SkipDirect::StaticFailure(cand_start),
-                                },
-                            ));
+                            // Static handoffs intentionally count no specialized scan.
+                            if program.payload_symbols != 0 {
+                                self.routes.record_continuous(
+                                    false,
+                                    true,
+                                    bound.is_some(),
+                                );
+                            }
+                            return Ok(outcome);
                         }
                         if suffix_reuse.is_some() {
                             self.cursor.retain_suffix();

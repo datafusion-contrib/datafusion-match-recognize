@@ -22,6 +22,52 @@ use super::support::confidence::{matcher_metric, run_query_lines, run_query_with
 use super::support::*;
 
 #[tokio::test]
+async fn stateful_prefix_skips_retries_across_a_gap() -> TestResult<()> {
+    // A row of kind 0 breaks every prefix before the next B, even when
+    // that B is already visible. A preceding B must still close its match.
+    for (batch, slice, disable_optimizer, tail, define) in [
+        (1024, 0, false, "B", "B AS kind = 2"),
+        (1024, 0, true, "B", "B AS kind = 2"),
+        (128, 1, false, "B", "B AS kind = 2"),
+        // Mix Boolean and packed checks, with either exit allowed.
+        (128, 1, false, "(B|C)", "B AS kind IN (2, 3), C AS kind = 4"),
+    ] {
+        let mut config = MatchRecognizeConfig::default();
+        config.limits.yield_slice_micros = slice;
+        config.diagnostics.disable_pattern_optimizer = disable_optimizer;
+        let ctx = ConfidenceContextBuilder::new(batch, 1, config)
+            .build()
+            .await?;
+        let query = format!(
+            "WITH events AS (
+                 SELECT value AS t, value % 10 AS v,
+                        CASE WHEN value = 257 THEN 0
+                             WHEN value IN (16, 259) THEN 2
+                             ELSE 1 END AS kind
+                 FROM range(1, 260)
+             )
+             SELECT * FROM events MATCH_RECOGNIZE (
+                 ORDER BY t
+                 MEASURES FIRST(A.t) AS t0, LAST(B.t) AS t1
+                 ONE ROW PER MATCH
+                 AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (A+ {tail})
+                 DEFINE A AS kind = 1 AND MAX(A.v) - MIN(A.v) <= 40,
+                        {define}
+             )"
+        );
+        let label =
+            format!("batch={batch}, tail={tail}, disable_optimizer={disable_optimizer}");
+        let (rows, plan) = run_query_with_plan(&ctx, &query, &label).await?;
+        assert_eq!(rows, ["1 16", "258 259"], "{label}");
+        let starts = matcher_metric(plan.as_ref(), "route.scan.specialized")
+            + matcher_metric(plan.as_ref(), "route.scan.generic");
+        assert!((2..=3).contains(&starts), "{label}, starts={starts}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn closed_partition_prunes_retries_after_a_stateful_prefix() -> TestResult<()> {
     // The first 256 rows span exactly the allowed range. At row 256, 200
     // completes the suspended match, while 105 invalidates only its first
@@ -33,17 +79,20 @@ async fn closed_partition_prunes_retries_after_a_stateful_prefix() -> TestResult
         let ctx = ConfidenceContextBuilder::new(batch, 1, config)
             .build()
             .await?;
-        for (len, next, expected) in [
-            (256, 80, vec![]),
-            (257, 80, vec![]),
-            (257, 105, vec![]),
-            (257, 200, vec!["0 256"]),
-            (258, 105, vec!["1 257"]),
+        for (len, next, last, expected) in [
+            (256, 80, 80, vec![]),
+            (257, 80, 80, vec![]),
+            (257, 105, 80, vec![]),
+            (257, 200, 80, vec!["0 256"]),
+            (258, 105, 200, vec!["1 257"]),
+            // The first candidate fails before the end of the final batch.
+            // Remaining starts still need the closed-tail absence check.
+            (381, 105, 80, vec![]),
         ] {
             let query = format!(
                 "WITH events AS (
                      SELECT value AS ts, CASE value WHEN 0 THEN 40 WHEN 256 THEN {next}
-                         WHEN 257 THEN 200 ELSE 80 END AS latency
+                         WHEN 257 THEN {last} ELSE 80 END AS latency
                      FROM range(0, {len})
                  )
                  SELECT * FROM events MATCH_RECOGNIZE (

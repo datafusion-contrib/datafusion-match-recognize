@@ -67,8 +67,12 @@ impl MatchAwareCandidates<'_, '_> {
             {
                 return Ok(step);
             }
+            // The failed continuation can leave a search bound to the full
+            // window. Finish it before trimming starts for the rest of the head.
+            if let Some(step) = self.advance_start_search()? {
+                return Ok(step);
+            }
             if !self.candidate_is_idle() || self.has_active_start() {
-                // An in-progress static search owns its original window.
                 return self.drive_window();
             }
             let windows = &mut self.matcher.services.anchors;

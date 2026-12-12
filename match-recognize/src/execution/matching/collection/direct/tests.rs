@@ -567,6 +567,7 @@ fn incremental_count_fixture(
     pattern: NormalizedPattern,
     symbols: &[&str],
     incremental_symbols: &[&str],
+    can_skip: bool,
     input_batch: IncrementalBatch<'_>,
     configure_input: impl FnOnce(&mut ExecutableMatchProgramInput),
 ) -> Result<DirectFixture> {
@@ -625,7 +626,7 @@ fn incremental_count_fixture(
             configure_input(input);
             output = Arc::clone(&input.output);
         },
-        |_| {},
+        |executable| executable.can_skip_candidate_evaluation = can_skip,
     )?;
     let (collection, memory) = bind_collection(vec![batch], &matcher)?;
     Ok(DirectFixture {
@@ -978,6 +979,7 @@ fn closed_direct_driver_rows_output_with_physical_bools_flushes_at_multi_row_bou
         pattern,
         &["A", "B"],
         &["B"],
+        false,
         IncrementalBatch::Physical(base_batch),
         |input| {
             input.replace_output_rows(
@@ -1089,7 +1091,7 @@ fn coalesced_self_loop_prefix_seeds_inline_lane_without_capacity_miss() -> Resul
         &mut runner.work,
     )?;
     assert!(
-        matches!(outcome, InlineLaneOutcome::Resolved),
+        matches!(outcome, InlineLaneOutcome::Resolved { .. }),
         "no capacity handoff"
     );
     assert_eq!(lane.active_len(), 0);
@@ -1104,6 +1106,116 @@ fn coalesced_self_loop_prefix_seeds_inline_lane_without_capacity_miss() -> Resul
             })?
             .0,
         Some(AbsoluteRow::new(5))
+    );
+    Ok(())
+}
+
+#[test]
+fn only_static_failures_share_retries_after_an_ambiguous_prefix() -> Result<()> {
+    // A+ C+ forks on the second row. B requires COUNT(X.*) >= 1, so it
+    // rejects alongside C until the prefix ends on either B alone or a gap.
+    let sym = |s: &str| Pattern::Symbol(Symbol::Named(s.into()));
+    let plus = |s| Pattern::Repetition(Box::new(sym(s)), RepetitionQuantifier::OneOrMore);
+    let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
+        plus("A"),
+        plus("C"),
+        Pattern::Alternation(vec![sym("B"), sym("X")]),
+    ]));
+    let (a, c, b, x) = (2, 4, 8, 16);
+    for last in [b, 0] {
+        let mut masks = vec![a, a | c];
+        masks.resize(128, c | b);
+        masks.extend([last, a, c, x]);
+        let fixture = incremental_count_fixture(
+            pattern.clone(),
+            &["A", "C", "B", "X"],
+            &["X", "B"],
+            true,
+            IncrementalBatch::Packed(&masks),
+            |_| {},
+        )?;
+
+        assert_failure_sharing(fixture, (last == 0).then_some(129))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn eof_preserves_last_physical_row_rejection() -> Result<()> {
+    let sym = |s: &str| Pattern::Symbol(Symbol::Named(s.into()));
+    let pattern = NormalizedPattern::Ast(Pattern::Concat(vec![
+        Pattern::Repetition(Box::new(sym("A")), RepetitionQuantifier::OneOrMore),
+        sym("B"),
+    ]));
+    // A stays live through EOF. B requires COUNT(X.*) >= 1, but no row
+    // writes X. Only a statically ineligible B on the last row allows sharing.
+    let (a, b) = (2, 4);
+    for last in [a | b, a] {
+        let mut masks = [a | b; 128];
+        masks[127] = last;
+        let fixture = incremental_count_fixture(
+            pattern.clone(),
+            &["A", "B", "X"],
+            &["X", "B"],
+            true,
+            IncrementalBatch::Packed(&masks),
+            |_| {},
+        )?;
+        assert_failure_sharing(fixture, (last == a).then_some(masks.len()))?;
+    }
+
+    // With only static symbols, expose B before it can end a match so
+    // the packed absence check still admits the first candidate.
+    let mut masks = [a; 128];
+    masks[0] |= b;
+    let fixture = static_packed_fixture(pattern, &["A", "B"], &[&masks], |_, config| {
+        // Otherwise the greedy prefix already advances Lane to EOF.
+        config.diagnostics.disable_replay_free_advance = true;
+    })?;
+    assert_failure_sharing(fixture, Some(masks.len()))
+}
+
+fn assert_failure_sharing(
+    fixture: DirectFixture,
+    expected_end: Option<usize>,
+) -> Result<()> {
+    let rows = fixture.collection.num_rows();
+    let mut runner = fixture.runner(16, YieldPolicy::Disabled)?;
+    let direct_end = match runner.drive(0..rows, &fixture.memory)? {
+        ClosedSegmentOutcome::Handoff {
+            skip_direct: SkipDirect::Failed { start: 0, end },
+            ..
+        } => Some(end),
+        ClosedSegmentOutcome::Complete(_) => None,
+        _ => panic!("unexpected direct outcome"),
+    };
+
+    // Force retained Lane and allow a yield after the virtual EOF row.
+    let batch = fixture.collection.batch(0).clone();
+    let output = crate::execution::matching::test_output_program(
+        &batch,
+        &fixture.compiled,
+        vec![],
+        RowsPerMatch::OneRow,
+    );
+    let mut driver =
+        CollectionTestDriver::try_new_with_matcher(batch, 16, output, fixture.matcher)?;
+    driver.collection = fixture.collection;
+    let mut scan = regressions::candidates(&mut driver);
+    scan.scan_ctx
+        .install_active_variant(scan.setup.variant.clone());
+    scan.yield_policy = YieldPolicy::from_test_budget(1);
+    for _ in 0..rows + 2 {
+        scan.drive_candidate(false)?;
+        if scan.row_idx != 0 {
+            break;
+        }
+    }
+    assert_eq!(scan.row_idx, 1);
+    assert_eq!(
+        (direct_end, scan.scan_ctx.static_start_search.is_some()),
+        (expected_end, expected_end.is_some()),
+        "direct handoff end and retained Lane search"
     );
     Ok(())
 }
@@ -1129,6 +1241,7 @@ fn closed_direct_driver_resolves_ambiguous_candidate_inline() -> Result<()> {
         pattern,
         &["A", "B", "C", "D"],
         &["B", "C"],
+        false,
         IncrementalBatch::Packed(&[2, 4, 4 | 8, 8, 16]),
         |input| {
             let n = input.symbols.automaton.num_symbols();
@@ -1204,6 +1317,7 @@ fn closed_direct_driver_supports_skip_to_first_and_last_with_exact_error_timing(
             pattern.clone(),
             &["A", "B", "C"],
             &["B"],
+            false,
             IncrementalBatch::Packed(&[2, 4, 2 | 8, 4, 8]),
             move |input| {
                 input.after_match_skip = skip(input.symbols.automaton.as_ref());
@@ -1269,6 +1383,7 @@ fn closed_direct_driver_enforces_start_anchor_at_partition_start_only() -> Resul
         pattern,
         &["A", "B"],
         &["B"],
+        false,
         IncrementalBatch::Packed(&[2, 4, 2, 4, 4, 4, 2, 4]),
         |_| {},
     )?;
@@ -1337,7 +1452,7 @@ fn static_rejection_and_required_tail_do_not_allocate_lane_state() -> Result<()>
                 result,
                 ClosedSegmentOutcome::Handoff {
                     row_idx: 0,
-                    skip_direct: SkipDirect::StaticFailure(0)
+                    skip_direct: SkipDirect::Failed { start: 0, .. }
                 }
             ));
         } else {
@@ -1378,6 +1493,7 @@ fn required_tail_does_not_skip_dynamic_and_guarded_symbols() -> Result<()> {
         pattern,
         &["A", "B"],
         &["A"],
+        false,
         IncrementalBatch::PackedWith(
             &[2, 2, 4, 2, 2],
             vec![(

@@ -368,6 +368,10 @@ impl LaneRunner<'_, '_, '_> {
             lane_scan,
             ..
         } = resources;
+        // The virtual EOF row only closes the candidate.
+        if current_row < partition_len {
+            scan_state.rejected_payload = false;
+        }
         let governor = &mut scan_state.governor;
         let lane = lane_scan.as_mut().expect("lane state exists");
         let mut eligible = masks.eligible;
@@ -518,6 +522,7 @@ impl LaneRunner<'_, '_, '_> {
             engine: &mut engine,
             lane,
             governor,
+            rejected_payload: &mut scan_state.rejected_payload,
             or_passes: masks.or_passes,
             row: absolute_row,
             candidate_start,
@@ -596,6 +601,7 @@ struct MatchAwareLaneEffects<'row, 'program, 'engine, 'state> {
     engine: &'row mut AggregateEngine<'engine, 'state>,
     lane: &'row mut LaneScanState,
     governor: &'row mut WorkGovernor,
+    rejected_payload: &'row mut bool,
     or_passes: u64,
     row: AbsoluteRow,
     candidate_start: AbsoluteRow,
@@ -666,6 +672,7 @@ impl MatchAwareLaneEffects<'_, '_, '_, '_> {
                 )
             };
             if probe.cached_decision() == Some(TransitionDecision::Reject) {
+                *self.rejected_payload = true;
                 return Ok(false);
             }
             Some((user, probe))
@@ -797,7 +804,10 @@ impl MatchAwareLaneEffects<'_, '_, '_, '_> {
             )?;
             match decision {
                 TransitionDecision::AcceptFinal => {}
-                TransitionDecision::Reject => return Ok(false),
+                TransitionDecision::Reject => {
+                    *self.rejected_payload = true;
+                    return Ok(false);
+                }
                 TransitionDecision::CheckHistory => {
                     return datafusion::common::internal_err!(
                         "MATCH_RECOGNIZE lane evaluator cannot request Deferred evaluation"
@@ -957,6 +967,7 @@ fn staged_successor_still_demands_a_fallible_define() {
         engine: &mut engine,
         lane: &mut lane,
         governor: &mut WorkGovernor::default(),
+        rejected_payload: &mut false,
         or_passes: bit,
         row,
         candidate_start: row,

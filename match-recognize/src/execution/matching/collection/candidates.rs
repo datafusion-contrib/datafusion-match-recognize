@@ -118,43 +118,32 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
     pub(super) fn finish_candidate_and_advance(&mut self, next_row: usize) -> Result<()> {
         // Share failed starts inside the candidate window, while allowing their
         // continuations to read the Halo or anchor-trimmed tail.
-        let scan_end = self
-            .setup
-            .provider_origin
-            .saturating_add(self.scan_ctx.scan_state.current_row);
-        let static_failure_handoff = matches!(
-            self.skip_direct,
-            SkipDirect::StaticFailure(row) if row == self.row_idx
-        );
-        // Seed `StaticStartSearch` from `next_row` (never a hardcoded
-        // `self.row_idx + 1` that would undo a replay-floor jump), and skip
-        // creating a search when the safe next-start floor already reached or
-        // passed the scanned extent or a mandatory `^` ends further starts.
+        let scan_end = match self.skip_direct {
+            SkipDirect::Failed { start, end } if start == self.row_idx => end,
+            _ => self
+                .setup
+                .provider_origin
+                .saturating_add(self.scan_ctx.scan_state.current_row),
+        };
+        // Start at the replay floor. It may already be past the failed span.
         if next_row < self.end_row
+            && !self.scan_ctx.scan_state.rejected_payload
             && self.scan_ctx.static_start_search.is_none()
             && self.min_match_rows > 0
-            && self.matcher.program.can_skip_candidate_evaluation()
-            && !self
-                .variant()
-                .automaton()
-                .has_mandatory_start_anchor_prefix()
-            && let Some(program) = self.variant().lane_scan_program()
-            && program.payload_symbols == 0
-            && let Some(threshold) = graph_work_threshold(program)
-            && (static_failure_handoff
-                || (next_row < scan_end
-                    && scan_end.saturating_sub(self.row_idx) >= threshold))
+            && next_row < scan_end
+            && let Some(threshold) = graph_work_threshold(self.variant(), self.matcher)
+            && scan_end.saturating_sub(self.row_idx) >= threshold
         {
             self.scan_ctx.static_start_search = StaticStartSearch::try_new(
                 self.variant(),
-                next_row,
-                self.end_row,
+                next_row..self.end_row,
                 self.read_end_row,
                 self.setup.final_flush,
+                scan_end,
                 &self.scan_ctx.lane_state_memory,
             )?;
         }
-        if matches!(self.skip_direct, SkipDirect::StaticFailure(_)) {
+        if matches!(self.skip_direct, SkipDirect::Failed { .. }) {
             self.skip_direct = SkipDirect::None;
         }
         self.scan_ctx.discard_candidate_scan();
@@ -351,35 +340,47 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         Ok(None)
     }
 
-    fn scan_candidate(&mut self, supports_direct: bool) -> Result<Step> {
-        if let SkipDirect::StaticFailure(row) = self.skip_direct
-            && row == self.row_idx
-        {
-            return Ok(Step::Failed(row + 1));
-        }
+    pub(super) fn advance_start_search(&mut self) -> Result<Option<ComputeStep>> {
         if let Some(mut search) = self.scan_ctx.static_start_search.take() {
             match search.advance(
                 &self.setup.provider,
+                &mut self.lane.row_masks,
                 self.setup.provider_origin,
                 self.end_row,
-                self.matcher.program.packed_lane_column.map(|column| {
-                    (
-                        self.setup.input_buffer,
-                        self.scan_ctx.partition.global_row_offset,
-                        column,
-                    )
-                }),
+                self.matcher
+                    .program
+                    .packed_lane_column
+                    .filter(|_| self.setup.variant.is_base())
+                    .map(|column| {
+                        (
+                            self.setup.input_buffer,
+                            self.scan_ctx.partition.global_row_offset,
+                            column,
+                        )
+                    }),
                 &mut self.scan_ctx.scan_state.governor,
                 self.yield_policy,
                 || self.matcher.is_aborted(),
             )? {
                 StaticSearchStep::Yield => {
                     self.scan_ctx.static_start_search = Some(search);
-                    return Ok(Step::Stop(self.yield_progress(ComputeStep::Yield)?));
+                    return self.yield_progress(ComputeStep::Yield).map(Some);
                 }
                 StaticSearchStep::Found(start) => self.row_idx = start.min(self.end_row),
                 StaticSearchStep::Exhausted => self.row_idx = self.end_row,
             }
+        }
+        Ok(None)
+    }
+
+    fn scan_candidate(&mut self, supports_direct: bool) -> Result<Step> {
+        if let SkipDirect::Failed { start: row, .. } = self.skip_direct
+            && row == self.row_idx
+        {
+            return Ok(Step::Failed(row + 1));
+        }
+        if let Some(step) = self.advance_start_search()? {
+            return Ok(Step::Stop(step));
         }
         let in_progress = self.scan_ctx.has_live_continuation();
         if !in_progress && self.row_idx >= self.end_row {
@@ -407,7 +408,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 }
             }
         }
-        if let SkipDirect::StaticFailure(row) = self.skip_direct
+        if let SkipDirect::Failed { start: row, .. } = self.skip_direct
             && row == self.row_idx
         {
             return Ok(Step::Failed(row + 1));
@@ -1071,10 +1072,10 @@ mod tests {
     ) -> Result<Option<StaticStartSearch>> {
         StaticStartSearch::try_new(
             scan.variant(),
-            start,
-            start_end,
+            start..start_end,
             end,
             final_input,
+            end,
             &scan.scan_ctx.lane_state_memory,
         )
     }
@@ -1090,6 +1091,7 @@ mod tests {
         let policy = budget.map_or(YieldPolicy::Disabled, YieldPolicy::from_test_budget);
         search.advance(
             &scan.setup.provider,
+            &mut scan.lane.row_masks,
             0,
             start_end,
             packed_col.map(|col| (scan.setup.input_buffer, 0, col)),
@@ -1487,7 +1489,7 @@ mod tests {
             let mut driver = fixture(256, 1024)?;
             let mut scan = candidates(&mut driver);
             scan.end_row = end;
-            scan.skip_direct = SkipDirect::StaticFailure(0);
+            scan.skip_direct = SkipDirect::Failed { start: 0, end: 256 };
             scan.finish_candidate_and_advance(1)?;
             assert!(scan.scan_ctx.static_start_search.is_some());
             assert!(!scan.candidate_is_idle());
@@ -1495,7 +1497,10 @@ mod tests {
             assert_eq!(scan.finish_window()?, ComputeStep::Complete);
             assert!(scan.candidate_is_idle());
             scan.row_idx = end - 1;
-            scan.skip_direct = SkipDirect::StaticFailure(end - 1);
+            scan.skip_direct = SkipDirect::Failed {
+                start: end - 1,
+                end,
+            };
             scan.finish_candidate_and_advance(end)?;
             assert!(scan.scan_ctx.static_start_search.is_none());
         }
@@ -1508,7 +1513,7 @@ mod tests {
             let mut driver = fixture(256, 1024)?;
             let mut scan = candidates(&mut driver);
             scan.row_idx = 1;
-            scan.skip_direct = SkipDirect::StaticFailure(0);
+            scan.skip_direct = SkipDirect::Failed { start: 0, end: 256 };
             assert!(!matches!(scan.scan_candidate(direct)?, Step::Failed(_)));
             assert!(scan.row_idx >= 1);
         }
@@ -1524,7 +1529,7 @@ mod tests {
             let mut scan = candidates(&mut driver);
             scan.scan_ctx.lane_state_memory =
                 Arc::new(MemoryConsumer::new("static search").register(&pool));
-            scan.skip_direct = SkipDirect::StaticFailure(0);
+            scan.skip_direct = SkipDirect::Failed { start: 0, end: 256 };
             scan.finish_candidate_and_advance(1)?;
             assert!(scan.scan_ctx.static_start_search.is_some());
             assert!(pool.reserved() > 0);
