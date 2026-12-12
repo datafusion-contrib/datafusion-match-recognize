@@ -22,6 +22,122 @@ use super::support::confidence::{matcher_metric, run_query_lines, run_query_with
 use super::support::*;
 
 #[tokio::test]
+async fn closed_partition_prunes_retries_after_a_stateful_prefix() -> TestResult<()> {
+    // The first 256 rows span exactly the allowed range. At row 256, 200
+    // completes the suspended match, while 105 invalidates only its first
+    // start. With no spike, neither an empty nor a short final batch should
+    // cause a new scan of every suffix.
+    for (batch, slice) in [(256, 0), (128, 1)] {
+        let mut config = MatchRecognizeConfig::default();
+        config.limits.yield_slice_micros = slice;
+        let ctx = ConfidenceContextBuilder::new(batch, 1, config)
+            .build()
+            .await?;
+        for (len, next, expected) in [
+            (256, 80, vec![]),
+            (257, 80, vec![]),
+            (257, 105, vec![]),
+            (257, 200, vec!["0 256"]),
+            (258, 105, vec!["1 257"]),
+        ] {
+            let query = format!(
+                "WITH events AS (
+                     SELECT value AS ts, CASE value WHEN 0 THEN 40 WHEN 256 THEN {next}
+                         WHEN 257 THEN 200 ELSE 80 END AS latency
+                     FROM range(0, {len})
+                 )
+                 SELECT * FROM events MATCH_RECOGNIZE (
+                     ORDER BY ts
+                     MEASURES FIRST(ts) AS start_ts, LAST(ts) AS end_ts
+                     ONE ROW PER MATCH
+                     PATTERN (steady+ spike)
+                     DEFINE steady AS MAX(steady.latency) - MIN(steady.latency) <= 40,
+                            spike AS latency > 150
+                 )"
+            );
+            let label = format!("batch={batch}, len={len}, next={next}");
+            let (rows, plan) = run_query_with_plan(&ctx, &query, &label).await?;
+            assert_eq!(rows, expected, "{label}");
+            assert!(
+                matcher_metric(plan.as_ref(), "replay_batches") > 0,
+                "{label}"
+            );
+            let starts = matcher_metric(plan.as_ref(), "route.scan.specialized")
+                + matcher_metric(plan.as_ref(), "route.scan.generic");
+            assert!((1..=2).contains(&starts), "{label}, starts={starts}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_tail_prunes_after_the_last_open_match_commits() -> TestResult<()> {
+    let mut config = MatchRecognizeConfig::default();
+    config.limits.yield_slice_micros = 0;
+    let ctx = ConfidenceContextBuilder::new(256, 1, config)
+        .build()
+        .await?;
+    // Both runs commit at row 255. The unbounded prefix cannot trim the open
+    // batch, while the bounded one sees dense markers and earns backoff.
+    for (repeat, period) in [("+", 256), ("{1,179}", 16)] {
+        let query = format!(
+            "WITH events AS (
+                 SELECT value AS seq, CASE WHEN value < 256 AND (value+1) % {period} = 0
+                     THEN -1 ELSE 1 END AS weight FROM range(0, 449)
+             )
+             SELECT * FROM events MATCH_RECOGNIZE (
+                 ORDER BY seq
+                 MEASURES FIRST(seq) AS lo, LAST(seq) AS hi
+                 ONE ROW PER MATCH
+                 PATTERN (W{repeat} Y)
+                 DEFINE W AS MIN(W.weight) >= 0, Y AS weight < 0
+             )"
+        );
+        let (rows, plan) = run_query_with_plan(&ctx, &query, repeat).await?;
+        let expected = (0..256)
+            .step_by(period)
+            .map(|lo| format!("{lo} {}", lo + period - 1))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, expected);
+        assert_eq!(matcher_metric(plan.as_ref(), "input_batches"), 2);
+        assert_eq!(matcher_metric(plan.as_ref(), "replay_batches"), 0);
+        let starts = matcher_metric(plan.as_ref(), "route.scan.specialized")
+            + matcher_metric(plan.as_ref(), "route.scan.generic");
+        assert_eq!(starts, rows.len(), "W{repeat} Y");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_prefix_preserves_the_earliest_start_between_batches() -> TestResult<()> {
+    // The first batch can rule out zero or just nine starts. A marker on
+    // the first row of a later batch completes the earliest surviving start.
+    for (batch, marker) in [(193, 386), (256, 768)] {
+        let ctx =
+            ConfidenceContextBuilder::new(batch, 1, MatchRecognizeConfig::default())
+                .build()
+                .await?;
+        let query = format!(
+            "SELECT * FROM range(0, {}) MATCH_RECOGNIZE (
+                 ORDER BY value
+                 MEASURES FIRST(value) AS first_row, LAST(value) AS last_row
+                 ONE ROW PER MATCH
+                 PATTERN (W{{1,247}} Y)
+                 DEFINE W AS MIN(W.value) >= 0, Y AS value = {marker}
+             )",
+            marker * 2 + 1
+        );
+        let (rows, plan) = run_query_with_plan(&ctx, &query, "bounded prefix").await?;
+        assert_eq!(rows, [format!("{} {marker}", marker - 247)]);
+        let starts = matcher_metric(plan.as_ref(), "route.scan.specialized")
+            + matcher_metric(plan.as_ref(), "route.scan.generic");
+        let batches = matcher_metric(plan.as_ref(), "input_batches");
+        assert!(starts <= batches, "starts={starts}, batches={batches}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn ordered_repeat_commits_one_transition_per_selected_row() -> TestResult<()> {
     let context = ConfidenceContextBuilder::new(3, 1, MatchRecognizeConfig::default())
         .build()

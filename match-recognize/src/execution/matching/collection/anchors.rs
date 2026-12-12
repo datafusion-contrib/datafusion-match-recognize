@@ -59,32 +59,45 @@ impl MatchAwareCandidates<'_, '_> {
             self.setup.final_flush,
         );
         let original_end = self.end_row;
-        let mut windows = std::mem::take(&mut self.matcher.services.anchors);
-        let result = if windows.key != Some(key)
-            && (!self.candidate_is_idle() || self.has_active_start())
-        {
-            // A growing head may already own a candidate which needs the newly
-            // readable rows (including precedence or a pending NEXT measure).
-            self.drive_window()
-        } else {
-            if windows.key != Some(key) {
-                let rows = original_end.saturating_sub(self.row_idx);
-                windows.key = Some(key);
-                windows.cutoff = windows.cutoff_backoff.cutoff(rows).then(|| {
-                    AnchorCutoff::new(
-                        self.row_idx..original_end,
-                        self.read_end_row,
-                        self.setup.final_flush,
-                        &plan.clauses,
-                        plan.start_mask,
-                    )
-                });
-                windows.range_end = original_end;
-                windows.batch = None;
-                windows.candidate_end = self.row_idx;
+        if self.matcher.services.anchors.key != Some(key) {
+            // Resolve precedence and pending NEXT against the full input,
+            // then check the remaining starts before admitting another.
+            if self.scan_ctx.has_live_continuation()
+                && let Some(step) = self.drive_candidate(false)?
+            {
+                return Ok(step);
             }
-            self.drive_packed_windows(plan, &mut windows, original_end)
-        };
+            if !self.candidate_is_idle() || self.has_active_start() {
+                // An in-progress static search owns its original window.
+                return self.drive_window();
+            }
+            let windows = &mut self.matcher.services.anchors;
+            // Starts left in a previously read prefix can retry the same rows
+            // many times. Closing a partial partition also gives us a new
+            // backward proof, even if the last match consumed the whole head.
+            // Neither check should consume or reset the dense sampling interval.
+            let retry = if self.setup.final_flush {
+                self.row_idx > self.scan_ctx.partition.absolute_partition_start
+            } else {
+                windows.key.is_some_and(|((id, _), _, end, _)| {
+                    id == head.0 && self.row_idx < end
+                })
+            };
+            windows.key = Some(key);
+            windows.cutoff = AnchorCutoff::try_new(
+                self.row_idx..original_end,
+                self.read_end_row,
+                self.setup.final_flush,
+                &plan.clauses,
+                plan.start_mask,
+            )
+            .and_then(|scan| windows.cutoff_backoff.cutoff(scan, retry));
+            windows.range_end = original_end;
+            windows.batch = None;
+            windows.candidate_end = self.row_idx;
+        }
+        let mut windows = std::mem::take(&mut self.matcher.services.anchors);
+        let result = self.drive_packed_windows(plan, &mut windows, original_end);
         self.matcher.services.anchors = windows;
         self.end_row = original_end;
         result
@@ -116,10 +129,7 @@ impl MatchAwareCandidates<'_, '_> {
                     &mut |n| governor.record_completed(n, || self.matcher.is_aborted()),
                 )?;
                 if let Some(range) = range {
-                    let rows = original_end - self.row_idx;
-                    windows
-                        .cutoff_backoff
-                        .finish_cutoff(rows, rows - range.len());
+                    windows.cutoff_backoff.finish_cutoff(cutoff, range.len());
                     self.row_idx = self.row_idx.max(range.start);
                     windows.range_end = range.end;
                     windows.cutoff = None;
