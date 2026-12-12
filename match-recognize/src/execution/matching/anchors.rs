@@ -37,13 +37,26 @@ impl AnchorBackoff {
         false
     }
 
-    pub(crate) fn cutoff(&mut self, rows: usize) -> bool {
-        rows >= 4096 || (rows >= 128 && self.due())
+    pub(crate) fn cutoff(
+        &mut self,
+        mut scan: AnchorCutoff,
+        retry: bool,
+    ) -> Option<AnchorCutoff> {
+        let rows = scan.original.len();
+        if rows < 128 {
+            return None;
+        }
+        scan.sampled = rows < 4096 && !retry;
+        (!scan.sampled || self.due()).then_some(scan)
     }
 
-    pub(crate) fn finish_cutoff(&mut self, rows: usize, trimmed: usize) {
-        if (128..4096).contains(&rows) {
-            self.finish_probe(trimmed >= rows.div_ceil(4));
+    pub(crate) fn finish_cutoff(&mut self, scan: &AnchorCutoff, retained: usize) {
+        if scan.sampled {
+            let rows = scan.original.len();
+            // A missing event on open input rules out every start that
+            // has reached its deadline, even if most starts still need input.
+            let missing = !scan.closed && scan.unresolved != 0;
+            self.finish_probe(missing || rows - retained >= rows.div_ceil(4));
         }
     }
 
@@ -204,19 +217,20 @@ pub(crate) struct AnchorCutoff {
     row: usize,
     closed: bool,
     backwards: bool,
+    sampled: bool,
     unresolved: u8,
     interest: u64,
     start_mask: u64,
 }
 
 impl AnchorCutoff {
-    pub(crate) fn new(
+    pub(crate) fn try_new(
         starts: Range<usize>,
         read_end: usize,
         closed: bool,
         clauses: &[RequiredAnchor],
         start_mask: u64,
-    ) -> Self {
+    ) -> Option<Self> {
         let mut scan = Self {
             original: starts.clone(),
             starts,
@@ -224,12 +238,13 @@ impl AnchorCutoff {
             row: read_end,
             closed,
             backwards: closed,
+            sampled: false,
             unresolved: 0,
             interest: 0,
             start_mask,
         };
         scan.reset_direction(clauses);
-        scan
+        (scan.unresolved != 0).then_some(scan)
     }
 
     fn reset_direction(&mut self, clauses: &[RequiredAnchor]) {
@@ -240,8 +255,15 @@ impl AnchorCutoff {
         } else {
             self.original.start
         };
+        // On open input a missing anchor cannot rule out even the earliest
+        // start until its maximum offset lies strictly before read_end.
+        let available = self.read_end.saturating_sub(self.original.start);
         for (i, c) in clauses.iter().enumerate() {
-            if self.backwards || (c.max_before.is_some() && c.mask != self.start_mask) {
+            if self.backwards
+                || (c.mask != self.start_mask
+                    && c.max_before
+                        .is_some_and(|max| self.closed || max < available))
+            {
                 self.unresolved |= 1 << i;
                 self.interest |= c.mask;
             }
@@ -385,7 +407,8 @@ mod tests {
         for budget in [1, 2, 3, 7] {
             let mut governor = WorkGovernor::default();
             let policy = YieldPolicy::from_test_budget(budget);
-            let mut scan = AnchorCutoff::new(origin..end, end, true, &clause, 1);
+            let mut scan =
+                AnchorCutoff::try_new(origin..end, end, true, &clause, 1).unwrap();
             let mut yields = 0;
             loop {
                 if let Some(range) = scan.step(
@@ -415,11 +438,15 @@ mod tests {
             min_before: 2,
             max_before: Some(5),
         }];
+        // With exactly five rows the next input can still satisfy start 11.
+        assert!(AnchorCutoff::try_new(11..16, 16, false, &clauses, 1).is_none());
+        assert!(AnchorCutoff::try_new(11..17, 17, false, &clauses, 1).is_some());
         let mut words = [0u64; 16];
         // Too early for starts in this head. The next eligible bit may land at row 27.
         words[0] = 4;
         for closed in [false, true] {
-            let mut scan = AnchorCutoff::new(11..27, 27, closed, &clauses, 1);
+            let mut scan =
+                AnchorCutoff::try_new(11..27, 27, closed, &clauses, 1).unwrap();
             loop {
                 if let Some(range) =
                     scan.step(&clauses, |_, _| Ok((11, &words[..])), &mut |_| Ok(()))?
@@ -476,15 +503,49 @@ mod tests {
     }
 
     #[test]
-    fn dense_backoff_and_two_slice_probe_choose_only_a_useful_bounded_clause() {
+    fn only_eligible_samples_advance_dense_cutoff_backoff() {
+        let clauses = [RequiredAnchor {
+            mask: 2,
+            min_before: 1,
+            max_before: Some(200),
+        }];
         let mut backoff = AnchorBackoff::default();
-        assert!(!backoff.cutoff(127));
-        assert!(backoff.cutoff(250));
-        backoff.finish_cutoff(250, 0);
-        assert!(!backoff.cutoff(250));
-        assert!(backoff.cutoff(250));
-        backoff.finish_cutoff(250, 0);
-        assert!(backoff.cutoff(4096));
+        let mut check = |words: &[u64], closed, retry| {
+            let rows = words.len();
+            let mut scan = AnchorCutoff::try_new(0..rows, rows, closed, &clauses, 1)
+                .and_then(|scan| backoff.cutoff(scan, retry))?;
+            loop {
+                if let Some(range) = scan
+                    .step(&clauses, |_, _| Ok((0, words)), &mut |_| Ok(()))
+                    .unwrap()
+                {
+                    backoff.finish_cutoff(&scan, range.len());
+                    return Some(range);
+                }
+            }
+        };
+        let dense = [2; 250];
+        let quiet = [0; 250];
+        assert!(check(&quiet[..127], true, true).is_none());
+        // All 50 eligible starts were pruned, even though 200 are still live.
+        assert_eq!(check(&quiet, false, false), Some(50..250));
+        assert_eq!(check(&dense, false, false), Some(0..250));
+        // An open window too short to trim and a profitable closing check
+        // both leave the first one-window skip intact.
+        assert!(check(&dense[..200], false, false).is_none());
+        assert_eq!(check(&quiet, true, true), Some(250..250));
+        assert!(check(&dense, false, false).is_none());
+        assert!(check(&dense, false, false).is_some());
+        assert!(check(&[2; 4096], false, false).is_some());
+        assert!(check(&quiet, false, true).is_some());
+        assert!(check(&dense, false, false).is_none());
+        assert!(check(&dense, false, false).is_none());
+        assert!(check(&dense, false, false).is_some());
+    }
+
+    #[test]
+    fn two_slice_probe_chooses_only_a_useful_bounded_clause() {
+        let mut backoff = AnchorBackoff::default();
         assert!(!backoff.probe(255, true));
         assert!(backoff.probe(256, true));
         let clauses = [
@@ -504,6 +565,9 @@ mod tests {
                 max_before: Some(4),
             },
         ];
+        // The start mask and an unbounded requirement cannot trim open input.
+        assert!(AnchorCutoff::try_new(0..250, 250, false, &clauses[..2], 1).is_none());
+        assert!(AnchorCutoff::try_new(0..250, 250, true, &clauses[..2], 1).is_some());
         let mut probe = AnchorProbe::default();
         let mut half = [1; 64];
         half[13] |= 4;

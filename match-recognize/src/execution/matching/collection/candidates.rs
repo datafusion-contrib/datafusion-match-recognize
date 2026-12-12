@@ -321,30 +321,37 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             && supports_direct;
 
         loop {
-            let step = self.scan_candidate(supports_direct)?;
-            match step {
-                Step::Stop(output) => return Ok(output),
-                Step::Selected(winner) => {
-                    let Some(cursor) = self.emit_selected_output(winner)? else {
-                        return Ok(ComputeStep::Yield);
-                    };
-                    self.row_idx = cursor.row_idx;
-                }
-                Step::Failed(next) => {
-                    self.finish_candidate_and_advance(next)?;
-                }
-            }
-            if self.take_yield_if_due_hot() {
-                return self.yield_progress(ComputeStep::Yield);
+            if let Some(step) = self.drive_candidate(supports_direct)? {
+                return Ok(step);
             }
         }
     }
 
-    fn scan_candidate(&mut self, supports_direct: bool) -> Result<Step> {
-        if self.stop_on_output && self.pending_output.len() > self.pending_output_at_start
-        {
-            return Ok(Step::Stop(self.yield_progress(ComputeStep::Yield)?));
+    /// Return `None` at the boundary where a new start may be admitted.
+    pub(super) fn drive_candidate(
+        &mut self,
+        supports_direct: bool,
+    ) -> Result<Option<ComputeStep>> {
+        match self.scan_candidate(supports_direct)? {
+            Step::Stop(step) => return Ok(Some(step)),
+            Step::Selected(winner) => {
+                let Some(cursor) = self.emit_selected_output(winner)? else {
+                    return Ok(Some(ComputeStep::Yield));
+                };
+                self.row_idx = cursor.row_idx;
+            }
+            Step::Failed(next) => self.finish_candidate_and_advance(next)?,
         }
+        if self.take_yield_if_due_hot()
+            || (self.stop_on_output
+                && self.pending_output.len() > self.pending_output_at_start)
+        {
+            return self.yield_progress(ComputeStep::Yield).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn scan_candidate(&mut self, supports_direct: bool) -> Result<Step> {
         if let SkipDirect::StaticFailure(row) = self.skip_direct
             && row == self.row_idx
         {

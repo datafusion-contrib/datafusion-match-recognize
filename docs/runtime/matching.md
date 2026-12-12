@@ -230,6 +230,21 @@ samples before jumping on long batches, and skips cutoff scans below 128 rows.
 Pending errors, demanded predicates with observable effects, empty matches,
 unmatched-row output, and Halo scans retain ordinary start search.
 
+When input grows, the scanner resumes any suspended match with the full
+readable input before checking the remaining starts. On open input it attempts
+a cutoff only if a required event has a bounded offset that has already passed
+for the earliest start. Dense events increase the interval between checks
+on fresh input across batches. Windows too short to rule out any starts
+leave that interval unchanged.
+
+The scanner checks starts left in previously read rows independently of that
+interval. Closing a partially consumed partition also gives its remaining
+starts a backward check, even if the previous batch ended with a completed
+match. For `A+ B` with a stateful `A` and a static `B`, a future
+`B` remains possible until the partition closes. The scanner can then use the
+packed predicates to prove that no `B` remains and avoid scanning the same
+long run of `A` from every subsequent row.
+
 ### Static candidate boundaries
 
 Static inputs use the same candidate continuation as stateful inputs. Mandatory
