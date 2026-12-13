@@ -141,11 +141,14 @@ even when the output field count already matches; equal names and types do not i
 An empty retained-source list is valid for summary-only output.
 Retained prepared window fields carry their full source-based window expression
 and output position. Retained one-row summary fields carry their canonical
-aggregate identity (`summary_output_fields`) and output position so import
-aligns summary slots by identity rather than ordinal suffix even when upstream
-optimizations or input sanitization change `COUNT` folding. Import compares
-those expressions with the rebuilt outputs; display names containing source
-aliases or ordinal suffixes are not stable identities.
+aggregate identity (`summary_output_fields`) and output position. Import
+aligns summary slots by identity even when upstream optimizations or input
+sanitization change `COUNT` folding. Before comparing aggregate arguments,
+it applies DataFusion's type coercion to both the decoded and rebuilt
+expressions. This preserves a computed input shared by `DEFINE` and
+`MEASURES` when only one expression already contains implicit widening
+casts. Display names containing source aliases or ordinal suffixes are
+not stable identities.
 
 ## Exporting a Plan
 
