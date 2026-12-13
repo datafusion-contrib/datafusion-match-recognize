@@ -50,6 +50,10 @@ fn try_compare_position_tracking<E: crate::core::PositionHistoryEntry>(
 ) -> Result<bool> {
     match (a, b) {
         (Some(pa), Some(pb)) => {
+            if pa.shares_storage(pb) {
+                completed(1)?;
+                return Ok(true);
+            }
             if pa.iter().len() != pb.iter().len() {
                 completed(1)?;
                 return Ok(false);

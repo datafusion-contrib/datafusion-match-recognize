@@ -438,6 +438,11 @@ impl<E: PositionHistoryEntry> HistoryTable<E> {
     pub(crate) fn fingerprint(&self) -> u64 {
         self.1
     }
+
+    #[inline]
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl<E: PositionHistoryEntry> std::ops::Index<usize> for HistoryTable<E> {
@@ -1357,6 +1362,75 @@ mod tests {
                 vec![(offset(0), 1), (offset(1), 1)]
             };
             assert_eq!(fork[index].as_slice(), expected);
+        }
+
+        // Shared slots compare equal in O(1) even after another slot detaches;
+        // detached slots still walk every entry.
+        let long = AggregationPositions::try_from_entries((0..64).map(offset)).unwrap();
+        let base = PositionTrackingSet::new(
+            vec![
+                long,
+                AggregationPositions::try_from_entries([offset(0)]).unwrap(),
+            ]
+            .into_boxed_slice(),
+        );
+        let shared = base.clone();
+        let mut work = 0;
+        assert!(
+            super::super::try_compare_position_tracking(
+                Some(&base),
+                Some(&shared),
+                &mut |u| {
+                    work += u;
+                    Ok(())
+                }
+            )
+            .unwrap()
+        );
+        assert_eq!(work, 1);
+
+        let mut left = base.clone();
+        let mut right = base;
+        left.try_append(aggregate(1, 2), offset(1)).unwrap();
+        right.try_append(aggregate(1, 2), offset(1)).unwrap();
+        assert!(!left.shares_storage(&right));
+        assert!(Arc::ptr_eq(&left.0[0], &right.0[0]));
+        let mut work = 0;
+        assert!(
+            super::super::try_compare_position_tracking(
+                Some(&left),
+                Some(&right),
+                &mut |u| {
+                    work += u;
+                    Ok(())
+                }
+            )
+            .unwrap()
+        );
+        // 1 step for shared 64-entry slot 0 + 2 steps for detached 2-entry slot 1.
+        assert_eq!(work, 3);
+    }
+
+    #[test]
+    fn shared_and_detached_primitive_sets_keep_nan_unequal() {
+        use super::{AggregateValue, PrimitiveValueSet};
+
+        let nan = AggregateValue::Float64(f64::NAN);
+        let base = PrimitiveValueSet::new(vec![nan].into_boxed_slice());
+        let shared = base.clone();
+        let detached = PrimitiveValueSet::new(vec![nan].into_boxed_slice());
+        for other in [&shared, &detached] {
+            let mut work = 0;
+            assert!(
+                !base
+                    .try_eq(other, &mut |u| {
+                        work += u;
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_ne!(base, *other);
+            assert_eq!(work, 1);
         }
     }
 }
