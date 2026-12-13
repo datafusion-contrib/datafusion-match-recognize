@@ -78,22 +78,23 @@ fn test_case(
     )
 }
 
-fn case_with_aggregate(
+fn recording_price_setup(
     prices: Vec<i64>,
     expected: ArrayRef,
     volatile: bool,
-    function: Arc<AggregateUDF>,
-    lhs: Arc<dyn PhysicalExpr>,
-) -> Result<TestHarness> {
+    extra_history_fields: Vec<Field>,
+) -> Result<(BatchCollection, Arc<Schema>, Inputs, Arc<dyn PhysicalExpr>)> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("price", DataType::Int64, false),
         Field::new("expected", expected.data_type().clone(), false),
     ]));
-    let history = Arc::new(Schema::new(vec![
+    let mut history_fields = vec![
         schema.field(0).clone(),
         schema.field(1).clone(),
         MatchMetadataColumn::PathId.arrow_field().as_ref().clone(),
-    ]));
+    ];
+    history_fields.extend(extra_history_fields);
+    let history = Arc::new(Schema::new(history_fields));
     let collection = BatchCollection::try_new(
         vec![RecordBatch::try_new(
             Arc::clone(&schema),
@@ -103,7 +104,7 @@ fn case_with_aggregate(
     )?;
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let counts = Arc::clone(&inputs);
-    let utf = create_udf(
+    let udf = create_udf(
         "record_price",
         vec![DataType::Int64],
         DataType::Int64,
@@ -123,11 +124,24 @@ fn case_with_aggregate(
     );
     let input: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
         "record_price",
-        Arc::new(utf),
+        Arc::new(udf),
         vec![Arc::new(Column::new("price", 0))],
         Arc::new(history.field(0).clone()),
         Arc::new(ConfigOptions::new()),
     ));
+    Ok((collection, history, inputs, input))
+}
+
+fn aggregate_case(
+    prices: Vec<i64>,
+    expected: ArrayRef,
+    volatile: bool,
+    function: Arc<AggregateUDF>,
+    lhs: Arc<dyn PhysicalExpr>,
+    symbol_count: usize,
+) -> Result<(TestHarness, Vec<SymbolId>)> {
+    let (collection, history, inputs, input) =
+        recording_price_setup(prices, expected, volatile, Vec::new())?;
     let aggregate = Arc::new(
         AggregateExprBuilder::new(function, vec![input])
             .schema(Arc::clone(&history))
@@ -158,33 +172,62 @@ fn case_with_aggregate(
             )),
         ],
     )?;
+    let mut expressions = vec![None];
+    let mut names = vec![None];
+    let mut symbols = Vec::with_capacity(symbol_count);
+    for idx in 1..=symbol_count {
+        expressions.push(Some(Arc::clone(&predicate)));
+        names.push(Some(if symbol_count == 1 {
+            "A".to_owned()
+        } else {
+            format!("S{idx}")
+        }));
+        symbols.push(SymbolId::try_new(idx, symbol_count + 1).unwrap());
+    }
     let factory = DeferredEvaluatorFactory::try_new(
         history,
         vec![op],
         DeferredPredicateProgram {
-            expressions: vec![None, Some(predicate)],
+            expressions,
             schema: result,
             extra_columns: vec![1],
         },
-        &[None, Some("A".to_owned())],
+        &names,
     )?;
-    Ok(TestHarness {
-        factory,
-        collection,
-        inputs,
-    })
+    Ok((
+        TestHarness {
+            factory,
+            collection,
+            inputs,
+        },
+        symbols,
+    ))
 }
 
-fn path(row: usize, parent: Option<u32>, depth: u32) -> PathNode {
+fn case_with_aggregate(
+    prices: Vec<i64>,
+    expected: ArrayRef,
+    volatile: bool,
+    function: Arc<AggregateUDF>,
+    lhs: Arc<dyn PhysicalExpr>,
+) -> Result<TestHarness> {
+    Ok(aggregate_case(prices, expected, volatile, function, lhs, 1)?.0)
+}
+
+fn path_sym(row: usize, sym: usize, parent: Option<u32>, depth: u32) -> PathNode {
     PathNode {
         step: PathStep {
             row: AbsoluteRow::new(row as u64),
-            sym: Sym::from_index(1),
+            sym: Sym::from_index(sym),
             excluded: false,
         },
         prev: parent,
         depth,
     }
+}
+
+fn path(row: usize, parent: Option<u32>, depth: u32) -> PathNode {
+    path_sym(row, 1, parent, depth)
 }
 
 fn memory(bytes: usize) -> (Arc<dyn MemoryPool>, MemoryReservation) {
@@ -210,7 +253,27 @@ fn verdict_in(
     node: u32,
     part: std::ops::Range<usize>,
 ) -> Result<bool> {
-    h.begin(node, SymbolId::try_new(1, 2).unwrap(), 1)?;
+    verdict_step(
+        h,
+        tc,
+        arena,
+        node,
+        SymbolId::try_new(1, 2).unwrap(),
+        1,
+        part,
+    )
+}
+
+fn verdict_step(
+    h: &mut CandidateHistory,
+    tc: &TestHarness,
+    arena: &[PathNode],
+    node: u32,
+    sym: SymbolId,
+    match_number: u64,
+    part: std::ops::Range<usize>,
+) -> Result<bool> {
+    h.begin(node, sym, match_number)?;
     let mut checkpoints = 0;
     loop {
         let mut work = 0;
@@ -346,30 +409,47 @@ fn candidate_history_truncates_volatile_prefixes_and_releases_memory() -> Result
 // The scalar result of this opaque UDAF distinguishes two legal native update
 // groupings by floating rounding. A branch must replay the original grouping.
 #[derive(Debug, Default)]
-struct BatchFloatSum(f64);
+struct BatchFloatSum {
+    sum: f64,
+    payload: Vec<u8>,
+    payload_bytes: usize,
+}
+
+impl BatchFloatSum {
+    fn with_payload(payload_bytes: usize) -> Self {
+        Self {
+            sum: 0.0,
+            payload: Vec::new(),
+            payload_bytes,
+        }
+    }
+}
 
 impl Accumulator for BatchFloatSum {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let input = values[0].as_any().downcast_ref::<Int64Array>().unwrap();
-        self.0 += input.iter().flatten().map(|v| v as f64).sum::<f64>();
+        self.sum += input.iter().flatten().map(|v| v as f64).sum::<f64>();
+        if self.payload_bytes > 0 && self.payload.is_empty() {
+            self.payload = vec![0u8; self.payload_bytes];
+        }
         Ok(())
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        Ok(ScalarValue::Int64(Some(self.0 as i64)))
+        Ok(ScalarValue::Int64(Some(self.sum as i64)))
     }
 
     fn size(&self) -> usize {
-        size_of::<Self>()
+        size_of::<Self>() + self.payload.capacity()
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(vec![ScalarValue::Float64(Some(self.0))])
+        Ok(vec![ScalarValue::Float64(Some(self.sum))])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         let partials = states[0].as_any().downcast_ref::<Float64Array>().unwrap();
-        self.0 += partials.iter().flatten().sum::<f64>();
+        self.sum += partials.iter().flatten().sum::<f64>();
         Ok(())
     }
 }
@@ -639,41 +719,6 @@ fn candidate_history_bounds_lookbehind_chunks_clamps_partition_and_skips_boundar
     Ok(())
 }
 
-fn path_sym(row: usize, sym: usize, parent: Option<u32>, depth: u32) -> PathNode {
-    PathNode {
-        step: PathStep {
-            row: AbsoluteRow::new(row as u64),
-            sym: Sym::from_index(sym),
-            excluded: false,
-        },
-        prev: parent,
-        depth,
-    }
-}
-
-fn verdict_for_symbol(
-    h: &mut CandidateHistory,
-    tc: &TestHarness,
-    arena: &[PathNode],
-    node: u32,
-    sym: SymbolId,
-    end: usize,
-) -> Result<bool> {
-    h.begin(node, sym, 1)?;
-    loop {
-        let mut work = 0;
-        let mut tick = |n: usize| -> Result<()> {
-            work += n;
-            Ok(())
-        };
-        let ans = h.advance(&tc.collection, arena, 0, 0, end, &mut tick)?;
-        assert!(work > 0);
-        if let Some(accepted) = ans {
-            return Ok(accepted);
-        }
-    }
-}
-
 fn two_symbol_filtered_case(
     prices: Vec<i64>,
     expected: Vec<i64>,
@@ -683,54 +728,15 @@ fn two_symbol_filtered_case(
 ) -> Result<(TestHarness, SymbolId, SymbolId)> {
     let sym_a = SymbolId::try_new(1, 3).unwrap();
     let sym_b = SymbolId::try_new(2, 3).unwrap();
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("price", DataType::Int64, false),
-        Field::new("expected", DataType::Int64, false),
-    ]));
-    let history = Arc::new(Schema::new(vec![
-        schema.field(0).clone(),
-        schema.field(1).clone(),
-        MatchMetadataColumn::PathId.arrow_field().as_ref().clone(),
-        Field::new("is_a", DataType::Boolean, true),
-        Field::new("is_b", DataType::Boolean, true),
-    ]));
-    let collection = BatchCollection::try_new(
-        vec![RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from(prices)),
-                Arc::new(Int64Array::from(expected)),
-            ],
-        )?],
-        schema,
+    let (collection, history, inputs, input) = recording_price_setup(
+        prices,
+        Arc::new(Int64Array::from(expected)),
+        volatile,
+        vec![
+            Field::new("is_a", DataType::Boolean, true),
+            Field::new("is_b", DataType::Boolean, true),
+        ],
     )?;
-    let inputs = Arc::new(Mutex::new(Vec::new()));
-    let counts = Arc::clone(&inputs);
-    let udf = create_udf(
-        "record_price_ab",
-        vec![DataType::Int64],
-        DataType::Int64,
-        if volatile {
-            Volatility::Volatile
-        } else {
-            Volatility::Immutable
-        },
-        Arc::new(move |args: &[ColumnarValue]| {
-            let ColumnarValue::Array(array) = &args[0] else {
-                unreachable!("price column")
-            };
-            let values = array.as_any().downcast_ref::<Int64Array>().unwrap();
-            counts.lock().unwrap().push(values.values().to_vec());
-            Ok(args[0].clone())
-        }),
-    );
-    let input: Arc<dyn PhysicalExpr> = Arc::new(ScalarFunctionExpr::new(
-        "record_price_ab",
-        Arc::new(udf),
-        vec![Arc::new(Column::new("price", 0))],
-        Arc::new(history.field(0).clone()),
-        Arc::new(ConfigOptions::new()),
-    ));
     let mk_op = |alias: &str, filter_col: &str, filter_idx: usize| -> Result<_> {
         let aggregate = Arc::new(
             AggregateExprBuilder::new(Arc::clone(&function), vec![Arc::clone(&input)])
@@ -815,15 +821,13 @@ fn two_symbol_filtered_case(
 }
 
 #[test]
-fn excluded_sibling_proposals_reuse_parent_for_grouping_invariant_aggregates()
--> Result<()> {
+fn excluded_sibling_parent_reuse_and_exact_grouping_transcript() -> Result<()> {
+    let mut transcript = Vec::new();
     let n = 32usize;
     let prices: Vec<i64> = (1..=n as i64).collect();
     let expected_accept: Vec<i64> =
         (0..n).map(|k| prices[..k].iter().sum::<i64>()).collect();
-    let expected_reject = vec![-1i64; n];
-
-    for (accepting, expected) in [(true, expected_accept), (false, expected_reject)] {
+    for (accepting, expected) in [(true, expected_accept), (false, vec![-1; n])] {
         let (tc, _sym_a, sym_b) = two_symbol_filtered_case(
             prices.clone(),
             expected,
@@ -835,44 +839,49 @@ fn excluded_sibling_proposals_reuse_parent_for_grouping_invariant_aggregates()
         let mut h = tc.factory.candidate_history(&reservation)?;
         let mut nodes = vec![path_sym(0, 1, None, 0)];
         let mut last_a = 0u32;
+        let mut sample = Vec::new();
         for row in 1..n {
             let b_idx = nodes.len() as u32;
             nodes.push(path_sym(row, 2, Some(last_a), row as u32));
-            assert_eq!(
-                verdict_for_symbol(&mut h, &tc, &nodes, b_idx, sym_b, n)?,
-                accepting
-            );
-            if !accepting {
+            let g0 = h.gathered_rows();
+            let ok = verdict_step(&mut h, &tc, &nodes, b_idx, sym_b, 1, 0..n)?;
+            assert_eq!(ok, accepting);
+            if !ok {
                 h.discard(b_idx);
                 nodes.pop();
+            }
+            if row <= 2 {
+                sample.push(format!("r{row}(n{b_idx})=+{}", h.gathered_rows() - g0));
             }
             let next_a = nodes.len() as u32;
             nodes.push(path_sym(row, 1, Some(last_a), row as u32));
             last_a = next_a;
         }
-        // First check gathers [A0, B1] (2 rows); each subsequent sibling reuses
-        // its A parent and gathers only [A_{k-1}, B_k] (2 rows) in 3 trace visits.
         assert_eq!(h.gathered_rows(), (2 * (n - 1)) as u64);
-        assert_eq!(h.replayed_rows(), 0);
         assert_eq!(h.trace_visits(), (3 * (n - 1) - 1) as u64);
-
-        // Truncating past the last reused parent invalidates live state.
-        let before = h.gathered_rows();
+        let (g0, r0, b0, t0) = (
+            h.gathered_rows(),
+            h.replayed_rows(),
+            h.boundary_searches,
+            h.truncate_scans,
+        );
         h.truncate(0);
         let b_idx = nodes.len() as u32;
         nodes.push(path_sym(n - 1, 2, Some(last_a), n as u32));
-        let _ = verdict_for_symbol(&mut h, &tc, &nodes, b_idx, sym_b, n)?;
-        assert_eq!(h.gathered_rows(), before + (n + 1) as u64);
+        let ok = verdict_step(&mut h, &tc, &nodes, b_idx, sym_b, 1, 0..n)?;
+        transcript.push(format!(
+            "sum_a ({}, n={n}): {} -> total={g0} replayed={r0} bsearch={b0} tscan={t0}; truncate(0) -> tscan={} gathered=+{} ({})",
+            if accepting { "accept" } else { "reject+discard" },
+            sample.join(" "),
+            h.truncate_scans,
+            h.gathered_rows() - g0,
+            if ok { "accept" } else { "reject" },
+        ));
         drop(h);
         assert_eq!(pool.reserved(), 0);
     }
-    Ok(())
-}
 
-#[test]
-fn excluded_sibling_opaque_and_volatile_aggregates_preserve_exact_grouping() -> Result<()>
-{
-    let native = Arc::new(create_udaf(
+    let opaque = Arc::new(create_udaf(
         "batch_float_sum_sibling",
         vec![DataType::Int64],
         Arc::new(DataType::Int64),
@@ -881,35 +890,31 @@ fn excluded_sibling_opaque_and_volatile_aggregates_preserve_exact_grouping() -> 
         Arc::new(vec![DataType::Float64]),
     ));
     let large = 1_i64 << 53;
-    // Exact update_batch([1, large, -large]) evaluates ((1 + large) - large) = 0,
-    // whereas splitting at A0 into [1]; [large, -large] would produce 1 + 0 = 1.
-    let (tc, _sym_a, sym_b) = two_symbol_filtered_case(
+    let (tc_o, _sym_a, sym_b) = two_symbol_filtered_case(
         vec![1, large, -large, 0],
         vec![0, 1, 0, 0],
         false,
-        native,
+        opaque,
         false,
     )?;
-    let (pool, reservation) = memory(8 << 20);
-    let mut h = tc.factory.candidate_history(&reservation)?;
-    let nodes = [
+    let (pool_o, res_o) = memory(8 << 20);
+    let mut h_o = tc_o.factory.candidate_history(&res_o)?;
+    let nodes_o = [
         path_sym(0, 1, None, 0),
         path_sym(1, 2, Some(0), 1),
         path_sym(1, 1, Some(0), 1),
         path_sym(2, 1, Some(2), 2),
         path_sym(3, 2, Some(3), 3),
     ];
-    assert!(verdict_for_symbol(&mut h, &tc, &nodes, 1, sym_b, 4)?);
-    assert!(verdict_for_symbol(&mut h, &tc, &nodes, 4, sym_b, 4)?);
-    assert_eq!(
-        *tc.inputs.lock().unwrap(),
-        vec![vec![1], vec![1, large, -large]]
-    );
-    drop(h);
-    assert_eq!(pool.reserved(), 0);
+    let o1 = verdict_step(&mut h_o, &tc_o, &nodes_o, 1, sym_b, 1, 0..4)?;
+    let o4 = verdict_step(&mut h_o, &tc_o, &nodes_o, 4, sym_b, 1, 0..4)?;
+    transcript.push(format!(
+        "opaque BatchFloatSum: B1={o1} B4={o4} inputs={:?}",
+        *tc_o.inputs.lock().unwrap()
+    ));
+    drop(h_o);
+    assert_eq!(pool_o.reserved(), 0);
 
-    // Volatile aggregates must not save or reuse deltas under an A parent on a
-    // rejected or unrelated B sibling.
     let (tc_v, _sym_a, sym_b) = two_symbol_filtered_case(
         vec![5, 7, 11],
         vec![0, -1, 12],
@@ -920,24 +925,34 @@ fn excluded_sibling_opaque_and_volatile_aggregates_preserve_exact_grouping() -> 
     let (pool_v, res_v) = memory(8 << 20);
     let mut h_v = tc_v.factory.candidate_history(&res_v)?;
     let mut nodes_v = vec![path_sym(0, 1, None, 0), path_sym(1, 2, Some(0), 1)];
-    assert!(!verdict_for_symbol(&mut h_v, &tc_v, &nodes_v, 1, sym_b, 3)?);
+    let v1 = verdict_step(&mut h_v, &tc_v, &nodes_v, 1, sym_b, 1, 0..3)?;
     h_v.discard(1);
     nodes_v.pop();
-    nodes_v.push(path_sym(1, 1, Some(0), 1));
-    nodes_v.push(path_sym(2, 2, Some(1), 2));
-    assert!(verdict_for_symbol(&mut h_v, &tc_v, &nodes_v, 2, sym_b, 3)?);
-    assert_eq!(*tc_v.inputs.lock().unwrap(), vec![vec![5], vec![5, 7]]);
+    nodes_v.extend([path_sym(1, 1, Some(0), 1), path_sym(2, 2, Some(1), 2)]);
+    let v2 = verdict_step(&mut h_v, &tc_v, &nodes_v, 2, sym_b, 1, 0..3)?;
+    transcript.push(format!(
+        "volatile SUM(A.price): B1={v1}+discard B2={v2} inputs={:?}",
+        *tc_v.inputs.lock().unwrap()
+    ));
     drop(h_v);
     assert_eq!(pool_v.reserved(), 0);
+
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+sum_a (accept, n=32): r1(n1)=+2 r2(n3)=+2 -> total=62 replayed=0 bsearch=0 tscan=0; truncate(0) -> tscan=1 gathered=+33 (reject)
+sum_a (reject+discard, n=32): r1(n1)=+2 r2(n2)=+2 -> total=62 replayed=0 bsearch=0 tscan=0; truncate(0) -> tscan=1 gathered=+33 (reject)
+opaque BatchFloatSum: B1=true B4=true inputs=[[1], [1, 9007199254740992, -9007199254740992]]
+volatile SUM(A.price): B1=false+discard B2=true inputs=[[5], [5, 7]]"
+    );
     Ok(())
 }
 
 #[test]
-fn alternating_deferred_symbols_keep_per_symbol_state_and_boundaries() -> Result<()> {
+fn alternating_symbols_and_boundary_replay_transcript() -> Result<()> {
     let n = 32usize;
     let prices: Vec<i64> = (1..=n as i64).collect();
-    let mut sum_a = 0i64;
-    let mut sum_b = 0i64;
+    let (mut sum_a, mut sum_b) = (0i64, 0i64);
     let expected: Vec<i64> = prices
         .iter()
         .enumerate()
@@ -962,19 +977,189 @@ fn alternating_deferred_symbols_keep_per_symbol_state_and_boundaries() -> Result
     let mut h = tc.factory.candidate_history(&reservation)?;
     let mut nodes = Vec::with_capacity(n);
     for i in 0..n {
-        let sym_idx = if i % 2 == 0 { 1 } else { 2 };
-        let sym = if i % 2 == 0 { sym_a } else { sym_b };
+        let (sym_idx, sym) = if i % 2 == 0 { (1, sym_a) } else { (2, sym_b) };
         nodes.push(path_sym(i, sym_idx, (i as u32).checked_sub(1), i as u32));
-        assert!(verdict_for_symbol(&mut h, &tc, &nodes, i as u32, sym, n)?);
+        assert!(verdict_step(&mut h, &tc, &nodes, i as u32, sym, 1, 0..n)?);
     }
-    // Row 0 gathers 1 row, row 1 gathers 2 rows, each later alternating step
-    // reuses its own symbol's last node (2 rows gathered, 3 trace visits).
     assert_eq!(h.gathered_rows(), (2 * n - 1) as u64);
     assert_eq!(h.replayed_rows(), 0);
     assert_eq!(h.trace_visits(), (3 * n - 3) as u64);
     assert_eq!(h.boundary_storage().0, n);
+    assert_eq!((h.boundary_searches, h.truncate_scans), (0, 0));
     h.truncate(n / 2);
-    assert_eq!(h.boundary_storage().0, n / 2);
+    assert_eq!((h.boundary_storage().0, h.truncate_scans), (n / 2, 1));
+    drop(h);
+    assert_eq!(pool.reserved(), 0);
+
+    let f = test_case(
+        vec![10, 20, 30, 40, 50, 60, 1, 2, 3, 4],
+        vec![10, 30, 0, 0, 0, 210, -1, 0, 0, 39],
+        false,
+    )?;
+    let (pool_b, res_b) = memory(8 << 20);
+    let mut hb = f.factory.candidate_history(&res_b)?;
+    let nodes_b = [
+        path(0, None, 0),
+        path(1, Some(0), 1),
+        path(2, Some(1), 2),
+        path(3, Some(2), 3),
+        path(4, Some(3), 4),
+        path(5, Some(4), 5),
+        path(6, None, 0),
+        path(7, Some(1), 2),
+        path(8, Some(7), 3),
+        path(9, Some(8), 4),
+    ];
+    let mut transcript = Vec::new();
+    for (label, node) in [
+        ("n0 root", 0),
+        ("n1 live ext", 1),
+        ("n5 live ext past 3 local nodes", 5),
+        ("n6 rejected root", 6),
+        ("n9 fork off n1 with tail [7,8,9]", 9),
+    ] {
+        let (g0, r0, b0) = (hb.gathered_rows(), hb.replayed_rows(), hb.boundary_searches);
+        let ok = verdict(&mut hb, &f, &nodes_b, node, nodes_b.len())?;
+        transcript.push(format!(
+            "{label} -> {} gathered=+{} replayed=+{} bsearch=+{} boundaries={}",
+            if ok { "accept" } else { "reject" },
+            hb.gathered_rows() - g0,
+            hb.replayed_rows() - r0,
+            hb.boundary_searches - b0,
+            hb.boundary_storage().0,
+        ));
+    }
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+n0 root -> accept gathered=+1 replayed=+0 bsearch=+0 boundaries=1
+n1 live ext -> accept gathered=+1 replayed=+0 bsearch=+0 boundaries=2
+n5 live ext past 3 local nodes -> accept gathered=+4 replayed=+0 bsearch=+0 boundaries=3
+n6 rejected root -> reject gathered=+1 replayed=+0 bsearch=+0 boundaries=3
+n9 fork off n1 with tail [7,8,9] -> accept gathered=+5 replayed=+2 bsearch=+3 boundaries=4"
+    );
+    drop(hb);
+    assert_eq!(pool_b.reserved(), 0);
+    Ok(())
+}
+
+#[test]
+fn many_symbol_history_skips_scans_and_releases_discarded_accumulators() -> Result<()> {
+    const ACC_BYTES: usize = 256 << 10;
+    let symbol_count = 64usize;
+    let udaf = Arc::new(create_udaf(
+        "large_buffer_sum",
+        vec![DataType::Int64],
+        Arc::new(DataType::Int64),
+        Volatility::Immutable,
+        Arc::new(|_| Ok(Box::new(BatchFloatSum::with_payload(ACC_BYTES)))),
+        Arc::new(vec![DataType::Float64]),
+    ));
+    let (tc, symbols) = aggregate_case(
+        vec![10, 10, 20],
+        Arc::new(Int64Array::from(vec![-1, 10, 20])),
+        false,
+        udaf,
+        Arc::new(Column::new("s", 0)),
+        symbol_count,
+    )?;
+    // 768 KiB fits at most 2 live 256 KiB accumulators, never 64 leaked ones.
+    let (pool, reservation) = memory(768 << 10);
+    let mut h = tc.factory.candidate_history(&reservation)?;
+    let baseline = pool.reserved();
+    let live_accs = |p: &Arc<dyn MemoryPool>| (p.reserved() - baseline) / ACC_BYTES;
+    let check = |h: &mut CandidateHistory, nodes: &[PathNode], node, sym_idx, m| {
+        verdict_step(h, &tc, nodes, node, symbols[sym_idx], m, 0..3)
+    };
+    let mut transcript = Vec::new();
+
+    let mut nodes: Vec<PathNode> = (0..symbol_count)
+        .map(|i| path_sym(0, i + 1, None, 0))
+        .collect();
+    for i in 0..symbol_count {
+        assert!(!check(&mut h, &nodes, i as u32, i, 1)?);
+        assert_eq!(live_accs(&pool), 0);
+        h.discard(i as u32);
+    }
+    transcript.push(format!(
+        "64x reject+discard -> live_acc={} tscan={} bsearch={}",
+        live_accs(&pool),
+        h.truncate_scans,
+        h.boundary_searches,
+    ));
+
+    let retained = nodes.len() as u32;
+    nodes.push(path_sym(1, 1, None, 0));
+    assert!(check(&mut h, &nodes, retained, 0, 1)?);
+    let after_accept = live_accs(&pool);
+    for i in 1..symbol_count {
+        let idx = nodes.len() as u32;
+        nodes.push(path_sym(0, i + 1, None, 0));
+        assert!(!check(&mut h, &nodes, idx, i, 1)?);
+        h.discard(idx);
+    }
+    transcript.push(format!(
+        "accept S1@n{retained} + 63x fresh reject+discard -> live_acc={after_accept}->{} tscan={} bsearch={}",
+        live_accs(&pool),
+        h.truncate_scans,
+        h.boundary_searches,
+    ));
+
+    let pending = nodes.len() as u32;
+    nodes.push(path_sym(1, 2, None, 0));
+    h.begin(pending, symbols[1], 1)?;
+    while live_accs(&pool) < 2 {
+        assert_eq!(
+            h.advance(&tc.collection, &nodes, 0, 0, 3, &mut |_| Ok(()))?,
+            None
+        );
+    }
+    let peak_pending = live_accs(&pool);
+    h.discard(pending);
+    transcript.push(format!(
+        "pending S2@n{pending} -> discard -> live_acc={peak_pending}->{} tscan={}",
+        live_accs(&pool),
+        h.truncate_scans,
+    ));
+
+    nodes[retained as usize] = path_sym(2, 3, None, 0);
+    let g0 = h.gathered_rows();
+    assert!(check(&mut h, &nodes, retained, 2, 1)?);
+    transcript.push(format!(
+        "reuse n{retained} by S3 -> live_acc={} gathered=+{} tscan={}",
+        live_accs(&pool),
+        h.gathered_rows() - g0,
+        h.truncate_scans,
+    ));
+
+    h.discard(retained);
+    transcript.push(format!(
+        "discard retained n{retained} -> live_acc={} tscan={}",
+        live_accs(&pool),
+        h.truncate_scans,
+    ));
+
+    nodes[retained as usize] = path_sym(1, 1, None, 0);
+    assert!(check(&mut h, &nodes, retained, 0, 1)?);
+    assert_eq!(live_accs(&pool), 1);
+    nodes[0] = path_sym(0, 4, None, 0);
+    assert!(!check(&mut h, &nodes, 0, 3, 2)?);
+    transcript.push(format!(
+        "match 1->2 reset via rejected S4@n0 -> live_acc={} tscan={}",
+        live_accs(&pool),
+        h.truncate_scans,
+    ));
+
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+64x reject+discard -> live_acc=0 tscan=0 bsearch=0
+accept S1@n64 + 63x fresh reject+discard -> live_acc=1->1 tscan=0 bsearch=0
+pending S2@n128 -> discard -> live_acc=2->1 tscan=0
+reuse n64 by S3 -> live_acc=1 gathered=+1 tscan=1
+discard retained n64 -> live_acc=0 tscan=2
+match 1->2 reset via rejected S4@n0 -> live_acc=0 tscan=3"
+    );
     drop(h);
     assert_eq!(pool.reserved(), 0);
     Ok(())

@@ -354,6 +354,13 @@ struct SymbolHistory {
     current: Option<PathNodeIndex>,
 }
 
+impl SymbolHistory {
+    fn clear_live(&mut self) {
+        self.current = None;
+        self.operations.clear();
+    }
+}
+
 struct Pending {
     node: PathNodeIndex,
     symbol: SymbolId,
@@ -390,6 +397,10 @@ enum Phase {
 pub(crate) struct CandidateHistory {
     program: Arc<BoundHistoryProgram>,
     symbols: Vec<SymbolHistory>,
+    /// Exclusive conservative upper bound on any arena node retained in `symbols`
+    /// (`current`, `prefixes`, or `boundaries`), used to skip full-symbol scans
+    /// on fresh append-ordered nodes and rejected-proposal discards.
+    retained_end: usize,
     match_number: Option<u64>,
     #[cfg(test)]
     gathered_rows: u64,
@@ -397,6 +408,10 @@ pub(crate) struct CandidateHistory {
     replayed_rows: u64,
     #[cfg(test)]
     trace_visits: u64,
+    #[cfg(test)]
+    pub(crate) truncate_scans: u64,
+    #[cfg(test)]
+    pub(crate) boundary_searches: u64,
     pending: Option<Pending>,
     memory: MemoryReservation,
 }
@@ -424,6 +439,7 @@ impl CandidateHistory {
         Ok(Self {
             program,
             symbols,
+            retained_end: 0,
             match_number: None,
             #[cfg(test)]
             gathered_rows: 0,
@@ -431,6 +447,10 @@ impl CandidateHistory {
             replayed_rows: 0,
             #[cfg(test)]
             trace_visits: 0,
+            #[cfg(test)]
+            truncate_scans: 0,
+            #[cfg(test)]
+            boundary_searches: 0,
             pending: None,
             memory,
         })
@@ -480,20 +500,13 @@ impl CandidateHistory {
         }
         // The arena appends nodes in index order. A truncate/reuse can never
         // inherit the discarded node's volatile values, even at the same row.
-        if self.match_number != Some(match_number) {
-            self.truncate(0);
+        let cutoff = if self.match_number != Some(match_number) {
             self.match_number = Some(match_number);
-        }
-        if self.symbols.iter().any(|state| {
-            state.current.is_some_and(|current| current >= node)
-                || state.prefixes.last().is_some_and(|p| p.node >= node)
-                || state
-                    .boundaries
-                    .last()
-                    .is_some_and(|&existing| existing >= node)
-        }) {
-            self.truncate(node as usize);
-        }
+            0
+        } else {
+            node as usize
+        };
+        self.truncate(cutoff);
         self.pending = Some(Pending {
             node,
             symbol,
@@ -520,6 +533,22 @@ impl CandidateHistory {
     /// Forget every provisional arena index at or after the rollback point.
     /// A fresh arena must receive a fresh CandidateHistory.
     pub(crate) fn truncate(&mut self, first_removed: usize) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.node as usize >= first_removed)
+            && let Some(pending) = self.pending.take()
+            && let Some(state) = self.symbols.get_mut(pending.symbol.index())
+        {
+            state.clear_live();
+        }
+        if first_removed >= self.retained_end {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.truncate_scans += 1;
+        }
         let mut released = 0usize;
         for state in &mut self.symbols {
             state.boundaries.truncate(
@@ -539,19 +568,11 @@ impl CandidateHistory {
                 .current
                 .is_some_and(|node| node as usize >= first_removed)
             {
-                state.current = None;
+                state.clear_live();
             }
         }
         self.memory.shrink(released);
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.node as usize >= first_removed)
-            && let Some(pending) = self.pending.take()
-            && let Some(state) = self.symbols.get_mut(pending.symbol.index())
-        {
-            state.current = None;
-        }
+        self.retained_end = first_removed;
     }
 
     pub(crate) fn advance(
@@ -640,29 +661,42 @@ impl CandidateHistory {
                         self.trace_visits += 1;
                     }
                     if index != check.node && halo_free {
-                        if check.raw_replay_to.is_none()
-                            && state.boundaries.binary_search(&index).is_ok()
-                        {
-                            check.raw_replay_to = Some(index);
-                        }
-                        let saved = predicate
-                            .save_history_inputs
-                            .then(|| {
-                                state
-                                    .prefixes
-                                    .binary_search_by_key(&index, |p| p.node)
-                                    .ok()
-                            })
-                            .flatten();
                         let current = state.current == Some(index);
-                        if current || saved.is_some() {
-                            check.parent = saved;
-                            phase = Some(if current {
-                                Phase::NextChunk
-                            } else {
-                                Phase::Ancestors(saved)
+                        if predicate.save_history_inputs {
+                            let saved = state.prefixes.last().and_then(|last| {
+                                if last.node == index {
+                                    Some(state.prefixes.len() - 1)
+                                } else if index < last.node {
+                                    state
+                                        .prefixes
+                                        .binary_search_by_key(&index, |p| p.node)
+                                        .ok()
+                                } else {
+                                    None
+                                }
                             });
+                            if current || saved.is_some() {
+                                check.parent = saved;
+                                phase = Some(if current {
+                                    Phase::NextChunk
+                                } else {
+                                    Phase::Ancestors(saved)
+                                });
+                                break;
+                            }
+                        } else if current {
+                            phase = Some(Phase::NextChunk);
                             break;
+                        } else if check.raw_replay_to.is_none()
+                            && state.boundaries.last().is_some_and(|&last| index <= last)
+                        {
+                            #[cfg(test)]
+                            {
+                                self.boundary_searches += 1;
+                            }
+                            if state.boundaries.binary_search(&index).is_ok() {
+                                check.raw_replay_to = Some(index);
+                            }
                         }
                     }
                     let node = arena.get(index as usize).ok_or_else(|| {
@@ -782,13 +816,19 @@ impl CandidateHistory {
                         // A floating SUM or opaque UDAF can distinguish different
                         // groupings of identical inputs. Four bytes per checked node
                         // suffice for deterministic inputs; volatile inputs own deltas.
-                        if check.raw_replay_to.is_some() && halo_free {
+                        if let Some(replay_to) = check.raw_replay_to
+                            && halo_free
+                        {
                             for index in (start..check.path.len()).rev() {
-                                if state
-                                    .boundaries
-                                    .binary_search(&check.path[index])
-                                    .is_ok()
+                                let node = check.path[index];
+                                if node > replay_to {
+                                    break;
+                                }
+                                #[cfg(test)]
                                 {
+                                    self.boundary_searches += 1;
+                                }
+                                if state.boundaries.binary_search(&node).is_ok() {
                                     start = index;
                                     break;
                                 }
@@ -915,7 +955,6 @@ impl CandidateHistory {
                     if let Some(parent) = check.reused_parent {
                         state.current = Some(parent);
                     } else if accepted {
-                        state.current = Some(check.node);
                         if !predicate.save_history_inputs
                             && !predicate.operation_indices.is_empty()
                         {
@@ -937,7 +976,13 @@ impl CandidateHistory {
                                 deltas: check.saved,
                             });
                         }
+                        state.current = Some(check.node);
                     }
+                }
+                if let Some(node) = state.current {
+                    self.retained_end = self.retained_end.max(node as usize + 1);
+                } else {
+                    state.operations.clear();
                 }
                 return Ok(Some(accepted));
             }
