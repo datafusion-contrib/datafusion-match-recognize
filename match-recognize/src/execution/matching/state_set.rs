@@ -1255,8 +1255,9 @@ mod tests {
         assert_eq!(index.retained_bytes(), before_index_bytes);
     }
 
-    fn assert_single_peer_comparison_can_cancel(candidate: TestState) {
-        let mut next_active = vec![copy_state(&candidate)];
+    fn assert_single_peer_comparison_can_cancel(make_state: impl Fn() -> TestState) {
+        let mut next_active = vec![make_state()];
+        let candidate = make_state();
         let mut reservation = test_reservation();
         let mut index = index_for(&next_active, false);
 
@@ -1302,9 +1303,13 @@ mod tests {
 
     #[test]
     fn long_single_peer_equivalence_is_cancellable_without_publication() {
-        assert_single_peer_comparison_can_cancel(test_position_history_state(false, 300));
-        assert_single_peer_comparison_can_cancel(test_position_history_state(true, 300));
-        assert_single_peer_comparison_can_cancel(test_primitive_history_state(300));
+        assert_single_peer_comparison_can_cancel(|| {
+            test_position_history_state(false, 300)
+        });
+        assert_single_peer_comparison_can_cancel(|| {
+            test_position_history_state(true, 300)
+        });
+        assert_single_peer_comparison_can_cancel(|| test_primitive_history_state(300));
     }
 
     #[test]
