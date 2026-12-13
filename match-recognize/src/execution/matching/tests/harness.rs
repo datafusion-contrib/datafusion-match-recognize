@@ -375,6 +375,7 @@ pub(crate) fn scan_test_lane(
             source: ScanSource {
                 provider: &provider,
                 input_buffer: batches,
+                history_buffer: None,
             },
             range: ScanRange {
                 row_idx: 0,

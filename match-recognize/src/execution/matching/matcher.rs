@@ -45,7 +45,6 @@ use super::program::validated_vm::{RuntimeVmLayout, ValidatedVmProgram};
 use super::program::{ExecutableMatchProgram, PreparedMatcherProgram};
 use super::row_loop;
 use super::row_loop::compiled_program::ExecutablePatternVariant;
-use super::symbol_program::ExecutableSymbolProgram;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MatcherConfiguration {
@@ -468,7 +467,9 @@ impl PatternMatcher {
 
     #[inline]
     #[cfg(test)]
-    pub(crate) fn symbol_programs(&self) -> &[ExecutableSymbolProgram] {
+    pub(crate) fn symbol_programs(
+        &self,
+    ) -> &[super::symbol_program::ExecutableSymbolProgram] {
         self.program.vm_program().symbol_programs()
     }
 
@@ -504,25 +505,28 @@ impl PatternMatcher {
         self.program.vm_program().bound_state_cells()
     }
 
-    /// Whether a live continuation reads only `next_unread..end` while advancing,
-    /// deferring retained-history replay until retry, fallback, or match emission.
-    pub(crate) fn continuation_reads_only_current_row(&self) -> bool {
+    /// Whether a live continuation can advance across a forward-only head
+    /// (`next_unread..end`), deferring retained-history replay until retry,
+    /// fallback, or match emission.
+    ///
+    /// When `borrow_history` is `true` (unshifted head schema matching retained
+    /// history and replay-free eviction disabled), `CandidateStart` and
+    /// `RetainedRow` cells resolve rows before `origin` directly from history.
+    /// Validated VM construction requires every retained-row writer to pair
+    /// with a `BoundStateSource::RetainedRow` reader.
+    pub(crate) fn can_advance_forward_only(&self, borrow_history: bool) -> bool {
         use row_loop::vm_scratch::BoundStateSource;
-        !self.program.prepared.has_deferred_history_operations
-            && !self.bound_state_cells().iter().any(|cell| {
+        if self.program.prepared.has_deferred_history_operations {
+            return false;
+        }
+        borrow_history
+            || !self.bound_state_cells().iter().any(|cell| {
                 matches!(
                     cell.source(),
                     BoundStateSource::CandidateStart { .. }
                         | BoundStateSource::RetainedRow { .. }
                 )
             })
-            && !self
-                .program
-                .vm_program()
-                .symbol_programs()
-                .iter()
-                .filter_map(ExecutableSymbolProgram::user)
-                .any(|s| s.aggregate_state.accumulation.has_retained_row_updates())
     }
 
     fn build_matcher_config(

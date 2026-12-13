@@ -344,9 +344,12 @@ impl AwareEngine {
         if start == selected.origin
             || (selected.origin < selected.end
                 && selected.raw.is_single_continuing_tail()
-                && self
-                    .scan
-                    .try_forward_head(&self.matcher, selected.origin, start))
+                && self.scan.try_forward_head(
+                    &self.matcher,
+                    selected.origin,
+                    start,
+                    self.offsets.is_none(),
+                ))
         {
             let origin = selected.origin;
             self.finish_install_head(selected, origin).await

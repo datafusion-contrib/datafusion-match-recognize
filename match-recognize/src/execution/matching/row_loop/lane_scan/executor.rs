@@ -381,6 +381,7 @@ impl LaneRunner<'_, '_, '_> {
         let next_match_number = session.ctx.partition.next_match_number;
         let executable = session.program;
         let input = session.source.input_buffer;
+        let history_buffer = session.source.history_buffer;
         let partition_len = self.coordinates.partition_len;
         let global_offset = session.range.global_row_offset;
         let resources = session.ctx.resources_mut();
@@ -516,6 +517,7 @@ impl LaneRunner<'_, '_, '_> {
             global_offset,
             next_match_number,
         );
+        engine.history_buffer = history_buffer;
         if eligible & program.payload_symbols != 0 {
             let location = partition_start
                 .checked_add(current_row)

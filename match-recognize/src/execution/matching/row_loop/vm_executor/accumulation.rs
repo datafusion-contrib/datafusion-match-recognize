@@ -216,16 +216,9 @@ fn apply_retained_row_extrema(
     if prev_raw == current_abs.as_u64() {
         return Ok(());
     }
-    let prev_rel = usize::try_from(prev_raw)
-        .ok()
-        .and_then(|row| row.checked_sub(agg_engine.global_row_offset))
-        .filter(|&row| row < agg_engine.input_buffer.num_rows())
-        .ok_or_else(|| {
-            datafusion::common::internal_datafusion_err!(
-                "MATCH_RECOGNIZE retained-row MIN/MAX row is outside retained input"
-            )
-        })?;
-    let (prev_batch_idx, prev_local) = agg_engine.input_buffer.locate(prev_rel);
+    let (prev_batch, prev_local) = agg_engine
+        .candidate_input()
+        .batch_row_at(AbsoluteRow::new(prev_raw))?;
     let (cur_batch_idx, cur_local) = agg_engine
         .cached_batch_location
         .unwrap_or_else(|| agg_engine.input_buffer.locate(cur_rel));
@@ -234,15 +227,7 @@ fn apply_retained_row_extrema(
         .batch(cur_batch_idx)
         .column(column_idx)
         .as_ref();
-    let prev_array = if prev_batch_idx == cur_batch_idx {
-        cur_array
-    } else {
-        agg_engine
-            .input_buffer
-            .batch(prev_batch_idx)
-            .column(column_idx)
-            .as_ref()
-    };
+    let prev_array = prev_batch.column(column_idx).as_ref();
     let cur = retained_row_bytes(cur_array, cur_local)?;
     let prev = retained_row_bytes(prev_array, prev_local)?;
     // Strict comparison retains the earliest winning row on ties.

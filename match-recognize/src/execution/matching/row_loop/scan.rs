@@ -29,6 +29,7 @@ use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVar
 use crate::execution::matching::row_loop::types::ActiveNFAState;
 use crate::execution::matching::symbol_columns::MultiBatchBoolColumns;
 use crate::execution::storage::collection::BatchCollection;
+use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use crate::nfa::AutomatonStateId;
 use datafusion::common::{DataFusionError, Result};
 
@@ -36,6 +37,7 @@ use datafusion::common::{DataFusionError, Result};
 pub(crate) struct ScanSource<'a> {
     pub(crate) provider: &'a MultiBatchBoolColumns,
     pub(crate) input_buffer: &'a BatchCollection,
+    pub(crate) history_buffer: Option<&'a SharedHistoryBuffer>,
 }
 
 /// Provider-local `row_idx` and absolute scan bounds.

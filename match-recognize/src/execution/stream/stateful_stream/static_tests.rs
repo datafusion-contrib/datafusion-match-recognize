@@ -1336,50 +1336,79 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
             Ok((got, m, ref_m))
         }
 
-        // 1. O(H) replay descriptors & binds vs O(H^2) FIRST(A.y) control.
-        let r1_sql = |cols: &str, mode: &str, agg: &str| {
+        // 1. O(H) replay descriptors & binds for AVG, CandidateStart (Int32, nullable,
+        // Utf8) and RetainedRow (MIN Utf8), plus an offset-prepared FIRST control.
+        let r1_sql = |all: bool, a: &str, b: &str| {
+            let (cols, mode) = if all {
+                ("ts, n", "ALL ROWS PER MATCH")
+            } else {
+                ("n", "ONE ROW PER MATCH")
+            };
             format!(
-                "SELECT {cols} FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n {mode} AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS ts >= 0, B AS y > {agg}(A.y))"
+                "SELECT {cols} FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n {mode} AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS {a}, B AS {b})"
             )
         };
-        let (r1_one, r1_all, first_ctrl) = (
-            r1_sql("n", "ONE ROW PER MATCH", "AVG"),
-            r1_sql("ts, n", "ALL ROWS PER MATCH", "AVG"),
-            r1_sql("n", "ONE ROW PER MATCH", "FIRST"),
-        );
         for n in [128usize, 256] {
             let h = n / 4;
-            let full = make_r1_batch(n, |i| {
-                (0, i as i64, if i + 1 == n { 200 } else { 100 }, 0)
-            })?;
-            let (_, m, _) = assert_parity(&r1_one, &full, &["ts"], None, 0).await?;
-            assert_eq!(
+            let batch = RecordBatch::try_from_iter([
                 (
-                    m.replay_prepared_rows.value(),
-                    m.replay_key_descriptors.value(),
-                    m.bound_input_batches.value(),
+                    "ts",
+                    Arc::new(Int64Array::from_iter_values(0..n as i64)) as ArrayRef,
                 ),
-                (0, 0, h)
-            );
-            let (_, m, _) = assert_parity(&r1_all, &full, &["ts"], None, 1).await?;
-            assert_eq!(
                 (
-                    m.replay_batches.value(),
-                    m.replay_prepared_rows.value(),
-                    m.replay_key_descriptors.value(),
-                    m.bound_input_batches.value(),
+                    "y",
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..n).map(|i| if i + 1 == n { 200 } else { 100 }),
+                    )) as ArrayRef,
                 ),
-                (1, n, h, 2 * h)
-            );
-            if n == 128 {
-                let (_, ctrl, _) =
-                    assert_parity(&first_ctrl, &full, &["ts"], None, h).await?;
-                let q = h * (h + 1) / 2 - 1;
-                assert!(
-                    ctrl.replay_batches.value() >= h - 1
-                        && ctrl.replay_key_descriptors.value() >= q
-                        && ctrl.bound_input_batches.value() >= q
+                (
+                    "ny",
+                    Arc::new(Int32Array::from_iter(
+                        (0..n).map(|i| (i != 0).then_some(100)),
+                    )) as ArrayRef,
+                ),
+                (
+                    "s",
+                    Arc::new(StringArray::from_iter_values((0..n).map(|i| match i {
+                        0 => "m",
+                        i if i == n / 2 => "b",
+                        i if i + 1 == n => "z",
+                        _ => "p",
+                    }))) as ArrayRef,
+                ),
+            ])?;
+            let replay = (1, n, h, 2 * h);
+            for (all, b, expected) in [
+                (false, "y > AVG(A.y)", (0, 0, 0, h)),
+                (true, "y > AVG(A.y)", replay),
+                (false, "y > FIRST(A.y)", replay),
+                (true, "y > FIRST(A.y)", replay),
+                (false, "FIRST(A.ny) IS NULL AND y = 200", replay),
+                (false, "FIRST(A.s) = 'm' AND s = 'z'", replay),
+                (false, "MIN(A.s) = 'b' AND s = 'z'", replay),
+            ] {
+                let sql = r1_sql(all, "ts >= 0", b);
+                let (got, m, _) =
+                    assert_parity(&sql, &batch, &["ts"], None, expected.0).await?;
+                assert_eq!(got.num_rows(), if all { n } else { 1 }, "{sql}");
+                assert_eq!(
+                    (
+                        m.replay_batches.value(),
+                        m.replay_prepared_rows.value(),
+                        m.replay_key_descriptors.value(),
+                        m.bound_input_batches.value(),
+                    ),
+                    expected,
+                    "{sql}"
                 );
+            }
+            if n == 128 {
+                let offset_ctrl =
+                    r1_sql(false, "PREV(y, 1, 100) <= y AND y < 200", "y > FIRST(A.y)");
+                let (got, ctrl, _) =
+                    assert_parity(&offset_ctrl, &batch, &["ts"], None, h).await?;
+                assert_eq!(got.num_rows(), 1);
+                assert!(ctrl.replay_batches.value() >= h - 1);
             }
         }
 
@@ -1452,15 +1481,27 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
             33 => (0, 33, 150, 1),
             _ => (0, i as i64, 100, 0),
         })?;
-        let (got, _, _) = assert_parity(
-            &mr_lo_hi("AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS y > AVG(A.y)"),
-            &fail_retry,
-            &["ts"],
-            Some(1),
-            2,
-        )
-        .await?;
-        tr.push(format!("failed_retry => {:?}", i64_pairs(&got)));
+        for (tag, b_pred) in [
+            ("avg", "y > AVG(A.y)"),
+            ("first", "y > FIRST(A.y)"),
+            ("first_gen", "COUNT(DISTINCT A.ts) >= 1 AND y > FIRST(A.y)"),
+            (
+                "first_phys",
+                "SQRT(CAST(FIRST(A.y) AS DOUBLE)) < SQRT(CAST(y AS DOUBLE))",
+            ),
+        ] {
+            let (got, _, _) = assert_parity(
+                &mr_lo_hi(&format!(
+                    "AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS {b_pred}"
+                )),
+                &fail_retry,
+                &["ts"],
+                Some(1),
+                2,
+            )
+            .await?;
+            tr.push(format!("failed_retry[{tag}] => {:?}", i64_pairs(&got)));
+        }
 
         // Cross-head failure at row 123 invokes F1 StaticStartSearch (starts=1) + 2-row EOF tail.
         let f1_b =
@@ -1508,7 +1549,10 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
 SKIP PAST LAST ROW => [(0, 7), (36, 40)]
 SKIP TO NEXT ROW => [(0, 7), (1, 7), (2, 7), (3, 7), (4, 7), (5, 7), (6, 7), (36, 40), (37, 40), (38, 40), (39, 40)]
 SKIP TO LAST A => [(0, 7), (36, 40)]
-failed_retry => [(1, 33)]"
+failed_retry[avg] => [(1, 33)]
+failed_retry[first] => [(1, 33)]
+failed_retry[first_gen] => [(1, 33)]
+failed_retry[first_phys] => [(1, 33)]"
         );
         Ok(())
     }

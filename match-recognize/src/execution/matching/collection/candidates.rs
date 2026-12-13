@@ -927,6 +927,12 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             source: ScanSource {
                 provider: &self.setup.provider,
                 input_buffer: self.setup.input_buffer,
+                history_buffer: self.setup.history_buffer.filter(|_| {
+                    matches!(
+                        self.scan_ctx.head_mode,
+                        HeadProviderMode::ForwardOnly { .. }
+                    )
+                }),
             },
             range: ScanRange {
                 row_idx: provider_row,

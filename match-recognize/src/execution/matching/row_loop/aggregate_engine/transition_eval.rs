@@ -222,6 +222,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
     pub(crate) fn candidate_input(&self) -> CandidateInput<'a> {
         CandidateInput::new(
             self.input_buffer,
+            self.history_buffer,
             self.state.evaluation.current_match_start_row,
             self.global_row_offset,
         )

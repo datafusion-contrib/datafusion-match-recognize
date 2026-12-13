@@ -1249,9 +1249,11 @@ impl PartitionScan {
         matcher: &PatternMatcher,
         origin: usize,
         replay_from: usize,
+        history_schema_matches: bool,
     ) -> bool {
+        let borrow_history = history_schema_matches && !self.replay_free_pruning;
         if self.candidate_start_core_rows.is_some()
-            || !matcher.continuation_reads_only_current_row()
+            || !matcher.can_advance_forward_only(borrow_history)
         {
             return false;
         }

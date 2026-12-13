@@ -141,13 +141,15 @@ retained history       new physical head       buffered future
 |---------------- compute extent [6, 12) -----|
 ```
 
-When a live continuation reads only current-row inputs (no deferred history,
-candidate-start, or retained-row lookups) across a single continuing open tail,
-the driver may first bind a forward-only compute extent covering just the new
-physical head `[8, 12)` while leaving the retained-input floor unchanged in
-history. Any retry, Lane fallback, or match emission that needs earlier rows
-stops the forward pass and replays the full compute extent from the retained
-floor on demand.
+When a live continuation has no deferred history operations and spans a single
+continuing open tail, the driver may first bind a forward-only compute extent
+covering just the new physical head `[8, 12)` while leaving the retained-input
+floor unchanged in history. When the head uses the unshifted history schema and
+replay-free eviction is off, `CandidateStart` and `RetainedRow` reads/updates
+borrow rows before `origin` directly from retained history; offset-prepared
+heads remain restricted to current-row-only continuations. Any retry, Lane
+fallback, or match emission that needs earlier rows stops the forward pass and
+replays the full compute extent from the retained floor on demand.
 
 During a synchronous scan, the start guard, candidate scanner and output
 encoder borrow one view of these rows. Extending a key or reading the next

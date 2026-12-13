@@ -743,6 +743,7 @@ mod tests {
             source: ScanSource {
                 provider,
                 input_buffer: input,
+                history_buffer: None,
             },
             range: ScanRange {
                 row_idx: 0,
