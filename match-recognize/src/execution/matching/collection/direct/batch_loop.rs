@@ -26,7 +26,7 @@ use crate::execution::matching::collection::{
     PatternMatcher, SkipDirect, absolute_row_from_usize, lane_scan,
 };
 use crate::execution::matching::row_loop::lane_scan::{
-    CompactSelection, DirectLinearStep, LaneScanState, StaticProbe,
+    CompactSelection, DirectLinearStep, LaneScanState, StaticProbe, SuffixState,
     direct_payload::{DirectRow, evaluate_direct_payload},
 };
 use crate::execution::matching::row_loop::state::WorkGovernor;
@@ -119,24 +119,23 @@ impl<'a, 'b> BatchSymbolCursor<'a, 'b> {
     }
 
     #[inline]
-    fn locate(
+    fn view_at(
         &mut self,
         collection: &'a crate::execution::storage::collection::BatchCollection,
         global_offset: usize,
         source: &DirectSymbolSource,
         row: usize,
-    ) -> Option<&'a datafusion::arrow::record_batch::RecordBatch> {
-        if self.current().contains(row) {
-            return None;
+    ) -> &BatchSymbolView<'a> {
+        if !self.current().contains(row) {
+            if self.outer.contains(row) {
+                self.other = None;
+            } else {
+                let (b, local) = collection.locate(row - global_offset);
+                let arrow = collection.batch(b);
+                self.other = Some(BatchSymbolView::new(arrow, row - local, source));
+            }
         }
-        if self.outer.contains(row) {
-            self.other = None;
-            return None;
-        }
-        let (b, local) = collection.locate(row - global_offset);
-        let arrow = collection.batch(b);
-        self.other = Some(BatchSymbolView::new(arrow, row - local, source));
-        Some(arrow)
+        self.current()
     }
 }
 
@@ -318,10 +317,7 @@ impl ClosedDirectDriver<'_> {
             && (packed.is_some()
                 || (!bool_slice.is_empty()
                     && (eager_bitmap & start_mask & !self.and_guarded_mask) == 0));
-        let suffix_reuse = self
-            .supports_suffix_reuse()
-            .then_some(program.suffix_reuse)
-            .flatten();
+        let suffix_reuse = self.suffix_reuse();
         let can_retire = variant.can_retire_ordered_siblings || suffix_reuse.is_some();
         let symbol_programs = variant.symbol_programs();
         let mut start_limit = span.end_row.min(batch_span_end);
@@ -395,7 +391,7 @@ impl ClosedDirectDriver<'_> {
             }
         }
         if let Some(words) = packed
-            && !self.cursor.has_active_suffix()
+            && self.cursor.suffix == SuffixState::Idle
             && is_eof
             && self.min_match_rows > 0
             && self.required_packed_mask != 0
@@ -420,13 +416,11 @@ impl ClosedDirectDriver<'_> {
                 }
             }
         }
-        let mid_yield = |row: usize| {
-            if suffix_reuse.is_some() {
+        let mid_yield = |row: usize, can_park: bool| {
+            if can_park || !span.yield_mid_as_handoff || row != span.start_row {
                 BatchOutcome::Done(ClosedSegmentOutcome::Yield(row))
-            } else if span.yield_mid_as_handoff && row == span.start_row {
-                BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(row))
             } else {
-                BatchOutcome::Done(ClosedSegmentOutcome::Yield(row))
+                BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(row))
             }
         };
 
@@ -438,7 +432,7 @@ impl ClosedDirectDriver<'_> {
             {
                 return Ok(BatchOutcome::Done(outcome));
             }
-            if can_skip_start && !self.cursor.has_active_suffix() {
+            if can_skip_start && self.cursor.suffix == SuffixState::Idle {
                 if start_anchored {
                     if !row_can_start(
                         *row_idx - batch_origin,
@@ -583,44 +577,49 @@ impl ClosedDirectDriver<'_> {
                 }
                 continue;
             }
-            if let Some(reuse) = suffix_reuse
-                && self
-                    .cursor
-                    .suffix_run
-                    .is_some_and(|(peel, end, _)| peel <= *row_idx && *row_idx < end)
-            {
-                let collection = self.collection;
-                let global_offset = self.global_offset;
-                let symbol_source = &self.symbol_source;
-                let mut probe = BatchSymbolCursor::new(&outer);
-                if let Some(outcome) = advance_suffix_reuse_run(
-                    &mut self.cursor,
-                    quantum,
-                    yield_policy,
-                    matcher,
-                    *row_idx,
-                    governor,
-                    work,
-                    |row| {
-                        probe.locate(collection, global_offset, symbol_source, row);
-                        program.suffix_symbol(
-                            reuse,
-                            probe.current().masks(row, eager_bitmap).eligible,
-                        )
-                    },
-                )? {
-                    return Ok(BatchOutcome::Done(outcome));
+            match self.cursor.suffix {
+                SuffixState::Closed { peel, end, .. } => {
+                    debug_assert!(peel <= *row_idx && *row_idx < end);
+                    let reuse =
+                        suffix_reuse.expect("closed suffix requires suffix reuse");
+                    let collection = self.collection;
+                    let global_offset = self.global_offset;
+                    let symbol_source = &self.symbol_source;
+                    let mut probe = BatchSymbolCursor::new(&outer);
+                    if let Some(outcome) = advance_suffix_reuse_run(
+                        &mut self.cursor,
+                        quantum,
+                        yield_policy,
+                        matcher,
+                        *row_idx,
+                        governor,
+                        work,
+                        |row| {
+                            let view = probe.view_at(
+                                collection,
+                                global_offset,
+                                symbol_source,
+                                row,
+                            );
+                            program.suffix_symbol(
+                                reuse,
+                                view.masks(row, eager_bitmap).eligible,
+                            )
+                        },
+                    )? {
+                        return Ok(BatchOutcome::Done(outcome));
+                    }
                 }
-            } else if suffix_reuse.is_some()
-                && self.cursor.is_discovering_suffix(*row_idx, safe_read_end)
-            {
-                // Resume an interrupted Phase 1 suffix discovery at `next_row`.
-            } else {
-                self.cursor
-                    .reset::<TRACK_HISTORY>(program, start_state, *row_idx);
-                if suffix_reuse.is_some() {
-                    self.cursor.start_suffix_discovery();
+                SuffixState::Idle => {
+                    self.cursor
+                        .reset::<TRACK_HISTORY>(program, start_state, *row_idx);
+                    if suffix_reuse.is_some() {
+                        self.cursor.suffix = SuffixState::Discovering;
+                    }
                 }
+                SuffixState::Discovering => debug_assert!(
+                    suffix_reuse.is_some() && self.cursor.next_row() > *row_idx
+                ),
             }
             let cand_start = *row_idx;
             let candidate = cand_start - batch_origin;
@@ -628,33 +627,25 @@ impl ClosedDirectDriver<'_> {
             let mut rejected_payload = false;
             let mut scan = BatchSymbolCursor::new(&outer);
             let mut scan_span_end = batch_span_end;
-            let mut scan_is_eof = is_eof;
-            let mut scan_cached_symbols = cached_symbols;
             loop {
                 let row = self.cursor.next_row();
                 let mut eval_handoff = false;
-                let step = if self.cursor.suffix_run.is_some() {
+                let step = if matches!(self.cursor.suffix, SuffixState::Closed { .. }) {
                     DirectLinearStep::Finished
                 } else if row >= scan_span_end {
                     if suffix_reuse.is_some() && row < safe_read_end {
-                        if let Some(next_arrow) = scan.locate(
-                            self.collection,
-                            self.global_offset,
-                            &self.symbol_source,
-                            row,
-                        ) {
-                            scan_span_end = scan.current().end.min(safe_read_end);
-                            scan_is_eof =
-                                span.final_flush && scan_span_end == span.read_end_row;
-                            scan_cached_symbols = matcher
-                                .program
-                                .classification
-                                .as_ref()
-                                .map_or(0, |c| c.clean_demanded_symbols(next_arrow));
-                        }
+                        scan_span_end = scan
+                            .view_at(
+                                self.collection,
+                                self.global_offset,
+                                &self.symbol_source,
+                                row,
+                            )
+                            .end
+                            .min(safe_read_end);
                         continue;
                     }
-                    if !scan_is_eof {
+                    if !(span.final_flush && row == span.read_end_row) {
                         self.cursor.clear_suffix();
                         return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
                             cand_start,
@@ -672,23 +663,24 @@ impl ClosedDirectDriver<'_> {
                             matcher.is_aborted()
                         })?;
                         if governor.take_yield_if_due_hot(yield_policy) {
-                            return Ok(mid_yield(cand_start));
+                            return Ok(mid_yield(
+                                cand_start,
+                                self.cursor.can_park_suffix(),
+                            ));
                         }
                     }
                     let view = scan.current();
                     let local = row - view.origin;
                     let scan_bound = if scan.is_outer() { bound } else { None };
                     let static_step = if let Some(words) = view.packed
-                        && self
-                            .cursor
-                            .can_step_static_packed(program, scan_cached_symbols)
+                        && self.cursor.can_step_static_packed(program, cached_symbols)
                     {
                         let limit = (scan_span_end - row)
                             .min(quantum.saturating_sub(*work).max(1));
                         self.cursor.step_static_packed::<TRACK_HISTORY>(
                             program,
                             &words[local..local + limit],
-                            scan_cached_symbols,
+                            cached_symbols,
                             can_retire,
                             quantum.saturating_sub(*work).max(1),
                             work,
@@ -766,6 +758,14 @@ impl ClosedDirectDriver<'_> {
                             cand_start,
                         )));
                     }
+                    DirectLinearStep::Ambiguous | DirectLinearStep::Handoff
+                        if suffix_reuse.is_some() =>
+                    {
+                        self.cursor.clear_suffix();
+                        return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
+                            cand_start,
+                        )));
+                    }
                     DirectLinearStep::Ambiguous | DirectLinearStep::Handoff => {
                         if step == DirectLinearStep::Ambiguous
                             && program.supports_static_bitset_probe()
@@ -799,7 +799,9 @@ impl ClosedDirectDriver<'_> {
                                 },
                             )?;
                             match probe {
-                                StaticProbe::Yield => return Ok(mid_yield(cand_start)),
+                                StaticProbe::Yield => {
+                                    return Ok(mid_yield(cand_start, false));
+                                }
                                 StaticProbe::Boundary(_) if !is_eof => {
                                     return Ok(BatchOutcome::Done(
                                         ClosedSegmentOutcome::handoff_at(cand_start),
@@ -916,7 +918,7 @@ impl ClosedDirectDriver<'_> {
                             }
                             Ok(InlineLaneOutcome::Yield) => {
                                 lane.discard_candidate();
-                                return Ok(mid_yield(cand_start));
+                                return Ok(mid_yield(cand_start, false));
                             }
                             Ok(InlineLaneOutcome::Handoff) => {
                                 lane.discard_candidate();
@@ -937,7 +939,10 @@ impl ClosedDirectDriver<'_> {
                                 matcher.is_aborted()
                             })?;
                             if governor.take_yield_if_due_hot(yield_policy) {
-                                return Ok(mid_yield(cand_start));
+                                return Ok(mid_yield(
+                                    cand_start,
+                                    self.cursor.can_park_suffix(),
+                                ));
                             }
                         }
                     }
@@ -974,7 +979,7 @@ impl ClosedDirectDriver<'_> {
                         }
                         // Direct publication leaves the last output slot to the
                         // flush transaction. Preserve the closed suffix across it.
-                        if self.cursor.suffix_run.is_some()
+                        if matches!(self.cursor.suffix, SuffixState::Closed { .. })
                             && !accumulator.can_append_direct_winner()
                             && !accumulator.is_empty()
                         {
@@ -1003,13 +1008,6 @@ impl ClosedDirectDriver<'_> {
                                 } => {
                                     *match_number = next_match_number;
                                     *row_idx = next_row;
-                                    if self
-                                        .cursor
-                                        .suffix_run
-                                        .is_some_and(|(_, end, _)| *row_idx >= end)
-                                    {
-                                        self.cursor.suffix_run = None;
-                                    }
                                     self.routes
                                         .record_winning_registers(winning_registers);
                                 }
@@ -1023,6 +1021,12 @@ impl ClosedDirectDriver<'_> {
                             *row_idx = cand_start + 1;
                         }
                         advance_floor(row_idx, matched, self.cursor.next_row());
+                        if matches!(
+                            self.cursor.suffix,
+                            SuffixState::Closed { end, .. } if *row_idx >= end
+                        ) {
+                            self.cursor.clear_suffix();
+                        }
                         self.routes
                             .record_continuous(matched, advanced, bound.is_some());
                         break;

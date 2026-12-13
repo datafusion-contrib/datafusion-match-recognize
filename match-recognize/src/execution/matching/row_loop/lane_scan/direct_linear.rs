@@ -156,10 +156,31 @@ pub(crate) struct DirectScratch {
     terminal: [u64; MAX_INLINE_REGISTERS],
 }
 
-pub(crate) struct DirectLinearCursor {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SuffixState {
+    #[default]
+    Idle,
+    Discovering,
     /// Closed suffix: capture start, exclusive end, and resumable first-row probe.
-    pub(crate) suffix_run: Option<(usize, usize, usize)>,
-    suffix_discovering: bool,
+    Closed {
+        peel: usize,
+        end: usize,
+        probe: usize,
+    },
+}
+
+impl SuffixState {
+    #[inline]
+    pub(crate) fn peel(self) -> Option<usize> {
+        match self {
+            Self::Closed { peel, .. } => Some(peel),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct DirectLinearCursor {
+    pub(crate) suffix: SuffixState,
     start: usize,
     next_row: usize,
     state: AutomatonStateId,
@@ -182,8 +203,7 @@ impl DirectLinearCursor {
             registers[..program.register_words]
                 .copy_from_slice(&program.initial_registers[..program.register_words]);
             Self {
-                suffix_run: None,
-                suffix_discovering: false,
+                suffix: SuffixState::Idle,
                 state,
                 start,
                 next_row: start,
@@ -204,8 +224,7 @@ impl DirectLinearCursor {
         start: usize,
     ) {
         debug_assert_eq!(self.register_words, program.register_words);
-        self.suffix_run = None;
-        self.suffix_discovering = false;
+        self.suffix = SuffixState::Idle;
         self.state = state;
         self.start = start;
         self.next_row = start;
@@ -227,41 +246,28 @@ impl DirectLinearCursor {
     }
 
     pub(crate) fn retain_suffix(&mut self) {
-        self.suffix_discovering = false;
-        if let Some(end) = self.winner_end {
-            self.suffix_run
-                .get_or_insert((self.start, end + 1, self.start + 1));
+        if matches!(self.suffix, SuffixState::Closed { .. }) {
+            return;
         }
-    }
-
-    pub(crate) fn start_suffix_discovery(&mut self) {
-        self.suffix_discovering = true;
+        self.suffix =
+            self.winner_end
+                .map_or(SuffixState::Idle, |end| SuffixState::Closed {
+                    peel: self.start,
+                    end: end + 1,
+                    probe: self.start + 1,
+                });
     }
 
     pub(crate) fn clear_suffix(&mut self) {
-        self.suffix_run = None;
-        self.suffix_discovering = false;
-    }
-
-    pub(crate) fn has_active_suffix(&self) -> bool {
-        self.suffix_run.is_some() || self.suffix_discovering
+        self.suffix = SuffixState::Idle;
     }
 
     pub(crate) fn can_park_suffix(&self) -> bool {
-        self.suffix_run.is_some()
-            || (self.suffix_discovering && self.next_row > self.start)
-    }
-
-    pub(crate) fn is_discovering_suffix(
-        &self,
-        start: usize,
-        safe_read_end: usize,
-    ) -> bool {
-        self.suffix_run.is_none()
-            && self.suffix_discovering
-            && self.start == start
-            && self.next_row > start
-            && self.next_row <= safe_read_end
+        match self.suffix {
+            SuffixState::Closed { .. } => true,
+            SuffixState::Discovering => self.next_row > self.start,
+            SuffixState::Idle => false,
+        }
     }
 
     pub(crate) fn can_resume_suffix(
@@ -275,19 +281,21 @@ impl DirectLinearCursor {
         if !self.history.matches_suffix_demand(demand) {
             return false;
         }
-        if let Some((peel, end, _)) = self.suffix_run {
-            peel >= partition_start
-                && peel >= global_offset
-                && peel <= start_row
-                && start_row < end
-                && end <= safe_read_end
-        } else {
-            self.suffix_discovering
-                && self.start >= partition_start
-                && self.start >= global_offset
-                && self.start == start_row
-                && self.next_row > start_row
-                && self.next_row <= safe_read_end
+        let min_start = partition_start.max(global_offset);
+        match self.suffix {
+            SuffixState::Closed { peel, end, .. } => {
+                peel >= min_start
+                    && peel <= start_row
+                    && start_row < end
+                    && end <= safe_read_end
+            }
+            SuffixState::Discovering => {
+                self.start >= min_start
+                    && self.start == start_row
+                    && self.next_row > start_row
+                    && self.next_row <= safe_read_end
+            }
+            SuffixState::Idle => false,
         }
     }
 

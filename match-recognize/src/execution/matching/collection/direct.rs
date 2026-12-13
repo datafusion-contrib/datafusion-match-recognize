@@ -29,7 +29,8 @@ use crate::core::AbsoluteRow;
 use crate::execution::matching::ResolvedAfterMatchSkip;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
 use crate::execution::matching::row_loop::lane_scan::{
-    ClassifierDemand, DirectLinearCursor, DirectScratch, LaneScanState,
+    ClassifierDemand, DirectLinearCursor, DirectScratch, DirectSuffixReuse,
+    LaneScanState, SuffixState,
     direct_payload::{DirectRouteCounters, direct_quantum},
 };
 use crate::execution::matching::row_loop::state::WorkGovernor;
@@ -331,13 +332,13 @@ impl<'a> ClosedDirectDriver<'a> {
     }
 
     #[inline]
-    pub(super) fn supports_suffix_reuse(&self) -> bool {
-        self.program.suffix_reuse.is_some()
-            && !matches!(
+    pub(super) fn suffix_reuse(&self) -> Option<DirectSuffixReuse> {
+        self.program.suffix_reuse.filter(|_| {
+            !matches!(
                 self.matcher.program.after_match_skip(),
                 ResolvedAfterMatchSkip::PastLastRow
-            )
-            && matches!(self.classifier_demand, ClassifierDemand::Symbols(_))
+            ) && matches!(self.classifier_demand, ClassifierDemand::Symbols(_))
+        })
     }
 
     pub(crate) fn into_suffix_cursor(
@@ -427,13 +428,15 @@ impl<'a> ClosedDirectDriver<'a> {
         // One closed driver may visit multiple partitions before yielding.
         // Retain a suffix only when the incoming span can resume that run.
         let safe_read_end = span.read_end_row.saturating_sub(span.max_next_offset);
-        if !self.cursor.can_resume_suffix(
-            span.partition_start,
-            span.start_row,
-            safe_read_end,
-            self.global_offset,
-            self.classifier_demand,
-        ) {
+        if self.suffix_reuse().is_none()
+            || !self.cursor.can_resume_suffix(
+                span.partition_start,
+                span.start_row,
+                safe_read_end,
+                self.global_offset,
+                self.classifier_demand,
+            )
+        {
             self.cursor.clear_suffix();
         }
         if !self.history_configured {
@@ -474,7 +477,7 @@ impl<'a> ClosedDirectDriver<'a> {
             if row_idx >= batch_span_end {
                 return Ok(ClosedSegmentOutcome::handoff_at(row_idx));
             }
-            let max_span_end = if self.program.suffix_reuse.is_some() {
+            let max_span_end = if self.suffix_reuse().is_some() {
                 safe_read_end
             } else {
                 batch_span_end
@@ -519,31 +522,11 @@ impl<'a> ClosedDirectDriver<'a> {
         }
         Ok(ClosedSegmentOutcome::Complete(row_idx))
     }
-
-    /// Phase 1 uses the ordinary direct scan and closes only at a rejected row
-    /// or EOF. Phase 2 retains its capture start, end, and first-occurrence probe
-    /// across both cooperative suspension and output flushing.
-    #[cfg(test)]
-    fn drive_suffix_reuse_run(
-        &mut self,
-        start: usize,
-        governor: &mut WorkGovernor,
-        work: &mut usize,
-        symbol: impl FnMut(usize) -> u64,
-    ) -> Result<Option<ClosedSegmentOutcome>> {
-        advance_suffix_reuse_run(
-            &mut self.cursor,
-            self.quantum,
-            self.yield_policy,
-            self.matcher,
-            start,
-            governor,
-            work,
-            symbol,
-        )
-    }
 }
 
+/// Phase 1 uses the ordinary direct scan and closes only at a rejected row
+/// or EOF. Phase 2 retains its capture start, end, and first-occurrence probe
+/// across both cooperative suspension and output flushing.
 #[expect(clippy::too_many_arguments)]
 fn advance_suffix_reuse_run(
     cursor: &mut DirectLinearCursor,
@@ -555,7 +538,14 @@ fn advance_suffix_reuse_run(
     work: &mut usize,
     mut symbol: impl FnMut(usize) -> u64,
 ) -> Result<Option<ClosedSegmentOutcome>> {
-    let (mut peel, end, mut probe) = cursor.suffix_run.unwrap();
+    let SuffixState::Closed {
+        mut peel,
+        end,
+        mut probe,
+    } = cursor.suffix
+    else {
+        unreachable!("advance_suffix_reuse_run requires a closed suffix");
+    };
 
     // Searching each requested symbol only moves forward over this run:
     // O((1 + requested symbols) * run length), with no capture-list shifts.
@@ -580,7 +570,7 @@ fn advance_suffix_reuse_run(
             probe = peel + 1;
             *work += 1;
         }
-        cursor.suffix_run = Some((peel, end, probe));
+        cursor.suffix = SuffixState::Closed { peel, end, probe };
         if *work >= quantum {
             governor.record_completed(std::mem::take(work), || matcher.is_aborted())?;
             if governor.take_yield_if_due_hot(yield_policy) {
@@ -653,7 +643,7 @@ impl MatchAwareCandidates<'_, '_> {
         // A zero-run suffix-reuse driver uses fixed O(1) captures and never
         // allocates Lane path runs, so a prior LaneRunner run-capacity miss
         // on an open start does not disqualify it.
-        if self.scan_ctx.partition.lane_disabled && !driver.supports_suffix_reuse() {
+        if self.scan_ctx.partition.lane_disabled && driver.suffix_reuse().is_none() {
             return Ok(DirectStop::Handoff);
         }
         if self.matcher.is_aborted() {

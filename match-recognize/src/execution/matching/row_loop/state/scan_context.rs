@@ -418,10 +418,8 @@ impl ScanContext {
         let next_start = self
             .direct_suffix
             .as_ref()
-            .and_then(|(_, cursor)| cursor.suffix_run)
-            .map_or(self.cursor.row_idx, |(peel, _, _)| {
-                peel.min(self.cursor.row_idx)
-            });
+            .and_then(|(_, cursor)| cursor.suffix.peel())
+            .map_or(self.cursor.row_idx, |peel| peel.min(self.cursor.row_idx));
         let next_start = absolute_row_from_usize(next_start, "next candidate start")?;
         if next_start < partition_start {
             return datafusion::common::internal_err!(
