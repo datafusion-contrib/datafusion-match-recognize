@@ -1171,7 +1171,10 @@ pub(crate) fn validate_structure(
             );
         }
     }
-    if symbols.iter().cloned().collect::<BTreeSet<_>>() != pattern.symbol_names() {
+    let pattern_symbols = pattern.symbol_names();
+    if symbols.len() != pattern_symbols.len()
+        || symbols.iter().any(|name| !pattern_symbols.contains(name))
+    {
         return plan_err!(
             "MATCH_RECOGNIZE logical program symbols do not match pattern symbols"
         );
@@ -1182,9 +1185,14 @@ pub(crate) fn validate_structure(
         }
         _ => None,
     };
+    // Exact membership proves valid endpoints without scanning; only misses need
+    // canonical-spelling vs unknown-symbol diagnostics from `resolve_symbol`.
     for (left, right) in relationships.disjoint.iter().chain(&relationships.implies) {
-        resolve_symbol(symbols, "symbol relationship", left)?;
-        resolve_symbol(symbols, "symbol relationship", right)?;
+        for name in [left, right] {
+            if !pattern_symbols.contains(name) {
+                resolve_symbol(symbols, "symbol relationship", name)?;
+            }
+        }
     }
     let classifier_symbols = output.spec().classifier_bitset_symbols();
     let classifiers = classifier_symbols

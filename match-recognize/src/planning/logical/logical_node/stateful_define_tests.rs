@@ -1033,18 +1033,35 @@ fn checked_program_rejects_malformed_symbol_tables() -> Result<()> {
         ..program_input()
     };
 
-    let duplicate = program(static_symbols(&["A", "a"]));
-    let error = LogicalMatchProgram::try_new(duplicate).unwrap_err();
-    assert!(
-        matches!(&error, DataFusionError::Plan(message) if message.contains("duplicates symbol")),
-        "{error}"
-    );
-
-    let missing = program(static_symbols(&["A"]));
-    let error = LogicalMatchProgram::try_new(missing).unwrap_err();
-    assert!(
-        matches!(&error, DataFusionError::Plan(message) if message.contains("do not match pattern symbols")),
-        "{error}"
+    let pair = |l: &str, r: &str| vec![(l.into(), r.into())];
+    let transcript = [
+        ("dup", &["A", "a"][..], pair("Z", "a"), vec![]),
+        ("missing", &["A"][..], pair("Z", "a"), vec![]),
+        ("valid", &["A", "B"][..], pair("A", "B"), pair("B", "A")),
+        ("canonical", &["A", "B"][..], pair("a", "Z"), pair("X", "B")),
+        ("unknown", &["A", "B"][..], pair("A", "B"), pair("A", "Z")),
+    ]
+    .into_iter()
+    .map(|(label, syms, disjoint, implies)| {
+        let mut p = program(static_symbols(syms));
+        p.symbol_relationships = SymbolRelationships { disjoint, implies };
+        let res = match LogicalMatchProgram::try_new(p) {
+            Ok(_) => "ok".into(),
+            Err(DataFusionError::Plan(msg)) => msg,
+            Err(other) => panic!("expected Plan error for {label}, got {other}"),
+        };
+        format!("{label}: {res}")
+    })
+    .collect::<Vec<_>>()
+    .join("\n");
+    assert_eq!(
+        transcript,
+        "\
+dup: MATCH_RECOGNIZE logical symbol 'a' duplicates symbol 'A'
+missing: MATCH_RECOGNIZE logical program symbols do not match pattern symbols
+valid: ok
+canonical: MATCH_RECOGNIZE symbol relationship must use canonical symbol 'A', not 'a'
+unknown: MATCH_RECOGNIZE symbol relationship references unknown symbol 'Z'"
     );
 
     let mut foreign = program(valid_symbols());
