@@ -680,32 +680,6 @@ fn forward_only_open_heads_defer_replay_until_emission_and_release_on_cancel_or_
         assert_eq!(f.metrics.replay_batches.value(), 0);
         assert_eq!(f.metrics.replay_key_descriptors.value(), 0);
 
-        let mut blocker = None;
-        if mode == "oom" {
-            let reserve = MemoryConsumer::new("forward-replay-limit").register(&f.pool);
-            // Leave headroom for 100 fresh batches + 1-head forward scan, but not full 400-batch replay.
-            for i in 0..100 {
-                f.send(if i == 0 {
-                    false_a()
-                } else {
-                    make_batch(&schema, vec![1])
-                });
-            }
-            f.wait(|o| o.is_some_and(|o| o.phase == Phase::Scan && o.extent.1 == 300));
-            reserve.try_grow(limit - f.pool.reserved()).unwrap();
-            blocker = Some(reserve);
-            f.source.close_channel();
-            assert!(matches!(
-                f.drain(true),
-                Err(DataFusionError::ResourcesExhausted(_))
-            ));
-            assert!(first.as_ref().unwrap().upgrade().is_none());
-            assert_eq!(f.pool.reserved(), blocker.as_ref().unwrap().size());
-            drop(blocker);
-            f.assert_fused();
-            continue;
-        }
-
         // Row 300 fails A, closing the candidate mid-open-head (300..400) and
         // triggering on-demand replay from 0..400 for emission.
         for i in 0..100 {
@@ -714,6 +688,24 @@ fn forward_only_open_heads_defer_replay_until_emission_and_release_on_cancel_or_
             } else {
                 make_batch(&schema, vec![1])
             });
+        }
+        if mode == "oom" {
+            let reserve = MemoryConsumer::new("forward-replay-limit").register(&f.pool);
+            // Wait until the forward-only head 300..400 is scanning, then exhaust
+            // remaining headroom so the on-demand 0..400 replay deterministically OOMs.
+            f.wait(|o| o.is_some_and(|o| o.phase == Phase::Scan && o.extent.1 == 300));
+            reserve.try_grow(limit - f.pool.reserved()).unwrap();
+            f.source.close_channel();
+            assert!(matches!(
+                f.drain(true),
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            assert_eq!(f.metrics.replay_batches.value(), 1);
+            assert!(first.unwrap().upgrade().is_none());
+            assert_eq!(f.pool.reserved(), reserve.size());
+            drop(reserve);
+            f.assert_fused();
+            continue;
         }
         f.wait(|o| {
             o.is_some_and(|o| {
@@ -736,6 +728,5 @@ fn forward_only_open_heads_defer_replay_until_emission_and_release_on_cancel_or_
             f.assert_fused();
         }
         assert!(first.unwrap().upgrade().is_none());
-        assert!(blocker.is_none());
     }
 }

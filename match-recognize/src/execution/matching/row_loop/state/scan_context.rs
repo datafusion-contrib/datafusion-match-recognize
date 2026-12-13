@@ -56,8 +56,9 @@ pub(crate) enum HeadProviderMode {
     #[default]
     Full,
     /// The bound physical head covers only `next_unread..end` for a live
-    /// continuation; retry, fallback, or emission switches to [`Self::ReplayFrom`].
-    ForwardOnly,
+    /// continuation; `replay_from` is the full replay start validated at head
+    /// install before retry, fallback, or emission switches to [`Self::ReplayFrom`].
+    ForwardOnly { replay_from: usize },
     /// The forward-only head stopped early and requires replaying from this
     /// absolute input row before resuming.
     ReplayFrom(usize),
@@ -277,6 +278,30 @@ impl ScanContext {
         usize::try_from(continuation.frontiers().next_unread_abs().as_u64()) == Ok(origin)
     }
 
+    /// Request replay from the validated `replay_from` floor when a forward-only
+    /// head needs rows before `provider_origin`, or promote to `Full` when
+    /// `retry` and its `prev` lookbehind already lie inside the current provider.
+    pub(crate) fn request_head_replay(
+        &mut self,
+        retry: Option<usize>,
+        provider_origin: usize,
+        prev: usize,
+    ) -> bool {
+        let HeadProviderMode::ForwardOnly { replay_from } = self.head_mode else {
+            return false;
+        };
+        if retry.is_some_and(|row| {
+            row.saturating_sub(prev)
+                .max(self.partition.absolute_partition_start)
+                >= provider_origin
+        }) {
+            self.head_mode = HeadProviderMode::Full;
+            return false;
+        }
+        self.head_mode = HeadProviderMode::ReplayFrom(replay_from);
+        true
+    }
+
     pub(crate) fn bind_continuation_head(
         &mut self,
         provider_origin: usize,
@@ -293,7 +318,7 @@ impl ScanContext {
         let provider_end = absolute_row_from_usize(provider_end, "provider end")?;
         let provider = Self::provider_extent(provider_origin, provider_end)?;
         let partition_key = &self.partition.logical()?.key;
-        let forward_only = self.head_mode == HeadProviderMode::ForwardOnly;
+        let forward_only = matches!(self.head_mode, HeadProviderMode::ForwardOnly { .. });
         self.continuation
             .as_mut()
             .ok_or_else(|| {

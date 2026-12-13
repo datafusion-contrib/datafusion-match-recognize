@@ -30,6 +30,7 @@ use crate::execution::common::work::WorkGovernor;
 use crate::execution::identity::ExecutionPartitionId;
 use crate::execution::matching::partition_scan::PreparedPartitions;
 use crate::execution::matching::partition_scan::{ComputeRuntime, PartitionScan};
+use crate::execution::matching::row_loop::state::HeadProviderMode;
 use crate::execution::matching::{ExecutableMatchProgram, PatternMatcher};
 use crate::execution::metrics::PatternMetrics;
 use crate::execution::physical::PartitionRetention;
@@ -330,30 +331,33 @@ impl AwareEngine {
             self.pending_head = selected;
             return Ok(());
         }
-        // Locals drop in reverse binding order, including at suspended awaits.
-        // Keep the lease alive until all raw/replayed data owners have dropped.
-        let SelectedHead {
-            mut memory,
-            raw,
-            origin,
-            end,
-        } = selected.unwrap_or_else(|| SelectedHead {
+        let selected = selected.unwrap_or_else(|| SelectedHead {
             raw: RawPhysicalHead::empty_input_end(self.input.ordered.buffer.schema()),
             origin: self.input.selected_end,
             end: self.input.selected_end,
             memory: self.input.memory.new_empty(),
         });
-        let head_end = raw.end();
         let prev = self.matcher.program.config().max_prev_offset;
         let start = self
             .scan
             .min_replay_input_row(prev)?
-            .map_or(origin, |floor| floor.min(origin));
-        let forward_only = start < origin
-            && origin < end
-            && raw.is_single_continuing_tail()
-            && self.scan.can_resume_forward_only(&self.matcher, origin);
-        if start < origin && !forward_only {
+            .map_or(selected.origin, |floor| floor.min(selected.origin));
+        let forward_only = start < selected.origin
+            && selected.origin < selected.end
+            && selected.raw.is_single_continuing_tail()
+            && self
+                .scan
+                .can_resume_forward_only(&self.matcher, selected.origin);
+        if start < selected.origin && !forward_only {
+            // Locals drop in reverse binding order, including at suspended awaits.
+            // Keep the lease alive until all raw/replayed data owners have dropped.
+            let SelectedHead {
+                mut memory,
+                raw,
+                origin,
+                end,
+            } = selected;
+            let head_end = raw.end();
             #[cfg(test)]
             self.observe_head(Phase::RawRetirement, start, origin, end, head_end);
             let mut retiring = raw.into_retirement(memory);
@@ -366,17 +370,13 @@ impl AwareEngine {
             self.install_replayed_head(start, origin, end, head_end, memory)
                 .await
         } else {
-            let start = if forward_only { origin } else { start };
-            self.finish_install_head(
-                raw,
-                start,
-                origin,
-                end,
-                head_end,
-                forward_only,
-                memory,
-            )
-            .await
+            let mode = if forward_only {
+                HeadProviderMode::ForwardOnly { replay_from: start }
+            } else {
+                HeadProviderMode::Full
+            };
+            let start = selected.origin;
+            self.finish_install_head(selected, start, mode).await
         }
     }
 
@@ -429,26 +429,33 @@ impl AwareEngine {
         )
         .await?;
         self.input.slice.yield_if_expired().await;
-        self.finish_install_head(raw, start, origin, end, head_end, false, memory)
-            .await
+        self.finish_install_head(
+            SelectedHead {
+                raw,
+                origin,
+                end,
+                memory,
+            },
+            start,
+            HeadProviderMode::Full,
+        )
+        .await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared installation tail receives the validated physical head coordinates"
-    )]
     async fn finish_install_head(
         &mut self,
-        raw: RawPhysicalHead,
+        selected: SelectedHead,
         start: usize,
-        origin: usize,
-        end: usize,
-        head_end: PhysicalHeadEnd,
-        forward_only: bool,
-        memory: MemoryReservation,
+        mode: HeadProviderMode,
     ) -> Result<()> {
         // Keep the lease alive until all collection and partition handles drop.
-        let mut memory = memory;
+        let SelectedHead {
+            mut memory,
+            raw,
+            origin,
+            end,
+        } = selected;
+        let head_end = raw.end();
         let (mut collection, head) = raw.into_parts();
         if end.checked_sub(start) != Some(collection.num_rows())
             || (end == origin && head_end != PhysicalHeadEnd::InputEnd)
@@ -502,11 +509,7 @@ impl AwareEngine {
                 &memory,
             )
             .await?;
-        self.scan.set_head_mode(if forward_only {
-            crate::execution::matching::row_loop::state::HeadProviderMode::ForwardOnly
-        } else {
-            crate::execution::matching::row_loop::state::HeadProviderMode::Full
-        });
+        self.scan.set_head_mode(mode);
         self.active = Some(ActiveHead {
             collection,
             partitions,

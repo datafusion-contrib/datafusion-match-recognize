@@ -160,24 +160,6 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         Ok(())
     }
 
-    fn forward_replay_floor(
-        &self,
-        match_start: AbsoluteRow,
-        min_retained: AbsoluteRow,
-    ) -> Result<usize> {
-        let prev = self.matcher.program.config().max_prev_offset;
-        let start = absolute_row_to_usize(match_start, "forward replay start")?
-            .saturating_sub(prev)
-            .max(self.scan_ctx.partition.absolute_partition_start);
-        let retained =
-            absolute_row_to_usize(min_retained, "forward replay retained floor")?;
-        let floor = start.min(retained);
-        Ok(match self.setup.history_buffer {
-            Some(history) => floor.max(history.head_index()),
-            None => floor,
-        })
-    }
-
     fn resolve_completed_candidate(&mut self) -> Result<Step> {
         let physical_input_end = self
             .scan_ctx
@@ -249,33 +231,37 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             scan_min_retained = frontiers.min_retained_input_abs().as_u64(),
             output_min_unfinalized:? = unmatched_retention_floor;
             "candidate at {}: {:?}", self.row_idx, boundary);
+        let prev = self.matcher.program.config().max_prev_offset;
+        let stop_at_candidate = |ctx: &mut ScanContext, row_idx| {
+            ctx.cursor = NextMatchCursor { row_idx };
+            Ok(Step::Stop(ComputeStep::Complete))
+        };
         match boundary {
             Boundary::NeedPrecedence | Boundary::NeedNext => {
-                self.scan_ctx.cursor = NextMatchCursor {
-                    row_idx: self.row_idx,
-                };
-                Ok(Step::Stop(ComputeStep::Complete))
+                stop_at_candidate(self.scan_ctx, self.row_idx)
             }
-            Boundary::NoMatch => Ok(Step::Failed(absolute_row_to_usize(
-                frontiers.replay_start_abs(),
-                "candidate replay start",
-            )?)),
+            Boundary::NoMatch => {
+                let next = absolute_row_to_usize(
+                    frontiers.replay_start_abs(),
+                    "candidate replay start",
+                )?;
+                if self.scan_ctx.request_head_replay(
+                    Some(next),
+                    self.setup.provider_origin,
+                    prev,
+                ) {
+                    return stop_at_candidate(self.scan_ctx, self.row_idx);
+                }
+                Ok(Step::Failed(next))
+            }
             Boundary::Commit => {
                 let candidate = incumbent.expect("commit requires an incumbent");
-                if self.scan_ctx.head_mode == HeadProviderMode::ForwardOnly {
-                    let replay_start = self.forward_replay_floor(
-                        candidate.match_start_row,
-                        frontiers.min_retained_input_abs(),
-                    )?;
-                    if replay_start < self.setup.provider_origin {
-                        self.scan_ctx.cursor = NextMatchCursor {
-                            row_idx: self.row_idx,
-                        };
-                        self.scan_ctx.head_mode =
-                            HeadProviderMode::ReplayFrom(replay_start);
-                        return Ok(Step::Stop(ComputeStep::Complete));
-                    }
-                    self.scan_ctx.head_mode = HeadProviderMode::Full;
+                if self.scan_ctx.request_head_replay(
+                    None,
+                    self.setup.provider_origin,
+                    prev,
+                ) {
+                    return stop_at_candidate(self.scan_ctx, self.row_idx);
                 }
                 Ok(Step::Selected(if lane {
                     ScanWinner::Lane(candidate)
@@ -370,28 +356,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 };
                 self.row_idx = cursor.row_idx;
             }
-            Step::Failed(next) => {
-                if self.scan_ctx.head_mode == HeadProviderMode::ForwardOnly {
-                    let prev = self.matcher.program.config().max_prev_offset;
-                    let replay_start = next
-                        .saturating_sub(prev)
-                        .max(self.scan_ctx.partition.absolute_partition_start);
-                    if replay_start < self.setup.provider_origin {
-                        if matches!(self.skip_direct, SkipDirect::Failed { .. }) {
-                            self.skip_direct = SkipDirect::None;
-                        }
-                        self.scan_ctx.discard_candidate_scan();
-                        self.candidate_cleanup_finalized = true;
-                        self.row_idx = next;
-                        self.scan_ctx.cursor = NextMatchCursor { row_idx: next };
-                        self.scan_ctx.head_mode =
-                            HeadProviderMode::ReplayFrom(replay_start);
-                        return Ok(Some(ComputeStep::Complete));
-                    }
-                    self.scan_ctx.head_mode = HeadProviderMode::Full;
-                }
-                self.finish_candidate_and_advance(next)?;
-            }
+            Step::Failed(next) => self.finish_candidate_and_advance(next)?,
         }
         if self.take_yield_if_due_hot()
             || (self.stop_on_output
@@ -587,7 +552,14 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             return Ok(Step::Stop(self.yield_progress(ComputeStep::Yield)?));
         }
         if matches!(self.scan_ctx.head_mode, HeadProviderMode::ReplayFrom(_)) {
-            self.candidate_cleanup_finalized = true;
+            if self.scan_ctx.has_live_continuation() {
+                self.checkpoint_live_continuation()?;
+                self.scan_ctx.cursor = NextMatchCursor {
+                    row_idx: self.row_idx,
+                };
+            } else {
+                self.candidate_cleanup_finalized = true;
+            }
             return Ok(Step::Stop(ComputeStep::Complete));
         }
         let local_lane = self.scan_ctx.lane_candidate_is_live()

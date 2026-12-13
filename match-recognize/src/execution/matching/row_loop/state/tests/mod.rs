@@ -436,7 +436,7 @@ fn continuation_head_binding_rejects_mismatches_without_mutation() {
     // Forward-only binding allows origins up to `next_unread_abs` (115) while
     // ordinary binding still enforces `min_retained_input_abs` (107).
     let mut forward = live_head_binding_context();
-    forward.head_mode = HeadProviderMode::ForwardOnly;
+    forward.head_mode = HeadProviderMode::ForwardOnly { replay_from: 107 };
     assert_eq!(forward.bind_continuation_head(115, 120, false).unwrap(), 0);
     let before = continuation_snapshot(&forward);
     let err = forward.bind_continuation_head(116, 120, false).unwrap_err();

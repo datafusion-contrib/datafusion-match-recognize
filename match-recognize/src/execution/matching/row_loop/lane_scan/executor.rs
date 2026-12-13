@@ -207,29 +207,27 @@ fn run_or_restart<'a, 'ctx>(
         .lane_scan_state()
         .and_then(LaneScanState::candidate_start)
         .ok_or_else(|| invalid("capacity restart escaped retained input"))?;
-    if session.ctx.head_mode
-        == crate::execution::matching::row_loop::state::HeadProviderMode::ForwardOnly
-        && candidate_start < coordinates.provider_origin_abs
-    {
-        let start = crate::execution::common::coordinates::absolute_row_to_usize(
-            candidate_start,
-            "capacity restart start",
-        )?;
-        let prev = matcher.program.config().max_prev_offset;
-        let replay_start = start
-            .saturating_sub(prev)
-            .max(session.range.absolute_partition_start);
-        session.ctx.discard_candidate_scan();
-        session.ctx.lane_scan = None;
-        session.ctx.partition.lane_disabled |= capacity_miss;
-        session.ctx.cursor =
-            crate::execution::matching::row_loop::continuation::NextMatchCursor {
-                row_idx: start,
-            };
-        session.ctx.head_mode =
-            crate::execution::matching::row_loop::state::HeadProviderMode::ReplayFrom(
-                replay_start,
-            );
+    let start = crate::execution::common::coordinates::absolute_row_to_usize(
+        candidate_start,
+        "capacity restart start",
+    )?;
+    if session.ctx.request_head_replay(
+        Some(start),
+        coordinates.provider_origin,
+        matcher.program.config().max_prev_offset,
+    ) {
+        // Keep an exhausted nullable Lane live across the rebind so the full
+        // head hands straight to General without rescanning Lane. Capacity
+        // misses still discard and disable Lane for the partition.
+        if capacity_miss {
+            session.ctx.discard_candidate_scan();
+            session.ctx.lane_scan = None;
+            session.ctx.partition.lane_disabled = true;
+            session.ctx.cursor =
+                crate::execution::matching::row_loop::continuation::NextMatchCursor {
+                    row_idx: start,
+                };
+        }
         return Ok(ComputeStep::Complete);
     }
     let restart_row = candidate_start
