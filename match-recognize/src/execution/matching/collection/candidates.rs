@@ -126,7 +126,10 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 .saturating_add(self.scan_ctx.scan_state.current_row),
         };
         // Start at the replay floor. It may already be past the failed span.
-        if next_row < self.end_row
+        // Inside an anchor sub-window, widen to the remaining cutoff-bounded
+        // start range once so one search covers every later start.
+        let search_end = self.search_end_row.unwrap_or(self.end_row);
+        if next_row < search_end
             && !self.scan_ctx.scan_state.rejected_payload
             && self.scan_ctx.static_start_search.is_none()
             && self.min_match_rows > 0
@@ -136,12 +139,15 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         {
             self.scan_ctx.static_start_search = StaticStartSearch::try_new(
                 self.variant(),
-                next_row..self.end_row,
+                next_row..search_end,
                 self.read_end_row,
                 self.setup.final_flush,
                 scan_end,
                 &self.scan_ctx.lane_state_memory,
             )?;
+            if self.scan_ctx.static_start_search.is_some() {
+                self.end_row = search_end;
+            }
         }
         if matches!(self.skip_direct, SkipDirect::Failed { .. }) {
             self.skip_direct = SkipDirect::None;
@@ -1452,6 +1458,170 @@ mod tests {
                     &[rows as u32 - 3, rows as u32 - 2]
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_jump_anchor_windows_share_one_search_across_remaining_starts() -> Result<()>
+    {
+        use crate::config::MatchRecognizeConfig;
+        use crate::core::vm::RegisterLayout;
+        use crate::core::{
+            NormalizedPattern, Pattern, RepetitionQuantifier, RowsPerMatch, Symbol,
+        };
+        use crate::execution::matching::{
+            test_output_program, test_symbol_programs_with_vm_for_automaton,
+        };
+        use crate::nfa::CompiledAutomaton;
+        use datafusion::arrow::array::{
+            ArrayRef, AsArray, BooleanArray, UInt32Array, UInt64Array,
+        };
+        use datafusion::arrow::datatypes::UInt32Type;
+        use datafusion::arrow::record_batch::RecordBatch;
+
+        let pattern = Pattern::Concat(vec![
+            Pattern::Symbol(Symbol::Named("A".into())),
+            Pattern::Symbol(Symbol::Named("B".into())),
+            Pattern::Repetition(
+                Box::new(Pattern::Symbol(Symbol::Named("C".into()))),
+                RepetitionQuantifier::OneOrMore,
+            ),
+            Pattern::Symbol(Symbol::Named("D".into())),
+            Pattern::Symbol(Symbol::Named("E".into())),
+        ]);
+        let names: Vec<String> = ["A", "B", "C", "D", "E"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let compiled = Arc::new(CompiledAutomaton::compile(
+            &NormalizedPattern::Ast(pattern.clone()),
+            &names,
+        )?);
+
+        let run = |rows: usize,
+                   stride: usize,
+                   late_winner: bool|
+         -> Result<(u64, usize)> {
+            let a = vec![true; rows];
+            let b: Vec<bool> = (0..rows).map(|r| r % stride == 0).collect();
+            let mut c = vec![true; rows];
+            let mut d = vec![false; rows];
+            let mut e = vec![false; rows];
+            let c_gap = rows / 2 + 1;
+            if late_winner {
+                c[c_gap] = false;
+            }
+            d[rows - 2] = true;
+            e[if late_winner { rows - 1 } else { rows - 4 }] = true;
+            let packed = UInt64Array::from_iter_values((0..rows).map(|i| {
+                (u64::from(a[i]) << 1)
+                    | (u64::from(b[i]) << 2)
+                    | (u64::from(c[i]) << 3)
+                    | (u64::from(d[i]) << 4)
+                    | (u64::from(e[i]) << 5)
+            }));
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(UInt32Array::from_iter_values(0..rows as u32)) as ArrayRef,
+                ),
+                ("__mr_symbol_a", Arc::new(BooleanArray::from(a)) as ArrayRef),
+                ("__mr_symbol_b", Arc::new(BooleanArray::from(b)) as ArrayRef),
+                ("__mr_symbol_c", Arc::new(BooleanArray::from(c)) as ArrayRef),
+                ("__mr_symbol_d", Arc::new(BooleanArray::from(d)) as ArrayRef),
+                ("__mr_symbol_e", Arc::new(BooleanArray::from(e)) as ArrayRef),
+                ("packed", Arc::new(packed) as ArrayRef),
+            ])?;
+            let output = test_output_program(
+                &batch,
+                compiled.as_ref(),
+                vec![],
+                RowsPerMatch::OneRow,
+            );
+            let programs = test_symbol_programs_with_vm_for_automaton(
+                compiled.as_ref(),
+                &[],
+                &[],
+                vec![vec![]; 5],
+                RegisterLayout::empty_compact(0),
+            );
+            let mut config = MatchRecognizeConfig::default();
+            config.diagnostics.disable_pattern_optimizer = true;
+            let mut driver = CollectionTestDriver::try_new(
+                batch,
+                NormalizedPattern::Ast(pattern.clone()),
+                Arc::clone(&compiled),
+                &config,
+                rows.max(16),
+                output,
+                |input| {
+                    input.symbols.symbol_programs = programs;
+                },
+            )?;
+            driver.matcher.program.packed_lane_column = Some(6);
+            let plan = PackedAnchors {
+                column: 6,
+                clauses: compiled
+                    .required_anchors()
+                    .iter()
+                    .map(|clause| crate::nfa::RequiredAnchor {
+                        mask: clause.mask << 1,
+                        ..*clause
+                    })
+                    .collect(),
+                start_mask: 2,
+                bounded_jump: true,
+            };
+            driver.matcher.program.packed_anchors = Some(Arc::new(plan));
+            let mut saw_search = false;
+            let mut completed = false;
+            for _ in 0..rows * 32 {
+                let step = driver.step(YieldPolicy::from_test_budget(7), None)?;
+                if driver
+                    .scratch
+                    .as_ref()
+                    .is_some_and(|s| s.static_start_search.is_some())
+                {
+                    saw_search = true;
+                }
+                if step == ComputeStep::Complete {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed);
+            assert!(
+                saw_search,
+                "bounded-jump long failure must install one shared StaticStartSearch (stride={stride}, late_winner={late_winner})"
+            );
+            let work = scan_work(driver.scratch.as_ref().unwrap());
+            let matches =
+                driver.scratch.as_ref().unwrap().partition.next_match_number - 1;
+            driver.flush_output(rows, true, None)?;
+            if late_winner {
+                let out = driver.concat_output();
+                let ids = out.column(0).as_primitive::<UInt32Type>().values();
+                // First A B C+ after the C gap at `c_gap`: B is the first multiple of stride > c_gap, so A is B - 1.
+                let expected_b = (c_gap / stride + 1) * stride;
+                assert_eq!(ids.first().copied(), Some((expected_b - 1) as u32));
+                assert_eq!(ids.last().copied(), Some((rows - 1) as u32));
+            } else {
+                assert!(driver.pending_output.is_empty());
+            }
+            Ok((work, matches as usize))
+        };
+
+        for stride in [16, 2] {
+            let (work_1024, out_1024) = run(1024, stride, false)?;
+            let (work_2048, out_2048) = run(2048, stride, false)?;
+            assert_eq!((out_1024, out_2048), (0, 0));
+            assert!(
+                work_1024 >= 1024 && work_2048 <= work_1024 * 2 + work_1024 / 4,
+                "stride={stride}: expected linear work with bounded jumps: work_1024={work_1024}, work_2048={work_2048}"
+            );
+            let (_, late_rows) = run(1024, stride, true)?;
+            assert_eq!(late_rows, 1);
         }
         Ok(())
     }

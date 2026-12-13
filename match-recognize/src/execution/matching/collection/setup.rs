@@ -273,6 +273,7 @@ impl PatternMatcher {
             matcher: self,
             setup,
             end_row,
+            search_end_row: None,
             read_end_row,
             out,
             stop_on_output: input.stop_on_output,

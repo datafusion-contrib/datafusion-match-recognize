@@ -104,6 +104,7 @@ impl MatchAwareCandidates<'_, '_> {
         let result = self.drive_packed_windows(plan, &mut windows, original_end);
         self.matcher.services.anchors = windows;
         self.end_row = original_end;
+        self.search_end_row = None;
         result
     }
 
@@ -147,10 +148,14 @@ impl MatchAwareCandidates<'_, '_> {
         if !plan.bounded_jump {
             windows.candidate_end = windows.range_end;
         }
+        self.search_end_row = Some(windows.range_end);
         loop {
             if self.row_idx < windows.candidate_end {
                 self.end_row = windows.candidate_end;
                 let step = self.drive_window()?;
+                // A long failure widens `end_row` to `windows.range_end` once
+                // so its `StaticStartSearch` stays bound across yields.
+                windows.candidate_end = windows.candidate_end.max(self.end_row);
                 if step != ComputeStep::Complete || self.row_idx < windows.candidate_end {
                     return Ok(step);
                 }

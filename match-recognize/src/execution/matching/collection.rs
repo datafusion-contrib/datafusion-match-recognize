@@ -74,6 +74,9 @@ struct MatchAwareCandidates<'a, 'matcher> {
     lane: lane_scan::LaneCollection,
     starts: super::symbol_columns::CandidateStarts,
     end_row: usize,
+    /// Optional wider cutoff-bounded start end while anchor windows subdivide
+    /// `end_row`; a long eligible failure widens once to share one search.
+    search_end_row: Option<usize>,
     read_end_row: usize,
     out: &'matcher mut MatchAccumulator,
     pending_output: &'matcher mut PendingOutput,

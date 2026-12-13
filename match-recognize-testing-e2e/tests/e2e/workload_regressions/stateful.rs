@@ -484,3 +484,64 @@ async fn contiguous_offset_measures_preserve_nulls_missing_offsets_batches_and_s
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn anchor_windows_match_unoptimized_results_on_sparse_dense_and_multibatch_failures()
+-> TestResult<()> {
+    for (batch_rows, sql, expected) in [
+        (
+            512,
+            "WITH src AS (SELECT value AS t, value % 16 AS tag FROM range(0, 512))
+             SELECT COUNT(*) FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH
+                 PATTERN (A B C+ D E)
+                 DEFINE A AS t >= 0, B AS tag = 0, C AS t >= 0,
+                        D AS t = 510, E AS t = 508 AND COUNT(C.*) >= 1
+             )",
+            vec![vec!["0"]],
+        ),
+        (
+            512,
+            "WITH src AS (SELECT value AS t, value % 16 AS tag FROM range(0, 512))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH
+                 PATTERN (A B C+ D E)
+                 DEFINE A AS t >= 0, B AS tag = 0, C AS t <> 257,
+                        D AS t = 510, E AS t = 511 AND COUNT(C.*) >= 1
+             )",
+            vec![vec!["241"]],
+        ),
+        (
+            64,
+            "WITH src AS (SELECT value AS t, value % 16 AS tag FROM range(0, 512))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH
+                 PATTERN (A B (C+ D E | F))
+                 DEFINE A AS t >= 0, B AS tag = 0, C AS t >= 0,
+                        D AS t = 510, E AS t = 508 AND COUNT(C.*) >= 1, F AS t = 17
+             )",
+            vec![vec!["3"]],
+        ),
+    ] {
+        for disable_opt in [false, true] {
+            let (runtime, pool) = runtime(32 * 1024 * 1024)?;
+            let ctx = context(runtime, batch_rows, 1)?;
+            if disable_opt {
+                ctx.sql(
+                    "SET match_recognize.diagnostics.disable_pattern_optimizer = true",
+                )
+                .await?
+                .collect()
+                .await?;
+            }
+            let out = ctx.sql(sql).await?.collect().await?;
+            assert_eq!(
+                convert_batches(out[0].schema().as_ref(), out, false)?,
+                expected,
+                "disable_opt={disable_opt}, sql={sql}"
+            );
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+    Ok(())
+}
