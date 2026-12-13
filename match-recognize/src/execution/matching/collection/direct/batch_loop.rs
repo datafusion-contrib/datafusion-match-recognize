@@ -161,17 +161,6 @@ pub(super) fn row_masks(
     }
 }
 
-#[inline]
-fn row_can_start(
-    local: usize,
-    packed: Option<&[u64]>,
-    bool_cols: &[(&BooleanArray, u64, BoolColKind)],
-    eager_bitmap: u64,
-    start_mask: u64,
-) -> bool {
-    row_masks(local, packed, bool_cols, eager_bitmap).eligible & start_mask != 0
-}
-
 #[expect(clippy::too_many_arguments)]
 fn publish_direct_winner(
     matcher: &PatternMatcher,
@@ -269,14 +258,18 @@ impl ClosedDirectDriver<'_> {
             matcher.program.after_match_skip(),
             ResolvedAfterMatchSkip::PastLastRow
         );
+        let suffix_reuse = self.suffix_reuse();
+        let skip_failed_suffix =
+            suffix_reuse.is_some() && matcher.program.can_skip_candidate_evaluation();
+        let skip_failed_run = monotone_exit || skip_failed_suffix;
         let advance_floor = |next: &mut usize, matched: bool, end| {
-            if monotone_exit && (!matched || past_last) {
+            if skip_failed_run && (!matched || past_last) {
                 *next = (*next).max(end);
             }
         };
         // The floor already covers the failed run. Only search again when
         // some of its starts still need a static feasibility check.
-        let threshold = if monotone_exit {
+        let threshold = if skip_failed_run {
             None
         } else {
             lane_scan::start_search::graph_work_threshold(variant, matcher)
@@ -293,8 +286,9 @@ impl ClosedDirectDriver<'_> {
             && (packed.is_some()
                 || (!bool_slice.is_empty()
                     && (eager_bitmap & start_mask & !self.and_guarded_mask) == 0));
-        let suffix_reuse = self.suffix_reuse();
         let can_retire = variant.can_retire_ordered_siblings || suffix_reuse.is_some();
+        let row_can_start =
+            |row: usize| outer.masks(row, eager_bitmap).eligible & start_mask != 0;
         let symbol_programs = variant.symbol_programs();
         let mut start_limit = span.end_row.min(batch_span_end);
         let mut open_tail_handoff = false;
@@ -410,13 +404,7 @@ impl ClosedDirectDriver<'_> {
             }
             if can_skip_start && self.cursor.suffix == SuffixState::Idle {
                 if start_anchored {
-                    if !row_can_start(
-                        *row_idx - batch_origin,
-                        packed,
-                        bool_slice,
-                        eager_bitmap,
-                        start_mask,
-                    ) {
+                    if !row_can_start(*row_idx) {
                         *row_idx += 1;
                         *work += 1;
                         return Ok(BatchOutcome::Done(ClosedSegmentOutcome::Complete(
@@ -473,13 +461,7 @@ impl ClosedDirectDriver<'_> {
                             }
                             break;
                         }
-                        if row_can_start(
-                            *row_idx - batch_origin,
-                            packed,
-                            bool_slice,
-                            eager_bitmap,
-                            start_mask,
-                        ) {
+                        if row_can_start(*row_idx) {
                             break;
                         }
                         *row_idx += 1;
@@ -508,13 +490,7 @@ impl ClosedDirectDriver<'_> {
             // If no static transition can start here, the empty winner is exact.
             if self.min_match_rows == 0
                 && program.payload_symbols == 0
-                && !row_can_start(
-                    *row_idx - batch_origin,
-                    packed,
-                    bool_slice,
-                    eager_bitmap,
-                    start_mask,
-                )
+                && !row_can_start(*row_idx)
             {
                 let position = absolute_row_from_usize(*row_idx, "direct empty winner")?;
                 let successor = checked_match_number_successor(*match_number)?;
@@ -555,7 +531,10 @@ impl ClosedDirectDriver<'_> {
             }
             match self.cursor.suffix {
                 SuffixState::Closed { peel, end, .. } => {
-                    debug_assert!(peel <= *row_idx && *row_idx < end);
+                    debug_assert!(
+                        peel <= *row_idx
+                            && end.saturating_sub(*row_idx) >= self.min_match_rows
+                    );
                     let reuse =
                         suffix_reuse.expect("closed suffix requires suffix reuse");
                     let collection = self.collection;
@@ -753,15 +732,7 @@ impl ClosedDirectDriver<'_> {
                             let probe = self.cursor.probe_static_bitset_reject(
                                 program,
                                 batch_span_end,
-                                |r| {
-                                    row_masks(
-                                        r - batch_origin,
-                                        packed,
-                                        bool_slice,
-                                        eager_bitmap,
-                                    )
-                                    .eligible
-                                },
+                                |r| outer.masks(r, eager_bitmap).eligible,
                                 work,
                                 |work, cost| {
                                     if *work != 0 && work.saturating_add(cost) > quantum {
@@ -999,10 +970,12 @@ impl ClosedDirectDriver<'_> {
                             *row_idx = cand_start + 1;
                         }
                         advance_floor(row_idx, matched, self.cursor.next_row());
-                        if matches!(
-                            self.cursor.suffix,
-                            SuffixState::Closed { end, .. } if *row_idx >= end
-                        ) {
+                        if let SuffixState::Closed { end, .. } = self.cursor.suffix
+                            && end.saturating_sub(*row_idx) < self.min_match_rows
+                        {
+                            if skip_failed_suffix {
+                                *row_idx = (*row_idx).max(end);
+                            }
                             self.cursor.clear_suffix();
                         }
                         self.routes

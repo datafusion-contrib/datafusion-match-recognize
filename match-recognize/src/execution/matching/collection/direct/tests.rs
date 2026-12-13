@@ -119,59 +119,41 @@ fn packed_windows_preserve_skip_past_a_match_crossing_candidate_end() -> Result<
     Ok(())
 }
 
+fn suffix_fixture(
+    pattern: NormalizedPattern,
+    slices: &[&[u64]],
+) -> Result<DirectFixture> {
+    static_packed_fixture(pattern, &["A", "B"], slices, |input, _| {
+        let n = input.symbols.automaton.num_symbols();
+        let (a, b) = (
+            SymbolId::try_new(1, n).unwrap(),
+            SymbolId::try_new(2, n).unwrap(),
+        );
+        input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
+        input.output = direct_counts_output(
+            input.input_schema.as_ref(),
+            input.symbols.automaton.as_ref(),
+            &[("n", None), ("ca", Some(a)), ("cb", Some(b))],
+        )
+        .unwrap();
+    })
+}
+
 #[test]
 fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<()> {
+    use crate::execution::matching::tests::{alt, rep, sym};
     use std::cell::Cell;
-    let pattern = NormalizedPattern::Ast(Pattern::Repetition(
-        Box::new(Pattern::Alternation(vec![
-            Pattern::Symbol(Symbol::Named("A".into())),
-            Pattern::Symbol(Symbol::Named("B".into())),
-        ])),
+    let pattern = NormalizedPattern::Ast(rep(
+        alt(vec![sym("A"), sym("B")]),
         RepetitionQuantifier::OneOrMore,
     ));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into()],
-    )?);
-    let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-    let base = RecordBatch::try_from_iter([
-        ("id", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
-        ("__mr_symbol_a", Arc::new(BooleanArray::from(vec![true]))),
-        ("__mr_symbol_b", Arc::new(BooleanArray::from(vec![true]))),
-    ])?;
-    let (batch, agg, _) = add_count_register(base, a);
-    let output = direct_counts_output(
-        batch.schema().as_ref(),
-        &compiled,
-        &[("a", Some(a)), ("b", Some(b))],
-    )?;
-    let matcher = build_direct_matcher(
-        DirectMatcherSpec {
-            schema: batch.schema(),
-            pattern,
-            compiled: Arc::clone(&compiled),
-            programs: vec![static_symbol(a), static_symbol(b)],
-            agg,
-            output: Arc::clone(&output),
-            packed_lane_col: None,
-        },
-        |input| input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow,
-        |_| {},
-    )?;
-    let (collection, memory) = bind_collection(vec![batch], &matcher)?;
-    let mut runner = DirectDriverRunner::new(
-        &matcher,
-        &collection,
-        &compiled,
-        &output,
-        1024,
-        YieldPolicy::Disabled,
-    )?;
+    let fixture = suffix_fixture(pattern, &[&[6]])?;
+    let (a, b) = (fixture.symbol_id(1), fixture.symbol_id(2));
+    let mut runner = fixture.runner(1024, YieldPolicy::Disabled)?;
     runner
         .driver
         .cursor
-        .configure_history(ClassifierDemand::Symbols(3), &memory)?;
+        .configure_history(ClassifierDemand::Symbols(3), &fixture.memory)?;
     let probes = Cell::new(0);
     let length = 1024;
     let symbol = |r| {
@@ -247,33 +229,40 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
 
 #[test]
 fn multi_batch_suffix_reuse_bounds_work_and_handles_aligned_eof() -> Result<()> {
-    let pattern = NormalizedPattern::Ast(Pattern::Repetition(
-        Box::new(Pattern::Alternation(vec![
-            Pattern::Symbol(Symbol::Named("A".into())),
-            Pattern::Symbol(Symbol::Named("B".into())),
-        ])),
-        RepetitionQuantifier::OneOrMore,
-    ));
-    let drive = |words: &[u64],
+    use crate::execution::matching::tests::{alt, rep, sym};
+    use RepetitionQuantifier as Q;
+
+    let ab = alt(vec![sym("A"), sym("B")]);
+    let ab_plus = NormalizedPattern::Ast(rep(ab.clone(), Q::OneOrMore));
+    let a_ge3 = NormalizedPattern::Ast(rep(sym("A"), Q::AtLeast(3)));
+    let ab_ge3 = NormalizedPattern::Ast(rep(ab, Q::AtLeast(3)));
+    let a2_plus = NormalizedPattern::Ast(rep(rep(sym("A"), Q::Exactly(2)), Q::OneOrMore));
+
+    enum Mode {
+        Direct { budget: usize, flush: usize },
+        Aligned { final_flush: bool },
+        Parity,
+        Generic,
+    }
+
+    let drive = |pattern: &NormalizedPattern,
+                 words: &[u64],
                  chunks: usize,
-                 budget: usize,
-                 flush: usize,
-                 final_flush: bool,
-                 expect_parked_at_end: bool|
+                 mode: Mode|
      -> Result<(Option<RecordBatch>, u64)> {
         let rows = words.len();
         let slices: Vec<&[u64]> = words.chunks(rows.div_ceil(chunks)).collect();
         assert_eq!(slices.len(), chunks);
-        let mut fixture =
-            static_packed_fixture(pattern.clone(), &["A", "B"], &slices, |input, _| {
-                input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
-            })?;
-        let (a, b) = (fixture.symbol_id(1), fixture.symbol_id(2));
-        fixture.output = direct_counts_output(
-            fixture.collection.schema().as_ref(),
-            &fixture.compiled,
-            &[("n", None), ("ca", Some(a)), ("cb", Some(b))],
-        )?;
+        let (budget, flush, final_flush) = match mode {
+            Mode::Direct { budget, flush } => (budget, flush, true),
+            Mode::Aligned { final_flush } => (16, 1024, final_flush),
+            Mode::Parity => (2, 2, true),
+            Mode::Generic => (0, 1024, true),
+        };
+        let mut fixture = suffix_fixture(pattern.clone(), &slices)?;
+        fixture
+            .matcher
+            .force_generic_scan_for_test(matches!(mode, Mode::Generic));
         let policy = if budget == 0 {
             YieldPolicy::Disabled
         } else {
@@ -299,37 +288,47 @@ fn multi_batch_suffix_reuse_bounds_work_and_handles_aligned_eof() -> Result<()> 
         assert!(completed);
         let s = driver.scratch.as_ref().unwrap();
         assert!(s.direct_suffix.is_none());
-        if expect_parked_at_end {
+        if matches!(mode, Mode::Aligned { .. }) {
             assert!(parked_at_end, "expected yield at next_row == read_end_row");
         }
         let work = s.scan_state.governor.progress_epoch_for_observation();
-        if final_flush {
-            let expected_rows = words.iter().filter(|&&w| w != 0).count();
-            assert!(!s.has_live_continuation());
-            assert_eq!(
-                driver.metrics.route_scan_direct_linear.value(),
-                expected_rows
-            );
-            assert_eq!(driver.metrics.route_scan_generic.value(), 0);
-            driver.flush_output(rows, true, None)?;
-            let out = driver.concat_output();
-            assert_eq!(out.num_rows(), expected_rows);
-            Ok((Some(out), work))
-        } else {
+        if !final_flush {
             assert!(
                 s.lane_continuation_is_live()
                     && driver.pending_output.is_empty()
                     && driver.accumulator.is_empty()
             );
-            Ok((None, work))
+            return Ok((None, work));
         }
+        assert!(!s.has_live_continuation());
+        driver.flush_output(rows, true, None)?;
+        let out = (!driver.pending_output.is_empty()).then(|| driver.concat_output());
+        if matches!(mode, Mode::Direct { .. } | Mode::Aligned { .. }) {
+            let direct = driver.metrics.route_scan_direct_linear.value();
+            assert_eq!(
+                (
+                    driver.metrics.route_scan_specialized.value(),
+                    driver.metrics.route_scan_generic.value(),
+                ),
+                (direct, 0)
+            );
+            assert_eq!(
+                direct,
+                out.as_ref().map_or(rows / 16, RecordBatch::num_rows)
+            );
+        }
+        Ok((out, work))
     };
 
-    let gap_words = |rows: usize| -> Vec<u64> {
+    let gap_words = |rows: usize, single_a: bool| -> Vec<u64> {
         (0..rows)
             .map(|r| {
                 if r == rows / 2 {
                     0
+                } else if single_a {
+                    2
+                } else if r % 11 == 0 {
+                    6
                 } else if r % 11 < 4 {
                     2
                 } else {
@@ -338,25 +337,109 @@ fn multi_batch_suffix_reuse_bounds_work_and_handles_aligned_eof() -> Result<()> 
             })
             .collect()
     };
-    let (w256, w512) = (gap_words(256), gap_words(512));
-    let expected_256 = drive(&w256, 1, 0, 1024, true, false)?.0.unwrap();
-    let expected_512 = drive(&w512, 1, 0, 1024, true, false)?.0.unwrap();
-    for (chunks, budget, flush) in [(1, 7, 19), (2, 7, 19), (8, 7, 19), (8, 0, 1024)] {
-        let (o256, work256) = drive(&w256, chunks, budget, flush, true, false)?;
-        let (o512, work512) = drive(&w512, chunks, budget, flush, true, false)?;
-        assert_eq!(o256.unwrap(), expected_256);
-        assert_eq!(o512.unwrap(), expected_512);
+    for (pattern, single_a, min_len) in [
+        (&ab_plus, false, 1usize),
+        (&a_ge3, true, 3),
+        (&ab_ge3, false, 3),
+    ] {
+        let (w256, w512) = (gap_words(256, single_a), gap_words(512, single_a));
+        let expected_256 = drive(pattern, &w256, 1, Mode::Generic)?.0.unwrap();
+        let expected_512 = drive(pattern, &w512, 1, Mode::Generic)?.0.unwrap();
+        assert_eq!(expected_256.num_rows(), 255 - 2 * (min_len - 1));
+        assert_eq!(expected_512.num_rows(), 511 - 2 * (min_len - 1));
+        for (chunks, budget, flush) in [(1, 7, 19), (2, 7, 19), (8, 7, 19), (8, 0, 1024)]
+        {
+            let (o256, work256) =
+                drive(pattern, &w256, chunks, Mode::Direct { budget, flush })?;
+            let (o512, work512) =
+                drive(pattern, &w512, chunks, Mode::Direct { budget, flush })?;
+            assert_eq!(o256.unwrap(), expected_256);
+            assert_eq!(o512.unwrap(), expected_512);
+            assert!(
+                work256 >= 256 && work512 <= work256 * 2 + work256 / 4,
+                "min={min_len} chunks={chunks} budget={budget}: work256={work256} work512={work512}"
+            );
+        }
+
+        // Aligned final-row yield across 4x16 batches: EOF closes directly; open tail resumes Lane.
+        let aligned: Vec<u64> = (0..64)
+            .map(|r| if single_a || r % 16 < 8 { 2 } else { 4 })
+            .collect();
+        let (eof, eof_work) =
+            drive(pattern, &aligned, 4, Mode::Aligned { final_flush: true })?;
+        assert_eq!(eof.unwrap().num_rows(), 64 - min_len + 1);
         assert!(
-            work256 >= 256 && work512 <= work256 * 2 + work256 / 4,
-            "chunks={chunks} budget={budget}: work256={work256} work512={work512}"
+            eof_work < 64 * 16,
+            "min={min_len} aligned EOF work={eof_work}"
         );
+        drive(pattern, &aligned, 4, Mode::Aligned { final_flush: false })?;
     }
 
-    // Aligned final-row yield across 4x16 batches: EOF closes directly; open tail resumes Lane.
-    let aligned: Vec<u64> = (0..64).map(|r| if r % 3 == 0 { 2 } else { 4 }).collect();
-    let (_, eof_work) = drive(&aligned, 4, 16, 1024, true, true)?;
-    assert!(eof_work < 64 * 16, "aligned EOF work={eof_work}");
-    drive(&aligned, 4, 16, 1024, false, true)?;
+    // Repeated A^(m-1) runs followed by gaps skip straight to the gap (O(N), 1 attempt/block).
+    let a_ge16 = NormalizedPattern::Ast(rep(sym("A"), Q::AtLeast(16)));
+    let mut short_work = Vec::new();
+    for (rows, chunks) in [(256usize, 4), (512, 8)] {
+        let words: Vec<u64> = (0..rows)
+            .map(|r| if r % 16 == 15 { 0 } else { 2 })
+            .collect();
+        let (out, work) = drive(
+            &a_ge16,
+            &words,
+            chunks,
+            Mode::Direct {
+                budget: 7,
+                flush: 19,
+            },
+        )?;
+        assert!(
+            out.is_none() && work < 6 * rows as u64,
+            "rows={rows} work={work}"
+        );
+        short_work.push(work);
+    }
+    assert!(
+        short_work[1] <= short_work[0] * 2 + short_work[0] / 4,
+        "A^(m-1) gap work must scale linearly: {short_work:?}"
+    );
+
+    // m-1, m, m+1 across interior gaps, batch boundaries, and EOF; overlap before/after
+    // acceptance; and (A{2})+ negative control (starts 0 and 1 end on different rows).
+    let mut transcript = Vec::new();
+    for (label, pattern, words, chunks) in [
+        (
+            "A{3,} gaps+eof2",
+            &a_ge3,
+            &[2, 2, 0, 2, 2, 2, 0, 2, 2, 2, 2, 0, 2, 2][..],
+            5,
+        ),
+        ("A{3,} eof3", &a_ge3, &[2, 2, 0, 2, 2, 2][..], 2),
+        ("A{3,} eof4", &a_ge3, &[2, 2, 0, 2, 2, 2, 2][..], 3),
+        ("(A|B){3,} post-acc", &ab_ge3, &[2, 4, 6, 6, 4][..], 2),
+        ("(A|B){3,} pre-acc", &ab_ge3, &[6, 4, 2, 4][..], 2),
+        ("(A{2})+ 5xA", &a2_plus, &[2, 2, 2, 2, 2][..], 2),
+    ] {
+        let expected = drive(pattern, words, 1, Mode::Generic)?.0.unwrap();
+        let actual = drive(pattern, words, chunks, Mode::Parity)?.0.unwrap();
+        assert_eq!(actual, expected, "{label}");
+        transcript.push(format!(
+            "{label}: n={:?} A={:?} B={:?}",
+            i64_values(&actual, 0),
+            i64_values(&actual, 1),
+            i64_values(&actual, 2),
+        ));
+    }
+    assert_eq!(
+        transcript.join("\n"),
+        [
+            "A{3,} gaps+eof2: n=[3, 4, 3] A=[3, 4, 3] B=[0, 0, 0]",
+            "A{3,} eof3: n=[3] A=[3] B=[0]",
+            "A{3,} eof4: n=[4, 3] A=[4, 3] B=[0, 0]",
+            "(A|B){3,} post-acc: n=[5, 4, 3] A=[3, 2, 2] B=[2, 2, 1]",
+            "(A|B){3,} pre-acc: n=[4, 3] A=[2, 1] B=[2, 2]",
+            "(A{2})+ 5xA: n=[4, 4, 2, 2] A=[4, 4, 2, 2] B=[0, 0, 0, 0]",
+        ]
+        .join("\n")
+    );
     Ok(())
 }
 

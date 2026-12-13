@@ -434,6 +434,7 @@ impl<'a> ClosedDirectDriver<'a> {
                 span.start_row,
                 safe_read_end,
                 self.global_offset,
+                self.min_match_rows,
                 self.classifier_demand,
             )
         {

@@ -24,7 +24,9 @@ use crate::execution::matching::program::validated_vm::RuntimeVmLayout;
 #[cfg(test)]
 use crate::execution::matching::row_loop::compiled_program::executable_programs_are_dense;
 use crate::execution::matching::row_loop::lane_scan::LaneBoundaryAnchors;
-use crate::execution::matching::row_loop::ordered_transitions::OrderedTransitionTable;
+use crate::execution::matching::row_loop::ordered_transitions::{
+    OrderedTransitionEdge, OrderedTransitionTable,
+};
 use crate::execution::matching::row_loop::types::PackedNavigationLayout;
 use crate::execution::matching::{
     ExecutableSymbolEvaluator::Static, ExecutableSymbolProgram,
@@ -773,33 +775,7 @@ impl LaneScanProgram {
         {
             return Ok(());
         }
-        // No cap: a capped winner's shorter suffix could extend beyond its end.
-        // One accepting loop class makes the first enabled symbol independent
-        // of the start, including overlaps. No payload or anchor may observe it.
-        let entry = self
-            .transitions
-            .sealed_edges_for_state(compiled.nfa().start_state());
-        if self.payload_symbols == 0
-            && !compiled.has_anchors()
-            && compiled.min_match_rows() == 1
-            && compiled.max_match_rows().is_none()
-            && !entry.is_empty()
-            // Thompson alternatives have separate targets. Identical ordered
-            // lists, including destination IDs, close the proof under every step.
-            && entry.iter().all(|edge| {
-                let repeated =
-                    self.transitions.sealed_edges_for_state(edge.next_state_id);
-                accepting[edge.next_state_id.index()].is_some()
-                    && entry.len() == repeated.len()
-                    && entry.iter().zip(repeated).all(|(a, b)| {
-                        a.next_state_id == b.next_state_id
-                            && a.symbol_id == b.symbol_id
-                            && a.excluded == b.excluded
-                            && !a.after_accept
-                            && !b.after_accept
-                    })
-            })
-        {
+        if self.has_suffix_reuse_loop(compiled) {
             self.suffix_reuse = Some(DirectSuffixReuse {
                 body_mask: root.symbols,
                 start: root.start,
@@ -810,6 +786,53 @@ impl LaneScanProgram {
         self.state_meta = state_meta.into_boxed_slice();
         self.direct_edges = direct_edges.into_boxed_slice();
         Ok(())
+    }
+
+    /// No cap: a capped winner's shorter suffix could extend beyond its end.
+    /// Compulsory non-accepting layers preserving `entry`'s ordered choices
+    /// and entering one accepting self-loop class make each suffix's chosen
+    /// symbol independent of the start while `>= min_match_rows` rows remain.
+    fn has_suffix_reuse_loop(&self, compiled: &CompiledAutomaton) -> bool {
+        let min_match_rows = compiled.min_match_rows();
+        let entry = self
+            .transitions
+            .sealed_edges_for_state(compiled.nfa().start_state());
+        if self.payload_symbols != 0
+            || compiled.has_anchors()
+            || min_match_rows == 0
+            || compiled.max_match_rows().is_some()
+            || entry.is_empty()
+            || entry.iter().any(|edge| edge.after_accept)
+        {
+            return false;
+        }
+        let choice =
+            |e: &OrderedTransitionEdge| (e.symbol_id, e.excluded, e.after_accept);
+        let dest = |e: &OrderedTransitionEdge| e.next_state_id;
+        let mut layer = entry;
+        for depth in 1..=min_match_rows {
+            let is_accepting = depth == min_match_rows;
+            let expected = if is_accepting {
+                layer
+            } else {
+                self.transitions
+                    .sealed_edges_for_state(layer[0].next_state_id)
+            };
+            // Thompson alternatives have separate targets. Matching destination
+            // IDs at each depth and in the final self-loop closes the proof.
+            for edge in layer {
+                let next = self.transitions.sealed_edges_for_state(edge.next_state_id);
+                if self.closure_accepting[edge.next_state_id.index()].is_some()
+                    != is_accepting
+                    || !next.iter().map(choice).eq(entry.iter().map(choice))
+                    || !next.iter().map(dest).eq(expected.iter().map(dest))
+                {
+                    return false;
+                }
+            }
+            layer = expected;
+        }
+        true
     }
 
     /// Assign dense bit positions (`0..64`) to reachable continuing states when

@@ -73,7 +73,7 @@ pub(crate) struct LaneScanProgram {
     pub(crate) direct_payload_work: u8,
 }
 
-/// Entry and the accepting loop share one ordered, memoryless step list.
+/// Compulsory steps and the accepting loop share one ordered, memoryless step list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirectSuffixReuse {
     pub(crate) body_mask: u64,

@@ -195,10 +195,14 @@ spans, per-symbol counts, or first/last endpoints avoids allocating classifier
 history (`output.compact_matches` counts winners published from compact
 histories). See [`collection/direct.rs`](../../match-recognize/src/execution/matching/collection/direct.rs).
 
-Uncapped, unanchored single-step terminal repeats with memoryless static
-predicates also reuse closed suffixes inside this driver. Entry and every
-accepting target must have identical ordered continuation lists, so overlapping
-symbols choose the same first enabled branch independently of the match start.
+Uncapped, unanchored single-step terminal repeats (`m >= 1`) with memoryless
+static predicates also reuse closed suffixes inside this driver. Every
+compulsory non-accepting layer and every accepting target must share the same
+ordered continuation choices, with identical destinations at each depth and in
+the accepting self-loop, so overlapping choices choose the same first enabled
+branch independently of the match start both before and after acceptance.
+The closed suffix retires once fewer than `min_match_rows` rows remain, and
+skippable short runs (`< m` before a gap) advance directly past the failed run.
 The driver discovers the run once, then peels requested symbol counts and
 endpoints in amortized O((1 + requested symbols) × run length) work. Captures
 keep their existing memory reservation. Completed-run, discovery, and peel-search cursors survive yields and output

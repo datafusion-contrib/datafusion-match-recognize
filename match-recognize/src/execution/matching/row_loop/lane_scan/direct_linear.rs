@@ -276,6 +276,7 @@ impl DirectLinearCursor {
         start_row: usize,
         safe_read_end: usize,
         global_offset: usize,
+        min_match_rows: usize,
         demand: ClassifierDemand,
     ) -> bool {
         if !self.history.matches_suffix_demand(demand) {
@@ -286,7 +287,7 @@ impl DirectLinearCursor {
             SuffixState::Closed { peel, end, .. } => {
                 peel >= min_start
                     && peel <= start_row
-                    && start_row < end
+                    && end.saturating_sub(start_row) >= min_match_rows
                     && end <= safe_read_end
             }
             SuffixState::Discovering => {
@@ -534,7 +535,8 @@ impl DirectLinearCursor {
                 };
                 let accepting = direct.flags & DirectEdge::ACCEPTING != 0;
                 if direct.flags & DirectEdge::AFTER_ACCEPT == 0
-                    && !(can_retire && accepting)
+                    && !(can_retire
+                        && (accepting || self.suffix == SuffixState::Discovering))
                     && enabled.next().is_some()
                 {
                     return Ok((pos > 0).then_some(DirectLinearStep::Advanced));
@@ -877,7 +879,7 @@ impl DirectLinearCursor {
             } else {
                 preferred = Some(offset);
             }
-            if can_retire && accepting {
+            if can_retire && (accepting || self.suffix == SuffixState::Discovering) {
                 break;
             }
         }

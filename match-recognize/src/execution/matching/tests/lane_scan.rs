@@ -133,15 +133,11 @@ fn packed_direct_scan_hands_off_saturated_non_root_fork() {
 
 #[test]
 fn suffix_reuse_requires_an_uncapped_memoryless_accepting_self_loop() {
-    for (pattern, expected) in [
-        (rep(sym("A"), OneOrMore), true),
-        (rep(sym("A"), OneOrMorePossessive), true),
+    use RepetitionQuantifier as Q;
+    let mut cases = vec![
+        (rep(sym("A"), Q::AtLeast(2)), true),
         (
             rep(alt(vec![sym("A"), sym("B"), sym("C"), sym("D")]), OneOrMore),
-            true,
-        ),
-        (
-            rep(alt(vec![sym("A"), sym("B")]), OneOrMorePossessive),
             true,
         ),
         (
@@ -151,29 +147,21 @@ fn suffix_reuse_requires_an_uncapped_memoryless_accepting_self_loop() {
             ),
             true,
         ),
-        (rep(sym("A"), RepetitionQuantifier::Range(1, 5)), false),
-        (rep(sym("A"), RepetitionQuantifier::AtLeast(2)), false),
-        (
-            rep(sym("A"), RepetitionQuantifier::OneOrMoreReluctant),
-            false,
-        ),
-        (rep(sym("A"), RepetitionQuantifier::ZeroOrMore), false),
+        (rep(sym("A"), Q::Range(1, 5)), false),
+        (rep(sym("A"), Q::Range(3, 5)), false),
+        (rep(sym("A"), Q::ZeroOrMore), false),
+        (rep(sym("A"), Q::AtLeast(0)), false),
+        (rep(rep(sym("A"), Q::Exactly(2)), OneOrMore), false),
         (rep(concat(vec![sym("A"), sym("B")]), OneOrMore), false),
         (
             rep(concat(vec![sym("A"), sym("B")]), OneOrMorePossessive),
             false,
         ),
-        (concat(vec![sym("A"), rep(sym("B"), OneOrMore)]), false),
-        (concat(vec![rep(sym("A"), OneOrMore), sym("B")]), false),
         (
-            concat(vec![
-                Pattern::Symbol(Symbol::Start),
-                rep(sym("A"), OneOrMore),
+            alt(vec![
+                rep(sym("A"), Q::AtLeast(3)),
+                rep(sym("B"), Q::AtLeast(3)),
             ]),
-            false,
-        ),
-        (
-            concat(vec![rep(sym("A"), OneOrMore), Pattern::Symbol(Symbol::End)]),
             false,
         ),
         (
@@ -184,7 +172,37 @@ fn suffix_reuse_requires_an_uncapped_memoryless_accepting_self_loop() {
             ]),
             false,
         ),
+    ];
+    for (q, pos, rel) in [
+        (OneOrMore, OneOrMorePossessive, Q::OneOrMoreReluctant),
+        (
+            Q::AtLeast(3),
+            Q::AtLeastPossessive(3),
+            Q::AtLeastReluctant(3),
+        ),
     ] {
+        cases.extend([
+            (rep(sym("A"), q.clone()), true),
+            (rep(sym("A"), pos.clone()), true),
+            (rep(alt(vec![sym("A"), sym("B")]), q.clone()), true),
+            (rep(alt(vec![sym("A"), sym("B")]), pos), true),
+            (rep(sym("A"), rel), false),
+            (concat(vec![sym("A"), rep(sym("B"), q.clone())]), false),
+            (concat(vec![rep(sym("A"), q.clone()), sym("B")]), false),
+            (
+                concat(vec![
+                    Pattern::Symbol(Symbol::Start),
+                    rep(sym("A"), q.clone()),
+                ]),
+                false,
+            ),
+            (
+                concat(vec![rep(sym("A"), q), Pattern::Symbol(Symbol::End)]),
+                false,
+            ),
+        ]);
+    }
+    for (pattern, expected) in cases {
         let compiled = compile_test_pattern(pattern.clone(), &["A", "B", "C", "D"]);
         let lane = compile_lane(&compiled);
         assert_eq!(
