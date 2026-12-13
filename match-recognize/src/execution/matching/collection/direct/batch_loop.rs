@@ -18,7 +18,7 @@
 use super::ambiguous_lane::InlineLaneOutcome;
 use super::{
     BatchOutcome, BoolColKind, ClosedDirectDriver, ClosedSegmentOutcome, DirectPublish,
-    DirectSpan, DirectSymbolSource,
+    DirectSpan, DirectSymbolSource, advance_suffix_reuse_run,
 };
 use crate::execution::matching::ResolvedAfterMatchSkip;
 use crate::execution::matching::collection::selected_output::checked_match_number_successor;
@@ -26,7 +26,7 @@ use crate::execution::matching::collection::{
     PatternMatcher, SkipDirect, absolute_row_from_usize, lane_scan,
 };
 use crate::execution::matching::row_loop::lane_scan::{
-    ClassifierDemand, CompactSelection, DirectLinearStep, LaneScanState, StaticProbe,
+    CompactSelection, DirectLinearStep, LaneScanState, StaticProbe,
     direct_payload::{DirectRow, evaluate_direct_payload},
 };
 use crate::execution::matching::row_loop::state::WorkGovernor;
@@ -38,6 +38,107 @@ use datafusion::common::Result;
 use datafusion::execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::sync::Arc;
+
+type BoolCols<'a> = SmallVec<[(&'a BooleanArray, u64, BoolColKind); 8]>;
+
+struct BatchSymbolView<'a> {
+    origin: usize,
+    end: usize,
+    packed: Option<&'a [u64]>,
+    bools: BoolCols<'a>,
+}
+
+impl<'a> BatchSymbolView<'a> {
+    fn new(
+        arrow: &'a datafusion::arrow::record_batch::RecordBatch,
+        origin: usize,
+        source: &DirectSymbolSource,
+    ) -> Self {
+        let mut bools = BoolCols::new();
+        let packed = match source {
+            DirectSymbolSource::Packed(i) => Some(
+                arrow
+                    .column(*i)
+                    .as_primitive::<UInt64Type>()
+                    .values()
+                    .as_ref(),
+            ),
+            DirectSymbolSource::Constant => None,
+            DirectSymbolSource::PhysicalBools(entries) => {
+                for &(col_idx, bit, kind) in entries {
+                    bools.push((arrow.column(col_idx).as_boolean(), bit, kind));
+                }
+                None
+            }
+        };
+        Self {
+            origin,
+            end: origin + arrow.num_rows(),
+            packed,
+            bools,
+        }
+    }
+
+    #[inline]
+    fn contains(&self, row: usize) -> bool {
+        row >= self.origin && row < self.end
+    }
+
+    #[inline]
+    fn masks(&self, row: usize, eager_bitmap: u64) -> LaneRow {
+        row_masks(
+            row - self.origin,
+            self.packed,
+            self.bools.as_slice(),
+            eager_bitmap,
+        )
+    }
+}
+
+/// Borrows the current batch view without cloning and allocates a replacement
+/// view only when a suffix run actually crosses into another retained batch.
+struct BatchSymbolCursor<'a, 'b> {
+    outer: &'b BatchSymbolView<'a>,
+    other: Option<BatchSymbolView<'a>>,
+}
+
+impl<'a, 'b> BatchSymbolCursor<'a, 'b> {
+    #[inline]
+    fn new(outer: &'b BatchSymbolView<'a>) -> Self {
+        Self { outer, other: None }
+    }
+
+    #[inline]
+    fn current(&self) -> &BatchSymbolView<'a> {
+        self.other.as_ref().unwrap_or(self.outer)
+    }
+
+    #[inline]
+    fn is_outer(&self) -> bool {
+        self.other.is_none()
+    }
+
+    #[inline]
+    fn locate(
+        &mut self,
+        collection: &'a crate::execution::storage::collection::BatchCollection,
+        global_offset: usize,
+        source: &DirectSymbolSource,
+        row: usize,
+    ) -> Option<&'a datafusion::arrow::record_batch::RecordBatch> {
+        if self.current().contains(row) {
+            return None;
+        }
+        if self.outer.contains(row) {
+            self.other = None;
+            return None;
+        }
+        let (b, local) = collection.locate(row - global_offset);
+        let arrow = collection.batch(b);
+        self.other = Some(BatchSymbolView::new(arrow, row - local, source));
+        Some(arrow)
+    }
+}
 
 #[inline]
 pub(super) fn row_masks(
@@ -166,25 +267,11 @@ impl ClosedDirectDriver<'_> {
     ) -> Result<BatchOutcome> {
         let arrow = self.collection.batch(batch);
         let bound = self.collection.bound_batch(batch);
-        let mut bool_cols = SmallVec::<[(&BooleanArray, u64, BoolColKind); 8]>::new();
-        let packed = match &self.symbol_source {
-            DirectSymbolSource::Packed(i) => Some(
-                arrow
-                    .column(*i)
-                    .as_primitive::<UInt64Type>()
-                    .values()
-                    .as_ref(),
-            ),
-            DirectSymbolSource::Constant => None,
-            DirectSymbolSource::PhysicalBools(entries) => {
-                for &(col_idx, bit, kind) in entries {
-                    bool_cols.push((arrow.column(col_idx).as_boolean(), bit, kind));
-                }
-                None
-            }
-        };
-        let bool_slice = bool_cols.as_slice();
+        let outer = BatchSymbolView::new(arrow, batch_origin, &self.symbol_source);
+        let packed = outer.packed;
+        let bool_slice = outer.bools.as_slice();
         let cached_symbols = self.cached_symbols;
+        let safe_read_end = span.read_end_row.saturating_sub(span.max_next_offset);
         let publication = accumulator.direct_publication_batch(
             span.partition_start..span.read_end_row,
             self.global_offset,
@@ -231,9 +318,10 @@ impl ClosedDirectDriver<'_> {
             && (packed.is_some()
                 || (!bool_slice.is_empty()
                     && (eager_bitmap & start_mask & !self.and_guarded_mask) == 0));
-        let suffix_reuse = program.suffix_reuse.filter(|_| {
-            !past_last && matches!(self.classifier_demand, ClassifierDemand::Symbols(_))
-        });
+        let suffix_reuse = self
+            .supports_suffix_reuse()
+            .then_some(program.suffix_reuse)
+            .flatten();
         let can_retire = variant.can_retire_ordered_siblings || suffix_reuse.is_some();
         let symbol_programs = variant.symbol_programs();
         let mut start_limit = span.end_row.min(batch_span_end);
@@ -307,7 +395,7 @@ impl ClosedDirectDriver<'_> {
             }
         }
         if let Some(words) = packed
-            && self.cursor.suffix_run.is_none()
+            && !self.cursor.has_active_suffix()
             && is_eof
             && self.min_match_rows > 0
             && self.required_packed_mask != 0
@@ -333,9 +421,9 @@ impl ClosedDirectDriver<'_> {
             }
         }
         let mid_yield = |row: usize| {
-            if suffix_reuse.is_some()
-                || (span.yield_mid_as_handoff && row == span.start_row)
-            {
+            if suffix_reuse.is_some() {
+                BatchOutcome::Done(ClosedSegmentOutcome::Yield(row))
+            } else if span.yield_mid_as_handoff && row == span.start_row {
                 BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(row))
             } else {
                 BatchOutcome::Done(ClosedSegmentOutcome::Yield(row))
@@ -350,7 +438,7 @@ impl ClosedDirectDriver<'_> {
             {
                 return Ok(BatchOutcome::Done(outcome));
             }
-            if can_skip_start && self.cursor.suffix_run.is_none() {
+            if can_skip_start && !self.cursor.has_active_suffix() {
                 if start_anchored {
                     if !row_can_start(
                         *row_idx - batch_origin,
@@ -496,41 +584,78 @@ impl ClosedDirectDriver<'_> {
                 continue;
             }
             if let Some(reuse) = suffix_reuse
-                && self.cursor.suffix_run.is_some_and(|(peel, end, _)| {
-                    peel >= batch_origin && *row_idx < end && end <= batch_span_end
-                })
+                && self
+                    .cursor
+                    .suffix_run
+                    .is_some_and(|(peel, end, _)| peel <= *row_idx && *row_idx < end)
             {
-                if let Some(outcome) =
-                    self.drive_suffix_reuse_run(*row_idx, governor, work, |row| {
+                let collection = self.collection;
+                let global_offset = self.global_offset;
+                let symbol_source = &self.symbol_source;
+                let mut probe = BatchSymbolCursor::new(&outer);
+                if let Some(outcome) = advance_suffix_reuse_run(
+                    &mut self.cursor,
+                    quantum,
+                    yield_policy,
+                    matcher,
+                    *row_idx,
+                    governor,
+                    work,
+                    |row| {
+                        probe.locate(collection, global_offset, symbol_source, row);
                         program.suffix_symbol(
                             reuse,
-                            row_masks(
-                                row - batch_origin,
-                                packed,
-                                bool_slice,
-                                eager_bitmap,
-                            )
-                            .eligible,
+                            probe.current().masks(row, eager_bitmap).eligible,
                         )
-                    })?
-                {
+                    },
+                )? {
                     return Ok(BatchOutcome::Done(outcome));
                 }
+            } else if suffix_reuse.is_some()
+                && self.cursor.is_discovering_suffix(*row_idx, safe_read_end)
+            {
+                // Resume an interrupted Phase 1 suffix discovery at `next_row`.
             } else {
                 self.cursor
                     .reset::<TRACK_HISTORY>(program, start_state, *row_idx);
+                if suffix_reuse.is_some() {
+                    self.cursor.start_suffix_discovery();
+                }
             }
             let cand_start = *row_idx;
             let candidate = cand_start - batch_origin;
             let candidate_row = bound.and_then(|b| b.row(candidate));
             let mut rejected_payload = false;
+            let mut scan = BatchSymbolCursor::new(&outer);
+            let mut scan_span_end = batch_span_end;
+            let mut scan_is_eof = is_eof;
+            let mut scan_cached_symbols = cached_symbols;
             loop {
                 let row = self.cursor.next_row();
                 let mut eval_handoff = false;
                 let step = if self.cursor.suffix_run.is_some() {
                     DirectLinearStep::Finished
-                } else if row >= batch_span_end {
-                    if !is_eof {
+                } else if row >= scan_span_end {
+                    if suffix_reuse.is_some() && row < safe_read_end {
+                        if let Some(next_arrow) = scan.locate(
+                            self.collection,
+                            self.global_offset,
+                            &self.symbol_source,
+                            row,
+                        ) {
+                            scan_span_end = scan.current().end.min(safe_read_end);
+                            scan_is_eof =
+                                span.final_flush && scan_span_end == span.read_end_row;
+                            scan_cached_symbols = matcher
+                                .program
+                                .classification
+                                .as_ref()
+                                .map_or(0, |c| c.clean_demanded_symbols(next_arrow));
+                        }
+                        continue;
+                    }
+                    if !scan_is_eof {
+                        self.cursor.clear_suffix();
                         return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
                             cand_start,
                         )));
@@ -550,16 +675,20 @@ impl ClosedDirectDriver<'_> {
                             return Ok(mid_yield(cand_start));
                         }
                     }
-                    let local = row - batch_origin;
-                    let static_step = if let Some(words) = packed
-                        && self.cursor.can_step_static_packed(program, cached_symbols)
+                    let view = scan.current();
+                    let local = row - view.origin;
+                    let scan_bound = if scan.is_outer() { bound } else { None };
+                    let static_step = if let Some(words) = view.packed
+                        && self
+                            .cursor
+                            .can_step_static_packed(program, scan_cached_symbols)
                     {
-                        let limit = (batch_span_end - row)
+                        let limit = (scan_span_end - row)
                             .min(quantum.saturating_sub(*work).max(1));
                         self.cursor.step_static_packed::<TRACK_HISTORY>(
                             program,
                             &words[local..local + limit],
-                            cached_symbols,
+                            scan_cached_symbols,
                             can_retire,
                             quantum.saturating_sub(*work).max(1),
                             work,
@@ -571,8 +700,8 @@ impl ClosedDirectDriver<'_> {
                                     program,
                                     user,
                                     DirectRow {
-                                        current: bound
-                                            .and_then(|b| b.row(row - batch_origin)),
+                                        current: scan_bound
+                                            .and_then(|b| b.row(row - view.origin)),
                                         candidate_start: candidate_row,
                                         sequence: (row - cand_start + 1) as i64,
                                         match_number: *match_number,
@@ -590,9 +719,9 @@ impl ClosedDirectDriver<'_> {
                     if let Some(step) = static_step {
                         step
                     } else {
-                        let masks = row_masks(local, packed, bool_slice, eager_bitmap);
+                        let masks = view.masks(row, eager_bitmap);
                         let operands = DirectRow {
-                            current: bound.and_then(|b| b.row(local)),
+                            current: scan_bound.and_then(|b| b.row(local)),
                             candidate_start: candidate_row,
                             sequence: (row - cand_start + 1) as i64,
                             match_number: *match_number,

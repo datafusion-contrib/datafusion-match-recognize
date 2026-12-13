@@ -125,11 +125,12 @@ Keep changes aligned with these runtime invariants:
   candidate work.
 - **Keep fallback and rollback explicit.** An optimistic Lane capacity miss
   discards its unpublished candidate and restarts General from retained input at
-  the same row (keeping that logical partition on General while later partitions
-  may retry Lane). Rejected transitions, demanded-predicate errors, and
-  preparation failures never expose partial state or output; see
-  [matching](../../../docs/runtime/matching.md) and
-  [predicates](../../../docs/runtime/predicates.md).
+  the same row (keeping Lane scan disabled for that logical partition while
+  later partitions may retry Lane; zero-run direct suffix reuse may still serve
+  later closed runs because it never allocates Lane path runs). Rejected
+  transitions, demanded-predicate errors, and preparation failures never expose
+  partial state or output; see [matching](../../../docs/runtime/matching.md)
+  and [predicates](../../../docs/runtime/predicates.md).
 - **Preserve logical partition and retention boundaries.** A changed partition
   key finalizes the prior partition immediately regardless of batch threshold or
   minimum match length, using NULL-aware key equality. Closed partitions may

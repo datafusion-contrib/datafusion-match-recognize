@@ -234,10 +234,120 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
     assert!(yields > 100);
     assert!(
         probes.get() < 4 * length,
-        "probes={} must stay linear",
+        "probes={} must stay linear even under forced per-probe yields",
         probes.get()
     );
     assert!(runner.accumulator.is_empty());
+    Ok(())
+}
+
+#[test]
+fn multi_batch_suffix_reuse_bounds_work_across_batches_gaps_yields_and_flushes()
+-> Result<()> {
+    let pattern = NormalizedPattern::Ast(Pattern::Repetition(
+        Box::new(Pattern::Alternation(vec![
+            Pattern::Symbol(Symbol::Named("A".into())),
+            Pattern::Symbol(Symbol::Named("B".into())),
+        ])),
+        RepetitionQuantifier::OneOrMore,
+    ));
+    let make_words = |rows: usize| -> Vec<u64> {
+        let gap = rows / 2;
+        (0..rows)
+            .map(|r| {
+                if r == gap {
+                    0
+                } else if r % 11 < 4 {
+                    2
+                } else {
+                    4
+                }
+            })
+            .collect()
+    };
+    let run = |rows: usize,
+               chunks: usize,
+               budget: usize,
+               flush: usize|
+     -> Result<(RecordBatch, u64)> {
+        let words = make_words(rows);
+        let chunk_len = rows.div_ceil(chunks);
+        let slices: Vec<&[u64]> = words.chunks(chunk_len).collect();
+        let mut fixture =
+            static_packed_fixture(pattern.clone(), &["A", "B"], &slices, |input, _| {
+                input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
+            })?;
+        let a = SymbolId::try_new(1, fixture.compiled.num_symbols()).unwrap();
+        let b = SymbolId::try_new(2, fixture.compiled.num_symbols()).unwrap();
+        let schema = fixture.collection.schema();
+        let output = direct_counts_output(
+            schema.as_ref(),
+            &fixture.compiled,
+            &[("n", None), ("ca", Some(a)), ("cb", Some(b))],
+        )?;
+        let batches: Vec<_> = (0..fixture.collection.num_batches())
+            .map(|i| fixture.collection.batch(i).clone())
+            .collect();
+        assert_eq!(batches.len(), chunks);
+        let harness = RowOutputHarness::new(
+            MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+            Arc::from([]),
+            RowsPerMatch::OneRow,
+        );
+        let mut driver = CollectionTestDriver::try_new_with_matcher(
+            batches[0].clone(),
+            flush,
+            harness,
+            &mut fixture.matcher,
+        )?;
+        driver.accumulator = MatchAccumulator::try_new_unbounded(
+            Arc::clone(&fixture.compiled),
+            flush,
+            output,
+        )?;
+        driver
+            .replace_collection(BatchCollection::try_new(batches, Arc::clone(schema))?)?;
+        driver.end_row = rows;
+        driver.final_flush = true;
+        driver.enable_matcher_metrics();
+        let policy = if budget == 0 {
+            YieldPolicy::Disabled
+        } else {
+            YieldPolicy::from_test_budget(budget)
+        };
+        let mut complete = false;
+        for _ in 0..100_000 {
+            if driver.step(policy, None)? == ComputeStep::Complete {
+                complete = true;
+                break;
+            }
+        }
+        assert!(complete);
+        driver.flush_output(rows, true, None)?;
+        assert_eq!(driver.metrics.route_scan_direct_linear.value(), rows - 1);
+        assert_eq!(driver.metrics.route_scan_generic.value(), 0);
+        let work = driver
+            .scratch
+            .as_ref()
+            .unwrap()
+            .scan_state
+            .governor
+            .progress_epoch_for_observation();
+        Ok((driver.concat_output(), work))
+    };
+
+    let (expected_256, _) = run(256, 1, 0, 1024)?;
+    let (expected_512, _) = run(512, 1, 0, 1024)?;
+    for (chunks, budget, flush) in [(1, 7, 19), (2, 7, 19), (8, 7, 19), (8, 0, 1024)] {
+        let (out_256, work_256) = run(256, chunks, budget, flush)?;
+        let (out_512, work_512) = run(512, chunks, budget, flush)?;
+        assert_eq!(out_256, expected_256);
+        assert_eq!(out_512, expected_512);
+        assert!(
+            work_256 >= 256 && work_512 <= work_256 * 2 + work_256 / 4,
+            "chunks={chunks}, budget={budget}, flush={flush}: expected linear work: work_256={work_256}, work_512={work_512}"
+        );
+    }
     Ok(())
 }
 

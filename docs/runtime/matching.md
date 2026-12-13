@@ -186,7 +186,7 @@ plan, numbering, and cleanup boundaries.
 | Strategy | Use | Fallback |
 | --- | --- | --- |
 | Direct linear scan | Eligible Lane programs over prepared membership or typed candidate state. | Unresolved forks, demanded predicates, or higher-priority empty alternatives replay on Lane or General NFA. |
-| Lane scan | Admitted graph and compressed-path program in fixed bounded storage without the general path arena (static or register/navigation-backed stateful). | Unsupported graphs/state select General at plan time; optimistic capacity misses replay the start on General and stay on General for that partition. |
+| Lane scan | Admitted graph and compressed-path program in fixed bounded storage without the general path arena (static or register/navigation-backed stateful). | Unsupported graphs/state select General at plan time; optimistic capacity misses replay the start on General and disable Lane scan for that partition (zero-run direct suffix reuse may still serve later closed runs). |
 | General NFA | Handles every valid executable program that does not pass a specialization gate. | — (complete fallback). |
 
 For direct linear scans, compiled edges track immediate-acceptance priority and
@@ -201,9 +201,10 @@ accepting target must have identical ordered continuation lists, so overlapping
 symbols choose the same first enabled branch independently of the match start.
 The driver discovers the run once, then peels requested symbol counts and
 endpoints in amortized O((1 + requested symbols) × run length) work. Captures
-keep their existing memory reservation. Completed-run and peel-search cursors
-survive yields and output flushes; input retention includes an unfinished peel.
-Open batches and discovery yields hand the unpublished start to resumable Lane.
+keep their existing memory reservation. Completed-run, discovery, and peel-search cursors survive yields and output
+flushes across retained batches; input retention includes an unfinished peel.
+Open head boundaries still hand the unpublished start to resumable Lane (or
+General if Lane was disabled on that partition by a capacity miss).
 Transcript-dependent output and `SKIP PAST LAST ROW` keep ordinary execution.
 
 <a id="start-guards"></a>

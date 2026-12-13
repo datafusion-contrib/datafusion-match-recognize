@@ -159,6 +159,7 @@ pub(crate) struct DirectScratch {
 pub(crate) struct DirectLinearCursor {
     /// Closed suffix: capture start, exclusive end, and resumable first-row probe.
     pub(crate) suffix_run: Option<(usize, usize, usize)>,
+    suffix_discovering: bool,
     start: usize,
     next_row: usize,
     state: AutomatonStateId,
@@ -182,6 +183,7 @@ impl DirectLinearCursor {
                 .copy_from_slice(&program.initial_registers[..program.register_words]);
             Self {
                 suffix_run: None,
+                suffix_discovering: false,
                 state,
                 start,
                 next_row: start,
@@ -203,6 +205,7 @@ impl DirectLinearCursor {
     ) {
         debug_assert_eq!(self.register_words, program.register_words);
         self.suffix_run = None;
+        self.suffix_discovering = false;
         self.state = state;
         self.start = start;
         self.next_row = start;
@@ -224,9 +227,67 @@ impl DirectLinearCursor {
     }
 
     pub(crate) fn retain_suffix(&mut self) {
+        self.suffix_discovering = false;
         if let Some(end) = self.winner_end {
             self.suffix_run
                 .get_or_insert((self.start, end + 1, self.start + 1));
+        }
+    }
+
+    pub(crate) fn start_suffix_discovery(&mut self) {
+        self.suffix_discovering = true;
+    }
+
+    pub(crate) fn clear_suffix(&mut self) {
+        self.suffix_run = None;
+        self.suffix_discovering = false;
+    }
+
+    pub(crate) fn has_active_suffix(&self) -> bool {
+        self.suffix_run.is_some() || self.suffix_discovering
+    }
+
+    pub(crate) fn can_park_suffix(&self) -> bool {
+        self.suffix_run.is_some()
+            || (self.suffix_discovering && self.next_row > self.start)
+    }
+
+    pub(crate) fn is_discovering_suffix(
+        &self,
+        start: usize,
+        safe_read_end: usize,
+    ) -> bool {
+        self.suffix_run.is_none()
+            && self.suffix_discovering
+            && self.start == start
+            && self.next_row > start
+            && self.next_row <= safe_read_end
+    }
+
+    pub(crate) fn can_resume_suffix(
+        &self,
+        partition_start: usize,
+        start_row: usize,
+        safe_read_end: usize,
+        global_offset: usize,
+        demand: ClassifierDemand,
+    ) -> bool {
+        if !self.history.matches_suffix_demand(demand) {
+            return false;
+        }
+        if let Some((peel, end, _)) = self.suffix_run {
+            peel >= partition_start
+                && peel >= global_offset
+                && peel <= start_row
+                && start_row < end
+                && end <= safe_read_end
+        } else {
+            self.suffix_discovering
+                && self.start >= partition_start
+                && self.start >= global_offset
+                && self.start == start_row
+                && self.next_row > start_row
+                && self.next_row <= safe_read_end
         }
     }
 

@@ -545,3 +545,76 @@ async fn anchor_windows_match_unoptimized_results_on_sparse_dense_and_multibatch
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn multi_batch_suffix_reuse_handles_open_head_closure_and_alternating_d13()
+-> TestResult<()> {
+    // 1. Single-symbol A+ crossing one open batch boundary (8,193 rows at batch 8,192).
+    let a_plus = "WITH src AS (SELECT value AS t FROM range(0, 8193))
+        SELECT COUNT(*) AS matches, MIN(n) AS lo, MAX(n) AS hi, SUM(n) AS total
+        FROM src MATCH_RECOGNIZE (
+            ORDER BY t MEASURES COUNT(*) AS n
+            ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW
+            PATTERN (A+) DEFINE A AS t >= 0
+        )";
+    for batch_rows in [8193, 8192] {
+        let (runtime, pool) = runtime(64 * 1024 * 1024)?;
+        let ctx = context(runtime, batch_rows, 1)?;
+        let plan = ctx.sql(a_plus).await?.create_physical_plan().await?;
+        let matcher = find_matcher(&plan).expect("matcher plan");
+        let out = collect(plan, ctx.task_ctx()).await?;
+        assert_eq!(
+            convert_batches(out[0].schema().as_ref(), out, false)?,
+            vec![vec!["8193", "1", "8193", "33566721"]],
+            "batch_rows={batch_rows}"
+        );
+        let specialized = matcher_metric(&matcher, "route.scan.specialized");
+        let generic = matcher_metric(&matcher, "route.scan.generic");
+        let batches = matcher_metric(&matcher, "input_batches");
+        assert_eq!(
+            (specialized, generic),
+            (8193, 0),
+            "batch_rows={batch_rows}: expected specialized suffix reuse without generic fallback"
+        );
+        if batch_rows == 8192 {
+            assert_eq!(batches, 2);
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // 2. D13 alternating (A|B|C|D)+ across 8 open batches (batch 128) must not
+    // degrade to quadratic General scans after an open-head capacity miss.
+    let d13 = "WITH src AS (SELECT value AS t FROM range(0, 1024))
+        SELECT mn, f, ca, cb, n FROM src MATCH_RECOGNIZE (
+            ORDER BY t
+            MEASURES MATCH_NUMBER() AS mn, FIRST(t) AS f,
+                     COUNT(A.t) AS ca, COUNT(B.t) AS cb, COUNT(*) AS n
+            ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW
+            PATTERN ((A | B | C | D)+)
+            DEFINE A AS t % 40 < 10, B AS t % 40 >= 10 AND t % 40 < 20,
+                   C AS t % 40 >= 20 AND t % 40 < 30, D AS t % 40 >= 30
+        ) ORDER BY mn";
+    let mut results = Vec::new();
+    for batch_rows in [1024, 128] {
+        let (runtime, pool) = runtime(64 * 1024 * 1024)?;
+        let ctx = context(runtime, batch_rows, 1)?;
+        let plan = ctx.sql(d13).await?.create_physical_plan().await?;
+        let matcher = find_matcher(&plan).expect("matcher plan");
+        let out = collect(plan, ctx.task_ctx()).await?;
+        results.push(convert_batches(out[0].schema().as_ref(), out, false)?);
+        let generic = matcher_metric(&matcher, "route.scan.generic");
+        let specialized = matcher_metric(&matcher, "route.scan.specialized");
+        let batches = matcher_metric(&matcher, "input_batches");
+        assert!(
+            generic <= 1 && specialized >= 1023,
+            "batch_rows={batch_rows}: expected bounded generic ({generic}) and specialized suffix reuse ({specialized})"
+        );
+        if batch_rows == 128 {
+            assert_eq!(batches, 8);
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
+    assert_eq!(results[0], results[1]);
+    assert_eq!(results[0].len(), 1024);
+    Ok(())
+}
