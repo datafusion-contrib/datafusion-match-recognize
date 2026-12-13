@@ -177,7 +177,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         if cache_probe.cached_decision() == Some(TransitionDecision::Reject) {
             return Ok(TransitionDecision::Reject);
         }
-        if self
+        let reused_snapshot = if self
             .matcher
             .aggregate_backend_set()
             .requires_accumulator_state()
@@ -187,8 +187,10 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
                 sym_id,
                 partition_len,
                 report_completed_work,
-            )?;
-        }
+            )?
+        } else {
+            false
+        };
         let decision = self.finish_transition_decision(
             sym_id,
             match_start_row,
@@ -210,6 +212,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
                 next_state,
                 sym_id,
                 partition_len,
+                reused_snapshot,
                 report_completed_work,
             )?;
         }
@@ -225,13 +228,15 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
     }
 
     /// Update all accumulator-backed aggregates for this transition.
+    /// Returns `true` when scratch was hydrated from `next_state`'s unchanged
+    /// primitive snapshot without mutating accumulators.
     pub(crate) fn run_standard_aggregate_updates<Report>(
         &mut self,
         next_state: &mut ActiveThread,
         sym_id: SymbolId,
         partition_len: usize,
         report_completed_work: &mut Report,
-    ) -> Result<()>
+    ) -> Result<bool>
     where
         Report: FnMut(usize) -> Result<()>,
     {
@@ -244,17 +249,10 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
                 self.current_row
             );
         };
-        self.state.scratch.scratch_agg_results.clear();
-        self.state.scratch.scratch_agg_results_primitive.clear();
 
         let tables = self.matcher.program.aggregate_hot_tables();
-        if tables.all_pure_builtin_accumulators
-            && !self
-                .matcher
-                .program
-                .aggregate_programs()
-                .iter()
-                .any(|agg| agg.updates_on(sym_id))
+        if tables.readonly_primitive_snapshots
+            && tables.evaluator.symbol_updates_no_aggregates(sym_id)
             && let Some(values) = next_state.primitive_values()
             && tables.evaluator.hydrate_from_primitive_snapshot(
                 values.as_slice(),
@@ -263,7 +261,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
                 report_completed_work,
             )?
         {
-            return Ok(());
+            return Ok(true);
         }
 
         let mut provider = ValueProvider::Row {
@@ -311,7 +309,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         // update_aggregates already casts every result through
         // append_accumulator_result and reports its work before returning.
         next_state.put_accumulators(accs_owned);
-        result
+        result.map(|()| false)
     }
 
     pub(crate) fn evaluate_direct_predicate<Report>(
@@ -531,8 +529,10 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         next_state: &mut ActiveThread,
         sym_id: SymbolId,
         partition_len: usize,
+        reused_snapshot: bool,
         report_completed_work: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
+        let tracked = next_state.position_tracking().is_some();
         if self.variant.requires_position_offset() {
             let global_row = absolute_row_from_usize(
                 self.current_global_row_idx(partition_len)?,
@@ -540,7 +540,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             )?;
             let position =
                 checked_position_offset(next_state.match_start_row(), global_row)?;
-            if next_state.position_tracking().is_some() {
+            if tracked {
                 update_tracked_positions(
                     next_state,
                     self.matcher
@@ -556,10 +556,22 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
                 )?;
             }
         }
-        if self
-            .matcher
-            .aggregate_backend_set()
-            .requires_accumulator_state()
+        // Build snapshots only for tracked equivalence states or qualified pure
+        // built-in accumulators that can serve read-only exits; keep the existing
+        // shared Arc intact when the transition hydrated from that snapshot.
+        let needs_snapshot = tracked
+            || (self
+                .matcher
+                .program
+                .aggregate_hot_tables()
+                .readonly_primitive_snapshots
+                && next_state.accumulators.is_some());
+        if !reused_snapshot
+            && needs_snapshot
+            && self
+                .matcher
+                .aggregate_backend_set()
+                .requires_accumulator_state()
         {
             next_state.primitive_values = merge_primitive_values(
                 next_state.primitive_values.take(),
@@ -1405,7 +1417,7 @@ mod tests {
         engine.global_row_offset = overlong;
         let mut next = empty_thread();
         let error = engine
-            .record_accepted_row(&mut next, sym_id, 1, &mut |_| Ok(()))
+            .record_accepted_row(&mut next, sym_id, 1, false, &mut |_| Ok(()))
             .unwrap_err();
         assert!(matches!(error, DataFusionError::ResourcesExhausted(_)));
 
@@ -1413,7 +1425,7 @@ mod tests {
         engine.global_row_offset = late_origin;
         next.inner.match_start_row = AbsoluteRow::new(late_origin as u64);
         engine
-            .record_accepted_row(&mut next, sym_id, 1, &mut |_| Ok(()))
+            .record_accepted_row(&mut next, sym_id, 1, false, &mut |_| Ok(()))
             .unwrap();
 
         let (tracking_free, collection, sym_id) = offset_case(false);
@@ -1426,7 +1438,7 @@ mod tests {
         engine.global_row_offset = overlong;
         let mut next = empty_thread();
         engine
-            .record_accepted_row(&mut next, sym_id, 1, &mut |_| Ok(()))
+            .record_accepted_row(&mut next, sym_id, 1, false, &mut |_| Ok(()))
             .unwrap();
     }
 

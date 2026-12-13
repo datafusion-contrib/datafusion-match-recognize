@@ -1787,26 +1787,37 @@ fn cancelled_forked_managed_and_history_work_retries_exactly() {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn distinct_exit_case(
-    pattern: Pattern,
-    symbol_names: &[&str],
     a_flags: Vec<bool>,
     c_flags: Option<Vec<bool>>,
     t_values: Vec<i64>,
-    b_threshold: i64,
-    b_eq: bool,
+    b_cmp: (datafusion::logical_expr::Operator, i64),
     custom_udaf: Option<Arc<datafusion::logical_expr::AggregateUDF>>,
 ) -> (
     crate::execution::matching::PatternMatcher,
     BatchCollection,
     MultiBatchBoolColumns,
 ) {
-    use datafusion::logical_expr::Operator;
+    use crate::core::RepetitionQuantifier;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
     use datafusion::scalar::ScalarValue;
 
-    let normalized = NormalizedPattern::Ast(pattern);
+    let (body, symbol_names): (Pattern, &[&str]) = if c_flags.is_some() {
+        (
+            Pattern::Alternation(vec![
+                Pattern::Symbol(Symbol::Named("A".into())),
+                Pattern::Symbol(Symbol::Named("C".into())),
+            ]),
+            &["A", "C", "B"],
+        )
+    } else {
+        (Pattern::Symbol(Symbol::Named("A".into())), &["A", "B"])
+    };
+    let normalized = NormalizedPattern::Ast(Pattern::Concat(vec![
+        Pattern::Symbol(Symbol::Start),
+        Pattern::Repetition(Box::new(body), RepetitionQuantifier::OneOrMore),
+        Pattern::Symbol(Symbol::Named("B".into())),
+    ]));
     let owned_names: Vec<String> = symbol_names.iter().map(|s| (*s).into()).collect();
     let compiled =
         Arc::new(CompiledAutomaton::compile(&normalized, &owned_names).unwrap());
@@ -1860,11 +1871,10 @@ fn distinct_exit_case(
         schema.as_ref(),
     )
     .unwrap();
-    let op = if b_eq { Operator::Eq } else { Operator::GtEq };
     let b_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
         Arc::new(Column::new(&agg_col, b_col_idx)),
-        op,
-        Arc::new(Literal::new(ScalarValue::Int64(Some(b_threshold)))),
+        b_cmp.0,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(b_cmp.1)))),
     ));
     let symbol_programs =
         test_symbol_programs_for_automaton(&compiled, &[(sym_b, b_pred)], 1);
@@ -1912,145 +1922,103 @@ fn drive_candidate_to_completion(
 }
 
 #[test]
-fn terminal_readonly_exit_moves_owned_accumulators_and_positions_without_copying() {
-    use crate::core::RepetitionQuantifier;
+fn terminal_readonly_exit_and_diverging_siblings_transcript() {
     use crate::execution::matching::row_loop::types::{
         reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
     };
+    use datafusion::logical_expr::Operator;
 
     let n = 32usize;
     let t_vals: Vec<i64> = (0..n as i64).collect();
-    // G2: ^ A+ B with attainable target (>= N-1) and exact post-A boundary (>= N).
-    // Threshold N would wrongly match if B observed post-A state instead of pre-A.
-    let g2_pattern = Pattern::Concat(vec![
-        Pattern::Symbol(Symbol::Start),
-        Pattern::Repetition(
-            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
-            RepetitionQuantifier::OneOrMore,
-        ),
-        Pattern::Symbol(Symbol::Named("B".into())),
-    ]);
-    for (threshold, expect_match) in [(n as i64 - 1, true), (n as i64, false)] {
-        let (matcher, collection, provider) = distinct_exit_case(
-            g2_pattern.clone(),
-            &["A", "B"],
-            vec![true; n],
-            None,
-            t_vals.clone(),
-            threshold,
-            false,
-            None,
-        );
-        reset_shared_copy_counts_for_test();
-        let (ctx, _) = drive_candidate_to_completion(
-            &matcher,
-            &provider,
-            &collection,
-            YieldPolicy::Disabled,
-        )
-        .unwrap();
-        assert_eq!(shared_copy_counts_for_test(), (0, 0));
-        assert_eq!(
-            ctx.scan_state.incumbent.map(|c| c.end_row.as_u64()),
-            expect_match.then_some((n - 1) as u64)
-        );
-    }
-
-    // G3: ^ (A|C)+ B with disjoint A and C avoids both accumulator clones and
-    // Arc::make_mut position copies.
-    let g3_pattern = Pattern::Concat(vec![
-        Pattern::Symbol(Symbol::Start),
-        Pattern::Repetition(
-            Box::new(Pattern::Alternation(vec![
-                Pattern::Symbol(Symbol::Named("A".into())),
-                Pattern::Symbol(Symbol::Named("C".into())),
-            ])),
-            RepetitionQuantifier::OneOrMore,
-        ),
-        Pattern::Symbol(Symbol::Named("B".into())),
-    ]);
-    let a_flags: Vec<bool> = (0..n).map(|t| t % 8 != 0).collect();
-    let c_flags: Vec<bool> = (0..n).map(|t| t % 8 == 0).collect();
-    let (matcher, collection, provider) = distinct_exit_case(
-        g3_pattern,
-        &["A", "C", "B"],
-        a_flags,
-        Some(c_flags),
-        vec![1i64; n],
-        1000,
-        false,
-        None,
-    );
-    reset_shared_copy_counts_for_test();
-    let (ctx, _) = drive_candidate_to_completion(
-        &matcher,
-        &provider,
-        &collection,
-        YieldPolicy::Disabled,
-    )
-    .unwrap();
-    assert_eq!(shared_copy_counts_for_test(), (0, 0));
-    assert!(ctx.scan_state.incumbent.is_none());
-}
-
-#[test]
-fn diverging_nonterminal_sibling_keeps_intact_state_across_forced_yields() {
-    use crate::core::RepetitionQuantifier;
-    use crate::execution::matching::row_loop::types::{
-        reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
-    };
-
-    // ^ (A|C)+ B where A matches rows 0..3 and nonterminal sibling C matches
-    // rows 1..3. Only the lower-priority C continuation keeps COUNT(DISTINCT A.t) = 1
-    // through row 3, so A must fork and preserve active's state across yields.
-    let pattern = Pattern::Concat(vec![
-        Pattern::Symbol(Symbol::Start),
-        Pattern::Repetition(
-            Box::new(Pattern::Alternation(vec![
-                Pattern::Symbol(Symbol::Named("A".into())),
-                Pattern::Symbol(Symbol::Named("C".into())),
-            ])),
-            RepetitionQuantifier::OneOrMore,
-        ),
-        Pattern::Symbol(Symbol::Named("B".into())),
-    ]);
-    let (matcher, collection, provider) = distinct_exit_case(
-        pattern,
-        &["A", "C", "B"],
-        vec![true, true, true, false],
-        Some(vec![false, true, true, false]),
-        vec![10, 20, 30, 40],
-        1,
-        true,
-        None,
-    );
-    for (expect_yields, yield_policy) in [
-        (false, YieldPolicy::Disabled),
-        (true, YieldPolicy::from_test_budget(1)),
-    ] {
+    let mut transcript = Vec::new();
+    let mut record = |label: &str,
+                      a_flags: Vec<bool>,
+                      c_flags: Option<Vec<bool>>,
+                      t: Vec<i64>,
+                      b_cmp: (Operator, i64),
+                      policy: YieldPolicy| {
+        let (matcher, collection, provider) =
+            distinct_exit_case(a_flags, c_flags, t, b_cmp, None);
         reset_shared_copy_counts_for_test();
         let (ctx, yields) =
-            drive_candidate_to_completion(&matcher, &provider, &collection, yield_policy)
+            drive_candidate_to_completion(&matcher, &provider, &collection, policy)
                 .unwrap();
         let (acc_clones, pos_copies) = shared_copy_counts_for_test();
-        assert!(acc_clones > 0 && pos_copies > 0);
-        if expect_yields {
-            assert!(yields > 0);
-        }
-        assert_eq!(
-            ctx.scan_state.incumbent.map(|c| c.end_row.as_u64()),
-            Some(3)
+        let winner = ctx
+            .scan_state
+            .incumbent
+            .map_or_else(|| "none".into(), |c| format!("0..={}", c.end_row.as_u64()));
+        transcript.push(format!(
+            "{label} -> clones={acc_clones} pos_copies={pos_copies} yielded={} winner={winner}",
+            yields > 0
+        ));
+    };
+
+    // G2: ^ A+ B with attainable target (>= N-1) and exact post-A boundary (>= N).
+    // Threshold N would wrongly match if B observed post-A state instead of pre-A.
+    record(
+        "g2 ^A+ B (>=31)",
+        vec![true; n],
+        None,
+        t_vals.clone(),
+        (Operator::GtEq, n as i64 - 1),
+        YieldPolicy::Disabled,
+    );
+    record(
+        "g2 ^A+ B (>=32 boundary)",
+        vec![true; n],
+        None,
+        t_vals,
+        (Operator::GtEq, n as i64),
+        YieldPolicy::Disabled,
+    );
+    // G3: ^ (A|C)+ B with disjoint A and C avoids both accumulator clones and
+    // Arc::make_mut position copies.
+    record(
+        "g3 ^(A|C)+ B disjoint",
+        (0..n).map(|t| t % 8 != 0).collect(),
+        Some((0..n).map(|t| t % 8 == 0).collect()),
+        vec![1i64; n],
+        (Operator::GtEq, 1000),
+        YieldPolicy::Disabled,
+    );
+    // Diverging nonterminal sibling C must fork and preserve intact state across yields.
+    for (label, policy) in [
+        ("diverge ^(A|C)+ B (=1)", YieldPolicy::Disabled),
+        (
+            "diverge ^(A|C)+ B (=1, budget=1)",
+            YieldPolicy::from_test_budget(1),
+        ),
+    ] {
+        record(
+            label,
+            vec![true, true, true, false],
+            Some(vec![false, true, true, false]),
+            vec![10, 20, 30, 40],
+            (Operator::Eq, 1),
+            policy,
         );
     }
+
+    assert_eq!(
+        transcript.join("\n"),
+        [
+            "g2 ^A+ B (>=31) -> clones=0 pos_copies=0 yielded=false winner=0..=31",
+            "g2 ^A+ B (>=32 boundary) -> clones=0 pos_copies=0 yielded=false winner=none",
+            "g3 ^(A|C)+ B disjoint -> clones=0 pos_copies=0 yielded=false winner=none",
+            "diverge ^(A|C)+ B (=1) -> clones=3 pos_copies=4 yielded=false winner=0..=3",
+            "diverge ^(A|C)+ B (=1, budget=1) -> clones=3 pos_copies=4 yielded=true winner=0..=3",
+        ]
+        .join("\n")
+    );
 }
 
 #[test]
 fn opaque_custom_udaf_preserves_consuming_state_and_callback_errors() {
-    use crate::core::RepetitionQuantifier;
     use crate::execution::matching::row_loop::types::{
         reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
     };
-    use datafusion::logical_expr::{Accumulator, Volatility, create_udaf};
+    use datafusion::logical_expr::{Accumulator, Operator, Volatility, create_udaf};
     use datafusion::scalar::ScalarValue;
 
     #[derive(Debug)]
@@ -2092,18 +2060,11 @@ fn opaque_custom_udaf_preserves_consuming_state_and_callback_errors() {
         }
     }
 
-    let pattern = Pattern::Concat(vec![
-        Pattern::Symbol(Symbol::Start),
-        Pattern::Repetition(
-            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
-            RepetitionQuantifier::OneOrMore,
-        ),
-        Pattern::Symbol(Symbol::Named("B".into())),
-    ]);
     let eval_calls = Arc::new(AtomicUsize::new(0));
     let calls_ref = Arc::clone(&eval_calls);
+    // Named "count" to prove pure-builtin detection uses Arc::ptr_eq, not name.
     let udaf = Arc::new(create_udaf(
-        "consuming_fail_eval",
+        "count",
         vec![DataType::Int64],
         Arc::new(DataType::Int64),
         Volatility::Immutable,
@@ -2116,17 +2077,18 @@ fn opaque_custom_udaf_preserves_consuming_state_and_callback_errors() {
         }),
         Arc::new(vec![DataType::Int64]),
     ));
-    // Row 0 A: eval #1 (=1). Row 1 A: eval #2 (=2). Row 1 B: eval #3 -> errors!
+    // Exactly two rows: row 0 A = eval #1, row 1 A = eval #2, row 1 B = eval #3.
+    // Skipping B.evaluate cannot reach call #3 on a later A row.
     let (matcher, collection, provider) = distinct_exit_case(
-        pattern,
-        &["A", "B"],
-        vec![true; 4],
+        vec![true; 2],
         None,
-        vec![1, 2, 3, 4],
-        100,
-        false,
+        vec![1, 2],
+        (Operator::GtEq, 100),
         Some(udaf),
     );
+    let tables = matcher.program.aggregate_hot_tables();
+    assert!(!tables.all_pure_builtin_accumulators);
+    assert!(!tables.readonly_primitive_snapshots);
     reset_shared_copy_counts_for_test();
     let err = drive_candidate_to_completion(
         &matcher,

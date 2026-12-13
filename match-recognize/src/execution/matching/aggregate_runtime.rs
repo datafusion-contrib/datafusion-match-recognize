@@ -95,6 +95,15 @@ impl ManagedAccumulatorEvaluator {
         })
     }
 
+    /// Whether `symbol` updates none of the managed accumulators.
+    #[inline]
+    pub(crate) fn symbol_updates_no_aggregates(&self, symbol: SymbolId) -> bool {
+        !self
+            .aggregators
+            .iter()
+            .any(|agg| should_update_for_symbol(agg.symbol_id, symbol))
+    }
+
     /// Hydrate scalar and primitive scratch from a complete pre-transition
     /// primitive snapshot when this symbol updates no managed accumulator.
     pub(crate) fn hydrate_from_primitive_snapshot<Report>(
@@ -112,11 +121,19 @@ impl ManagedAccumulatorEvaluator {
         }
         out_results.clear();
         out_primitive_results.clear();
-        for (agg, &value) in self.aggregators.iter().zip(snapshot.iter()) {
-            out_results.push(value.to_scalar(&agg.output_type)?);
-            out_primitive_results.push(value);
-        }
-        report_completed_work(self.aggregators.len().max(1))?;
+        let mut work = CoarseWorkCounter::new();
+        let hydrate_result = (|| {
+            for (agg, &value) in self.aggregators.iter().zip(snapshot.iter()) {
+                let scalar = value.to_scalar(&agg.output_type);
+                let accounting = work.complete_one(report_completed_work);
+                let scalar = scalar?;
+                accounting?;
+                out_results.push(scalar);
+                out_primitive_results.push(value);
+            }
+            Ok(())
+        })();
+        work.finish_result(hydrate_result, report_completed_work)?;
         Ok(true)
     }
 }

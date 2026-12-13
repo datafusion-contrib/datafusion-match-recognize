@@ -379,6 +379,9 @@ pub(crate) struct AggregateHotTables {
     pub(crate) factories: Arc<[Arc<AggregateFunctionExpr>]>,
     pub(crate) columns: Arc<[ResolvedInputColumn]>,
     pub(crate) all_pure_builtin_accumulators: bool,
+    /// True when read-only exits can hydrate from primitive snapshots (all
+    /// managed accumulators are qualified pure built-ins with representable outputs).
+    pub(crate) readonly_primitive_snapshots: bool,
 }
 
 impl AggregateHotTables {
@@ -390,6 +393,12 @@ impl AggregateHotTables {
             .into();
         let all_pure_builtin_accumulators =
             ManagedAccumulatorEvaluator::all_pure_builtin_accumulators(&factories);
+        let readonly_primitive_snapshots = !programs.is_empty()
+            && all_pure_builtin_accumulators
+            && programs.iter().all(|program| {
+                program.symbol_id().is_some()
+                    && aggregate_value_supports_data_type(program.output_type())
+            });
         Self {
             evaluator: ManagedAccumulatorEvaluator::new(programs.iter()),
             factories,
@@ -399,6 +408,7 @@ impl AggregateHotTables {
                 .collect::<Vec<_>>()
                 .into(),
             all_pure_builtin_accumulators,
+            readonly_primitive_snapshots,
         }
     }
 }

@@ -51,7 +51,7 @@ use crate::execution::matching::row_loop::transition_kernel::PendingTransition;
 use crate::execution::matching::row_loop::transition_kernel::TransitionCompletion;
 use crate::execution::matching::row_loop::transition_kernel::TransitionKernel;
 use crate::execution::matching::row_loop::transition_kernel::absolute_transition_row;
-use crate::execution::matching::row_loop::transition_kernel::acceptance_environment;
+use crate::execution::matching::row_loop::transition_kernel::acceptance_boundary;
 use crate::execution::matching::row_loop::types::ActiveThread;
 use crate::execution::matching::row_loop::vm_executor;
 use crate::nfa::AutomatonStateId;
@@ -386,9 +386,6 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
     /// registers and primitive accumulator snapshot for read-only terminal exits.
     fn can_move_owned_history(
         &self,
-        active_idx: usize,
-        source: AutomatonStateId,
-        extra: bool,
         symbol: SymbolId,
         user_program: &ExecutableUserSymbolProgram,
         accept_info: Option<(usize, AutomatonStateId)>,
@@ -396,36 +393,35 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         if !matches!(user_program.evaluator(), ExecutableSymbolEvaluator::Static) {
             return Ok(false);
         }
-        let matcher = self.ctx.matcher;
-        if matcher
-            .program
-            .classification
-            .as_ref()
-            .is_some_and(|c| c.demanded.iter().any(|p| p.symbol == symbol))
-        {
-            return Ok(false);
-        }
-        let active = &self.active_states[active_idx];
+        let loops = &*self.ctx.scratch.loops;
+        let active = &self.active_states[loops.active_idx];
         if active.accumulators.is_none()
             && active.position_tracking.is_none()
             && active.labeled_position_tracking.is_none()
         {
             return Ok(false);
         }
-        let agg_programs = matcher.program.aggregate_programs();
+        let matcher = self.ctx.matcher;
+        let tables = matcher.program.aggregate_hot_tables();
         let requires_accumulators =
             matcher.aggregate_backend_set().requires_accumulator_state();
-        if requires_accumulators
-            && !matcher
-                .program
-                .aggregate_hot_tables()
-                .all_pure_builtin_accumulators
-        {
+        if requires_accumulators && !tables.all_pure_builtin_accumulators {
             return Ok(false);
         }
-        let loops = &*self.ctx.scratch.loops;
+        let mut budget = COARSE_WORK_BATCH_SIZE;
+        if let Some(c) = &matcher.program.classification
+            && !c.demanded.is_empty()
+        {
+            let Some(remaining) = budget.checked_sub(c.demanded.len()) else {
+                return Ok(false);
+            };
+            budget = remaining;
+            if c.demanded.iter().any(|p| p.symbol == symbol) {
+                return Ok(false);
+            }
+        }
         let (eps_idx, sym_idx, next_idx) = (loops.eps_idx, loops.sym_idx, loops.next_idx);
-        let dispatch_slice = self.epsilon_dispatch_slice(source)?;
+        let dispatch_slice = self.epsilon_dispatch_slice(active.state_id())?;
         let dispatch_end = accept_info.map_or(dispatch_slice.len(), |(offset, _)| {
             offset.min(dispatch_slice.len())
         });
@@ -436,7 +432,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         let probe_bound = dispatch_end
             .saturating_sub(eps_idx)
             .saturating_mul(matched_symbols.len() + match_aware_symbols.len());
-        let Some(mut budget) = COARSE_WORK_BATCH_SIZE.checked_sub(probe_bound) else {
+        let Some(mut budget) = budget.checked_sub(probe_bound) else {
             return Ok(false);
         };
 
@@ -448,69 +444,48 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
             self.ctx.partition_len,
             self.ctx.agg_engine.global_row_offset,
         )?;
-        let accept_env =
-            acceptance_environment(compiled, self.anchor_policy, absolute_row)?;
+        let (_, accept_env) =
+            acceptance_boundary(compiled, self.anchor_policy, absolute_row)?;
+        let agg_len = matcher.program.aggregate_programs().len();
         let symbol_programs = self.ctx.program.symbol_programs();
         let mut has_remaining_edge = false;
-        let mut check_targets = |rem_sym: SymbolId, targets: &[AutomatonStateId]| {
-            if targets.is_empty() {
-                return true;
-            }
-            has_remaining_edge = true;
-            let cost = agg_programs.len().saturating_add(targets.len());
-            let Some(remaining) = budget.checked_sub(cost) else {
-                return false;
-            };
-            budget = remaining;
-            if agg_programs.iter().any(|agg| agg.updates_on(rem_sym)) {
-                return false;
-            }
-            let Some(rem_user) = symbol_programs[rem_sym.index()].user() else {
-                return false;
-            };
-            if rem_user.evaluator().may_read_history() {
-                return false;
-            }
-            targets.iter().all(|&tgt| {
-                compiled.accepting_preference_rank(tgt, accept_env) == Some(0)
-            })
-        };
 
-        let current_dispatch = dispatch_slice[eps_idx];
-        let current_targets = nfa.state(current_dispatch).transitions(symbol);
-        if !check_targets(symbol, &current_targets[next_idx + 1..]) {
-            return Ok(false);
-        }
-        for &rem_sym in &matched_symbols[sym_idx + 1..] {
-            if !check_targets(rem_sym, nfa.state(current_dispatch).transitions(rem_sym)) {
-                return Ok(false);
-            }
-        }
-        if extra {
-            for &rem_sym in match_aware_symbols {
-                if self.ctx.pre_checks[rem_sym.index()]
-                    && !check_targets(
-                        rem_sym,
-                        nfa.state(current_dispatch).transitions(rem_sym),
-                    )
-                {
+        for (offset, &dispatch) in
+            dispatch_slice[eps_idx..dispatch_end].iter().enumerate()
+        {
+            let state = nfa.state(dispatch);
+            let first = if offset == 0 { sym_idx } else { 0 };
+            for (sym_pos, &rem_sym) in matched_symbols[first..]
+                .iter()
+                .chain(match_aware_symbols)
+                .enumerate()
+            {
+                if !self.ctx.pre_checks[rem_sym.index()] {
+                    continue;
+                }
+                let mut targets = state.transitions(rem_sym);
+                if offset == 0 && sym_pos == 0 {
+                    targets = &targets[next_idx + 1..];
+                }
+                if targets.is_empty() {
+                    continue;
+                }
+                has_remaining_edge = true;
+                let cost = agg_len.saturating_add(targets.len());
+                let Some(remaining) = budget.checked_sub(cost) else {
+                    return Ok(false);
+                };
+                budget = remaining;
+                if !tables.evaluator.symbol_updates_no_aggregates(rem_sym) {
                     return Ok(false);
                 }
-            }
-        }
-        for &later_dispatch in &dispatch_slice[eps_idx + 1..dispatch_end] {
-            for &rem_sym in matched_symbols {
-                if !check_targets(rem_sym, nfa.state(later_dispatch).transitions(rem_sym))
-                {
+                let Some(rem_user) = symbol_programs[rem_sym.index()].user() else {
                     return Ok(false);
-                }
-            }
-            for &rem_sym in match_aware_symbols {
-                if self.ctx.pre_checks[rem_sym.index()]
-                    && !check_targets(
-                        rem_sym,
-                        nfa.state(later_dispatch).transitions(rem_sym),
-                    )
+                };
+                if rem_user.evaluator().may_read_history()
+                    || targets.iter().any(|&tgt| {
+                        compiled.accepting_preference_rank(tgt, accept_env) != Some(0)
+                    })
                 {
                     return Ok(false);
                 }
@@ -518,21 +493,18 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         }
         if has_remaining_edge
             && requires_accumulators
-            && active
-                .primitive_values()
-                .is_none_or(|vals| vals.len() != agg_programs.len())
+            && (!tables.readonly_primitive_snapshots
+                || active
+                    .primitive_values()
+                    .is_none_or(|vals| vals.len() != agg_len))
         {
             return Ok(false);
         }
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
-        active_idx: usize,
-        source: AutomatonStateId,
-        extra: bool,
         match_aware: bool,
         dispatch: AutomatonStateId,
         symbol: SymbolId,
@@ -549,6 +521,7 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                 symbol
             );
         };
+        let active_idx = self.ctx.scratch.loops.active_idx;
         let active = &self.active_states[active_idx];
         let current_match_sequence_number =
             if self.ctx.program.path_representation().uses_compact_paths() {
@@ -571,22 +544,14 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         // Transition destinations publish acceptance on creation; the Row 0
         // initial source is the exception whose empty-path acceptance is
         // examined after transitions, so it must fork and stay live until then.
-        let source_can_accept = accept_info.is_some();
-        let disposition = if may_consume_source
-            && !user_program.evaluator().may_read_history()
-            && !(source_can_accept && current_match_sequence_number == 1)
-        {
+        let keep_empty_source =
+            accept_info.is_some() && current_match_sequence_number == 1;
+        let disposition = if keep_empty_source {
+            TransitionDisposition::Fork
+        } else if may_consume_source && !user_program.evaluator().may_read_history() {
             TransitionDisposition::ConsumeSource
         } else if !match_aware
-            && !(source_can_accept && current_match_sequence_number == 1)
-            && self.can_move_owned_history(
-                active_idx,
-                source,
-                extra,
-                symbol,
-                user_program,
-                accept_info,
-            )?
+            && self.can_move_owned_history(symbol, user_program, accept_info)?
         {
             TransitionDisposition::MoveOwnedHistory
         } else {
@@ -802,9 +767,6 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                                 && (accept_info.is_none()
                                     || active_idx + 1 == self.active_states.len());
                             match self.apply(
-                                active_idx,
-                                source,
-                                extra,
                                 match_aware,
                                 dispatch,
                                 symbol,
