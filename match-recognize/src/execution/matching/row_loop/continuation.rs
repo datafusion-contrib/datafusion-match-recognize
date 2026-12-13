@@ -399,6 +399,10 @@ impl ScanContinuation {
     /// partition start and cover the saved input floor through the next unread
     /// position. No field changes until all identity, range, phase, and
     /// coordinate checks have passed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validates independently owned continuation identity, bounds, and head mode"
+    )]
     pub(crate) fn bind_head(
         &mut self,
         resources: &mut ScanResources,
@@ -407,6 +411,7 @@ impl ScanContinuation {
         partition_start_abs: AbsoluteRow,
         provider: PhysicalExtent,
         has_virtual_end: bool,
+        forward_only: bool,
     ) -> Result<usize> {
         if expected_owner != self.owner_id {
             return internal_err!(
@@ -427,11 +432,21 @@ impl ScanContinuation {
                 partition_start_abs
             );
         }
-        if provider.start() > self.frontiers.min_retained_input_abs() {
+        let required_floor = if forward_only {
+            self.frontiers.next_unread_abs()
+        } else {
+            self.frontiers.min_retained_input_abs()
+        };
+        if provider.start() > required_floor {
             return internal_err!(
-                "MATCH_RECOGNIZE resumed provider origin {} is after retained input floor {}",
+                "MATCH_RECOGNIZE resumed provider origin {} is after {} {}",
                 provider.start(),
-                self.frontiers.min_retained_input_abs()
+                if forward_only {
+                    "next unread row"
+                } else {
+                    "retained input floor"
+                },
+                required_floor
             );
         }
         let next_unread = self.frontiers.next_unread_abs();

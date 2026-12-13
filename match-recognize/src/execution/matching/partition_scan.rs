@@ -979,6 +979,16 @@ impl BoundHead<'_> {
                                             },
                                         )?;
                                     sample_clock &= inline_only;
+                                    if matches!(
+                                        scratch.head_mode,
+                                        super::row_loop::state::HeadProviderMode::ReplayFrom(_)
+                                    ) {
+                                        PartitionScan::publish_committed_match_telemetry(
+                                            &mut scan.accumulator,
+                                            metrics,
+                                        );
+                                        return Ok(ComputeStep::Complete);
+                                    }
                                     if matches!(progress, ComputeStep::Yield) {
                                         partitions.suspended_partition =
                                             Some(partition_id);
@@ -1234,6 +1244,38 @@ impl PartitionScan {
             .filter(|scan| scan.partition.logical.is_some())
     }
 
+    pub(in crate::execution) fn can_resume_forward_only(
+        &self,
+        matcher: &PatternMatcher,
+        origin: usize,
+    ) -> bool {
+        self.candidate_start_core_rows.is_none()
+            && matcher.continuation_reads_only_current_row()
+            && self
+                .current_scan()
+                .is_some_and(|scan| scan.can_resume_forward_only(origin))
+    }
+
+    pub(in crate::execution) fn set_head_mode(
+        &mut self,
+        mode: super::row_loop::state::HeadProviderMode,
+    ) {
+        if let Some(scan) = self.scratch.as_deref_mut() {
+            scan.head_mode = mode;
+        }
+    }
+
+    pub(in crate::execution) fn take_head_replay_start(&mut self) -> Option<usize> {
+        let scan = self.scratch.as_deref_mut()?;
+        match scan.head_mode {
+            super::row_loop::state::HeadProviderMode::ReplayFrom(start) => {
+                scan.head_mode = super::row_loop::state::HeadProviderMode::Full;
+                Some(start)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn open_tail_key(&self) -> Result<Option<PartitionKey>> {
         self.current_scan()
             .map(|scan| {
@@ -1292,6 +1334,7 @@ impl PartitionScan {
             .expect("completed partition owns a scan");
         scan.collection.clear();
         scan.partition.logical = None;
+        scan.head_mode = super::row_loop::state::HeadProviderMode::Full;
     }
 
     fn activate_partition(

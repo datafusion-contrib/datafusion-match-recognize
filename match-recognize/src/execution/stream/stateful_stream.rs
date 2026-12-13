@@ -307,7 +307,7 @@ impl AwareEngine {
                 return Ok(EngineStep::Done);
             }
         }
-        if self.active.is_some() {
+        while self.active.is_some() {
             self.advance_head().await?;
             if let Some(batch) = self.output.pop_front() {
                 return Ok(EngineStep::Emit(batch));
@@ -334,7 +334,7 @@ impl AwareEngine {
         // Keep the lease alive until all raw/replayed data owners have dropped.
         let SelectedHead {
             mut memory,
-            mut raw,
+            raw,
             origin,
             end,
         } = selected.unwrap_or_else(|| SelectedHead {
@@ -349,9 +349,11 @@ impl AwareEngine {
             .scan
             .min_replay_input_row(prev)?
             .map_or(origin, |floor| floor.min(origin));
-        if start < origin {
-            self.metrics.replay_batches.add(1);
-            self.metrics.replay_prepared_rows.add(origin - start);
+        let forward_only = start < origin
+            && origin < end
+            && raw.is_single_continuing_tail()
+            && self.scan.can_resume_forward_only(&self.matcher, origin);
+        if start < origin && !forward_only {
             #[cfg(test)]
             self.observe_head(Phase::RawRetirement, start, origin, end, head_end);
             let mut retiring = raw.into_retirement(memory);
@@ -361,42 +363,92 @@ impl AwareEngine {
             memory = retiring.into_memory();
             memory.try_resize(0)?;
             self.input.slice.yield_if_expired().await;
-            #[cfg(test)]
-            self.observe_head(Phase::Replay, start, origin, end, head_end);
-            let mut replay = PreparingReplayCollection::try_new(
-                &self.input.ordered.history,
+            self.install_replayed_head(start, origin, end, head_end, memory)
+                .await
+        } else {
+            let start = if forward_only { origin } else { start };
+            self.finish_install_head(
+                raw,
                 start,
+                origin,
                 end,
-                self.input.ordered.buffer.schema(),
-                memory,
-            )?;
-            self.input
-                .chunks(|ordered, work| {
-                    Ok(replay.advance_chunk(&ordered.history, work)?.then_some(()))
-                })
-                .await?;
-            // Declare the lease first: tuple return order puts it last.
-            let reservation;
-            let rows;
-            let keys;
-            (rows, keys, reservation) = replay.into_parts();
-            self.input.slice.yield_if_expired().await;
-            #[cfg(test)]
-            self.observe_head(Phase::ReplayKeys, start, origin, end, head_end);
-            let open_tail = self.scan.open_tail_key()?;
-            (raw, memory) = PartitionedBuffer::prepare_replay_keys(
-                rows,
-                keys,
-                open_tail,
                 head_end,
-                reservation,
-                &mut self.input.governor,
-                &self.input.slice,
-                || self.matcher.is_aborted(),
+                forward_only,
+                memory,
             )
-            .await?;
-            self.input.slice.yield_if_expired().await;
+            .await
         }
+    }
+
+    async fn install_replayed_head(
+        &mut self,
+        start: usize,
+        origin: usize,
+        end: usize,
+        head_end: PhysicalHeadEnd,
+        memory: MemoryReservation,
+    ) -> Result<()> {
+        self.metrics.replay_batches.add(1);
+        self.metrics.replay_prepared_rows.add(origin - start);
+        #[cfg(test)]
+        self.observe_head(Phase::Replay, start, origin, end, head_end);
+        let mut replay = PreparingReplayCollection::try_new(
+            &self.input.ordered.history,
+            start,
+            end,
+            self.input.ordered.buffer.schema(),
+            memory,
+        )?;
+        self.input
+            .chunks(|ordered, work| {
+                Ok(replay.advance_chunk(&ordered.history, work)?.then_some(()))
+            })
+            .await?;
+        // Declare the lease first: tuple return order puts it last.
+        let reservation;
+        let rows;
+        let keys;
+        (rows, keys, reservation) = replay.into_parts();
+        #[cfg(test)]
+        self.metrics.replay_key_descriptors.add(keys.len());
+        self.input.slice.yield_if_expired().await;
+        #[cfg(test)]
+        self.observe_head(Phase::ReplayKeys, start, origin, end, head_end);
+        let open_tail = self.scan.open_tail_key()?;
+        let memory;
+        let raw;
+        (raw, memory) = PartitionedBuffer::prepare_replay_keys(
+            rows,
+            keys,
+            open_tail,
+            head_end,
+            reservation,
+            &mut self.input.governor,
+            &self.input.slice,
+            || self.matcher.is_aborted(),
+        )
+        .await?;
+        self.input.slice.yield_if_expired().await;
+        self.finish_install_head(raw, start, origin, end, head_end, false, memory)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared installation tail receives the validated physical head coordinates"
+    )]
+    async fn finish_install_head(
+        &mut self,
+        raw: RawPhysicalHead,
+        start: usize,
+        origin: usize,
+        end: usize,
+        head_end: PhysicalHeadEnd,
+        forward_only: bool,
+        memory: MemoryReservation,
+    ) -> Result<()> {
+        // Keep the lease alive until all collection and partition handles drop.
+        let mut memory = memory;
         let (mut collection, head) = raw.into_parts();
         if end.checked_sub(start) != Some(collection.num_rows())
             || (end == origin && head_end != PhysicalHeadEnd::InputEnd)
@@ -416,6 +468,8 @@ impl AwareEngine {
         }
         if !self.bound_slots.is_empty() {
             let mut batch = 0;
+            #[cfg(test)]
+            let bound_batches = &self.metrics.bound_input_batches;
             self.input
                 .chunks(|_, work| {
                     if batch == collection.num_batches() {
@@ -428,6 +482,8 @@ impl AwareEngine {
                         work,
                     )? {
                         batch += 1;
+                        #[cfg(test)]
+                        bound_batches.add(1);
                     }
                     Ok(None)
                 })
@@ -446,6 +502,11 @@ impl AwareEngine {
                 &memory,
             )
             .await?;
+        self.scan.set_head_mode(if forward_only {
+            crate::execution::matching::row_loop::state::HeadProviderMode::ForwardOnly
+        } else {
+            crate::execution::matching::row_loop::state::HeadProviderMode::Full
+        });
         self.active = Some(ActiveHead {
             collection,
             partitions,
@@ -512,6 +573,7 @@ impl AwareEngine {
             self.input.slice.yield_once().await;
         }
         drop(bound);
+        let replay_start = self.scan.take_head_replay_start();
         self.matcher.services.selected_output_buffer = None;
         self.input.slice.yield_if_expired().await;
         #[cfg(test)]
@@ -520,6 +582,14 @@ impl AwareEngine {
         self.input
             .chunks(|_, work| Ok(retired.advance_chunk(work)?.then_some(())))
             .await?;
+        if let Some(replay_start) = replay_start {
+            let memory = retired.into_memory();
+            memory.try_resize(0)?;
+            self.input.slice.yield_if_expired().await;
+            self.install_replayed_head(replay_start, origin, end, head_end, memory)
+                .await?;
+            return Ok(());
+        }
         drop(retired);
         self.input.slice.yield_if_expired().await;
         if self.scan.replay_free_pruning {

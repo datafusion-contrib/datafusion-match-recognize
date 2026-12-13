@@ -141,6 +141,14 @@ retained history       new physical head       buffered future
 |---------------- compute extent [6, 12) -----|
 ```
 
+When a live continuation reads only current-row inputs (no deferred history,
+candidate-start, or retained-row lookups) across a single continuing open tail,
+the driver may first bind a forward-only compute extent covering just the new
+physical head `[8, 12)` while leaving the retained-input floor unchanged in
+history. Any retry, Lane fallback, or match emission that needs earlier rows
+stops the forward pass and replays the full compute extent from the retained
+floor on demand.
+
 During a synchronous scan, the start guard, candidate scanner and output
 encoder borrow one view of these rows. Extending a key or reading the next
 physical head builds a new view. A suspended match keeps its absolute positions
@@ -157,9 +165,11 @@ The ranges have distinct meanings:
 
 Coordinates stored across calls are absolute and zero-based, so they remain
 valid when old batches are released. Each half-open range includes its start
-and excludes its end. A compute extent must contain the complete saved frontiers
-and required lookbehind. Missing context is an error; the matcher never clamps
-a saved coordinate or resumes with less history.
+and excludes its end. Ordinary compute extents must contain the complete saved
+frontiers and required lookbehind, and forward-only compute extents still
+validate that their origin does not pass the next unread row. Missing context
+is an error; the matcher never clamps a saved coordinate or resumes with less
+history than the active mode requires.
 
 Rows needed by live candidates, history, lookbehind, and unpublished output
 remain retained. On bounded sources, long live matches that cannot evict history

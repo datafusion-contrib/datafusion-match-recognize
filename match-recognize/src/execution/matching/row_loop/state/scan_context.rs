@@ -50,6 +50,19 @@ pub(crate) struct CollectionIdentity {
     program_id: MatchProgramId,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HeadProviderMode {
+    /// The bound physical head covers the full retained input floor.
+    #[default]
+    Full,
+    /// The bound physical head covers only `next_unread..end` for a live
+    /// continuation; retry, fallback, or emission switches to [`Self::ReplayFrom`].
+    ForwardOnly,
+    /// The forward-only head stopped early and requires replaying from this
+    /// absolute input row before resuming.
+    ReplayFrom(usize),
+}
+
 pub(crate) struct ScanContext {
     pub(crate) partition: PartitionContext,
     /// Progress across candidate start rows in `process_rows_collection`.
@@ -64,6 +77,7 @@ pub(crate) struct ScanContext {
     continuation: Option<ScanContinuation>,
     _stable_resource_memory: MemoryReservation,
     pub(crate) collection: CollectionLifecycle,
+    pub(crate) head_mode: HeadProviderMode,
     #[cfg(test)]
     pub(crate) candidate_discard_count: usize,
 }
@@ -241,6 +255,28 @@ impl ScanContext {
             .map(ScanContinuation::bound_provider)
     }
 
+    pub(crate) fn can_resume_forward_only(&self, origin: usize) -> bool {
+        let Some(continuation) = &self.continuation else {
+            return false;
+        };
+        if self.selected_output.is_some()
+            || self.direct_suffix.is_some()
+            || self.static_start_search.is_some()
+            || !self.scan_state.resume.is_start_row()
+            || !self.selection_is_open()
+        {
+            return false;
+        }
+        if self
+            .lane_scan
+            .as_ref()
+            .is_some_and(|lane| lane.candidate_is_live() && !lane.is_at_row_boundary())
+        {
+            return false;
+        }
+        usize::try_from(continuation.frontiers().next_unread_abs().as_u64()) == Ok(origin)
+    }
+
     pub(crate) fn bind_continuation_head(
         &mut self,
         provider_origin: usize,
@@ -257,6 +293,7 @@ impl ScanContext {
         let provider_end = absolute_row_from_usize(provider_end, "provider end")?;
         let provider = Self::provider_extent(provider_origin, provider_end)?;
         let partition_key = &self.partition.logical()?.key;
+        let forward_only = self.head_mode == HeadProviderMode::ForwardOnly;
         self.continuation
             .as_mut()
             .ok_or_else(|| {
@@ -271,6 +308,7 @@ impl ScanContext {
                 partition_start,
                 provider,
                 has_virtual_end,
+                forward_only,
             )
     }
 
@@ -433,6 +471,7 @@ impl ScanContext {
             continuation: None,
             _stable_resource_memory: stable_resource_memory,
             collection: CollectionLifecycle::new(),
+            head_mode: HeadProviderMode::Full,
             #[cfg(test)]
             candidate_discard_count: 0,
         })

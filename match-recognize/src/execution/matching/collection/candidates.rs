@@ -25,6 +25,7 @@ use super::boundary::*;
 use crate::execution::matching::row_loop::lane_scan::start_search::{
     StaticSearchStep, StaticStartSearch, graph_work_threshold,
 };
+use crate::execution::matching::row_loop::state::HeadProviderMode;
 
 pub(super) enum ScanWinner {
     Lane(AcceptingCandidate),
@@ -107,6 +108,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         // Direct suffixes may be parked between ordinary candidate transactions.
         self.scan_ctx.direct_suffix = None;
         self.scan_ctx.static_start_search = None;
+        self.scan_ctx.head_mode = HeadProviderMode::Full;
         self.scan_ctx.collection.poison();
         Err(primary_error)
     }
@@ -156,6 +158,24 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         self.candidate_cleanup_finalized = true;
         self.row_idx = next_row;
         Ok(())
+    }
+
+    fn forward_replay_floor(
+        &self,
+        match_start: AbsoluteRow,
+        min_retained: AbsoluteRow,
+    ) -> Result<usize> {
+        let prev = self.matcher.program.config().max_prev_offset;
+        let start = absolute_row_to_usize(match_start, "forward replay start")?
+            .saturating_sub(prev)
+            .max(self.scan_ctx.partition.absolute_partition_start);
+        let retained =
+            absolute_row_to_usize(min_retained, "forward replay retained floor")?;
+        let floor = start.min(retained);
+        Ok(match self.setup.history_buffer {
+            Some(history) => floor.max(history.head_index()),
+            None => floor,
+        })
     }
 
     fn resolve_completed_candidate(&mut self) -> Result<Step> {
@@ -242,6 +262,21 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             )?)),
             Boundary::Commit => {
                 let candidate = incumbent.expect("commit requires an incumbent");
+                if self.scan_ctx.head_mode == HeadProviderMode::ForwardOnly {
+                    let replay_start = self.forward_replay_floor(
+                        candidate.match_start_row,
+                        frontiers.min_retained_input_abs(),
+                    )?;
+                    if replay_start < self.setup.provider_origin {
+                        self.scan_ctx.cursor = NextMatchCursor {
+                            row_idx: self.row_idx,
+                        };
+                        self.scan_ctx.head_mode =
+                            HeadProviderMode::ReplayFrom(replay_start);
+                        return Ok(Step::Stop(ComputeStep::Complete));
+                    }
+                    self.scan_ctx.head_mode = HeadProviderMode::Full;
+                }
                 Ok(Step::Selected(if lane {
                     ScanWinner::Lane(candidate)
                 } else {
@@ -335,7 +370,28 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 };
                 self.row_idx = cursor.row_idx;
             }
-            Step::Failed(next) => self.finish_candidate_and_advance(next)?,
+            Step::Failed(next) => {
+                if self.scan_ctx.head_mode == HeadProviderMode::ForwardOnly {
+                    let prev = self.matcher.program.config().max_prev_offset;
+                    let replay_start = next
+                        .saturating_sub(prev)
+                        .max(self.scan_ctx.partition.absolute_partition_start);
+                    if replay_start < self.setup.provider_origin {
+                        if matches!(self.skip_direct, SkipDirect::Failed { .. }) {
+                            self.skip_direct = SkipDirect::None;
+                        }
+                        self.scan_ctx.discard_candidate_scan();
+                        self.candidate_cleanup_finalized = true;
+                        self.row_idx = next;
+                        self.scan_ctx.cursor = NextMatchCursor { row_idx: next };
+                        self.scan_ctx.head_mode =
+                            HeadProviderMode::ReplayFrom(replay_start);
+                        return Ok(Some(ComputeStep::Complete));
+                    }
+                    self.scan_ctx.head_mode = HeadProviderMode::Full;
+                }
+                self.finish_candidate_and_advance(next)?;
+            }
         }
         if self.take_yield_if_due_hot()
             || (self.stop_on_output
@@ -529,6 +585,10 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         self.inline_only = false;
         if self.run_scan(scan_in_progress)? == ComputeStep::Yield {
             return Ok(Step::Stop(self.yield_progress(ComputeStep::Yield)?));
+        }
+        if matches!(self.scan_ctx.head_mode, HeadProviderMode::ReplayFrom(_)) {
+            self.candidate_cleanup_finalized = true;
+            return Ok(Step::Stop(ComputeStep::Complete));
         }
         let local_lane = self.scan_ctx.lane_candidate_is_live()
             && !self.scan_ctx.has_live_continuation();

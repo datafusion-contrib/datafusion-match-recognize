@@ -1156,7 +1156,7 @@ overlap_alt_2 => rows=[[0, 1], [2, 1]] parity=true
 overlap_alt_3 => rows=[[0, 1], [1, 1], [2, 2]] parity=true
 bounded_rep => rows=[[2, 11]] parity=true
 freeze/off=false => rows=0 mode=pruned re_prepared=0 floor=>0
-freeze/off=true => rows=0 mode=buffered re_prepared=2176 floor=0
+freeze/off=true => rows=0 mode=buffered re_prepared=256 floor=0
 in_batch_boundary => matches=256 scan=256/0 parity=true replay=0/0 floor=0
 split_limit_10 => matches=10 parity=true replay=0/0 floor=>0
 ambiguous_ab => rows=[[1, 701]] parity=true replay=0/0 floor=>0

@@ -202,11 +202,38 @@ fn run_or_restart<'a, 'ctx>(
     }
 
     let mut session = runner.session;
-    let restart_row = session
+    let candidate_start = session
         .ctx
         .lane_scan_state()
         .and_then(LaneScanState::candidate_start)
-        .and_then(|start| start.checked_offset_from(coordinates.provider_origin_abs))
+        .ok_or_else(|| invalid("capacity restart escaped retained input"))?;
+    if session.ctx.head_mode
+        == crate::execution::matching::row_loop::state::HeadProviderMode::ForwardOnly
+        && candidate_start < coordinates.provider_origin_abs
+    {
+        let start = crate::execution::common::coordinates::absolute_row_to_usize(
+            candidate_start,
+            "capacity restart start",
+        )?;
+        let prev = matcher.program.config().max_prev_offset;
+        let replay_start = start
+            .saturating_sub(prev)
+            .max(session.range.absolute_partition_start);
+        session.ctx.discard_candidate_scan();
+        session.ctx.lane_scan = None;
+        session.ctx.partition.lane_disabled |= capacity_miss;
+        session.ctx.cursor =
+            crate::execution::matching::row_loop::continuation::NextMatchCursor {
+                row_idx: start,
+            };
+        session.ctx.head_mode =
+            crate::execution::matching::row_loop::state::HeadProviderMode::ReplayFrom(
+                replay_start,
+            );
+        return Ok(ComputeStep::Complete);
+    }
+    let restart_row = candidate_start
+        .checked_offset_from(coordinates.provider_origin_abs)
         .and_then(|offset| usize::try_from(offset.as_u64()).ok())
         .filter(|&row| row <= coordinates.work_len)
         .ok_or_else(|| invalid("capacity restart escaped retained input"))?;

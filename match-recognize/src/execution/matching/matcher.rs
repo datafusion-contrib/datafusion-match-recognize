@@ -45,7 +45,6 @@ use super::program::validated_vm::{RuntimeVmLayout, ValidatedVmProgram};
 use super::program::{ExecutableMatchProgram, PreparedMatcherProgram};
 use super::row_loop;
 use super::row_loop::compiled_program::ExecutablePatternVariant;
-#[cfg(test)]
 use super::symbol_program::ExecutableSymbolProgram;
 
 #[derive(Debug, Clone)]
@@ -493,6 +492,27 @@ impl PatternMatcher {
     #[inline]
     pub(crate) fn bound_state_cells(&self) -> &[row_loop::vm_scratch::BoundStateCell] {
         self.program.vm_program().bound_state_cells()
+    }
+
+    /// Whether a live continuation reads only `next_unread..end` while advancing,
+    /// deferring retained-history replay until retry, fallback, or match emission.
+    pub(crate) fn continuation_reads_only_current_row(&self) -> bool {
+        use row_loop::vm_scratch::BoundStateSource;
+        !self.program.prepared.has_deferred_history_operations
+            && !self.bound_state_cells().iter().any(|cell| {
+                matches!(
+                    cell.source(),
+                    BoundStateSource::CandidateStart { .. }
+                        | BoundStateSource::RetainedRow { .. }
+                )
+            })
+            && !self
+                .program
+                .vm_program()
+                .symbol_programs()
+                .iter()
+                .filter_map(ExecutableSymbolProgram::user)
+                .any(|s| s.aggregate_state.accumulation.has_retained_row_updates())
     }
 
     fn build_matcher_config(

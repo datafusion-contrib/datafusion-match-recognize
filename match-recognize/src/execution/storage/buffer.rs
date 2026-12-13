@@ -164,6 +164,13 @@ impl RawPhysicalHead {
         self.partitions.end
     }
 
+    pub(crate) fn is_single_continuing_tail(&self) -> bool {
+        self.partitions.end == PhysicalHeadEnd::OpenTail
+            && self.partitions.continues_tail
+            && self.partitions.ranges.len() == 1
+            && self.partitions.ranges[0] == (0..self.collection.num_rows())
+    }
+
     pub(crate) fn into_parts(self) -> (BatchCollection, HeadPartitions) {
         (self.collection, self.partitions)
     }
