@@ -308,8 +308,11 @@ Cooperative continuation preserves that variant identity.
 
 A thread transition performs work in this order:
 
-1. Clone successor state for a fork, or temporarily take the source for a
-   consuming transition.
+1. Clone successor state for a fork, temporarily take the source for a
+   consuming transition, or move owned accumulator and position history across a
+   static non-demanded transition when every remaining sibling edge is a
+   read-only terminal exit over pure built-in accumulators (hydrating those
+   read-only exits from the parent's primitive aggregate snapshot).
 2. Run the closed accumulation program.
 3. Pass its work-report boundary.
 4. Run the closed navigation program.

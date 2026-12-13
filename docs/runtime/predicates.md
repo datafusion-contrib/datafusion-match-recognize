@@ -340,11 +340,15 @@ row and symbol, gathering only required columns and metadata. A preceding-row
 for non-row-metadata values (row-scoped metadata stays candidate-bounded), and a
 following-row offset adds available rows forward within the same logical
 partition. Causal operations see only valid match rows, and lookbehind-only or
-lookahead-only operations are isolated from the opposite halo. On first check,
-the candidate creates its evaluator; when both lookahead and lookbehind are zero
-(`halo_free`), extending the accepted prefix reuses state and earlier branching
-rebuilds accumulators from the applicable saved prefix (retaining evaluated
-arguments or filters for volatile/non-undoable aggregates), while nonzero
+lookahead-only operations are isolated from the opposite halo. On first check, the candidate creates its evaluator; when both lookahead and
+lookbehind are zero (`halo_free`), each deferred symbol keeps its own live
+history state so alternating symbols preserve independent prefixes. Extending
+the accepted prefix reuses state and earlier branching rebuilds accumulators
+from the applicable saved prefix (retaining evaluated arguments or filters for
+volatile/non-undoable aggregates). When a proposed row is excluded from every
+operation in a predicate whose operations are all nonvolatile and
+grouping-invariant, the live state stays anchored at its parent prefix without
+altering saved boundaries so sibling proposals reuse it directly. Nonzero
 lookahead or lookbehind disables saved-prefix reuse and rebuilds for each check.
 
 History gathering, expression preparation, aggregate updates and result
