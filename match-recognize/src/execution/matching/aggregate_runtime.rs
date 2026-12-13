@@ -64,6 +64,61 @@ impl ManagedAccumulatorEvaluator {
             aggregators: aggregators.into(),
         }
     }
+
+    /// True when every managed accumulator is an immutable DataFusion built-in
+    /// whose `evaluate()` is pure and idempotent on unchanged state.
+    pub(crate) fn all_pure_builtin_accumulators(
+        factories: &[Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>],
+    ) -> bool {
+        use datafusion::functions_aggregate::{
+            average::avg_udaf,
+            bool_and_or::{bool_and_udaf, bool_or_udaf},
+            count::count_udaf,
+            min_max::{max_udaf, min_udaf},
+            sum::sum_udaf,
+        };
+        use datafusion::logical_expr::Volatility;
+
+        factories.iter().all(|factory| {
+            let fun = factory.fun();
+            if fun.signature().volatility != Volatility::Immutable {
+                return false;
+            }
+            let inner = fun.inner();
+            Arc::ptr_eq(inner, count_udaf().inner())
+                || Arc::ptr_eq(inner, sum_udaf().inner())
+                || Arc::ptr_eq(inner, avg_udaf().inner())
+                || Arc::ptr_eq(inner, min_udaf().inner())
+                || Arc::ptr_eq(inner, max_udaf().inner())
+                || Arc::ptr_eq(inner, bool_and_udaf().inner())
+                || Arc::ptr_eq(inner, bool_or_udaf().inner())
+        })
+    }
+
+    /// Hydrate scalar and primitive scratch from a complete pre-transition
+    /// primitive snapshot when this symbol updates no managed accumulator.
+    pub(crate) fn hydrate_from_primitive_snapshot<Report>(
+        &self,
+        snapshot: &[AggregateValue],
+        out_results: &mut Vec<ScalarValue>,
+        out_primitive_results: &mut Vec<AggregateValue>,
+        report_completed_work: &mut Report,
+    ) -> Result<bool>
+    where
+        Report: FnMut(usize) -> Result<()>,
+    {
+        if snapshot.len() != self.aggregators.len() {
+            return Ok(false);
+        }
+        out_results.clear();
+        out_primitive_results.clear();
+        for (agg, &value) in self.aggregators.iter().zip(snapshot.iter()) {
+            out_results.push(value.to_scalar(&agg.output_type)?);
+            out_primitive_results.push(value);
+        }
+        report_completed_work(self.aggregators.len().max(1))?;
+        Ok(true)
+    }
 }
 
 impl ManagedAccumulatorEvaluator {

@@ -247,6 +247,25 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         self.state.scratch.scratch_agg_results.clear();
         self.state.scratch.scratch_agg_results_primitive.clear();
 
+        let tables = self.matcher.program.aggregate_hot_tables();
+        if tables.all_pure_builtin_accumulators
+            && !self
+                .matcher
+                .program
+                .aggregate_programs()
+                .iter()
+                .any(|agg| agg.updates_on(sym_id))
+            && let Some(values) = next_state.primitive_values()
+            && tables.evaluator.hydrate_from_primitive_snapshot(
+                values.as_slice(),
+                &mut self.state.scratch.scratch_agg_results,
+                &mut self.state.scratch.scratch_agg_results_primitive,
+                report_completed_work,
+            )?
+        {
+            return Ok(());
+        }
+
         let mut provider = ValueProvider::Row {
             arguments: &mut self.state.scratch.pre_evaluated_aggs,
             argument_bytes: &mut self.state.scratch.pre_evaluated_agg_bytes,
@@ -514,29 +533,29 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
         partition_len: usize,
         report_completed_work: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
-        if !self.variant.requires_position_offset() {
-            return Ok(());
+        if self.variant.requires_position_offset() {
+            let global_row = absolute_row_from_usize(
+                self.current_global_row_idx(partition_len)?,
+                "aggregate-history row",
+            )?;
+            let position =
+                checked_position_offset(next_state.match_start_row(), global_row)?;
+            if next_state.position_tracking().is_some() {
+                update_tracked_positions(
+                    next_state,
+                    self.matcher
+                        .program
+                        .aggregate_programs()
+                        .iter()
+                        .map(|aggregate| {
+                            aggregate.updates_on(sym_id).then_some(aggregate.id())
+                        }),
+                    position,
+                    sym_id,
+                    report_completed_work,
+                )?;
+            }
         }
-
-        let global_row = absolute_row_from_usize(
-            self.current_global_row_idx(partition_len)?,
-            "aggregate-history row",
-        )?;
-        let position = checked_position_offset(next_state.match_start_row(), global_row)?;
-        if next_state.position_tracking().is_none() {
-            return Ok(());
-        }
-        update_tracked_positions(
-            next_state,
-            self.matcher
-                .program
-                .aggregate_programs()
-                .iter()
-                .map(|aggregate| aggregate.updates_on(sym_id).then_some(aggregate.id())),
-            position,
-            sym_id,
-            report_completed_work,
-        )?;
         if self
             .matcher
             .aggregate_backend_set()

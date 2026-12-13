@@ -22,8 +22,10 @@
 use crate::config::YieldPolicy;
 use crate::core::AbsoluteRow;
 use crate::core::SymbolId;
+use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
 use crate::execution::common::progress::ComputeStep;
 use crate::execution::deferred::CandidateHistory;
+use crate::execution::matching::ExecutableSymbolEvaluator;
 use crate::execution::matching::ExecutableUserSymbolProgram;
 use crate::execution::matching::PatternMatcher;
 use crate::execution::matching::dedup::DedupArena;
@@ -49,6 +51,7 @@ use crate::execution::matching::row_loop::transition_kernel::PendingTransition;
 use crate::execution::matching::row_loop::transition_kernel::TransitionCompletion;
 use crate::execution::matching::row_loop::transition_kernel::TransitionKernel;
 use crate::execution::matching::row_loop::transition_kernel::absolute_transition_row;
+use crate::execution::matching::row_loop::transition_kernel::acceptance_environment;
 use crate::execution::matching::row_loop::types::ActiveThread;
 use crate::execution::matching::row_loop::vm_executor;
 use crate::nfa::AutomatonStateId;
@@ -378,14 +381,164 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         )
     }
 
+    /// Prove whether a non-failing static transition may move `active`'s
+    /// accumulators and position histories while leaving `active`'s scalar
+    /// registers and primitive accumulator snapshot for read-only terminal exits.
+    fn can_move_owned_history(
+        &self,
+        active_idx: usize,
+        source: AutomatonStateId,
+        extra: bool,
+        symbol: SymbolId,
+        user_program: &ExecutableUserSymbolProgram,
+        accept_info: Option<(usize, AutomatonStateId)>,
+    ) -> Result<bool> {
+        if !matches!(user_program.evaluator(), ExecutableSymbolEvaluator::Static) {
+            return Ok(false);
+        }
+        let matcher = self.ctx.matcher;
+        if matcher
+            .program
+            .classification
+            .as_ref()
+            .is_some_and(|c| c.demanded.iter().any(|p| p.symbol == symbol))
+        {
+            return Ok(false);
+        }
+        let active = &self.active_states[active_idx];
+        if active.accumulators.is_none()
+            && active.position_tracking.is_none()
+            && active.labeled_position_tracking.is_none()
+        {
+            return Ok(false);
+        }
+        let agg_programs = matcher.program.aggregate_programs();
+        let requires_accumulators =
+            matcher.aggregate_backend_set().requires_accumulator_state();
+        if requires_accumulators
+            && !matcher
+                .program
+                .aggregate_hot_tables()
+                .all_pure_builtin_accumulators
+        {
+            return Ok(false);
+        }
+        let loops = &*self.ctx.scratch.loops;
+        let (eps_idx, sym_idx, next_idx) = (loops.eps_idx, loops.sym_idx, loops.next_idx);
+        let dispatch_slice = self.epsilon_dispatch_slice(source)?;
+        let dispatch_end = accept_info.map_or(dispatch_slice.len(), |(offset, _)| {
+            offset.min(dispatch_slice.len())
+        });
+        let matched_symbols = self.ctx.matched_symbols;
+        let match_aware_symbols = matcher.program.match_aware_symbols();
+        // Bound the entire remaining-edge proof (including empty target lists
+        // and skipped pre-checks) within one coarse work quantum.
+        let probe_bound = dispatch_end
+            .saturating_sub(eps_idx)
+            .saturating_mul(matched_symbols.len() + match_aware_symbols.len());
+        let Some(mut budget) = COARSE_WORK_BATCH_SIZE.checked_sub(probe_bound) else {
+            return Ok(false);
+        };
+
+        let compiled = self.ctx.program.automaton();
+        let nfa = compiled.nfa();
+        let absolute_row = absolute_transition_row(
+            self.ctx.agg_engine.current_row,
+            self.ctx.agg_engine.partition_start_row,
+            self.ctx.partition_len,
+            self.ctx.agg_engine.global_row_offset,
+        )?;
+        let accept_env =
+            acceptance_environment(compiled, self.anchor_policy, absolute_row)?;
+        let symbol_programs = self.ctx.program.symbol_programs();
+        let mut has_remaining_edge = false;
+        let mut check_targets = |rem_sym: SymbolId, targets: &[AutomatonStateId]| {
+            if targets.is_empty() {
+                return true;
+            }
+            has_remaining_edge = true;
+            let cost = agg_programs.len().saturating_add(targets.len());
+            let Some(remaining) = budget.checked_sub(cost) else {
+                return false;
+            };
+            budget = remaining;
+            if agg_programs.iter().any(|agg| agg.updates_on(rem_sym)) {
+                return false;
+            }
+            let Some(rem_user) = symbol_programs[rem_sym.index()].user() else {
+                return false;
+            };
+            if rem_user.evaluator().may_read_history() {
+                return false;
+            }
+            targets.iter().all(|&tgt| {
+                compiled.accepting_preference_rank(tgt, accept_env) == Some(0)
+            })
+        };
+
+        let current_dispatch = dispatch_slice[eps_idx];
+        let current_targets = nfa.state(current_dispatch).transitions(symbol);
+        if !check_targets(symbol, &current_targets[next_idx + 1..]) {
+            return Ok(false);
+        }
+        for &rem_sym in &matched_symbols[sym_idx + 1..] {
+            if !check_targets(rem_sym, nfa.state(current_dispatch).transitions(rem_sym)) {
+                return Ok(false);
+            }
+        }
+        if extra {
+            for &rem_sym in match_aware_symbols {
+                if self.ctx.pre_checks[rem_sym.index()]
+                    && !check_targets(
+                        rem_sym,
+                        nfa.state(current_dispatch).transitions(rem_sym),
+                    )
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        for &later_dispatch in &dispatch_slice[eps_idx + 1..dispatch_end] {
+            for &rem_sym in matched_symbols {
+                if !check_targets(rem_sym, nfa.state(later_dispatch).transitions(rem_sym))
+                {
+                    return Ok(false);
+                }
+            }
+            for &rem_sym in match_aware_symbols {
+                if self.ctx.pre_checks[rem_sym.index()]
+                    && !check_targets(
+                        rem_sym,
+                        nfa.state(later_dispatch).transitions(rem_sym),
+                    )
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if has_remaining_edge
+            && requires_accumulators
+            && active
+                .primitive_values()
+                .is_none_or(|vals| vals.len() != agg_programs.len())
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn apply(
         &mut self,
         active_idx: usize,
+        source: AutomatonStateId,
+        extra: bool,
+        match_aware: bool,
         dispatch: AutomatonStateId,
         symbol: SymbolId,
         target: AutomatonStateId,
         may_consume_source: bool,
-        source_can_accept: bool,
+        accept_info: Option<(usize, AutomatonStateId)>,
     ) -> Result<TransitionStep> {
         let Some(user_program) =
             self.ctx.program.symbol_programs()[symbol.index()].user()
@@ -418,11 +571,24 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
         // Transition destinations publish acceptance on creation; the Row 0
         // initial source is the exception whose empty-path acceptance is
         // examined after transitions, so it must fork and stay live until then.
+        let source_can_accept = accept_info.is_some();
         let disposition = if may_consume_source
             && !user_program.evaluator().may_read_history()
             && !(source_can_accept && current_match_sequence_number == 1)
         {
             TransitionDisposition::ConsumeSource
+        } else if !match_aware
+            && !(source_can_accept && current_match_sequence_number == 1)
+            && self.can_move_owned_history(
+                active_idx,
+                source,
+                extra,
+                symbol,
+                user_program,
+                accept_info,
+            )?
+        {
+            TransitionDisposition::MoveOwnedHistory
         } else {
             TransitionDisposition::Fork
         };
@@ -637,11 +803,14 @@ impl<'ctx, 'a, 'state, AP: AnchorPolicy> TransitionLoopRunner<'ctx, 'a, 'state, 
                                     || active_idx + 1 == self.active_states.len());
                             match self.apply(
                                 active_idx,
+                                source,
+                                extra,
+                                match_aware,
                                 dispatch,
                                 symbol,
                                 target,
                                 may_consume_source,
-                                accept_info.is_some(),
+                                accept_info,
                             )? {
                                 TransitionStep::Pending => return Ok(ComputeStep::Yield),
                                 TransitionStep::RowComplete => {
@@ -700,6 +869,11 @@ fn restore_or_discard_transition_state(
     source.restore_identity(&mut state);
     match disposition {
         TransitionDisposition::Fork => {}
+        TransitionDisposition::MoveOwnedHistory => {
+            active.accumulators = state.accumulators;
+            active.position_tracking = state.position_tracking;
+            active.labeled_position_tracking = state.labeled_position_tracking;
+        }
         TransitionDisposition::ConsumeSource => *active = state,
     }
 }
@@ -831,10 +1005,10 @@ impl<'a, 'state> TransitionContext<'a, 'state> {
             )
         };
 
-        let mut next = if disposition == TransitionDisposition::Fork {
-            active.clone_fork()
-        } else {
-            active.take_transition_state()
+        let mut next = match disposition {
+            TransitionDisposition::Fork => active.clone_fork(),
+            TransitionDisposition::MoveOwnedHistory => active.fork_moving_owned_history(),
+            TransitionDisposition::ConsumeSource => active.take_transition_state(),
         };
         let (next_state, outcome) = match evaluate(self, &mut next) {
             Ok(accepted) if accepted != TransitionDecision::Reject => (next, accepted),
@@ -1018,10 +1192,11 @@ impl<'a, 'state> TransitionContext<'a, 'state> {
     }
 }
 
-/// Whether an edge forks the active state or consumes its final use.
+/// Whether an edge forks the active state, moves only its owned histories, or consumes its final use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransitionDisposition {
     Fork,
+    MoveOwnedHistory,
     ConsumeSource,
 }
 

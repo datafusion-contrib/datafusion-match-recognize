@@ -702,3 +702,80 @@ async fn deferred_sibling_and_alternating_queries_preserve_semantics_and_float_g
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn distinct_accumulator_exits_preserve_greedy_reluctant_and_diverging_semantics()
+-> TestResult<()> {
+    let cases = [
+        // G2: exact pre-A boundary COUNT(DISTINCT A.t) = 127 (post-A would see 128)
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (^ A+ B)
+                 DEFINE A AS t >= 0, B AS COUNT(DISTINCT A.t) = 127
+             )",
+            vec![vec!["128"]],
+        ),
+        // G2: unattainable COUNT(DISTINCT A.t) < 0
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (^ A+ B)
+                 DEFINE A AS t >= 0, B AS COUNT(DISTINCT A.t) < 0
+             )",
+            vec![],
+        ),
+        // Reluctant ^ A+? B reads pre-A snapshot without cloning accumulators.
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (^ A+? B)
+                 DEFINE A AS t >= 0, B AS COUNT(DISTINCT A.t) >= 127
+             )",
+            vec![vec!["128"]],
+        ),
+        // G3: disjoint ^ (A|C)+ B
+        (
+            "WITH src AS (SELECT value AS t, CAST(1 AS BIGINT) AS x FROM range(0, 128))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (^ (A | C)+ B)
+                 DEFINE A AS t % 8 <> 0, C AS t % 8 = 0, B AS COUNT(DISTINCT A.x) < 0
+             )",
+            vec![],
+        ),
+        // Diverging siblings: only taking C on rows 1..=2 yields COUNT(DISTINCT A.t) = 1.
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 4))
+             SELECT n, ca FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n, COUNT(A.t) AS ca
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (^ (A | C)+ B)
+                 DEFINE A AS t < 3, C AS t > 0 AND t < 3,
+                        B AS t = 3 AND COUNT(DISTINCT A.t) = 1
+             )",
+            vec![vec!["4", "1"]],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let (runtime, pool) = runtime(64 * 1024 * 1024)?;
+        let ctx = context(runtime, 1024, 1)?;
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let out = collect(plan, ctx.task_ctx()).await?;
+        let rows = if out.is_empty() {
+            vec![]
+        } else {
+            convert_batches(out[0].schema().as_ref(), out, false)?
+        };
+        assert_eq!(rows, expected, "sql={sql}");
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}

@@ -81,6 +81,23 @@ impl DerefMut for AccumulatorSet {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ACCUMULATOR_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static POSITION_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_shared_copy_counts_for_test() {
+    ACCUMULATOR_CLONES.set(0);
+    POSITION_COPIES.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn shared_copy_counts_for_test() -> (usize, usize) {
+    (ACCUMULATOR_CLONES.get(), POSITION_COPIES.get())
+}
+
 /// Clone one accumulator set for disposable successor mutation.
 ///
 /// `state()` may consume its source, so both the retained source and its copy
@@ -97,6 +114,8 @@ pub(crate) fn clone_accumulator_set_governed<Report>(
 where
     Report: FnMut(usize) -> Result<()>,
 {
+    #[cfg(test)]
+    ACCUMULATOR_CLONES.set(ACCUMULATOR_CLONES.get() + 1);
     let clone_memory = accumulators.memory.new_empty();
     let mut work = crate::execution::common::progress::CoarseWorkCounter::new();
     let clone_result = (|| {
@@ -414,6 +433,10 @@ impl<E: PositionHistoryEntry> HistoryTable<E> {
         let (history_table, set_digest) = (&mut self.0, &mut self.1);
         let histories = Arc::make_mut(history_table);
         let history = &mut histories[aggregate_id.index()];
+        #[cfg(test)]
+        if Arc::strong_count(history) > 1 {
+            POSITION_COPIES.set(POSITION_COPIES.get() + history.history.as_slice().len());
+        }
         let history = Arc::make_mut(history);
         let old_slot_digest = slot_digest(aggregate_id.index(), history.digest);
         let previous_len = history.history.as_slice().len();

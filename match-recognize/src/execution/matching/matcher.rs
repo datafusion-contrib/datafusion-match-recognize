@@ -379,22 +379,27 @@ pub(crate) struct AggregateHotTables {
     pub(crate) evaluator: ManagedAccumulatorEvaluator,
     pub(crate) factories: Arc<[Arc<AggregateFunctionExpr>]>,
     pub(crate) columns: Arc<[ResolvedInputColumn]>,
+    pub(crate) all_pure_builtin_accumulators: bool,
 }
 
 impl AggregateHotTables {
     pub(super) fn from_programs(programs: &[AggregateProgram]) -> Self {
+        let factories: Arc<[Arc<AggregateFunctionExpr>]> = programs
+            .iter()
+            .map(|program| Arc::clone(program.expression()))
+            .collect::<Vec<_>>()
+            .into();
+        let all_pure_builtin_accumulators =
+            ManagedAccumulatorEvaluator::all_pure_builtin_accumulators(&factories);
         Self {
             evaluator: ManagedAccumulatorEvaluator::new(programs.iter()),
-            factories: programs
-                .iter()
-                .map(|program| Arc::clone(program.expression()))
-                .collect::<Vec<_>>()
-                .into(),
+            factories,
             columns: programs
                 .iter()
                 .map(AggregateProgram::column)
                 .collect::<Vec<_>>()
                 .into(),
+            all_pure_builtin_accumulators,
         }
     }
 }
