@@ -911,10 +911,10 @@ fn incremental_count_fixture(
     })
 }
 
-fn collection_driver<'a>(
-    fixture: &'a mut DirectFixture,
+fn collection_driver(
+    fixture: &mut DirectFixture,
     flush_threshold: usize,
-) -> Result<CollectionTestDriver<&'a mut PatternMatcher>> {
+) -> Result<CollectionTestDriver<&mut PatternMatcher>> {
     let rows = fixture.collection.num_rows();
     let batch0 = fixture.collection.batch(0).clone();
     let multi = (fixture.collection.num_batches() > 1).then(|| {
