@@ -902,16 +902,14 @@ fn qualified_count_accumulator_with_non_primitive_unqualified_accumulator_disabl
 
 #[test]
 fn extrema_presence_keeps_ambiguous_general_work_linear() {
+    use crate::core::Symbol;
     use crate::core::vm::{
         AggregateKind, AggregateLayout, AggregateValueSource, RegisterLayout,
         RegisterWriter, SlotInfo, SlotValueType,
     };
-    use crate::core::{AggregateId, Symbol, managed_aggregate_col_name};
-    use crate::execution::matching::{AggregateProgram, ResolvedInputColumn};
-    use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
+    use crate::execution::matching::add_nav_register_at;
     use datafusion::functions_aggregate::min_max::max_udaf;
     use datafusion::logical_expr::Operator;
-    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
     use datafusion::physical_plan::expressions::{BinaryExpr, Column, Literal};
     use datafusion::scalar::ScalarValue;
 
@@ -926,9 +924,8 @@ fn extrema_presence_keeps_ambiguous_general_work_linear() {
     let compiled = compile_test_pattern(pattern.clone(), &["A", "B", "C"]);
     let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
     let c = SymbolId::try_new(3, compiled.num_symbols()).unwrap();
-    let agg_col = managed_aggregate_col_name(0);
 
-    let run = |rows: usize| {
+    let run = |rows: usize, op: Operator, rhs: i64| {
         let ids: Vec<u32> = (0..rows as u32).collect();
         let base = make_batch(
             &ids,
@@ -940,45 +937,17 @@ fn extrema_presence_keeps_ambiguous_general_work_linear() {
         );
         let mut fields = base.schema().fields().to_vec();
         fields.push(Arc::new(Field::new("x", DataType::Int64, false)));
-        fields.push(Arc::new(Field::new(&agg_col, DataType::Int64, true)));
-        let schema = Arc::new(Schema::new(fields));
-        let x_idx = schema.index_of("x").unwrap();
-        let agg_idx = schema.index_of(&agg_col).unwrap();
         let mut cols = base.columns().to_vec();
         cols.push(Arc::new(Int64Array::from(vec![1i64; rows])) as ArrayRef);
-        cols.push(datafusion::arrow::array::new_null_array(
-            &DataType::Int64,
-            rows,
-        ));
-        let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
-
-        let max_expr = Arc::new(
-            AggregateExprBuilder::new(
-                max_udaf(),
-                vec![Arc::new(Column::new("x", x_idx))],
-            )
-            .schema(Arc::clone(&schema))
-            .alias(&agg_col)
-            .build()
-            .unwrap(),
-        );
-        let max_display = max_expr.name().to_owned();
-        let agg = AggregateProgram::try_new(
-            AggregateId::try_new(0, 1).unwrap(),
-            max_expr,
-            max_display,
-            ManagedAggregateBackend::Registers,
-            AccumulatorInputMode::Batch,
-            false,
-            ResolvedInputColumn::new_validated(agg_idx),
-            Some(a),
-            schema.as_ref(),
-        )
-        .unwrap();
+        let with_x = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap();
+        let (batch, agg, agg_col) =
+            add_nav_register_at(with_x, "x", max_udaf(), Some(a), 0, 1);
+        let schema = batch.schema();
+        let agg_idx = schema.index_of(&agg_col).unwrap();
         let c_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
             Arc::new(Column::new(&agg_col, agg_idx)),
-            Operator::Lt,
-            Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+            op,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(rhs)))),
         ));
         let layout = RegisterLayout::builder(
             2,
@@ -1034,12 +1003,31 @@ fn extrema_presence_keeps_ambiguous_general_work_linear() {
         ));
         let (out, metrics, _, work, _) =
             run_partitioned_matcher_to_batches(&mut matcher, &batch, 0);
-        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
-        assert_eq!(metrics.route_scan_generic.value(), 1);
-        work
+        let matched: usize = out.iter().map(RecordBatch::num_rows).sum();
+        (matched, metrics.route_scan_generic.value(), work)
     };
-    let work_64 = run(64);
-    let work_128 = run(128);
+    let mut transcript = Vec::new();
+    let (m_64, gen_64, work_64) = run(64, Operator::Lt, 0);
+    let (m_128, gen_128, work_128) = run(128, Operator::Lt, 0);
+    let (m_hit, gen_hit, _) = run(16, Operator::Eq, 1);
+    for (label, matched, generic) in [
+        ("^(A|B)+ C x=1[64] MAX(A.x) < 0", m_64, gen_64),
+        ("^(A|B)+ C x=1[128] MAX(A.x) < 0", m_128, gen_128),
+        ("^(A|B)+ C x=1[16] MAX(A.x) = 1", m_hit, gen_hit),
+    ] {
+        transcript.push(format!(
+            "{label} -> generic={generic} matched_rows={matched}"
+        ));
+    }
+    assert_eq!(
+        transcript.join("\n"),
+        [
+            "^(A|B)+ C x=1[64] MAX(A.x) < 0 -> generic=1 matched_rows=0",
+            "^(A|B)+ C x=1[128] MAX(A.x) < 0 -> generic=1 matched_rows=0",
+            "^(A|B)+ C x=1[16] MAX(A.x) = 1 -> generic=1 matched_rows=16",
+        ]
+        .join("\n")
+    );
     assert!(
         work_64 >= 64 && work_128 <= work_64 * 2 + work_64 / 4,
         "expected linear General work for constant MAX(A.x): work_64={work_64}, work_128={work_128}"

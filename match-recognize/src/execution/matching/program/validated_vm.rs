@@ -225,6 +225,24 @@ impl RegisterUpdate {
     }
 }
 
+/// How a register writer updates its non-null tracker slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NonNullTracker {
+    /// Additive SUM/AVG tracks an exact non-null count.
+    Count(RegisterId),
+    /// Extrema and Boolean reductions only check zero vs non-zero presence.
+    Presence(RegisterId),
+}
+
+impl NonNullTracker {
+    #[inline]
+    pub(crate) const fn slot(self) -> RegisterId {
+        match self {
+            Self::Count(slot) | Self::Presence(slot) => slot,
+        }
+    }
+}
+
 /// One owner's complete mutation, including shared null semantics for its counter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BoundRegisterWriter {
@@ -236,7 +254,7 @@ pub(crate) struct BoundRegisterWriter {
     pub(crate) nullable: bool,
     pub(crate) slot: RegisterId,
     pub(crate) update: RegisterUpdate,
-    pub(crate) nonnull_count: Option<RegisterId>,
+    pub(crate) nonnull_count: Option<NonNullTracker>,
 }
 
 impl BoundRegisterWriter {
@@ -261,7 +279,7 @@ impl fmt::Display for BoundRegisterWriter {
             }
         }
         if let Some(count) = self.nonnull_count {
-            write!(f, ", count r{}", count.index())?;
+            write!(f, ", count r{}", count.slot().index())?;
         }
         if self.nullable {
             write!(f, " if value[{}] is valid", self.input)?;
@@ -473,6 +491,16 @@ pub(super) fn bind_register_writer(
     let binding = input
         .map(|input| update.bind_input(input, row_bindings, layout))
         .transpose()?;
+    let nonnull_count = count.map(|slot| {
+        let id = RegisterId::from_validated(slot);
+        // Extrema and Boolean reductions only check their tracker for zero vs
+        // non-zero. Additive updates keep counting because SUM can share AVG's slot.
+        if matches!(info.agg_kind, K::Min | K::Max | K::BoolAnd | K::BoolOr) {
+            NonNullTracker::Presence(id)
+        } else {
+            NonNullTracker::Count(id)
+        }
+    });
     Ok(BoundRegisterWriter {
         column: binding.map_or(0, |binding| binding.column.index()),
         input: input.unwrap_or(0),
@@ -480,7 +508,7 @@ pub(super) fn bind_register_writer(
         slot,
         nullable: writer.is_nullable(),
         update,
-        nonnull_count: count.map(RegisterId::from_validated),
+        nonnull_count,
     })
 }
 
@@ -894,7 +922,10 @@ mod tests {
         };
         assert!(w.nullable);
         assert_eq!(w.column, 0);
-        assert_eq!(w.nonnull_count.unwrap().index(), 1);
+        assert!(matches!(
+            w.nonnull_count,
+            Some(super::NonNullTracker::Count(slot)) if slot.index() == 1
+        ));
         assert!(matches!(w.update, RegisterUpdate::Word(WordUpdate::Add)));
         assert_eq!(w.slot.index(), 0);
         for request in [
@@ -954,6 +985,10 @@ mod tests {
             for (writer, kernel, slot) in [(&ops[0], min, 0), (&ops[1], max, 2)] {
                 assert_eq!(writer.slot.index(), slot);
                 assert_eq!(writer.column, 0);
+                assert!(matches!(
+                    writer.nonnull_count,
+                    Some(super::NonNullTracker::Presence(t)) if t.index() == slot + 1
+                ));
                 assert!(
                     matches!(writer.update, RegisterUpdate::Word(actual) if actual == kernel)
                 );
