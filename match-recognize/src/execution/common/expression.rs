@@ -135,7 +135,7 @@ pub(crate) fn normalize_unordered_aggregate_ordering(
 /// `Arc::ptr_eq` on `AggregateUDF::inner()`, never by function name alone.
 pub(crate) fn exact_supported_builtin(
     fun: &datafusion::logical_expr::AggregateUDF,
-) -> Option<&'static str> {
+) -> Option<&str> {
     use datafusion::functions_aggregate::{
         average::avg_udaf,
         bool_and_or::{bool_and_udaf, bool_or_udaf},
@@ -148,15 +148,15 @@ pub(crate) fn exact_supported_builtin(
     if fun.signature().volatility != Volatility::Immutable {
         return None;
     }
-    let (name, canonical) = match fun.name() {
-        "count" => ("count", count_udaf()),
-        "sum" => ("sum", sum_udaf()),
-        "avg" => ("avg", avg_udaf()),
-        "min" => ("min", min_udaf()),
-        "max" => ("max", max_udaf()),
-        "bool_and" => ("bool_and", bool_and_udaf()),
-        "bool_or" => ("bool_or", bool_or_udaf()),
+    let canonical = match fun.name() {
+        "count" => count_udaf(),
+        "sum" => sum_udaf(),
+        "avg" => avg_udaf(),
+        "min" => min_udaf(),
+        "max" => max_udaf(),
+        "bool_and" => bool_and_udaf(),
+        "bool_or" => bool_or_udaf(),
         _ => return None,
     };
-    Arc::ptr_eq(fun.inner(), canonical.inner()).then_some(name)
+    Arc::ptr_eq(fun.inner(), canonical.inner()).then_some(fun.name())
 }

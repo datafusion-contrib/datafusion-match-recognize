@@ -368,7 +368,6 @@ struct Pending {
     reused_parent: Option<PathNodeIndex>,
     parent: Option<usize>,
     path: Vec<PathNodeIndex>,
-    raw_replay_to: Option<PathNodeIndex>,
     preceding: Range<usize>,
     tail: Range<usize>,
     saved: Vec<PathDelta>,
@@ -514,7 +513,6 @@ impl CandidateHistory {
             reused_parent: None,
             parent: None,
             path: Vec::new(),
-            raw_replay_to: None,
             preceding: 0..0,
             tail: 0..0,
             saved: Vec::new(),
@@ -687,16 +685,6 @@ impl CandidateHistory {
                         } else if current {
                             phase = Some(Phase::NextChunk);
                             break;
-                        } else if check.raw_replay_to.is_none()
-                            && state.boundaries.last().is_some_and(|&last| index <= last)
-                        {
-                            #[cfg(test)]
-                            {
-                                self.boundary_searches += 1;
-                            }
-                            if state.boundaries.binary_search(&index).is_ok() {
-                                check.raw_replay_to = Some(index);
-                            }
                         }
                     }
                     let node = arena.get(index as usize).ok_or_else(|| {
@@ -816,12 +804,11 @@ impl CandidateHistory {
                         // A floating SUM or opaque UDAF can distinguish different
                         // groupings of identical inputs. Four bytes per checked node
                         // suffice for deterministic inputs; volatile inputs own deltas.
-                        if let Some(replay_to) = check.raw_replay_to
-                            && halo_free
+                        if halo_free && let Some(&last_boundary) = state.boundaries.last()
                         {
                             for index in (start..check.path.len()).rev() {
                                 let node = check.path[index];
-                                if node > replay_to {
+                                if node > last_boundary {
                                     break;
                                 }
                                 #[cfg(test)]
@@ -862,11 +849,6 @@ impl CandidateHistory {
                         &self.memory,
                         completed,
                     )?;
-                    #[cfg(test)]
-                    if let Some(previous) = check.raw_replay_to {
-                        self.replayed_rows +=
-                            nodes.iter().filter(|&&node| node <= previous).count() as u64;
-                    }
                     check.path.truncate(start);
                     Phase::Gather(gather)
                 }

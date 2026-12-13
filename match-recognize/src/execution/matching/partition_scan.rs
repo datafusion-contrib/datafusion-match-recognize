@@ -1244,35 +1244,38 @@ impl PartitionScan {
             .filter(|scan| scan.partition.logical.is_some())
     }
 
-    pub(in crate::execution) fn can_resume_forward_only(
-        &self,
+    pub(in crate::execution) fn try_forward_head(
+        &mut self,
         matcher: &PatternMatcher,
         origin: usize,
+        replay_from: usize,
     ) -> bool {
-        self.candidate_start_core_rows.is_none()
-            && matcher.continuation_reads_only_current_row()
-            && self
-                .current_scan()
-                .is_some_and(|scan| scan.can_resume_forward_only(origin))
-    }
-
-    pub(in crate::execution) fn set_head_mode(
-        &mut self,
-        mode: super::row_loop::state::HeadProviderMode,
-    ) {
-        if let Some(scan) = self.scratch.as_deref_mut() {
-            scan.head_mode = mode;
+        if self.candidate_start_core_rows.is_some()
+            || !matcher.continuation_reads_only_current_row()
+        {
+            return false;
         }
+        let Some(scan) = self
+            .scratch
+            .as_deref_mut()
+            .filter(|scan| scan.partition.logical.is_some())
+        else {
+            return false;
+        };
+        if !scan.can_resume_forward_only(origin) {
+            return false;
+        }
+        scan.head_mode =
+            super::row_loop::state::HeadProviderMode::ForwardOnly { replay_from };
+        true
     }
 
     pub(in crate::execution) fn take_head_replay_start(&mut self) -> Option<usize> {
         let scan = self.scratch.as_deref_mut()?;
-        match scan.head_mode {
-            super::row_loop::state::HeadProviderMode::ReplayFrom(start) => {
-                scan.head_mode = super::row_loop::state::HeadProviderMode::Full;
-                Some(start)
-            }
-            _ => None,
+        match std::mem::take(&mut scan.head_mode) {
+            super::row_loop::state::HeadProviderMode::ReplayFrom(start) => Some(start),
+            super::row_loop::state::HeadProviderMode::Full
+            | super::row_loop::state::HeadProviderMode::ForwardOnly { .. } => None,
         }
     }
 

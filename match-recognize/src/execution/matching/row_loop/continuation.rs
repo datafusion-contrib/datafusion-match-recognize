@@ -116,6 +116,20 @@ impl ActiveVariant {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HeadProviderMode {
+    /// The bound physical head covers the full retained input floor.
+    #[default]
+    Full,
+    /// The bound physical head covers only `next_unread..end` for a live
+    /// continuation; `replay_from` is the full replay start validated at head
+    /// install before retry, fallback, or emission switches to [`Self::ReplayFrom`].
+    ForwardOnly { replay_from: usize },
+    /// The forward-only head stopped early and requires replaying from this
+    /// absolute input row before resuming.
+    ReplayFrom(usize),
+}
+
 /// Reusable row-loop storage owned by a physical scan across candidate lifetimes.
 pub(crate) struct ScanResources {
     pub(crate) traversal: EpsilonClosureScratch,
@@ -131,6 +145,7 @@ pub(crate) struct ScanResources {
     pub(crate) selected_output:
         Option<crate::execution::matching::collection::SelectedOutputTransaction>,
     pub(crate) lane_state_memory: Arc<MemoryReservation>,
+    pub(crate) head_mode: HeadProviderMode,
 }
 
 impl ScanResources {
@@ -156,6 +171,7 @@ impl ScanResources {
             direct_suffix: None,
             selected_output: None,
             lane_state_memory: state_memory,
+            head_mode: HeadProviderMode::Full,
         })
     }
 
@@ -374,6 +390,12 @@ impl ScanContinuation {
         self.bound_provider
     }
 
+    #[inline]
+    pub(crate) fn covers_retry(&self, retry: AbsoluteRow) -> bool {
+        lookbehind_floor(retry, self.required_lookbehind, self.partition_start_abs)
+            >= self.bound_provider.start()
+    }
+
     pub(crate) fn checkpoint(&mut self, frontiers: ScanFrontiers) -> Result<()> {
         if frontiers.candidate_start_abs() != self.frontiers.candidate_start_abs() {
             return internal_err!(
@@ -399,10 +421,6 @@ impl ScanContinuation {
     /// partition start and cover the saved input floor through the next unread
     /// position. No field changes until all identity, range, phase, and
     /// coordinate checks have passed.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "validates independently owned continuation identity, bounds, and head mode"
-    )]
     pub(crate) fn bind_head(
         &mut self,
         resources: &mut ScanResources,
@@ -411,8 +429,9 @@ impl ScanContinuation {
         partition_start_abs: AbsoluteRow,
         provider: PhysicalExtent,
         has_virtual_end: bool,
-        forward_only: bool,
     ) -> Result<usize> {
+        let forward_only =
+            matches!(resources.head_mode, HeadProviderMode::ForwardOnly { .. });
         if expected_owner != self.owner_id {
             return internal_err!(
                 "MATCH_RECOGNIZE continuation owner changed from {:?} to {:?}",

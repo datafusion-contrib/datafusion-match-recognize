@@ -30,7 +30,6 @@ use crate::execution::common::work::WorkGovernor;
 use crate::execution::identity::ExecutionPartitionId;
 use crate::execution::matching::partition_scan::PreparedPartitions;
 use crate::execution::matching::partition_scan::{ComputeRuntime, PartitionScan};
-use crate::execution::matching::row_loop::state::HeadProviderMode;
 use crate::execution::matching::{ExecutableMatchProgram, PatternMatcher};
 use crate::execution::metrics::PatternMetrics;
 use crate::execution::physical::PartitionRetention;
@@ -342,17 +341,20 @@ impl AwareEngine {
             .scan
             .min_replay_input_row(prev)?
             .map_or(selected.origin, |floor| floor.min(selected.origin));
-        let forward_only = start < selected.origin
-            && selected.origin < selected.end
-            && selected.raw.is_single_continuing_tail()
-            && self
-                .scan
-                .can_resume_forward_only(&self.matcher, selected.origin);
-        if start < selected.origin && !forward_only {
+        if start == selected.origin
+            || (selected.origin < selected.end
+                && selected.raw.is_single_continuing_tail()
+                && self
+                    .scan
+                    .try_forward_head(&self.matcher, selected.origin, start))
+        {
+            let origin = selected.origin;
+            self.finish_install_head(selected, origin).await
+        } else {
             // Locals drop in reverse binding order, including at suspended awaits.
             // Keep the lease alive until all raw/replayed data owners have dropped.
             let SelectedHead {
-                mut memory,
+                memory,
                 raw,
                 origin,
                 end,
@@ -360,24 +362,23 @@ impl AwareEngine {
             let head_end = raw.end();
             #[cfg(test)]
             self.observe_head(Phase::RawRetirement, start, origin, end, head_end);
-            let mut retiring = raw.into_retirement(memory);
-            self.input
-                .chunks(|_, work| Ok(retiring.advance_chunk(work)?.then_some(())))
-                .await?;
-            memory = retiring.into_memory();
-            memory.try_resize(0)?;
-            self.input.slice.yield_if_expired().await;
+            let memory = self.drain_retirement(raw.into_retirement(memory)).await?;
             self.install_replayed_head(start, origin, end, head_end, memory)
                 .await
-        } else {
-            let mode = if forward_only {
-                HeadProviderMode::ForwardOnly { replay_from: start }
-            } else {
-                HeadProviderMode::Full
-            };
-            let start = selected.origin;
-            self.finish_install_head(selected, start, mode).await
         }
+    }
+
+    async fn drain_retirement(
+        &mut self,
+        mut retiring: RetiringHead,
+    ) -> Result<MemoryReservation> {
+        self.input
+            .chunks(|_, work| Ok(retiring.advance_chunk(work)?.then_some(())))
+            .await?;
+        let memory = retiring.into_memory();
+        memory.try_resize(0)?;
+        self.input.slice.yield_if_expired().await;
+        Ok(memory)
     }
 
     async fn install_replayed_head(
@@ -437,7 +438,6 @@ impl AwareEngine {
                 memory,
             },
             start,
-            HeadProviderMode::Full,
         )
         .await
     }
@@ -446,7 +446,6 @@ impl AwareEngine {
         &mut self,
         selected: SelectedHead,
         start: usize,
-        mode: HeadProviderMode,
     ) -> Result<()> {
         // Keep the lease alive until all collection and partition handles drop.
         let SelectedHead {
@@ -509,7 +508,6 @@ impl AwareEngine {
                 &memory,
             )
             .await?;
-        self.scan.set_head_mode(mode);
         self.active = Some(ActiveHead {
             collection,
             partitions,
@@ -581,20 +579,15 @@ impl AwareEngine {
         self.input.slice.yield_if_expired().await;
         #[cfg(test)]
         self.observe_head(Phase::Retirement, start, origin, end, head_end);
-        let mut retired = RetiringHead::new(collection, memory);
-        self.input
-            .chunks(|_, work| Ok(retired.advance_chunk(work)?.then_some(())))
+        let memory = self
+            .drain_retirement(RetiringHead::new(collection, memory))
             .await?;
         if let Some(replay_start) = replay_start {
-            let memory = retired.into_memory();
-            memory.try_resize(0)?;
-            self.input.slice.yield_if_expired().await;
-            self.install_replayed_head(replay_start, origin, end, head_end, memory)
-                .await?;
-            return Ok(());
+            return self
+                .install_replayed_head(replay_start, origin, end, head_end, memory)
+                .await;
         }
-        drop(retired);
-        self.input.slice.yield_if_expired().await;
+        drop(memory);
         if self.scan.replay_free_pruning {
             let scan_floor = self
                 .scan

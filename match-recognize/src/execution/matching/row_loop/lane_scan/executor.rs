@@ -207,19 +207,15 @@ fn run_or_restart<'a, 'ctx>(
         .lane_scan_state()
         .and_then(LaneScanState::candidate_start)
         .ok_or_else(|| invalid("capacity restart escaped retained input"))?;
-    let start = crate::execution::common::coordinates::absolute_row_to_usize(
-        candidate_start,
-        "capacity restart start",
-    )?;
-    if session.ctx.request_head_replay(
-        Some(start),
-        coordinates.provider_origin,
-        matcher.program.config().max_prev_offset,
-    ) {
+    if session.ctx.request_head_replay(Some(candidate_start)) {
         // Keep an exhausted nullable Lane live across the rebind so the full
         // head hands straight to General without rescanning Lane. Capacity
         // misses still discard and disable Lane for the partition.
         if capacity_miss {
+            let start = crate::execution::common::coordinates::absolute_row_to_usize(
+                candidate_start,
+                "capacity restart start",
+            )?;
             session.ctx.discard_candidate_scan();
             session.ctx.lane_scan = None;
             session.ctx.partition.lane_disabled = true;

@@ -28,6 +28,7 @@ use crate::execution::matching::PatternMatcher;
 use crate::execution::matching::pattern_optimization::PrunedPatternPreparation;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
 use crate::execution::matching::row_loop::continuation::ActiveVariant;
+pub(crate) use crate::execution::matching::row_loop::continuation::HeadProviderMode;
 use crate::execution::matching::row_loop::continuation::ScanContinuation;
 use crate::execution::matching::row_loop::continuation::ScanFrontiers;
 use crate::execution::matching::row_loop::continuation::ScanResources;
@@ -50,20 +51,6 @@ pub(crate) struct CollectionIdentity {
     program_id: MatchProgramId,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum HeadProviderMode {
-    /// The bound physical head covers the full retained input floor.
-    #[default]
-    Full,
-    /// The bound physical head covers only `next_unread..end` for a live
-    /// continuation; `replay_from` is the full replay start validated at head
-    /// install before retry, fallback, or emission switches to [`Self::ReplayFrom`].
-    ForwardOnly { replay_from: usize },
-    /// The forward-only head stopped early and requires replaying from this
-    /// absolute input row before resuming.
-    ReplayFrom(usize),
-}
-
 pub(crate) struct ScanContext {
     pub(crate) partition: PartitionContext,
     /// Progress across candidate start rows in `process_rows_collection`.
@@ -78,7 +65,6 @@ pub(crate) struct ScanContext {
     continuation: Option<ScanContinuation>,
     _stable_resource_memory: MemoryReservation,
     pub(crate) collection: CollectionLifecycle,
-    pub(crate) head_mode: HeadProviderMode,
     #[cfg(test)]
     pub(crate) candidate_discard_count: usize,
 }
@@ -279,22 +265,18 @@ impl ScanContext {
     }
 
     /// Request replay from the validated `replay_from` floor when a forward-only
-    /// head needs rows before `provider_origin`, or promote to `Full` when
-    /// `retry` and its `prev` lookbehind already lie inside the current provider.
-    pub(crate) fn request_head_replay(
-        &mut self,
-        retry: Option<usize>,
-        provider_origin: usize,
-        prev: usize,
-    ) -> bool {
+    /// head needs rows before its bound provider, or promote to `Full` when
+    /// `retry` and its required lookbehind already lie inside the current provider.
+    pub(crate) fn request_head_replay(&mut self, retry: Option<AbsoluteRow>) -> bool {
         let HeadProviderMode::ForwardOnly { replay_from } = self.head_mode else {
             return false;
         };
-        if retry.is_some_and(|row| {
-            row.saturating_sub(prev)
-                .max(self.partition.absolute_partition_start)
-                >= provider_origin
-        }) {
+        if let Some(row) = retry
+            && self
+                .continuation
+                .as_ref()
+                .is_some_and(|continuation| continuation.covers_retry(row))
+        {
             self.head_mode = HeadProviderMode::Full;
             return false;
         }
@@ -318,7 +300,6 @@ impl ScanContext {
         let provider_end = absolute_row_from_usize(provider_end, "provider end")?;
         let provider = Self::provider_extent(provider_origin, provider_end)?;
         let partition_key = &self.partition.logical()?.key;
-        let forward_only = matches!(self.head_mode, HeadProviderMode::ForwardOnly { .. });
         self.continuation
             .as_mut()
             .ok_or_else(|| {
@@ -333,7 +314,6 @@ impl ScanContext {
                 partition_start,
                 provider,
                 has_virtual_end,
-                forward_only,
             )
     }
 
@@ -494,7 +474,6 @@ impl ScanContext {
             continuation: None,
             _stable_resource_memory: stable_resource_memory,
             collection: CollectionLifecycle::new(),
-            head_mode: HeadProviderMode::Full,
             #[cfg(test)]
             candidate_discard_count: 0,
         })

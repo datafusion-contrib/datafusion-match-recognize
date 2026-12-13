@@ -554,20 +554,21 @@ mod replay_free_coop_tests {
         counter: impl Fn(&PatternMetrics) -> usize,
     ) -> Result<(Vec<RecordBatch>, usize, usize, (usize, usize, usize), usize)> {
         let (mut yields, mut prev, mut out) = (0, 0, Vec::new());
-        loop {
-            let poll =
-                futures::future::poll_fn(|cx| Poll::Ready(stream.poll_next_unpin(cx)))
-                    .await;
-            let now = counter(&probe);
-            match poll {
-                Poll::Pending if now > prev => {
+        while let Some(batch) = futures::future::poll_fn(|cx| {
+            let poll = stream.poll_next_unpin(cx);
+            if poll.is_pending() {
+                let now = counter(&probe);
+                if now > prev {
                     yields += 1;
                     prev = now;
                 }
-                Poll::Pending => {}
-                Poll::Ready(Some(b)) => out.push(b?),
-                Poll::Ready(None) => break,
             }
+            poll
+        })
+        .await
+        .transpose()?
+        {
+            out.push(batch);
         }
         drop(stream);
         let rep = (
@@ -1117,76 +1118,197 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
         Ok(())
     }
 
+    async fn run_probe(
+        sql: &str,
+        batches: Vec<RecordBatch>,
+        batch_size: usize,
+        sort_cols: &[&str],
+        yield_budget: Option<usize>,
+    ) -> Result<(RecordBatch, PatternMetrics, usize)> {
+        use datafusion::arrow::compute::concat_batches;
+        let expected_batches = batches.len();
+        let ctx =
+            sql_ctx_sorted(false, batches[0].schema(), batches, batch_size, sort_cols)?;
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let exec = find_exec(&plan);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()?;
+        let tctx = Arc::new(
+            TaskContext::default().with_runtime(rt).with_session_config(
+                SessionConfig::new()
+                    .with_target_partitions(1)
+                    .with_batch_size(batch_size),
+            ),
+        );
+        let child = exec.children()[0].execute(0, Arc::clone(&tctx))?;
+        let slice = yield_budget
+            .map(|b| SliceControl::for_test_budget(NonZeroUsize::new(b).unwrap()))
+            .unwrap_or_default();
+        let stream = match_aware_stream(
+            ExecutePatternInput {
+                input: MatchInput::Ordered(child),
+                program: Arc::clone(exec.program()),
+                partition_by_sort_keys: exec.partition_by_sort_keys()?,
+                retention: exec.policy().retention(),
+                replay_free_pruning: exec.policy().replay_free_pruning(),
+                candidate_start_core_rows: None,
+                output_batch_size: None,
+                flush_threshold: batch_size,
+                fetch: None,
+                config: MatchRecognizeConfig::default(),
+                metrics_set: ExecutionPlanMetricsSet::new(),
+                task_context: tctx,
+                partition: 0,
+            },
+            slice,
+        )?;
+        let probe = stream.metrics_for_test().clone();
+        let (out, yields, _, _, post) =
+            drain_counting(stream, pool, probe.clone(), |m| m.accepted_edges.value())
+                .await?;
+        assert_eq!(post, 0, "memory leaked for {sql}");
+        assert_eq!(probe.input_batches.value(), expected_batches, "for {sql}");
+        Ok((concat_batches(&exec.schema(), &out)?, probe, yields))
+    }
+
+    fn make_r1_batch(
+        rows: usize,
+        mut row_fn: impl FnMut(usize) -> (i64, i64, i32, i32),
+    ) -> Result<RecordBatch> {
+        let data: Vec<_> = (0..rows).map(&mut row_fn).collect();
+        Ok(RecordBatch::try_from_iter([
+            ("p", i64a(data.iter().map(|r| r.0))),
+            ("ts", i64a(data.iter().map(|r| r.1))),
+            (
+                "y",
+                Arc::new(Int32Array::from_iter_values(data.iter().map(|r| r.2)))
+                    as ArrayRef,
+            ),
+            (
+                "flag",
+                Arc::new(Int32Array::from_iter_values(data.iter().map(|r| r.3)))
+                    as ArrayRef,
+            ),
+        ])?)
+    }
+
+    fn i64_pairs(b: &RecordBatch) -> Vec<(i64, i64)> {
+        let lo = b.column(0).as_primitive::<Int64Type>();
+        let hi = b.column(1).as_primitive::<Int64Type>();
+        (0..b.num_rows())
+            .map(|r| (lo.value(r), hi.value(r)))
+            .collect()
+    }
+
+    fn mr_lo_hi(tail: &str) -> String {
+        format!(
+            "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi ONE ROW PER MATCH {tail})"
+        )
+    }
+
+    #[tokio::test]
+    async fn extrema_presence_general_linear_edges() -> Result<()> {
+        // G4: ^(A|B)+ C with overlapping A/B and MAX(A.y) keeps General accepted_edges
+        // linear (O(N) vs O(N^2) under count-tracked extrema) and matches exact threshold.
+        let mut edges = Vec::new();
+        for (rows, cmp, expected_rows) in
+            [(64usize, "< 0", 0usize), (128, "< 0", 0), (16, "= 100", 1)]
+        {
+            let sql = format!(
+                "SELECT n FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (^ (A | B)+ C) DEFINE A AS flag = 0, B AS y = 100, C AS MAX(A.y) {cmp})"
+            );
+            let batch = make_r1_batch(rows, |i| (0, i as i64, 100, 0))?;
+            let (out, m, _) = run_probe(&sql, vec![batch], rows, &["ts"], None).await?;
+            assert_eq!(m.route_scan_generic.value(), 1, "rows={rows} cmp={cmp}");
+            assert_eq!(out.num_rows(), expected_rows, "rows={rows} cmp={cmp}");
+            if expected_rows == 1 {
+                assert_eq!(first_i64_row(&out), [rows as i64]);
+            } else {
+                edges.push(m.accepted_edges.value());
+            }
+        }
+        let [e64, e128] = edges[..] else {
+            unreachable!()
+        };
+        assert!(
+            e64 >= 64 && e128 <= e64 * 2 + e64 / 4,
+            "expected linear General accepted_edges: e64={e64}, e128={e128}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn distinct_readonly_exit_copies_and_diverging_siblings_sql() -> Result<()> {
+        use crate::execution::matching::row_loop::types::{
+            reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
+        };
+
+        let b32 =
+            make_r1_batch(32, |i| (0, i as i64, 1, if i % 8 == 0 { 1 } else { 0 }))?;
+        let b4 = make_r1_batch(4, |i| (0, i as i64, (i as i32 + 1) * 10, i as i32))?;
+        let diverge = "PATTERN (^ (A | C)+ B) DEFINE A AS ts < 3, C AS ts > 0 AND ts < 3, B AS ts = 3 AND COUNT(DISTINCT A.y) = 1";
+        let mut tr = Vec::new();
+        for (label, batch, tail, budget) in [
+            (
+                "^A+ B >=31",
+                &b32,
+                "PATTERN (^ A+ B) DEFINE A AS ts >= 0, B AS COUNT(DISTINCT A.ts) >= 31",
+                None,
+            ),
+            (
+                "^A+ B >=32",
+                &b32,
+                "PATTERN (^ A+ B) DEFINE A AS ts >= 0, B AS COUNT(DISTINCT A.ts) >= 32",
+                None,
+            ),
+            (
+                "^(A|C)+ B disjoint",
+                &b32,
+                "PATTERN (^ (A | C)+ B) DEFINE A AS flag = 0, C AS flag = 1, B AS COUNT(DISTINCT A.y) >= 1000",
+                None,
+            ),
+            ("^(A|C)+ B diverge", &b4, diverge, None),
+            ("^(A|C)+ B diverge [budget=1]", &b4, diverge, Some(1)),
+        ] {
+            reset_shared_copy_counts_for_test();
+            let (out, m, pending) = run_probe(
+                &mr_lo_hi(tail),
+                vec![batch.clone()],
+                batch.num_rows(),
+                &["ts"],
+                budget,
+            )
+            .await?;
+            let (clones, pos_copies) = shared_copy_counts_for_test();
+            assert_eq!(m.route_scan_generic.value(), 1, "{label}");
+            if budget.is_some() {
+                assert!(pending > 0, "{label}: expected forced suspension");
+            }
+            let mode = if clones == 0 && pos_copies == 0 {
+                "no copies"
+            } else {
+                assert!(clones > 0 && pos_copies > 0, "{label}");
+                "forked"
+            };
+            tr.push(format!("{label} -> {mode} winners={:?}", i64_pairs(&out)));
+        }
+        assert_eq!(
+            tr.join("\n"),
+            "\
+^A+ B >=31 -> no copies winners=[(0, 31)]
+^A+ B >=32 -> no copies winners=[]
+^(A|C)+ B disjoint -> no copies winners=[]
+^(A|C)+ B diverge -> forked winners=[(0, 3)]
+^(A|C)+ B diverge [budget=1] -> forked winners=[(0, 3)]"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn forward_only_continuations_bound_descriptors_binds_and_preserve_edge_cases()
     -> Result<()> {
-        use datafusion::arrow::compute::concat_batches;
-
-        async fn run_probe(
-            sql: &str,
-            batches: Vec<RecordBatch>,
-            batch_size: usize,
-            sort_cols: &[&str],
-            yield_budget: Option<usize>,
-        ) -> Result<(RecordBatch, PatternMetrics)> {
-            let expected_batches = batches.len();
-            let ctx = sql_ctx_sorted(
-                false,
-                batches[0].schema(),
-                batches,
-                batch_size,
-                sort_cols,
-            )?;
-            let plan = ctx.sql(sql).await?.create_physical_plan().await?;
-            let exec = find_exec(&plan);
-            let out_schema = exec.schema();
-            let prog = Arc::clone(exec.program());
-            let child_plan = Arc::clone(exec.children()[0]);
-            let sort_keys = exec.partition_by_sort_keys()?;
-            let retention = exec.policy().retention();
-            let replay_free = exec.policy().replay_free_pruning();
-
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-            let rt = RuntimeEnvBuilder::new()
-                .with_memory_pool(Arc::clone(&pool))
-                .build_arc()?;
-            let tctx = Arc::new(
-                TaskContext::default().with_runtime(rt).with_session_config(
-                    SessionConfig::new()
-                        .with_target_partitions(1)
-                        .with_batch_size(batch_size),
-                ),
-            );
-            let child = child_plan.execute(0, Arc::clone(&tctx))?;
-            let slice = match yield_budget {
-                Some(b) => SliceControl::for_test_budget(NonZeroUsize::new(b).unwrap()),
-                None => SliceControl::default(),
-            };
-            let stream = match_aware_stream(
-                ExecutePatternInput {
-                    input: MatchInput::Ordered(child),
-                    program: prog,
-                    partition_by_sort_keys: sort_keys,
-                    retention,
-                    replay_free_pruning: replay_free,
-                    candidate_start_core_rows: None,
-                    output_batch_size: None,
-                    flush_threshold: batch_size,
-                    fetch: None,
-                    config: MatchRecognizeConfig::default(),
-                    metrics_set: ExecutionPlanMetricsSet::new(),
-                    task_context: tctx,
-                    partition: 0,
-                },
-                slice,
-            )?;
-            let probe = stream.metrics_for_test().clone();
-            let out: Vec<RecordBatch> = stream.try_collect().await?;
-            assert_eq!(pool.reserved(), 0, "memory leaked for {sql}");
-            assert_eq!(probe.input_batches.value(), expected_batches, "for {sql}");
-            Ok((concat_batches(&out_schema, &out)?, probe))
-        }
-
         async fn assert_parity(
             sql: &str,
             full: &RecordBatch,
@@ -1194,10 +1316,10 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
             yield_budget: Option<usize>,
             max_replays: usize,
         ) -> Result<(RecordBatch, PatternMetrics, PatternMetrics)> {
-            let (got, m) =
+            let (got, m, _) =
                 run_probe(sql, split_batches(full, 4), 4, sort_cols, yield_budget)
                     .await?;
-            let (exp, ref_m) = run_probe(
+            let (exp, ref_m, _) = run_probe(
                 sql,
                 vec![full.clone()],
                 full.num_rows().max(1),
@@ -1214,183 +1336,180 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
             Ok((got, m, ref_m))
         }
 
-        fn make_r1_batch(
-            rows: usize,
-            mut row_fn: impl FnMut(usize) -> (i64, i64, i32, i32),
-        ) -> Result<RecordBatch> {
-            let (mut p, mut ts, mut y, mut flag) = (
-                Vec::with_capacity(rows),
-                Vec::with_capacity(rows),
-                Vec::with_capacity(rows),
-                Vec::with_capacity(rows),
-            );
-            for i in 0..rows {
-                let (pi, ti, yi, fi) = row_fn(i);
-                p.push(pi);
-                ts.push(ti);
-                y.push(yi);
-                flag.push(fi);
-            }
-            Ok(RecordBatch::try_from_iter([
-                ("p", i64a(p)),
-                ("ts", i64a(ts)),
-                ("y", Arc::new(Int32Array::from(y)) as ArrayRef),
-                ("flag", Arc::new(Int32Array::from(flag)) as ArrayRef),
-            ])?)
-        }
-
-        // 1. Scaling of actual replay key descriptors & bound batches: O(H) vs O(H^2).
-        let r1_one_sql = "SELECT n FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS ts >= 0, B AS y > AVG(A.y))";
-        let r1_all_sql = "SELECT ts, n FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS ts >= 0, B AS y > AVG(A.y))";
-        let first_ctrl_sql = "SELECT n FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS ts >= 0, B AS y > FIRST(A.y))";
+        // 1. O(H) replay descriptors & binds vs O(H^2) FIRST(A.y) control.
+        let r1_sql = |cols: &str, mode: &str, agg: &str| {
+            format!(
+                "SELECT {cols} FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n {mode} AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS ts >= 0, B AS y > {agg}(A.y))"
+            )
+        };
+        let (r1_one, r1_all, first_ctrl) = (
+            r1_sql("n", "ONE ROW PER MATCH", "AVG"),
+            r1_sql("ts, n", "ALL ROWS PER MATCH", "AVG"),
+            r1_sql("n", "ONE ROW PER MATCH", "FIRST"),
+        );
         for n in [128usize, 256] {
             let h = n / 4;
             let full = make_r1_batch(n, |i| {
                 (0, i as i64, if i + 1 == n { 200 } else { 100 }, 0)
             })?;
-            // ONE ROW PER MATCH (replay_free_pruning): 0 replays, 0 key descriptors, H binds.
-            let (_, m, _) = assert_parity(r1_one_sql, &full, &["ts"], None, 0).await?;
-            assert_eq!(m.replay_prepared_rows.value(), 0, "one n={n}");
-            assert_eq!(m.replay_key_descriptors.value(), 0, "one n={n}");
-            assert_eq!(m.bound_input_batches.value(), h, "one n={n}");
-
-            // ALL ROWS PER MATCH (retained history for output): 1 EOF replay, H descriptors, 2H binds.
-            let (_, m, _) = assert_parity(r1_all_sql, &full, &["ts"], None, 1).await?;
-            assert_eq!(m.replay_batches.value(), 1, "all n={n}");
-            assert_eq!(m.replay_prepared_rows.value(), n, "all n={n}");
-            assert_eq!(m.replay_key_descriptors.value(), h, "all n={n}");
-            assert_eq!(m.bound_input_batches.value(), 2 * h, "all n={n}");
-
+            let (_, m, _) = assert_parity(&r1_one, &full, &["ts"], None, 0).await?;
+            assert_eq!(
+                (
+                    m.replay_prepared_rows.value(),
+                    m.replay_key_descriptors.value(),
+                    m.bound_input_batches.value(),
+                ),
+                (0, 0, h)
+            );
+            let (_, m, _) = assert_parity(&r1_all, &full, &["ts"], None, 1).await?;
+            assert_eq!(
+                (
+                    m.replay_batches.value(),
+                    m.replay_prepared_rows.value(),
+                    m.replay_key_descriptors.value(),
+                    m.bound_input_batches.value(),
+                ),
+                (1, n, h, 2 * h)
+            );
             if n == 128 {
-                // CandidateStart (FIRST(A.y)) legitimately replays on every open head:
-                // verify our descriptor and bind counters capture the full O(H^2) work.
                 let (_, ctrl, _) =
-                    assert_parity(first_ctrl_sql, &full, &["ts"], None, h).await?;
-                let quadratic = h * (h + 1) / 2 - 1;
-                assert!(ctrl.replay_batches.value() >= h - 1);
-                assert!(ctrl.replay_key_descriptors.value() >= quadratic);
-                assert!(ctrl.bound_input_batches.value() >= quadratic);
-            }
-        }
-
-        // 2. Winner closing mid-open-head followed by another start in the retained prefix
-        // (both SKIP TO NEXT ROW and SKIP TO LAST A), plus early winner ending before origin.
-        {
-            let full = make_r1_batch(64, |i| {
-                (0, i as i64, if i == 33 || i == 63 { 200 } else { 100 }, 0)
-            })?;
-            let sql_next = "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN (A+ B) DEFINE A AS y = 100, B AS y > AVG(A.y))";
-            assert_parity(sql_next, &full, &["ts"], Some(1), 3).await?;
-        }
-        {
-            let full = make_r1_batch(64, |i| match i {
-                29 | 61 => (0, i as i64, 300, 0),
-                30..=32 | 62 => (0, i as i64, 150, 1),
-                33 | 63 => (0, i as i64, 200, 2),
-                _ => (0, i as i64, 100, 0),
-            })?;
-            let sql_last_a = "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi ONE ROW PER MATCH AFTER MATCH SKIP TO LAST A PATTERN (A+ B+ C) DEFINE A AS flag = 0, B AS flag = 1, C AS flag = 2 AND y > AVG(A.y))";
-            assert_parity(sql_last_a, &full, &["ts"], Some(1), 4).await?;
-        }
-        {
-            // Early winner ends at row 7 (< origin=32); candidate commits at row 35.
-            // PAST LAST ROW seeds short open tails via replay-free pruning (<=2 replays);
-            // unpruned TO NEXT ROW / TO LAST A also park 1-row open tails (min_match_rows=2).
-            let full = make_r1_batch(48, |i| match i {
-                0..=7 => (0, i as i64, 100, 0),
-                8..=34 => (0, i as i64, 100, 1),
-                35 => (0, i as i64, 100, 2),
-                36..=40 => (0, i as i64, 100, 0),
-                _ => (0, i as i64, 100, 2),
-            })?;
-            for (skip, max_replays) in
-                [("PAST LAST ROW", 2), ("TO NEXT ROW", 5), ("TO LAST A", 5)]
-            {
-                let sql = format!(
-                    "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi ONE ROW PER MATCH AFTER MATCH SKIP {skip} PATTERN (A A+ (B+ C)?) DEFINE A AS flag = 0, B AS flag = 1, C AS flag = 3)"
+                    assert_parity(&first_ctrl, &full, &["ts"], None, h).await?;
+                let q = h * (h + 1) / 2 - 1;
+                assert!(
+                    ctrl.replay_batches.value() >= h - 1
+                        && ctrl.replay_key_descriptors.value() >= q
+                        && ctrl.bound_input_batches.value() >= q
                 );
-                assert_parity(&sql, &full, &["ts"], Some(1), max_replays).await?;
             }
         }
 
-        // 3. Failed continuations: retained-prefix retry, F1 shared search on long
-        // cross-head failure, and zero-replay promotion when retry lies inside provider.
-        {
-            let full = make_r1_batch(64, |i| match i {
-                0 => (0, 0, 10_000, 0),
-                33 => (0, 33, 150, 1),
-                _ => (0, i as i64, 100, 0),
-            })?;
-            let sql_fail = "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS y > AVG(A.y))";
-            let (got, _, _) = assert_parity(sql_fail, &full, &["ts"], Some(1), 2).await?;
-            assert_eq!(got.num_rows(), 1);
-            assert_eq!(first_i64_row(&got), [1, 33]);
-        }
-        {
-            // Long failed cross-head retry: candidate 0 fails at row 123 on open head
-            // 120..124 (before final head/EOF), triggering 1 full replay (0..124, 120
-            // rows) where finish_candidate_and_advance invokes F1 StaticStartSearch so
-            // all 122 retries are skipped (candidate_starts == 1). The 2nd replay is
-            // only the 2-row EOF short tail (min_match_rows=3) at 126..128.
-            let full =
-                make_r1_batch(128, |i| (0, i as i64, 100, if i >= 123 { 2 } else { 0 }))?;
-            let sql_f1 = "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C) DEFINE A AS flag = 0, B AS flag = 0, C AS flag = 1)";
-            let (got, m, _) = assert_parity(sql_f1, &full, &["ts"], Some(1), 2).await?;
-            assert_eq!(got.num_rows(), 0);
-            assert_eq!(m.replay_batches.value(), 2);
-            assert_eq!(m.replay_prepared_rows.value(), 122);
-            assert_eq!(m.candidate_starts.value(), 1);
-            assert_eq!(m.route_scan_specialized.value(), 1);
-        }
-        {
-            // Forward-only ALL ROWS failure at row 33 on open head 32..36: greedy
-            // replay_floor advances to 34 >= origin (32), so candidate 0 promotes to
-            // Full without replaying 0..32. Only the 1-row EOF short tail replays.
-            let full =
-                make_r1_batch(36, |i| (0, i as i64, 100, if i < 33 { 0 } else { 2 }))?;
-            let sql_no_replay = "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS flag = 1)";
-            let (got, m, _) =
-                assert_parity(sql_no_replay, &full, &["ts"], None, 1).await?;
-            assert_eq!(got.num_rows(), 0);
-            assert_eq!(m.replay_batches.value(), 1);
-            assert_eq!(m.replay_prepared_rows.value(), 1);
-        }
-
-        // 4. Partition key changes (mid-batch and cross-batch) + PREV/NEXT offsets.
-        {
-            let full = make_r1_batch(66, |i| {
-                let part = (i / 22) as i64;
-                let local = i % 22;
-                (part, local as i64, if local == 21 { 200 } else { 100 }, 0)
-            })?;
-            let sql_part_off = "SELECT p, lo, hi, py, ny FROM t MATCH_RECOGNIZE (PARTITION BY p ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi, PREV(y, 2, -1) AS py, NEXT(y, 1, -1) AS ny ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS PREV(y, 1, 100) <= y AND y < 200, B AS y > AVG(A.y) AND NEXT(y, 1, 0) >= 0)";
-            assert_parity(sql_part_off, &full, &["p", "ts"], Some(1), 3).await?;
+        // 2. Mid-head winners, General+UNMATCHED, partition+offsets, early SKIP table,
+        // failed prefix retry, F1 cross-head, zero-replay promotion, Lane empty fallback.
+        let gen_b = make_r1_batch(64, |i| {
+            (
+                0,
+                i as i64,
+                if i == 33 { 200 } else { 100 },
+                i32::from(i == 33),
+            )
+        })?;
+        for (sql, batch, sort_cols, max_rep) in [
+            (
+                mr_lo_hi("AFTER MATCH SKIP TO NEXT ROW PATTERN (A+ B) DEFINE A AS y = 100, B AS y > AVG(A.y)"),
+                make_r1_batch(64, |i| (0, i as i64, if i == 33 || i == 63 { 200 } else { 100 }, 0))?,
+                &["ts"][..],
+                3,
+            ),
+            (
+                mr_lo_hi("AFTER MATCH SKIP TO LAST A PATTERN (A+ B+ C) DEFINE A AS flag = 0, B AS flag = 1, C AS flag = 2 AND y > AVG(A.y)"),
+                make_r1_batch(64, |i| match i {
+                    29 | 61 => (0, i as i64, 300, 0),
+                    30..=32 | 62 => (0, i as i64, 150, 1),
+                    33 | 63 => (0, i as i64, 200, 2),
+                    _ => (0, i as i64, 100, 0),
+                })?,
+                &["ts"][..],
+                4,
+            ),
+            (
+                "SELECT ts, c, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES CLASSIFIER() AS c, MATCH_NUMBER() AS mn ALL ROWS PER MATCH WITH UNMATCHED ROWS AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS y = 200 AND COUNT(DISTINCT A.ts) >= 1)".into(),
+                gen_b.clone(),
+                &["ts"][..],
+                2,
+            ),
+            (
+                "SELECT p, lo, hi, py, ny FROM t MATCH_RECOGNIZE (PARTITION BY p ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi, PREV(y, 2, -1) AS py, NEXT(y, 1, -1) AS ny ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS PREV(y, 1, 100) <= y AND y < 200, B AS y > AVG(A.y) AND NEXT(y, 1, 0) >= 0)".into(),
+                make_r1_batch(66, |i| ((i / 22) as i64, (i % 22) as i64, if i % 22 == 21 { 200 } else { 100 }, 0))?,
+                &["p", "ts"][..],
+                3,
+            ),
+        ] {
+            let (got, _, _) = assert_parity(&sql, &batch, sort_cols, Some(1), max_rep).await?;
+            if sort_cols.len() == 2 {
+                assert_eq!(got.num_rows(), 3);
+            }
         }
 
-        // 5. General matcher (COUNT(DISTINCT)) + ALL ROWS WITH UNMATCHED ROWS + empty fallback
-        // (asserting the exhausted nullable Lane does not rescan candidate 0 after rebind).
+        let early = make_r1_batch(48, |i| match i {
+            0..=7 | 36..=40 => (0, i as i64, 100, 0),
+            8..=34 => (0, i as i64, 100, 1),
+            _ => (0, i as i64, 100, 2),
+        })?;
+        let mut tr = Vec::new();
+        for (skip, max_rep) in
+            [("PAST LAST ROW", 2), ("TO NEXT ROW", 5), ("TO LAST A", 5)]
         {
-            let full = make_r1_batch(64, |i| {
-                let (y, flag) = if i == 33 { (200, 1) } else { (100, 0) };
-                (0, i as i64, y, flag)
-            })?;
-            let sql_gen = "SELECT ts, c, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES CLASSIFIER() AS c, MATCH_NUMBER() AS mn ALL ROWS PER MATCH WITH UNMATCHED ROWS AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS y = 200 AND COUNT(DISTINCT A.ts) >= 1)";
-            assert_parity(sql_gen, &full, &["ts"], Some(1), 2).await?;
+            let sql = mr_lo_hi(&format!(
+                "AFTER MATCH SKIP {skip} PATTERN (A A+ (B+ C)?) DEFINE A AS flag = 0, B AS flag = 1, C AS flag = 3"
+            ));
+            let (got, _, _) =
+                assert_parity(&sql, &early, &["ts"], Some(1), max_rep).await?;
+            tr.push(format!("SKIP {skip} => {:?}", i64_pairs(&got)));
+        }
 
-            let sql_empty_fb = "SELECT ts, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES MATCH_NUMBER() AS mn ALL ROWS PER MATCH SHOW EMPTY MATCHES AFTER MATCH SKIP PAST LAST ROW PATTERN ((A+ B)?) DEFINE A AS flag = 0, B AS y > AVG(A.y) AND y > 500)";
-            let (_, m, ref_m) =
-                assert_parity(sql_empty_fb, &full, &["ts"], Some(1), 3).await?;
-            assert_eq!(
+        let fail_retry = make_r1_batch(64, |i| match i {
+            0 => (0, 0, 10_000, 0),
+            33 => (0, 33, 150, 1),
+            _ => (0, i as i64, 100, 0),
+        })?;
+        let (got, _, _) = assert_parity(
+            &mr_lo_hi("AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS y > AVG(A.y)"),
+            &fail_retry,
+            &["ts"],
+            Some(1),
+            2,
+        )
+        .await?;
+        tr.push(format!("failed_retry => {:?}", i64_pairs(&got)));
+
+        // Cross-head failure at row 123 invokes F1 StaticStartSearch (starts=1) + 2-row EOF tail.
+        let f1_b =
+            make_r1_batch(128, |i| (0, i as i64, 100, if i >= 123 { 2 } else { 0 }))?;
+        let (got, m, _) = assert_parity("SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C) DEFINE A AS flag = 0, B AS flag = 0, C AS flag = 1)", &f1_b, &["ts"], Some(1), 2).await?;
+        assert_eq!(
+            (
+                got.num_rows(),
+                m.replay_batches.value(),
+                m.replay_prepared_rows.value(),
+                m.candidate_starts.value(),
                 m.route_scan_specialized.value(),
-                ref_m.route_scan_specialized.value()
-            );
-            assert_eq!(
-                m.route_scan_generic.value(),
-                ref_m.route_scan_generic.value()
-            );
-            assert_eq!(m.candidate_starts.value(), ref_m.candidate_starts.value());
-        }
+            ),
+            (0, 2, 122, 1, 1)
+        );
 
+        // Failure at row 33 promotes to Full without replaying 0..32 (only 1-row EOF tail).
+        let promo_b =
+            make_r1_batch(36, |i| (0, i as i64, 100, if i < 33 { 0 } else { 2 }))?;
+        let (got, m, _) = assert_parity("SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS flag = 1)", &promo_b, &["ts"], None, 1).await?;
+        assert_eq!(
+            (
+                got.num_rows(),
+                m.replay_batches.value(),
+                m.replay_prepared_rows.value()
+            ),
+            (0, 1, 1)
+        );
+
+        // Nullable Lane empty fallback keeps exhausted Lane until rebind (spec=64 matches ref).
+        let (_, m, ref_m) = assert_parity("SELECT ts, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES MATCH_NUMBER() AS mn ALL ROWS PER MATCH SHOW EMPTY MATCHES AFTER MATCH SKIP PAST LAST ROW PATTERN ((A+ B)?) DEFINE A AS flag = 0, B AS flag = 2)", &gen_b, &["ts"], Some(1), 4).await?;
+        let counts = |p: &PatternMetrics| {
+            (
+                p.route_scan_specialized.value(),
+                p.route_scan_generic.value(),
+                p.candidate_starts.value(),
+            )
+        };
+        assert_eq!(counts(&m), (64, 63, 63));
+        assert_eq!(counts(&m), counts(&ref_m));
+
+        assert_eq!(
+            tr.join("\n"),
+            "\
+SKIP PAST LAST ROW => [(0, 7), (36, 40)]
+SKIP TO NEXT ROW => [(0, 7), (1, 7), (2, 7), (3, 7), (4, 7), (5, 7), (6, 7), (36, 40), (37, 40), (38, 40), (39, 40)]
+SKIP TO LAST A => [(0, 7), (36, 40)]
+failed_retry => [(1, 33)]"
+        );
         Ok(())
     }
 }

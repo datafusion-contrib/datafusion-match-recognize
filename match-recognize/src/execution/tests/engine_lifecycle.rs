@@ -95,6 +95,7 @@ struct Observation {
 #[derive(Clone)]
 pub(in crate::execution) struct Observer {
     last: Arc<Mutex<Option<Observation>>>,
+    head_events: Arc<Mutex<Vec<String>>>,
     pool: Arc<dyn MemoryPool>,
     until_scan: Arc<Mutex<Option<MemoryReservation>>>,
 }
@@ -112,6 +113,27 @@ impl Observer {
         if phase == Phase::Scan {
             // A head-preparation ceiling ends before allocating matcher scratch.
             self.until_scan.lock().take();
+        }
+        if matches!(phase, Phase::Preparing | Phase::Replay) {
+            let (start, origin, end, kind) = extent;
+            let verb = if phase == Phase::Replay {
+                "replay"
+            } else {
+                "prepare"
+            };
+            let from = if origin != start {
+                format!(" from {origin}")
+            } else {
+                String::new()
+            };
+            let tail = match kind {
+                PhysicalHeadEnd::OpenTail => "",
+                PhysicalHeadEnd::PartitionBoundary => " (boundary)",
+                PhysicalHeadEnd::InputEnd => " (end)",
+            };
+            self.head_events
+                .lock()
+                .push(format!("{verb} {start}..{end}{from}{tail}"));
         }
         *self.last.lock() = Some(Observation {
             phase,
@@ -214,6 +236,7 @@ impl TestHarness {
             .with_abort_signal(Arc::clone(&abort));
         let observer = Observer {
             last: Default::default(),
+            head_events: Default::default(),
             pool: Arc::clone(&pool),
             until_scan: Default::default(),
         };
@@ -651,6 +674,7 @@ fn forward_only_open_heads_defer_replay_until_emission_and_release_on_cancel_or_
             [BooleanArray::from(vec![false])],
         )
     };
+    let mut transcript = Vec::new();
     for mode in ["complete", "cancel", "oom"] {
         let limit = if mode == "oom" {
             256 * 1024
@@ -664,24 +688,21 @@ fn forward_only_open_heads_defer_replay_until_emission_and_release_on_cancel_or_
             limit,
         );
         let mut first = None;
-        for i in 0..300 {
+        for _ in 0..300 {
             let b = make_batch(&schema, vec![1]);
-            if i == 0 {
-                first = Some(Arc::downgrade(b.column(0)));
-            }
+            first.get_or_insert_with(|| Arc::downgrade(b.column(0)));
             f.send(b);
             assert!(f.drain(false).unwrap().is_empty());
         }
-        // Heads 100..200 and 200..300 advanced forward-only without replaying 0..200,
-        // while history retained the full 0..300 prefix for emission/retry.
-        let obs = f.observer.last.lock().unwrap();
-        assert_eq!(obs.extent, (200, 200, 300, PhysicalHeadEnd::OpenTail));
-        assert_eq!(obs.history, (0, 300));
-        assert_eq!(f.metrics.replay_batches.value(), 0);
-        assert_eq!(f.metrics.replay_key_descriptors.value(), 0);
+        assert_eq!(f.observer.last.lock().unwrap().history, (0, 300));
+        assert_eq!(
+            (
+                f.metrics.replay_batches.value(),
+                f.metrics.replay_key_descriptors.value()
+            ),
+            (0, 0)
+        );
 
-        // Row 300 fails A, closing the candidate mid-open-head (300..400) and
-        // triggering on-demand replay from 0..400 for emission.
         for i in 0..100 {
             f.send(if i == 0 {
                 false_a()
@@ -689,10 +710,8 @@ fn forward_only_open_heads_defer_replay_until_emission_and_release_on_cancel_or_
                 make_batch(&schema, vec![1])
             });
         }
-        if mode == "oom" {
+        let outcome = if mode == "oom" {
             let reserve = MemoryConsumer::new("forward-replay-limit").register(&f.pool);
-            // Wait until the forward-only head 300..400 is scanning, then exhaust
-            // remaining headroom so the on-demand 0..400 replay deterministically OOMs.
             f.wait(|o| o.is_some_and(|o| o.phase == Phase::Scan && o.extent.1 == 300));
             reserve.try_grow(limit - f.pool.reserved()).unwrap();
             f.source.close_channel();
@@ -700,33 +719,52 @@ fn forward_only_open_heads_defer_replay_until_emission_and_release_on_cancel_or_
                 f.drain(true),
                 Err(DataFusionError::ResourcesExhausted(_))
             ));
-            assert_eq!(f.metrics.replay_batches.value(), 1);
-            assert!(first.unwrap().upgrade().is_none());
             assert_eq!(f.pool.reserved(), reserve.size());
             drop(reserve);
-            f.assert_fused();
-            continue;
-        }
-        f.wait(|o| {
-            o.is_some_and(|o| {
-                o.phase == Phase::Replay
-                    && o.extent == (0, 300, 400, PhysicalHeadEnd::OpenTail)
-            })
-        });
-        assert_eq!(f.metrics.replay_batches.value(), 1);
-        assert!(first.as_ref().unwrap().upgrade().is_some());
-        if mode == "cancel" {
-            f.abort.store(true, Ordering::Release);
-            let err = f.drain(true).unwrap_err();
-            assert!(err.to_string().contains("cancelled"), "{err}");
-            f.assert_fused();
+            "oom".into()
         } else {
-            f.source.close_channel();
-            let out = f.drain(true).unwrap();
-            assert_eq!(numbers(&out), [1, 2]);
-            drop(out);
-            f.assert_fused();
-        }
-        assert!(first.unwrap().upgrade().is_none());
+            f.wait(|o| {
+                o.is_some_and(|o| {
+                    o.phase == Phase::Replay
+                        && o.extent == (0, 300, 400, PhysicalHeadEnd::OpenTail)
+                })
+            });
+            assert!(first.as_ref().unwrap().upgrade().is_some());
+            if mode == "cancel" {
+                f.abort.store(true, Ordering::Release);
+                assert!(f.drain(true).unwrap_err().to_string().contains("cancelled"));
+                "cancelled".into()
+            } else {
+                f.source.close_channel();
+                let out = f.drain(true).unwrap();
+                let nums = numbers(&out);
+                drop(out);
+                format!("matches={nums:?}")
+            }
+        };
+        let events = f.observer.head_events.lock().clone();
+        assert_eq!(
+            &events[..4],
+            [
+                "prepare 0..100",
+                "prepare 100..200",
+                "prepare 200..300",
+                "prepare 300..400"
+            ]
+        );
+        let released = first.unwrap().upgrade().is_none();
+        f.assert_fused();
+        transcript.push(format!(
+            "{mode}: {} => {outcome} (replays={}, released={released})",
+            events[4..].join(" -> "),
+            f.metrics.replay_batches.value(),
+        ));
     }
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+complete: replay 0..400 from 300 -> prepare 0..400 from 300 -> replay 301..400 from 400 (end) -> prepare 301..400 from 400 (end) => matches=[1, 2] (replays=2, released=true)
+cancel: replay 0..400 from 300 => cancelled (replays=1, released=true)
+oom: replay 0..400 from 300 => oom (replays=1, released=true)"
+    );
 }

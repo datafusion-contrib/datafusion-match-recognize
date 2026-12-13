@@ -40,10 +40,6 @@ pub use shared_sets::{
     AccumulatorSet, LabeledPositionTrackingSet, PositionTrackingSet, PrimitiveValueSet,
     SharedAccumulatorSet,
 };
-#[cfg(test)]
-pub(crate) use shared_sets::{
-    reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
-};
 
 /// Fallible position-tracking comparison with completed-work accounting.
 #[inline]
@@ -87,4 +83,7 @@ fn try_compare_position_tracking<E: crate::core::PositionHistoryEntry>(
 pub(crate) use shared_sets::{AccountedCowSlice, SharedRegisterFrame};
 
 #[cfg(test)]
-pub(crate) use shared_sets::SharedNavigationFrame;
+pub(crate) use shared_sets::{
+    SharedNavigationFrame, consuming_fail_on_eval_udaf,
+    reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
+};

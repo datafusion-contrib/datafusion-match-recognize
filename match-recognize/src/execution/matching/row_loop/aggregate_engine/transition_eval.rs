@@ -257,7 +257,6 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             && tables.evaluator.hydrate_from_primitive_snapshot(
                 values.as_slice(),
                 &mut self.state.scratch.scratch_agg_results,
-                &mut self.state.scratch.scratch_agg_results_primitive,
                 report_completed_work,
             )?
         {

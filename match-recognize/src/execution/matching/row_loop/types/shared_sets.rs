@@ -682,6 +682,9 @@ impl PartialEq for PrimitiveValueSet {
 }
 
 #[cfg(test)]
+pub(crate) use tests::consuming_fail_on_eval_udaf;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn accounted_slice_exclusive_copy_and_last_owner_mutation_reuse_allocation() {
@@ -747,6 +750,7 @@ mod tests {
         Create(usize),
         Conversion(usize),
         Merge(usize),
+        Evaluate(usize),
     }
 
     #[derive(Debug)]
@@ -757,6 +761,7 @@ mod tests {
         state_calls: AtomicUsize,
         create_calls: AtomicUsize,
         merge_calls: AtomicUsize,
+        eval_calls: Arc<AtomicUsize>,
     }
 
     impl CloneProbe {
@@ -772,6 +777,7 @@ mod tests {
                 state_calls: AtomicUsize::new(0),
                 create_calls: AtomicUsize::new(0),
                 merge_calls: AtomicUsize::new(0),
+                eval_calls: Arc::new(AtomicUsize::new(0)),
             })
         }
     }
@@ -797,6 +803,11 @@ mod tests {
         }
 
         fn evaluate(&mut self) -> Result<ScalarValue> {
+            let call = self.probe.eval_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if matches!(self.probe.failure, CloneFailure::Evaluate(fail) if call == fail)
+            {
+                return datafusion::common::exec_err!("custom evaluate error");
+            }
             Ok(ScalarValue::Int64(Some(self.value)))
         }
 
@@ -859,6 +870,26 @@ mod tests {
             state_taken: false,
             payload: Vec::new(),
         })
+    }
+
+    pub(crate) fn consuming_fail_on_eval_udaf(
+        name: &str,
+        fail_on_eval: usize,
+    ) -> (
+        Arc<datafusion::logical_expr::AggregateUDF>,
+        Arc<AtomicUsize>,
+    ) {
+        let probe = CloneProbe::new(CloneFailure::Evaluate(fail_on_eval), 1, 0);
+        let calls = Arc::clone(&probe.eval_calls);
+        let udaf = Arc::new(create_udaf(
+            name,
+            vec![DataType::Int64],
+            Arc::new(DataType::Int64),
+            Volatility::Immutable,
+            Arc::new(move |_| Ok(consuming_accumulator(&probe, 0))),
+            Arc::new(vec![DataType::Int64]),
+        ));
+        (udaf, calls)
     }
 
     fn consuming_factory(probe: &Arc<CloneProbe>) -> Arc<AggregateFunctionExpr> {
@@ -1387,72 +1418,48 @@ mod tests {
             assert_eq!(fork[index].as_slice(), expected);
         }
 
-        // Shared slots compare equal in O(1) even after another slot detaches;
-        // detached slots still walk every entry.
-        let long = AggregationPositions::try_from_entries((0..64).map(offset)).unwrap();
+        // Shared slots compare equal in O(1) even after another slot detaches.
+        let cmp = |l: &PositionTrackingSet, r: &PositionTrackingSet| {
+            let mut work = 0;
+            let eq =
+                super::super::try_compare_position_tracking(Some(l), Some(r), &mut |u| {
+                    work += u;
+                    Ok(())
+                })
+                .unwrap();
+            (eq, work)
+        };
         let base = PositionTrackingSet::new(
             vec![
-                long,
+                AggregationPositions::try_from_entries((0..64).map(offset)).unwrap(),
                 AggregationPositions::try_from_entries([offset(0)]).unwrap(),
             ]
             .into_boxed_slice(),
         );
-        let shared = base.clone();
-        let mut work = 0;
-        assert!(
-            super::super::try_compare_position_tracking(
-                Some(&base),
-                Some(&shared),
-                &mut |u| {
-                    work += u;
-                    Ok(())
-                }
-            )
-            .unwrap()
-        );
-        assert_eq!(work, 1);
-
-        let mut left = base.clone();
-        let mut right = base;
+        assert_eq!(cmp(&base, &base.clone()), (true, 1));
+        let (mut left, mut right) = (base.clone(), base);
         left.try_append(aggregate(1, 2), offset(1)).unwrap();
         right.try_append(aggregate(1, 2), offset(1)).unwrap();
-        assert!(!left.shares_storage(&right));
-        assert!(Arc::ptr_eq(&left.0[0], &right.0[0]));
-        let mut work = 0;
-        assert!(
-            super::super::try_compare_position_tracking(
-                Some(&left),
-                Some(&right),
-                &mut |u| {
-                    work += u;
-                    Ok(())
-                }
-            )
-            .unwrap()
-        );
-        // 1 step for shared 64-entry slot 0 + 2 steps for detached 2-entry slot 1.
-        assert_eq!(work, 3);
-    }
+        assert!(!left.shares_storage(&right) && Arc::ptr_eq(&left.0[0], &right.0[0]));
+        assert_eq!(cmp(&left, &right), (true, 3));
 
-    #[test]
-    fn shared_and_detached_primitive_sets_keep_nan_unequal() {
-        use super::{AggregateValue, PrimitiveValueSet};
-
-        let nan = AggregateValue::Float64(f64::NAN);
-        let base = PrimitiveValueSet::new(vec![nan].into_boxed_slice());
-        let shared = base.clone();
-        let detached = PrimitiveValueSet::new(vec![nan].into_boxed_slice());
-        for other in [&shared, &detached] {
+        // Shared and detached PrimitiveValueSets keep NaN != NaN.
+        let nan = super::AggregateValue::Float64(f64::NAN);
+        let pbase = super::PrimitiveValueSet::new(vec![nan].into_boxed_slice());
+        for other in [
+            pbase.clone(),
+            super::PrimitiveValueSet::new(vec![nan].into_boxed_slice()),
+        ] {
             let mut work = 0;
             assert!(
-                !base
-                    .try_eq(other, &mut |u| {
+                !pbase
+                    .try_eq(&other, &mut |u| {
                         work += u;
                         Ok(())
                     })
                     .unwrap()
             );
-            assert_ne!(base, *other);
+            assert_ne!(pbase, other);
             assert_eq!(work, 1);
         }
     }

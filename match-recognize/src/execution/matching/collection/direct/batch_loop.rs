@@ -93,49 +93,25 @@ impl<'a> BatchSymbolView<'a> {
             eager_bitmap,
         )
     }
-}
 
-/// Borrows the current batch view without cloning and allocates a replacement
-/// view only when a suffix run actually crosses into another retained batch.
-struct BatchSymbolCursor<'a, 'b> {
-    outer: &'b BatchSymbolView<'a>,
-    other: Option<BatchSymbolView<'a>>,
-}
-
-impl<'a, 'b> BatchSymbolCursor<'a, 'b> {
+    /// Borrow `self` when `row` is in the outer batch, or lazily cache one
+    /// replacement view in `extra` when a suffix run crosses into another batch.
     #[inline]
-    fn new(outer: &'b BatchSymbolView<'a>) -> Self {
-        Self { outer, other: None }
-    }
-
-    #[inline]
-    fn current(&self) -> &BatchSymbolView<'a> {
-        self.other.as_ref().unwrap_or(self.outer)
-    }
-
-    #[inline]
-    fn is_outer(&self) -> bool {
-        self.other.is_none()
-    }
-
-    #[inline]
-    fn view_at(
-        &mut self,
+    fn view_at<'b>(
+        &'b self,
+        extra: &'b mut Option<Self>,
         collection: &'a crate::execution::storage::collection::BatchCollection,
         global_offset: usize,
         source: &DirectSymbolSource,
         row: usize,
-    ) -> &BatchSymbolView<'a> {
-        if !self.current().contains(row) {
-            if self.outer.contains(row) {
-                self.other = None;
-            } else {
+    ) -> &'b Self {
+        if !extra.as_ref().unwrap_or(self).contains(row) {
+            *extra = (!self.contains(row)).then(|| {
                 let (b, local) = collection.locate(row - global_offset);
-                let arrow = collection.batch(b);
-                self.other = Some(BatchSymbolView::new(arrow, row - local, source));
-            }
+                Self::new(collection.batch(b), row - local, source)
+            });
         }
-        self.current()
+        extra.as_ref().unwrap_or(self)
     }
 }
 
@@ -585,7 +561,7 @@ impl ClosedDirectDriver<'_> {
                     let collection = self.collection;
                     let global_offset = self.global_offset;
                     let symbol_source = &self.symbol_source;
-                    let mut probe = BatchSymbolCursor::new(&outer);
+                    let mut probe_other = None;
                     if let Some(outcome) = advance_suffix_reuse_run(
                         &mut self.cursor,
                         quantum,
@@ -595,7 +571,8 @@ impl ClosedDirectDriver<'_> {
                         governor,
                         work,
                         |row| {
-                            let view = probe.view_at(
+                            let view = outer.view_at(
+                                &mut probe_other,
                                 collection,
                                 global_offset,
                                 symbol_source,
@@ -625,7 +602,7 @@ impl ClosedDirectDriver<'_> {
             let candidate = cand_start - batch_origin;
             let candidate_row = bound.and_then(|b| b.row(candidate));
             let mut rejected_payload = false;
-            let mut scan = BatchSymbolCursor::new(&outer);
+            let mut scan_other = None;
             let mut scan_span_end = batch_span_end;
             loop {
                 let row = self.cursor.next_row();
@@ -634,8 +611,9 @@ impl ClosedDirectDriver<'_> {
                     DirectLinearStep::Finished
                 } else if row >= scan_span_end {
                     if suffix_reuse.is_some() && row < safe_read_end {
-                        scan_span_end = scan
+                        scan_span_end = outer
                             .view_at(
+                                &mut scan_other,
                                 self.collection,
                                 self.global_offset,
                                 &self.symbol_source,
@@ -669,9 +647,9 @@ impl ClosedDirectDriver<'_> {
                             ));
                         }
                     }
-                    let view = scan.current();
+                    let view = scan_other.as_ref().unwrap_or(&outer);
                     let local = row - view.origin;
-                    let scan_bound = if scan.is_outer() { bound } else { None };
+                    let scan_bound = if scan_other.is_none() { bound } else { None };
                     let static_step = if let Some(words) = view.packed
                         && self.cursor.can_step_static_packed(program, cached_symbols)
                     {

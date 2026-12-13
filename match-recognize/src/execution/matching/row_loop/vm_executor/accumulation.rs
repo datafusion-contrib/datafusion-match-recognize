@@ -539,12 +539,9 @@ mod tests {
             let mut source = BatchCollection::try_new(vec![batch], schema)?;
             let memory = new_unbounded_state_memory();
             assert!(source.bind_input_chunk(0, &[0, 1], &memory, &mut |_| Ok(()))?);
+            let (row0, row1) = (source.bound_row(0, 0), source.bound_row(0, 1));
             let mut regs = [0; 5];
-            let w0 = apply_direct_updates::<false>(
-                source.bound_row(0, 0),
-                &mut regs,
-                &writers,
-            );
+            let w0 = apply_direct_updates::<false>(row0, &mut regs, &writers);
             assert_eq!(
                 regs,
                 [
@@ -558,28 +555,20 @@ mod tests {
             if !nullable {
                 let mut nonnull = [0; 5];
                 assert_eq!(
-                    apply_direct_updates::<true>(
-                        source.bound_row(0, 0),
-                        &mut nonnull,
-                        &writers
-                    ),
+                    apply_direct_updates::<true>(row0, &mut nonnull, &writers),
                     w0
                 );
                 assert_eq!(regs, nonnull);
             }
             let before_row1 = regs;
-            let w1 = apply_direct_updates::<false>(
-                source.bound_row(0, 1),
-                &mut regs,
-                &writers,
-            );
+            let w1 = apply_direct_updates::<false>(row1, &mut regs, &writers);
             if nullable {
                 assert_eq!(regs, before_row1);
             }
-            let input_label = if nullable { "[-7, NULL]" } else { "[-7, 2]" };
+            let tail = second.map_or_else(|| "NULL".into(), |v| v.to_string());
             let dec_delta = i128_from_words(regs[2], regs[3]) - exact;
             transcript.push(format!(
-                "SUM {input_label} -> work=({},{}) f64={} dec=exact+{dec_delta} counts=({},{})",
+                "SUM f64=[-7, {tail}] dec=[exact, {tail}] -> work=({},{}) f64={} dec=exact+{dec_delta} counts=({},{})",
                 w0.unwrap(),
                 w1.unwrap(),
                 f64::from_bits(regs[0]),
@@ -587,22 +576,14 @@ mod tests {
                 regs[4],
             ));
             let mut ext_regs = [i64::MIN as u64, 0];
-            let ew0 = apply_direct_updates::<false>(
-                source.bound_row(0, 0),
-                &mut ext_regs,
-                &extrema,
-            );
+            let ew0 = apply_direct_updates::<false>(row0, &mut ext_regs, &extrema);
             let ext_before_row1 = ext_regs;
-            let ew1 = apply_direct_updates::<false>(
-                source.bound_row(0, 1),
-                &mut ext_regs,
-                &extrema,
-            );
+            let ew1 = apply_direct_updates::<false>(row1, &mut ext_regs, &extrema);
             if nullable {
                 assert_eq!(ext_regs, ext_before_row1);
             }
             transcript.push(format!(
-                "MAX {input_label} -> work=({},{}) max={} presence={}",
+                "MAX i64=[-7, {tail}] -> work=({},{}) max={} presence={}",
                 ew0.unwrap(),
                 ew1.unwrap(),
                 ext_regs[0] as i64,
@@ -611,13 +592,11 @@ mod tests {
         }
         assert_eq!(
             transcript.join("\n"),
-            [
-                "SUM [-7, 2] -> work=(6,6) f64=-5 dec=exact+2 counts=(2,2)",
-                "MAX [-7, 2] -> work=(3,3) max=2 presence=1",
-                "SUM [-7, NULL] -> work=(6,2) f64=-7 dec=exact+0 counts=(1,1)",
-                "MAX [-7, NULL] -> work=(3,1) max=-7 presence=1",
-            ]
-            .join("\n")
+            "\
+SUM f64=[-7, 2] dec=[exact, 2] -> work=(6,6) f64=-5 dec=exact+2 counts=(2,2)
+MAX i64=[-7, 2] -> work=(3,3) max=2 presence=1
+SUM f64=[-7, NULL] dec=[exact, NULL] -> work=(6,2) f64=-7 dec=exact+0 counts=(1,1)
+MAX i64=[-7, NULL] -> work=(3,1) max=-7 presence=1"
         );
         Ok(())
     }

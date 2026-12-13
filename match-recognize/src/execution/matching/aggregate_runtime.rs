@@ -86,13 +86,12 @@ impl ManagedAccumulatorEvaluator {
             .any(|agg| should_update_for_symbol(agg.symbol_id, symbol))
     }
 
-    /// Hydrate scalar and primitive scratch from a complete pre-transition
-    /// primitive snapshot when this symbol updates no managed accumulator.
+    /// Hydrate scalar scratch from a complete pre-transition primitive snapshot
+    /// when this symbol updates no managed accumulator.
     pub(crate) fn hydrate_from_primitive_snapshot<Report>(
         &self,
         snapshot: &[AggregateValue],
         out_results: &mut Vec<ScalarValue>,
-        out_primitive_results: &mut Vec<AggregateValue>,
         report_completed_work: &mut Report,
     ) -> Result<bool>
     where
@@ -102,7 +101,6 @@ impl ManagedAccumulatorEvaluator {
             return Ok(false);
         }
         out_results.clear();
-        out_primitive_results.clear();
         let mut work = CoarseWorkCounter::new();
         let hydrate_result = (|| {
             for (agg, &value) in self.aggregators.iter().zip(snapshot.iter()) {
@@ -111,7 +109,6 @@ impl ManagedAccumulatorEvaluator {
                 let scalar = scalar?;
                 accounting?;
                 out_results.push(scalar);
-                out_primitive_results.push(value);
             }
             Ok(())
         })();

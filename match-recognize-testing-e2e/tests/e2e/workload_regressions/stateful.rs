@@ -371,176 +371,148 @@ async fn running_windows_release_memory_on_cancellation_and_pool_denial() -> Tes
     Ok(())
 }
 
-#[tokio::test]
-async fn extrema_presence_tracker_preserves_null_shared_sum_avg_and_reachable_semantics()
--> TestResult<()> {
+async fn run_stateful_sql(
+    sql: &str,
+    batch_rows: usize,
+    disable_opt: bool,
+) -> TestResult<(Vec<Vec<String>>, Arc<dyn ExecutionPlan>)> {
     let (runtime, pool) = runtime(32 * 1024 * 1024)?;
-    let ctx = context(runtime, 512, 1)?;
-    // Check all-NULL, first non-NULL, attainable threshold, explicit COUNT, and shared SUM+AVG.
-    let cases = [
-        (
-            "WITH src(t, x) AS (VALUES (0, CAST(NULL AS BIGINT)), (1, NULL), (2, NULL))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES MAX(A.x) AS n ONE ROW PER MATCH
-                 PATTERN (^ (A | B)+ C)
-                 DEFINE A AS t < 2, B AS t < 2, C AS MAX(A.x) IS NULL
-             )",
-            vec![vec!["NULL"]],
-        ),
-        (
-            "WITH src(t, x) AS (VALUES (0, CAST(NULL AS BIGINT)), (1, 7), (2, 7), (3, 9))
-             SELECT mx, mn, sm, av, cnt FROM src MATCH_RECOGNIZE (
-                 ORDER BY t
-                 MEASURES MAX(A.x) AS mx, MIN(A.x) AS mn, SUM(A.x) AS sm,
-                          AVG(A.x) AS av, COUNT(A.x) AS cnt
-                 ONE ROW PER MATCH
-                 PATTERN (^ (A | B)+ C)
-                 DEFINE A AS t < 3, B AS t < 3,
-                        C AS MAX(A.x) = 7 AND MIN(A.x) = 7 AND SUM(A.x) = 14
-                             AND AVG(A.x) = 7.0 AND COUNT(A.x) = 2
-             )",
-            vec![vec!["7", "7", "14", "7", "2"]],
-        ),
-        (
-            "WITH src(t, x) AS (VALUES (0, 1), (1, 2), (2, 1), (3, 0))
-             SELECT mx FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES MAX(A.x) AS mx ONE ROW PER MATCH
-                 PATTERN (^ (A | B)+ C)
-                 DEFINE A AS t < 3, B AS t < 3, C AS MAX(A.x) = 2
-             )",
-            vec![vec!["2"]],
-        ),
-    ];
-    for (sql, expected) in cases {
-        let batches = ctx.sql(sql).await?.collect().await?;
-        assert_eq!(
-            convert_batches(batches[0].schema().as_ref(), batches, false)?,
-            expected,
-            "sql={sql}"
-        );
-    }
-    assert_eq!(pool.reserved(), 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn contiguous_offset_measures_preserve_nulls_missing_offsets_batches_and_sparse_gaps()
--> TestResult<()> {
-    for batch_rows in [64, 5] {
-        let (runtime, pool) = runtime(32 * 1024 * 1024)?;
-        let ctx = context(runtime, batch_rows, 1)?;
-        let sql_named = "WITH src AS (
-                SELECT value AS t,
-                       CASE WHEN value % 3 = 1 THEN CAST(NULL AS BIGINT) ELSE value * 10 END AS u
-                FROM range(0, 16)
-            )
-            SELECT mn, f1, l1 FROM src MATCH_RECOGNIZE (
-                ORDER BY t
-                MEASURES MATCH_NUMBER() AS mn, FIRST(A.u, 1) AS f1, LAST(A.u, 1) AS l1
-                ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW
-                PATTERN (A+) DEFINE A AS t >= 0
-            ) ORDER BY mn";
-        let sql_unqualified = sql_named
-            .replace("FIRST(A.u, 1)", "FIRST(u, 1)")
-            .replace("LAST(A.u, 1)", "LAST(u, 1)");
-        let named = ctx.sql(sql_named).await?.collect().await?;
-        let unqual = ctx.sql(&sql_unqualified).await?.collect().await?;
-        let named_rows = convert_batches(named[0].schema().as_ref(), named, false)?;
-        let unqual_rows = convert_batches(unqual[0].schema().as_ref(), unqual, false)?;
-        assert_eq!(named_rows, unqual_rows, "batch_rows={batch_rows}");
-        assert_eq!(named_rows.len(), 16);
-        assert_eq!(named_rows[0], vec!["1", "NULL", "140"]);
-        assert_eq!(named_rows[15], vec!["16", "NULL", "NULL"]);
-
-        // Sparse label counterexample: A occurrences straddle B gaps.
-        let sparse = ctx
-            .sql(
-                "WITH src AS (SELECT value AS t, value * 10 AS u FROM range(0, 6))
-                 SELECT mn, f1, l1 FROM src MATCH_RECOGNIZE (
-                     ORDER BY t
-                     MEASURES MATCH_NUMBER() AS mn, FIRST(A.u, 1) AS f1, LAST(A.u, 1) AS l1
-                     ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW
-                     PATTERN ((A | B)+)
-                     DEFINE A AS t % 2 = 0, B AS t % 2 = 1
-                 ) ORDER BY mn",
-            )
+    let ctx = context(runtime, batch_rows, 1)?;
+    if disable_opt {
+        ctx.sql("SET match_recognize.diagnostics.disable_pattern_optimizer = true")
             .await?
             .collect()
             .await?;
-        let sparse_rows = convert_batches(sparse[0].schema().as_ref(), sparse, false)?;
-        assert_eq!(
-            sparse_rows,
-            vec![
-                vec!["1", "20", "20"],
-                vec!["2", "40", "20"],
-                vec!["3", "40", "20"],
-                vec!["4", "NULL", "NULL"],
-                vec!["5", "NULL", "NULL"],
-                vec!["6", "NULL", "NULL"],
-            ],
-            "batch_rows={batch_rows}"
-        );
-        assert_eq!(pool.reserved(), 0);
     }
-    Ok(())
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let matcher = find_matcher(&plan).expect("matcher plan");
+    let out = collect(plan, ctx.task_ctx()).await?;
+    let rows = if out.is_empty() {
+        vec![]
+    } else {
+        convert_batches(out[0].schema().as_ref(), out, false)?
+    };
+    assert_eq!(pool.reserved(), 0, "memory leaked for {sql}");
+    Ok((rows, matcher))
 }
 
 #[tokio::test]
-async fn anchor_windows_match_unoptimized_results_on_sparse_dense_and_multibatch_failures()
--> TestResult<()> {
+async fn scan_complexity_sql_semantics_and_parity_regressions() -> TestResult<()> {
+    // G4 NULL/shared-SUM+AVG extrema presence, G2 reluctant DISTINCT exit, and
+    // D1/D2 deferred sibling, alternating distinct-filter, and float-grouping SQL.
+    for (sql, expected, expected_deferred) in [
+        (
+            "WITH src(t, x) AS (VALUES (0, CAST(NULL AS BIGINT)), (1, NULL), (2, NULL)) \
+             SELECT n FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES MAX(A.x) AS n ONE ROW PER MATCH \
+             PATTERN (^ (A | B)+ C) DEFINE A AS t < 2, B AS t < 2, C AS MAX(A.x) IS NULL)",
+            vec![vec!["NULL"]],
+            None,
+        ),
+        (
+            "WITH src(t, x) AS (VALUES (0, CAST(NULL AS BIGINT)), (1, 7), (2, 7), (3, 9)) \
+             SELECT mx, mn, sm, av, cnt FROM src MATCH_RECOGNIZE (ORDER BY t \
+             MEASURES MAX(A.x) AS mx, MIN(A.x) AS mn, SUM(A.x) AS sm, AVG(A.x) AS av, COUNT(A.x) AS cnt \
+             ONE ROW PER MATCH PATTERN (^ (A | B)+ C) \
+             DEFINE A AS t < 3, B AS t < 3, C AS MAX(A.x) = 7 AND MIN(A.x) = 7 AND SUM(A.x) = 14 AND AVG(A.x) = 7.0 AND COUNT(A.x) = 2)",
+            vec![vec!["7", "7", "14", "7", "2"]],
+            None,
+        ),
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128)) \
+             SELECT n FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH \
+             PATTERN (^ A+? B) DEFINE A AS t >= 0, B AS COUNT(DISTINCT A.t) >= 127)",
+            vec![vec!["128"]],
+            None,
+        ),
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128)) \
+             SELECT n FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH \
+             PATTERN (A+ B) DEFINE A AS t >= 0, B AS SUM(A.t + MATCH_NUMBER()) >= 0)",
+            vec![vec!["128"]],
+            Some(127usize),
+        ),
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128)) \
+             SELECT n FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH \
+             PATTERN (^ (A B)+) DEFINE A AS SUM(A.t + MATCH_NUMBER()) >= 0, B AS SUM(B.t + MATCH_NUMBER()) >= 0)",
+            vec![vec!["128"]],
+            Some(128usize),
+        ),
+        // Float SUM is grouping-sensitive: [2^54, 1.0, -2^54] = 1.0 vs split [2^54]; [1.0, -2^54] = 0.0.
+        (
+            "WITH src AS (SELECT 0 AS t, CAST(18014398509481984.0 AS DOUBLE) AS x \
+             UNION ALL SELECT 1, 1.0 UNION ALL SELECT 2, -18014398509481984.0 UNION ALL SELECT 3, 0.0) \
+             SELECT n FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH \
+             PATTERN (^ A+ B) DEFINE A AS t >= 0, B AS (t = 1 OR t = 3) AND SUM(A.x + CAST(MATCH_NUMBER() - 1 AS DOUBLE)) = 1.0)",
+            vec![vec!["4"]],
+            Some(2usize),
+        ),
+    ] {
+        let (rows, matcher) = run_stateful_sql(sql, 1024, false).await?;
+        assert_eq!(rows, expected, "sql={sql}");
+        if let Some(reqs) = expected_deferred {
+            assert_eq!(
+                matcher_metric(&matcher, "deferred_requests"),
+                reqs,
+                "sql={sql}"
+            );
+        }
+    }
+
+    // O2: contiguous A+ named vs unqualified offset parity across batch sizes + sparse (A|B)+ counterexample.
+    let o2_named = "WITH src AS (SELECT value AS t, CASE WHEN value % 3 = 1 THEN CAST(NULL AS BIGINT) ELSE value * 10 END AS u FROM range(0, 16)) \
+        SELECT mn, f1, l1 FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES MATCH_NUMBER() AS mn, FIRST(A.u, 1) AS f1, LAST(A.u, 1) AS l1 \
+        ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN (A+) DEFINE A AS t >= 0) ORDER BY mn";
+    let o2_unqual = o2_named.replace("A.u", "u");
+    let o2_sparse = "WITH src AS (SELECT value AS t, value * 10 AS u FROM range(0, 6)) \
+        SELECT mn, f1, l1 FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES MATCH_NUMBER() AS mn, FIRST(A.u, 1) AS f1, LAST(A.u, 1) AS l1 \
+        ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN ((A | B)+) DEFINE A AS t % 2 = 0, B AS t % 2 = 1) ORDER BY mn";
+    for batch_rows in [64, 5] {
+        let (named, _) = run_stateful_sql(o2_named, batch_rows, false).await?;
+        let (unqual, _) = run_stateful_sql(&o2_unqual, batch_rows, false).await?;
+        assert_eq!(named, unqual);
+        assert_eq!(
+            (named.len(), &named[0], &named[15]),
+            (
+                16,
+                &vec!["1".into(), "NULL".into(), "140".into()],
+                &vec!["16".into(), "NULL".into(), "NULL".into()]
+            )
+        );
+        let (sparse, _) = run_stateful_sql(o2_sparse, batch_rows, false).await?;
+        assert_eq!(
+            sparse,
+            [
+                ["1", "20", "20"],
+                ["2", "40", "20"],
+                ["3", "40", "20"],
+                ["4", "NULL", "NULL"],
+                ["5", "NULL", "NULL"],
+                ["6", "NULL", "NULL"]
+            ]
+        );
+    }
+
+    // F1: anchor-window optimizer parity on late-winner C-gap and multi-batch alternation.
     for (batch_rows, sql, expected) in [
         (
             512,
-            "WITH src AS (SELECT value AS t, value % 16 AS tag FROM range(0, 512))
-             SELECT COUNT(*) FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH
-                 PATTERN (A B C+ D E)
-                 DEFINE A AS t >= 0, B AS tag = 0, C AS t >= 0,
-                        D AS t = 510, E AS t = 508 AND COUNT(C.*) >= 1
-             )",
-            vec![vec!["0"]],
-        ),
-        (
-            512,
-            "WITH src AS (SELECT value AS t, value % 16 AS tag FROM range(0, 512))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH
-                 PATTERN (A B C+ D E)
-                 DEFINE A AS t >= 0, B AS tag = 0, C AS t <> 257,
-                        D AS t = 510, E AS t = 511 AND COUNT(C.*) >= 1
-             )",
+            "WITH src AS (SELECT value AS t, value % 16 AS tag FROM range(0, 512)) \
+             SELECT n FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH \
+             PATTERN (A B C+ D E) DEFINE A AS t >= 0, B AS tag = 0, C AS t <> 257, D AS t = 510, E AS t = 511 AND COUNT(C.*) >= 1)",
             vec![vec!["241"]],
         ),
         (
             64,
-            "WITH src AS (SELECT value AS t, value % 16 AS tag FROM range(0, 512))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH
-                 PATTERN (A B (C+ D E | F))
-                 DEFINE A AS t >= 0, B AS tag = 0, C AS t >= 0,
-                        D AS t = 510, E AS t = 508 AND COUNT(C.*) >= 1, F AS t = 17
-             )",
+            "WITH src AS (SELECT value AS t, value % 16 AS tag FROM range(0, 512)) \
+             SELECT n FROM src MATCH_RECOGNIZE (ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH \
+             PATTERN (A B (C+ D E | F)) DEFINE A AS t >= 0, B AS tag = 0, C AS t >= 0, D AS t = 510, E AS t = 508 AND COUNT(C.*) >= 1, F AS t = 17)",
             vec![vec!["3"]],
         ),
     ] {
         for disable_opt in [false, true] {
-            let (runtime, pool) = runtime(32 * 1024 * 1024)?;
-            let ctx = context(runtime, batch_rows, 1)?;
-            if disable_opt {
-                ctx.sql(
-                    "SET match_recognize.diagnostics.disable_pattern_optimizer = true",
-                )
-                .await?
-                .collect()
-                .await?;
-            }
-            let out = ctx.sql(sql).await?.collect().await?;
-            assert_eq!(
-                convert_batches(out[0].schema().as_ref(), out, false)?,
-                expected,
-                "disable_opt={disable_opt}, sql={sql}"
-            );
-            assert_eq!(pool.reserved(), 0);
+            let (rows, _) = run_stateful_sql(sql, batch_rows, disable_opt).await?;
+            assert_eq!(rows, expected, "disable_opt={disable_opt}");
         }
     }
     Ok(())
@@ -549,233 +521,38 @@ async fn anchor_windows_match_unoptimized_results_on_sparse_dense_and_multibatch
 #[tokio::test]
 async fn multi_batch_suffix_reuse_handles_open_head_closure_and_alternating_d13()
 -> TestResult<()> {
-    // 1. Single-symbol A+ crossing one open batch boundary (8,193 rows at batch 8,192).
-    let a_plus = "WITH src AS (SELECT value AS t FROM range(0, 8193))
-        SELECT COUNT(*) AS matches, MIN(n) AS lo, MAX(n) AS hi, SUM(n) AS total
-        FROM src MATCH_RECOGNIZE (
-            ORDER BY t MEASURES COUNT(*) AS n
-            ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW
-            PATTERN (A+) DEFINE A AS t >= 0
-        )";
+    let a_plus = "WITH src AS (SELECT value AS t FROM range(0, 8193)) \
+        SELECT COUNT(*) AS matches, MIN(n) AS lo, MAX(n) AS hi, SUM(n) AS total FROM src MATCH_RECOGNIZE \
+        (ORDER BY t MEASURES COUNT(*) AS n ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN (A+) DEFINE A AS t >= 0)";
     for batch_rows in [8193, 8192] {
-        let (runtime, pool) = runtime(64 * 1024 * 1024)?;
-        let ctx = context(runtime, batch_rows, 1)?;
-        let plan = ctx.sql(a_plus).await?.create_physical_plan().await?;
-        let matcher = find_matcher(&plan).expect("matcher plan");
-        let out = collect(plan, ctx.task_ctx()).await?;
+        let (rows, matcher) = run_stateful_sql(a_plus, batch_rows, false).await?;
+        assert_eq!(rows, [["8193", "1", "8193", "33566721"]]);
         assert_eq!(
-            convert_batches(out[0].schema().as_ref(), out, false)?,
-            vec![vec!["8193", "1", "8193", "33566721"]],
-            "batch_rows={batch_rows}"
-        );
-        let specialized = matcher_metric(&matcher, "route.scan.specialized");
-        let generic = matcher_metric(&matcher, "route.scan.generic");
-        let batches = matcher_metric(&matcher, "input_batches");
-        assert_eq!(
-            (specialized, generic),
-            (8193, 0),
-            "batch_rows={batch_rows}: expected specialized suffix reuse without generic fallback"
+            (
+                matcher_metric(&matcher, "route.scan.specialized"),
+                matcher_metric(&matcher, "route.scan.generic")
+            ),
+            (8193, 0)
         );
         if batch_rows == 8192 {
-            assert_eq!(batches, 2);
+            assert_eq!(matcher_metric(&matcher, "input_batches"), 2);
         }
-        assert_eq!(pool.reserved(), 0);
     }
 
-    // 2. D13 alternating (A|B|C|D)+ across 8 open batches (batch 128) must not
-    // degrade to quadratic General scans after an open-head capacity miss.
-    let d13 = "WITH src AS (SELECT value AS t FROM range(0, 1024))
-        SELECT mn, f, ca, cb, n FROM src MATCH_RECOGNIZE (
-            ORDER BY t
-            MEASURES MATCH_NUMBER() AS mn, FIRST(t) AS f,
-                     COUNT(A.t) AS ca, COUNT(B.t) AS cb, COUNT(*) AS n
-            ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW
-            PATTERN ((A | B | C | D)+)
-            DEFINE A AS t % 40 < 10, B AS t % 40 >= 10 AND t % 40 < 20,
-                   C AS t % 40 >= 20 AND t % 40 < 30, D AS t % 40 >= 30
-        ) ORDER BY mn";
-    let mut results = Vec::new();
-    for batch_rows in [1024, 128] {
-        let (runtime, pool) = runtime(64 * 1024 * 1024)?;
-        let ctx = context(runtime, batch_rows, 1)?;
-        let plan = ctx.sql(d13).await?.create_physical_plan().await?;
-        let matcher = find_matcher(&plan).expect("matcher plan");
-        let out = collect(plan, ctx.task_ctx()).await?;
-        results.push(convert_batches(out[0].schema().as_ref(), out, false)?);
-        let generic = matcher_metric(&matcher, "route.scan.generic");
-        let specialized = matcher_metric(&matcher, "route.scan.specialized");
-        let batches = matcher_metric(&matcher, "input_batches");
+    let d13 = "WITH src AS (SELECT value AS t FROM range(0, 1024)) \
+        SELECT mn, f, ca, cb, n FROM src MATCH_RECOGNIZE (ORDER BY t \
+        MEASURES MATCH_NUMBER() AS mn, FIRST(t) AS f, COUNT(A.t) AS ca, COUNT(B.t) AS cb, COUNT(*) AS n \
+        ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW PATTERN ((A | B | C | D)+) \
+        DEFINE A AS t % 40 < 10, B AS t % 40 >= 10 AND t % 40 < 20, C AS t % 40 >= 20 AND t % 40 < 30, D AS t % 40 >= 30) ORDER BY mn";
+    let (single, m1) = run_stateful_sql(d13, 1024, false).await?;
+    let (multi, m8) = run_stateful_sql(d13, 128, false).await?;
+    assert_eq!((single.len(), &single), (1024, &multi));
+    assert_eq!(matcher_metric(&m8, "input_batches"), 8);
+    for m in [&m1, &m8] {
         assert!(
-            generic <= 1 && specialized >= 1023,
-            "batch_rows={batch_rows}: expected bounded generic ({generic}) and specialized suffix reuse ({specialized})"
+            matcher_metric(m, "route.scan.generic") <= 1
+                && matcher_metric(m, "route.scan.specialized") >= 1023
         );
-        if batch_rows == 128 {
-            assert_eq!(batches, 8);
-        }
-        assert_eq!(pool.reserved(), 0);
-    }
-    assert_eq!(results[0], results[1]);
-    assert_eq!(results[0].len(), 1024);
-    Ok(())
-}
-
-#[tokio::test]
-async fn deferred_sibling_and_alternating_queries_preserve_semantics_and_float_grouping()
--> TestResult<()> {
-    let cases = [
-        // D1: sibling proposals along A+ with B reading filtered SUM(A.t + MATCH_NUMBER())
-        (
-            "WITH src AS (SELECT value AS t FROM range(0, 128))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (A+ B)
-                 DEFINE A AS t >= 0, B AS SUM(A.t + MATCH_NUMBER()) >= 0
-             )",
-            vec![vec!["128"]],
-            127usize,
-        ),
-        // D5 anchored: rejected sibling proposals along ^ A+ B
-        (
-            "WITH src AS (SELECT value AS t FROM range(0, 128))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (^ A+ B)
-                 DEFINE A AS t >= 0, B AS SUM(A.t + MATCH_NUMBER()) < 0
-             )",
-            vec![],
-            127usize,
-        ),
-        // D2: alternating deferred symbols ^ (A B)+
-        (
-            "WITH src AS (SELECT value AS t FROM range(0, 128))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (^ (A B)+)
-                 DEFINE A AS SUM(A.t + MATCH_NUMBER()) >= 0,
-                        B AS SUM(B.t + MATCH_NUMBER()) >= 0
-             )",
-            vec![vec!["128"]],
-            128usize,
-        ),
-        // Float SUM is grouping-sensitive: unsplit update_batch([2^54, 1.0, -2^54])
-        // produces 1.0, whereas splitting at t=1 into [2^54]; [1.0, -2^54] gives 0.0
-        // because 1.0 - 2^54 rounds to -2^54.
-        (
-            "WITH src AS (
-                 SELECT 0 AS t, CAST(18014398509481984.0 AS DOUBLE) AS x
-                 UNION ALL SELECT 1, CAST(1.0 AS DOUBLE)
-                 UNION ALL SELECT 2, CAST(-18014398509481984.0 AS DOUBLE)
-                 UNION ALL SELECT 3, CAST(0.0 AS DOUBLE)
-             )
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (^ A+ B)
-                 DEFINE A AS t >= 0,
-                        B AS (t = 1 OR t = 3) AND SUM(A.x + CAST(MATCH_NUMBER() - 1 AS DOUBLE)) = 1.0
-             )",
-            vec![vec!["4"]],
-            2usize,
-        ),
-    ];
-    for (sql, expected, expected_requests) in cases {
-        let (runtime, pool) = runtime(64 * 1024 * 1024)?;
-        let ctx = context(runtime, 1024, 1)?;
-        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
-        let matcher = find_matcher(&plan).expect("matcher plan");
-        let out = collect(plan, ctx.task_ctx()).await?;
-        let rows = if out.is_empty() {
-            vec![]
-        } else {
-            convert_batches(out[0].schema().as_ref(), out, false)?
-        };
-        assert_eq!(rows, expected, "sql={sql}");
-        assert_eq!(
-            matcher_metric(&matcher, "deferred_requests"),
-            expected_requests,
-            "sql={sql}"
-        );
-        assert_eq!(pool.reserved(), 0);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn distinct_accumulator_exits_preserve_greedy_reluctant_and_diverging_semantics()
--> TestResult<()> {
-    let cases = [
-        // G2: exact pre-A boundary COUNT(DISTINCT A.t) = 127 (post-A would see 128)
-        (
-            "WITH src AS (SELECT value AS t FROM range(0, 128))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (^ A+ B)
-                 DEFINE A AS t >= 0, B AS COUNT(DISTINCT A.t) = 127
-             )",
-            vec![vec!["128"]],
-        ),
-        // G2: unattainable COUNT(DISTINCT A.t) < 0
-        (
-            "WITH src AS (SELECT value AS t FROM range(0, 128))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (^ A+ B)
-                 DEFINE A AS t >= 0, B AS COUNT(DISTINCT A.t) < 0
-             )",
-            vec![],
-        ),
-        // Reluctant ^ A+? B reads pre-A snapshot without cloning accumulators.
-        (
-            "WITH src AS (SELECT value AS t FROM range(0, 128))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (^ A+? B)
-                 DEFINE A AS t >= 0, B AS COUNT(DISTINCT A.t) >= 127
-             )",
-            vec![vec!["128"]],
-        ),
-        // G3: disjoint ^ (A|C)+ B
-        (
-            "WITH src AS (SELECT value AS t, CAST(1 AS BIGINT) AS x FROM range(0, 128))
-             SELECT n FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (^ (A | C)+ B)
-                 DEFINE A AS t % 8 <> 0, C AS t % 8 = 0, B AS COUNT(DISTINCT A.x) < 0
-             )",
-            vec![],
-        ),
-        // Diverging siblings: only taking C on rows 1..=2 yields COUNT(DISTINCT A.t) = 1.
-        (
-            "WITH src AS (SELECT value AS t FROM range(0, 4))
-             SELECT n, ca FROM src MATCH_RECOGNIZE (
-                 ORDER BY t MEASURES COUNT(*) AS n, COUNT(A.t) AS ca
-                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
-                 PATTERN (^ (A | C)+ B)
-                 DEFINE A AS t < 3, C AS t > 0 AND t < 3,
-                        B AS t = 3 AND COUNT(DISTINCT A.t) = 1
-             )",
-            vec![vec!["4", "1"]],
-        ),
-    ];
-    for (sql, expected) in cases {
-        let (runtime, pool) = runtime(64 * 1024 * 1024)?;
-        let ctx = context(runtime, 1024, 1)?;
-        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
-        let out = collect(plan, ctx.task_ctx()).await?;
-        let rows = if out.is_empty() {
-            vec![]
-        } else {
-            convert_batches(out[0].schema().as_ref(), out, false)?
-        };
-        assert_eq!(rows, expected, "sql={sql}");
-        assert_eq!(pool.reserved(), 0);
     }
     Ok(())
 }

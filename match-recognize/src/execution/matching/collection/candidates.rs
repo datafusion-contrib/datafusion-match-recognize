@@ -231,7 +231,6 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             scan_min_retained = frontiers.min_retained_input_abs().as_u64(),
             output_min_unfinalized:? = unmatched_retention_floor;
             "candidate at {}: {:?}", self.row_idx, boundary);
-        let prev = self.matcher.program.config().max_prev_offset;
         let stop_at_candidate = |ctx: &mut ScanContext, row_idx| {
             ctx.cursor = NextMatchCursor { row_idx };
             Ok(Step::Stop(ComputeStep::Complete))
@@ -241,26 +240,20 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 stop_at_candidate(self.scan_ctx, self.row_idx)
             }
             Boundary::NoMatch => {
-                let next = absolute_row_to_usize(
-                    frontiers.replay_start_abs(),
-                    "candidate replay start",
-                )?;
-                if self.scan_ctx.request_head_replay(
-                    Some(next),
-                    self.setup.provider_origin,
-                    prev,
-                ) {
+                if self
+                    .scan_ctx
+                    .request_head_replay(Some(frontiers.replay_start_abs()))
+                {
                     return stop_at_candidate(self.scan_ctx, self.row_idx);
                 }
-                Ok(Step::Failed(next))
+                Ok(Step::Failed(absolute_row_to_usize(
+                    frontiers.replay_start_abs(),
+                    "candidate replay start",
+                )?))
             }
             Boundary::Commit => {
                 let candidate = incumbent.expect("commit requires an incumbent");
-                if self.scan_ctx.request_head_replay(
-                    None,
-                    self.setup.provider_origin,
-                    prev,
-                ) {
+                if self.scan_ctx.request_head_replay(None) {
                     return stop_at_candidate(self.scan_ctx, self.row_idx);
                 }
                 Ok(Step::Selected(if lane {
@@ -1025,29 +1018,35 @@ mod tests {
         ab_pattern_fixture(a, b, ab_pattern(), |_| {})
     }
 
-    fn ab_batch(
-        a: Vec<bool>,
-        b: Vec<bool>,
+    fn packed_symbols_batch(
+        symbols: &[(&str, &[bool])],
     ) -> Result<datafusion::arrow::record_batch::RecordBatch> {
         use datafusion::arrow::array::{
             ArrayRef, BooleanArray, UInt32Array, UInt64Array,
         };
         use datafusion::arrow::record_batch::RecordBatch;
-        let rows = a.len();
-        let packed = UInt64Array::from_iter_values(
-            a.iter()
-                .zip(&b)
-                .map(|(&a, &b)| (u64::from(a) << 1) | (u64::from(b) << 2)),
-        );
-        Ok(RecordBatch::try_from_iter([
-            (
-                "id",
-                Arc::new(UInt32Array::from_iter_values(0..rows as u32)) as ArrayRef,
-            ),
-            ("__mr_symbol_a", Arc::new(BooleanArray::from(a)) as ArrayRef),
-            ("__mr_symbol_b", Arc::new(BooleanArray::from(b)) as ArrayRef),
-            ("packed", Arc::new(packed) as ArrayRef),
-        ])?)
+        let rows = symbols[0].1.len();
+        let packed = UInt64Array::from_iter_values((0..rows).map(|row| {
+            symbols
+                .iter()
+                .enumerate()
+                .fold(0u64, |mask, (idx, (_, flags))| {
+                    mask | (u64::from(flags[row]) << (idx + 1))
+                })
+        }));
+        let mut cols: Vec<(String, ArrayRef)> = Vec::with_capacity(symbols.len() + 2);
+        cols.push((
+            "id".into(),
+            Arc::new(UInt32Array::from_iter_values(0..rows as u32)),
+        ));
+        for &(name, flags) in symbols {
+            cols.push((
+                crate::core::symbol_col_name(name),
+                Arc::new(BooleanArray::from(flags.to_vec())),
+            ));
+        }
+        cols.push(("packed".into(), Arc::new(packed)));
+        Ok(RecordBatch::try_from_iter(cols)?)
     }
 
     fn ab_pattern_fixture(
@@ -1056,23 +1055,30 @@ mod tests {
         pattern: Pattern,
         configure: impl FnOnce(&mut ExecutableMatchProgramInput),
     ) -> Result<CollectionTestDriver> {
+        packed_pattern_fixture(&[("A", &a), ("B", &b)], pattern, configure)
+    }
+
+    fn packed_pattern_fixture(
+        symbols: &[(&str, &[bool])],
+        pattern: Pattern,
+        configure: impl FnOnce(&mut ExecutableMatchProgramInput),
+    ) -> Result<CollectionTestDriver> {
         use crate::core::vm::RegisterLayout;
         use crate::core::{NormalizedPattern, RowsPerMatch};
         use crate::execution::matching::{
             test_output_program, test_symbol_programs_with_vm_for_automaton,
         };
-        let rows = a.len();
-        let batch = ab_batch(a, b)?;
+        let rows = symbols[0].1.len();
+        let batch = packed_symbols_batch(symbols)?;
+        let names: Vec<String> = symbols.iter().map(|&(n, _)| n.into()).collect();
         let pattern = NormalizedPattern::Ast(pattern);
-        let compiled = Arc::new(crate::nfa::CompiledAutomaton::compile(
-            &pattern,
-            &["A".into(), "B".into()],
-        )?);
+        let compiled =
+            Arc::new(crate::nfa::CompiledAutomaton::compile(&pattern, &names)?);
         let programs = test_symbol_programs_with_vm_for_automaton(
             &compiled,
             &[],
             &[],
-            vec![vec![], vec![]],
+            vec![vec![]; symbols.len()],
             RegisterLayout::empty_compact(0),
         );
         let output = test_output_program(&batch, &compiled, vec![], RowsPerMatch::OneRow);
@@ -1083,7 +1089,7 @@ mod tests {
             pattern,
             compiled,
             &config,
-            rows,
+            rows.max(16),
             output,
             |input| {
                 input.symbols.symbol_programs = programs;
@@ -1091,7 +1097,7 @@ mod tests {
                 configure(input);
             },
         )?;
-        driver.matcher.program.packed_lane_column = Some(3);
+        driver.matcher.program.packed_lane_column = Some(symbols.len() + 1);
         let slots = driver.matcher.bound_input_slots();
         let memory = crate::execution::common::memory::new_unbounded_state_memory();
         while !driver
@@ -1497,163 +1503,85 @@ mod tests {
     #[test]
     fn bounded_jump_anchor_windows_share_one_search_across_remaining_starts() -> Result<()>
     {
-        use crate::config::MatchRecognizeConfig;
-        use crate::core::vm::RegisterLayout;
-        use crate::core::{
-            NormalizedPattern, Pattern, RepetitionQuantifier, RowsPerMatch, Symbol,
-        };
-        use crate::execution::matching::{
-            test_output_program, test_symbol_programs_with_vm_for_automaton,
-        };
-        use crate::nfa::CompiledAutomaton;
-        use datafusion::arrow::array::{
-            ArrayRef, AsArray, BooleanArray, UInt32Array, UInt64Array,
-        };
+        use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::UInt32Type;
-        use datafusion::arrow::record_batch::RecordBatch;
 
+        let sym = |s: &str| Pattern::Symbol(Symbol::Named(s.into()));
         let pattern = Pattern::Concat(vec![
-            Pattern::Symbol(Symbol::Named("A".into())),
-            Pattern::Symbol(Symbol::Named("B".into())),
-            Pattern::Repetition(
-                Box::new(Pattern::Symbol(Symbol::Named("C".into()))),
-                RepetitionQuantifier::OneOrMore,
-            ),
-            Pattern::Symbol(Symbol::Named("D".into())),
-            Pattern::Symbol(Symbol::Named("E".into())),
+            sym("A"),
+            sym("B"),
+            Pattern::Repetition(Box::new(sym("C")), RepetitionQuantifier::OneOrMore),
+            sym("D"),
+            sym("E"),
         ]);
-        let names: Vec<String> = ["A", "B", "C", "D", "E"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        let compiled = Arc::new(CompiledAutomaton::compile(
-            &NormalizedPattern::Ast(pattern.clone()),
-            &names,
-        )?);
-
-        let run = |rows: usize,
-                   stride: usize,
-                   late_winner: bool|
-         -> Result<(u64, usize)> {
-            let a = vec![true; rows];
-            let b: Vec<bool> = (0..rows).map(|r| r % stride == 0).collect();
-            let mut c = vec![true; rows];
-            let mut d = vec![false; rows];
-            let mut e = vec![false; rows];
-            let c_gap = rows / 2 + 1;
+        let run = |rows: usize, stride: usize, late_winner: bool| -> Result<_> {
+            let (a, b) = (
+                vec![true; rows],
+                (0..rows).map(|r| r % stride == 0).collect::<Vec<_>>(),
+            );
+            let (mut c, mut d, mut e) =
+                (vec![true; rows], vec![false; rows], vec![false; rows]);
             if late_winner {
-                c[c_gap] = false;
+                c[rows / 2 + 1] = false;
             }
             d[rows - 2] = true;
             e[if late_winner { rows - 1 } else { rows - 4 }] = true;
-            let packed = UInt64Array::from_iter_values((0..rows).map(|i| {
-                (u64::from(a[i]) << 1)
-                    | (u64::from(b[i]) << 2)
-                    | (u64::from(c[i]) << 3)
-                    | (u64::from(d[i]) << 4)
-                    | (u64::from(e[i]) << 5)
-            }));
-            let batch = RecordBatch::try_from_iter([
-                (
-                    "id",
-                    Arc::new(UInt32Array::from_iter_values(0..rows as u32)) as ArrayRef,
-                ),
-                ("__mr_symbol_a", Arc::new(BooleanArray::from(a)) as ArrayRef),
-                ("__mr_symbol_b", Arc::new(BooleanArray::from(b)) as ArrayRef),
-                ("__mr_symbol_c", Arc::new(BooleanArray::from(c)) as ArrayRef),
-                ("__mr_symbol_d", Arc::new(BooleanArray::from(d)) as ArrayRef),
-                ("__mr_symbol_e", Arc::new(BooleanArray::from(e)) as ArrayRef),
-                ("packed", Arc::new(packed) as ArrayRef),
-            ])?;
-            let output = test_output_program(
-                &batch,
-                compiled.as_ref(),
-                vec![],
-                RowsPerMatch::OneRow,
-            );
-            let programs = test_symbol_programs_with_vm_for_automaton(
-                compiled.as_ref(),
-                &[],
-                &[],
-                vec![vec![]; 5],
-                RegisterLayout::empty_compact(0),
-            );
-            let mut config = MatchRecognizeConfig::default();
-            config.diagnostics.disable_pattern_optimizer = true;
-            let mut driver = CollectionTestDriver::try_new(
-                batch,
-                NormalizedPattern::Ast(pattern.clone()),
-                Arc::clone(&compiled),
-                &config,
-                rows.max(16),
-                output,
-                |input| {
-                    input.symbols.symbol_programs = programs;
-                },
+            let mut driver = packed_pattern_fixture(
+                &[("A", &a), ("B", &b), ("C", &c), ("D", &d), ("E", &e)],
+                pattern.clone(),
+                |_| {},
             )?;
-            driver.matcher.program.packed_lane_column = Some(6);
-            let plan = PackedAnchors {
+            let clauses = driver
+                .matcher
+                .program
+                .automaton()
+                .required_anchors()
+                .iter()
+                .map(|cl| crate::nfa::RequiredAnchor {
+                    mask: cl.mask << 1,
+                    ..*cl
+                })
+                .collect();
+            driver.matcher.program.packed_anchors = Some(Arc::new(PackedAnchors {
                 column: 6,
-                clauses: compiled
-                    .required_anchors()
-                    .iter()
-                    .map(|clause| crate::nfa::RequiredAnchor {
-                        mask: clause.mask << 1,
-                        ..*clause
-                    })
-                    .collect(),
+                clauses,
                 start_mask: 2,
                 bounded_jump: true,
-            };
-            driver.matcher.program.packed_anchors = Some(Arc::new(plan));
-            let mut saw_search = false;
-            let mut completed = false;
+            }));
+            let (mut saw_search, mut completed) = (false, false);
             for _ in 0..rows * 32 {
                 let step = driver.step(YieldPolicy::from_test_budget(7), None)?;
-                if driver
+                saw_search |= driver
                     .scratch
                     .as_ref()
-                    .is_some_and(|s| s.static_start_search.is_some())
-                {
-                    saw_search = true;
-                }
+                    .is_some_and(|s| s.static_start_search.is_some());
                 if step == ComputeStep::Complete {
                     completed = true;
                     break;
                 }
             }
-            assert!(completed);
-            assert!(
-                saw_search,
-                "bounded-jump long failure must install one shared StaticStartSearch (stride={stride}, late_winner={late_winner})"
-            );
-            let work = scan_work(driver.scratch.as_ref().unwrap());
-            let matches =
-                driver.scratch.as_ref().unwrap().partition.next_match_number - 1;
+            assert!(completed && saw_search);
+            let s = driver.scratch.as_ref().unwrap();
+            let (work, matches) =
+                (scan_work(s), (s.partition.next_match_number - 1) as usize);
             driver.flush_output(rows, true, None)?;
-            if late_winner {
+            let span = (!driver.pending_output.is_empty()).then(|| {
                 let out = driver.concat_output();
                 let ids = out.column(0).as_primitive::<UInt32Type>().values();
-                // First A B C+ after the C gap at `c_gap`: B is the first multiple of stride > c_gap, so A is B - 1.
-                let expected_b = (c_gap / stride + 1) * stride;
-                assert_eq!(ids.first().copied(), Some((expected_b - 1) as u32));
-                assert_eq!(ids.last().copied(), Some((rows - 1) as u32));
-            } else {
-                assert!(driver.pending_output.is_empty());
-            }
-            Ok((work, matches as usize))
+                (ids[0], *ids.last().unwrap())
+            });
+            Ok((work, span, matches))
         };
 
-        for stride in [16, 2] {
-            let (work_1024, out_1024) = run(1024, stride, false)?;
-            let (work_2048, out_2048) = run(2048, stride, false)?;
-            assert_eq!((out_1024, out_2048), (0, 0));
+        for (stride, expected_late) in [(16, (527, 1023)), (2, (513, 1023))] {
+            let (work_1024, span_fail, m_fail) = run(1024, stride, false)?;
+            let (work_2048, span_fail2, m_fail2) = run(2048, stride, false)?;
+            assert_eq!((span_fail, m_fail, span_fail2, m_fail2), (None, 0, None, 0));
             assert!(
                 work_1024 >= 1024 && work_2048 <= work_1024 * 2 + work_1024 / 4,
-                "stride={stride}: expected linear work with bounded jumps: work_1024={work_1024}, work_2048={work_2048}"
+                "stride={stride}: work_1024={work_1024}, work_2048={work_2048}"
             );
-            let (_, late_rows) = run(1024, stride, true)?;
-            assert_eq!(late_rows, 1);
+            assert_eq!(run(1024, stride, true)?.1, Some(expected_late));
         }
         Ok(())
     }

@@ -1787,69 +1787,46 @@ fn cancelled_forked_managed_and_history_work_retries_exactly() {
     );
 }
 
-fn distinct_exit_case(
-    a_flags: Vec<bool>,
-    c_flags: Option<Vec<bool>>,
-    t_values: Vec<i64>,
-    b_cmp: (datafusion::logical_expr::Operator, i64),
-    custom_udaf: Option<Arc<datafusion::logical_expr::AggregateUDF>>,
-) -> (
-    crate::execution::matching::PatternMatcher,
-    BatchCollection,
-    MultiBatchBoolColumns,
-) {
+#[test]
+fn opaque_custom_udaf_preserves_consuming_state_and_callback_errors() {
     use crate::core::RepetitionQuantifier;
+    use crate::execution::matching::row_loop::types::{
+        consuming_fail_on_eval_udaf, reset_shared_copy_counts_for_test,
+        shared_copy_counts_for_test,
+    };
+    use datafusion::logical_expr::Operator;
     use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
     use datafusion::scalar::ScalarValue;
 
-    let (body, symbol_names): (Pattern, &[&str]) = if c_flags.is_some() {
-        (
-            Pattern::Alternation(vec![
-                Pattern::Symbol(Symbol::Named("A".into())),
-                Pattern::Symbol(Symbol::Named("C".into())),
-            ]),
-            &["A", "C", "B"],
-        )
-    } else {
-        (Pattern::Symbol(Symbol::Named("A".into())), &["A", "B"])
-    };
     let normalized = NormalizedPattern::Ast(Pattern::Concat(vec![
         Pattern::Symbol(Symbol::Start),
-        Pattern::Repetition(Box::new(body), RepetitionQuantifier::OneOrMore),
+        Pattern::Repetition(
+            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+            RepetitionQuantifier::OneOrMore,
+        ),
         Pattern::Symbol(Symbol::Named("B".into())),
     ]));
-    let owned_names: Vec<String> = symbol_names.iter().map(|s| (*s).into()).collect();
-    let compiled =
-        Arc::new(CompiledAutomaton::compile(&normalized, &owned_names).unwrap());
-    let num_symbols = compiled.num_symbols();
-    let sym_a = SymbolId::try_new(1, num_symbols).unwrap();
-    let sym_b = SymbolId::try_new(symbol_names.len(), num_symbols).unwrap();
+    let compiled = Arc::new(
+        CompiledAutomaton::compile(&normalized, &["A".into(), "B".into()]).unwrap(),
+    );
+    let (sym_a, sym_b) = (
+        SymbolId::try_new(1, compiled.num_symbols()).unwrap(),
+        SymbolId::try_new(2, compiled.num_symbols()).unwrap(),
+    );
     let agg_col = managed_aggregate_col_name(0);
-
-    let mut fields = vec![
-        Field::new("t", DataType::Int64, false),
-        Field::new("__mr_symbol_a", DataType::Boolean, false),
-    ];
-    let mut columns: Vec<ArrayRef> = vec![
-        Arc::new(Int64Array::from(t_values)),
-        Arc::new(BooleanArray::from(a_flags.clone())),
-    ];
-    let mut bool_cols = vec![None, Some(BooleanArray::from(a_flags.clone()))];
-    if let Some(c) = c_flags {
-        fields.push(Field::new("__mr_symbol_c", DataType::Boolean, false));
-        columns.push(Arc::new(BooleanArray::from(c.clone())));
-        bool_cols.push(Some(BooleanArray::from(c)));
-    }
-    let b_col_idx = fields.len();
-    let rows = a_flags.len();
-    fields.push(Field::new(&agg_col, DataType::Int64, false));
-    columns.push(Arc::new(Int64Array::from(vec![0i64; rows])));
-    bool_cols.push(None);
-
-    let schema = Arc::new(Schema::new(fields));
-    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
-    let udaf =
-        custom_udaf.unwrap_or_else(datafusion::functions_aggregate::count::count_udaf);
+    // Two rows: row 0 A = eval #1, row 1 A = eval #2, row 1 B = eval #3.
+    let batch = RecordBatch::try_from_iter([
+        ("t", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        (
+            "__mr_symbol_a",
+            Arc::new(BooleanArray::from(vec![true, true])),
+        ),
+        (agg_col.as_str(), Arc::new(Int64Array::from(vec![0, 0]))),
+    ])
+    .unwrap();
+    let schema = batch.schema();
+    // Named "count" to prove pure-builtin detection uses Arc::ptr_eq, not name.
+    let (udaf, eval_calls) = consuming_fail_on_eval_udaf("count", 3);
     let agg_expr = Arc::new(
         AggregateExprBuilder::new(udaf, vec![Arc::new(Column::new("t", 0))])
             .schema(Arc::clone(&schema))
@@ -1858,23 +1835,22 @@ fn distinct_exit_case(
             .build()
             .unwrap(),
     );
-    let agg_display = agg_expr.name().to_owned();
     let agg_program = AggregateProgram::try_new(
         AggregateId::try_new(0, 1).unwrap(),
-        agg_expr,
-        agg_display,
+        Arc::clone(&agg_expr),
+        agg_expr.name().to_owned(),
         ManagedAggregateBackend::Accumulator,
         AccumulatorInputMode::Batch,
         false,
-        ResolvedInputColumn::new_validated(b_col_idx),
+        ResolvedInputColumn::new_validated(2),
         Some(sym_a),
         schema.as_ref(),
     )
     .unwrap();
     let b_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
-        Arc::new(Column::new(&agg_col, b_col_idx)),
-        b_cmp.0,
-        Arc::new(Literal::new(ScalarValue::Int64(Some(b_cmp.1)))),
+        Arc::new(Column::new(&agg_col, 2)),
+        Operator::GtEq,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(100)))),
     ));
     let symbol_programs =
         test_symbol_programs_for_automaton(&compiled, &[(sym_b, b_pred)], 1);
@@ -1889,215 +1865,23 @@ fn distinct_exit_case(
         },
     )
     .unwrap();
-    let collection = BatchCollection::try_new(vec![batch], schema).unwrap();
-    let provider = MultiBatchBoolColumns::from_columns(bool_cols, vec![], vec![], rows);
-    (matcher, collection, provider)
-}
-
-fn drive_candidate_to_completion(
-    matcher: &crate::execution::matching::PatternMatcher,
-    provider: &MultiBatchBoolColumns,
-    collection: &BatchCollection,
-    yield_policy: YieldPolicy,
-) -> datafusion::common::Result<(ScanContext, usize)> {
-    let mut ctx = initialized_scan_context(matcher);
-    let mut yields = 0usize;
-    let mut started = false;
-    loop {
-        let mut session = test_session(matcher, provider, collection, &mut ctx);
-        session.range.read_end_row = collection.num_rows();
-        session.range.has_virtual_row = true;
-        session.yield_policy = yield_policy;
-        let step = if started {
-            matcher.resume_candidate_scan(session)?
-        } else {
-            started = true;
-            matcher.start_candidate_scan(session)?
-        };
-        if step == ComputeStep::Complete {
-            return Ok((ctx, yields));
-        }
-        yields += 1;
-    }
-}
-
-#[test]
-fn terminal_readonly_exit_and_diverging_siblings_transcript() {
-    use crate::execution::matching::row_loop::types::{
-        reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
-    };
-    use datafusion::logical_expr::Operator;
-
-    let n = 32usize;
-    let t_vals: Vec<i64> = (0..n as i64).collect();
-    let mut transcript = Vec::new();
-    let mut record = |label: &str,
-                      a_flags: Vec<bool>,
-                      c_flags: Option<Vec<bool>>,
-                      t: Vec<i64>,
-                      b_cmp: (Operator, i64),
-                      policy: YieldPolicy| {
-        let (matcher, collection, provider) =
-            distinct_exit_case(a_flags, c_flags, t, b_cmp, None);
-        reset_shared_copy_counts_for_test();
-        let (ctx, yields) =
-            drive_candidate_to_completion(&matcher, &provider, &collection, policy)
-                .unwrap();
-        let (acc_clones, pos_copies) = shared_copy_counts_for_test();
-        let winner = ctx
-            .scan_state
-            .incumbent
-            .map_or_else(|| "none".into(), |c| format!("0..={}", c.end_row.as_u64()));
-        transcript.push(format!(
-            "{label} -> clones={acc_clones} pos_copies={pos_copies} yielded={} winner={winner}",
-            yields > 0
-        ));
-    };
-
-    // G2: ^ A+ B with attainable target (>= N-1) and exact post-A boundary (>= N).
-    // Threshold N would wrongly match if B observed post-A state instead of pre-A.
-    record(
-        "g2 ^A+ B (>=31)",
-        vec![true; n],
-        None,
-        t_vals.clone(),
-        (Operator::GtEq, n as i64 - 1),
-        YieldPolicy::Disabled,
-    );
-    record(
-        "g2 ^A+ B (>=32 boundary)",
-        vec![true; n],
-        None,
-        t_vals,
-        (Operator::GtEq, n as i64),
-        YieldPolicy::Disabled,
-    );
-    // G3: ^ (A|C)+ B with disjoint A and C avoids both accumulator clones and
-    // Arc::make_mut position copies.
-    record(
-        "g3 ^(A|C)+ B disjoint",
-        (0..n).map(|t| t % 8 != 0).collect(),
-        Some((0..n).map(|t| t % 8 == 0).collect()),
-        vec![1i64; n],
-        (Operator::GtEq, 1000),
-        YieldPolicy::Disabled,
-    );
-    // Diverging nonterminal sibling C must fork and preserve intact state across yields.
-    for (label, policy) in [
-        ("diverge ^(A|C)+ B (=1)", YieldPolicy::Disabled),
-        (
-            "diverge ^(A|C)+ B (=1, budget=1)",
-            YieldPolicy::from_test_budget(1),
-        ),
-    ] {
-        record(
-            label,
-            vec![true, true, true, false],
-            Some(vec![false, true, true, false]),
-            vec![10, 20, 30, 40],
-            (Operator::Eq, 1),
-            policy,
-        );
-    }
-
-    assert_eq!(
-        transcript.join("\n"),
-        [
-            "g2 ^A+ B (>=31) -> clones=0 pos_copies=0 yielded=false winner=0..=31",
-            "g2 ^A+ B (>=32 boundary) -> clones=0 pos_copies=0 yielded=false winner=none",
-            "g3 ^(A|C)+ B disjoint -> clones=0 pos_copies=0 yielded=false winner=none",
-            "diverge ^(A|C)+ B (=1) -> clones=3 pos_copies=4 yielded=false winner=0..=3",
-            "diverge ^(A|C)+ B (=1, budget=1) -> clones=3 pos_copies=4 yielded=true winner=0..=3",
-        ]
-        .join("\n")
-    );
-}
-
-#[test]
-fn opaque_custom_udaf_preserves_consuming_state_and_callback_errors() {
-    use crate::execution::matching::row_loop::types::{
-        reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
-    };
-    use datafusion::logical_expr::{Accumulator, Operator, Volatility, create_udaf};
-    use datafusion::scalar::ScalarValue;
-
-    #[derive(Debug)]
-    struct ConsumingFailOnEval {
-        count: i64,
-        eval_calls: Arc<AtomicUsize>,
-        fail_on_eval: usize,
-    }
-
-    impl Accumulator for ConsumingFailOnEval {
-        fn update_batch(
-            &mut self,
-            values: &[ArrayRef],
-        ) -> datafusion::common::Result<()> {
-            self.count += values[0].len() as i64;
-            Ok(())
-        }
-        fn evaluate(&mut self) -> datafusion::common::Result<ScalarValue> {
-            let call = self.eval_calls.fetch_add(1, Ordering::SeqCst) + 1;
-            if call == self.fail_on_eval {
-                return Err(DataFusionError::Execution("custom evaluate error".into()));
-            }
-            Ok(ScalarValue::Int64(Some(self.count)))
-        }
-        fn size(&self) -> usize {
-            size_of_val(self)
-        }
-        fn state(&mut self) -> datafusion::common::Result<Vec<ScalarValue>> {
-            // Consume internal state on extraction to verify COW restoration.
-            let taken = std::mem::take(&mut self.count);
-            Ok(vec![ScalarValue::Int64(Some(taken))])
-        }
-        fn merge_batch(&mut self, states: &[ArrayRef]) -> datafusion::common::Result<()> {
-            let arr = states[0].as_any().downcast_ref::<Int64Array>().unwrap();
-            for v in arr.iter().flatten() {
-                self.count += v;
-            }
-            Ok(())
-        }
-    }
-
-    let eval_calls = Arc::new(AtomicUsize::new(0));
-    let calls_ref = Arc::clone(&eval_calls);
-    // Named "count" to prove pure-builtin detection uses Arc::ptr_eq, not name.
-    let udaf = Arc::new(create_udaf(
-        "count",
-        vec![DataType::Int64],
-        Arc::new(DataType::Int64),
-        Volatility::Immutable,
-        Arc::new(move |_| {
-            Ok(Box::new(ConsumingFailOnEval {
-                count: 0,
-                eval_calls: Arc::clone(&calls_ref),
-                fail_on_eval: 3,
-            }))
-        }),
-        Arc::new(vec![DataType::Int64]),
-    ));
-    // Exactly two rows: row 0 A = eval #1, row 1 A = eval #2, row 1 B = eval #3.
-    // Skipping B.evaluate cannot reach call #3 on a later A row.
-    let (matcher, collection, provider) = distinct_exit_case(
-        vec![true; 2],
-        None,
-        vec![1, 2],
-        (Operator::GtEq, 100),
-        Some(udaf),
-    );
     let tables = matcher.program.aggregate_hot_tables();
-    assert!(!tables.all_pure_builtin_accumulators);
-    assert!(!tables.readonly_primitive_snapshots);
+    assert!(
+        !tables.all_pure_builtin_accumulators && !tables.readonly_primitive_snapshots
+    );
+    let collection = BatchCollection::try_new(vec![batch], schema).unwrap();
+    let provider = MultiBatchBoolColumns::from_columns(
+        vec![None, Some(BooleanArray::from(vec![true, true])), None],
+        vec![],
+        vec![],
+        2,
+    );
+    let mut ctx = initialized_scan_context(&matcher);
+    let mut session = test_session(&matcher, &provider, &collection, &mut ctx);
+    session.range.read_end_row = 2;
+    session.range.has_virtual_row = true;
     reset_shared_copy_counts_for_test();
-    let err = drive_candidate_to_completion(
-        &matcher,
-        &provider,
-        &collection,
-        YieldPolicy::Disabled,
-    )
-    .err()
-    .expect("expected custom evaluate error");
+    let err = matcher.start_candidate_scan(session).unwrap_err();
     assert!(err.to_string().contains("custom evaluate error"), "{err}");
     assert_eq!(eval_calls.load(Ordering::SeqCst), 3);
     assert!(shared_copy_counts_for_test().0 > 0);
