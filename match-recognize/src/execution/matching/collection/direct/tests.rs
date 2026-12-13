@@ -242,6 +242,125 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
 }
 
 #[test]
+fn contiguous_suffix_loop_omits_runs_for_offset_edges_and_keeps_linear_work() -> Result<()>
+{
+    use crate::execution::matching::ExecutableEdge;
+    use datafusion::arrow::array::Array;
+
+    let offset_output = |schema: &Schema, compiled: &CompiledAutomaton, sym: SymbolId| {
+        ExecutableOutputPlan::try_direct_counts(
+            schema,
+            MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+            Arc::from([]),
+            vec![
+                ExecutableDirectCountSummary::new_edge_spec(
+                    MatchSummaryField::new(
+                        0,
+                        Arc::new(Field::new("f1", DataType::UInt64, true)),
+                    ),
+                    Some(sym),
+                    ExecutableEdge {
+                        input_column: 0,
+                        last: false,
+                        logical_offset: 1,
+                        physical_shift: 0,
+                        default_value: None,
+                    },
+                ),
+                ExecutableDirectCountSummary::new_edge_spec(
+                    MatchSummaryField::new(
+                        1,
+                        Arc::new(Field::new("l1", DataType::UInt64, true)),
+                    ),
+                    Some(sym),
+                    ExecutableEdge {
+                        input_column: 0,
+                        last: true,
+                        logical_offset: 1,
+                        physical_shift: 0,
+                        default_value: None,
+                    },
+                ),
+            ],
+            compiled,
+        )
+    };
+
+    let run_single = |rows: usize| -> Result<u64> {
+        let pattern = NormalizedPattern::Ast(Pattern::Repetition(
+            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+            RepetitionQuantifier::OneOrMore,
+        ));
+        let words = vec![2u64; rows];
+        let mut fixture =
+            static_packed_fixture(pattern, &["A"], &[&words], |input, _| {
+                input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
+            })?;
+        let a = SymbolId::try_new(1, fixture.compiled.num_symbols()).unwrap();
+        fixture.output =
+            offset_output(fixture.collection.schema().as_ref(), &fixture.compiled, a)?;
+        let runner = fixture.runner(rows + 1, YieldPolicy::Disabled)?;
+        assert_eq!(
+            runner.driver.classifier_demand,
+            ClassifierDemand::Symbols(a.packed_membership_bit().unwrap())
+        );
+        drop(runner);
+        let (driver, out) = drive_collection_to_completion(
+            &mut fixture,
+            rows + 1,
+            YieldPolicy::Disabled,
+            10_000,
+            true,
+        )?;
+        let f1 = out
+            .column(0)
+            .as_primitive::<datafusion::arrow::datatypes::UInt64Type>();
+        let l1 = out
+            .column(1)
+            .as_primitive::<datafusion::arrow::datatypes::UInt64Type>();
+        assert_eq!(out.num_rows(), rows);
+        assert_eq!(f1.value(0), 2);
+        assert_eq!(l1.value(0), 2);
+        assert!(f1.is_null(rows - 1));
+        assert!(l1.is_null(rows - 1));
+        Ok(driver
+            .scratch
+            .as_ref()
+            .unwrap()
+            .scan_state
+            .governor
+            .progress_epoch_for_observation())
+    };
+    let work_128 = run_single(128)?;
+    let work_256 = run_single(256)?;
+    assert!(
+        work_128 >= 128 && work_256 <= work_128 * 2 + work_128 / 4,
+        "expected linear work with contiguous offset edges: work_128={work_128}, work_256={work_256}"
+    );
+
+    // Non-contiguous multi-symbol suffix loop must keep runs for named offset edges.
+    let alt_pattern = NormalizedPattern::Ast(Pattern::Repetition(
+        Box::new(Pattern::Alternation(vec![
+            Pattern::Symbol(Symbol::Named("A".into())),
+            Pattern::Symbol(Symbol::Named("B".into())),
+        ])),
+        RepetitionQuantifier::OneOrMore,
+    ));
+    let mut alt =
+        static_packed_fixture(alt_pattern, &["A", "B"], &[&[2u64, 4, 2]], |input, _| {
+            input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
+        })?;
+    let a = SymbolId::try_new(1, alt.compiled.num_symbols()).unwrap();
+    alt.output = offset_output(alt.collection.schema().as_ref(), &alt.compiled, a)?;
+    let alt_runner = alt.runner(16, YieldPolicy::Disabled)?;
+    assert_eq!(
+        alt_runner.driver.classifier_demand,
+        ClassifierDemand::AllWithCaptures(a.packed_membership_bit().unwrap())
+    );
+    Ok(())
+}
+
+#[test]
 fn packed_single_symbol_budget_exhaustion_makes_progress() -> Result<()> {
     let q = COARSE_WORK_BATCH_SIZE;
     for (rows, budget, matching_rows, prior_work) in

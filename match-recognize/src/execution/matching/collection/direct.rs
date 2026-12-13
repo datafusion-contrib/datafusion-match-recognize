@@ -271,9 +271,16 @@ impl<'a> ClosedDirectDriver<'a> {
         // decline on NaN or decimal overflow; `try_publish_bound_winner` hands
         // off those rare winners to `LaneRunner` with full symbol runs.
         let cells = matcher.bound_state_cells();
-        let base_demand = accumulator.compact_demand_for_registers(|id, ty| {
-            cells.get(id).is_some_and(|c| c.may_have_winning_value(ty))
-        });
+        // A single-symbol suffix loop assigns that label to every row of every
+        // match (and 0 to every other label), so captured endpoints answer
+        // nonzero offsets and named reductions without retaining runs.
+        let all_symbols_contiguous = program
+            .suffix_reuse
+            .is_some_and(|reuse| reuse.body_mask.count_ones() == 1);
+        let base_demand = accumulator
+            .compact_demand_for_registers(all_symbols_contiguous, |id, ty| {
+                cells.get(id).is_some_and(|c| c.may_have_winning_value(ty))
+            });
         let mut classifier_demand = match after_match_skip {
             ResolvedAfterMatchSkip::ToFirst { symbol_id, .. }
             | ResolvedAfterMatchSkip::ToLast { symbol_id, .. } => {

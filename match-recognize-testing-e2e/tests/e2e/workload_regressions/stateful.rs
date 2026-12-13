@@ -422,3 +422,65 @@ async fn extrema_presence_tracker_preserves_null_shared_sum_avg_and_reachable_se
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn contiguous_offset_measures_preserve_nulls_missing_offsets_batches_and_sparse_gaps()
+-> TestResult<()> {
+    for batch_rows in [64, 5] {
+        let (runtime, pool) = runtime(32 * 1024 * 1024)?;
+        let ctx = context(runtime, batch_rows, 1)?;
+        let sql_named = "WITH src AS (
+                SELECT value AS t,
+                       CASE WHEN value % 3 = 1 THEN CAST(NULL AS BIGINT) ELSE value * 10 END AS u
+                FROM range(0, 16)
+            )
+            SELECT mn, f1, l1 FROM src MATCH_RECOGNIZE (
+                ORDER BY t
+                MEASURES MATCH_NUMBER() AS mn, FIRST(A.u, 1) AS f1, LAST(A.u, 1) AS l1
+                ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW
+                PATTERN (A+) DEFINE A AS t >= 0
+            ) ORDER BY mn";
+        let sql_unqualified = sql_named
+            .replace("FIRST(A.u, 1)", "FIRST(u, 1)")
+            .replace("LAST(A.u, 1)", "LAST(u, 1)");
+        let named = ctx.sql(sql_named).await?.collect().await?;
+        let unqual = ctx.sql(&sql_unqualified).await?.collect().await?;
+        let named_rows = convert_batches(named[0].schema().as_ref(), named, false)?;
+        let unqual_rows = convert_batches(unqual[0].schema().as_ref(), unqual, false)?;
+        assert_eq!(named_rows, unqual_rows, "batch_rows={batch_rows}");
+        assert_eq!(named_rows.len(), 16);
+        assert_eq!(named_rows[0], vec!["1", "NULL", "140"]);
+        assert_eq!(named_rows[15], vec!["16", "NULL", "NULL"]);
+
+        // Sparse label counterexample: A occurrences straddle B gaps.
+        let sparse = ctx
+            .sql(
+                "WITH src AS (SELECT value AS t, value * 10 AS u FROM range(0, 6))
+                 SELECT mn, f1, l1 FROM src MATCH_RECOGNIZE (
+                     ORDER BY t
+                     MEASURES MATCH_NUMBER() AS mn, FIRST(A.u, 1) AS f1, LAST(A.u, 1) AS l1
+                     ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW
+                     PATTERN ((A | B)+)
+                     DEFINE A AS t % 2 = 0, B AS t % 2 = 1
+                 ) ORDER BY mn",
+            )
+            .await?
+            .collect()
+            .await?;
+        let sparse_rows = convert_batches(sparse[0].schema().as_ref(), sparse, false)?;
+        assert_eq!(
+            sparse_rows,
+            vec![
+                vec!["1", "20", "20"],
+                vec!["2", "40", "20"],
+                vec!["3", "40", "20"],
+                vec!["4", "NULL", "NULL"],
+                vec!["5", "NULL", "NULL"],
+                vec!["6", "NULL", "NULL"],
+            ],
+            "batch_rows={batch_rows}"
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}
