@@ -386,6 +386,33 @@ have observable effects.
 For closed end-anchored searches, an interior-reachability proof can also skip
 starts before the contiguous trailing suffix of the pattern's static alphabet.
 
+### Greedy prefixes with aggregate conditions
+
+For a static greedy prefix such as `A+` or `(A | C){2,}`, extending a
+later start back to the beginning of the run preserves its symbol choices.
+At a given exit row each prefix aggregate then sees a superset of its inputs.
+For example, if `latency >= MIN(A.latency)` fails, dropping earlier rows
+can only raise the minimum or leave it unchanged. An all-NULL suffix yields
+NULL, which also fails.
+
+The Lane compiler checks that every continuing edge uses a prefix symbol.
+Each terminal exit outside the prefix must leave registers unchanged and
+be static or have a direct predicate that stays rejected on subsets. This
+covers alternatives such as `(A | C)+ (B | D)`. DirectLinear, inline forks
+and resumable Lane scans can skip the failed run. After a winner they can
+advance past its losing extension only with `SKIP PAST LAST ROW`.
+
+The compiler tracks which way values can move as the prefix shrinks.
+`MIN` can increase, while `MAX` and `COUNT` can decrease. Ordered comparisons
+can combine two aggregates, and `AND` or `OR` can combine these tests with
+static guards. For example, with `INT` inputs,
+`MAX(A.x)::BIGINT >= 2 * MIN(A.x)::BIGINT + 3` qualifies. Integer bounds
+must prove that every intermediate fits its declared width. Direct floating
+extrema use the same NaN ordering as comparisons. Decimal128 extrema can
+also be compared directly. Floating arithmetic, possible integer wraparound,
+non-strict tests such as `MIN(A.x) IS NULL`, and evaluations that could
+raise errors or have side effects retain ordinary retries.
+
 <a id="optimistic-capacity-admission"></a>
 
 ### Optimistic capacity admission

@@ -84,13 +84,18 @@ across batches. With `SKIP PAST LAST ROW`, any later winner ends farther ahead.
 The matcher keeps an unfinished extension for possible retries.
 For example, in `(A B)+`, a failed `B` can make the preceding `A` the next start.
 
-To guarantee bounded memory on an endless stream, every reachable cycle in
-that scan must visit an accepting state. Both `(A B)+` and `B A{4,}` qualify
-with suitable predicates such as `A AS MAX(A.qty) - MIN(A.qty) <= 40`.
-Stateful `A+ B` can wait arbitrarily long for its first `B`, so retries may
-need the entire prefix. Static patterns have separate proofs for skipping
-failed starts. Even with bounded memory, a greedy match can delay output
-until the run ends.
+Memory stays bounded on an endless stream if every reachable cycle visits
+an accepting state. Both `(A B)+` and `B A{4,}` qualify with suitable
+predicates such as `A AS MAX(A.qty) - MIN(A.qty) <= 40`.
+
+A static greedy prefix with a [monotone aggregate condition](matching.md#greedy-prefixes-with-aggregate-conditions)
+can also release rows before its first winner. For example, `A+ B` with
+`A AS qty > 0, B AS qty >= MIN(A.qty)` on integers can discard earlier
+batches while waiting for `B`. Reversing the comparison can make a later
+start succeed, so the matcher may need the entire prefix. Branching prefixes
+can also skip retries, but a scan that may restart on General must retain
+its input. Eviction still requires proven Lane capacity. Even with bounded
+memory, a greedy match can delay output until the run ends.
 
 Boundary-only programs, `ALL ROWS PER MATCH WITH UNMATCHED ROWS`, and unbounded
 patterns that lack bounded streaming storage (such as

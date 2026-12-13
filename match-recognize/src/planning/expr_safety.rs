@@ -237,7 +237,8 @@ pub(crate) fn can_precompute(expr: &Expr, schema: &DFSchema) -> bool {
             {
                 coercions.push(node)
             }
-            Expr::Not(_)
+            Expr::Negative(_)
+            | Expr::Not(_)
             | Expr::IsTrue(_)
             | Expr::IsFalse(_)
             | Expr::IsUnknown(_)
@@ -288,6 +289,20 @@ pub(crate) fn can_precompute(expr: &Expr, schema: &DFSchema) -> bool {
                 comparison_is_safe(&binary.left, op, &binary.right, schema, &proven_types)
             }
         },
+        // A widening signed cast rules out the one input that can
+        // overflow negation, even for checked literal evaluation.
+        Expr::Negative(inner) => {
+            let Expr::Cast(cast) = inner.as_ref() else {
+                return false;
+            };
+            let target = cast.field.data_type();
+            let source = scalar_type(&cast.expr, schema, &proven_types).ok();
+            source
+                .as_ref()
+                .and_then(integer_range)
+                .zip(integer_range(target))
+                .is_some_and(|((lo, _), (min, _))| min < 0 && lo > min)
+        }
         Expr::Cast(cast) => {
             scalar_type(&cast.expr, schema, &proven_types).is_ok_and(|source| {
                 input_cast_is_safe(&cast.expr, &source, cast.field.data_type())
@@ -1307,7 +1322,7 @@ pub(crate) fn cast_is_safe(source: &DataType, target: &DataType) -> bool {
     }
 }
 
-fn integer_range(data_type: &DataType) -> Option<(i128, i128)> {
+pub(crate) fn integer_range(data_type: &DataType) -> Option<(i128, i128)> {
     match data_type {
         DataType::Int8 => Some((i8::MIN.into(), i8::MAX.into())),
         DataType::Int16 => Some((i16::MIN.into(), i16::MAX.into())),

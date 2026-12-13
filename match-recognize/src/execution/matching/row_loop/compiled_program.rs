@@ -980,6 +980,19 @@ impl ExecutablePatternVariant {
         self.lane_outcome.program()
     }
 
+    pub(crate) fn has_monotone_exit(&self) -> bool {
+        self.symbol_execution_plan.direct_evaluator
+            && self
+                .lane_scan_program()
+                .is_some_and(|lane| lane.greedy_prefix_covers_continuations)
+    }
+
+    pub(crate) fn can_prune_aggregate_prefix(&self, matcher: &PatternMatcher) -> bool {
+        self.has_monotone_exit()
+            && matcher.program.can_skip_candidate_evaluation()
+            && !matcher.program.config().replay_free_advance_disabled
+    }
+
     #[inline]
     pub(crate) fn enabled_lane_scan_program(
         &self,

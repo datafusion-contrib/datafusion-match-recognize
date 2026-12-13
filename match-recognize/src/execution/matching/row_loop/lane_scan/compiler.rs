@@ -240,6 +240,60 @@ pub(crate) fn try_compile(
     )
 }
 
+/// Any later match in the run could be prefixed with the earlier rows,
+/// retaining its own symbol choices even when alternatives overlap. Every
+/// exit must therefore stay rejected on subsets of each symbol's inputs.
+fn has_monotone_exit(
+    prefix: u64,
+    transitions: &OrderedTransitionTable,
+    programs: &[ExecutableSymbolProgram],
+) -> bool {
+    use crate::execution::matching::{
+        ExecutableIncrementalEvaluator::Direct, ExecutableSymbolEvaluator::Incremental,
+    };
+    if prefix == 0 {
+        return false;
+    }
+    let mut exits = 0;
+    for id in 0..transitions.edge_count() {
+        let edge = transitions.sealed_edge(id);
+        let bit = 1u64 << edge.symbol_id.index();
+        if prefix & bit == 0 {
+            if !transitions.sealed_range(edge.next_state_id).is_empty() {
+                return false;
+            }
+            exits |= bit;
+        }
+    }
+    let symbols = programs.iter().filter_map(ExecutableSymbolProgram::user);
+    let inputs = symbols
+        .clone()
+        .filter(|p| prefix & (1 << p.id().index()) != 0);
+    if !inputs.clone().all(|p| matches!(p.evaluator(), Static)) {
+        return false;
+    }
+    let writers = inputs.flat_map(|p| p.accumulation_program().ops());
+    if writers.clone().any(|w| w.may_overflow_decimal_precision()) {
+        return false;
+    }
+    let mut dynamic = false;
+    for p in symbols.filter(|p| exits & (1 << p.id().index()) != 0) {
+        if !p.accumulation_program().ops().is_empty() {
+            return false;
+        }
+        match p.evaluator() {
+            Static => {}
+            Incremental(Direct { predicate, .. })
+                if predicate.rejects_subsets(writers.clone()) =>
+            {
+                dynamic = true
+            }
+            _ => return false,
+        }
+    }
+    dynamic
+}
+
 /// Build from the same dense symbol table and layout that passed Lane control
 /// admission. The caller checks admission before building ordered transitions.
 pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
@@ -266,14 +320,19 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         .iter()
         .filter_map(ExecutableSymbolProgram::user)
         .all(|p| matches!(p.evaluator(), Static));
+    let monotone_exit = !all_static
+        && has_monotone_exit(facts.greedy_prefix_mask, &transitions, programs);
     let (graph, optimistic_history) = match analyze_graph(compiled, &transitions)? {
         Ok(graph) => (graph, false),
-        Err(LaneRejection::Graph) if facts.can_retire_ordered_siblings || all_static => {
+        Err(LaneRejection::Graph)
+            if facts.can_retire_ordered_siblings || all_static || monotone_exit =>
+        {
             let n = compiled.nfa().state_count();
             let extent_only = facts.extent_only_output
-                && all_static
-                && facts.register_words == 0
-                && navigation_words == 0;
+                && (monotone_exit
+                    || (all_static
+                        && facts.register_words == 0
+                        && navigation_words == 0));
             let (static_live_lanes, can_fork, path_runs_per_lane) = if extent_only {
                 let nfa = compiled.nfa();
                 let live = (0..n)
@@ -284,10 +343,11 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
                     })
                     .count()
                     .max(1);
-                (live, live > 1, 0)
+                // Distinct register values can fork even at one graph state.
+                (live, true, 0)
             } else {
-                // Static predicates are safe to replay. Stateful predicates need
-                // the terminal-choice proof before speculative history is allowed.
+                // Non-simple cycles retain bounded history. A capacity miss
+                // restarts the unpublished candidate through General.
                 let (slots, _, _, _, fixed) = bounded!(resource_layout_with_navigation(
                     1,
                     0,
@@ -448,7 +508,7 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
         exact_capacity,
         greedy_prefix_mask: facts.greedy_prefix_mask,
         direct_open_head_exit_mask: 0,
-        greedy_prefix_covers_continuations: false,
+        greedy_prefix_covers_continuations: monotone_exit,
         sim_dom: Box::new([]),
         shadow_masks: Default::default(),
         bounded_replay_lag: None,

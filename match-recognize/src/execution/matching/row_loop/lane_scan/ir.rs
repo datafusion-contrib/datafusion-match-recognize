@@ -39,7 +39,8 @@ pub(crate) struct LaneScanProgram {
     /// Non-zero bitmask of 1-row leading symbol(s) `P` for greedy-prefix
     /// patterns (`P{m,} T`, `m >= 1`, greedy or redundant-possessive unbounded
     /// prefix, no anchors), enabling local and post-accept replay-floor
-    /// advancement. Runtime still gates activation on `is_purely_static_skippable()`.
+    /// advancement. Runtime requires skippable static predicates or a
+    /// proven monotone exit.
     pub(crate) greedy_prefix_mask: u64,
     /// Non-zero bitmask of terminal accepting symbols for disjoint static
     /// `P{m,} T`-shape programs where `DirectLinear` can safely resolve all
@@ -47,6 +48,8 @@ pub(crate) struct LaneScanProgram {
     /// tail at the last terminating symbol.
     pub(crate) direct_open_head_exit_mask: u64,
     /// True when every reachable continuing edge implies `greedy_prefix_mask`.
+    /// For non-static programs, this is set only when every non-prefix exit
+    /// also passed the monotone-exit check in `has_monotone_exit`.
     pub(crate) greedy_prefix_covers_continuations: bool,
     /// Bit `p` in `sim_dom[q]` means primary state `p` covers shadow state `q`
     /// in `PhysicalInterior`.

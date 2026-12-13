@@ -200,7 +200,25 @@ impl ClosedDirectDriver<'_> {
         let quantum = self.quantum;
         let yield_policy = self.yield_policy;
         let start_anchored = program.requires_partition_start();
-        let threshold = lane_scan::start_search::graph_work_threshold(variant, matcher);
+        let monotone_exit = variant.can_prune_aggregate_prefix(matcher);
+        // A later greedy winner would have displaced the incumbent. An
+        // overlapping skip can still need earlier exits inside this run.
+        let past_last = matches!(
+            matcher.program.after_match_skip(),
+            ResolvedAfterMatchSkip::PastLastRow
+        );
+        let advance_floor = |next: &mut usize, matched: bool, end| {
+            if monotone_exit && (!matched || past_last) {
+                *next = (*next).max(end);
+            }
+        };
+        // The floor already covers the failed run. Only search again when
+        // some of its starts still need a static feasibility check.
+        let threshold = if monotone_exit {
+            None
+        } else {
+            lane_scan::start_search::graph_work_threshold(variant, matcher)
+        };
         let share_failure = |start: usize, end: usize| {
             (end - start >= threshold?).then_some(BatchOutcome::Done(
                 ClosedSegmentOutcome::Handoff {
@@ -214,11 +232,7 @@ impl ClosedDirectDriver<'_> {
                 || (!bool_slice.is_empty()
                     && (eager_bitmap & start_mask & !self.and_guarded_mask) == 0));
         let suffix_reuse = program.suffix_reuse.filter(|_| {
-            matches!(self.classifier_demand, ClassifierDemand::Symbols(_))
-                && !matches!(
-                    matcher.program.after_match_skip(),
-                    ResolvedAfterMatchSkip::PastLastRow
-                )
+            !past_last && matches!(self.classifier_demand, ClassifierDemand::Symbols(_))
         });
         let can_retire = variant.can_retire_ordered_siblings || suffix_reuse.is_some();
         let symbol_programs = variant.symbol_programs();
@@ -762,6 +776,7 @@ impl ClosedDirectDriver<'_> {
                                         ));
                                     }
                                 };
+                                advance_floor(row_idx, matched, end);
                                 self.routes.record_inline_lane(matched, bound.is_some());
                                 if !matched
                                     && !rejected_payload
@@ -878,6 +893,7 @@ impl ClosedDirectDriver<'_> {
                         } else {
                             *row_idx = cand_start + 1;
                         }
+                        advance_floor(row_idx, matched, self.cursor.next_row());
                         self.routes
                             .record_continuous(matched, advanced, bound.is_some());
                         break;

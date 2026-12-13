@@ -15,11 +15,198 @@
 
 use std::path::Path;
 
-use datafusion::physical_plan::display::DisplayableExecutionPlan;
+use datafusion::physical_plan::{ExecutionPlan, display::DisplayableExecutionPlan};
 use match_recognize_test_utils::engines::test_cases::parse_test_case_file;
 
 use super::support::confidence::{matcher_metric, run_query_lines, run_query_with_plan};
 use super::support::*;
+
+fn candidate_scans(plan: &dyn ExecutionPlan) -> usize {
+    matcher_metric(plan, "route.scan.specialized")
+        + matcher_metric(plan, "route.scan.generic")
+}
+
+#[tokio::test]
+async fn monotone_exits_skip_the_failed_run_after_a_late_match() -> TestResult<()> {
+    // Row 256 closes the first run, exactly at a batch boundary when split.
+    // The following 255 rows must fail without trying each suffix.
+    for (batch, slice) in [(1024, 0), (128, 1)] {
+        let mut config = MatchRecognizeConfig::default();
+        config.limits.yield_slice_micros = slice;
+        let ctx = ConfidenceContextBuilder::new(batch, 1, config)
+            .build()
+            .await?;
+        for (repeat, exit) in [
+            ("+", "v >= MIN(A.x)"),
+            ("{3,}", "MAX(A.x) > 100"),
+            ("+", "COUNT(A.*) >= 256"),
+            ("+", "v >= 2 * MIN(A.x)::BIGINT"),
+            ("+", "202 <= 2 * MAX(A.x)::BIGINT"),
+            ("+", "MAX(A.x)::BIGINT - MIN(A.x)::BIGINT >= 1"),
+            ("+", "v >= MIN(A.x)::BIGINT + 40"),
+            ("+", "v >= 2 * MIN(A.x)::BIGINT + 3"),
+            ("+", "MAX(A.x)::BIGINT - 100 >= 100"),
+            ("+", "-2 * MAX(A.x)::BIGINT <= -400"),
+            ("+", "-MAX(A.x)::BIGINT <= -200"),
+            ("+", "MAX(A.x)::BIGINT >= 2 * MIN(A.x)::BIGINT"),
+            ("+", "t > 0 AND (COUNT(A.*) >= 256 OR MAX(A.x) >= 200)"),
+        ] {
+            let query = format!(
+                "WITH events AS (
+                     SELECT value AS t, CASE WHEN value = 256 THEN 250 ELSE 0 END AS v,
+                            CAST(CASE WHEN value = 255 THEN 200
+                                      WHEN value % 2 = 0 THEN 100 END AS INT) AS x
+                     FROM range(0, 512)
+                 )
+                 SELECT * FROM events MATCH_RECOGNIZE (
+                     ORDER BY t MEASURES FIRST(A.t) AS lo, LAST(B.t) AS hi
+                     ONE ROW PER MATCH PATTERN (A{repeat} B)
+                     DEFINE A AS t <> 256, B AS {exit}
+                 )"
+            );
+            let label = format!("batch={batch}, {exit}");
+            let (rows, plan) = run_query_with_plan(&ctx, &query, &label).await?;
+            assert_eq!(rows, ["0 256"], "{label}");
+            let starts = candidate_scans(plan.as_ref());
+            assert!((2..=3).contains(&starts), "{label}, starts={starts}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn monotone_alternatives_preserve_exit_order_and_skip() -> TestResult<()> {
+    // At row 4 both exits work until start 3, where only C contributed.
+    // The alternating tail contains no later winner.
+    let count = "COUNT(*) AS n";
+    let edges = "FIRST(t) AS lo, LAST(t) AS hi, CLASSIFIER() AS cls";
+    for (batch, len, measures, repeat, skip, expected) in [
+        (1024, 129, count, "+", "PAST LAST ROW", &["5"][..]),
+        (8, 129, count, "{2,}", "TO NEXT ROW", &["5", "4", "3"]),
+        (2, 8, edges, "+", "PAST LAST ROW", &["0 4 B"]),
+        (
+            1024,
+            8,
+            edges,
+            "+",
+            "TO NEXT ROW",
+            &["0 4 B", "1 4 B", "2 4 B", "3 4 D"],
+        ),
+    ] {
+        let ctx =
+            ConfidenceContextBuilder::new(batch, 1, MatchRecognizeConfig::default())
+                .build()
+                .await?;
+        // An overlapping prefix at row 1 forces the direct cursor to fork.
+        let a = if measures == count {
+            "k = 0 OR t = 1"
+        } else {
+            "k = 0"
+        };
+        let query = format!(
+            "WITH events AS (
+                 SELECT value AS t, value % 2 AS k,
+                        CASE WHEN value = 4 THEN 2 ELSE 1 END AS x
+                 FROM range(0, {len})
+             )
+             SELECT * FROM events MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES {measures}
+                 ONE ROW PER MATCH AFTER MATCH SKIP {skip}
+                 PATTERN ((A | C){repeat} (B | D))
+                 DEFINE A AS {a}, C AS k = 1, B AS x > MIN(A.x), D AS x > MIN(C.x)
+             )"
+        );
+        let (rows, plan) = run_query_with_plan(&ctx, &query, skip).await?;
+        assert_eq!(rows, expected, "{query}");
+        let starts = candidate_scans(plan.as_ref());
+        assert!(starts <= rows.len() + 1, "starts={starts}, {query}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aggregate_exit_retries_preserve_later_matches_and_errors() -> TestResult<()> {
+    let query = |values: &str, exit: &str| {
+        format!(
+            "WITH events(t,x) AS (VALUES {values})
+             SELECT * FROM events MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES FIRST(A.t) AS lo, LAST(B.t) AS hi
+                 ONE ROW PER MATCH PATTERN (A+ B)
+                 DEFINE A AS t >= 0, B AS {exit}
+             )"
+        )
+    };
+    for batch in [2, 1024] {
+        let ctx =
+            ConfidenceContextBuilder::new(batch, 1, MatchRecognizeConfig::default())
+                .build()
+                .await?;
+        // A winner still has to respect an overlapping skip.
+        let overlap = query("(0,1),(1,1),(2,2),(3,1)", "x > MIN(A.x)").replace(
+            "ONE ROW PER MATCH",
+            "ONE ROW PER MATCH AFTER MATCH SKIP TO NEXT ROW",
+        );
+        assert_eq!(
+            run_query_lines(&ctx, &overlap, "overlap").await?,
+            ["0 2", "1 2"]
+        );
+        let nan = "(0, CAST('NaN' AS DOUBLE)), (1, 1.0), (2, 1.0)";
+        for (values, exit, expected) in [
+            ("(0,1),(1,9),(2,2)", "x < MIN(A.x)", "1 2"),
+            ("(0,9),(1,1),(2,2)", "x > MAX(A.x)", "1 2"),
+            (
+                "(0,9),(1,1),(2,2)",
+                "COUNT(A.*) > 10 OR x > MAX(A.x)",
+                "1 2",
+            ),
+            ("(0,0),(1,0),(2,1)", "COUNT(A.*) <= x", "1 2"),
+            ("(0,1),(1,NULL),(2,NULL)", "MIN(A.x) IS NULL", "1 2"),
+            (nan, "x <= MAX(A.x)", "0 2"),
+            (nan, "x >= MAX(A.x)", "1 2"),
+            // Wrapping arithmetic breaks monotonicity in either direction.
+            (
+                "(0,1),(1,9223372036854775807),(2,1)",
+                "0 >= 2 * MIN(A.x)",
+                "1 2",
+            ),
+            (
+                "(0,CAST('-9223372036854775808' AS BIGINT)),(1,1),(2,5),(3,5)",
+                "MAX(A.x) - MIN(A.x) >= 3",
+                "1 3",
+            ),
+        ] {
+            let rows = run_query_lines(&ctx, &query(values, exit), exit).await?;
+            assert_eq!(rows, [expected], "batch={batch}, {exit}");
+        }
+        // Direct comparisons use the same total order as register extrema.
+        // Arithmetic on floats and potentially wrapping integers must retry.
+        let ascending = "(0,'-inf'::DOUBLE),(1,'NaN'::DOUBLE),(2,'NaN'::DOUBLE)";
+        let descending = "(0,'NaN'::DOUBLE),(1,'inf'::DOUBLE),(2,'-inf'::DOUBLE)";
+        let decimal = "(0,1::DECIMAL(12,2)),(1,1),(2,1)";
+        for (values, exit, expected_starts) in [
+            (ascending, "x < MAX(A.x)", 1),
+            ("(0,1::REAL),(1,1::REAL),(2,1::REAL)", "x < MAX(A.x)", 1),
+            (descending, "x > MIN(A.x)", 1),
+            (decimal, "x < MAX(A.x)", 1),
+            (decimal, "x > MIN(A.x)", 1),
+            ("(0,1.0),(1,1.0),(2,1.0)", "x >= 2.0 * MIN(A.x)", 2),
+            ("(0,1),(1,1),(2,1)", "x >= MIN(A.x) + 1", 2),
+        ] {
+            let (rows, plan) =
+                run_query_with_plan(&ctx, &query(values, exit), exit).await?;
+            assert!(rows.is_empty(), "{exit}");
+            let starts = candidate_scans(plan.as_ref());
+            assert_eq!(starts, expected_starts, "batch={batch}, {exit}");
+        }
+        // Only the retry divides by -1, which must raise an overflow.
+        let exit = "0 >= CAST('-9223372036854775808' AS BIGINT) / MIN(A.x)";
+        let error = run_query_lines(&ctx, &query("(0,-2),(1,-1),(2,1)", exit), exit)
+            .await
+            .expect_err("the second start must evaluate B");
+        assert!(error.to_string().contains("Arithmetic overflow"), "{error}");
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn stateful_prefix_skips_retries_across_a_gap() -> TestResult<()> {
@@ -60,8 +247,7 @@ async fn stateful_prefix_skips_retries_across_a_gap() -> TestResult<()> {
             format!("batch={batch}, tail={tail}, disable_optimizer={disable_optimizer}");
         let (rows, plan) = run_query_with_plan(&ctx, &query, &label).await?;
         assert_eq!(rows, ["1 16", "258 259"], "{label}");
-        let starts = matcher_metric(plan.as_ref(), "route.scan.specialized")
-            + matcher_metric(plan.as_ref(), "route.scan.generic");
+        let starts = candidate_scans(plan.as_ref());
         assert!((2..=3).contains(&starts), "{label}, starts={starts}");
     }
     Ok(())
@@ -111,8 +297,7 @@ async fn closed_partition_prunes_retries_after_a_stateful_prefix() -> TestResult
                 matcher_metric(plan.as_ref(), "replay_batches") > 0,
                 "{label}"
             );
-            let starts = matcher_metric(plan.as_ref(), "route.scan.specialized")
-                + matcher_metric(plan.as_ref(), "route.scan.generic");
+            let starts = candidate_scans(plan.as_ref());
             assert!((1..=2).contains(&starts), "{label}, starts={starts}");
         }
     }
@@ -150,8 +335,7 @@ async fn closed_tail_prunes_after_the_last_open_match_commits() -> TestResult<()
         assert_eq!(rows, expected);
         assert_eq!(matcher_metric(plan.as_ref(), "input_batches"), 2);
         assert_eq!(matcher_metric(plan.as_ref(), "replay_batches"), 0);
-        let starts = matcher_metric(plan.as_ref(), "route.scan.specialized")
-            + matcher_metric(plan.as_ref(), "route.scan.generic");
+        let starts = candidate_scans(plan.as_ref());
         assert_eq!(starts, rows.len(), "W{repeat} Y");
     }
     Ok(())
@@ -178,8 +362,7 @@ async fn bounded_prefix_preserves_the_earliest_start_between_batches() -> TestRe
         );
         let (rows, plan) = run_query_with_plan(&ctx, &query, "bounded prefix").await?;
         assert_eq!(rows, [format!("{} {marker}", marker - 247)]);
-        let starts = matcher_metric(plan.as_ref(), "route.scan.specialized")
-            + matcher_metric(plan.as_ref(), "route.scan.generic");
+        let starts = candidate_scans(plan.as_ref());
         let batches = matcher_metric(plan.as_ref(), "input_batches");
         assert!(starts <= batches, "starts={starts}, batches={batches}");
     }

@@ -118,9 +118,10 @@ pub(crate) fn start_local_candidate_scan<'a, 'ctx>(
             && !program.requires_partition_end()
         {
             lane.set_replay_floor_mode(LaneReplayFloorMode::MandatoryStartAnchor);
-        } else if matcher.program.is_purely_static_skippable()
-            && program.greedy_prefix_mask != 0
-            && (program.greedy_prefix_covers_continuations || !shadow_ok)
+        } else if session.program.can_prune_aggregate_prefix(matcher)
+            || (matcher.program.is_purely_static_skippable()
+                && program.greedy_prefix_mask != 0
+                && (program.greedy_prefix_covers_continuations || !shadow_ok))
         {
             lane.set_replay_floor_mode(LaneReplayFloorMode::GreedyPrefix {
                 prefix_mask: program.greedy_prefix_mask,
