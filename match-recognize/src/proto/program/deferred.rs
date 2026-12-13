@@ -134,6 +134,7 @@ pub(super) fn encode_deferred_factory(
                          max_lookbehind_rows,
                          // Recomputed by `BoundHistoryProgram::bind` on decode.
                          save_history_inputs: _,
+                         reuses_excluded_parent: _,
                          predicate,
                      }| {
                         Ok::<_, DataFusionError>(WireDeferredSymbolPredicate {
@@ -278,6 +279,7 @@ pub(super) fn decode_deferred_factory(
                     max_lookbehind_rows,
                     // Recomputed by `BoundHistoryProgram::bind` inside `from_proto_parts`.
                     save_history_inputs: false,
+                    reuses_excluded_parent: false,
                     predicate,
                 })
             })

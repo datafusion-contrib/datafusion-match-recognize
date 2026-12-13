@@ -190,6 +190,9 @@ fn filter_referenced_batch(
 struct PreparedInputs {
     delta: PathDelta,
     extras: Option<PredicateExtraState>,
+    /// True when the proposed row (`predicate_row`) was filtered out of every
+    /// aggregate operation, leaving the accumulators at its parent's state.
+    proposed_excluded: bool,
 }
 
 impl BoundHistoryProgram {
@@ -213,6 +216,8 @@ impl BoundHistoryProgram {
         )?;
         // Retained arguments keep counted buffers alive across all operations.
         let mut counter = RecordBatchMemoryCounter::new();
+        let mut proposed_excluded =
+            predicate_row.is_some() && !predicate.operation_indices.is_empty();
 
         // Apply each operation's SQL FILTER mask before evaluating its
         // inputs so filtered-out rows never trigger argument or ordering
@@ -234,6 +239,12 @@ impl BoundHistoryProgram {
                 if planned.input_exprs.is_empty() {
                     DeferredOperationDelta::Skipped
                 } else {
+                    if let Some(row) = predicate_row
+                        && mask.is_valid(row)
+                        && mask.value(row)
+                    {
+                        proposed_excluded = false;
+                    }
                     match mask.true_count() {
                         0 => DeferredOperationDelta::Skipped,
                         selected if selected == batch.num_rows() => {
@@ -259,6 +270,7 @@ impl BoundHistoryProgram {
                     }
                 }
             } else {
+                proposed_excluded = false;
                 let arguments =
                     evaluate_expressions_to_arrays(&planned.input_exprs, &batch)?;
                 DeferredOperationDelta::Values(arguments)
@@ -312,7 +324,11 @@ impl BoundHistoryProgram {
         } else {
             None
         };
-        Ok(PreparedInputs { delta, extras })
+        Ok(PreparedInputs {
+            delta,
+            extras,
+            proposed_excluded,
+        })
     }
 }
 
@@ -321,16 +337,26 @@ impl BoundHistoryProgram {
 /// order; ordinary extensions use the accumulator state already in place.
 struct Prefix {
     node: PathNodeIndex,
-    // Deltas use this symbol's dense operation order, including shared operations.
-    symbol: SymbolId,
     parent: Option<usize>,
     deltas: Vec<PathDelta>,
+}
+
+/// Per-symbol live accumulators, update boundaries, and volatile prefixes so
+/// alternating deferred symbols keep their own reusable ancestor state.
+#[derive(Default)]
+struct SymbolHistory {
+    operations: Vec<HistoryAccumulator>,
+    prefixes: Vec<Prefix>,
+    boundaries: Vec<PathNodeIndex>,
+    current: Option<PathNodeIndex>,
 }
 
 struct Pending {
     node: PathNodeIndex,
     symbol: SymbolId,
     match_number: u64,
+    proposed_parent: Option<PathNodeIndex>,
+    proposed_excluded: bool,
     parent: Option<usize>,
     path: Vec<PathNodeIndex>,
     raw_replay_to: Option<PathNodeIndex>,
@@ -361,24 +387,23 @@ enum Phase {
 /// intermediate mutation; the caller cannot publish a provisional candidate.
 pub(crate) struct CandidateHistory {
     program: Arc<BoundHistoryProgram>,
-    operations: Vec<HistoryAccumulator>,
-    prefixes: Vec<Prefix>,
-    boundaries: Vec<PathNodeIndex>,
-    current: Option<PathNodeIndex>,
-    current_symbol: Option<SymbolId>,
+    symbols: Vec<SymbolHistory>,
     match_number: Option<u64>,
     #[cfg(test)]
     gathered_rows: u64,
     #[cfg(test)]
     replayed_rows: u64,
+    #[cfg(test)]
+    trace_visits: u64,
     pending: Option<Pending>,
     memory: MemoryReservation,
 }
 
 impl fmt::Debug for CandidateHistory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let prefixes: usize = self.symbols.iter().map(|state| state.prefixes.len()).sum();
         f.debug_struct("CandidateHistory")
-            .field("prefixes", &self.prefixes.len())
+            .field("prefixes", &prefixes)
             .field("pending", &self.pending.is_some())
             .finish()
     }
@@ -391,18 +416,19 @@ impl CandidateHistory {
     ) -> Result<Self> {
         let memory = memory.new_empty();
         memory.try_grow(size_of::<CandidateHistory>())?;
+        let mut symbols =
+            reserved_vec(program.predicates.len(), &memory, "deferred history")?;
+        symbols.resize_with(program.predicates.len(), SymbolHistory::default);
         Ok(Self {
             program,
-            operations: Vec::new(),
-            prefixes: Vec::new(),
-            boundaries: Vec::new(),
-            current: None,
-            current_symbol: None,
+            symbols,
             match_number: None,
             #[cfg(test)]
             gathered_rows: 0,
             #[cfg(test)]
             replayed_rows: 0,
+            #[cfg(test)]
+            trace_visits: 0,
             pending: None,
             memory,
         })
@@ -416,10 +442,19 @@ impl CandidateHistory {
     pub(crate) fn replayed_rows(&self) -> u64 {
         self.replayed_rows
     }
+    #[cfg(test)]
+    pub(crate) fn trace_visits(&self) -> u64 {
+        self.trace_visits
+    }
 
     #[cfg(test)]
     pub(crate) fn boundary_storage(&self) -> (usize, usize) {
-        (self.boundaries.len(), self.boundaries.allocated_size())
+        self.symbols.iter().fold((0, 0), |(len, bytes), state| {
+            (
+                len + state.boundaries.len(),
+                bytes + state.boundaries.allocated_size(),
+            )
+        })
     }
 
     fn apply(
@@ -447,19 +482,22 @@ impl CandidateHistory {
             self.truncate(0);
             self.match_number = Some(match_number);
         }
-        if self.current.is_some_and(|current| current >= node)
-            || self.prefixes.last().is_some_and(|p| p.node >= node)
-            || self
-                .boundaries
-                .last()
-                .is_some_and(|&existing| existing >= node)
-        {
+        if self.symbols.iter().any(|state| {
+            state.current.is_some_and(|current| current >= node)
+                || state.prefixes.last().is_some_and(|p| p.node >= node)
+                || state
+                    .boundaries
+                    .last()
+                    .is_some_and(|&existing| existing >= node)
+        }) {
             self.truncate(node as usize);
         }
         self.pending = Some(Pending {
             node,
             symbol,
             match_number,
+            proposed_parent: None,
+            proposed_excluded: false,
             parent: None,
             path: Vec::new(),
             raw_replay_to: None,
@@ -481,32 +519,37 @@ impl CandidateHistory {
     /// Forget every provisional arena index at or after the rollback point.
     /// A fresh arena must receive a fresh CandidateHistory.
     pub(crate) fn truncate(&mut self, first_removed: usize) {
-        self.boundaries.truncate(
-            self.boundaries
-                .partition_point(|&node| (node as usize) < first_removed),
-        );
-        let retained = self
-            .prefixes
-            .partition_point(|prefix| (prefix.node as usize) < first_removed);
-        let released = self.prefixes[retained..]
-            .iter()
-            .map(|prefix| prefix.deltas.allocated_size())
-            .sum();
-        self.prefixes.truncate(retained);
-        self.memory.shrink(released);
-        if self
-            .current
-            .is_some_and(|node| node as usize >= first_removed)
-        {
-            self.current = None;
+        let mut released = 0usize;
+        for state in &mut self.symbols {
+            state.boundaries.truncate(
+                state
+                    .boundaries
+                    .partition_point(|&node| (node as usize) < first_removed),
+            );
+            let retained = state
+                .prefixes
+                .partition_point(|prefix| (prefix.node as usize) < first_removed);
+            released += state.prefixes[retained..]
+                .iter()
+                .map(|prefix| prefix.deltas.allocated_size())
+                .sum::<usize>();
+            state.prefixes.truncate(retained);
+            if state
+                .current
+                .is_some_and(|node| node as usize >= first_removed)
+            {
+                state.current = None;
+            }
         }
+        self.memory.shrink(released);
         if self
             .pending
             .as_ref()
             .is_some_and(|pending| pending.node as usize >= first_removed)
+            && let Some(pending) = self.pending.take()
+            && let Some(state) = self.symbols.get_mut(pending.symbol.index())
         {
-            self.pending = None;
-            self.current = None;
+            state.current = None;
         }
     }
 
@@ -536,12 +579,13 @@ impl CandidateHistory {
         let lookahead = predicate.max_lookahead_rows;
         let lookbehind = predicate.max_lookbehind_rows;
         let halo_free = lookahead.is_zero() && lookbehind.is_zero();
+        let state = &mut self.symbols[check.symbol.index()];
         completed(1)?;
         check.phase = match check.phase {
             Phase::Start => {
                 if predicate.save_history_inputs && halo_free {
                     try_reserve_accounted(
-                        &mut self.prefixes,
+                        &mut state.prefixes,
                         &self.memory,
                         1,
                         "candidate history prefixes",
@@ -552,6 +596,7 @@ impl CandidateHistory {
                         "candidate node outside its arena"
                     )
                 })?;
+                check.proposed_parent = node.prev;
                 let after = absolute_row_to_usize(node.step.row, "candidate lookahead")?
                     .checked_add(1)
                     .ok_or_else(|| {
@@ -590,29 +635,26 @@ impl CandidateHistory {
                         phase = Some(Phase::Reset);
                         break;
                     };
+                    #[cfg(test)]
+                    {
+                        self.trace_visits += 1;
+                    }
                     if index != check.node && halo_free {
                         if check.raw_replay_to.is_none()
-                            && self.boundaries.binary_search(&index).is_ok()
-                            && arena[index as usize].step.sym.to_index()
-                                == check.symbol.index()
+                            && state.boundaries.binary_search(&index).is_ok()
                         {
                             check.raw_replay_to = Some(index);
                         }
                         let saved = predicate
                             .save_history_inputs
                             .then(|| {
-                                self.prefixes
+                                state
+                                    .prefixes
                                     .binary_search_by_key(&index, |p| p.node)
                                     .ok()
-                                    .filter(|&saved| {
-                                        self.prefixes[saved].symbol == check.symbol
-                                    })
                             })
                             .flatten();
-                        // A different symbol has its own accumulator set, even
-                        // when some logical operations share a binding.
-                        let current = self.current == Some(index)
-                            && self.current_symbol == Some(check.symbol);
+                        let current = state.current == Some(index);
                         if current || saved.is_some() {
                             check.parent = saved;
                             phase = Some(if current {
@@ -662,7 +704,7 @@ impl CandidateHistory {
                     )?;
                     check.ancestors.push(index);
                     completed(1)?;
-                    next = self.prefixes[index].parent;
+                    next = state.prefixes[index].parent;
                 }
                 if next.is_some() {
                     Phase::Ancestors(next)
@@ -671,19 +713,18 @@ impl CandidateHistory {
                 }
             }
             Phase::Reset => {
-                self.current = None;
-                while self.operations.pop().is_some() {
+                state.current = None;
+                while state.operations.pop().is_some() {
                     completed(1)?;
                 }
                 try_reserve_accounted(
-                    &mut self.operations,
+                    &mut state.operations,
                     &self.memory,
                     predicate.operation_indices.len(),
                     "deferred accumulators",
                 )?;
-                self.current_symbol = Some(check.symbol);
                 for &operation in &predicate.operation_indices {
-                    self.operations.push(HistoryAccumulator::try_new(
+                    state.operations.push(HistoryAccumulator::try_new(
                         &self.program.operations[operation].planned,
                         self.memory.new_empty(),
                     )?);
@@ -696,14 +737,14 @@ impl CandidateHistory {
             }
             Phase::Replay { prefix, chunk } => {
                 // Saved prefixes always contain nonempty, bounded delta chunks.
-                let deltas = &self.prefixes[prefix].deltas;
+                let deltas = &state.prefixes[prefix].deltas;
                 let delta = &deltas[chunk];
                 #[cfg(test)]
                 {
                     self.replayed_rows += delta.row_count as u64;
                 }
                 for (operation, value) in delta.operations.iter().enumerate() {
-                    Self::apply(&mut self.operations[operation], value)?;
+                    Self::apply(&mut state.operations[operation], value)?;
                     completed(delta.row_count.max(1))?;
                 }
                 if chunk + 1 < deltas.len() {
@@ -718,7 +759,7 @@ impl CandidateHistory {
                 }
             }
             Phase::NextChunk => {
-                self.current = None;
+                state.current = None;
                 if check.preceding.is_empty()
                     && check.path.is_empty()
                     && check.tail.is_empty()
@@ -743,15 +784,10 @@ impl CandidateHistory {
                         // suffice for deterministic inputs; volatile inputs own deltas.
                         if check.raw_replay_to.is_some() && halo_free {
                             for index in (start..check.path.len()).rev() {
-                                if self
+                                if state
                                     .boundaries
                                     .binary_search(&check.path[index])
                                     .is_ok()
-                                    && arena[check.path[index] as usize]
-                                        .step
-                                        .sym
-                                        .to_index()
-                                        == check.symbol.index()
                                 {
                                     start = index;
                                     break;
@@ -814,6 +850,7 @@ impl CandidateHistory {
                 }
             }
             Phase::Prepare(history) => {
+                let has_proposed = history.predicate_row.is_some();
                 let prepared = self.program.prepare_inputs(
                     predicate,
                     &self.memory,
@@ -823,9 +860,12 @@ impl CandidateHistory {
                 if let Some(extras) = prepared.extras {
                     check.extras = Some(extras);
                 }
+                if has_proposed {
+                    check.proposed_excluded = prepared.proposed_excluded;
+                }
                 let delta = prepared.delta;
                 for (operation, value) in delta.operations.iter().enumerate() {
-                    Self::apply(&mut self.operations[operation], value)?;
+                    Self::apply(&mut state.operations[operation], value)?;
                     completed(delta.row_count.max(1))?;
                 }
                 if predicate.save_history_inputs && halo_free {
@@ -846,9 +886,9 @@ impl CandidateHistory {
                     "deferred history",
                 )?;
                 let extras = check.extras.iter().flat_map(|state| &state.values);
-                let results = self.operations.iter_mut().map(|state| {
-                    let value = state.accumulator.evaluate()?;
-                    state.memory.try_resize(state.accumulator.size())?;
+                let results = state.operations.iter_mut().map(|op| {
+                    let value = op.accumulator.evaluate()?;
+                    op.memory.try_resize(op.accumulator.size())?;
                     value.to_array()
                 });
                 for array in results.chain(extras.map(ScalarValue::to_array)) {
@@ -869,31 +909,40 @@ impl CandidateHistory {
                 } else {
                     true
                 };
-                if accepted && halo_free {
-                    self.current = Some(check.node);
-                    self.current_symbol = Some(check.symbol);
-                    if !predicate.save_history_inputs
-                        && !predicate.operation_indices.is_empty()
+                if halo_free {
+                    // When the proposed row is excluded from every aggregate
+                    // operation and the predicate is proved immutable and
+                    // grouping-invariant, the accumulators remain at the
+                    // parent's exact state even for rejected or sibling checks.
+                    if check.proposed_excluded
+                        && predicate.reuses_excluded_parent
+                        && let Some(parent) = check.proposed_parent
                     {
-                        try_reserve_accounted(
-                            &mut self.boundaries,
-                            &self.memory,
-                            1,
-                            "history update boundaries",
-                        )?;
-                        self.boundaries.push(check.node);
+                        state.current = Some(parent);
+                    } else if accepted {
+                        state.current = Some(check.node);
+                        if !predicate.save_history_inputs
+                            && !predicate.operation_indices.is_empty()
+                        {
+                            try_reserve_accounted(
+                                &mut state.boundaries,
+                                &self.memory,
+                                1,
+                                "history update boundaries",
+                            )?;
+                            state.boundaries.push(check.node);
+                        }
+                        if !check.saved.is_empty() {
+                            let saved_bytes = check.saved.allocated_size();
+                            check.memory.shrink(saved_bytes);
+                            self.memory.grow(saved_bytes);
+                            state.prefixes.push(Prefix {
+                                node: check.node,
+                                parent: check.parent,
+                                deltas: check.saved,
+                            });
+                        }
                     }
-                }
-                if accepted && !check.saved.is_empty() {
-                    let saved_bytes = check.saved.allocated_size();
-                    check.memory.shrink(saved_bytes);
-                    self.memory.grow(saved_bytes);
-                    self.prefixes.push(Prefix {
-                        node: check.node,
-                        symbol: check.symbol,
-                        parent: check.parent,
-                        deltas: check.saved,
-                    });
                 }
                 return Ok(Some(accepted));
             }

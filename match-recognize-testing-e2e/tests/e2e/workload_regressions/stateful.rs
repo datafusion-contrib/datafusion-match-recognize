@@ -618,3 +618,87 @@ async fn multi_batch_suffix_reuse_handles_open_head_closure_and_alternating_d13(
     assert_eq!(results[0].len(), 1024);
     Ok(())
 }
+
+#[tokio::test]
+async fn deferred_sibling_and_alternating_queries_preserve_semantics_and_float_grouping()
+-> TestResult<()> {
+    let cases = [
+        // D1: sibling proposals along A+ with B reading filtered SUM(A.t + MATCH_NUMBER())
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (A+ B)
+                 DEFINE A AS t >= 0, B AS SUM(A.t + MATCH_NUMBER()) >= 0
+             )",
+            vec![vec!["128"]],
+            127usize,
+        ),
+        // D5 anchored: rejected sibling proposals along ^ A+ B
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (^ A+ B)
+                 DEFINE A AS t >= 0, B AS SUM(A.t + MATCH_NUMBER()) < 0
+             )",
+            vec![],
+            127usize,
+        ),
+        // D2: alternating deferred symbols ^ (A B)+
+        (
+            "WITH src AS (SELECT value AS t FROM range(0, 128))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (^ (A B)+)
+                 DEFINE A AS SUM(A.t + MATCH_NUMBER()) >= 0,
+                        B AS SUM(B.t + MATCH_NUMBER()) >= 0
+             )",
+            vec![vec!["128"]],
+            128usize,
+        ),
+        // Float SUM is grouping-sensitive: unsplit update_batch([2^54, 1.0, -2^54])
+        // produces 1.0, whereas splitting at t=1 into [2^54]; [1.0, -2^54] gives 0.0
+        // because 1.0 - 2^54 rounds to -2^54.
+        (
+            "WITH src AS (
+                 SELECT 0 AS t, CAST(18014398509481984.0 AS DOUBLE) AS x
+                 UNION ALL SELECT 1, CAST(1.0 AS DOUBLE)
+                 UNION ALL SELECT 2, CAST(-18014398509481984.0 AS DOUBLE)
+                 UNION ALL SELECT 3, CAST(0.0 AS DOUBLE)
+             )
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES COUNT(*) AS n
+                 ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW
+                 PATTERN (^ A+ B)
+                 DEFINE A AS t >= 0,
+                        B AS (t = 1 OR t = 3) AND SUM(A.x + CAST(MATCH_NUMBER() - 1 AS DOUBLE)) = 1.0
+             )",
+            vec![vec!["4"]],
+            2usize,
+        ),
+    ];
+    for (sql, expected, expected_requests) in cases {
+        let (runtime, pool) = runtime(64 * 1024 * 1024)?;
+        let ctx = context(runtime, 1024, 1)?;
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let matcher = find_matcher(&plan).expect("matcher plan");
+        let out = collect(plan, ctx.task_ctx()).await?;
+        let rows = if out.is_empty() {
+            vec![]
+        } else {
+            convert_batches(out[0].schema().as_ref(), out, false)?
+        };
+        assert_eq!(rows, expected, "sql={sql}");
+        assert_eq!(
+            matcher_metric(&matcher, "deferred_requests"),
+            expected_requests,
+            "sql={sql}"
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+    Ok(())
+}
