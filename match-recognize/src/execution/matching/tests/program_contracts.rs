@@ -899,3 +899,149 @@ fn qualified_count_accumulator_with_non_primitive_unqualified_accumulator_disabl
         );
     }
 }
+
+#[test]
+fn extrema_presence_keeps_ambiguous_general_work_linear() {
+    use crate::core::vm::{
+        AggregateKind, AggregateLayout, AggregateValueSource, RegisterLayout,
+        RegisterWriter, SlotInfo, SlotValueType,
+    };
+    use crate::core::{AggregateId, Symbol, managed_aggregate_col_name};
+    use crate::execution::matching::{AggregateProgram, ResolvedInputColumn};
+    use crate::planning::{AccumulatorInputMode, ManagedAggregateBackend};
+    use datafusion::functions_aggregate::min_max::max_udaf;
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+    use datafusion::physical_plan::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::scalar::ScalarValue;
+
+    let pattern = concat(vec![
+        Pattern::Symbol(Symbol::Start),
+        rep(
+            alt(vec![sym("A"), sym("B")]),
+            RepetitionQuantifier::OneOrMore,
+        ),
+        sym("C"),
+    ]);
+    let compiled = compile_test_pattern(pattern.clone(), &["A", "B", "C"]);
+    let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
+    let c = SymbolId::try_new(3, compiled.num_symbols()).unwrap();
+    let agg_col = managed_aggregate_col_name(0);
+
+    let run = |rows: usize| {
+        let ids: Vec<u32> = (0..rows as u32).collect();
+        let base = make_batch(
+            &ids,
+            &[
+                ("A", vec![true; rows]),
+                ("B", vec![true; rows]),
+                ("C", vec![true; rows]),
+            ],
+        );
+        let mut fields = base.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new("x", DataType::Int64, false)));
+        fields.push(Arc::new(Field::new(&agg_col, DataType::Int64, true)));
+        let schema = Arc::new(Schema::new(fields));
+        let x_idx = schema.index_of("x").unwrap();
+        let agg_idx = schema.index_of(&agg_col).unwrap();
+        let mut cols = base.columns().to_vec();
+        cols.push(Arc::new(Int64Array::from(vec![1i64; rows])) as ArrayRef);
+        cols.push(datafusion::arrow::array::new_null_array(
+            &DataType::Int64,
+            rows,
+        ));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), cols).unwrap();
+
+        let max_expr = Arc::new(
+            AggregateExprBuilder::new(
+                max_udaf(),
+                vec![Arc::new(Column::new("x", x_idx))],
+            )
+            .schema(Arc::clone(&schema))
+            .alias(&agg_col)
+            .build()
+            .unwrap(),
+        );
+        let max_display = max_expr.name().to_owned();
+        let agg = AggregateProgram::try_new(
+            AggregateId::try_new(0, 1).unwrap(),
+            max_expr,
+            max_display,
+            ManagedAggregateBackend::Registers,
+            AccumulatorInputMode::Batch,
+            false,
+            ResolvedInputColumn::new_validated(agg_idx),
+            Some(a),
+            schema.as_ref(),
+        )
+        .unwrap();
+        let c_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+            Arc::new(Column::new(&agg_col, agg_idx)),
+            Operator::Lt,
+            Arc::new(Literal::new(ScalarValue::Int64(Some(0)))),
+        ));
+        let layout = RegisterLayout::builder(
+            2,
+            vec![AggregateLayout {
+                slot: Some(SlotInfo::with_kind(
+                    0,
+                    SlotValueType::Int64,
+                    0,
+                    AggregateKind::Max,
+                )),
+                value_source: AggregateValueSource::Register { slot: 0 },
+                nonnull_count_slot: Some(1),
+            }],
+        )
+        .row_inputs(vec!["x".into()], vec![false])
+        .try_build()
+        .unwrap();
+        let programs = test_symbol_programs_with_vm_for_automaton(
+            compiled.as_ref(),
+            &[(c, c_pred)],
+            &[],
+            vec![
+                vec![RegisterWriter::Accumulate {
+                    aggregate: 0,
+                    input: 0,
+                    nullable: true,
+                }],
+                vec![],
+                vec![],
+            ],
+            layout,
+        );
+        let mut config = deterministic_test_config();
+        config.diagnostics.disable_pattern_optimizer = true;
+        let mut matcher = build_test_matcher(
+            Arc::clone(&schema),
+            NormalizedPattern::Ast(pattern.clone()),
+            Arc::clone(&compiled),
+            &config,
+            |input| {
+                input.aggregate_programs = vec![agg];
+                input.symbols.symbol_programs = programs;
+            },
+        )
+        .unwrap();
+        assert!(matcher.program.supports_value_equivalence());
+        assert!(matches!(
+            matcher.program.base_variant().symbol_programs()[c.index()]
+                .user()
+                .unwrap()
+                .evaluator(),
+            crate::execution::matching::ExecutableSymbolEvaluator::Incremental(_)
+        ));
+        let (out, metrics, _, work, _) =
+            run_partitioned_matcher_to_batches(&mut matcher, &batch, 0);
+        assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert_eq!(metrics.route_scan_generic.value(), 1);
+        work
+    };
+    let work_64 = run(64);
+    let work_128 = run(128);
+    assert!(
+        work_64 >= 64 && work_128 <= work_64 * 2 + work_64 / 4,
+        "expected linear General work for constant MAX(A.x): work_64={work_64}, work_128={work_128}"
+    );
+}

@@ -114,6 +114,39 @@ fn increment_register(registers: &mut [u64], slot: RegisterId) {
 }
 
 #[inline(always)]
+fn update_nonnull_tracker(
+    registers: &mut [u64],
+    slot: RegisterId,
+    update: RegisterUpdate,
+) {
+    // Extrema and Boolean reductions only check their tracker for zero vs
+    // non-zero. Additive updates keep counting because SUM can share AVG's slot.
+    let presence_only = matches!(
+        update,
+        RegisterUpdate::Word(
+            WordUpdate::Min
+                | WordUpdate::Max
+                | WordUpdate::MinU64
+                | WordUpdate::MaxU64
+                | WordUpdate::MinF32
+                | WordUpdate::MaxF32
+                | WordUpdate::MinF64
+                | WordUpdate::MaxF64
+                | WordUpdate::BoolAnd
+                | WordUpdate::BoolOr
+        ) | RegisterUpdate::Decimal(DecimalUpdate::Min | DecimalUpdate::Max)
+            | RegisterUpdate::RetainedRow(
+                RetainedRowUpdate::Min | RetainedRowUpdate::Max
+            )
+    );
+    if presence_only {
+        write_register(registers, slot, 0, 1);
+    } else {
+        increment_register(registers, slot);
+    }
+}
+
+#[inline(always)]
 fn apply_decimal(
     kernel: DecimalUpdate,
     registers: &mut [u64],
@@ -301,7 +334,7 @@ pub(in crate::execution::matching::row_loop) fn apply_direct_updates<
         }
         completed += 1;
         if let Some(count) = writer.nonnull_count {
-            increment_register(reg_slice, count);
+            update_nonnull_tracker(reg_slice, count, writer.update);
             completed += 1;
         }
     }
@@ -354,7 +387,7 @@ where
         }
         work.complete_one(report_completed_work)?;
         if let Some(count) = writer.nonnull_count {
-            increment_register(reg_slice, count);
+            update_nonnull_tracker(reg_slice, count, writer.update);
             work.complete_one(report_completed_work)?;
         }
     }
@@ -551,6 +584,37 @@ mod tests {
                     Some(6)
                 );
                 assert_eq!(regs, nonnull);
+                // Additive writers keep counting; extrema keep presence at 1.
+                assert_eq!(
+                    apply_direct_updates::<false>(
+                        source.bound_row(0, 1),
+                        &mut regs,
+                        &writers
+                    ),
+                    Some(6)
+                );
+                assert_eq!((regs[1], regs[4]), (2, 2));
+                let extrema = [BoundRegisterWriter {
+                    column: 1,
+                    input: 1,
+                    force_float: false,
+                    nullable: true,
+                    slot: reg(0),
+                    nonnull_count: Some(reg(1)),
+                    update: RegisterUpdate::Word(WordUpdate::Max),
+                }];
+                let mut ext_regs = [i64::MIN as u64, 0];
+                for r in 0..2 {
+                    assert_eq!(
+                        apply_direct_updates::<false>(
+                            source.bound_row(0, r),
+                            &mut ext_regs,
+                            &extrema
+                        ),
+                        Some(3)
+                    );
+                }
+                assert_eq!(ext_regs, [2, 1]);
             }
         }
         Ok(())

@@ -370,3 +370,55 @@ async fn running_windows_release_memory_on_cancellation_and_pool_denial() -> Tes
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn extrema_presence_tracker_preserves_null_shared_sum_avg_and_reachable_semantics()
+-> TestResult<()> {
+    let (runtime, pool) = runtime(32 * 1024 * 1024)?;
+    let ctx = context(runtime, 512, 1)?;
+    // Check all-NULL, first non-NULL, attainable threshold, explicit COUNT, and shared SUM+AVG.
+    let cases = [
+        (
+            "WITH src(t, x) AS (VALUES (0, CAST(NULL AS BIGINT)), (1, NULL), (2, NULL))
+             SELECT n FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES MAX(A.x) AS n ONE ROW PER MATCH
+                 PATTERN (^ (A | B)+ C)
+                 DEFINE A AS t < 2, B AS t < 2, C AS MAX(A.x) IS NULL
+             )",
+            vec![vec!["NULL"]],
+        ),
+        (
+            "WITH src(t, x) AS (VALUES (0, CAST(NULL AS BIGINT)), (1, 7), (2, 7), (3, 9))
+             SELECT mx, mn, sm, av, cnt FROM src MATCH_RECOGNIZE (
+                 ORDER BY t
+                 MEASURES MAX(A.x) AS mx, MIN(A.x) AS mn, SUM(A.x) AS sm,
+                          AVG(A.x) AS av, COUNT(A.x) AS cnt
+                 ONE ROW PER MATCH
+                 PATTERN (^ (A | B)+ C)
+                 DEFINE A AS t < 3, B AS t < 3,
+                        C AS MAX(A.x) = 7 AND MIN(A.x) = 7 AND SUM(A.x) = 14
+                             AND AVG(A.x) = 7.0 AND COUNT(A.x) = 2
+             )",
+            vec![vec!["7", "7", "14", "7", "2"]],
+        ),
+        (
+            "WITH src(t, x) AS (VALUES (0, 1), (1, 2), (2, 1), (3, 0))
+             SELECT mx FROM src MATCH_RECOGNIZE (
+                 ORDER BY t MEASURES MAX(A.x) AS mx ONE ROW PER MATCH
+                 PATTERN (^ (A | B)+ C)
+                 DEFINE A AS t < 3, B AS t < 3, C AS MAX(A.x) = 2
+             )",
+            vec![vec!["2"]],
+        ),
+    ];
+    for (sql, expected) in cases {
+        let batches = ctx.sql(sql).await?.collect().await?;
+        assert_eq!(
+            convert_batches(batches[0].schema().as_ref(), batches, false)?,
+            expected,
+            "sql={sql}"
+        );
+    }
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
