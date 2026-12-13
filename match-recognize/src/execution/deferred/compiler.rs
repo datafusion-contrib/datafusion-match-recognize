@@ -238,51 +238,36 @@ pub(crate) struct DeferredPredicateProgram {
 
 fn operation_is_grouping_invariant(
     op: &DeferredAggregateOperation,
-    history_schema: &Schema,
+    types: &[DataType],
 ) -> bool {
-    use datafusion::functions_aggregate::{
-        bool_and_or::{bool_and_udaf, bool_or_udaf},
-        count::count_udaf,
-        min_max::{max_udaf, min_udaf},
-        sum::sum_udaf,
-    };
+    use crate::execution::common::expression::exact_supported_builtin;
 
     let agg = &op.lowered.aggregate;
     if agg.is_distinct() || !agg.order_bys().is_empty() {
         return false;
     }
-    let fun = agg.fun().inner();
-    if Arc::ptr_eq(fun, count_udaf().inner())
-        || Arc::ptr_eq(fun, bool_and_udaf().inner())
-        || Arc::ptr_eq(fun, bool_or_udaf().inner())
-    {
-        return true;
-    }
-    let [arg] = op.input_exprs.as_slice() else {
+    let Some(name) = exact_supported_builtin(agg.fun()) else {
         return false;
     };
-    let Ok(field) = arg.return_field(history_schema) else {
-        return false;
-    };
-    let ty = field.data_type();
-    if Arc::ptr_eq(fun, sum_udaf().inner()) {
-        return ty.is_integer();
+    match (name, &types[..op.input_exprs.len()]) {
+        ("count" | "bool_and" | "bool_or", _) => true,
+        ("sum", [ty]) => ty.is_integer(),
+        ("min" | "max", [ty]) => {
+            ty.is_integer()
+                || matches!(
+                    ty,
+                    DataType::Boolean
+                        | DataType::Utf8
+                        | DataType::LargeUtf8
+                        | DataType::Utf8View
+                        | DataType::Binary
+                        | DataType::LargeBinary
+                        | DataType::BinaryView
+                        | DataType::FixedSizeBinary(_)
+                )
+        }
+        _ => false,
     }
-    if Arc::ptr_eq(fun, min_udaf().inner()) || Arc::ptr_eq(fun, max_udaf().inner()) {
-        return ty.is_integer()
-            || matches!(
-                ty,
-                DataType::Boolean
-                    | DataType::Utf8
-                    | DataType::LargeUtf8
-                    | DataType::Utf8View
-                    | DataType::Binary
-                    | DataType::LargeBinary
-                    | DataType::BinaryView
-                    | DataType::FixedSizeBinary(_)
-            );
-    }
-    false
 }
 
 /// Only the operations and direct history values demanded by one symbol.
@@ -293,9 +278,6 @@ pub(crate) struct DeferredSymbolPredicateProgram {
     pub(crate) max_lookahead_rows: NavigationOffset,
     pub(crate) max_lookbehind_rows: NavigationOffset,
     pub(crate) save_history_inputs: bool,
-    /// True when every operation is immutable and batch-grouping invariant,
-    /// allowing an excluded proposed row to leave its parent's state live.
-    pub(crate) reuses_excluded_parent: bool,
     pub(crate) predicate: Option<Arc<dyn PhysicalExpr>>,
 }
 
@@ -323,7 +305,6 @@ impl DeferredEvaluatorFactory {
                     max_lookahead_rows: NavigationOffset::ZERO,
                     max_lookbehind_rows: NavigationOffset::ZERO,
                     save_history_inputs: false,
-                    reuses_excluded_parent: false,
                     predicate,
                 })
             })
@@ -447,6 +428,9 @@ impl Debug for DeferredEvaluatorFactory {
 pub(super) struct BoundHistoryOperation {
     pub(super) planned: DeferredAggregateOperation,
     pub(super) types: Vec<DataType>,
+    /// True when the operation is an immutable built-in invariant to how rows
+    /// are grouped across `update_batch` calls.
+    pub(super) grouping_invariant: bool,
 }
 
 /// Physical expression bindings shared by every scan of the same plan.
@@ -528,11 +512,6 @@ impl BoundHistoryProgram {
                 }
             }
             predicate.save_history_inputs = save_history_inputs;
-            predicate.reuses_excluded_parent = !save_history_inputs
-                && !predicate.operation_indices.is_empty()
-                && predicate.operation_indices.iter().all(|&index| {
-                    operation_is_grouping_invariant(&operations[index], &history.schema)
-                });
         }
         Ok(Arc::new(Self {
             operations: operations
@@ -546,8 +525,14 @@ impl BoundHistoryProgram {
                             expr.return_field(&history.schema)
                                 .map(|field| field.data_type().clone())
                         })
-                        .collect::<Result<_>>()?;
-                    Ok(BoundHistoryOperation { planned, types })
+                        .collect::<Result<Vec<_>>>()?;
+                    let grouping_invariant =
+                        operation_is_grouping_invariant(&planned, &types);
+                    Ok(BoundHistoryOperation {
+                        planned,
+                        types,
+                        grouping_invariant,
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?,
             history,
@@ -805,7 +790,6 @@ fn plan_predicates(
                 max_lookahead_rows: predicate.max_lookahead_rows(),
                 max_lookbehind_rows: predicate.max_lookbehind_rows(),
                 save_history_inputs: false,
-                reuses_excluded_parent: false,
                 predicate: Some(physical),
             });
     }
@@ -905,7 +889,6 @@ mod bounds_tests {
             max_lookahead_rows: NavigationOffset::ZERO,
             max_lookbehind_rows: NavigationOffset::ZERO,
             save_history_inputs: false,
-            reuses_excluded_parent: false,
             predicate: None,
         };
         let syms = [None, Some("A".into())];

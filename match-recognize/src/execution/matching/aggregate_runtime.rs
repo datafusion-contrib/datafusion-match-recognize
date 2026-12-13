@@ -70,29 +70,11 @@ impl ManagedAccumulatorEvaluator {
     pub(crate) fn all_pure_builtin_accumulators(
         factories: &[Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>],
     ) -> bool {
-        use datafusion::functions_aggregate::{
-            average::avg_udaf,
-            bool_and_or::{bool_and_udaf, bool_or_udaf},
-            count::count_udaf,
-            min_max::{max_udaf, min_udaf},
-            sum::sum_udaf,
-        };
-        use datafusion::logical_expr::Volatility;
+        use crate::execution::common::expression::exact_supported_builtin;
 
-        factories.iter().all(|factory| {
-            let fun = factory.fun();
-            if fun.signature().volatility != Volatility::Immutable {
-                return false;
-            }
-            let inner = fun.inner();
-            Arc::ptr_eq(inner, count_udaf().inner())
-                || Arc::ptr_eq(inner, sum_udaf().inner())
-                || Arc::ptr_eq(inner, avg_udaf().inner())
-                || Arc::ptr_eq(inner, min_udaf().inner())
-                || Arc::ptr_eq(inner, max_udaf().inner())
-                || Arc::ptr_eq(inner, bool_and_udaf().inner())
-                || Arc::ptr_eq(inner, bool_or_udaf().inner())
-        })
+        factories
+            .iter()
+            .all(|factory| exact_supported_builtin(factory.fun()).is_some())
     }
 
     /// Whether `symbol` updates none of the managed accumulators.

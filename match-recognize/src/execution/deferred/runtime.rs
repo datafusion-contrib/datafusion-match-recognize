@@ -190,9 +190,10 @@ fn filter_referenced_batch(
 struct PreparedInputs {
     delta: PathDelta,
     extras: Option<PredicateExtraState>,
-    /// True when the proposed row (`predicate_row`) was filtered out of every
-    /// aggregate operation, leaving the accumulators at its parent's state.
-    proposed_excluded: bool,
+    /// True on the proposal chunk when every operation is immutable,
+    /// grouping-invariant, and filtered out on the proposed row, leaving
+    /// accumulators at the parent's exact state.
+    reuses_excluded_parent: bool,
 }
 
 impl BoundHistoryProgram {
@@ -216,14 +217,16 @@ impl BoundHistoryProgram {
         )?;
         // Retained arguments keep counted buffers alive across all operations.
         let mut counter = RecordBatchMemoryCounter::new();
-        let mut proposed_excluded =
-            predicate_row.is_some() && !predicate.operation_indices.is_empty();
+        let mut reuses_excluded_parent = predicate_row.is_some()
+            && !predicate.save_history_inputs
+            && !predicate.operation_indices.is_empty();
 
         // Apply each operation's SQL FILTER mask before evaluating its
         // inputs so filtered-out rows never trigger argument or ordering
         // errors or volatile calls, and reject non-Boolean masks directly.
         for &index in &predicate.operation_indices {
             let operation = &self.operations[index];
+            reuses_excluded_parent &= operation.grouping_invariant;
             let planned = &operation.planned;
             let entry = if let Some(filter_expr) = &planned.lowered.filter {
                 let filter = filter_expr
@@ -243,7 +246,7 @@ impl BoundHistoryProgram {
                         && mask.is_valid(row)
                         && mask.value(row)
                     {
-                        proposed_excluded = false;
+                        reuses_excluded_parent = false;
                     }
                     match mask.true_count() {
                         0 => DeferredOperationDelta::Skipped,
@@ -270,7 +273,7 @@ impl BoundHistoryProgram {
                     }
                 }
             } else {
-                proposed_excluded = false;
+                reuses_excluded_parent = false;
                 let arguments =
                     evaluate_expressions_to_arrays(&planned.input_exprs, &batch)?;
                 DeferredOperationDelta::Values(arguments)
@@ -327,7 +330,7 @@ impl BoundHistoryProgram {
         Ok(PreparedInputs {
             delta,
             extras,
-            proposed_excluded,
+            reuses_excluded_parent,
         })
     }
 }
@@ -355,8 +358,7 @@ struct Pending {
     node: PathNodeIndex,
     symbol: SymbolId,
     match_number: u64,
-    proposed_parent: Option<PathNodeIndex>,
-    proposed_excluded: bool,
+    reused_parent: Option<PathNodeIndex>,
     parent: Option<usize>,
     path: Vec<PathNodeIndex>,
     raw_replay_to: Option<PathNodeIndex>,
@@ -496,8 +498,7 @@ impl CandidateHistory {
             node,
             symbol,
             match_number,
-            proposed_parent: None,
-            proposed_excluded: false,
+            reused_parent: None,
             parent: None,
             path: Vec::new(),
             raw_replay_to: None,
@@ -596,7 +597,6 @@ impl CandidateHistory {
                         "candidate node outside its arena"
                     )
                 })?;
-                check.proposed_parent = node.prev;
                 let after = absolute_row_to_usize(node.step.row, "candidate lookahead")?
                     .checked_add(1)
                     .ok_or_else(|| {
@@ -850,7 +850,6 @@ impl CandidateHistory {
                 }
             }
             Phase::Prepare(history) => {
-                let has_proposed = history.predicate_row.is_some();
                 let prepared = self.program.prepare_inputs(
                     predicate,
                     &self.memory,
@@ -860,8 +859,8 @@ impl CandidateHistory {
                 if let Some(extras) = prepared.extras {
                     check.extras = Some(extras);
                 }
-                if has_proposed {
-                    check.proposed_excluded = prepared.proposed_excluded;
+                if prepared.reuses_excluded_parent && halo_free {
+                    check.reused_parent = arena[check.node as usize].prev;
                 }
                 let delta = prepared.delta;
                 for (operation, value) in delta.operations.iter().enumerate() {
@@ -910,14 +909,10 @@ impl CandidateHistory {
                     true
                 };
                 if halo_free {
-                    // When the proposed row is excluded from every aggregate
-                    // operation and the predicate is proved immutable and
-                    // grouping-invariant, the accumulators remain at the
-                    // parent's exact state even for rejected or sibling checks.
-                    if check.proposed_excluded
-                        && predicate.reuses_excluded_parent
-                        && let Some(parent) = check.proposed_parent
-                    {
+                    // When the proposed row is excluded from every immutable,
+                    // grouping-invariant operation, the accumulators remain at
+                    // the parent's exact state even for rejected or sibling checks.
+                    if let Some(parent) = check.reused_parent {
                         state.current = Some(parent);
                     } else if accepted {
                         state.current = Some(check.node);
