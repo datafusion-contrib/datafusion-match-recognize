@@ -21,13 +21,13 @@ use datafusion::logical_expr::{Volatility, create_udf};
 fn candidate_payload() -> payload::MatchRecognizeRel {
     let mut payload = base_payload();
     payload.definitions[1].predicate = Some(payload::SourceExpression {
-        kind: Some(payload::source_expression::Kind::Binary(
+        kind: Some(payload::source_expression::Kind::Binary(Box::new(
             payload::BinaryExpr {
                 left: Some(Box::new(pattern_field("B", 2))),
                 op: payload::BinaryOperator::Gt as i32,
                 right: Some(Box::new(pattern_field("A", 2))),
             },
-        )),
+        ))),
     });
     payload
 }

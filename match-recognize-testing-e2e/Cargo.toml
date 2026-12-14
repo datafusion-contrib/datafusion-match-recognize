@@ -41,9 +41,6 @@ futures = { workspace = true }
 hyper-util = "0.1"
 indicatif = "0.18"
 match-recognize-test-utils = { workspace = true, default-features = false, features = ["substrait"] }
-prost-build = { version = "0.14", default-features = false }
-substrait = { version = "0.63", features = ["embed-descriptor"] }
-syn = { version = "2", features = ["full"] }
 tempfile = "3.17"
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { version = "0.1", features = ["sync"] }

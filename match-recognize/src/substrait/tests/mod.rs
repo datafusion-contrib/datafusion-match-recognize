@@ -67,7 +67,7 @@ fn simple_pattern() -> payload::RowPattern {
                     )),
                 },
                 payload::RowPattern {
-                    kind: Some(payload::row_pattern::Kind::Repetition(
+                    kind: Some(payload::row_pattern::Kind::Repetition(Box::new(
                         payload::PatternRepetition {
                             pattern: Some(Box::new(payload::RowPattern {
                                 kind: Some(payload::row_pattern::Kind::NamedSymbol(
@@ -80,7 +80,7 @@ fn simple_pattern() -> payload::RowPattern {
                             lower: 0,
                             upper: 0,
                         },
-                    )),
+                    ))),
                 },
             ],
         })),
@@ -183,25 +183,25 @@ fn base_payload() -> payload::MatchRecognizeRel {
             payload::PatternDefinition {
                 symbol: "A".to_string(),
                 predicate: Some(payload::SourceExpression {
-                    kind: Some(payload::source_expression::Kind::Binary(
+                    kind: Some(payload::source_expression::Kind::Binary(Box::new(
                         payload::BinaryExpr {
                             left: Some(Box::new(input_field(2))),
                             op: payload::BinaryOperator::Gt as i32,
                             right: Some(Box::new(source_i64(0))),
                         },
-                    )),
+                    ))),
                 }),
             },
             payload::PatternDefinition {
                 symbol: "B".to_string(),
                 predicate: Some(payload::SourceExpression {
-                    kind: Some(payload::source_expression::Kind::Binary(
+                    kind: Some(payload::source_expression::Kind::Binary(Box::new(
                         payload::BinaryExpr {
                             left: Some(Box::new(pattern_field("B", 2))),
                             op: payload::BinaryOperator::Gt as i32,
                             right: Some(Box::new(source_i64(10))),
                         },
-                    )),
+                    ))),
                 }),
             },
         ],
@@ -229,7 +229,7 @@ fn payload_with_measure_aggregate_order_by(
     payload.measures = vec![payload::RowPatternMeasure {
         name: Some("sum_price".to_string()),
         expression: Some(payload::SourceExpression {
-            kind: Some(payload::source_expression::Kind::Aggregate(
+            kind: Some(payload::source_expression::Kind::Aggregate(Box::new(
                 payload::AggregateCall {
                     name: "sum".to_string(),
                     args: vec![pattern_field("B", 2)],
@@ -243,7 +243,7 @@ fn payload_with_measure_aggregate_order_by(
                     null_treatment: payload::NullTreatment::Unspecified as i32,
                     wildcard_symbol: None,
                 },
-            )),
+            ))),
         }),
     }];
     payload.output_schema = Some(named_struct(vec![

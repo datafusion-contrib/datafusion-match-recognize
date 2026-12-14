@@ -786,35 +786,37 @@ fn rebuild_source_expr(
     let mut next = || children.next().expect("encoded source child");
     let kind = match expr {
         BoundMatchExpr::Navigation(navigation) => {
-            Kind::Navigation(encode_navigation(navigation, children))
+            Kind::Navigation(Box::new(encode_navigation(navigation, children)))
         }
         BoundMatchExpr::Aggregate(aggregate) => {
-            Kind::Aggregate(encode_aggregate(aggregate, children))
+            Kind::Aggregate(Box::new(encode_aggregate(aggregate, children)))
         }
-        BoundMatchExpr::Alias { name, .. } => Kind::Alias(payload::AliasExpr {
+        BoundMatchExpr::Alias { name, .. } => Kind::Alias(Box::new(payload::AliasExpr {
             expr: Some(Box::new(next())),
             name: name.clone(),
-        }),
+        })),
         BoundMatchExpr::ScalarFunction { name, .. } => {
             Kind::ScalarFunction(payload::ScalarFunctionCall {
                 name: name.clone(),
                 args: children.collect(),
             })
         }
-        BoundMatchExpr::Unary { op, .. } => Kind::Unary(payload::UnaryExpr {
+        BoundMatchExpr::Unary { op, .. } => Kind::Unary(Box::new(payload::UnaryExpr {
             op: encode_unary_operator(*op).to_string(),
             expr: Some(Box::new(next())),
-        }),
-        BoundMatchExpr::Binary { op, .. } => Kind::Binary(payload::BinaryExpr {
-            left: Some(Box::new(next())),
-            op: encode_binary_operator(op)?,
-            right: Some(Box::new(next())),
-        }),
+        })),
+        BoundMatchExpr::Binary { op, .. } => {
+            Kind::Binary(Box::new(payload::BinaryExpr {
+                left: Some(Box::new(next())),
+                op: encode_binary_operator(op)?,
+                right: Some(Box::new(next())),
+            }))
+        }
         BoundMatchExpr::Case {
             expr,
             when_then,
             else_expr,
-        } => Kind::Case(payload::CaseExpr {
+        } => Kind::Case(Box::new(payload::CaseExpr {
             expr: expr.as_ref().map(|_| Box::new(next())),
             when_then: when_then
                 .iter()
@@ -824,28 +826,34 @@ fn rebuild_source_expr(
                 })
                 .collect(),
             else_expr: else_expr.as_ref().map(|_| Box::new(next())),
-        }),
+        })),
         BoundMatchExpr::Predicate { kind, .. } => {
-            Kind::Predicate(payload::PredicateExpr {
+            Kind::Predicate(Box::new(payload::PredicateExpr {
                 kind: encode_predicate_kind(kind),
                 expr: Some(Box::new(next())),
-            })
+            }))
         }
-        BoundMatchExpr::Between { negated, .. } => Kind::Between(payload::BetweenExpr {
-            expr: Some(Box::new(next())),
-            negated: *negated,
-            low: Some(Box::new(next())),
-            high: Some(Box::new(next())),
-        }),
-        BoundMatchExpr::InList { negated, .. } => Kind::InList(payload::InListExpr {
-            expr: Some(Box::new(next())),
-            list: children.collect(),
-            negated: *negated,
-        }),
-        BoundMatchExpr::Cast { data_type, .. } => Kind::Cast(payload::CastExpr {
-            expr: Some(Box::new(next())),
-            data_type: Some(to_substrait_cast_type(producer, data_type)?),
-        }),
+        BoundMatchExpr::Between { negated, .. } => {
+            Kind::Between(Box::new(payload::BetweenExpr {
+                expr: Some(Box::new(next())),
+                negated: *negated,
+                low: Some(Box::new(next())),
+                high: Some(Box::new(next())),
+            }))
+        }
+        BoundMatchExpr::InList { negated, .. } => {
+            Kind::InList(Box::new(payload::InListExpr {
+                expr: Some(Box::new(next())),
+                list: children.collect(),
+                negated: *negated,
+            }))
+        }
+        BoundMatchExpr::Cast { data_type, .. } => {
+            Kind::Cast(Box::new(payload::CastExpr {
+                expr: Some(Box::new(next())),
+                data_type: Some(to_substrait_cast_type(producer, data_type)?),
+            }))
+        }
         BoundMatchExpr::Like {
             negated,
             escape_char,
@@ -858,14 +866,14 @@ fn rebuild_source_expr(
                     "MATCH_RECOGNIZE Substrait export does not support case-insensitive SIMILAR TO"
                 );
             }
-            Kind::Like(payload::LikeExpr {
+            Kind::Like(Box::new(payload::LikeExpr {
                 negated: *negated,
                 expr: Some(Box::new(next())),
                 pattern: Some(Box::new(next())),
                 escape_char: escape_char.map(|ch| ch.to_string()),
                 case_insensitive: *case_insensitive,
                 similar: *similar,
-            })
+            }))
         }
         BoundMatchExpr::InputExpr(_)
         | BoundMatchExpr::InputColumn(_)
@@ -1142,12 +1150,12 @@ fn encode_pattern_at_depth(
         }
         Pattern::Repetition(pattern, quantifier) => {
             let (quantifier, lower, upper) = quantifier::encode(quantifier);
-            Kind::Repetition(payload::PatternRepetition {
+            Kind::Repetition(Box::new(payload::PatternRepetition {
                 pattern: Some(Box::new(encode_pattern_at_depth(pattern, depth + 2)?)),
                 quantifier,
                 lower,
                 upper,
-            })
+            }))
         }
     };
     Ok(payload::RowPattern { kind: Some(kind) })

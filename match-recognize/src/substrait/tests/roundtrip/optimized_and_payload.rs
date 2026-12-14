@@ -628,11 +628,11 @@ async fn export_payload_keeps_source_expressions_adapter_level() -> Result<()> {
         }))
     };
     let greater = |left, right| {
-        expr(Kind::Binary(payload::BinaryExpr {
+        expr(Kind::Binary(Box::new(payload::BinaryExpr {
             left: Some(Box::new(left)),
             op: payload::BinaryOperator::Gt as i32,
             right: Some(Box::new(right)),
-        }))
+        })))
     };
     assert_eq!(payload.symbols, input.symbols);
     assert_eq!(payload.pattern, input.pattern);
