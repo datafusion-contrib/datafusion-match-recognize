@@ -46,7 +46,7 @@ pub(crate) use expressions::NamedExpr;
 pub(crate) use extract::{
     ManagedAggregate, ManagedAggregateBackend, ManagedAggregateBackendSet,
 };
-pub(crate) use hybrid_guard::LogicalHybridGuardExpr;
+pub(crate) use hybrid_guard::{HybridGuard, LogicalHybridGuardExpr};
 #[cfg(test)]
 pub(crate) use logical::ExecutableMatchProgramInput;
 pub use logical::MatchRecognize;

@@ -31,8 +31,8 @@ use crate::execution::deferred::DeferredEvaluatorFactory;
 use crate::execution::matching::ExecutableMatchProgram;
 use crate::execution::matching::program::contracts::{
     AggregateProgram, ExecutableMatchProgramInput, ExecutableSymbolProgramInput,
-    PhysicalHybridGuardExpr, ResolvedStaticExtraction, ResolvedVmStaticInputs,
-    ScalarColumnBinding, SymbolProgramTable, UserSymbolProgram,
+    ResolvedStaticExtraction, ResolvedVmStaticInputs, ScalarColumnBinding,
+    SymbolProgramTable, UserSymbolProgram,
 };
 use crate::execution::matching::{
     ExecutableDirectCountSummary, ExecutableEdge, ExecutableOutputPlan,
@@ -50,9 +50,8 @@ use crate::planning::logical::{
     MatchRecognize,
 };
 use crate::planning::{
-    DeferredHistorySlotOwner, DeferredProgramSpec, LogicalHybridGuardExpr,
-    MatchCompilerOptions, NamedExpr, RoutedAggregate, RoutedMatchProgram,
-    SymbolRelationships, compile_match_program,
+    DeferredHistorySlotOwner, DeferredProgramSpec, MatchCompilerOptions, NamedExpr,
+    RoutedAggregate, RoutedMatchProgram, SymbolRelationships, compile_match_program,
 };
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Schema};
@@ -93,29 +92,6 @@ impl PhysicalPredicateBinder<'_> {
             self.symbol_id,
         )?;
         Ok(physical)
-    }
-
-    fn bind_guard(
-        &self,
-        guard: &LogicalHybridGuardExpr,
-    ) -> Result<PhysicalHybridGuardExpr> {
-        match guard {
-            LogicalHybridGuardExpr::Local(expr) => {
-                Ok(PhysicalHybridGuardExpr::Local(self.bind(expr)?))
-            }
-            LogicalHybridGuardExpr::Unknown => Ok(PhysicalHybridGuardExpr::Unknown),
-            LogicalHybridGuardExpr::And(left, right) => Ok(PhysicalHybridGuardExpr::And(
-                Box::new(self.bind_guard(left)?),
-                Box::new(self.bind_guard(right)?),
-            )),
-            LogicalHybridGuardExpr::Or(left, right) => Ok(PhysicalHybridGuardExpr::Or(
-                Box::new(self.bind_guard(left)?),
-                Box::new(self.bind_guard(right)?),
-            )),
-            LogicalHybridGuardExpr::Not(inner) => Ok(PhysicalHybridGuardExpr::Not(
-                Box::new(self.bind_guard(inner)?),
-            )),
-        }
     }
 }
 
@@ -392,7 +368,7 @@ fn build_symbol_programs(
             let hybrid_guard = symbol
                 .evaluator()
                 .hybrid_guard()
-                .map(|guard| binder.bind_guard(guard))
+                .map(|guard| guard.try_map(&mut |expr| binder.bind(expr)))
                 .transpose()?;
             let predicate = match symbol.predicate_outcome() {
                 crate::planning::RoutedPredicate::Direct(plan) => Some(plan.clone()),

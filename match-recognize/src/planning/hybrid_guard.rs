@@ -20,25 +20,70 @@
 //! A conclusive local result settles the candidate without reading history.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::str::FromStr;
 
 use crate::core::MatchMetadataColumn;
+use datafusion::common::Result;
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::{BinaryExpr, Expr, Operator};
 
-/// A guard whose result can be true, false, or unknown.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum LogicalHybridGuardExpr {
+/// A three-valued guard with logical, physical, or serialized local leaves.
+#[derive(Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "proto", serde(rename = "WireHybridGuardExpr"))]
+pub enum HybridGuard<T> {
     /// A subtree the row loop can evaluate immediately.
-    Local(Expr),
+    Local(T),
     /// A subtree whose truth requires candidate history.
     Unknown,
     /// Three-valued conjunction.
-    And(Box<LogicalHybridGuardExpr>, Box<LogicalHybridGuardExpr>),
+    And(Box<Self>, Box<Self>),
     /// Three-valued disjunction.
-    Or(Box<LogicalHybridGuardExpr>, Box<LogicalHybridGuardExpr>),
+    Or(Box<Self>, Box<Self>),
     /// Three-valued negation.
-    Not(Box<LogicalHybridGuardExpr>),
+    Not(Box<Self>),
+}
+
+impl<T> HybridGuard<T> {
+    /// Visit local leaves left to right, preserving history-dependent branches.
+    pub(crate) fn try_map<U>(
+        &self,
+        map: &mut impl FnMut(&T) -> Result<U>,
+    ) -> Result<HybridGuard<U>> {
+        use HybridGuard::*;
+        Ok(match self {
+            Local(expr) => Local(map(expr)?),
+            Unknown => Unknown,
+            And(l, r) => And(Box::new(l.try_map(map)?), Box::new(r.try_map(map)?)),
+            Or(l, r) => Or(Box::new(l.try_map(map)?), Box::new(r.try_map(map)?)),
+            Not(inner) => Not(Box::new(inner.try_map(map)?)),
+        })
+    }
+
+    // Child guards use their own Debug impl so physical leaves stay redacted.
+    pub(crate) fn fmt_guard(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result
+    where
+        T: fmt::Debug,
+        Self: fmt::Debug,
+    {
+        match self {
+            Self::Local(expr) => f.debug_tuple("Local").field(expr).finish(),
+            Self::Unknown => f.write_str("Unknown"),
+            Self::And(l, r) => f.debug_tuple("And").field(l).field(r).finish(),
+            Self::Or(l, r) => f.debug_tuple("Or").field(l).field(r).finish(),
+            Self::Not(inner) => f.debug_tuple("Not").field(inner).finish(),
+        }
+    }
+}
+
+/// A guard before physical expression binding.
+pub type LogicalHybridGuardExpr = HybridGuard<Expr>;
+
+impl fmt::Debug for LogicalHybridGuardExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_guard(f)
+    }
 }
 
 impl LogicalHybridGuardExpr {

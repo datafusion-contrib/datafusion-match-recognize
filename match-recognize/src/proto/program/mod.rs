@@ -18,7 +18,6 @@
 mod deferred;
 mod output;
 mod pattern;
-mod predicate;
 
 use std::sync::Arc;
 
@@ -39,7 +38,6 @@ use output::{
 use pattern::{
     WireNormalizedPattern, decode_normalized_pattern, encode_normalized_pattern,
 };
-use predicate::{WireHybridGuardExpr, decode_hybrid_guard, encode_hybrid_guard};
 
 use crate::core::vm::{
     AggregateLayout, NavigationLayout, RegisterLayout, RegisterWriter, VmTier,
@@ -62,7 +60,7 @@ use crate::execution::physical::virtual_input::VirtualInputMapping;
 use crate::nfa::{CompiledAutomaton, PatternCompileLimits};
 use crate::planning::predicate::DirectPredicatePlan;
 use crate::planning::{
-    AccumulatorInputMode, ManagedAggregateBackend, SymbolRelationships,
+    AccumulatorInputMode, HybridGuard, ManagedAggregateBackend, SymbolRelationships,
 };
 use crate::proto::classification::{
     WireMatchAwareClassification, decode_match_aware_classification,
@@ -131,6 +129,12 @@ struct WireVmStaticInputs {
     scalars: Vec<Option<usize>>,
 }
 
+impl std::fmt::Debug for HybridGuard<ExprRef> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.fmt_guard(f)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireUserSymbolProgram {
@@ -138,7 +142,7 @@ struct WireUserSymbolProgram {
     mode: SymbolEvalMode,
     deferred_history: DeferredHistoryProjection,
     local_predicate: Option<ExprRef>,
-    hybrid_guard: Option<WireHybridGuardExpr>,
+    hybrid_guard: Option<HybridGuard<ExprRef>>,
     register_writers: Vec<RegisterWriter>,
     selected_predicate: Option<DirectPredicatePlan>,
 }
@@ -288,7 +292,7 @@ pub(super) fn encode_program(
                     .transpose()?,
                 hybrid_guard: user
                     .hybrid_guard()
-                    .map(|guard| encode_hybrid_guard(guard, tables))
+                    .map(|guard| guard.try_map(&mut |expr| tables.push_expr(expr)))
                     .transpose()?,
                 register_writers: user.register_writers().to_vec(),
                 selected_predicate: user.selected_predicate().cloned(),
@@ -447,7 +451,15 @@ pub(super) fn decode_program(
                 .transpose()?;
             let hybrid_guard = up
                 .hybrid_guard
-                .map(|g| decode_hybrid_guard(g, input_schema.as_ref(), tables))
+                .map(|guard| {
+                    guard.try_map(&mut |&id| {
+                        tables.expr(
+                            id,
+                            input_schema.as_ref(),
+                            "PhysicalHybridGuardExpr::Local",
+                        )
+                    })
+                })
                 .transpose()?;
             Ok(UserSymbolProgram::try_new(
                 id,
