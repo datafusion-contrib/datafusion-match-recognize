@@ -386,11 +386,17 @@ async fn partition_key_count_skips_logical_dictionary_nulls() -> TestResult<()> 
     assert!(plan.contains("IS NULL THEN 0"), "{plan}");
     assert!(plan.contains("COUNT(A.*):DirectCount"), "{plan}");
     let non_key = sql.replace("PARTITION BY value ORDER BY ord", "ORDER BY ord");
-    assert_eq!(
-        confidence::run_query_lines(&context, &non_key, "required non-key dictionary")
-            .await?,
-        ["1 0", "1 1"]
-    );
+    let (non_key_rows, non_key_plan) = confidence::run_query_with_plan(
+        &context,
+        &non_key,
+        "required non-key dictionary",
+    )
+    .await?;
+    assert_eq!(non_key_rows, ["1 0", "1 1"]);
+    let non_key_plan = datafusion::physical_plan::displayable(non_key_plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(!non_key_plan.contains("DirectSliceAgg"), "{non_key_plan}");
     Ok(())
 }
 

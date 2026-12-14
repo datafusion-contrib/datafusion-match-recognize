@@ -2032,6 +2032,7 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
         i64s([7]),
         None,
     )?);
+    let dict: ArrayRef = Arc::new(DictionaryArray::<Int32Type>::from_iter(["a"]));
     let seed = RecordBatch::try_from_iter([
         ("k", i64s([1])),
         ("ts", i64s([1])),
@@ -2039,6 +2040,7 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
         ("flag", i64s([1])),
         ("lv", lv),
         ("s", Arc::new(StringArray::from(vec!["a"]))),
+        ("dict", dict),
         ("price", Arc::new(Float64Array::from(vec![1.0]))),
         (
             "d",
@@ -2186,6 +2188,12 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
             &["ts"],
             q("A+", "A AS MAX(A.s) <= 'z'"),
         ),
+        (
+            "count_dict",
+            false,
+            &["ts"],
+            sql_mr("", "nd", "COUNT(A.dict) AS nd", "A+ B", ab),
+        ),
     ] {
         let ic = stream_ctx(&sc, ps(&sc), sort, 0, off)?.0;
         let lim_err = ic
@@ -2294,9 +2302,12 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
                     r.clone()
                         .map(|i| 1 + i64::from(me.is_some_and(|m| (i + 1) % m == 0))),
                 );
+                let txt: ArrayRef = Arc::new(StringArray::from_iter(
+                    r.clone().map(|i| (i % 3 != 0).then_some("x")),
+                ));
                 Poll::Ready(Some(Ok(RecordBatch::try_new(
                     sc.clone(),
-                    vec![i64s(r.map(|i| i as i64)), v],
+                    vec![i64s(r.map(|i| i as i64)), v, txt],
                 )
                 .unwrap())))
             });
@@ -2307,6 +2318,7 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
     let gsc = Arc::new(Schema::new(vec![
         Field::new("ts", DataType::Int64, false),
         Field::new("v", DataType::Int64, false),
+        Field::new("txt", DataType::Utf8, true),
     ]));
     let gen_ctx = |me, prod, stop| {
         stream_ctx(
@@ -2320,21 +2332,23 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
     let exp_a: Vec<_> = (0..LIMIT)
         .map(|k| {
             let f = k * MATCH_LEN;
+            let nt = (f..f + MATCH_LEN).filter(|i| i % 3 != 0).count() as i64;
             vec![
                 k as i64 + 1,
                 MATCH_LEN as i64,
                 f as i64,
                 (f + MATCH_LEN - 1) as i64,
+                nt,
             ]
         })
         .collect();
-    for (lbl, pat, def) in [("ab", "A+ B", ab), ("nav", "A+", nav_def.as_str())] {
+    for (lbl, pat, def) in [("ab", "A+ B", ab), ("nav_txt", "A+", nav_def.as_str())] {
         let lsql = format!(
             "{} LIMIT {LIMIT}",
             sql_mr(
                 "",
-                "mn, cnt, f, l",
-                "MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(ts) AS f, LAST(ts) AS l",
+                "mn, cnt, f, l, nt",
+                "MATCH_NUMBER() AS mn, COUNT(*) AS cnt, FIRST(ts) AS f, LAST(ts) AS l, COUNT(txt) AS nt",
                 pat,
                 def
             )

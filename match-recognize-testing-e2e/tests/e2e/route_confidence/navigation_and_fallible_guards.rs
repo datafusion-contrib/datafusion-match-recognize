@@ -442,17 +442,31 @@ async fn mixed_row_guards_preserve_unknown_and_candidate_demand() -> TestResult<
 #[tokio::test]
 async fn nullable_bin_totals_and_counts_use_compact_register_and_slice_reductions()
 -> TestResult<()> {
-    let sql = "WITH t(seq,qty,item) AS (VALUES
-        (1,4,10),(2,2,NULL),(3,7,30),(4,1,40),(5,NULL,50),(6,2,NULL))
-        SELECT first_seq,total,n FROM t MATCH_RECOGNIZE (
-          ORDER BY seq MEASURES FIRST(X.seq) AS first_seq, SUM(X.qty) AS total, COUNT(X.item) AS n
+    let sql = "WITH t(seq,qty,item,txt,flag,ts) AS (VALUES
+        (1,4,10,'a',true,TIMESTAMP '2026-01-01 00:00:01'),
+        (2,2,NULL,NULL,NULL,NULL),
+        (3,7,30,'b',false,TIMESTAMP '2026-01-01 00:00:03'),
+        (4,1,40,NULL,true,TIMESTAMP '2026-01-01 00:00:04'),
+        (5,NULL,50,'c',NULL,NULL),
+        (6,2,NULL,NULL,false,NULL)),
+        src AS (SELECT seq,qty,item,txt,arrow_cast(txt,'Utf8View') AS tv,flag,ts FROM t)
+        SELECT first_seq,total,n,nt,ntv,nf,nts FROM src MATCH_RECOGNIZE (
+          ORDER BY seq MEASURES
+            FIRST(X.seq) AS first_seq, SUM(X.qty) AS total,
+            COUNT(X.item) AS n, COUNT(X.txt) AS nt, COUNT(X.tv) AS ntv,
+            COUNT(X.flag) AS nf, COUNT(X.ts) AS nts
           ONE ROW PER MATCH PATTERN (X+) DEFINE X AS SUM(X.qty) <= 8
         ) ORDER BY first_seq";
+    let reg_sql = "WITH t(seq,txt) AS (VALUES (1,'a'),(2,NULL),(3,'b'),(4,'c'))
+        SELECT f, nt FROM t MATCH_RECOGNIZE (
+          ORDER BY seq MEASURES FIRST(X.seq) AS f, COUNT(X.txt) AS nt
+          ONE ROW PER MATCH PATTERN (X+) DEFINE X AS COUNT(X.txt) <= 2
+        ) ORDER BY f";
     for batch_size in [1, 32] {
         let ctx = RouteConfig::Default.context(batch_size, 1).await?;
         let (rows, plan) =
             run_query_with_plan(&ctx, sql, "native winner publication").await?;
-        assert_eq!(rows, ["1 6 1", "3 8 3", "6 2 0"]);
+        assert_eq!(rows, ["1 6 1 1 1 1 1", "3 8 3 2 2 2 2", "6 2 0 0 0 1 0"]);
         let analyze = DisplayableExecutionPlan::with_metrics(plan.as_ref())
             .indent(true)
             .to_string();
@@ -475,6 +489,24 @@ async fn nullable_bin_totals_and_counts_use_compact_register_and_slice_reduction
             matcher_metric(plan.as_ref(), "output.materializations"),
             0,
             "{analyze}"
+        );
+
+        let (reg_rows, reg_plan) =
+            run_query_with_plan(&ctx, reg_sql, "nullable text DEFINE count reuse")
+                .await?;
+        assert_eq!(reg_rows, ["1 2", "4 1"]);
+        let reg_analyze = DisplayableExecutionPlan::with_metrics(reg_plan.as_ref())
+            .indent(true)
+            .to_string();
+        let reg_line = match_recognize_line(&reg_analyze);
+        assert!(reg_line.contains("DirectRegister"), "{reg_line}");
+        assert_eq!(
+            matcher_metric(reg_plan.as_ref(), "output.winning_register_values"),
+            2
+        );
+        assert_eq!(
+            matcher_metric(reg_plan.as_ref(), "output.materializations"),
+            0
         );
     }
     Ok(())

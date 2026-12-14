@@ -392,5 +392,33 @@ fn masked_carry_update_matches_row_by_row_folding() -> Result<()> {
             }
         }
     }
+    // Also check COUNT on a sliced nullable Struct (non-zero NullBuffer offset,
+    // physical parent validity distinct from all-NULL inner child values).
+    // Slice [F, T, F, T, T, F, T, F] at (1, 7) => [T, F, T, T, F, T, F];
+    // span (first=1, len=6) has physical validity [F, T, T, F, T, F].
+    let sliced_struct: ArrayRef = Arc::new(
+        datafusion::arrow::array::StructArray::new(
+            vec![Field::new("a", DataType::Utf8, true)].into(),
+            vec![new_null_array(&DataType::Utf8, 8)],
+            Some(NullBuffer::from(vec![
+                false, true, false, true, true, false, true, false,
+            ])),
+        )
+        .slice(1, 7),
+    );
+    let summary = binding(
+        Op::Count,
+        sliced_struct.data_type().clone(),
+        DataType::Int64,
+    );
+    let spec = summary.reduction().unwrap();
+    let mut unmasked = ReductionCarry::initial(spec)?;
+    unmasked.update(&summary, &sliced_struct, 1, 6, &memory)?;
+    assert_eq!(unmasked.value, WinningValue::Int64(Some(3)));
+    for (mask, expected) in [(0b010101_u64, 2_i64), (0b101010, 1), (0b111111, 3)] {
+        let mut masked = ReductionCarry::initial(spec)?;
+        masked.update_masked(&summary, &sliced_struct, 1, 6, mask, &memory)?;
+        assert_eq!(masked.value, WinningValue::Int64(Some(expected)));
+    }
     Ok(())
 }
