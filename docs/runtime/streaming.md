@@ -78,11 +78,13 @@ eligibility, so adding or removing a nested `PARTITION BY` key or retained
 `FIRST`/`LAST` measure can change whether an unbounded query plans.
 
 For stateful patterns, a Lane scan with proven capacity can release rows through
-its current winner. This requires `DEFINE` to use at least one aggregate and
-keep its state entirely in local registers. The output must also be summarizable
-across batches. With `SKIP PAST LAST ROW`, any later winner ends farther ahead.
-The matcher keeps an unfinished extension for possible retries.
-For example, in `(A B)+`, a failed `B` can make the preceding `A` the next start.
+its current winner. This requires `DEFINE` to use at least one register
+aggregate or packed navigation expression and keep its state entirely in local
+registers or packed navigation frames (excluding `CandidateStart` and
+`RetainedRow` reads). The output must also be summarizable across batches. With
+`SKIP PAST LAST ROW`, any later winner ends farther ahead. The matcher keeps an
+unfinished extension for possible retries. For example, in `(A B)+`, a failed
+`B` can make the preceding `A` the next start.
 
 Memory stays bounded on an endless stream if every reachable cycle visits
 an accepting state. Both `(A B)+` and `B A{4,}` qualify with suitable
