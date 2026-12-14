@@ -321,6 +321,7 @@ fn canonicalize_source_expr(
             })
         },
         &mut Ok,
+        &mut |_| {},
     )
 }
 
