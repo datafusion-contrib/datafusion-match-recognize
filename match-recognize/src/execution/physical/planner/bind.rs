@@ -233,7 +233,7 @@ fn build_aggregate_programs(
     let mut aggregate_programs = Vec::with_capacity(routed_aggregates.len());
 
     for routed in routed_aggregates {
-        let agg = routed.logical();
+        let agg = &routed.logical;
         let func = agg.func();
         let physical_args = func
             .params
@@ -287,14 +287,14 @@ fn build_aggregate_programs(
         let agg_expr = normalize_unordered_aggregate_ordering(agg_expr, "managed")?;
 
         aggregate_programs.push(AggregateProgram::try_new(
-            routed.id(),
+            agg.id(),
             agg_expr,
             Expr::AggregateFunction(func.clone()).to_string(),
-            routed.backend(),
-            routed.accumulator_input_mode(),
-            routed.counts_every_row(),
-            bindings.managed[routed.id().index()],
-            routed.owner().map(|owner| bindings.runtime_symbol(owner)),
+            routed.backend,
+            routed.accumulator_input_mode,
+            routed.counts_every_row,
+            bindings.managed[agg.id().index()],
+            agg.symbol().map(|owner| bindings.runtime_symbol(owner)),
             input_schema,
         )?);
     }
@@ -889,11 +889,11 @@ impl<'a> PhysicalMatchBinder<'a> {
             prepared_pattern.compiled_automaton.as_ref(),
             |summary| {
                 routed.aggregates().iter().find_map(|aggregate| {
-                    let managed = aggregate.logical();
+                    let managed = &aggregate.logical;
                     let symbol = managed
                         .symbol()
                         .map(|id| mr.program().symbols()[id.index()].name());
-                    (aggregate.backend()
+                    (aggregate.backend
                         == crate::planning::ManagedAggregateBackend::Registers
                         && summary.matches_managed_reduction(managed.func(), symbol, mr))
                     .then_some(managed.id().index())
@@ -1222,12 +1222,12 @@ mod tests {
             vec![],
             Some(NullTreatment::IgnoreNulls),
         );
-        let routed = RoutedAggregate::new(
-            LogicalManagedAggregate::for_test(0, function, None),
-            ManagedAggregateBackend::Accumulator,
-            AccumulatorInputMode::Batch,
-            false,
-        );
+        let routed = RoutedAggregate {
+            logical: LogicalManagedAggregate::for_test(0, function, None),
+            backend: ManagedAggregateBackend::Accumulator,
+            accumulator_input_mode: AccumulatorInputMode::Batch,
+            counts_every_row: false,
+        };
         let bindings = MatcherInputBindings {
             runtime_symbols: vec![],
             static_symbols: vec![],

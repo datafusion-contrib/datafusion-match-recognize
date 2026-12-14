@@ -48,27 +48,34 @@ use crate::core::vm::NavigationValueDomain;
 use crate::core::{AggregateId, MAX_FIRST_OFFSET, MAX_PREV_DEPTH};
 use crate::planning::logical::LogicalSymbolId;
 
-/// One managed aggregate's recipe and mutable backend decision during assembly.
+/// A register recipe selects the register backend until a whole-program downgrade.
 pub(crate) struct AggregateAssembly {
     pub(crate) logical: LogicalManagedAggregate,
-    pub(crate) backend: ManagedAggregateBackend,
-    register: Option<RegisterAggregateRecipe>,
+    pub(super) register: Option<RegisterAggregateRecipe>,
     counts_every_row: bool,
     accumulator_input_mode: AccumulatorInputMode,
 }
 
 impl AggregateAssembly {
-    pub(crate) fn into_routed(self) -> RoutedAggregate {
-        RoutedAggregate::new(
-            self.logical,
-            self.backend,
-            self.accumulator_input_mode,
-            self.counts_every_row,
-        )
+    pub(crate) fn disable_registers(&mut self) {
+        self.register = None;
     }
 
-    pub(super) const fn register(&self) -> Option<&RegisterAggregateRecipe> {
-        self.register.as_ref()
+    pub(crate) fn backend(&self) -> ManagedAggregateBackend {
+        if self.register.is_some() {
+            ManagedAggregateBackend::Registers
+        } else {
+            ManagedAggregateBackend::Accumulator
+        }
+    }
+
+    pub(crate) fn into_routed(self) -> RoutedAggregate {
+        RoutedAggregate {
+            backend: self.backend(),
+            logical: self.logical,
+            accumulator_input_mode: self.accumulator_input_mode,
+            counts_every_row: self.counts_every_row,
+        }
     }
 }
 
@@ -114,16 +121,13 @@ pub(crate) fn build_aggregate_assemblies(
         .iter()
         .map(|aggregate| {
             let operation = canonical_operation(aggregate.func());
-            let register = register_recipe(aggregate, program, input_schema, operation);
-            let backend =
-                if !options.disable_register_aggregate_backend() && register.is_some() {
-                    ManagedAggregateBackend::Registers
-                } else {
-                    ManagedAggregateBackend::Accumulator
-                };
+            let register = if options.disable_register_aggregate_backend() {
+                None
+            } else {
+                register_recipe(aggregate, program, input_schema, operation)
+            };
             AggregateAssembly {
                 logical: aggregate.clone(),
-                backend,
                 register,
                 counts_every_row: is_predictable_count(aggregate.func(), operation),
                 accumulator_input_mode: accumulator_input_mode(operation),

@@ -15,8 +15,8 @@
 
 //! Immutable physical-planning decisions for one checked match program.
 
+use crate::core::SymbolEvalMode;
 use crate::core::vm::{RegisterLayout, RegisterWriter};
-use crate::core::{AggregateId, SymbolEvalMode};
 use crate::planning::deferred_program::is_dense;
 use crate::planning::logical::{LogicalManagedAggregate, LogicalSymbolId};
 use crate::planning::predicate::{DirectPredicatePlan, VmCompileError};
@@ -53,19 +53,13 @@ pub enum RoutedEvaluator {
     Static,
     /// The matcher evaluates this predicate as the candidate grows.
     Local(Expr),
-    /// Evaluate synchronously against candidate history, optionally checking
-    /// a local guard first.
-    History {
-        /// Local predicate and its three-valued guard, when available.
-        local_guard: Option<RoutedHistoryGuard>,
+    /// Evaluate synchronously against candidate history.
+    Deferred,
+    /// Consult the local guard before evaluating candidate history.
+    Hybrid {
+        source: Expr,
+        guard: LogicalHybridGuardExpr,
     },
-}
-
-/// An optional local check on a history route.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RoutedHistoryGuard {
-    pub(crate) source: Expr,
-    pub(crate) expression: LogicalHybridGuardExpr,
 }
 
 impl RoutedEvaluator {
@@ -74,30 +68,23 @@ impl RoutedEvaluator {
         match self {
             Self::Static => SymbolEvalMode::Static,
             Self::Local(_) => SymbolEvalMode::Incremental,
-            Self::History { local_guard: None } => SymbolEvalMode::Deferred,
-            Self::History {
-                local_guard: Some(_),
-            } => SymbolEvalMode::Hybrid,
+            Self::Deferred => SymbolEvalMode::Deferred,
+            Self::Hybrid { .. } => SymbolEvalMode::Hybrid,
         }
     }
 
     /// Return the locally evaluated predicate, when this route has one.
     pub fn local_predicate(&self) -> Option<&Expr> {
         match self {
-            Self::Local(expr) => Some(expr),
-            Self::History {
-                local_guard: Some(local),
-            } => Some(&local.source),
-            Self::Static | Self::History { local_guard: None } => None,
+            Self::Local(expr) | Self::Hybrid { source: expr, .. } => Some(expr),
+            Self::Static | Self::Deferred => None,
         }
     }
 
     /// Return the local guard on a history route, when present.
     pub fn hybrid_guard(&self) -> Option<&LogicalHybridGuardExpr> {
         match self {
-            Self::History {
-                local_guard: Some(local),
-            } => Some(&local.expression),
+            Self::Hybrid { guard, .. } => Some(guard),
             _ => None,
         }
     }
@@ -219,56 +206,11 @@ impl RoutedSymbol {
 /// One logical aggregate paired with its final runtime backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutedAggregate {
-    logical: LogicalManagedAggregate,
-    backend: ManagedAggregateBackend,
-    accumulator_input_mode: AccumulatorInputMode,
-    counts_every_row: bool,
-}
-
-impl RoutedAggregate {
-    pub(crate) fn new(
-        logical: LogicalManagedAggregate,
-        backend: ManagedAggregateBackend,
-        accumulator_input_mode: AccumulatorInputMode,
-        counts_every_row: bool,
-    ) -> Self {
-        Self {
-            logical,
-            backend,
-            accumulator_input_mode,
-            counts_every_row,
-        }
-    }
-
-    /// Return the validated logical aggregate facts.
-    pub fn logical(&self) -> &LogicalManagedAggregate {
-        &self.logical
-    }
-
-    /// Return this aggregate's dense typed identity.
-    pub const fn id(&self) -> AggregateId {
-        self.logical.id()
-    }
-
-    /// Return the symbol that scopes updates, or `None` for every symbol.
-    pub const fn owner(&self) -> Option<LogicalSymbolId> {
-        self.logical.symbol()
-    }
-
-    /// Return the selected runtime state backend.
-    pub const fn backend(&self) -> ManagedAggregateBackend {
-        self.backend
-    }
-
-    /// Return how the DataFusion accumulator receives one accepted row.
-    pub const fn accumulator_input_mode(&self) -> AccumulatorInputMode {
-        self.accumulator_input_mode
-    }
-
+    pub(crate) logical: LogicalManagedAggregate,
+    pub(crate) backend: ManagedAggregateBackend,
+    pub(crate) accumulator_input_mode: AccumulatorInputMode,
     /// Whether one accepted row always increments this aggregate by one.
-    pub const fn counts_every_row(&self) -> bool {
-        self.counts_every_row
-    }
+    pub(crate) counts_every_row: bool,
 }
 
 /// One coherent, immutable routing result for a checked logical match program.
@@ -291,7 +233,7 @@ impl RoutedMatchProgram {
         deferred: Option<DeferredProgramSpec>,
     ) -> Result<Self> {
         if !is_dense(&symbols, |s| s.id().index())
-            || !is_dense(&aggregates, |a| a.id().index())
+            || !is_dense(&aggregates, |a| a.logical.id().index())
         {
             return internal_err!("MATCH_RECOGNIZE routed table is not dense");
         }

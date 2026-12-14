@@ -42,8 +42,8 @@ use crate::planning::vm_assembly::{
     build_aggregate_assemblies,
 };
 use crate::planning::{
-    ManagedAggregateBackend, MatchCompilerOptions, RoutedEvaluator, RoutedHistoryGuard,
-    RoutedMatchProgram, RoutedPredicate, RoutedSymbol,
+    MatchCompilerOptions, RoutedEvaluator, RoutedMatchProgram, RoutedPredicate,
+    RoutedSymbol,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, DataFusionError, Result, internal_err};
@@ -193,21 +193,17 @@ fn route_symbol(
                     })
             })
     });
-    let evaluator = if predicate.deferred_expr().is_some() {
-        RoutedEvaluator::History {
-            local_guard: local.cloned().map(|source| RoutedHistoryGuard {
-                source,
-                // Keep the guard disabled when speculative evaluation
-                // cannot prove the same error scope in both bindings.
-                expression: hybrid_guard
-                    .cloned()
-                    .unwrap_or(LogicalHybridGuardExpr::Unknown),
-            }),
-        }
-    } else if let Some(local) = local {
-        RoutedEvaluator::Local(local.clone())
-    } else {
-        RoutedEvaluator::Static
+    let evaluator = match (predicate.deferred_expr().is_some(), local) {
+        (false, None) => RoutedEvaluator::Static,
+        (false, Some(expr)) => RoutedEvaluator::Local(expr.clone()),
+        (true, None) => RoutedEvaluator::Deferred,
+        (true, Some(source)) => RoutedEvaluator::Hybrid {
+            source: source.clone(),
+            // Unknown disables speculative evaluation when it could change error timing.
+            guard: hybrid_guard
+                .cloned()
+                .unwrap_or(LogicalHybridGuardExpr::Unknown),
+        },
     };
     RoutedSymbol::new(logical.id(), evaluator, writers, routed_predicate)
 }
@@ -348,7 +344,7 @@ fn cohere_match_vm_state(
         Ok(assembly) => (assembly, None),
         Err(reason) => {
             for aggregate in aggregates.iter_mut() {
-                aggregate.backend = ManagedAggregateBackend::Accumulator;
+                aggregate.disable_registers();
             }
             log::warn!(
                 "MATCH_RECOGNIZE VM assembly downgraded register aggregates: {reason:?}"
@@ -388,10 +384,11 @@ mod match_vm_plan_tests {
 
     use super::{
         AggregateAssembly, AssembledMatchVm, LogicalHybridGuardExpr,
-        ManagedAggregateBackend, MatchCompilerOptions, RoutedMatchProgram,
-        VmAssemblyDowngrade, build_aggregate_assemblies, cohere_match_vm_state,
-        compile_match_program, deferred_aggregate_is_infallible,
+        MatchCompilerOptions, RoutedMatchProgram, VmAssemblyDowngrade,
+        build_aggregate_assemblies, cohere_match_vm_state, compile_match_program,
+        deferred_aggregate_is_infallible,
     };
+    use crate::planning::ManagedAggregateBackend;
     use crate::planning::logical::{
         LogicalMatchOutput, LogicalMatchProgram, LogicalMatchProgramInput,
         LogicalSymbolInput, ManagedAggregateInput, MatchRecognize,
@@ -480,7 +477,7 @@ mod match_vm_plan_tests {
             &DFSchema::empty(),
             MatchCompilerOptions::default(),
         );
-        aggregates[1].backend = ManagedAggregateBackend::Accumulator;
+        aggregates[1].disable_registers();
         aggregates
     }
 
@@ -502,7 +499,7 @@ mod match_vm_plan_tests {
             register_layout: layout,
         } = assembly;
         assert!(aggregates.iter().all(|aggregate| {
-            aggregate.backend == ManagedAggregateBackend::Accumulator
+            aggregate.backend() == ManagedAggregateBackend::Accumulator
         }));
         assert_eq!(downgrade_reason, Some(reason));
         assert!(symbols.iter().all(Vec::is_empty));
@@ -530,8 +527,11 @@ mod match_vm_plan_tests {
         let (assembly, downgrade_reason) =
             cohere_match_vm_state(2, &mut aggregates, Ok(assembly));
 
-        assert_eq!(aggregates[0].backend, ManagedAggregateBackend::Registers);
-        assert_eq!(aggregates[1].backend, ManagedAggregateBackend::Accumulator);
+        assert_eq!(aggregates[0].backend(), ManagedAggregateBackend::Registers);
+        assert_eq!(
+            aggregates[1].backend(),
+            ManagedAggregateBackend::Accumulator
+        );
         assert_eq!(downgrade_reason, None);
         let AssembledMatchVm {
             register_writers: symbols,
@@ -941,7 +941,7 @@ mod match_vm_plan_tests {
             MatchCompilerOptions::new(true),
         )?;
         assert_eq!(
-            routed.aggregates()[0].backend(),
+            routed.aggregates()[0].backend,
             ManagedAggregateBackend::Accumulator
         );
         assert_eq!(

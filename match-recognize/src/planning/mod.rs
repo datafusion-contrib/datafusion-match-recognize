@@ -52,7 +52,7 @@ pub use logical::MatchRecognize;
 pub(crate) use physical_derivation::compile_match_program;
 pub(crate) use routed_program::{
     AccumulatorInputMode, MatchCompilerOptions, RoutedAggregate, RoutedEvaluator,
-    RoutedHistoryGuard, RoutedMatchProgram, RoutedPredicate, RoutedSymbol,
+    RoutedMatchProgram, RoutedPredicate, RoutedSymbol,
 };
 pub use source::{
     BoundMatchAggregateCall, BoundMatchExpr, BoundMatchExprSort, BoundMatchNavigation,
