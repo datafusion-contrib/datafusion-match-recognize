@@ -774,7 +774,6 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
                 expression: date64_case_summary(None),
             },
         ],
-        output: MatchRecognizeOutputContract::Derived,
     };
     let date64_plan = plan_match_recognize_from_source(
         &mut DefaultMatchRecognizePlanningContext::new(),
@@ -1629,8 +1628,8 @@ async fn pre_window_factored_whole_and_partial_predicates_preserve_caller_window
 -> Result<()> {
     use crate::core::{
         AfterMatchSkip, MatchRecognizeMeasure, MatchRecognizeNullOrdering,
-        MatchRecognizeOutputContract, MatchRecognizeSortDirection,
-        MatchRecognizeSortExpr, Pattern, RowsPerMatch, Symbol,
+        MatchRecognizeSortDirection, MatchRecognizeSortExpr, Pattern, RowsPerMatch,
+        Symbol,
     };
     use crate::planning::{
         BoundMatchExpr, DefaultMatchRecognizePlanningContext, MatchNavigation,
@@ -1720,7 +1719,6 @@ async fn pre_window_factored_whole_and_partial_predicates_preserve_caller_window
             expression: BoundMatchExpr::InputColumn(Column::from_name("rn")),
             name: Some("out_rn".into()),
         }],
-        output: MatchRecognizeOutputContract::Derived,
     };
     let mut planning_ctx = DefaultMatchRecognizePlanningContext::new();
     let direct =

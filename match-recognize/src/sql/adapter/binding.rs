@@ -86,28 +86,6 @@ pub(super) fn bind_parsed_match_clause(
                 })
             })
             .collect::<Result<Vec<_>>>()?,
-        output: match spec.output {
-            MatchRecognizeOutputContract::Derived => {
-                MatchRecognizeOutputContract::Derived
-            }
-            MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) => {
-                MatchRecognizeOutputContract::ExplicitNamedExpressions(
-                    expressions
-                        .into_iter()
-                        .map(|expression| {
-                            Ok(MatchRecognizeNamedExpression {
-                                name: expression.name,
-                                expression: bind_parsed_match_expr(
-                                    context,
-                                    schema,
-                                    expression.expression,
-                                )?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            }
-        },
     })
 }
 

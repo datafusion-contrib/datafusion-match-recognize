@@ -15,10 +15,9 @@
 
 use super::*;
 use crate::core::{
-    AfterMatchSkip, MatchMetadataColumn, MatchRecognizeOutputContract,
-    MatchRecognizeOutputSpec, MatchSummaryField, NavigationOffsets, Pattern,
-    RepetitionQuantifier, RowsPerMatch, Symbol, SymbolEvalMode,
-    managed_aggregate_col_name,
+    AfterMatchSkip, MatchMetadataColumn, MatchRecognizeOutputSpec, MatchSummaryField,
+    NavigationOffsets, Pattern, RepetitionQuantifier, RowsPerMatch, Symbol,
+    SymbolEvalMode, managed_aggregate_col_name,
 };
 use crate::planning::logical::ExtractionKind;
 use crate::planning::logical::{
@@ -64,7 +63,6 @@ fn source_spec() -> BoundMatchSpec {
         symbols: vec!["A".to_string()],
         definitions: vec![],
         measures: vec![],
-        output: MatchRecognizeOutputContract::Derived,
     }
 }
 

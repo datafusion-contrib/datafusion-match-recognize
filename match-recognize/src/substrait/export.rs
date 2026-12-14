@@ -63,13 +63,6 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
     {
         collect_columns(expression, &mut required)?;
     }
-    if let MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) =
-        &spec.output
-    {
-        for expression in expressions {
-            collect_columns(&expression.expression, &mut required)?;
-        }
-    }
     // Visible source values matter even when no predicate or measure uses them.
     for &index in node.program().output().spec().passthrough_input_indices() {
         let (qualifier, field) = node.input().schema().qualified_field(index);

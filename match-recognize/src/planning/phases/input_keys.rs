@@ -277,9 +277,8 @@ mod tests {
     use super::*;
     use crate::core::{
         AfterMatchSkip, EmptyMatchesMode, MatchRecognizeDefinition,
-        MatchRecognizeMeasure, MatchRecognizeNullOrdering, MatchRecognizeOutputContract,
-        MatchRecognizeSortDirection, MatchRecognizeSortExpr, Pattern, RowsPerMatch,
-        Symbol,
+        MatchRecognizeMeasure, MatchRecognizeNullOrdering, MatchRecognizeSortDirection,
+        MatchRecognizeSortExpr, Pattern, RowsPerMatch, Symbol,
     };
     use datafusion::arrow::datatypes::DataType;
     use datafusion::logical_expr::{col, create_udf};
@@ -448,7 +447,6 @@ mod tests {
                 name: Some("mixed".into()),
                 expression: key.clone() + volatile.clone(),
             }],
-            output: MatchRecognizeOutputContract::Derived,
         };
 
         let (prepared, bindings) = materialize_partition_keys(input, &mut spec)?;

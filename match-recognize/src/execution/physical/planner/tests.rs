@@ -1133,8 +1133,7 @@ async fn physical_fallback_match_number_predicate_rejects_halo_and_preserves_glo
     use crate::config::MatchRecognizeConfig;
     use crate::core::{
         MatchRecognizeDefinition, MatchRecognizeMeasure, MatchRecognizeNullOrdering,
-        MatchRecognizeOutputContract, MatchRecognizeSortDirection,
-        MatchRecognizeSortExpr,
+        MatchRecognizeSortDirection, MatchRecognizeSortExpr,
     };
     use crate::execution::matching::{
         ExecutableIncrementalEvaluator, ExecutableSymbolEvaluator,
@@ -1199,7 +1198,6 @@ async fn physical_fallback_match_number_predicate_rejects_halo_and_preserves_glo
                     }),
                 },
             ],
-            output: MatchRecognizeOutputContract::Derived,
         };
         let mut planning_ctx = DefaultMatchRecognizePlanningContext::new();
         plan_match_recognize_node_from_source_with_capabilities(
@@ -1501,8 +1499,7 @@ async fn private_groups_rejects_selected_summaries_and_shadowed_partition_keys()
 -> Result<()> {
     use crate::core::{
         MatchRecognizeDefinition, MatchRecognizeMeasure, MatchRecognizeNullOrdering,
-        MatchRecognizeOutputContract, MatchRecognizeSortDirection,
-        MatchRecognizeSortExpr,
+        MatchRecognizeSortDirection, MatchRecognizeSortExpr,
     };
     use crate::planning::{
         BoundMatchAggregateCall, BoundMatchExpr, BoundMatchSpec,
@@ -1572,7 +1569,6 @@ async fn private_groups_rejects_selected_summaries_and_shadowed_partition_keys()
                 expression: BoundMatchExpr::Metadata(MatchMetadataFunction::MatchNumber),
             },
         ],
-        output: MatchRecognizeOutputContract::Derived,
     };
 
     let mn_col = || col(MatchMetadataColumn::MatchNumber.as_ref());

@@ -128,10 +128,7 @@ pub(crate) fn classifier_mask_expr(symbol: &str) -> Expr {
 }
 
 pub(super) fn first_last_unqualified_filter_expr(clause: SourceClause<'_>) -> Expr {
-    if matches!(
-        clause,
-        SourceClause::Measures | SourceClause::ExplicitOutput
-    ) {
+    if matches!(clause, SourceClause::Measures) {
         selected_row_filter_expr()
     } else {
         valid_match_row_expr()
@@ -395,7 +392,6 @@ pub(super) fn source_clause_name(clause: SourceClause<'_>) -> &'static str {
         SourceClause::OrderBy => "ORDER BY",
         SourceClause::Define { .. } => "DEFINE",
         SourceClause::Measures => "MEASURES",
-        SourceClause::ExplicitOutput => "explicit output",
     }
 }
 

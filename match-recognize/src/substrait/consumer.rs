@@ -939,13 +939,6 @@ async fn decode_match_recognize_detail_from_payload(
             payload.measures,
         )
         .await?,
-        output: decode_output_contract(
-            consumer,
-            input_schema,
-            &pattern_symbols,
-            payload.output_contract,
-        )
-        .await?,
     }
     .try_new()
     .map_err(|err| datafusion::common::DataFusionError::Plan(err.to_string()))?;
@@ -1696,6 +1689,18 @@ fn is_stored_source_column(mut input: &LogicalPlan, mut col_index: usize) -> boo
 fn decode_boundary(
     payload: &payload::MatchRecognizeRel,
 ) -> Result<MatchRecognizeBoundary> {
+    let Some(output) = &payload.output_contract else {
+        return plan_err!("MATCH_RECOGNIZE payload missing output_contract");
+    };
+    match &output.kind {
+        Some(payload::output_contract::Kind::Derived(_)) => {}
+        Some(payload::output_contract::Kind::Explicit(_)) => {
+            return plan_err!(
+                "MATCH_RECOGNIZE explicit output contracts are unsupported"
+            );
+        }
+        None => return plan_err!("MATCH_RECOGNIZE output_contract missing kind"),
+    }
     if !payload.retained_passthrough_input_fields.is_empty() && !payload.semantic_node {
         return plan_err!(
             "MATCH_RECOGNIZE retained_passthrough_input_fields requires positional semantic-node output"

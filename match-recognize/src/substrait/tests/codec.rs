@@ -1373,25 +1373,40 @@ async fn output_boundaries_validate_semantic_flags() {
 }
 
 #[tokio::test]
-async fn explicit_empty_output_contract_is_not_derived() -> Result<()> {
-    let mut payload = base_payload();
-    payload.output_contract = Some(payload::OutputContract {
-        kind: Some(payload::output_contract::Kind::Explicit(
-            payload::ExplicitOutput {
-                expressions: vec![],
-            },
-        )),
-    });
-    let decoded = decode_test_detail(&encode_detail(payload)).await?;
-    match decoded.spec.output {
-        MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) => {
-            assert!(expressions.is_empty());
-        }
-        MatchRecognizeOutputContract::Derived => {
-            panic!("explicit empty output must not decode as derived")
-        }
+async fn output_contract_must_be_present_and_derived() {
+    let explicit = |expressions| {
+        Some(payload::OutputContract {
+            kind: Some(payload::output_contract::Kind::Explicit(
+                payload::ExplicitOutput { expressions },
+            )),
+        })
+    };
+    let named = payload::NamedExpression {
+        name: "v".into(),
+        expression: Some(input_field(0)),
+    };
+    for (contract, expected) in [
+        (None, "missing output_contract"),
+        (
+            Some(payload::OutputContract { kind: None }),
+            "output_contract missing kind",
+        ),
+        (
+            explicit(vec![]),
+            "explicit output contracts are unsupported",
+        ),
+        (
+            explicit(vec![named]),
+            "explicit output contracts are unsupported",
+        ),
+    ] {
+        let mut payload = base_payload();
+        payload.output_contract = contract;
+        let error = decode_test_detail(&encode_detail(payload))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
     }
-    Ok(())
 }
 
 #[test]

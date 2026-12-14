@@ -50,8 +50,6 @@ pub struct MatchRecognizeSpec<E> {
     pub definitions: Vec<MatchRecognizeDefinition<E>>,
     /// MEASURES expressions.
     pub measures: Vec<MatchRecognizeMeasure<E>>,
-    /// How the consumer should build the output projection.
-    pub output: MatchRecognizeOutputContract<E>,
 }
 
 impl<E> MatchRecognizeSpec<E> {
@@ -67,9 +65,7 @@ impl<E> MatchRecognizeSpec<E> {
         validate_pattern_symbols(&self.pattern, &symbols)?;
         validate_definitions(&self.definitions, &symbols)?;
         validate_skip_target(&self.after_match_skip, &symbols)?;
-        validate_measures(&self.measures)?;
-        self.output.validate()?;
-        Ok(())
+        validate_measures(&self.measures)
     }
 }
 
@@ -120,45 +116,6 @@ pub struct MatchRecognizeMeasure<E> {
     pub expression: E,
 }
 
-/// Describes the output of a source-level `MATCH_RECOGNIZE` specification.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum MatchRecognizeOutputContract<E> {
-    /// Output is derived by the consumer from source rows, metadata, measures,
-    /// and source schema.
-    Derived,
-    /// Output is exactly the provided named expression list.
-    ExplicitNamedExpressions(Vec<MatchRecognizeNamedExpression<E>>),
-}
-
-impl<E> MatchRecognizeOutputContract<E> {
-    fn validate(&self) -> Result<(), MatchRecognizeSpecError> {
-        match self {
-            Self::Derived => Ok(()),
-            Self::ExplicitNamedExpressions(expressions) => {
-                let mut seen = BTreeSet::new();
-                for expr in expressions {
-                    let key = normalize_name(&expr.name);
-                    if !seen.insert(key) {
-                        return Err(MatchRecognizeSpecError::DuplicateOutputName {
-                            name: expr.name.clone(),
-                        });
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-}
-
-/// Named expression used when the output is listed explicitly.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct MatchRecognizeNamedExpression<E> {
-    /// Exact output field name.
-    pub name: String,
-    /// Expression that produces the field.
-    pub expression: E,
-}
-
 /// Validation error for a source-level MATCH_RECOGNIZE specification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MatchRecognizeSpecError {
@@ -203,11 +160,6 @@ pub enum MatchRecognizeSpecError {
         /// Repeated measure name.
         name: String,
     },
-    /// Two explicitly listed outputs use the same case-insensitive name.
-    DuplicateOutputName {
-        /// Repeated output name.
-        name: String,
-    },
 }
 
 impl Display for MatchRecognizeSpecError {
@@ -241,9 +193,6 @@ impl Display for MatchRecognizeSpecError {
             }
             Self::DuplicateMeasureName { name } => {
                 write!(f, "duplicate MEASURES name: {name}")
-            }
-            Self::DuplicateOutputName { name } => {
-                write!(f, "duplicate explicit output name: {name}")
             }
         }
     }
@@ -432,7 +381,6 @@ mod tests {
                 name: Some("last_price".to_string()),
                 expression: "last(price)",
             }],
-            output: MatchRecognizeOutputContract::Derived,
         }
     }
 
@@ -539,14 +487,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_missing_measure_name_when_required() {
+    fn validate_rejects_missing_measure_name() {
         let mut spec = valid_spec();
-        spec.output = MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![
-            MatchRecognizeNamedExpression {
-                name: "out_price".to_string(),
-                expression: "last_price",
-            },
-        ]);
         spec.measures = vec![MatchRecognizeMeasure {
             name: None,
             expression: "last(price)",
@@ -559,45 +501,21 @@ mod tests {
     }
 
     #[test]
-    fn specification_rejects_duplicate_measure_and_explicit_output_names() {
-        let named = |name: &str, expression| MatchRecognizeNamedExpression {
-            name: name.into(),
-            expression,
-        };
-        for output in [
-            MatchRecognizeOutputContract::Derived,
-            MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![named(
-                "out_price",
-                "last_price",
-            )]),
-        ] {
-            let mut spec = valid_spec();
-            spec.output = output;
-            spec.measures = vec![
-                MatchRecognizeMeasure {
-                    name: Some("m".into()),
-                    expression: "last(price)",
-                },
-                MatchRecognizeMeasure {
-                    name: Some("M".into()),
-                    expression: "first(price)",
-                },
-            ];
-            assert_eq!(
-                spec.validate(),
-                Err(MatchRecognizeSpecError::DuplicateMeasureName { name: "M".into() })
-            );
-        }
+    fn validate_rejects_duplicate_measure_names() {
         let mut spec = valid_spec();
-        spec.output = MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![
-            named("out_price", "last_price"),
-            named("OUT_PRICE", "first_price"),
-        ]);
+        spec.measures = vec![
+            MatchRecognizeMeasure {
+                name: Some("m".into()),
+                expression: "last(price)",
+            },
+            MatchRecognizeMeasure {
+                name: Some("M".into()),
+                expression: "first(price)",
+            },
+        ];
         assert_eq!(
             spec.validate(),
-            Err(MatchRecognizeSpecError::DuplicateOutputName {
-                name: "OUT_PRICE".into()
-            })
+            Err(MatchRecognizeSpecError::DuplicateMeasureName { name: "M".into() })
         );
     }
 }

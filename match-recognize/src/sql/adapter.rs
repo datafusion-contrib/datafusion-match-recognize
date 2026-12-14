@@ -20,8 +20,7 @@ use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
 use crate::core::{
-    MatchRecognizeDefinition, MatchRecognizeMeasure, MatchRecognizeNamedExpression,
-    MatchRecognizeNullOrdering, MatchRecognizeOutputContract,
+    MatchRecognizeDefinition, MatchRecognizeMeasure, MatchRecognizeNullOrdering,
     MatchRecognizeSortDirection, MatchRecognizeSortExpr, MatchRecognizeSpec,
     MatchRecognizeSpecError, is_reserved_internal_column_name,
 };
@@ -272,7 +271,6 @@ pub(crate) fn build_parsed_match_clause_parts(
         symbols: adapter.pattern_symbols.into_iter().collect(),
         definitions,
         measures,
-        output: MatchRecognizeOutputContract::Derived,
     };
     spec.try_new().map_err(|err| {
         datafusion::common::DataFusionError::Plan(match err {

@@ -26,11 +26,10 @@
 
 pub use crate::core::{
     AfterMatchSkip, EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeDefinition,
-    MatchRecognizeMeasure, MatchRecognizeNamedExpression, MatchRecognizeNullOrdering,
-    MatchRecognizeOutputContract, MatchRecognizeSortDirection, MatchRecognizeSortExpr,
-    MatchRecognizeSpec, MatchRecognizeSpecError, MatchRecognizeSpecResult,
-    NormalizedPattern, Pattern, PatternStructuralInfo, RepetitionPreference,
-    RepetitionQuantifier, RowsPerMatch, Symbol,
+    MatchRecognizeMeasure, MatchRecognizeNullOrdering, MatchRecognizeSortDirection,
+    MatchRecognizeSortExpr, MatchRecognizeSpec, MatchRecognizeSpecError,
+    MatchRecognizeSpecResult, NormalizedPattern, Pattern, PatternStructuralInfo,
+    RepetitionPreference, RepetitionQuantifier, RowsPerMatch, Symbol,
 };
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::{AggregateUDF, ScalarUDF};

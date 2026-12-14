@@ -110,10 +110,7 @@ impl BoundExprLowerer<'_> {
                 {
                     self.rewrite_define_input_windows(expr)?
                 } else if matches!(role, ExprRole::Scalar)
-                    && matches!(
-                        clause,
-                        SourceClause::Measures | SourceClause::ExplicitOutput
-                    )
+                    && matches!(clause, SourceClause::Measures)
                 {
                     expr.transform_up(|expr| match expr {
                         Expr::Column(column) => self
@@ -1113,10 +1110,7 @@ impl BoundExprLowerer<'_> {
 
         if is_builtin_count
             && matches!(self.rows_per_match, RowsPerMatch::AllRows(_))
-            && matches!(
-                clause,
-                SourceClause::Measures | SourceClause::ExplicitOutput
-            )
+            && matches!(clause, SourceClause::Measures)
             && !aggregate.distinct
             && aggregate.wildcard_symbol.is_none()
             && symbols.is_empty()
@@ -1203,10 +1197,7 @@ impl BoundExprLowerer<'_> {
                 filter_expr,
                 classifier_mask_expr(symbol),
             ));
-        } else if matches!(
-            clause,
-            SourceClause::Measures | SourceClause::ExplicitOutput
-        ) {
+        } else if matches!(clause, SourceClause::Measures) {
             filter_expr = Some(and_optional_filter(filter_expr, is_matched_expr()));
         }
 
@@ -1295,11 +1286,7 @@ impl BoundExprLowerer<'_> {
         ) {
             return Ok(lowered);
         }
-        if matches!(
-            clause,
-            SourceClause::Measures | SourceClause::ExplicitOutput
-        ) && matches!(self.rows_per_match, RowsPerMatch::OneRow)
-        {
+        if self.use_match_level_aggregate(clause) {
             let filter = lowered
                 .symbols
                 .iter()
@@ -1309,12 +1296,7 @@ impl BoundExprLowerer<'_> {
             return self.scalar_last_value(lowered, filter);
         }
         if !lowered.symbols.is_empty()
-            && matches!(
-                clause,
-                SourceClause::Define { .. }
-                    | SourceClause::Measures
-                    | SourceClause::ExplicitOutput
-            )
+            && matches!(clause, SourceClause::Define { .. } | SourceClause::Measures)
         {
             let symbol = single_symbol(
                 &lowered.symbols,
@@ -1332,10 +1314,8 @@ impl BoundExprLowerer<'_> {
             )?;
             return Ok(expr);
         }
-        if matches!(
-            clause,
-            SourceClause::Measures | SourceClause::ExplicitOutput
-        ) && matches!(&lowered.expr, Expr::Column(column)
+        if matches!(clause, SourceClause::Measures)
+            && matches!(&lowered.expr, Expr::Column(column)
             if !is_reserved_internal_column_name(column.name()))
         {
             let (_, value_field) =
@@ -1397,10 +1377,8 @@ impl BoundExprLowerer<'_> {
     }
 
     pub(super) fn use_match_level_aggregate(&self, clause: SourceClause<'_>) -> bool {
-        matches!(
-            clause,
-            SourceClause::Measures | SourceClause::ExplicitOutput
-        ) && matches!(self.rows_per_match, RowsPerMatch::OneRow)
+        matches!(clause, SourceClause::Measures)
+            && matches!(self.rows_per_match, RowsPerMatch::OneRow)
     }
 
     fn match_aware_partition_by(&self) -> Vec<Expr> {

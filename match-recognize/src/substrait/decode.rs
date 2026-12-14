@@ -513,54 +513,6 @@ pub(super) async fn decode_measures(
     Ok(out)
 }
 
-pub(super) async fn decode_output_contract(
-    consumer: &impl SubstraitConsumer,
-    input_schema: &DFSchema,
-    pattern_symbols: &BTreeSet<String>,
-    output: Option<payload::OutputContract>,
-) -> Result<MatchRecognizeOutputContract<BoundMatchExpr>> {
-    let output = output.ok_or_else(|| {
-        datafusion::common::DataFusionError::Plan(
-            "MATCH_RECOGNIZE payload missing output_contract".to_string(),
-        )
-    })?;
-    let kind = output.kind.ok_or_else(|| {
-        datafusion::common::DataFusionError::Plan(
-            "MATCH_RECOGNIZE output_contract missing kind".to_string(),
-        )
-    })?;
-
-    let output = match kind {
-        payload::output_contract::Kind::Derived(_) => {
-            return Ok(MatchRecognizeOutputContract::Derived);
-        }
-        payload::output_contract::Kind::Explicit(explicit) => explicit.expressions,
-    };
-
-    let mut expressions = Vec::with_capacity(output.len());
-    for expr in output {
-        let expression = expr.expression.ok_or_else(|| {
-            datafusion::common::DataFusionError::Plan(format!(
-                "explicit output expression '{}' missing expression",
-                expr.name
-            ))
-        })?;
-        expressions.push(MatchRecognizeNamedExpression {
-            name: expr.name,
-            expression: decode_source_expr(
-                consumer,
-                input_schema,
-                pattern_symbols,
-                expression,
-            )
-            .await?,
-        });
-    }
-    Ok(MatchRecognizeOutputContract::ExplicitNamedExpressions(
-        expressions,
-    ))
-}
-
 pub(super) fn decode_metadata(metadata: i32) -> Result<MatchMetadataFunction> {
     match payload::MetadataFunction::try_from(metadata).map_err(|_| {
         datafusion::common::DataFusionError::Plan(format!(
