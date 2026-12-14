@@ -17,7 +17,6 @@
 
 mod deferred;
 mod output;
-mod pattern;
 
 use std::sync::Arc;
 
@@ -26,8 +25,6 @@ use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err}
 use datafusion_hash_grouped_order::BooleanColumnsMaskFilter;
 use serde::{Deserialize, Serialize};
 
-pub(super) use pattern::{WirePattern, declared_symbols, decode_pattern, encode_pattern};
-
 use deferred::{
     WireDeferredEvaluatorFactory, decode_deferred_factory, encode_deferred_factory,
 };
@@ -35,15 +32,13 @@ use output::{
     WireAfterMatchSkip, WireExecutableOutputPlan, decode_after_match_skip,
     decode_output_plan, encode_after_match_skip, encode_output_plan,
 };
-use pattern::{
-    WireNormalizedPattern, decode_normalized_pattern, encode_normalized_pattern,
-};
 
 use crate::core::vm::{
     AggregateLayout, NavigationLayout, RegisterLayout, RegisterWriter, VmTier,
 };
 use crate::core::{
-    AggregateId, NavigationOffset, StaticPredicateKind, SymbolEvalMode, SymbolId,
+    AggregateId, NavigationOffset, NormalizedPattern, StaticPredicateKind,
+    SymbolEvalMode, SymbolId,
 };
 use crate::execution::classification::{OffsetColumns, PackedAnchors};
 use crate::execution::common::expression::normalize_unordered_aggregate_ordering;
@@ -179,7 +174,7 @@ pub(super) struct WireExecutableMatchProgram {
     #[serde(with = "serde_proto")]
     input_schema: SchemaRef,
     declared_symbols: Vec<String>,
-    normalized_pattern: WireNormalizedPattern,
+    normalized_pattern: NormalizedPattern,
     max_define_lookahead_rows: u64,
     has_deferred_history_operations: bool,
     relationships: SymbolRelationships,
@@ -196,6 +191,21 @@ pub(super) struct WireExecutableMatchProgram {
     classification: Option<WireMatchAwareClassification>,
     pre_sort_filter: Option<WirePreSortFilter>,
     can_skip_candidate_evaluation: bool,
+}
+
+pub(super) fn declared_symbols(automaton: &CompiledAutomaton) -> Result<Vec<String>> {
+    automaton
+        .id_to_symbol()
+        .iter()
+        .skip(1)
+        .map(|slot| {
+            slot.clone().ok_or_else(|| {
+                plan_datafusion_err!(
+                    "CompiledAutomaton has empty symbol name after slot 0"
+                )
+            })
+        })
+        .collect()
 }
 
 fn decode_symbol_id(idx: usize, num_symbols: usize, field: &str) -> Result<SymbolId> {
@@ -335,7 +345,7 @@ pub(super) fn encode_program(
     Ok(WireExecutableMatchProgram {
         input_schema: Arc::clone(&program.input_schema),
         declared_symbols,
-        normalized_pattern: encode_normalized_pattern(program.normalized_pattern()),
+        normalized_pattern: program.normalized_pattern().clone(),
         max_define_lookahead_rows: prepared.max_define_lookahead_rows.as_u64(),
         has_deferred_history_operations: prepared.has_deferred_history_operations,
         relationships: prepared.relationships.clone(),
@@ -369,7 +379,7 @@ pub(super) fn decode_program(
     tables: &DecodeTables<'_>,
 ) -> Result<ExecutableMatchProgram> {
     let input_schema = wire.input_schema;
-    let normalized_pattern = decode_normalized_pattern(wire.normalized_pattern);
+    let normalized_pattern = wire.normalized_pattern;
     let automaton = Arc::new(CompiledAutomaton::compile_with_limits(
         &normalized_pattern,
         &wire.declared_symbols,
@@ -640,6 +650,26 @@ pub(super) fn decode_program(
 mod tests {
     use super::*;
     use crate::execution::classification::Neighbor;
+
+    #[test]
+    fn pattern_and_metadata_keep_their_physical_json_tags() {
+        use crate::core::{MatchMetadataColumn, Pattern, RepetitionQuantifier, Symbol};
+
+        let pattern = NormalizedPattern::Ast(Pattern::Repetition(
+            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+            RepetitionQuantifier::RangeReluctant(2, 4),
+        ));
+        let json = r#"{"Ast":{"Repetition":[{"Symbol":{"Named":"A"}},{"RangeReluctant":[2,4]}]}}"#;
+        assert_eq!(serde_json::to_string(&pattern).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<NormalizedPattern>(json).unwrap(),
+            pattern
+        );
+        assert_eq!(
+            serde_json::to_string(&MatchMetadataColumn::MatchNumber).unwrap(),
+            r#""MatchNumber""#
+        );
+    }
 
     #[test]
     fn rejects_out_of_bounds_offset_columns() {

@@ -36,39 +36,6 @@ use crate::planning::logical::MetadataEndpoint;
 use crate::proto::serde_proto;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum WireMatchMetadataColumn {
-    Classifier,
-    MatchNumber,
-    MatchSequenceNumber,
-    Excluded,
-    PathId,
-}
-
-impl From<MatchMetadataColumn> for WireMatchMetadataColumn {
-    fn from(col: MatchMetadataColumn) -> Self {
-        match col {
-            MatchMetadataColumn::Classifier => Self::Classifier,
-            MatchMetadataColumn::MatchNumber => Self::MatchNumber,
-            MatchMetadataColumn::MatchSequenceNumber => Self::MatchSequenceNumber,
-            MatchMetadataColumn::Excluded => Self::Excluded,
-            MatchMetadataColumn::PathId => Self::PathId,
-        }
-    }
-}
-
-impl From<WireMatchMetadataColumn> for MatchMetadataColumn {
-    fn from(wire: WireMatchMetadataColumn) -> Self {
-        match wire {
-            WireMatchMetadataColumn::Classifier => Self::Classifier,
-            WireMatchMetadataColumn::MatchNumber => Self::MatchNumber,
-            WireMatchMetadataColumn::MatchSequenceNumber => Self::MatchSequenceNumber,
-            WireMatchMetadataColumn::Excluded => Self::Excluded,
-            WireMatchMetadataColumn::PathId => Self::PathId,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum WireRowsPerMatch {
     OneRow,
     AllRowsShow,
@@ -106,7 +73,7 @@ impl From<WireRowsPerMatch> for RowsPerMatch {
 #[serde(deny_unknown_fields)]
 struct WireOutputSpec {
     passthrough_input_indices: Vec<usize>,
-    metadata_columns: Vec<WireMatchMetadataColumn>,
+    metadata_columns: Vec<MatchMetadataColumn>,
     classifier_bitset_symbols: Vec<String>,
     nav_previous: u64,
     nav_next: u64,
@@ -167,12 +134,7 @@ pub(super) fn encode_output_plan(
     let spec = output.spec();
     let wire_spec = WireOutputSpec {
         passthrough_input_indices: spec.passthrough_input_indices().to_vec(),
-        metadata_columns: spec
-            .metadata_columns()
-            .iter()
-            .copied()
-            .map(Into::into)
-            .collect(),
+        metadata_columns: spec.metadata_columns().to_vec(),
         classifier_bitset_symbols: spec.classifier_bitset_symbols().to_vec(),
         nav_previous: spec.navigation_offsets().previous().as_u64(),
         nav_next: spec.navigation_offsets().next().as_u64(),
@@ -245,11 +207,7 @@ pub(super) fn decode_output_plan(
         })?;
     let spec = MatchRecognizeOutputSpec::with_validated_navigation_offsets(
         wire.spec.passthrough_input_indices,
-        wire.spec
-            .metadata_columns
-            .into_iter()
-            .map(Into::into)
-            .collect(),
+        wire.spec.metadata_columns,
         wire.spec.classifier_bitset_symbols,
         NavigationOffsets::new(nav_prev, nav_next),
     );
