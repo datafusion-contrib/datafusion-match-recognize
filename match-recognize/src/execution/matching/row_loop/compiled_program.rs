@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::core::vm::{NavigationLayout, VmTier};
+use crate::core::vm::VmTier;
 use crate::core::{
     AggregationPositions, LabeledAggregationPositions, NormalizedPattern, Pattern,
     PositionOffset, RepetitionQuantifier, Symbol, SymbolId,
@@ -32,7 +32,7 @@ use crate::execution::matching::row_loop::lane_scan::{
 };
 use crate::execution::matching::row_loop::ordered_transitions::OrderedTransitionTable;
 use crate::execution::matching::row_loop::types::{
-    LabeledPositionTrackingSet, PositionTrackingSet,
+    LabeledPositionTrackingSet, PackedNavigationLayout, PositionTrackingSet,
 };
 use crate::execution::matching::{
     ExecutableIncrementalEvaluator, ExecutableSymbolEvaluator, ExecutableSymbolProgram,
@@ -243,7 +243,7 @@ impl SymbolExecutionPlan {
         symbol_columns: &[SymbolColumn],
         programs: Arc<[ExecutableSymbolProgram]>,
         lane_facts: LaneSessionFacts,
-        navigation_layout: Option<&NavigationLayout>,
+        navigation_layout: Option<&Arc<PackedNavigationLayout>>,
     ) -> Result<(Self, LaneOutcome)> {
         Self::try_new_with_relationships(
             compiled,
@@ -260,7 +260,7 @@ impl SymbolExecutionPlan {
         symbol_columns: &[SymbolColumn],
         programs: &[ExecutableSymbolProgram],
         lane_facts: LaneSessionFacts,
-        navigation_layout: Option<&NavigationLayout>,
+        navigation_layout: Option<&Arc<PackedNavigationLayout>>,
         relationships: &SymbolRelationships,
     ) -> Result<(Self, LaneOutcome)> {
         let symbol_slots = compiled.num_symbols();
@@ -390,12 +390,14 @@ impl SymbolExecutionPlan {
 
         // Publication is membership only; closure dispatch order supplies priority.
         let published_mask = physical_publishers | eager_bitmap;
+        let navigation_layout =
+            navigation_layout.filter(|layout| layout.has_navigation());
         let (lane_anchors, mut lane_rejection) =
             match super::lane_scan::control_rejection_with_navigation(
                 compiled,
                 programs,
                 lane_facts,
-                navigation_layout,
+                navigation_layout.is_some(),
                 relationships,
             ) {
                 Ok(anchors)
@@ -418,7 +420,7 @@ impl SymbolExecutionPlan {
                 programs,
                 ordered_transitions,
                 lane_facts,
-                navigation_layout,
+                navigation_layout.cloned(),
                 boundary_anchors,
                 relationships,
             )? {
@@ -782,7 +784,7 @@ impl ExecutablePatternVariant {
                 active_symbol_columns.columns(),
                 &symbol_programs,
                 facts,
-                prepared.vm_program.navigation_layout(),
+                Some(prepared.vm_program.packed_navigation_layout()),
                 &prepared.relationships,
             )?;
         let start_symbol_plan = Arc::new(StaticStartWindow::try_new(

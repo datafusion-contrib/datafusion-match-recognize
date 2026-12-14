@@ -18,7 +18,7 @@ use std::mem::size_of_val;
 use std::num::NonZeroU16;
 use std::sync::Arc;
 
-use crate::core::vm::{MAX_INLINE_REGISTERS, MAX_REGISTERS, NavigationLayout, VmTier};
+use crate::core::vm::{MAX_INLINE_REGISTERS, MAX_REGISTERS, VmTier};
 use crate::execution::matching::program::validated_vm::ExecutableEvaluatorKernel;
 use crate::execution::matching::program::validated_vm::RuntimeVmLayout;
 #[cfg(test)]
@@ -160,7 +160,7 @@ pub(crate) fn control_rejection_with_navigation(
     compiled: &CompiledAutomaton,
     programs: &[ExecutableSymbolProgram],
     facts: LaneSessionFacts,
-    navigation_layout: Option<&NavigationLayout>,
+    has_navigation_layout: bool,
     relationships: &SymbolRelationships,
 ) -> std::result::Result<LaneBoundaryAnchors, LaneRejection> {
     let all_static = programs
@@ -192,18 +192,15 @@ pub(crate) fn control_rejection_with_navigation(
         }
         has_navigation |= !program.navigation_program().ops().is_empty();
     }
-    let layout_matches = match (has_navigation, navigation_layout) {
-        (false, None) => facts.tier == VmTier::Compact,
-        (false, Some(layout)) => {
-            !layout.has_navigation() && facts.tier == VmTier::Compact
-        }
-        (true, Some(layout)) => layout.has_navigation() && facts.tier == layout.vm_tier(),
-        (true, None) => false,
+    let tier = if has_navigation {
+        VmTier::Standard
+    } else {
+        VmTier::Compact
     };
-    if !layout_matches {
-        return Err(LaneRejection::State);
-    }
-    if !facts.state_complete {
+    if has_navigation != has_navigation_layout
+        || facts.tier != tier
+        || !facts.state_complete
+    {
         return Err(LaneRejection::State);
     }
     Ok(boundary_anchors)
@@ -225,7 +222,7 @@ pub(crate) fn try_compile(
         compiled,
         programs,
         facts,
-        None,
+        false,
         &SymbolRelationships::default(),
     ) {
         Ok(anchors) => anchors,
@@ -303,15 +300,10 @@ pub(in crate::execution::matching::row_loop) fn build_admitted_lane(
     programs: &[ExecutableSymbolProgram],
     transitions: Arc<OrderedTransitionTable>,
     facts: LaneSessionFacts,
-    navigation_layout: Option<&NavigationLayout>,
+    packed_navigation_layout: Option<Arc<PackedNavigationLayout>>,
     boundary_anchors: LaneBoundaryAnchors,
     relationships: &SymbolRelationships,
 ) -> Result<LaneCompileOutcome> {
-    let packed_navigation_layout = navigation_layout
-        .filter(|layout| layout.has_navigation())
-        .map(PackedNavigationLayout::try_new)
-        .transpose()?
-        .map(Arc::new);
     let navigation_words = packed_navigation_layout
         .as_deref()
         .map_or(0, PackedNavigationLayout::frame_words);

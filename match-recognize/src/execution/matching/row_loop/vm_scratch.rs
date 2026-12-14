@@ -22,18 +22,16 @@
 use crate::core::AbsoluteRow;
 pub(crate) use crate::core::vm::i128_from_words;
 use crate::core::vm::{
-    AggregateValueSource, NavigationLocation, NavigationSource, NavigationValueDomain,
+    AggregateValueSource, NavigationLayout, NavigationSource, NavigationValueDomain,
     RegisterLayout, StateCellSource, temporal_scalar_from_bits,
 };
 use crate::execution::common::coordinates::absolute_row_to_usize;
 use crate::execution::common::progress::CoarseWorkBatch;
-use crate::execution::matching::program::validated_vm::{
-    NavigationSlotId, PreviousBufferId, RegisterId,
-};
+use crate::execution::matching::program::validated_vm::RegisterId;
 use crate::execution::matching::row_loop::row_data::resolve_optional_column;
 use crate::execution::matching::row_loop::statistical_state::VarianceState;
 use crate::execution::matching::row_loop::types::{
-    NavigationDatum, NavigationLookup, NavigationReadView,
+    NavigationDatum, NavigationReadView, PackedNavigationLayout, PackedNavigationRead,
 };
 use crate::execution::matching::{ResolvedInputColumn, WinningValue};
 use crate::execution::storage::collection::BatchCollection;
@@ -87,11 +85,6 @@ impl BoundStateCell {
     #[inline]
     pub(crate) const fn output_type(&self) -> &DataType {
         &self.output_type
-    }
-
-    #[inline]
-    pub(crate) const fn nonnull_count_slot(&self) -> Option<RegisterId> {
-        self.nonnull_count_slot
     }
 
     #[inline]
@@ -293,14 +286,14 @@ impl<'a> CandidateInput<'a> {
     }
 }
 
-/// Build the temporary-value decode plan from the validated register layout.
+/// Bind every reader against the same packed frame used by the writers and Lane.
 /// Recipes define state encodings; binding checks source ranges, schema columns,
 /// output alignment and navigation defaults before execution.
 pub(crate) fn bind_state_cells(
     schema: &Schema,
     register_layout: &RegisterLayout,
     aggregate_data_types: &[DataType],
-) -> Result<Vec<BoundStateCell>> {
+) -> Result<(Vec<BoundStateCell>, PackedNavigationLayout)> {
     let aggregate_count = aggregate_data_types.len();
     if register_layout.aggregates().len() != aggregate_count {
         return Err(DataFusionError::Internal(format!(
@@ -309,7 +302,12 @@ pub(crate) fn bind_state_cells(
         )));
     }
 
-    aggregate_data_types
+    let packed = PackedNavigationLayout::try_new(
+        register_layout
+            .navigation_layout()
+            .unwrap_or(&NavigationLayout::default()),
+    )?;
+    let cells = aggregate_data_types
         .iter()
         .zip(register_layout.aggregates())
         .enumerate()
@@ -320,6 +318,7 @@ pub(crate) fn bind_state_cells(
                     data_type,
                     schema,
                     register_layout,
+                    &packed,
                     agg_idx,
                 )?,
                 output_type: data_type.clone(),
@@ -329,7 +328,8 @@ pub(crate) fn bind_state_cells(
                     .map(RegisterId::from_validated),
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((cells, packed))
 }
 
 /// Materialize VM-owned cells only for fallback physical-expression evaluation.
@@ -397,14 +397,7 @@ pub(crate) fn hydrate_fallback_aggregates(
 /// differ. Binding resolves column names and checks register ranges once.
 pub(crate) type BoundStateSource =
     StateCellSource<ResolvedInputColumn, RegisterId, BoundNavigation>;
-pub(crate) type BoundNavigation = NavigationSource<NavigationLookup>;
-
-impl BoundNavigation {
-    #[inline]
-    pub(crate) fn lookup(&self) -> NavigationLookup {
-        self.location
-    }
-}
+pub(crate) type BoundNavigation = NavigationSource<PackedNavigationRead>;
 
 impl BoundStateSource {
     pub(super) fn try_bind(
@@ -412,6 +405,7 @@ impl BoundStateSource {
         output_type: &DataType,
         schema: &Schema,
         register_layout: &RegisterLayout,
+        packed: &PackedNavigationLayout,
         aggregate_idx: usize,
     ) -> Result<Self> {
         let register = |slot, width, label| {
@@ -479,9 +473,6 @@ impl BoundStateSource {
                 let column_name = nav
                     .resolve_column_name(register_layout)
                     .map_err(|message| invalid_source(aggregate_idx, message))?;
-                let layout = register_layout
-                    .navigation_layout()
-                    .expect("resolved navigation input requires a layout");
                 match nav.domain {
                     NavigationValueDomain::Classifier => require_exact_output_type(
                         source,
@@ -493,39 +484,14 @@ impl BoundStateSource {
                         column(column_name)?;
                     }
                 }
-                let slot = |index| {
-                    NavigationSlotId::try_bind(
-                        index,
-                        nav.domain.storage_width(),
-                        layout.num_nav_slots,
-                        "navigation slot",
+                // RegisterLayout checks slot widths and capacities. The column
+                // lookup above checks the read domain and PREV depth.
+                let location = packed.resolve(nav.location).ok_or_else(|| {
+                    invalid_source(
+                        aggregate_idx,
+                        format!("missing packed state for {:?}", nav.location),
                     )
-                    .map(|slot| slot.index())
-                };
-                let location = match nav.location {
-                    NavigationLocation::First(index) => NavigationLookup::First {
-                        nav_slot: slot(index)?,
-                    },
-                    NavigationLocation::Last(index) => NavigationLookup::Last {
-                        nav_slot: slot(index)?,
-                    },
-                    NavigationLocation::Prev(index) => NavigationLookup::Prev {
-                        nav_slot: slot(index)?,
-                    },
-                    NavigationLocation::PrevBuffer { index, depth } => {
-                        NavigationLookup::PrevBuffer {
-                            buffer_idx: PreviousBufferId::try_bind(
-                                index,
-                                nav.domain.storage_width(),
-                                layout.num_prev_buffers,
-                                "PREV buffer",
-                            )?
-                            .index(),
-                            // RegisterLayout::validate guarantees depth <= buffer.depth <= MAX_PREV_DEPTH.
-                            offset: depth + 1,
-                        }
-                    }
-                };
+                })?;
                 Self::Navigation(BoundNavigation {
                     location,
                     domain: nav.domain,
@@ -750,17 +716,17 @@ impl BoundNavigation {
         }
         match self.domain {
             NavigationValueDomain::Primitive => {
-                decode(state.primitive(self.lookup()), self, dt, |word| {
+                decode(state.resolved::<1>(self.location), self, dt, |[word]| {
                     word_to_scalar(word, dt)
                 })
             }
             NavigationValueDomain::Decimal128 => {
-                decode(state.decimal128(self.lookup()), self, dt, |words| {
-                    decimal_scalar(Some(i128_from_words(words.0, words.1)), dt)
+                decode(state.resolved::<2>(self.location), self, dt, |[lo, hi]| {
+                    decimal_scalar(Some(i128_from_words(lo, hi)), dt)
                 })
             }
             NavigationValueDomain::Classifier => {
-                decode(state.primitive(self.lookup()), self, dt, |word| {
+                decode(state.resolved::<1>(self.location), self, dt, |[word]| {
                     let name = Self::classifier_name(word, symbol_names)?;
                     Ok(ScalarValue::Utf8(Some(name.to_string())))
                 })
@@ -844,4 +810,4 @@ impl BoundStateCell {
 
 #[cfg(test)]
 #[path = "vm_scratch_tests.rs"]
-mod source_tests;
+pub(super) mod source_tests;

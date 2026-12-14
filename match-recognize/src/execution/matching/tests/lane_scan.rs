@@ -1237,9 +1237,7 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
         DirectLinearCursor,
         direct_payload::{DirectRow, evaluate_direct_payload},
     };
-    use crate::execution::matching::row_loop::types::{
-        NavigationDatum, NavigationLookup,
-    };
+    use crate::execution::matching::row_loop::types::NavigationDatum;
     use crate::execution::storage::accumulator::MatchAccumulator;
     use datafusion::arrow::array::UInt64Array;
     use datafusion::functions_aggregate::first_last::last_value_udaf;
@@ -1548,7 +1546,7 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
                 layout
                     .view(&nav)
                     .unwrap()
-                    .primitive(NavigationLookup::Last { nav_slot: 0 }),
+                    .primitive(NavigationLocation::Last(0)),
                 NavigationDatum::Null
             );
         }

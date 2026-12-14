@@ -23,7 +23,7 @@ use super::vm_scratch::{
     BoundNavigation, BoundStateCell, BoundStateRead, BoundStateSource, CandidateInput,
     i128_from_words, register_average, register_decimal_average,
 };
-use crate::core::vm::{NavigationValueDomain, RegisterLayout};
+use crate::core::vm::NavigationValueDomain;
 pub(crate) use crate::execution::common::coordinates::checked_match_number;
 use crate::planning::predicate::{
     DirectPredicatePlan, PredicateNode, VmBinaryOp, VmScalarType, VmSourceRef, VmTriBool,

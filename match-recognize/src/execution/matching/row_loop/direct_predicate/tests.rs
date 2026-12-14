@@ -53,7 +53,6 @@ fn bound(expr: &Expr, schema: &Schema) -> BoundPredicate {
     let plan = compile_direct_predicate(expr, &context).unwrap();
     BoundPredicate::bind_direct_predicate(
         schema,
-        &RegisterLayout::default(),
         &[],
         &ResolvedRowBindings::default(),
         &plan,
@@ -622,7 +621,7 @@ fn strings_are_borrowed_across_all_arrow_layouts_and_nulls() {
 #[test]
 fn abs_is_not_total_and_overflows_on_signed_min() {
     use super::super::vm_scratch::bind_state_cells;
-    use crate::core::vm::{AggregateLayout, AggregateValueSource};
+    use crate::core::vm::{AggregateLayout, AggregateValueSource, RegisterLayout};
     use crate::execution::matching::predicate_test_helper::compile;
     use datafusion::functions::math::abs;
     let schema = Schema::empty();
@@ -632,14 +631,13 @@ fn abs_is_not_total_and_overflows_on_signed_min() {
     };
     let builder = RegisterLayout::builder(1, vec![aggregate]);
     let layout = builder.try_build().unwrap();
-    let cells = bind_state_cells(&schema, &layout, &[DataType::Int64]).unwrap();
+    let (cells, _) = bind_state_cells(&schema, &layout, &[DataType::Int64]).unwrap();
     let sum = col("__mr_managed_agg_0");
     for (expr, total) in [(sum.clone(), true), (abs().call(vec![sum]), false)] {
         let plan = compile(expr.gt(lit(0_i64)), &[VmScalarType::Int64], vec![]);
         let rows = ResolvedRowBindings::default();
         let predicate =
-            BoundPredicate::bind_direct_predicate(&schema, &layout, &cells, &rows, &plan)
-                .unwrap();
+            BoundPredicate::bind_direct_predicate(&schema, &cells, &rows, &plan).unwrap();
         assert_eq!(predicate.has_total_register_predicate(), total);
     }
     let result = run(&abs().call(vec![lit(i64::MIN)]).gt(lit(0_i64)));
@@ -801,69 +799,49 @@ fn direct_small_and_large_stacks_agree_with_instrumented_evaluation() {
 
 #[test]
 fn resolved_navigation_sources_preserve_missing_defaults_nulls_and_classifiers() {
-    use crate::core::vm::{
-        NavSlotInfo, NavigationKind, NavigationLayout, NavigationSource, NavigationUpdate,
-    };
-    use crate::execution::matching::row_loop::types::{
-        NavigationLookup, PackedNavigationLayout,
-    };
-    for (domain, ty, default) in [
+    use super::super::vm_scratch::source_tests::bind_navigation;
+    use crate::core::vm::NavigationLocation;
+    for (domain, default, present) in [
         (
             NavigationValueDomain::Primitive,
-            VmScalarType::Int64,
             ScalarValue::Int64(Some(77)),
+            Value::I64(1),
         ),
         (
             NavigationValueDomain::Decimal128,
-            VmScalarType::Decimal128 {
-                precision: 20,
-                scale: 2,
-            },
             ScalarValue::Decimal128(Some(77), 20, 2),
+            Value::Decimal(1, 20, 2),
         ),
         (
             NavigationValueDomain::Classifier,
-            VmScalarType::Utf8,
             ScalarValue::Utf8(Some("default".into())),
+            Value::Str("A"),
         ),
     ] {
-        let layout = PackedNavigationLayout::try_new(&NavigationLayout {
-            num_nav_slots: domain.storage_width(),
-            last_slots: vec![NavSlotInfo {
-                symbol_idx: None,
-                nav_slot: 0,
-                value_idx: 0,
-                domain,
-            }],
-            ..Default::default()
-        })
+        let ty = crate::planning::predicate::vm_scalar_type_from_data_type(
+            &default.data_type(),
+        )
         .unwrap();
-        let read = NavigationSource {
-            location: NavigationLookup::Last { nav_slot: 0 },
+        let (cell, layout, writer) = bind_navigation(
+            default.data_type(),
+            NavigationLocation::Last(0),
             domain,
-            default_value: Some(default),
-        };
-        let resolved = layout.resolve(read.lookup()).unwrap();
-        let logical_source = Source::Navigation(read.clone(), None, ty, None);
-        let resolved_source = Source::Navigation(read.clone(), Some(resolved), ty, None);
+            Some(default.clone()),
+            Some(0),
+        )
+        .unwrap();
+        let source = Source::Managed(0, cell, ty);
         let mut words = vec![0; layout.frame_words()];
         let symbols = [None, Some("A".into())];
-        for state in 0..3 {
+        for (state, expected) in [Value::scalar(&default).unwrap(), Value::Null, present]
+            .into_iter()
+            .enumerate()
+        {
             if state > 0 {
                 layout
                     .view_mut(&mut words)
                     .unwrap()
-                    .apply_update(
-                        NavigationUpdate {
-                            kind: NavigationKind::Last,
-                            storage_idx: 0,
-                            value_idx: 0,
-                            domain,
-                            first_offset: 0,
-                        },
-                        [1, 0],
-                        state == 1,
-                    )
+                    .apply_update(writer, [1, 0], state == 1)
                     .unwrap();
             }
             let inputs = Inputs {
@@ -873,28 +851,19 @@ fn resolved_navigation_sources_preserve_missing_defaults_nulls_and_classifiers()
                     sequence: 1,
                     match_number: 1,
                 },
-                registers: &[],
+                registers: &[1],
                 nav: layout.view(&words).unwrap(),
                 candidate: None,
                 batch: None,
                 aggregates: &[],
                 symbols: &symbols,
             };
-            assert_eq!(
-                format!("{:?}", inputs.load(&logical_source).unwrap()),
-                format!("{:?}", inputs.load(&resolved_source).unwrap())
-            );
-            assert_eq!(
-                matches!(inputs.load(&resolved_source).unwrap(), Value::Null),
-                state == 1
-            );
-            let guarded = Source::Navigation(read.clone(), Some(resolved), ty,
-                Some(crate::execution::matching::program::validated_vm::RegisterId::from_validated(0)));
+            assert_eq!(inputs.load(&source).unwrap(), expected);
             let zero_count = Inputs {
                 registers: &[0],
                 ..inputs
             };
-            assert!(matches!(zero_count.load(&guarded).unwrap(), Value::Null));
+            assert!(matches!(zero_count.load(&source).unwrap(), Value::Null));
         }
     }
 }
@@ -914,7 +883,6 @@ fn column_binding_accepts_nullability_changes_and_checks_nulls_at_runtime() {
         )]));
         let predicate = BoundPredicate::bind_direct_predicate(
             &schema,
-            &RegisterLayout::default(),
             &[],
             &ResolvedRowBindings::default(),
             &plan,
@@ -945,7 +913,6 @@ fn column_binding_accepts_nullability_changes_and_checks_nulls_at_runtime() {
             Schema::new(vec![Field::new("x", DataType::Float64, actual_nullable)]);
         let error = BoundPredicate::bind_direct_predicate(
             &wrong_type,
-            &RegisterLayout::default(),
             &[],
             &ResolvedRowBindings::default(),
             &plan,

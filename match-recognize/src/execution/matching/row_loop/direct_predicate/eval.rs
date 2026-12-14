@@ -78,28 +78,19 @@ fn load_primitive(
                         None => Some(PrimitiveValue::Null),
                     }
                 }
+                BoundStateSource::Navigation(read) => {
+                    match nav.resolved::<1>(read.location) {
+                        NavigationDatum::Value([word]) => {
+                            PrimitiveValue::word(word, *ty).ok()
+                        }
+                        NavigationDatum::Null => Some(PrimitiveValue::Null),
+                        NavigationDatum::Missing => read.default_value.as_ref().map_or(
+                            Some(PrimitiveValue::Null),
+                            PrimitiveValue::from_scalar,
+                        ),
+                    }
+                }
                 _ => None,
-            }
-        }
-        Source::Navigation(read, resolved, ty, count) => {
-            if count.is_some_and(|slot| registers[slot.index()] == 0) {
-                return Some(PrimitiveValue::Null);
-            }
-            let datum = resolved.map_or_else(
-                || nav.primitive(read.lookup()),
-                |r| match nav.resolved::<1>(r) {
-                    NavigationDatum::Value([word]) => NavigationDatum::Value(word),
-                    NavigationDatum::Null => NavigationDatum::Null,
-                    NavigationDatum::Missing => NavigationDatum::Missing,
-                },
-            );
-            match datum {
-                NavigationDatum::Value(word) => PrimitiveValue::word(word, *ty).ok(),
-                NavigationDatum::Null => Some(PrimitiveValue::Null),
-                NavigationDatum::Missing => read
-                    .default_value
-                    .as_ref()
-                    .map_or(Some(PrimitiveValue::Null), PrimitiveValue::from_scalar),
             }
         }
         Source::Literal(_) => None,

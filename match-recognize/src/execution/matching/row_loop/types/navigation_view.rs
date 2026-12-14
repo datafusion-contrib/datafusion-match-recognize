@@ -16,7 +16,8 @@
 //! Canonical packed navigation storage shared by Lane and General.
 
 use crate::core::vm::{
-    NavigationKind, NavigationLayout, NavigationUpdate, NavigationValueDomain,
+    NavigationKind, NavigationLayout, NavigationLocation, NavigationUpdate,
+    NavigationValueDomain,
 };
 use datafusion::common::{DataFusionError, Result};
 
@@ -29,15 +30,6 @@ const STATUS_MASK: u64 = 0b11;
 const STATUS_MISSING: u64 = 0;
 const STATUS_NULL: u64 = 1;
 const STATUS_VALUE: u64 = 2;
-
-/// One logical navigation lookup after executable indices have been checked.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum NavigationLookup {
-    First { nav_slot: usize },
-    Last { nav_slot: usize },
-    Prev { nav_slot: usize },
-    PrevBuffer { buffer_idx: usize, offset: usize },
-}
 
 /// The three SQL-relevant states of a navigation entry.
 ///
@@ -222,6 +214,11 @@ impl PackedNavigationLayout {
         })
     }
 
+    /// Match the logical layout's slot counts, including any unused slots.
+    pub(crate) fn has_navigation(&self) -> bool {
+        !self.first_slots.is_empty() || !self.prev_buffers.is_empty()
+    }
+
     #[inline]
     pub(crate) const fn frame_words(&self) -> usize {
         self.frame_words
@@ -230,10 +227,10 @@ impl PackedNavigationLayout {
     #[inline]
     pub(crate) fn resolve(
         &self,
-        lookup: NavigationLookup,
+        lookup: NavigationLocation,
     ) -> Option<PackedNavigationRead> {
         match lookup {
-            NavigationLookup::First { nav_slot } => {
+            NavigationLocation::First(nav_slot) => {
                 let slot = self.first_slots.get(nav_slot).copied().flatten()?;
                 Some(PackedNavigationRead::new(
                     slot.value_offset,
@@ -242,7 +239,7 @@ impl PackedNavigationLayout {
                     slot.domain,
                 ))
             }
-            NavigationLookup::Last { nav_slot } => {
+            NavigationLocation::Last(nav_slot) => {
                 let slot = self.last_slots.get(nav_slot).copied().flatten()?;
                 Some(PackedNavigationRead::new(
                     slot.last_offset,
@@ -251,7 +248,7 @@ impl PackedNavigationLayout {
                     slot.domain,
                 ))
             }
-            NavigationLookup::Prev { nav_slot } => {
+            NavigationLocation::Prev(nav_slot) => {
                 let slot = self.last_slots.get(nav_slot).copied().flatten()?;
                 Some(PackedNavigationRead::new(
                     slot.prev_offset?,
@@ -260,18 +257,18 @@ impl PackedNavigationLayout {
                     slot.domain,
                 ))
             }
-            NavigationLookup::PrevBuffer { buffer_idx, offset } => {
-                let slot = self.prev_buffers.get(buffer_idx).copied().flatten()?;
-                let entry = offset
-                    .checked_sub(1)
-                    .filter(|entry| *entry < slot.entries)?;
-                let value_offset = slot
-                    .values_offset
-                    .checked_add(entry.checked_mul(slot.domain.storage_width())?)?;
+            NavigationLocation::PrevBuffer { index, depth } => {
+                let slot = self.prev_buffers.get(index).copied().flatten()?;
+                if depth >= slot.entries {
+                    return None;
+                }
+                // Packed history includes the current row at depth zero.
+                let value_offset =
+                    slot.values_offset + depth * slot.domain.storage_width();
                 Some(PackedNavigationRead::new(
                     value_offset,
                     slot.status_offset,
-                    entry,
+                    depth,
                     slot.domain,
                 ))
             }
@@ -535,11 +532,14 @@ impl NavigationReadView<'_> {
                 }),
         }
     }
+}
 
-    #[inline]
+// Frame tests also exercise arbitrary logical lookups, including missing slots.
+#[cfg(test)]
+impl NavigationReadView<'_> {
     fn read_words<const W: usize>(
         self,
-        lookup: NavigationLookup,
+        lookup: NavigationLocation,
     ) -> NavigationDatum<[u64; W]> {
         match self {
             Self::Empty => NavigationDatum::Missing,
@@ -553,19 +553,20 @@ impl NavigationReadView<'_> {
     }
 
     #[inline]
-    pub(crate) fn primitive(self, lookup: NavigationLookup) -> NavigationDatum<u64> {
+    pub(crate) fn primitive(self, lookup: NavigationLocation) -> NavigationDatum<u64> {
         self.read_words::<1>(lookup).map(|[word]| word)
     }
 
     #[inline]
     pub(crate) fn decimal128(
         self,
-        lookup: NavigationLookup,
+        lookup: NavigationLocation,
     ) -> NavigationDatum<(u64, u64)> {
         self.read_words::<2>(lookup).map(|[lo, hi]| (lo, hi))
     }
 }
 
+#[cfg(test)]
 impl<T> NavigationDatum<T> {
     fn map<U>(self, map: impl FnOnce(T) -> U) -> NavigationDatum<U> {
         match self {
@@ -694,7 +695,7 @@ mod tests {
         let packed = PackedNavigationLayout::try_new(&layout)?;
         assert_eq!(packed.frame_words(), 2);
         let mut words = vec![0; packed.frame_words()];
-        let lookup = NavigationLookup::First { nav_slot: 0 };
+        let lookup = NavigationLocation::First(0);
         let writer = update(NavigationKind::First, 0, NavigationValueDomain::Primitive);
 
         assert_eq!(
@@ -767,8 +768,8 @@ mod tests {
         for domain in [Primitive, Decimal128] {
             let width = domain.storage_width();
             let lookups = [
-                NavigationLookup::First { nav_slot: 0 },
-                NavigationLookup::First { nav_slot: width },
+                NavigationLocation::First(0),
+                NavigationLocation::First(width),
             ];
 
             for case in &cases {
@@ -847,26 +848,13 @@ mod tests {
                 let mut logical = vec![0; packed.frame_words()];
                 let mut direct = logical.clone();
                 let lookups = [
-                    NavigationLookup::First { nav_slot: 0 },
-                    NavigationLookup::Last { nav_slot: width },
-                    NavigationLookup::Last {
-                        nav_slot: 2 * width,
-                    },
-                    NavigationLookup::Prev {
-                        nav_slot: 2 * width,
-                    },
-                    NavigationLookup::PrevBuffer {
-                        buffer_idx: 0,
-                        offset: 1,
-                    },
-                    NavigationLookup::PrevBuffer {
-                        buffer_idx: 0,
-                        offset: 3,
-                    },
-                    NavigationLookup::PrevBuffer {
-                        buffer_idx: 0,
-                        offset: 5,
-                    },
+                    NavigationLocation::First(0),
+                    NavigationLocation::Last(width),
+                    NavigationLocation::Last(2 * width),
+                    NavigationLocation::Prev(2 * width),
+                    NavigationLocation::PrevBuffer { index: 0, depth: 0 },
+                    NavigationLocation::PrevBuffer { index: 0, depth: 2 },
+                    NavigationLocation::PrevBuffer { index: 0, depth: 4 },
                 ];
                 // Independent model: FIRST latches its ordinal, while the ring
                 // retains four newest rows.
@@ -886,7 +874,7 @@ mod tests {
                         at(1),
                         at(0),
                         at(2),
-                        NavigationDatum::Missing, // Offset 5 is outside the four-row ring.
+                        NavigationDatum::Missing, // Depth 4 is outside the four-row ring.
                     ];
                     for (lookup, expected) in lookups.into_iter().zip(expected) {
                         let expected_one = expected_words::<1>(width, expected);
@@ -996,9 +984,9 @@ mod tests {
 
                     let frame = packed.view(&words)?;
                     for check_depth in [0, 1, depth / 2, depth] {
-                        let lookup = NavigationLookup::PrevBuffer {
-                            buffer_idx: 0,
-                            offset: check_depth + 1,
+                        let lookup = NavigationLocation::PrevBuffer {
+                            index: 0,
+                            depth: check_depth,
                         };
                         let expected = history
                             .get(check_depth)
