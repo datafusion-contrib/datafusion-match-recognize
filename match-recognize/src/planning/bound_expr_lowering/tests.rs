@@ -2024,20 +2024,23 @@ fn navigation_requires_column_reference_or_classifier() -> Result<()> {
 }
 
 #[test]
-fn next_zero_offset_uses_current_row_upper_bound() -> Result<()> {
-    assert_eq!(
-        functions::measures_navigation_frame("next", NavigationOffset::ZERO).end_bound,
-        WindowFrameBound::CurrentRow
-    );
-    assert_eq!(
-        functions::partition_navigation_frame("next", NavigationOffset::ZERO).end_bound,
-        WindowFrameBound::CurrentRow
-    );
-    assert_eq!(
-        functions::measures_navigation_frame("next", NavigationOffset::ONE).end_bound,
-        WindowFrameBound::Following(ScalarValue::UInt64(Some(1)))
-    );
-    Ok(())
+fn next_zero_offset_uses_current_row_upper_bound() {
+    for start in [
+        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+        WindowFrameBound::CurrentRow,
+    ] {
+        let frame = |offset| {
+            functions::navigation_frame(NavigationKind::Next, offset, start.clone())
+        };
+        assert_eq!(
+            frame(NavigationOffset::ZERO).end_bound,
+            WindowFrameBound::CurrentRow
+        );
+        assert_eq!(
+            frame(NavigationOffset::ONE).end_bound,
+            WindowFrameBound::Following(ScalarValue::UInt64(Some(1)))
+        );
+    }
 }
 
 #[test]

@@ -13,80 +13,76 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
+//! Map navigation kinds to concrete implementations for lowering and recognition.
+
 use std::sync::Arc;
 
-use datafusion::logical_expr::{AggregateUDF, WindowUDF};
+use crate::functions::navigation_common::NavigationKind;
+use crate::functions::{udaf, udwf};
+use datafusion::functions_aggregate::first_last;
+use datafusion::functions_window::{lead_lag, nth_value};
+use datafusion::logical_expr::{AggregateUDF, WindowFunctionDefinition, WindowUDF};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NavigationFunctionFamily {
-    First,
-    Last,
-    Prev,
-    Next,
-}
+impl NavigationKind {
+    const ALL: [Self; 4] = [Self::First, Self::Last, Self::Prev, Self::Next];
 
-impl NavigationFunctionFamily {
-    pub(crate) fn internal_udaf(self) -> Arc<AggregateUDF> {
+    /// Zero-offset FIRST/LAST use native aggregates.
+    pub(super) fn internal_udaf(self) -> Arc<AggregateUDF> {
         match self {
-            Self::First => {
-                datafusion::functions_aggregate::first_last::first_value_udaf()
-            }
-            Self::Last => datafusion::functions_aggregate::first_last::last_value_udaf(),
-            Self::Prev => crate::functions::udaf::mr_prev_udaf(),
-            Self::Next => crate::functions::udaf::mr_next_udaf(),
+            Self::First => first_last::first_value_udaf(),
+            Self::Last => first_last::last_value_udaf(),
+            Self::Prev | Self::Next => self.matcher_udaf(),
         }
     }
 
-    pub(crate) fn offset_udaf(self) -> Arc<AggregateUDF> {
+    pub(super) fn matcher_udaf(self) -> Arc<AggregateUDF> {
         match self {
-            Self::First => crate::functions::udaf::mr_first_offset_udaf(),
-            Self::Last => crate::functions::udaf::mr_last_offset_udaf(),
-            Self::Prev | Self::Next => {
-                unreachable!("offset_udaf is only defined for FIRST/LAST")
+            Self::First => udaf::mr_first_offset_udaf(),
+            Self::Last => udaf::mr_last_offset_udaf(),
+            Self::Prev => udaf::mr_prev_udaf(),
+            Self::Next => udaf::mr_next_udaf(),
+        }
+    }
+
+    pub(super) fn matcher_udwf(self) -> Arc<WindowUDF> {
+        match self {
+            Self::First => udwf::mr_first_udwf(),
+            Self::Last => udwf::mr_last_udwf(),
+            Self::Prev => udwf::mr_prev_udwf(),
+            Self::Next => udwf::mr_next_udwf(),
+        }
+    }
+
+    pub(super) fn standard_udwf(self) -> Arc<WindowUDF> {
+        match self {
+            Self::First => nth_value::first_value_udwf(),
+            Self::Last => nth_value::last_value_udwf(),
+            Self::Prev => lead_lag::lag_udwf(),
+            Self::Next => lead_lag::lead_udwf(),
+        }
+    }
+
+    pub(super) fn from_aggregate_udf(source: &AggregateUDF) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| {
+            source == kind.internal_udaf().as_ref()
+                || kind.is_edge() && source == kind.matcher_udaf().as_ref()
+        })
+    }
+
+    pub(super) fn from_window_udf(source: &WindowUDF) -> Option<Self> {
+        // Native LAG/LEAD operate on the input partition, not the matched rows.
+        Self::ALL.into_iter().find(|kind| {
+            source == kind.matcher_udwf().as_ref()
+                || kind.is_edge() && source == kind.standard_udwf().as_ref()
+        })
+    }
+
+    pub(super) fn from_window_definition(fun: &WindowFunctionDefinition) -> Option<Self> {
+        match fun {
+            WindowFunctionDefinition::AggregateUDF(udaf) => {
+                Self::from_aggregate_udf(udaf)
             }
-        }
-    }
-
-    /// Resolve a matcher navigation aggregate by concrete implementation.
-    pub(crate) fn from_aggregate_udf(source: &AggregateUDF) -> Option<Self> {
-        use crate::functions::udaf;
-
-        let same = |known: Arc<AggregateUDF>| source == known.as_ref();
-        if same(datafusion::functions_aggregate::first_last::first_value_udaf())
-            || same(udaf::mr_first_offset_udaf())
-        {
-            Some(Self::First)
-        } else if same(datafusion::functions_aggregate::first_last::last_value_udaf())
-            || same(udaf::mr_last_offset_udaf())
-        {
-            Some(Self::Last)
-        } else if same(udaf::mr_prev_udaf()) {
-            Some(Self::Prev)
-        } else if same(udaf::mr_next_udaf()) {
-            Some(Self::Next)
-        } else {
-            None
-        }
-    }
-
-    /// Resolve a supported Deferred window implementation by semantic identity.
-    pub(crate) fn from_window_udf(source: &WindowUDF) -> Option<Self> {
-        use crate::functions::udwf;
-        use datafusion::functions_window::nth_value::{
-            first_value_udwf, last_value_udwf,
-        };
-
-        let same = |known: Arc<WindowUDF>| source == known.as_ref();
-        if same(udwf::mr_first_udwf()) || same(first_value_udwf()) {
-            Some(Self::First)
-        } else if same(udwf::mr_last_udwf()) || same(last_value_udwf()) {
-            Some(Self::Last)
-        } else if same(udwf::mr_prev_udwf()) {
-            Some(Self::Prev)
-        } else if same(udwf::mr_next_udwf()) {
-            Some(Self::Next)
-        } else {
-            None
+            WindowFunctionDefinition::WindowUDF(udwf) => Self::from_window_udf(udwf),
         }
     }
 }

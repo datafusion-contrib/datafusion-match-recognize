@@ -20,10 +20,10 @@ use std::str::FromStr;
 use crate::core::{MatchMetadataColumn, classifier_bits_col_name};
 use datafusion::common::tree_node::TreeNode;
 use datafusion::logical_expr::expr::{AggregateFunction, WindowFunction};
-use datafusion::logical_expr::{Expr, SortExpr, WindowFunctionDefinition};
+use datafusion::logical_expr::{Expr, SortExpr};
 
+use crate::functions::navigation_common::NavigationKind;
 use crate::planning::logical::is_internal_sequence_ordering;
-use crate::planning::navigation_names::NavigationFunctionFamily;
 
 /// Return whether an expression reads one of the four SQL-visible metadata
 /// values. `PathId` is matcher-owned and is deliberately excluded.
@@ -44,22 +44,18 @@ pub(crate) fn expr_references_public_match_metadata(expr: &Expr) -> bool {
 }
 
 fn semantic_args_reference_metadata(
-    navigation: Option<NavigationFunctionFamily>,
+    navigation: Option<NavigationKind>,
     args: &[Expr],
 ) -> bool {
-    match navigation {
-        Some(NavigationFunctionFamily::First | NavigationFunctionFamily::Last) => args
-            .first()
-            .is_some_and(expr_references_public_match_metadata),
-        Some(NavigationFunctionFamily::Prev | NavigationFunctionFamily::Next) => {
-            args.first()
-                .is_some_and(expr_references_public_match_metadata)
-                || args
-                    .get(2)
-                    .is_some_and(expr_references_public_match_metadata)
-        }
-        None => args.iter().any(expr_references_public_match_metadata),
-    }
+    let Some(kind) = navigation else {
+        return args.iter().any(expr_references_public_match_metadata);
+    };
+    args.first()
+        .is_some_and(expr_references_public_match_metadata)
+        || (kind.is_shift()
+            && args
+                .get(2)
+                .is_some_and(expr_references_public_match_metadata))
 }
 
 /// Return whether an aggregate or window `ORDER BY` is solely the canonical
@@ -76,7 +72,7 @@ fn order_by_references_semantic_metadata(order_by: &[SortExpr]) -> bool {
 }
 
 fn call_references_semantic_metadata(
-    navigation: Option<NavigationFunctionFamily>,
+    navigation: Option<NavigationKind>,
     args: &[Expr],
     filter: Option<&Expr>,
     order_by: &[SortExpr],
@@ -97,23 +93,17 @@ pub(crate) fn is_bare_classifier_column(expr: &Expr) -> bool {
 }
 
 fn is_managed_classifier_navigation_call(
-    navigation: Option<NavigationFunctionFamily>,
+    navigation: Option<NavigationKind>,
     args: &[Expr],
     filter: Option<&Expr>,
     order_by: &[SortExpr],
 ) -> bool {
-    let supported_family = matches!(
-        navigation,
-        Some(
-            NavigationFunctionFamily::First
-                | NavigationFunctionFamily::Last
-                | NavigationFunctionFamily::Prev
-        )
-    );
-    if !supported_family || !args.first().is_some_and(is_bare_classifier_column) {
+    if !navigation.is_some_and(NavigationKind::is_causal)
+        || !args.first().is_some_and(is_bare_classifier_column)
+    {
         return false;
     }
-    if matches!(navigation, Some(NavigationFunctionFamily::Prev))
+    if matches!(navigation, Some(NavigationKind::Prev))
         && args
             .get(2)
             .is_some_and(expr_references_public_match_metadata)
@@ -130,7 +120,7 @@ pub(crate) fn is_managed_classifier_navigation_aggregate(
     aggregate: &AggregateFunction,
 ) -> bool {
     is_managed_classifier_navigation_call(
-        NavigationFunctionFamily::from_aggregate_udf(aggregate.func.as_ref()),
+        NavigationKind::from_aggregate_udf(aggregate.func.as_ref()),
         &aggregate.params.args,
         aggregate.params.filter.as_deref(),
         &aggregate.params.order_by,
@@ -140,14 +130,7 @@ pub(crate) fn is_managed_classifier_navigation_aggregate(
 /// Return whether a match-scoped window is a `FIRST`/`LAST`/`PREV` navigation
 /// directly over `CLASSIFIER()` that can be extracted as a managed aggregate.
 pub(crate) fn is_managed_classifier_navigation_window(window: &WindowFunction) -> bool {
-    let navigation = match &window.fun {
-        WindowFunctionDefinition::AggregateUDF(udaf) => {
-            NavigationFunctionFamily::from_aggregate_udf(udaf.as_ref())
-        }
-        WindowFunctionDefinition::WindowUDF(udwf) => {
-            NavigationFunctionFamily::from_window_udf(udwf.as_ref())
-        }
-    };
+    let navigation = NavigationKind::from_window_definition(&window.fun);
     is_managed_classifier_navigation_call(
         navigation,
         &window.params.args,
@@ -168,7 +151,7 @@ pub(crate) fn aggregate_references_semantic_metadata(
     aggregate: &AggregateFunction,
 ) -> bool {
     call_references_semantic_metadata(
-        NavigationFunctionFamily::from_aggregate_udf(aggregate.func.as_ref()),
+        NavigationKind::from_aggregate_udf(aggregate.func.as_ref()),
         &aggregate.params.args,
         aggregate.params.filter.as_deref(),
         &aggregate.params.order_by,
@@ -209,14 +192,7 @@ fn expr_references_partition_semantic_metadata(expr: &Expr) -> bool {
 
 /// Return whether a match-scoped window reads SQL-visible match metadata.
 pub(crate) fn window_references_semantic_metadata(window: &WindowFunction) -> bool {
-    let navigation = match &window.fun {
-        WindowFunctionDefinition::AggregateUDF(udaf) => {
-            NavigationFunctionFamily::from_aggregate_udf(udaf.as_ref())
-        }
-        WindowFunctionDefinition::WindowUDF(udwf) => {
-            NavigationFunctionFamily::from_window_udf(udwf.as_ref())
-        }
-    };
+    let navigation = NavigationKind::from_window_definition(&window.fun);
     call_references_semantic_metadata(
         navigation,
         &window.params.args,

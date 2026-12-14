@@ -19,6 +19,7 @@ use crate::core::{
     NavigationOffset, NavigationOffsets, RowsPerMatch, classifier_bits_col_name,
     is_reserved_internal_column_name,
 };
+use crate::functions::navigation_common::NavigationKind;
 use crate::planning::define::{StaticAnalysis, is_static};
 use crate::planning::expr_safety::can_precompute;
 use crate::planning::logical::LoweredMatchSpec;
@@ -40,7 +41,7 @@ use datafusion::logical_expr::expr::{
 use datafusion::logical_expr::utils::{find_aggregate_exprs, find_window_exprs};
 use datafusion::logical_expr::{
     AggregateUDF, Expr, ExprSchemable, LogicalPlan, SortExpr, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, WindowUDF, col, lit,
+    WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, col, lit,
 };
 #[cfg(test)]
 pub(crate) use functions::canonical_navigation_aggregate_params;

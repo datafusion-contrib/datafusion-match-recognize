@@ -71,54 +71,6 @@ pub(crate) fn builtin_aggregate_udf(name: &str) -> Option<Arc<AggregateUDF>> {
     DEFAULTS.get(name).cloned()
 }
 
-pub(super) fn first_last_udaf(name: &str) -> Arc<AggregateUDF> {
-    match name {
-        "first" => datafusion::functions_aggregate::first_last::first_value_udaf(),
-        "last" => datafusion::functions_aggregate::first_last::last_value_udaf(),
-        _ => unreachable!("unsupported FIRST/LAST name"),
-    }
-}
-
-pub(super) fn first_last_offset_udaf(name: &str) -> Arc<AggregateUDF> {
-    match name {
-        "first" => crate::functions::udaf::mr_first_offset_udaf(),
-        "last" => crate::functions::udaf::mr_last_offset_udaf(),
-        _ => unreachable!("unsupported FIRST/LAST name"),
-    }
-}
-
-pub(super) fn first_last_udwf(name: &str) -> Arc<WindowUDF> {
-    match name {
-        "first" => crate::functions::udwf::mr_first_udwf(),
-        "last" => crate::functions::udwf::mr_last_udwf(),
-        _ => unreachable!("unsupported FIRST/LAST name"),
-    }
-}
-
-pub(super) fn navigation_udaf(name: &str) -> Arc<AggregateUDF> {
-    match name {
-        "prev" => crate::functions::udaf::mr_prev_udaf(),
-        "next" => crate::functions::udaf::mr_next_udaf(),
-        _ => unreachable!("unsupported PREV/NEXT name"),
-    }
-}
-
-pub(super) fn mr_navigation_udwf(name: &str) -> Arc<WindowUDF> {
-    match name {
-        "prev" => crate::functions::udwf::mr_prev_udwf(),
-        "next" => crate::functions::udwf::mr_next_udwf(),
-        _ => unreachable!("unsupported PREV/NEXT name"),
-    }
-}
-
-pub(super) fn standard_navigation_udwf(name: &str) -> Arc<WindowUDF> {
-    match name {
-        "prev" => datafusion::functions_window::lead_lag::lag_udwf(),
-        "next" => datafusion::functions_window::lead_lag::lead_udwf(),
-        _ => unreachable!("unsupported standard navigation name"),
-    }
-}
-
 pub(super) fn window_expr(
     fun: WindowFunctionDefinition,
     params: WindowFunctionParams,
@@ -155,40 +107,20 @@ pub(crate) fn canonical_define_navigation_window_params(
     }
 }
 
-pub(super) fn measures_navigation_frame(
-    name: &str,
+pub(super) fn navigation_frame(
+    kind: NavigationKind,
     offset: NavigationOffset,
+    next_start: WindowFrameBound,
 ) -> WindowFrame {
-    match name {
-        "next" => WindowFrame::new_bounds(
-            WindowFrameUnits::Rows,
-            WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
-            if offset.is_zero() {
-                WindowFrameBound::CurrentRow
-            } else {
-                WindowFrameBound::Following(ScalarValue::UInt64(Some(offset.as_u64())))
-            },
-        ),
-        _ => causal_window_frame(),
+    if kind.is_causal() {
+        return causal_window_frame();
     }
-}
-
-pub(super) fn partition_navigation_frame(
-    name: &str,
-    offset: NavigationOffset,
-) -> WindowFrame {
-    match name {
-        "next" => WindowFrame::new_bounds(
-            WindowFrameUnits::Rows,
-            WindowFrameBound::CurrentRow,
-            if offset.is_zero() {
-                WindowFrameBound::CurrentRow
-            } else {
-                WindowFrameBound::Following(ScalarValue::UInt64(Some(offset.as_u64())))
-            },
-        ),
-        _ => causal_window_frame(),
-    }
+    let end = if offset.is_zero() {
+        WindowFrameBound::CurrentRow
+    } else {
+        WindowFrameBound::Following(ScalarValue::UInt64(Some(offset.as_u64())))
+    };
+    WindowFrame::new_bounds(WindowFrameUnits::Rows, next_start, end)
 }
 
 pub(crate) fn classifier_mask_expr(symbol: &str) -> Expr {

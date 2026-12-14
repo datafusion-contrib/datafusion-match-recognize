@@ -32,6 +32,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, ScalarValue};
 use datafusion::logical_expr::{Expr, expr::AggregateFunction};
 
+use crate::functions::navigation_common::NavigationKind;
 use crate::planning::extract::is_plain_aggregate;
 use crate::planning::logical::{LogicalManagedAggregate, LogicalMatchProgram};
 use crate::planning::predicate::{direct_column_name, vm_scalar_type_from_data_type};
@@ -157,26 +158,12 @@ fn register_recipe(
     }
 }
 
-/// Direct navigation families represented by VM state.
-///
-/// `NEXT` is intentionally absent: a local candidate cannot read a future row
-/// from direct navigation state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum VmNavigationFunctionFamily {
-    /// First value assigned to the symbol.
-    First,
-    /// Most recent value assigned to the symbol.
-    Last,
-    /// Previous value in explicit navigation history. SQL offsets use LAG + LAST.
-    Prev,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CanonicalOperation {
     Count,
     Algebraic(AggregateKind),
     Variance(VarianceProjection),
-    Navigation(VmNavigationFunctionFamily),
+    Navigation(NavigationKind),
 }
 
 /// Resolve operation identity without trusting a user-visible function name.
@@ -235,39 +222,22 @@ fn canonical_operation(func: &AggregateFunction) -> Option<CanonicalOperation> {
                 StatisticalPopulation::Population,
             )),
         ),
-        "first_value" => (
-            datafusion::functions_aggregate::first_last::first_value_udaf(),
-            CanonicalOperation::Navigation(VmNavigationFunctionFamily::First),
-        ),
-        "__mr_first_agg" => (
-            crate::functions::udaf::mr_first_offset_udaf(),
-            CanonicalOperation::Navigation(VmNavigationFunctionFamily::First),
-        ),
-        "last_value" => (
-            datafusion::functions_aggregate::first_last::last_value_udaf(),
-            CanonicalOperation::Navigation(VmNavigationFunctionFamily::Last),
-        ),
-        "__mr_last_agg" => (
-            crate::functions::udaf::mr_last_offset_udaf(),
-            CanonicalOperation::Navigation(VmNavigationFunctionFamily::Last),
-        ),
-        "__mr_prev_agg" => (
-            crate::functions::udaf::mr_prev_udaf(),
-            CanonicalOperation::Navigation(VmNavigationFunctionFamily::Prev),
-        ),
-        _ => return None,
+        _ => {
+            // Direct navigation state cannot read a future row.
+            return NavigationKind::from_aggregate_udf(udaf)
+                .filter(|kind| kind.is_causal())
+                .map(CanonicalOperation::Navigation);
+        }
     };
     (udaf == known.as_ref()).then_some(operation)
 }
 fn navigation_recipe(
     aggregate: &LogicalManagedAggregate,
     program: &LogicalMatchProgram,
-    family: VmNavigationFunctionFamily,
+    family: NavigationKind,
     input_schema: &DFSchema,
 ) -> Option<RegisterAggregateRecipe> {
-    if family == VmNavigationFunctionFamily::First
-        && aggregate.func().params.args.len() == 1
-    {
+    if family == NavigationKind::First && aggregate.func().params.args.len() == 1 {
         let column = direct_column_name(&aggregate.func().params.args[0])?.to_string();
         if !column.eq_ignore_ascii_case(MatchMetadataColumn::Classifier.as_ref()) {
             let data_type = input_schema
@@ -535,7 +505,7 @@ fn is_predictable_count(
 
 fn accumulator_input_mode(operation: Option<CanonicalOperation>) -> AccumulatorInputMode {
     match operation {
-        Some(CanonicalOperation::Navigation(VmNavigationFunctionFamily::Prev)) => {
+        Some(CanonicalOperation::Navigation(NavigationKind::Prev)) => {
             AccumulatorInputMode::PreviousValue
         }
         _ => AccumulatorInputMode::Batch,
@@ -609,10 +579,10 @@ impl NavigationRequest {
     pub(super) fn interpret(
         aggregate: &LogicalManagedAggregate,
         program: &LogicalMatchProgram,
-        family: VmNavigationFunctionFamily,
+        family: NavigationKind,
         input_schema: &DFSchema,
     ) -> Option<Self> {
-        use VmNavigationFunctionFamily::{First, Last, Prev};
+        use NavigationKind::{First, Last, Prev};
 
         let classifier_mask = aggregate
             .symbol()
@@ -784,9 +754,9 @@ mod tests {
         };
         use AggregateKind as Kind;
         use CanonicalOperation as Operation;
+        use NavigationKind::{First, Last, Prev};
         use StatisticalPopulation::{Population, Sample};
         use VarianceProjection::{Stddev, Variance};
-        use VmNavigationFunctionFamily::{First, Last, Prev};
         use datafusion::functions_aggregate::{
             average::avg_udaf,
             bool_and_or::{bool_and_udaf, bool_or_udaf},
@@ -816,6 +786,10 @@ mod tests {
             (mr_prev_udaf(), Operation::Navigation(Prev)),
         ];
 
+        assert_eq!(
+            canonical_operation(&function(crate::functions::udaf::mr_next_udaf())),
+            None
+        );
         for (udaf, expected) in cases {
             assert_eq!(
                 canonical_operation(&function(udaf.clone())),
@@ -1000,13 +974,13 @@ mod tests {
         }
         assert_eq!(
             accumulator_input_mode(Some(CanonicalOperation::Navigation(
-                VmNavigationFunctionFamily::First,
+                NavigationKind::First,
             ))),
             AccumulatorInputMode::Batch
         );
         assert_eq!(
             accumulator_input_mode(Some(CanonicalOperation::Navigation(
-                VmNavigationFunctionFamily::Prev,
+                NavigationKind::Prev,
             ))),
             AccumulatorInputMode::PreviousValue
         );
