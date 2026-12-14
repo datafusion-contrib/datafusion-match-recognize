@@ -436,6 +436,10 @@ discards the unpublished attempt, releases Lane storage, and restarts General at
 the same absolute row using retained input (preserving completed work and
 cancellation accounting). Subsequent starts in that logical partition stay on
 General across batch boundaries; the next logical partition may try Lane again.
+For monotone-exit programs (`can_prune_aggregate_prefix`), a failed General
+attempt after a capacity miss still advances its replay floor to the final
+dispatch row (`next_unread - 1`), skipping earlier starts reached through the
+static prefix.
 SQL evaluation errors, cancellation, and memory-pool failures propagate
 normally.
 

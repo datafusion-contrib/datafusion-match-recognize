@@ -240,14 +240,26 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 stop_at_candidate(self.scan_ctx, self.row_idx)
             }
             Boundary::NoMatch => {
-                if self
-                    .scan_ctx
-                    .request_head_replay(Some(frontiers.replay_start_abs()))
+                let mut replay_start = frontiers.replay_start_abs();
+                if !lane
+                    && self.scan_ctx.partition.lane_disabled
+                    && self.variant().can_prune_aggregate_prefix(self.matcher)
                 {
+                    // Every earlier start can be reached through a static prefix.
+                    // Keep the final dispatch row: a dead terminal may have
+                    // survived one step.
+                    replay_start = replay_start.max(AbsoluteRow::new(
+                        frontiers.next_unread_abs().as_u64().saturating_sub(1),
+                    ));
+                }
+                if self.scan_ctx.request_head_replay(Some(replay_start)) {
                     return stop_at_candidate(self.scan_ctx, self.row_idx);
                 }
+                if replay_start > frontiers.replay_start_abs() {
+                    self.metrics.replay_floor_advances.add(1);
+                }
                 Ok(Step::Failed(absolute_row_to_usize(
-                    frontiers.replay_start_abs(),
+                    replay_start,
                     "candidate replay start",
                 )?))
             }

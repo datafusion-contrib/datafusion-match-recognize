@@ -1239,6 +1239,87 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
         Ok(())
     }
 
+    #[tokio::test]
+    async fn monotone_general_failure_floor_after_lane_capacity_miss() -> Result<()> {
+        let routes = |m: &PatternMetrics| {
+            (
+                m.route_scan_specialized.value(),
+                m.route_scan_generic.value(),
+                m.replay_floor_advances.value() > 0,
+            )
+        };
+        let gap = make_r1_batch(416, |i| {
+            let f = if matches!(i, 127 | 255) {
+                9
+            } else {
+                (i % 2) as i32
+            };
+            (0, i as i64, 0, f)
+        })?;
+        let alt = make_r1_batch(256, |i| (0, i as i64, 0, (i % 2) as i32))?;
+        let nonmono =
+            make_r1_batch(160, |i| (0, i as i64, 0, if i == 159 { 2 } else { 0 }))?;
+
+        // Two failed General runs + gaps + winner under forced cooperative yields.
+        let (out, m, yields) = run_probe(
+            "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES FIRST(A.ts) AS lo, LAST(B.ts) AS hi, COUNT(A.*) AS ca, MATCH_NUMBER() AS mn \
+             ONE ROW PER MATCH PATTERN ((A | C)+ (B | D)) \
+             DEFINE A AS flag = 0, C AS flag = 1, B AS COUNT(A.*) >= 70, D AS COUNT(C.*) >= 90000)",
+            split_batches(&gap, 32),
+            32,
+            &["ts"],
+            Some(1),
+        )
+        .await?;
+        assert!(yields > 0);
+        assert_eq!(
+            (routes(&m), i64_pairs(&out)),
+            ((1, 3, true), vec![(256, 415)])
+        );
+
+        // ALL ROWS WITH UNMATCHED ROWS preserves every row across ForwardOnly promotion.
+        let (out, m, _) = run_probe(
+            "SELECT ts, c FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES CLASSIFIER() AS c ALL ROWS PER MATCH WITH UNMATCHED ROWS \
+             PATTERN ((A | C)+ (B | D)) \
+             DEFINE A AS flag = 0, C AS flag = 1, B AS COUNT(A.*) >= 90000, D AS COUNT(C.*) >= 90000)",
+            split_batches(&alt, 32),
+            32,
+            &["ts"],
+            None,
+        )
+        .await?;
+        let ts = out.column(0).as_primitive::<Int64Type>();
+        assert_eq!(routes(&m), (1, 1, true));
+        assert_eq!(
+            (
+                out.num_rows(),
+                out.column(1).null_count(),
+                ts.value(0),
+                ts.value(255)
+            ),
+            (256, 256, 0, 255)
+        );
+
+        // Genuine non-monotone Lane fork miss still retries General and finds the late winner.
+        let (out, m, _) = run_probe(
+            "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES FIRST(A.ts) AS lo, LAST(C.ts) AS hi ONE ROW PER MATCH \
+             PATTERN (A+ B+ C) \
+             DEFINE A AS flag = 0, B AS flag = 0 AND ts >= 135, C AS flag = 2 AND COUNT(A.*) = 20)",
+            split_batches(&nonmono, 32),
+            32,
+            &["ts"],
+            None,
+        )
+        .await?;
+        let (sp, generic, floor) = routes(&m);
+        assert!(!floor && sp == 1 && generic > 1);
+        assert_eq!(i64_pairs(&out), [(115, 159)]);
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn distinct_readonly_exit_copies_and_diverging_siblings_sql() -> Result<()> {
         use crate::execution::matching::row_loop::types::{
