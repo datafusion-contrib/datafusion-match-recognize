@@ -17,8 +17,6 @@
 
 mod deferred;
 mod output;
-mod pattern;
-mod predicate;
 
 use std::sync::Arc;
 
@@ -27,8 +25,6 @@ use datafusion::common::{DataFusionError, Result, plan_datafusion_err, plan_err}
 use datafusion_hash_grouped_order::BooleanColumnsMaskFilter;
 use serde::{Deserialize, Serialize};
 
-pub(super) use pattern::{WirePattern, declared_symbols, decode_pattern, encode_pattern};
-
 use deferred::{
     WireDeferredEvaluatorFactory, decode_deferred_factory, encode_deferred_factory,
 };
@@ -36,16 +32,13 @@ use output::{
     WireAfterMatchSkip, WireExecutableOutputPlan, decode_after_match_skip,
     decode_output_plan, encode_after_match_skip, encode_output_plan,
 };
-use pattern::{
-    WireNormalizedPattern, decode_normalized_pattern, encode_normalized_pattern,
-};
-use predicate::{WireHybridGuardExpr, decode_hybrid_guard, encode_hybrid_guard};
 
 use crate::core::vm::{
     AggregateLayout, NavigationLayout, RegisterLayout, RegisterWriter, VmTier,
 };
 use crate::core::{
-    AggregateId, NavigationOffset, StaticPredicateKind, SymbolEvalMode, SymbolId,
+    AggregateId, NavigationOffset, NormalizedPattern, StaticPredicateKind,
+    SymbolEvalMode, SymbolId,
 };
 use crate::execution::classification::{OffsetColumns, PackedAnchors};
 use crate::execution::common::expression::normalize_unordered_aggregate_ordering;
@@ -62,7 +55,7 @@ use crate::execution::physical::virtual_input::VirtualInputMapping;
 use crate::nfa::{CompiledAutomaton, PatternCompileLimits};
 use crate::planning::predicate::DirectPredicatePlan;
 use crate::planning::{
-    AccumulatorInputMode, ManagedAggregateBackend, SymbolRelationships,
+    AccumulatorInputMode, HybridGuard, ManagedAggregateBackend, SymbolRelationships,
 };
 use crate::proto::classification::{
     WireMatchAwareClassification, decode_match_aware_classification,
@@ -131,6 +124,12 @@ struct WireVmStaticInputs {
     scalars: Vec<Option<usize>>,
 }
 
+impl std::fmt::Debug for HybridGuard<ExprRef> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.fmt_guard(f)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireUserSymbolProgram {
@@ -138,7 +137,7 @@ struct WireUserSymbolProgram {
     mode: SymbolEvalMode,
     deferred_history: DeferredHistoryProjection,
     local_predicate: Option<ExprRef>,
-    hybrid_guard: Option<WireHybridGuardExpr>,
+    hybrid_guard: Option<HybridGuard<ExprRef>>,
     register_writers: Vec<RegisterWriter>,
     selected_predicate: Option<DirectPredicatePlan>,
 }
@@ -175,7 +174,7 @@ pub(super) struct WireExecutableMatchProgram {
     #[serde(with = "serde_proto")]
     input_schema: SchemaRef,
     declared_symbols: Vec<String>,
-    normalized_pattern: WireNormalizedPattern,
+    normalized_pattern: NormalizedPattern,
     max_define_lookahead_rows: u64,
     has_deferred_history_operations: bool,
     relationships: SymbolRelationships,
@@ -192,6 +191,21 @@ pub(super) struct WireExecutableMatchProgram {
     classification: Option<WireMatchAwareClassification>,
     pre_sort_filter: Option<WirePreSortFilter>,
     can_skip_candidate_evaluation: bool,
+}
+
+pub(super) fn declared_symbols(automaton: &CompiledAutomaton) -> Result<Vec<String>> {
+    automaton
+        .id_to_symbol()
+        .iter()
+        .skip(1)
+        .map(|slot| {
+            slot.clone().ok_or_else(|| {
+                plan_datafusion_err!(
+                    "CompiledAutomaton has empty symbol name after slot 0"
+                )
+            })
+        })
+        .collect()
 }
 
 fn decode_symbol_id(idx: usize, num_symbols: usize, field: &str) -> Result<SymbolId> {
@@ -288,7 +302,7 @@ pub(super) fn encode_program(
                     .transpose()?,
                 hybrid_guard: user
                     .hybrid_guard()
-                    .map(|guard| encode_hybrid_guard(guard, tables))
+                    .map(|guard| guard.try_map(&mut |expr| tables.push_expr(expr)))
                     .transpose()?,
                 register_writers: user.register_writers().to_vec(),
                 selected_predicate: user.selected_predicate().cloned(),
@@ -331,7 +345,7 @@ pub(super) fn encode_program(
     Ok(WireExecutableMatchProgram {
         input_schema: Arc::clone(&program.input_schema),
         declared_symbols,
-        normalized_pattern: encode_normalized_pattern(program.normalized_pattern()),
+        normalized_pattern: program.normalized_pattern().clone(),
         max_define_lookahead_rows: prepared.max_define_lookahead_rows.as_u64(),
         has_deferred_history_operations: prepared.has_deferred_history_operations,
         relationships: prepared.relationships.clone(),
@@ -365,7 +379,7 @@ pub(super) fn decode_program(
     tables: &DecodeTables<'_>,
 ) -> Result<ExecutableMatchProgram> {
     let input_schema = wire.input_schema;
-    let normalized_pattern = decode_normalized_pattern(wire.normalized_pattern);
+    let normalized_pattern = wire.normalized_pattern;
     let automaton = Arc::new(CompiledAutomaton::compile_with_limits(
         &normalized_pattern,
         &wire.declared_symbols,
@@ -447,7 +461,15 @@ pub(super) fn decode_program(
                 .transpose()?;
             let hybrid_guard = up
                 .hybrid_guard
-                .map(|g| decode_hybrid_guard(g, input_schema.as_ref(), tables))
+                .map(|guard| {
+                    guard.try_map(&mut |&id| {
+                        tables.expr(
+                            id,
+                            input_schema.as_ref(),
+                            "PhysicalHybridGuardExpr::Local",
+                        )
+                    })
+                })
                 .transpose()?;
             Ok(UserSymbolProgram::try_new(
                 id,
@@ -628,6 +650,26 @@ pub(super) fn decode_program(
 mod tests {
     use super::*;
     use crate::execution::classification::Neighbor;
+
+    #[test]
+    fn pattern_and_metadata_keep_their_physical_json_tags() {
+        use crate::core::{MatchMetadataColumn, Pattern, RepetitionQuantifier, Symbol};
+
+        let pattern = NormalizedPattern::Ast(Pattern::Repetition(
+            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+            RepetitionQuantifier::RangeReluctant(2, 4),
+        ));
+        let json = r#"{"Ast":{"Repetition":[{"Symbol":{"Named":"A"}},{"RangeReluctant":[2,4]}]}}"#;
+        assert_eq!(serde_json::to_string(&pattern).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<NormalizedPattern>(json).unwrap(),
+            pattern
+        );
+        assert_eq!(
+            serde_json::to_string(&MatchMetadataColumn::MatchNumber).unwrap(),
+            r#""MatchNumber""#
+        );
+    }
 
     #[test]
     fn rejects_out_of_bounds_offset_columns() {

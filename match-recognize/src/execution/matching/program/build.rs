@@ -15,16 +15,13 @@
 
 use std::sync::Arc;
 
-use crate::core::vm::{NavigationLayout, RegisterLayout};
+use crate::core::vm::RegisterLayout;
 use crate::core::{
     MatchMetadataColumn, NavigationOffset, NormalizedPattern, StaticPredicateKind,
     SymbolEvalMode, SymbolId,
 };
 use crate::execution::matching::row_loop::row_data::ResolvedRowBindings;
-use crate::execution::matching::row_loop::types::PackedNavigationLayout;
-use crate::execution::matching::row_loop::vm_scratch::{
-    BoundStateCell, bind_state_cells,
-};
+use crate::execution::matching::row_loop::vm_scratch::bind_state_cells;
 use crate::planning::predicate::VmSourceRef;
 use crate::planning::{ManagedAggregateBackend, ManagedAggregateBackendSet};
 use datafusion::arrow::datatypes::{DataType, Schema};
@@ -277,9 +274,9 @@ impl ProgramBuilder {
         }
         // Resolve physical inputs and state readers before binding each writer.
         // Domain and extrema checks share that writer's single binding pass.
-        let bound_state_cells: Arc<[BoundStateCell]> =
+        let (bound_state_cells, packed_navigation_layout) =
             match bind_state_cells(schema, &register_layout, aggregate_output_types) {
-                Ok(cells) => cells.into(),
+                Ok(bound) => bound,
                 Err(error) => {
                     // Writer/domain diagnostics precede unrelated state-table errors.
                     // This failure path binds each writer once and never reaches the
@@ -305,11 +302,6 @@ impl ProgramBuilder {
                 "MATCH_RECOGNIZE aggregate state requires at least one user symbol"
             );
         }
-        let packed_navigation_layout = Arc::new(PackedNavigationLayout::try_new(
-            register_layout
-                .navigation_layout()
-                .unwrap_or(&NavigationLayout::default()),
-        )?);
         let mut bound = Vec::with_capacity(symbol_programs.len());
         let mut physical_roots = Vec::new();
         for (index, source) in symbol_programs.into_iter().enumerate() {
@@ -327,7 +319,7 @@ impl ProgramBuilder {
                     )?;
                     let direct_predicate = source.selected_predicate().map(|predicate| {
                         BoundPredicate::bind_direct_predicate(
-                            schema, &register_layout, &bound_state_cells, &row_bindings, predicate,
+                            schema, &bound_state_cells, &row_bindings, predicate,
                         ).map_err(|error| DataFusionError::Internal(format!(
                             "MATCH_RECOGNIZE direct predicate binding failed for symbol id {index}: {error}"
                         )))
@@ -361,10 +353,9 @@ impl ProgramBuilder {
         Ok(ValidatedVmProgram {
             symbol_programs: bound.into(),
             runtime_layout: RuntimeVmLayout::from_layout(&register_layout),
-            navigation_layout: register_layout.navigation_layout().cloned().map(Arc::new),
-            packed_navigation_layout,
+            packed_navigation_layout: Arc::new(packed_navigation_layout),
             row_bindings,
-            bound_state_cells,
+            bound_state_cells: bound_state_cells.into(),
             aggregate_backend_set,
         })
     }

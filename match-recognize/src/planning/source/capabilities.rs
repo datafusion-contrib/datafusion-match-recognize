@@ -13,7 +13,7 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-use crate::core::{MatchMetadataColumn, MatchRecognizeOutputContract};
+use crate::core::MatchMetadataColumn;
 use crate::functions::udf::metadata_placeholder_column;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{Result, plan_err};
@@ -73,14 +73,6 @@ impl MatchRecognizePlanningCapabilities {
         }
         for measure in &spec.measures {
             collect_metadata_requirements(&measure.expression, &mut required)?;
-        }
-        match &spec.output {
-            MatchRecognizeOutputContract::Derived => {}
-            MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) => {
-                for expr in expressions {
-                    collect_metadata_requirements(&expr.expression, &mut required)?;
-                }
-            }
         }
         Ok(required)
     }

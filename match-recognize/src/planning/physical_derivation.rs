@@ -34,8 +34,7 @@ use crate::planning::logical::{
     ExtractionKind, InternalSlotOwner, LogicalMatchProgram, LogicalSymbol,
 };
 use crate::planning::predicate::{
-    VmCompileContext, VmManagedPredicateColumn, VmMetadataComparisonColumn,
-    VmPredicateInputColumn, VmPredicateInputRole, compile_direct_predicate,
+    VmColumn, VmCompileContext, VmCompileError, VmSourceRef, compile_direct_predicate,
     vm_scalar_type_from_data_type,
 };
 use crate::planning::vm_assembly::{
@@ -43,8 +42,8 @@ use crate::planning::vm_assembly::{
     build_aggregate_assemblies,
 };
 use crate::planning::{
-    ManagedAggregateBackend, MatchCompilerOptions, RoutedEvaluator, RoutedHistoryGuard,
-    RoutedMatchProgram, RoutedPredicate, RoutedSymbol,
+    MatchCompilerOptions, RoutedEvaluator, RoutedMatchProgram, RoutedPredicate,
+    RoutedSymbol,
 };
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DFSchema, DataFusionError, Result, internal_err};
@@ -53,7 +52,6 @@ use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{
     AggregateUDF, Expr, ExprSchemable, Volatility, WindowFunctionDefinition,
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 fn deferred_aggregate_is_infallible(
     udaf: &AggregateUDF,
@@ -195,34 +193,56 @@ fn route_symbol(
                     })
             })
     });
-    let evaluator = if predicate.deferred_expr().is_some() {
-        RoutedEvaluator::History {
-            local_guard: local.cloned().map(|source| RoutedHistoryGuard {
-                source,
-                // Keep the guard disabled when speculative evaluation
-                // cannot prove the same error scope in both bindings.
-                expression: hybrid_guard
-                    .cloned()
-                    .unwrap_or(LogicalHybridGuardExpr::Unknown),
-            }),
-        }
-    } else if let Some(local) = local {
-        RoutedEvaluator::Local(local.clone())
-    } else {
-        RoutedEvaluator::Static
+    let evaluator = match (predicate.deferred_expr().is_some(), local) {
+        (false, None) => RoutedEvaluator::Static,
+        (false, Some(expr)) => RoutedEvaluator::Local(expr.clone()),
+        (true, None) => RoutedEvaluator::Deferred,
+        (true, Some(source)) => RoutedEvaluator::Hybrid {
+            source: source.clone(),
+            // Unknown disables speculative evaluation when it could change error timing.
+            guard: hybrid_guard
+                .cloned()
+                .unwrap_or(LogicalHybridGuardExpr::Unknown),
+        },
     };
     RoutedSymbol::new(logical.id(), evaluator, writers, routed_predicate)
 }
 
-fn vm_predicate_inputs(
+fn predicate_compile_context(
     program: &LogicalMatchProgram,
     input_schema: &DFSchema,
-) -> Result<Vec<VmPredicateInputColumn>> {
-    let mut claimed_names = BTreeSet::new();
-    let mut inputs = Vec::new();
-    let mut next_static_predicate_idx = 0;
-    let mut next_static_scalar_idx = 0;
+) -> Result<VmCompileContext> {
+    let mut context = VmCompileContext::from_fields(input_schema.fields());
+    let columns = &mut context.columns;
 
+    // Generated names own their slots even when the input contains a field
+    // of the same name. Only these two metadata columns are direct sources.
+    for metadata in MatchMetadataColumn::all() {
+        let source = match metadata {
+            MatchMetadataColumn::MatchNumber => VmSourceRef::MatchNumber,
+            MatchMetadataColumn::MatchSequenceNumber => VmSourceRef::MatchSequenceNumber,
+            _ => {
+                columns.remove(metadata.as_ref());
+                continue;
+            }
+        };
+        columns.insert(metadata.to_string(), VmColumn::Bound(source));
+    }
+    for symbol in program.symbol_names() {
+        columns.insert(classifier_bits_col_name(symbol), VmColumn::Unsupported);
+    }
+
+    // The logical program emits one slot per extraction and aggregate in
+    // dense order. Scalar and Boolean extractions have separate VM indices.
+    let index = |i: usize| {
+        u16::try_from(i).map_err(|_| {
+            DataFusionError::Internal(format!(
+                "MATCH_RECOGNIZE predicate inputs failed validation: {:?}",
+                VmCompileError::ProgramTooLarge
+            ))
+        })
+    };
+    let (mut predicates, mut scalars, mut managed) = (0, 0, 0);
     for requirement in program.matcher_input_slots() {
         let owner = requirement.owner();
         let name = program.internal_slot_name(owner).ok_or_else(|| {
@@ -230,87 +250,45 @@ fn vm_predicate_inputs(
                 "MATCH_RECOGNIZE routed compiler has no name for matcher slot {owner:?}"
             ))
         })?;
-        claimed_names.insert(name.clone());
-        let role = match owner {
-            InternalSlotOwner::ManagedAggregate(_)
-            | InternalSlotOwner::SymbolResult(_) => continue,
+        let ty = vm_scalar_type_from_data_type(requirement.data_type());
+        let source = match owner {
+            InternalSlotOwner::SymbolResult(_) => {
+                columns.remove(&name);
+                continue;
+            }
+            InternalSlotOwner::ManagedAggregate(id) => {
+                let slot_idx = index(id.index())?;
+                if id.index() != managed {
+                    return internal_err!(
+                        "MATCH_RECOGNIZE managed predicate slot {slot_idx} has no dense aggregate owner"
+                    );
+                }
+                managed += 1;
+                ty.map(|ty| VmSourceRef::ManagedSlot { slot_idx, ty })
+            }
             InternalSlotOwner::StaticExtraction(id) => {
                 match program.static_extractions()[id.index()].kind() {
                     ExtractionKind::BooleanAnd | ExtractionKind::BooleanOr => {
-                        let bool_idx = next_static_predicate_idx;
-                        next_static_predicate_idx += 1;
-                        VmPredicateInputRole::StaticPredicate { bool_idx }
+                        let bool_idx = index(predicates)?;
+                        predicates += 1;
+                        Some(VmSourceRef::StaticPredicate { bool_idx })
                     }
                     ExtractionKind::Scalar => {
-                        let scalar_idx = next_static_scalar_idx;
-                        next_static_scalar_idx += 1;
-                        VmPredicateInputRole::StaticScalar { scalar_idx }
+                        let scalar_idx = index(scalars)?;
+                        scalars += 1;
+                        ty.map(|ty| VmSourceRef::StaticScalar { scalar_idx, ty })
                     }
                 }
             }
         };
-        inputs.push(VmPredicateInputColumn::new(
-            name,
-            vm_scalar_type_from_data_type(requirement.data_type()),
-            role,
-        ));
+        columns.insert(name, source.map_or(VmColumn::Unsupported, VmColumn::Bound));
     }
-
-    claimed_names.extend(
-        MatchMetadataColumn::all()
-            .into_iter()
-            .map(|metadata| metadata.as_ref().to_string()),
-    );
-    for (metadata, role) in [
-        (
-            MatchMetadataColumn::MatchNumber,
-            VmMetadataComparisonColumn::MatchNumber,
-        ),
-        (
-            MatchMetadataColumn::MatchSequenceNumber,
-            VmMetadataComparisonColumn::MatchSequenceNumber,
-        ),
-    ] {
-        let name = metadata.as_ref().to_string();
-        inputs.push(VmPredicateInputColumn::new(
-            name,
-            vm_scalar_type_from_data_type(&metadata.data_type()),
-            VmPredicateInputRole::Metadata(role),
-        ));
+    if managed != program.managed_aggregates().len() {
+        return internal_err!(
+            "MATCH_RECOGNIZE managed aggregate {managed} has no predicate input slot"
+        );
     }
-
-    for symbol in program.symbols() {
-        let name = classifier_bits_col_name(symbol.name());
-        claimed_names.insert(name.clone());
-        inputs.push(VmPredicateInputColumn::new(
-            name,
-            vm_scalar_type_from_data_type(&DataType::Boolean),
-            VmPredicateInputRole::Classifier,
-        ));
-    }
-
-    let mut row_name_counts = BTreeMap::new();
-    for field in input_schema.fields() {
-        *row_name_counts.entry(field.name().as_str()).or_insert(0) += 1;
-    }
-    for field in input_schema.fields() {
-        if claimed_names.insert(field.name().clone()) {
-            // Qualified input columns can share a basename. The plan binds by
-            // name, so retain one unsupported descriptor instead of choosing
-            // a field or rejecting predicates that only read unique sources.
-            let ty = if row_name_counts[field.name().as_str()] == 1 {
-                vm_scalar_type_from_data_type(field.data_type())
-            } else {
-                None
-            };
-            inputs.push(VmPredicateInputColumn::new(
-                field.name().to_string(),
-                ty,
-                VmPredicateInputRole::RowValue,
-            ));
-        }
-    }
-    Ok(inputs)
+    Ok(context)
 }
 
 /// Compile all evaluator, aggregate, predicate, and state-update decisions.
@@ -319,8 +297,7 @@ pub fn compile_match_program(
     input_schema: &DFSchema,
     options: MatchCompilerOptions,
 ) -> Result<RoutedMatchProgram> {
-    let input_columns = vm_predicate_inputs(program, input_schema)?;
-    let context = predicate_compile_context(program, &input_columns)?;
+    let context = predicate_compile_context(program, input_schema)?;
     let deferred = compile_deferred_program(program, input_schema)?;
     let mut aggregates = build_aggregate_assemblies(program, input_schema, options);
     let outcome = assemble_match_vm_state(program, &aggregates, input_schema);
@@ -367,7 +344,7 @@ fn cohere_match_vm_state(
         Ok(assembly) => (assembly, None),
         Err(reason) => {
             for aggregate in aggregates.iter_mut() {
-                aggregate.backend = ManagedAggregateBackend::Accumulator;
+                aggregate.disable_registers();
             }
             log::warn!(
                 "MATCH_RECOGNIZE VM assembly downgraded register aggregates: {reason:?}"
@@ -378,61 +355,6 @@ fn cohere_match_vm_state(
             )
         }
     }
-}
-
-/// Exact predicate source descriptors for one match program.
-fn predicate_compile_context(
-    program: &LogicalMatchProgram,
-    input_columns: &[VmPredicateInputColumn],
-) -> Result<VmCompileContext> {
-    VmCompileContext::try_new(managed_predicate_columns(program)?, input_columns.to_vec())
-        .map_err(|error| {
-            DataFusionError::Internal(format!(
-                "MATCH_RECOGNIZE predicate inputs failed validation: {error:?}"
-            ))
-        })
-}
-
-fn managed_predicate_columns(
-    program: &LogicalMatchProgram,
-) -> Result<Vec<VmManagedPredicateColumn>> {
-    let aggregates = program.managed_aggregates();
-    let mut columns = vec![None; aggregates.len()];
-    for requirement in program.matcher_input_slots() {
-        let InternalSlotOwner::ManagedAggregate(id) = requirement.owner() else {
-            continue;
-        };
-        let index = id.index();
-        let Some(aggregate) = aggregates
-            .get(index)
-            .filter(|aggregate| aggregate.id() == id)
-        else {
-            return internal_err!(
-                "MATCH_RECOGNIZE managed predicate slot {index} has no dense aggregate owner"
-            );
-        };
-        if columns[index].is_some() {
-            return internal_err!(
-                "MATCH_RECOGNIZE managed predicate slot {index} is declared more than once"
-            );
-        }
-        columns[index] = Some(VmManagedPredicateColumn::new(
-            index,
-            aggregate.column_name(),
-            vm_scalar_type_from_data_type(requirement.data_type()),
-        ));
-    }
-    columns
-        .into_iter()
-        .enumerate()
-        .map(|(index, column)| {
-            column.ok_or_else(|| {
-                DataFusionError::Internal(format!(
-                    "MATCH_RECOGNIZE managed aggregate {index} has no predicate input slot"
-                ))
-            })
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -462,10 +384,11 @@ mod match_vm_plan_tests {
 
     use super::{
         AggregateAssembly, AssembledMatchVm, LogicalHybridGuardExpr,
-        ManagedAggregateBackend, MatchCompilerOptions, RoutedMatchProgram,
-        VmAssemblyDowngrade, build_aggregate_assemblies, cohere_match_vm_state,
-        compile_match_program, deferred_aggregate_is_infallible,
+        MatchCompilerOptions, RoutedMatchProgram, VmAssemblyDowngrade,
+        build_aggregate_assemblies, cohere_match_vm_state, compile_match_program,
+        deferred_aggregate_is_infallible,
     };
+    use crate::planning::ManagedAggregateBackend;
     use crate::planning::logical::{
         LogicalMatchOutput, LogicalMatchProgram, LogicalMatchProgramInput,
         LogicalSymbolInput, ManagedAggregateInput, MatchRecognize,
@@ -554,7 +477,7 @@ mod match_vm_plan_tests {
             &DFSchema::empty(),
             MatchCompilerOptions::default(),
         );
-        aggregates[1].backend = ManagedAggregateBackend::Accumulator;
+        aggregates[1].disable_registers();
         aggregates
     }
 
@@ -576,7 +499,7 @@ mod match_vm_plan_tests {
             register_layout: layout,
         } = assembly;
         assert!(aggregates.iter().all(|aggregate| {
-            aggregate.backend == ManagedAggregateBackend::Accumulator
+            aggregate.backend() == ManagedAggregateBackend::Accumulator
         }));
         assert_eq!(downgrade_reason, Some(reason));
         assert!(symbols.iter().all(Vec::is_empty));
@@ -604,8 +527,11 @@ mod match_vm_plan_tests {
         let (assembly, downgrade_reason) =
             cohere_match_vm_state(2, &mut aggregates, Ok(assembly));
 
-        assert_eq!(aggregates[0].backend, ManagedAggregateBackend::Registers);
-        assert_eq!(aggregates[1].backend, ManagedAggregateBackend::Accumulator);
+        assert_eq!(aggregates[0].backend(), ManagedAggregateBackend::Registers);
+        assert_eq!(
+            aggregates[1].backend(),
+            ManagedAggregateBackend::Accumulator
+        );
         assert_eq!(downgrade_reason, None);
         let AssembledMatchVm {
             register_writers: symbols,
@@ -1015,7 +941,7 @@ mod match_vm_plan_tests {
             MatchCompilerOptions::new(true),
         )?;
         assert_eq!(
-            routed.aggregates()[0].backend(),
+            routed.aggregates()[0].backend,
             ManagedAggregateBackend::Accumulator
         );
         assert_eq!(

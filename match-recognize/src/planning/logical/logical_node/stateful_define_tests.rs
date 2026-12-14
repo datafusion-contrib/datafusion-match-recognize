@@ -15,10 +15,9 @@
 
 use super::*;
 use crate::core::{
-    AfterMatchSkip, MatchMetadataColumn, MatchRecognizeOutputContract,
-    MatchRecognizeOutputSpec, MatchSummaryField, NavigationOffsets, Pattern,
-    RepetitionQuantifier, RowsPerMatch, Symbol, SymbolEvalMode,
-    managed_aggregate_col_name,
+    AfterMatchSkip, MatchMetadataColumn, MatchRecognizeOutputSpec, MatchSummaryField,
+    NavigationOffsets, Pattern, RepetitionQuantifier, RowsPerMatch, Symbol,
+    SymbolEvalMode, managed_aggregate_col_name,
 };
 use crate::planning::logical::ExtractionKind;
 use crate::planning::logical::{
@@ -64,7 +63,6 @@ fn source_spec() -> BoundMatchSpec {
         symbols: vec!["A".to_string()],
         definitions: vec![],
         measures: vec![],
-        output: MatchRecognizeOutputContract::Derived,
     }
 }
 
@@ -274,7 +272,7 @@ fn residual_hybrid_compiles_distinct_accumulator_results_by_exact_type() -> Resu
         routed
             .aggregates()
             .iter()
-            .map(|aggregate| aggregate.backend())
+            .map(|aggregate| aggregate.backend)
             .collect::<Vec<_>>(),
         vec![
             ManagedAggregateBackend::Accumulator,
@@ -327,7 +325,7 @@ fn row_only_hybrid_guard_leaf_keeps_mixed_backends() -> Result<()> {
         routed
             .aggregates()
             .iter()
-            .map(|aggregate| aggregate.backend())
+            .map(|aggregate| aggregate.backend)
             .collect::<Vec<_>>(),
         vec![
             ManagedAggregateBackend::Registers,
@@ -355,7 +353,7 @@ fn hybrid_guard_reading_mixed_managed_slots_keeps_register_backend() -> Result<(
         routed
             .aggregates()
             .iter()
-            .map(|aggregate| aggregate.backend())
+            .map(|aggregate| aggregate.backend)
             .collect::<Vec<_>>(),
         vec![
             ManagedAggregateBackend::Registers,
@@ -377,7 +375,7 @@ fn non_vm_hybrid_guard_leaf_keeps_owned_register_backend() -> Result<()> {
         RoutedPredicate::Rejected(_)
     ));
     assert_eq!(
-        routed.aggregates()[0].backend(),
+        routed.aggregates()[0].backend,
         ManagedAggregateBackend::Registers
     );
     Ok(())

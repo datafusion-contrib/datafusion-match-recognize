@@ -73,8 +73,7 @@ pub use pattern::{
     RepetitionPreference, RepetitionQuantifier, RowsPerMatch, Symbol,
 };
 pub use spec::{
-    MatchRecognizeDefinition, MatchRecognizeMeasure, MatchRecognizeNamedExpression,
-    MatchRecognizeNullOrdering, MatchRecognizeOutputContract,
+    MatchRecognizeDefinition, MatchRecognizeMeasure, MatchRecognizeNullOrdering,
     MatchRecognizeSortDirection, MatchRecognizeSortExpr, MatchRecognizeSpec,
     MatchRecognizeSpecError, MatchRecognizeSpecResult,
 };

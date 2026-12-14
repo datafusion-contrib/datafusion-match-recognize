@@ -15,9 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::core::{
-    AfterMatchSkip, MatchRecognizeOutputContract, Pattern, RowsPerMatch, Symbol,
-};
+use crate::core::{AfterMatchSkip, Pattern, RowsPerMatch, Symbol};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{
     Column, DFSchema, Result, ScalarValue, TableReference, plan_err,
@@ -138,26 +136,8 @@ pub(crate) fn canonicalize_bound_match_spec(
             raw,
         )?;
     }
-    if let MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) =
-        &mut spec.output
-    {
-        for expr in expressions {
-            reject_reserved_identifier("explicit output name", &expr.name)?;
-            let raw = std::mem::replace(
-                &mut expr.expression,
-                BoundMatchExpr::Literal(ScalarValue::Null),
-            );
-            expr.expression = canonicalize_clause_expr(
-                input_schema,
-                &pattern_symbols,
-                SourceClause::ExplicitOutput,
-                raw,
-            )?;
-        }
-    }
 
     if spec.source_rows_per_match == RowsPerMatch::OneRow
-        && matches!(spec.output, MatchRecognizeOutputContract::Derived)
         && spec.partition_by.is_empty()
         && spec.measures.is_empty()
     {
@@ -321,6 +301,7 @@ fn canonicalize_source_expr(
             })
         },
         &mut Ok,
+        &mut |_| {},
     )
 }
 

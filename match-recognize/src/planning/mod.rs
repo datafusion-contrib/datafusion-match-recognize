@@ -26,11 +26,10 @@
 
 pub use crate::core::{
     AfterMatchSkip, EmptyMatchesMode, MatchMetadataColumn, MatchRecognizeDefinition,
-    MatchRecognizeMeasure, MatchRecognizeNamedExpression, MatchRecognizeNullOrdering,
-    MatchRecognizeOutputContract, MatchRecognizeSortDirection, MatchRecognizeSortExpr,
-    MatchRecognizeSpec, MatchRecognizeSpecError, MatchRecognizeSpecResult,
-    NormalizedPattern, Pattern, PatternStructuralInfo, RepetitionPreference,
-    RepetitionQuantifier, RowsPerMatch, Symbol,
+    MatchRecognizeMeasure, MatchRecognizeNullOrdering, MatchRecognizeSortDirection,
+    MatchRecognizeSortExpr, MatchRecognizeSpec, MatchRecognizeSpecError,
+    MatchRecognizeSpecResult, NormalizedPattern, Pattern, PatternStructuralInfo,
+    RepetitionPreference, RepetitionQuantifier, RowsPerMatch, Symbol,
 };
 use datafusion::common::config::ConfigOptions;
 use datafusion::logical_expr::{AggregateUDF, ScalarUDF};
@@ -46,14 +45,14 @@ pub(crate) use expressions::NamedExpr;
 pub(crate) use extract::{
     ManagedAggregate, ManagedAggregateBackend, ManagedAggregateBackendSet,
 };
-pub(crate) use hybrid_guard::LogicalHybridGuardExpr;
+pub(crate) use hybrid_guard::{HybridGuard, LogicalHybridGuardExpr};
 #[cfg(test)]
 pub(crate) use logical::ExecutableMatchProgramInput;
 pub use logical::MatchRecognize;
 pub(crate) use physical_derivation::compile_match_program;
 pub(crate) use routed_program::{
     AccumulatorInputMode, MatchCompilerOptions, RoutedAggregate, RoutedEvaluator,
-    RoutedHistoryGuard, RoutedMatchProgram, RoutedPredicate, RoutedSymbol,
+    RoutedMatchProgram, RoutedPredicate, RoutedSymbol,
 };
 pub use source::{
     BoundMatchAggregateCall, BoundMatchExpr, BoundMatchExprSort, BoundMatchNavigation,

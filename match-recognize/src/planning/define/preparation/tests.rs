@@ -15,8 +15,7 @@
 
 use super::*;
 use crate::core::{
-    AfterMatchSkip, MatchRecognizeDefinition, MatchRecognizeOutputContract,
-    MatchRecognizeSpec, Pattern, Symbol,
+    AfterMatchSkip, MatchRecognizeDefinition, MatchRecognizeSpec, Pattern, Symbol,
 };
 use crate::planning::DefaultMatchRecognizePlanningContext;
 use crate::planning::bound_expr_lowering::lower_bound_match_spec;
@@ -54,7 +53,6 @@ fn derived_spec<'a, E>(
             })
             .collect(),
         measures: vec![],
-        output: MatchRecognizeOutputContract::Derived,
     }
 }
 

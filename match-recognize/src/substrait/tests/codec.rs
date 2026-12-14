@@ -256,12 +256,35 @@ async fn possessive_markers_are_decodable_but_rejected_by_executable_import() ->
 }
 
 #[test]
+fn bounded_decoder_accepts_every_v0_source_tag() {
+    use prost::encoding::{WireType, encode_key};
+
+    // Test the generated oneof against the original wire format. An empty
+    // message and a zero-valued scalar each take one byte after the key.
+    for tag in [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17] {
+        let wire_type = match tag {
+            4 | 16 => WireType::Varint,
+            _ => WireType::LengthDelimited,
+        };
+        let mut bytes = Vec::new();
+        encode_key(tag, wire_type, &mut bytes);
+        bytes.push(0);
+        let expr = payload::SourceExpression::decode(bytes.as_slice()).unwrap();
+        assert_eq!(expr.encode_to_vec(), bytes, "source tag {tag}");
+    }
+}
+
+#[test]
 fn source_wire_preserves_merging_and_unknown_fields() {
     use payload::source_expression::Kind;
     use prost::encoding::{WireType, encode_key, encode_varint};
 
     let binary = |left, op, right| payload::SourceExpression {
-        kind: Some(Kind::Binary(payload::BinaryExpr { left, op, right })),
+        kind: Some(Kind::Binary(Box::new(payload::BinaryExpr {
+            left,
+            op,
+            right,
+        }))),
     };
     let left = Some(Box::new(input_field(1)));
     let right = Some(Box::new(input_field(2)));
@@ -301,13 +324,13 @@ fn source_wire_has_separate_depth_and_field_limits() -> Result<()> {
         let mut expression = pattern_field("B", 2);
         for _ in 0..levels {
             expression = payload::SourceExpression {
-                kind: Some(payload::source_expression::Kind::Binary(
+                kind: Some(payload::source_expression::Kind::Binary(Box::new(
                     payload::BinaryExpr {
                         left: Some(Box::new(expression)),
                         op: payload::BinaryOperator::Plus as i32,
                         right: Some(Box::new(input_field(2))),
                     },
-                )),
+                ))),
             };
         }
         payload::MatchRecognizeRel {
@@ -336,12 +359,12 @@ fn source_wire_has_separate_depth_and_field_limits() -> Result<()> {
     let mut unary_tree = input_field(0);
     for _ in 0..127 {
         unary_tree = payload::SourceExpression {
-            kind: Some(payload::source_expression::Kind::Unary(
+            kind: Some(payload::source_expression::Kind::Unary(Box::new(
                 payload::UnaryExpr {
                     op: "not".into(),
                     expr: Some(Box::new(unary_tree)),
                 },
-            )),
+            ))),
         };
     }
     let mut dense = payload::MatchRecognizeRel {
@@ -568,12 +591,12 @@ async fn positional_payloads_require_valid_references() -> Result<()> {
     for (expression, message) in [
         (
             payload::SourceExpression {
-                kind: Some(payload::source_expression::Kind::Alias(
+                kind: Some(payload::source_expression::Kind::Alias(Box::new(
                     payload::AliasExpr {
                         expr: Some(Box::new(input_field(3))),
                         name: "wrapped".into(),
                     },
-                )),
+                ))),
             },
             "out of bounds",
         ),
@@ -637,14 +660,14 @@ async fn source_expression_admission_rejects_roles_and_unspecified_sort() -> Res
     .await?;
     let mut wildcard_args = base_payload();
     wildcard_args.measures[0].expression = Some(payload::SourceExpression {
-        kind: Some(payload::source_expression::Kind::Aggregate(
+        kind: Some(payload::source_expression::Kind::Aggregate(Box::new(
             payload::AggregateCall {
                 name: "count".into(),
                 args: vec![input_field(2)],
                 wildcard_symbol: Some("A".into()),
                 ..Default::default()
             },
-        )),
+        ))),
     });
     for (payload, diagnostic) in [
         (wildcard_args, "positional arguments"),
@@ -1350,25 +1373,40 @@ async fn output_boundaries_validate_semantic_flags() {
 }
 
 #[tokio::test]
-async fn explicit_empty_output_contract_is_not_derived() -> Result<()> {
-    let mut payload = base_payload();
-    payload.output_contract = Some(payload::OutputContract {
-        kind: Some(payload::output_contract::Kind::Explicit(
-            payload::ExplicitOutput {
-                expressions: vec![],
-            },
-        )),
-    });
-    let decoded = decode_test_detail(&encode_detail(payload)).await?;
-    match decoded.spec.output {
-        MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) => {
-            assert!(expressions.is_empty());
-        }
-        MatchRecognizeOutputContract::Derived => {
-            panic!("explicit empty output must not decode as derived")
-        }
+async fn output_contract_must_be_present_and_derived() {
+    let explicit = |expressions| {
+        Some(payload::OutputContract {
+            kind: Some(payload::output_contract::Kind::Explicit(
+                payload::ExplicitOutput { expressions },
+            )),
+        })
+    };
+    let named = payload::NamedExpression {
+        name: "v".into(),
+        expression: Some(input_field(0)),
+    };
+    for (contract, expected) in [
+        (None, "missing output_contract"),
+        (
+            Some(payload::OutputContract { kind: None }),
+            "output_contract missing kind",
+        ),
+        (
+            explicit(vec![]),
+            "explicit output contracts are unsupported",
+        ),
+        (
+            explicit(vec![named]),
+            "explicit output contracts are unsupported",
+        ),
+    ] {
+        let mut payload = base_payload();
+        payload.output_contract = contract;
+        let error = decode_test_detail(&encode_detail(payload))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
     }
-    Ok(())
 }
 
 #[test]
@@ -1548,10 +1586,12 @@ async fn structured_casts_use_detail_and_plan_type_registries() -> Result<()> {
     let cast_payload = |anchor| {
         let mut payload = base_payload();
         payload.measures[0].expression = Some(payload::SourceExpression {
-            kind: Some(payload::source_expression::Kind::Cast(payload::CastExpr {
-                expr: Some(Box::new(pattern_field("B", 2))),
-                data_type: Some(target(anchor)),
-            })),
+            kind: Some(payload::source_expression::Kind::Cast(Box::new(
+                payload::CastExpr {
+                    expr: Some(Box::new(pattern_field("B", 2))),
+                    data_type: Some(target(anchor)),
+                },
+            ))),
         });
         payload.output_schema = Some(named_struct(vec![
             ("company", string_type()),
@@ -1633,14 +1673,14 @@ async fn first_and_last_reject_offset_and_default_presence() -> Result<()> {
     let navigation_payload = |kind: payload::NavigationKind, offset, default| {
         let mut payload = base_payload();
         payload.measures[0].expression = Some(payload::SourceExpression {
-            kind: Some(payload::source_expression::Kind::Navigation(
+            kind: Some(payload::source_expression::Kind::Navigation(Box::new(
                 payload::NavigationFunction {
                     kind: kind as i32,
                     expr: Some(Box::new(pattern_field("B", 2))),
                     offset,
                     default,
                 },
-            )),
+            ))),
         });
         payload
     };
@@ -1786,23 +1826,23 @@ async fn first_and_last_reject_offset_and_default_presence() -> Result<()> {
          inner_offset: Option<Box<payload::SourceExpression>>| {
             let mut payload = base_payload();
             payload.measures[0].expression = Some(payload::SourceExpression {
-                kind: Some(payload::source_expression::Kind::Navigation(
+                kind: Some(payload::source_expression::Kind::Navigation(Box::new(
                     payload::NavigationFunction {
                         kind: outer as i32,
                         expr: Some(Box::new(payload::SourceExpression {
                             kind: Some(payload::source_expression::Kind::Navigation(
-                                payload::NavigationFunction {
+                                Box::new(payload::NavigationFunction {
                                     kind: inner as i32,
                                     expr: Some(Box::new(pattern_field("B", 2))),
                                     offset: inner_offset,
                                     default: None,
-                                },
+                                }),
                             )),
                         })),
                         offset: Some(Box::new(source_i64(1))),
                         default: Some(Box::new(source_i64(-1))),
                     },
-                )),
+                ))),
             });
             payload
         };
@@ -2071,13 +2111,13 @@ async fn distinct_from_decodes_variants() -> Result<()> {
     ] {
         let mut payload = base_payload();
         payload.definitions[0].predicate = Some(payload::SourceExpression {
-            kind: Some(payload::source_expression::Kind::Binary(
+            kind: Some(payload::source_expression::Kind::Binary(Box::new(
                 payload::BinaryExpr {
                     left: Some(Box::new(pattern_field("A", 2))),
                     op: wire_op as i32,
                     right: Some(Box::new(source_i64(10))),
                 },
-            )),
+            ))),
         });
         let decoded = decode_test_detail(&encode_detail(payload)).await?;
         assert!(matches!(
@@ -2186,14 +2226,16 @@ async fn like_decodes_variants_and_preserves_static_define_analysis() -> Result<
     ] {
         let mut payload = base_payload();
         payload.definitions[0].predicate = Some(payload::SourceExpression {
-            kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
-                negated,
-                expr: Some(Box::new(pattern_field("A", 0))),
-                pattern: Some(Box::new(source_string("a%"))),
-                escape_char: escape_char.map(str::to_string),
-                case_insensitive,
-                similar,
-            })),
+            kind: Some(payload::source_expression::Kind::Like(Box::new(
+                payload::LikeExpr {
+                    negated,
+                    expr: Some(Box::new(pattern_field("A", 0))),
+                    pattern: Some(Box::new(source_string("a%"))),
+                    escape_char: escape_char.map(str::to_string),
+                    case_insensitive,
+                    similar,
+                },
+            ))),
         });
         let decoded = decode_test_detail(&encode_detail(payload)).await?;
         assert!(matches!(
@@ -2214,20 +2256,22 @@ async fn like_decodes_variants_and_preserves_static_define_analysis() -> Result<
     // Pure-input Kind::Like in DEFINE still analyzes as static (no match-aware DEFINE required).
     let mut payload = base_payload();
     payload.definitions[0].predicate = Some(payload::SourceExpression {
-        kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
-            expr: Some(Box::new(input_field(0))),
-            pattern: Some(Box::new(source_string("a%"))),
-            ..Default::default()
-        })),
+        kind: Some(payload::source_expression::Kind::Like(Box::new(
+            payload::LikeExpr {
+                expr: Some(Box::new(input_field(0))),
+                pattern: Some(Box::new(source_string("a%"))),
+                ..Default::default()
+            },
+        ))),
     });
     payload.definitions[1].predicate = Some(payload::SourceExpression {
-        kind: Some(payload::source_expression::Kind::Binary(
+        kind: Some(payload::source_expression::Kind::Binary(Box::new(
             payload::BinaryExpr {
                 left: Some(Box::new(input_field(2))),
                 op: payload::BinaryOperator::Gt as i32,
                 right: Some(Box::new(source_i64(10))),
             },
-        )),
+        ))),
     });
     let decoded = decode_test_detail(&encode_detail(payload)).await?;
     let ctx = context_with_input().await?;
@@ -2283,7 +2327,7 @@ async fn like_rejects_malformed_wire_payloads() -> Result<()> {
         mutate(&mut like);
         let mut payload = base_payload();
         payload.definitions[0].predicate = Some(payload::SourceExpression {
-            kind: Some(payload::source_expression::Kind::Like(like)),
+            kind: Some(payload::source_expression::Kind::Like(Box::new(like))),
         });
         let error = decode_test_detail(&encode_detail(payload))
             .await
@@ -2306,11 +2350,13 @@ fn like_respects_source_depth_budget() -> Result<()> {
         let mut expression = pattern_field("B", 0);
         for _ in 0..levels {
             expression = payload::SourceExpression {
-                kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
-                    expr: Some(Box::new(expression)),
-                    pattern: Some(Box::new(input_field(0))),
-                    ..Default::default()
-                })),
+                kind: Some(payload::source_expression::Kind::Like(Box::new(
+                    payload::LikeExpr {
+                        expr: Some(Box::new(expression)),
+                        pattern: Some(Box::new(input_field(0))),
+                        ..Default::default()
+                    },
+                ))),
             };
         }
         payload::MatchRecognizeRel {
@@ -2501,42 +2547,48 @@ async fn like_ilike_similar_to_escape_roundtrip() -> Result<()> {
     // pure-input Kind::Like in DEFINE as static and SIMILAR TO / ESCAPE '\' in MEASURES.
     let mut external = base_payload();
     external.definitions[0].predicate = Some(payload::SourceExpression {
-        kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
-            expr: Some(Box::new(input_field(0))),
-            pattern: Some(Box::new(source_string("ac%"))),
-            ..Default::default()
-        })),
+        kind: Some(payload::source_expression::Kind::Like(Box::new(
+            payload::LikeExpr {
+                expr: Some(Box::new(input_field(0))),
+                pattern: Some(Box::new(source_string("ac%"))),
+                ..Default::default()
+            },
+        ))),
     });
     external.definitions[1].predicate = Some(payload::SourceExpression {
-        kind: Some(payload::source_expression::Kind::Binary(
+        kind: Some(payload::source_expression::Kind::Binary(Box::new(
             payload::BinaryExpr {
                 left: Some(Box::new(input_field(2))),
                 op: payload::BinaryOperator::Gt as i32,
                 right: Some(Box::new(source_i64(10))),
             },
-        )),
+        ))),
     });
     external.measures = vec![
         payload::RowPatternMeasure {
             name: Some("esc_ok".into()),
             expression: Some(payload::SourceExpression {
-                kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
-                    expr: Some(Box::new(pattern_field("B", 0))),
-                    pattern: Some(Box::new(source_string("a\\c%"))),
-                    escape_char: Some("\\".into()),
-                    ..Default::default()
-                })),
+                kind: Some(payload::source_expression::Kind::Like(Box::new(
+                    payload::LikeExpr {
+                        expr: Some(Box::new(pattern_field("B", 0))),
+                        pattern: Some(Box::new(source_string("a\\c%"))),
+                        escape_char: Some("\\".into()),
+                        ..Default::default()
+                    },
+                ))),
             }),
         },
         payload::RowPatternMeasure {
             name: Some("sim_ok".into()),
             expression: Some(payload::SourceExpression {
-                kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
-                    expr: Some(Box::new(pattern_field("B", 0))),
-                    pattern: Some(Box::new(source_string("(ac|bd)%"))),
-                    similar: true,
-                    ..Default::default()
-                })),
+                kind: Some(payload::source_expression::Kind::Like(Box::new(
+                    payload::LikeExpr {
+                        expr: Some(Box::new(pattern_field("B", 0))),
+                        pattern: Some(Box::new(source_string("(ac|bd)%"))),
+                        similar: true,
+                        ..Default::default()
+                    },
+                ))),
             }),
         },
     ];

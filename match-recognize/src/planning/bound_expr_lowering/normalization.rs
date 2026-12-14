@@ -110,10 +110,7 @@ impl BoundExprLowerer<'_> {
                 {
                     self.rewrite_define_input_windows(expr)?
                 } else if matches!(role, ExprRole::Scalar)
-                    && matches!(
-                        clause,
-                        SourceClause::Measures | SourceClause::ExplicitOutput
-                    )
+                    && matches!(clause, SourceClause::Measures)
                 {
                     expr.transform_up(|expr| match expr {
                         Expr::Column(column) => self
@@ -448,33 +445,36 @@ impl BoundExprLowerer<'_> {
         clause: SourceClause<'_>,
         nav: BoundMatchNavigation,
     ) -> Result<LoweredExpr> {
+        use NavigationKind::{First, Last, Next, Prev};
+
         match nav {
             MatchNavigation::First { expr, offset } => {
-                self.normalize_first_last(clause, "first", *expr, offset)
+                self.normalize_first_last(clause, First, *expr, offset)
             }
             MatchNavigation::Last { expr, offset } => {
-                self.normalize_first_last(clause, "last", *expr, offset)
+                self.normalize_first_last(clause, Last, *expr, offset)
             }
             MatchNavigation::Prev {
                 expr,
                 offset,
                 default,
-            } => self.normalize_prev_next(clause, "prev", *expr, offset, default),
+            } => self.normalize_prev_next(clause, Prev, *expr, offset, default),
             MatchNavigation::Next {
                 expr,
                 offset,
                 default,
-            } => self.normalize_prev_next(clause, "next", *expr, offset, default),
+            } => self.normalize_prev_next(clause, Next, *expr, offset, default),
         }
     }
 
     pub(super) fn normalize_first_last(
         &mut self,
         clause: SourceClause<'_>,
-        name: &str,
+        kind: NavigationKind,
         expr: BoundMatchExpr,
         offset: Option<Box<BoundMatchExpr>>,
     ) -> Result<LoweredExpr> {
+        let name = kind.window_name();
         if matches!(clause, SourceClause::PartitionBy | SourceClause::OrderBy) {
             return plan_err!(
                 "MATCH_RECOGNIZE source {} expression cannot contain {}",
@@ -497,7 +497,7 @@ impl BoundExprLowerer<'_> {
         let symbol = single_rpv(&value, source_clause_name(clause), name)?;
         // Running DEFINE semantics include the current row in its defining symbol.
         // Its LAST(VE, 0) value is therefore just the input value, without match state.
-        if name == "last"
+        if kind == NavigationKind::Last
             && logical_offset.is_zero()
             && self.current_row != CurrentRow::Disabled
             && matches!(clause, SourceClause::Define { symbol: define_symbol }
@@ -547,7 +547,7 @@ impl BoundExprLowerer<'_> {
                     out.expr
                 };
                 let aggregate = Expr::AggregateFunction(AggregateFunction::new_udf(
-                    first_last_udaf(name),
+                    kind.internal_udaf(),
                     vec![aggregate_value],
                     false,
                     Some(Box::new(filter)),
@@ -579,7 +579,7 @@ impl BoundExprLowerer<'_> {
                     None,
                 );
                 Expr::AggregateFunction(AggregateFunction::new_udf(
-                    first_last_offset_udaf(name),
+                    kind.matcher_udaf(),
                     vec![out.expr, lo_lit],
                     false,
                     Some(Box::new(filter)),
@@ -609,7 +609,7 @@ impl BoundExprLowerer<'_> {
                 null_treatment: None,
             };
             window_expr(
-                WindowFunctionDefinition::WindowUDF(first_last_udwf(name)),
+                WindowFunctionDefinition::WindowUDF(kind.matcher_udwf()),
                 params,
             )
         };
@@ -658,11 +658,12 @@ impl BoundExprLowerer<'_> {
     pub(super) fn normalize_prev_next(
         &mut self,
         clause: SourceClause<'_>,
-        name: &str,
+        kind: NavigationKind,
         expr: BoundMatchExpr,
         offset: Option<Box<BoundMatchExpr>>,
         default: Option<Box<BoundMatchExpr>>,
     ) -> Result<LoweredExpr> {
+        let name = kind.window_name();
         if matches!(clause, SourceClause::PartitionBy | SourceClause::OrderBy) {
             return plan_err!(
                 "MATCH_RECOGNIZE source {} expression cannot contain {}",
@@ -676,11 +677,11 @@ impl BoundExprLowerer<'_> {
             BoundMatchExpr::Navigation(MatchNavigation::First {
                 expr: inner_expr,
                 offset: inner_offset,
-            }) => (*inner_expr, Some((true, "first", inner_offset))),
+            }) => (*inner_expr, Some((NavigationKind::First, inner_offset))),
             BoundMatchExpr::Navigation(MatchNavigation::Last {
                 expr: inner_expr,
                 offset: inner_offset,
-            }) => (*inner_expr, Some((false, "last", inner_offset))),
+            }) => (*inner_expr, Some((NavigationKind::Last, inner_offset))),
             other => (other, None),
         };
 
@@ -694,21 +695,19 @@ impl BoundExprLowerer<'_> {
         let has_non_null_default =
             matches!(&default, Expr::Literal(value, _) if !value.is_null());
 
-        let compound_anchor = if let Some((is_first, inner_name, inner_offset)) =
-            compound_anchor
-        {
+        let compound_anchor = if let Some((inner_kind, inner_offset)) = compound_anchor {
             let inner_offset_expr = inner_offset
                 .map(|expr| self.lower_expr(clause, ExprRole::RowLevel, *expr))
                 .transpose()?;
             let logical_offset = logical_navigation_offset(
                 inner_offset_expr.as_ref().map(|lowered| &lowered.expr),
-                inner_name,
+                inner_kind.window_name(),
                 self.context.options(),
             )?;
 
             // LAST(VE, 0) is the default logical navigation; keep the standard
             // physical-navigation path so every fast path applies.
-            if !is_first && logical_offset.is_zero() {
+            if inner_kind == NavigationKind::Last && logical_offset.is_zero() {
                 None
             } else {
                 // Only an untyped NULL default can be discarded: a typed NULL may
@@ -721,9 +720,9 @@ impl BoundExprLowerer<'_> {
                             logical_offset.as_u64(),
                         ))))
                     });
-                    return self.normalize_first_last(clause, inner_name, expr, lo_box);
+                    return self.normalize_first_last(clause, inner_kind, expr, lo_box);
                 }
-                Some((is_first, logical_offset))
+                Some((inner_kind == NavigationKind::First, logical_offset))
             }
         } else {
             None
@@ -734,7 +733,7 @@ impl BoundExprLowerer<'_> {
         let symbol = single_rpv(&value, source_clause_name(clause), name)?;
         let mut out = LoweredExpr::new(lit(true));
         out.merge_offsets(&value);
-        if name == "prev" {
+        if kind == NavigationKind::Prev {
             out.max_prev_offset = out.max_prev_offset.max(offset_value);
         } else {
             out.max_next_offset = out.max_next_offset.max(offset_value);
@@ -818,12 +817,16 @@ impl BoundExprLowerer<'_> {
         out.expr = if let Some(value_field) = input_value_field {
             let partition_shift = |arg: Expr, shift_default: Expr| {
                 window_expr(
-                    WindowFunctionDefinition::WindowUDF(standard_navigation_udwf(name)),
+                    WindowFunctionDefinition::WindowUDF(kind.standard_udwf()),
                     WindowFunctionParams {
                         args: vec![arg, offset_lit.clone(), shift_default],
                         partition_by: self.partition_by.clone(),
                         order_by: self.order_by.clone(),
-                        window_frame: partition_navigation_frame(name, offset_value),
+                        window_frame: navigation_frame(
+                            kind,
+                            offset_value,
+                            WindowFrameBound::CurrentRow,
+                        ),
                         filter: None,
                         distinct: false,
                         null_treatment: None,
@@ -907,27 +910,31 @@ impl BoundExprLowerer<'_> {
             if matches!(clause, SourceClause::Define { .. }) {
                 // A zero physical offset reads the anchor row itself, so
                 // NEXT(..., 0, default) needs no lookahead rows on Deferred.
-                let (udaf, frame) = if offset_value.is_zero() {
-                    (navigation_udaf("prev"), causal_window_frame())
+                let kind = if offset_value.is_zero() {
+                    NavigationKind::Prev
                 } else {
-                    (
-                        navigation_udaf(name),
-                        partition_navigation_frame(name, offset_value),
-                    )
+                    kind
                 };
                 let params = WindowFunctionParams {
                     args,
                     partition_by: self.match_aware_partition_by(),
                     order_by: vec![sequence_sort_expr()],
-                    window_frame: frame,
+                    window_frame: navigation_frame(
+                        kind,
+                        offset_value,
+                        WindowFrameBound::CurrentRow,
+                    ),
                     filter: None,
                     distinct: false,
                     null_treatment: None,
                 };
-                window_expr(WindowFunctionDefinition::AggregateUDF(udaf), params)
+                window_expr(
+                    WindowFunctionDefinition::AggregateUDF(kind.matcher_udaf()),
+                    params,
+                )
             } else {
                 let navigation = Expr::AggregateFunction(AggregateFunction {
-                    func: navigation_udaf(name),
+                    func: kind.matcher_udaf(),
                     params: canonical_navigation_aggregate_params(args),
                 });
                 guard_navigation_default(
@@ -952,12 +959,16 @@ impl BoundExprLowerer<'_> {
                 args.push(classifier_mask_expr(symbol));
             }
             let navigation = window_expr(
-                WindowFunctionDefinition::WindowUDF(mr_navigation_udwf(name)),
+                WindowFunctionDefinition::WindowUDF(kind.matcher_udwf()),
                 WindowFunctionParams {
                     args,
                     partition_by: self.match_aware_partition_by(),
                     order_by: vec![sequence_sort_expr()],
-                    window_frame: measures_navigation_frame(name, offset_value),
+                    window_frame: navigation_frame(
+                        kind,
+                        offset_value,
+                        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+                    ),
                     filter: None,
                     distinct: false,
                     null_treatment: None,
@@ -1099,10 +1110,7 @@ impl BoundExprLowerer<'_> {
 
         if is_builtin_count
             && matches!(self.rows_per_match, RowsPerMatch::AllRows(_))
-            && matches!(
-                clause,
-                SourceClause::Measures | SourceClause::ExplicitOutput
-            )
+            && matches!(clause, SourceClause::Measures)
             && !aggregate.distinct
             && aggregate.wildcard_symbol.is_none()
             && symbols.is_empty()
@@ -1189,10 +1197,7 @@ impl BoundExprLowerer<'_> {
                 filter_expr,
                 classifier_mask_expr(symbol),
             ));
-        } else if matches!(
-            clause,
-            SourceClause::Measures | SourceClause::ExplicitOutput
-        ) {
+        } else if matches!(clause, SourceClause::Measures) {
             filter_expr = Some(and_optional_filter(filter_expr, is_matched_expr()));
         }
 
@@ -1281,11 +1286,7 @@ impl BoundExprLowerer<'_> {
         ) {
             return Ok(lowered);
         }
-        if matches!(
-            clause,
-            SourceClause::Measures | SourceClause::ExplicitOutput
-        ) && matches!(self.rows_per_match, RowsPerMatch::OneRow)
-        {
+        if self.use_match_level_aggregate(clause) {
             let filter = lowered
                 .symbols
                 .iter()
@@ -1295,12 +1296,7 @@ impl BoundExprLowerer<'_> {
             return self.scalar_last_value(lowered, filter);
         }
         if !lowered.symbols.is_empty()
-            && matches!(
-                clause,
-                SourceClause::Define { .. }
-                    | SourceClause::Measures
-                    | SourceClause::ExplicitOutput
-            )
+            && matches!(clause, SourceClause::Define { .. } | SourceClause::Measures)
         {
             let symbol = single_symbol(
                 &lowered.symbols,
@@ -1309,7 +1305,7 @@ impl BoundExprLowerer<'_> {
             )?;
             let expr = self.normalize_first_last(
                 clause,
-                "last",
+                NavigationKind::Last,
                 BoundMatchExpr::PatternField(MatchPatternFieldRef {
                     symbol: symbol.expect("single_symbol returned Some"),
                     column: column_ref(&lowered.expr)?,
@@ -1318,10 +1314,8 @@ impl BoundExprLowerer<'_> {
             )?;
             return Ok(expr);
         }
-        if matches!(
-            clause,
-            SourceClause::Measures | SourceClause::ExplicitOutput
-        ) && matches!(&lowered.expr, Expr::Column(column)
+        if matches!(clause, SourceClause::Measures)
+            && matches!(&lowered.expr, Expr::Column(column)
             if !is_reserved_internal_column_name(column.name()))
         {
             let (_, value_field) =
@@ -1331,7 +1325,7 @@ impl BoundExprLowerer<'_> {
             {
                 return self.normalize_first_last(
                     clause,
-                    "last",
+                    NavigationKind::Last,
                     BoundMatchExpr::InputColumn(column_ref(&lowered.expr)?),
                     None,
                 );
@@ -1356,25 +1350,22 @@ impl BoundExprLowerer<'_> {
         let (_, value_field) = lowered.expr.to_field(self.expression_schema.as_ref())?;
         let needs_nullable_ree = nullable_navigation_data_type(value_field.data_type())
             != *value_field.data_type();
-        let expr = if needs_nullable_ree {
-            Expr::AggregateFunction(AggregateFunction::new_udf(
-                first_last_offset_udaf("last"),
+        let (udaf, args) = if needs_nullable_ree {
+            (
+                NavigationKind::Last.matcher_udaf(),
                 vec![lowered.expr, lit(0_u64)],
-                false,
-                Some(Box::new(filter)),
-                vec![sequence_sort_expr()],
-                None,
-            ))
+            )
         } else {
-            Expr::AggregateFunction(AggregateFunction::new_udf(
-                datafusion::functions_aggregate::first_last::last_value_udaf(),
-                vec![lowered.expr],
-                false,
-                Some(Box::new(filter)),
-                vec![sequence_sort_expr()],
-                None,
-            ))
+            (NavigationKind::Last.internal_udaf(), vec![lowered.expr])
         };
+        let expr = Expr::AggregateFunction(AggregateFunction::new_udf(
+            udaf,
+            args,
+            false,
+            Some(Box::new(filter)),
+            vec![sequence_sort_expr()],
+            None,
+        ));
         Ok(LoweredExpr {
             expr,
             symbols: BTreeSet::new(),
@@ -1386,10 +1377,8 @@ impl BoundExprLowerer<'_> {
     }
 
     pub(super) fn use_match_level_aggregate(&self, clause: SourceClause<'_>) -> bool {
-        matches!(
-            clause,
-            SourceClause::Measures | SourceClause::ExplicitOutput
-        ) && matches!(self.rows_per_match, RowsPerMatch::OneRow)
+        matches!(clause, SourceClause::Measures)
+            && matches!(self.rows_per_match, RowsPerMatch::OneRow)
     }
 
     fn match_aware_partition_by(&self) -> Vec<Expr> {

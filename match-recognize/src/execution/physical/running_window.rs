@@ -32,9 +32,13 @@ use datafusion::arrow::array::{
     StringViewArray, StringViewBuilder, StructArray, UInt64Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, concat, concat_batches, take};
-use datafusion::arrow::datatypes::{DataType, Decimal128Type, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{
+    ArrowNativeTypeOp, DataType, Decimal128Type, Schema, SchemaRef,
+};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::common::{Result, ScalarValue, exec_err, tree_node::TreeNodeRecursion};
+use datafusion::common::{
+    DataFusionError, Result, ScalarValue, exec_err, tree_node::TreeNodeRecursion,
+};
 use datafusion::execution::{
     TaskContext,
     memory_pool::{MemoryConsumer, MemoryReservation},
@@ -76,16 +80,40 @@ enum Operation {
     Avg,
     Min,
     Max,
-    First(usize),
-    Last(usize),
-    ShiftPrev {
+    /// Physical shift (`PREV`/`NEXT`) and/or logical navigation (`FIRST`/`LAST`).
+    /// Plain `FIRST(k)`/`LAST(k)` use `offset: 0`, `forward: false`, and
+    /// `default_value: None`.
+    Shift {
         anchor: Option<LogicalAnchor>,
         offset: usize,
+        forward: bool,
     },
-    ShiftNext {
-        anchor: Option<LogicalAnchor>,
-        offset: usize,
-    },
+}
+
+impl Operation {
+    const fn first(offset: usize) -> Self {
+        Self::prev(Some(LogicalAnchor::First(offset)), 0)
+    }
+
+    const fn last(offset: usize) -> Self {
+        Self::prev(Some(LogicalAnchor::Last(offset)), 0)
+    }
+
+    const fn prev(anchor: Option<LogicalAnchor>, offset: usize) -> Self {
+        Self::Shift {
+            anchor,
+            offset,
+            forward: false,
+        }
+    }
+
+    const fn next(anchor: Option<LogicalAnchor>, offset: usize) -> Self {
+        Self::Shift {
+            anchor,
+            offset,
+            forward: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +123,19 @@ pub(crate) struct Measure {
     pub(crate) mask: Option<Arc<dyn PhysicalExpr>>,
     output: DataType,
     default_value: Option<ScalarValue>,
+}
+
+impl Measure {
+    fn lookahead(&self) -> usize {
+        match self.op {
+            Operation::Shift {
+                offset,
+                forward: true,
+                ..
+            } => offset,
+            _ => 0,
+        }
+    }
 }
 
 /// Linear running measures on already contiguous matches; never groups or sorts.
@@ -453,10 +494,7 @@ impl ExecutionPlan for StreamingMatchWindowExec {
         let max_lookahead = self
             .measures
             .iter()
-            .map(|m| match m.op {
-                Operation::ShiftNext { offset, .. } => offset,
-                _ => 0,
-            })
+            .map(Measure::lookahead)
             .max()
             .unwrap_or(0);
         let state = RunningState {
@@ -762,19 +800,17 @@ impl ExecutionPlan for FilteredWindowAggExec {
 struct Carry {
     value: Option<ScalarValue>,
     count: u64,
-    history: VecDeque<ScalarValue>,
     prev_window: VecDeque<ScalarValue>,
-    shift_history: VecDeque<Option<ScalarValue>>,
+    history: VecDeque<Option<ScalarValue>>,
 }
 
 impl Carry {
     fn retained_bytes(&self) -> usize {
         self.value.as_ref().map_or(0, ScalarValue::size)
-            + ScalarValue::size_of_vec_deque(&self.history)
             + ScalarValue::size_of_vec_deque(&self.prev_window)
-            + self.shift_history.capacity() * size_of::<Option<ScalarValue>>()
+            + self.history.capacity() * size_of::<Option<ScalarValue>>()
             + self
-                .shift_history
+                .history
                 .iter()
                 .flatten()
                 .map(|value| value.size() - size_of::<ScalarValue>())
@@ -979,51 +1015,22 @@ impl RunningState {
                 !mn.is_null(row) && mask.is_none_or(|m| m.is_valid(row) && m.value(row))
             };
             let output = match measure.op {
-                Operation::First(offset) | Operation::Last(offset) => {
+                Operation::Shift { .. } => {
+                    let input = if measure.lookahead() > 0 {
+                        combined
+                    } else {
+                        &emit_batch
+                    };
                     let values = navigation_values(
-                        measure.value.evaluate(&emit_batch)?,
-                        &self.reservation,
-                    )?;
-                    navigation(
-                        measure.op,
-                        offset,
-                        state,
-                        &values,
-                        &reset[..emit_len],
-                        selected,
-                        &self.reservation,
-                    )?
-                }
-                Operation::ShiftPrev { anchor, offset } => {
-                    let values = navigation_values(
-                        measure.value.evaluate(&emit_batch)?,
+                        measure.value.evaluate(input)?,
                         &self.reservation,
                     )?;
                     shift(
-                        ShiftDirection::Prev,
-                        anchor,
-                        offset,
                         measure,
                         state,
                         &values,
                         &reset[..emit_len],
-                        selected,
-                        &self.reservation,
-                    )?
-                }
-                Operation::ShiftNext { anchor, offset } => {
-                    let values = navigation_values(
-                        measure.value.evaluate(combined)?,
-                        &self.reservation,
-                    )?;
-                    shift(
-                        ShiftDirection::Next(&match_end),
-                        anchor,
-                        offset,
-                        measure,
-                        state,
-                        &values,
-                        &reset[..emit_len],
+                        &match_end,
                         selected,
                         &self.reservation,
                     )?
@@ -1075,68 +1082,6 @@ fn navigation_values(
     }
 }
 
-fn navigation(
-    op: Operation,
-    offset: usize,
-    state: &mut Carry,
-    values: &ArrayRef,
-    reset: &[bool],
-    selected: impl Fn(usize) -> bool,
-    reservation: &MemoryReservation,
-) -> Result<ArrayRef> {
-    let first = matches!(op, Operation::First(_));
-    // A new match cannot use the previous batch's carry. Avoid materializing
-    // that dead payload into the output array (especially view backing buffers).
-    let carry = if reset.first().copied().unwrap_or(false) {
-        Vec::new()
-    } else if first {
-        state.value.iter().cloned().collect::<Vec<_>>()
-    } else {
-        state.history.iter().cloned().collect()
-    };
-    let prefix = carry.len();
-    let mut history: VecDeque<usize> = (0..prefix).collect();
-    let mut indices = Vec::with_capacity(reset.len());
-    for (row, &new) in reset.iter().enumerate() {
-        let index = prefix + if values.len() == 1 { 0 } else { row };
-        if new {
-            history.clear();
-            state.count = 0;
-        }
-        if selected(row) {
-            if first {
-                if state.count == offset as u64 {
-                    history.push_back(index);
-                }
-                state.count = state.count.saturating_add(1);
-            } else {
-                if history.len() > offset {
-                    history.pop_front();
-                }
-                history.push_back(index);
-            }
-        }
-        indices.push(if first || history.len() > offset {
-            history.front().copied()
-        } else {
-            None
-        });
-    }
-    state.value = None;
-    state.history.clear();
-    if first {
-        state.value = history
-            .front()
-            .map(|&i| carry_scalar(&carry, values, i))
-            .transpose()?;
-    } else {
-        for i in history {
-            state.history.push_back(carry_scalar(&carry, values, i)?);
-        }
-    }
-    take_with_carry(carry, values, &indices, None, reservation)
-}
-
 fn normalize_shift_values(values: &ArrayRef, output: &DataType) -> Result<ArrayRef> {
     if values.data_type() == output {
         Ok(Arc::clone(values))
@@ -1147,33 +1092,31 @@ fn normalize_shift_values(values: &ArrayRef, output: &DataType) -> Result<ArrayR
     }
 }
 
-#[derive(Clone, Copy)]
-enum ShiftDirection<'a> {
-    Prev,
-    Next(&'a [usize]),
-}
-
-#[expect(clippy::too_many_arguments)]
 fn shift(
-    direction: ShiftDirection<'_>,
-    anchor: Option<LogicalAnchor>,
-    offset: usize,
     measure: &Measure,
     state: &mut Carry,
     values: &ArrayRef,
     reset: &[bool],
+    match_end: &[usize],
     selected: impl Fn(usize) -> bool,
     reservation: &MemoryReservation,
 ) -> Result<ArrayRef> {
+    let Operation::Shift {
+        anchor,
+        offset,
+        forward,
+    } = measure.op
+    else {
+        return datafusion::common::internal_err!(
+            "expected shift operation, got {:?}",
+            measure.op
+        );
+    };
     let values = normalize_shift_values(values, &measure.output)?;
-    let default_val = measure
-        .default_value
-        .as_ref()
-        .expect("shift measure requires resolved default_value");
-    let is_prev = matches!(direction, ShiftDirection::Prev);
+    let retain_prev = !forward && offset > 0;
 
     // Indices address compact carry scalars followed by the current values.
-    // For `Next`, match_end bounds `row + offset` within the combined input,
+    // For `NEXT`, `match_end` bounds `row + offset` within the combined input,
     // including lookahead, without carrying unresolved future anchors across
     // batches. A one-row scalar input broadcasts over these logical positions.
     let mut carry: Vec<ScalarValue> = Vec::new();
@@ -1181,7 +1124,7 @@ fn shift(
     let mut first_target: Option<usize> = None;
     let mut anchors: VecDeque<Option<usize>> = VecDeque::new();
     if !reset.first().copied().unwrap_or(false) {
-        if is_prev {
+        if retain_prev {
             carry.extend(state.prev_window.iter().cloned());
             window.extend(0..carry.len());
         }
@@ -1194,7 +1137,9 @@ fn shift(
                 }
             }
             Some(LogicalAnchor::Last(_)) => {
-                for opt_v in &state.shift_history {
+                anchors.reserve(state.history.len());
+                carry.reserve(state.history.len());
+                for opt_v in &state.history {
                     if let Some(v) = opt_v {
                         let idx = carry.len();
                         carry.push(v.clone());
@@ -1210,7 +1155,6 @@ fn shift(
 
     let data_base = carry.len();
     let mut indices = Vec::with_capacity(reset.len());
-    let mut needs_default = false;
     for (row, &new) in reset.iter().enumerate() {
         if new {
             window.clear();
@@ -1223,20 +1167,14 @@ fn shift(
         let cur = value_index(row);
         let target_at_row = if offset == 0 {
             Some(cur)
+        } else if forward {
+            row.checked_add(offset)
+                .filter(|&target| target < match_end[row])
+                .map(value_index)
+        } else if window.len() == offset {
+            window.front().copied()
         } else {
-            match direction {
-                ShiftDirection::Prev => {
-                    if window.len() == offset {
-                        window.front().copied()
-                    } else {
-                        None
-                    }
-                }
-                ShiftDirection::Next(match_end) => row
-                    .checked_add(offset)
-                    .filter(|&target| target < match_end[row])
-                    .map(value_index),
-            }
+            None
         };
         let emit = match anchor {
             None => selected(row).then_some(target_at_row).flatten(),
@@ -1263,9 +1201,8 @@ fn shift(
                 }
             }
         };
-        needs_default |= emit.is_none();
         indices.push(emit);
-        if is_prev && offset > 0 {
+        if retain_prev {
             if window.len() == offset {
                 window.pop_front();
             }
@@ -1273,7 +1210,7 @@ fn shift(
         }
     }
 
-    if is_prev {
+    if retain_prev {
         state.prev_window.clear();
         for idx in window {
             state
@@ -1282,7 +1219,7 @@ fn shift(
         }
     }
     state.value = None;
-    state.shift_history.clear();
+    state.history.clear();
     match anchor {
         Some(LogicalAnchor::First(_)) => {
             state.value = first_target
@@ -1291,7 +1228,7 @@ fn shift(
         }
         Some(LogicalAnchor::Last(_)) => {
             for opt_idx in anchors {
-                state.shift_history.push_back(
+                state.history.push_back(
                     opt_idx
                         .map(|idx| carry_scalar(&carry, &values, idx))
                         .transpose()?,
@@ -1305,7 +1242,7 @@ fn shift(
         carry,
         &values,
         &indices,
-        needs_default.then_some(default_val),
+        measure.default_value.as_ref(),
         reservation,
     )
 }
@@ -1619,18 +1556,16 @@ fn numeric(
             Decimal128Array::from(out).with_precision_and_scale(*out_p, *out_s)?,
         ));
     }
-    if matches!(measure.op, Operation::Min | Operation::Max) {
-        let is_min = measure.op == Operation::Min;
-        if let Some(arr) = running_min_max_fast(
+    if matches!(measure.op, Operation::Min | Operation::Max)
+        && let Some(arr) = running_min_max_fast(
             &values,
-            &measure.output,
-            is_min,
+            measure.op == Operation::Min,
             state,
             reset,
             &selected,
-        )? {
-            return Ok(arr);
-        }
+        )?
+    {
+        return Ok(arr);
     }
     datafusion::common::internal_err!(
         "unsupported streaming numeric measure {:?} for {}",
@@ -1641,76 +1576,21 @@ fn numeric(
 
 fn running_min_max_fast(
     values: &ArrayRef,
-    output_type: &DataType,
     is_min: bool,
     state: &mut Carry,
     reset: &[bool],
     selected: &impl Fn(usize) -> bool,
 ) -> Result<Option<ArrayRef>> {
+    use datafusion::arrow::array::{downcast_integer_array, downcast_temporal_array};
     use datafusion::arrow::datatypes::{
-        Date32Type, Date64Type, DurationMicrosecondType, DurationMillisecondType,
-        DurationNanosecondType, DurationSecondType, Float32Type, Float64Type, Int8Type,
-        Int16Type, Int32Type, Int64Type, Time32MillisecondType, Time32SecondType,
-        Time64MicrosecondType, Time64NanosecondType, TimeUnit, TimestampMicrosecondType,
-        TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
-        UInt8Type, UInt16Type, UInt32Type, UInt64Type,
-    };
-    use std::cmp::Ordering;
-    let ord_cmp = |a: Ordering| {
-        if is_min {
-            a == Ordering::Less
-        } else {
-            a == Ordering::Greater
-        }
+        DurationMicrosecondType, DurationMillisecondType, DurationNanosecondType,
+        DurationSecondType, Float32Type, Float64Type, TimeUnit,
     };
 
-    macro_rules! prim_min_max {
-        ($ty:ty, $variant:ident) => {
-            primitive_min_max::<$ty>(
-                values,
-                output_type,
-                state,
-                reset,
-                selected,
-                |v| match v {
-                    ScalarValue::$variant(x) => x,
-                    _ => None,
-                },
-                |x| ScalarValue::$variant(Some(x)),
-                |a, b| ord_cmp(a.cmp(&b)),
-            )?
+    macro_rules! prim {
+        ($arr:expr) => {
+            primitive_min_max($arr, is_min, state, reset, selected, ScalarValue::from)?
         };
-        (float $ty:ty, $variant:ident) => {
-            primitive_min_max::<$ty>(
-                values,
-                output_type,
-                state,
-                reset,
-                selected,
-                |v| match v {
-                    ScalarValue::$variant(x) => x,
-                    _ => None,
-                },
-                |x| ScalarValue::$variant(Some(x)),
-                |a, b| ord_cmp(a.total_cmp(&b)),
-            )?
-        };
-        (ts $ty:ty, $variant:ident, $tz:expr) => {{
-            let tz = $tz.clone();
-            primitive_min_max::<$ty>(
-                values,
-                output_type,
-                state,
-                reset,
-                selected,
-                |v| match v {
-                    ScalarValue::$variant(x, _) => x,
-                    _ => None,
-                },
-                move |x| ScalarValue::$variant(Some(x), tz.clone()),
-                |a, b| ord_cmp(a.cmp(&b)),
-            )?
-        }};
     }
 
     macro_rules! str_min_max {
@@ -1750,7 +1630,6 @@ fn running_min_max_fast(
                 |row| arr.is_valid(row).then(|| arr.value(row)),
                 carried,
                 is_min,
-                &mut state.count,
                 reset,
                 selected,
                 str_min_max!(@push $kind builder),
@@ -1760,137 +1639,97 @@ fn running_min_max_fast(
         }};
     }
 
-    let array: ArrayRef = match output_type {
-        DataType::Boolean => {
-            let Some(arr) = values.as_any().downcast_ref::<BooleanArray>() else {
-                return Ok(None);
-            };
-            let mut best = match state.value.take() {
-                Some(ScalarValue::Boolean(v)) => v,
-                _ => None,
-            };
-            let mut out = Vec::with_capacity(arr.len());
-            for (row, &new) in reset.iter().enumerate() {
-                if new {
-                    best = None;
-                    state.count = 0;
-                }
-                if selected(row) && arr.is_valid(row) {
-                    let v = arr.value(row);
-                    state.count += 1;
-                    best =
-                        Some(best.map_or(v, |old| {
-                            if is_min { old.min(v) } else { old.max(v) }
-                        }));
-                }
-                out.push(best);
-            }
-            state.value = best.map(|v| ScalarValue::Boolean(Some(v)));
-            Arc::new(BooleanArray::from(out))
-        }
-        DataType::Int8 => prim_min_max!(Int8Type, Int8),
-        DataType::Int16 => prim_min_max!(Int16Type, Int16),
-        DataType::Int32 => prim_min_max!(Int32Type, Int32),
-        DataType::Int64 => prim_min_max!(Int64Type, Int64),
-        DataType::UInt8 => prim_min_max!(UInt8Type, UInt8),
-        DataType::UInt16 => prim_min_max!(UInt16Type, UInt16),
-        DataType::UInt32 => prim_min_max!(UInt32Type, UInt32),
-        DataType::UInt64 => prim_min_max!(UInt64Type, UInt64),
-        DataType::Float32 => prim_min_max!(float Float32Type, Float32),
-        DataType::Float64 => prim_min_max!(float Float64Type, Float64),
-        DataType::Decimal128(p, s) => {
-            let (p, s) = (*p, *s);
-            primitive_min_max::<Decimal128Type>(
-                values,
-                output_type,
+    let arr = values.as_ref();
+    let array: ArrayRef = downcast_integer_array!(
+        arr => prim!(arr),
+        _ => downcast_temporal_array!(
+            arr => prim!(arr),
+            DataType::Float32 => prim!(values.as_primitive::<Float32Type>()),
+            DataType::Float64 => prim!(values.as_primitive::<Float64Type>()),
+            DataType::Decimal128(p, s) => primitive_min_max(
+                values.as_primitive::<Decimal128Type>(),
+                is_min,
                 state,
                 reset,
                 selected,
-                |v| match v {
-                    ScalarValue::Decimal128(x, _, _) => x,
+                |v| ScalarValue::Decimal128(Some(v), *p, *s),
+            )?,
+            DataType::Duration(TimeUnit::Second) => {
+                prim!(values.as_primitive::<DurationSecondType>())
+            },
+            DataType::Duration(TimeUnit::Millisecond) => {
+                prim!(values.as_primitive::<DurationMillisecondType>())
+            },
+            DataType::Duration(TimeUnit::Microsecond) => {
+                prim!(values.as_primitive::<DurationMicrosecondType>())
+            },
+            DataType::Duration(TimeUnit::Nanosecond) => {
+                prim!(values.as_primitive::<DurationNanosecondType>())
+            },
+            DataType::Boolean => {
+                let Some(arr) = values.as_any().downcast_ref::<BooleanArray>() else {
+                    return Ok(None);
+                };
+                let mut best = match state.value.take() {
+                    Some(ScalarValue::Boolean(v)) => v,
                     _ => None,
-                },
-                move |x| ScalarValue::Decimal128(Some(x), p, s),
-                |a, b| ord_cmp(a.cmp(&b)),
-            )?
-        }
-        DataType::Date32 => prim_min_max!(Date32Type, Date32),
-        DataType::Date64 => prim_min_max!(Date64Type, Date64),
-        DataType::Time32(TimeUnit::Second) => {
-            prim_min_max!(Time32SecondType, Time32Second)
-        }
-        DataType::Time32(TimeUnit::Millisecond) => {
-            prim_min_max!(Time32MillisecondType, Time32Millisecond)
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            prim_min_max!(Time64MicrosecondType, Time64Microsecond)
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            prim_min_max!(Time64NanosecondType, Time64Nanosecond)
-        }
-        DataType::Timestamp(TimeUnit::Second, tz) => {
-            prim_min_max!(ts TimestampSecondType, TimestampSecond, tz)
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
-            prim_min_max!(ts TimestampMillisecondType, TimestampMillisecond, tz)
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
-            prim_min_max!(ts TimestampMicrosecondType, TimestampMicrosecond, tz)
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-            prim_min_max!(ts TimestampNanosecondType, TimestampNanosecond, tz)
-        }
-        DataType::Duration(TimeUnit::Second) => {
-            prim_min_max!(DurationSecondType, DurationSecond)
-        }
-        DataType::Duration(TimeUnit::Millisecond) => {
-            prim_min_max!(DurationMillisecondType, DurationMillisecond)
-        }
-        DataType::Duration(TimeUnit::Microsecond) => {
-            prim_min_max!(DurationMicrosecondType, DurationMicrosecond)
-        }
-        DataType::Duration(TimeUnit::Nanosecond) => {
-            prim_min_max!(DurationNanosecondType, DurationNanosecond)
-        }
-        DataType::Utf8 => str_min_max!(bytes StringArray, Utf8, |n| {
-            GenericStringBuilder::<i32>::with_capacity(n, 0)
-        }),
-        DataType::LargeUtf8 => str_min_max!(bytes LargeStringArray, LargeUtf8, |n| {
-            GenericStringBuilder::<i64>::with_capacity(n, 0)
-        }),
-        DataType::Utf8View => {
-            str_min_max!(view StringViewArray, Utf8View, StringViewBuilder::with_capacity)
-        }
-        _ => return Ok(None),
-    };
+                };
+                let mut out = Vec::with_capacity(arr.len());
+                for (row, &new) in reset.iter().enumerate() {
+                    if new {
+                        best = None;
+                    }
+                    if selected(row) && arr.is_valid(row) {
+                        let v = arr.value(row);
+                        best = Some(best.map_or(v, |old| {
+                            if is_min { old.min(v) } else { old.max(v) }
+                        }));
+                    }
+                    out.push(best);
+                }
+                state.value = best.map(|v| ScalarValue::Boolean(Some(v)));
+                Arc::new(BooleanArray::from(out))
+            },
+            DataType::Utf8 => str_min_max!(bytes StringArray, Utf8, |n| {
+                GenericStringBuilder::<i32>::with_capacity(n, 0)
+            }),
+            DataType::LargeUtf8 => str_min_max!(bytes LargeStringArray, LargeUtf8, |n| {
+                GenericStringBuilder::<i64>::with_capacity(n, 0)
+            }),
+            DataType::Utf8View => str_min_max!(
+                view StringViewArray,
+                Utf8View,
+                StringViewBuilder::with_capacity
+            ),
+            _ => return Ok(None),
+        ),
+    );
     Ok(Some(array))
 }
 
-#[expect(clippy::too_many_arguments)]
-fn primitive_min_max<T: ArrowPrimitiveType>(
-    values: &ArrayRef,
-    output_type: &DataType,
+fn primitive_min_max<T>(
+    arr: &PrimitiveArray<T>,
+    is_min: bool,
     state: &mut Carry,
     reset: &[bool],
     selected: &impl Fn(usize) -> bool,
-    extract: impl FnOnce(ScalarValue) -> Option<T::Native>,
     wrap: impl FnOnce(T::Native) -> ScalarValue,
-    is_better: impl Fn(T::Native, T::Native) -> bool,
-) -> Result<ArrayRef> {
-    let arr = values
-        .as_any()
-        .downcast_ref::<PrimitiveArray<T>>()
-        .expect("running_window primitive min/max array matches output type");
-    let mut best = state.value.take().and_then(extract);
+) -> Result<ArrayRef>
+where
+    T: ArrowPrimitiveType,
+    T::Native: ArrowNativeTypeOp + TryFrom<ScalarValue, Error = DataFusionError>,
+{
+    let is_better = |v: T::Native, old: T::Native| {
+        if is_min { v.is_lt(old) } else { v.is_gt(old) }
+    };
+    let mut best = state.value.take().map(T::Native::try_from).transpose()?;
     let mut out = Vec::with_capacity(arr.len());
     for (row, &new) in reset.iter().enumerate() {
         if new {
             best = None;
-            state.count = 0;
         }
         if selected(row) && arr.is_valid(row) {
             let v = arr.value(row);
-            state.count += 1;
             best = Some(match best {
                 None => v,
                 Some(old) if is_better(v, old) => v,
@@ -1901,17 +1740,15 @@ fn primitive_min_max<T: ArrowPrimitiveType>(
     }
     state.value = best.map(wrap);
     Ok(Arc::new(
-        PrimitiveArray::<T>::from_iter(out).with_data_type(output_type.clone()),
+        PrimitiveArray::<T>::from_iter(out).with_data_type(arr.data_type().clone()),
     ))
 }
 
-#[expect(clippy::too_many_arguments)]
 fn string_min_max_loop<'a>(
     len: usize,
     value_at: impl Fn(usize) -> Option<&'a str>,
     carried: Option<String>,
     is_min: bool,
-    count: &mut u64,
     reset: &[bool],
     selected: &impl Fn(usize) -> bool,
     mut push_run: impl FnMut(Option<&str>, usize) -> Result<()>,
@@ -1939,15 +1776,12 @@ fn string_min_max_loop<'a>(
     for (row, &new) in reset.iter().enumerate().take(len) {
         if new {
             best = Best::None;
-            *count = 0;
         }
         if selected(row)
             && let Some(v) = value_at(row)
+            && resolve(best).is_none_or(|old| if is_min { v < old } else { v > old })
         {
-            *count += 1;
-            if resolve(best).is_none_or(|old| if is_min { v < old } else { v > old }) {
-                best = Best::Batch(row);
-            }
+            best = Best::Batch(row);
         }
         if run_len == 0 {
             run_best = best;

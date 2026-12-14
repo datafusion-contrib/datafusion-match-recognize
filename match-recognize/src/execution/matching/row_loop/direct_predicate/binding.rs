@@ -23,12 +23,6 @@ pub(super) enum Source {
     Literal(ScalarValue),
     Column(usize, VmScalarType),
     Managed(usize, BoundStateCell, VmScalarType),
-    Navigation(
-        BoundNavigation,
-        Option<super::super::types::PackedNavigationRead>,
-        VmScalarType,
-        Option<crate::execution::matching::program::validated_vm::RegisterId>,
-    ),
     MatchNumber,
     MatchSequenceNumber,
 }
@@ -49,15 +43,10 @@ pub(crate) struct BoundPredicate {
 impl BoundPredicate {
     pub(crate) fn bind_direct_predicate(
         schema: &Schema,
-        layout: &RegisterLayout,
         cells: &[BoundStateCell],
         rows: &ResolvedRowBindings,
         plan: &DirectPredicatePlan,
     ) -> datafusion::common::Result<Self> {
-        let packed = layout
-            .navigation_layout()
-            .map(super::super::types::PackedNavigationLayout::try_new)
-            .transpose()?;
         let columns = plan
             .row_columns()
             .iter()
@@ -90,16 +79,7 @@ impl BoundPredicate {
                             "managed source has VM type {actual:?}, but the predicate declares {ty:?}"
                         )));
                     }
-                    if let BoundStateSource::Navigation(read) = cell.source() {
-                        Source::Navigation(
-                            read.clone(),
-                            packed.as_ref().and_then(|p| p.resolve(read.lookup())),
-                            *ty,
-                            cell.nonnull_count_slot(),
-                        )
-                    } else {
-                        Source::Managed(*slot_idx as usize, cell.clone(), *ty)
-                    }
+                    Source::Managed(*slot_idx as usize, cell.clone(), *ty)
                 }
                 VmSourceRef::RowValue { column_ref, ty } => column(
                     *columns
@@ -236,12 +216,12 @@ impl BoundPredicate {
             }
         }
         let register_only = sources.iter().all(|source| match source {
-            Source::Column(..) | Source::Navigation(..) => false,
+            Source::Column(..) => false,
             Source::Managed(_, cell, _) => cell.source().is_register_state_local(),
             _ => true,
         });
         let direct = sources.iter().all(|source| match source {
-            Source::Column(_, ty) | Source::Navigation(_, _, ty, _) => !ty.is_string(),
+            Source::Column(_, ty) => !ty.is_string(),
             Source::Managed(_, cell, ty) => {
                 !ty.is_string()
                     && !matches!(
@@ -265,22 +245,20 @@ impl BoundPredicate {
                 }
                 Source::Literal(_) => false,
                 Source::Column(_, ty) => is_primitive_type(*ty),
-                Source::Navigation(read, _, ty, _) => {
-                    read.domain == NavigationValueDomain::Primitive
-                        && is_primitive_type(*ty)
-                        && read
-                            .default_value
-                            .as_ref()
-                            .is_none_or(|v| PrimitiveValue::from_scalar(v).is_some())
-                }
                 Source::Managed(_, cell, ty) => {
                     is_primitive_type(*ty)
-                        && matches!(
-                            cell.source(),
+                        && match cell.source() {
                             BoundStateSource::Register { .. }
-                                | BoundStateSource::Avg { .. }
-                                | BoundStateSource::CandidateStart { .. }
-                        )
+                            | BoundStateSource::Avg { .. }
+                            | BoundStateSource::CandidateStart { .. } => true,
+                            BoundStateSource::Navigation(read) => {
+                                read.domain == NavigationValueDomain::Primitive
+                                    && read.default_value.as_ref().is_none_or(|v| {
+                                        PrimitiveValue::from_scalar(v).is_some()
+                                    })
+                            }
+                            _ => false,
+                        }
                 }
             })
             && ops.iter().all(|op| match op {

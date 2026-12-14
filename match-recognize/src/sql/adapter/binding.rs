@@ -86,28 +86,6 @@ pub(super) fn bind_parsed_match_clause(
                 })
             })
             .collect::<Result<Vec<_>>>()?,
-        output: match spec.output {
-            MatchRecognizeOutputContract::Derived => {
-                MatchRecognizeOutputContract::Derived
-            }
-            MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) => {
-                MatchRecognizeOutputContract::ExplicitNamedExpressions(
-                    expressions
-                        .into_iter()
-                        .map(|expression| {
-                            Ok(MatchRecognizeNamedExpression {
-                                name: expression.name,
-                                expression: bind_parsed_match_expr(
-                                    context,
-                                    schema,
-                                    expression.expression,
-                                )?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                )
-            }
-        },
     })
 }
 
@@ -119,7 +97,8 @@ pub(super) fn bind_parsed_match_expr(
     // Mapping callbacks run sequentially. Share the planner without holding
     // overlapping mutable borrows for ordinary expressions and cast targets.
     let context = RefCell::new(context);
-    let mut bound = expr.try_map_adapter_parts(
+    expr.try_map_parts_with(
+        &mut |_| Ok(()),
         // Outer grouping on ordinary leaves only affects source rendering.
         &mut |expr| {
             context
@@ -134,97 +113,21 @@ pub(super) fn bind_parsed_match_expr(
             })
         },
         &mut |data_type| cast_target(&mut **context.borrow_mut(), schema, data_type),
-    )?;
-    supply_ordered_set_values(context.borrow().context_provider(), &mut bound);
-    Ok(bound)
-}
-
-fn supply_ordered_set_values(context: &dyn ContextProvider, expr: &mut BoundMatchExpr) {
-    // Walk iteratively to preserve binding's support for deep binary chains.
-    let mut pending = vec![expr];
-    while let Some(expr) = pending.pop() {
-        match expr {
-            BoundMatchExpr::Aggregate(call) => {
-                // WITHIN GROUP already has the sort key as its first argument.
-                // For inline ORDER BY, compare the bound expressions so SQL
-                // spelling differences do not introduce a second ordered value.
-                if let [sort] = call.order_by.as_slice()
-                    && context
-                        .get_aggregate_meta(&call.name)
-                        .is_some_and(|udaf| udaf.supports_within_group_clause())
-                    && call.args.first() != Some(sort.expr.as_ref())
-                {
-                    call.args.insert(0, (*sort.expr).clone());
-                }
-                pending.extend(&mut call.args);
-                pending.extend(call.filter.as_deref_mut());
-                pending.extend(call.order_by.iter_mut().map(|sort| sort.expr.as_mut()));
+        &mut |call| {
+            // WITHIN GROUP already includes the sort key. For inline ORDER BY,
+            // compare bound expressions so equivalent spellings count only once.
+            if let [sort] = call.order_by.as_slice()
+                && context
+                    .borrow()
+                    .context_provider()
+                    .get_aggregate_meta(&call.name)
+                    .is_some_and(|udaf| udaf.supports_within_group_clause())
+                && call.args.first() != Some(sort.expr.as_ref())
+            {
+                call.args.insert(0, (*sort.expr).clone());
             }
-            BoundMatchExpr::Navigation(nav) => match nav {
-                MatchNavigation::First { expr, offset }
-                | MatchNavigation::Last { expr, offset } => {
-                    pending.push(expr);
-                    pending.extend(offset.as_deref_mut());
-                }
-                MatchNavigation::Prev {
-                    expr,
-                    offset,
-                    default,
-                }
-                | MatchNavigation::Next {
-                    expr,
-                    offset,
-                    default,
-                } => {
-                    pending.push(expr);
-                    pending.extend(offset.as_deref_mut());
-                    pending.extend(default.as_deref_mut());
-                }
-            },
-            BoundMatchExpr::Alias { expr, .. }
-            | BoundMatchExpr::Unary { expr, .. }
-            | BoundMatchExpr::Predicate { expr, .. }
-            | BoundMatchExpr::Cast { expr, .. } => pending.push(expr),
-            BoundMatchExpr::ScalarFunction { args, .. } => pending.extend(args),
-            BoundMatchExpr::Binary { left, right, .. }
-            | BoundMatchExpr::Like {
-                expr: left,
-                pattern: right,
-                ..
-            } => {
-                pending.push(right);
-                pending.push(left);
-            }
-            BoundMatchExpr::Case {
-                expr,
-                when_then,
-                else_expr,
-            } => {
-                pending.extend(expr.as_deref_mut());
-                for (when, then) in when_then {
-                    pending.push(when);
-                    pending.push(then);
-                }
-                pending.extend(else_expr.as_deref_mut());
-            }
-            BoundMatchExpr::Between {
-                expr, low, high, ..
-            } => {
-                pending.push(expr);
-                pending.push(low);
-                pending.push(high);
-            }
-            BoundMatchExpr::InList { expr, list, .. } => {
-                pending.push(expr);
-                pending.extend(list);
-            }
-            BoundMatchExpr::InputExpr(_)
-            | BoundMatchExpr::InputColumn(_)
-            | BoundMatchExpr::PatternField(_)
-            | BoundMatchExpr::Metadata(_)
-            | BoundMatchExpr::Literal(_) => {}
-        }
-    }
+        },
+    )
 }
 
 fn cast_target(

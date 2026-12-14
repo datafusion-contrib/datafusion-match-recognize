@@ -21,6 +21,7 @@ use super::{
     replace_managed_columns,
 };
 use crate::core::MatchMetadataColumn;
+use crate::functions::navigation_common::NavigationKind;
 use crate::planning::expr_safety::{
     scalar_ordering_type_is_safe, scalar_value_type_is_safe,
 };
@@ -124,15 +125,8 @@ pub(super) fn prepare_aggregate_args(
     base_schema: &DFSchema,
 ) {
     for aggregate in aggregates {
-        let is_anchor = matches!(
-            crate::planning::navigation_names::NavigationFunctionFamily::from_aggregate_udf(
-                aggregate.func.func.as_ref()
-            ),
-            Some(
-                crate::planning::navigation_names::NavigationFunctionFamily::First
-                    | crate::planning::navigation_names::NavigationFunctionFamily::Last
-            )
-        );
+        let is_anchor = NavigationKind::from_aggregate_udf(&aggregate.func.func)
+            .is_some_and(NavigationKind::is_edge);
         if is_anchor && aggregate.func.params.args.len() == 1 {
             let arg = &aggregate.func.params.args[0];
             if !matches!(arg, Expr::Column(_)) && is_safe_input_expr(arg, base_schema) {
@@ -244,11 +238,9 @@ pub(super) fn current_row_last<'a>(
     symbol: &str,
     schema: &DFSchema,
 ) -> Option<&'a Column> {
-    use crate::planning::navigation_names::NavigationFunctionFamily;
-
     let params = &aggregate.func.params;
-    if NavigationFunctionFamily::from_aggregate_udf(&aggregate.func.func)
-        != Some(NavigationFunctionFamily::Last)
+    if NavigationKind::from_aggregate_udf(&aggregate.func.func)
+        != Some(NavigationKind::Last)
         || aggregate
             .symbol
             .as_deref()
@@ -406,10 +398,7 @@ pub(super) fn aggregate_requires_define_demand(
     let known_implementation =
         crate::planning::bound_expr_lowering::builtin_aggregate_udf(func.func.name())
             .is_some_and(|known| known.as_ref() == func.func.as_ref())
-            || crate::planning::navigation_names::NavigationFunctionFamily::from_aggregate_udf(
-                func.func.as_ref(),
-            )
-            .is_some();
+            || NavigationKind::from_aggregate_udf(&func.func).is_some();
     // Even when no row contributes, the managed runtime constructs, evaluates,
     // and clones (on NFA forks) every accumulator without SingleDistinctToGroupBy.
     // Keep opaque, volatile, unsupported-DISTINCT, or non-constructible/clonable

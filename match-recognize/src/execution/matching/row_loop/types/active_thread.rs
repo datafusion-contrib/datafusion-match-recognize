@@ -384,12 +384,10 @@ impl ActiveThread {
 mod tests {
     use super::*;
     use crate::core::vm::{
-        MAX_PREV_DEPTH, NavSlotInfo, NavigationKind, NavigationLayout, NavigationUpdate,
-        NavigationValueDomain, PrevBufferInfo,
+        MAX_PREV_DEPTH, NavSlotInfo, NavigationKind, NavigationLayout,
+        NavigationLocation, NavigationUpdate, NavigationValueDomain, PrevBufferInfo,
     };
-    use crate::execution::matching::row_loop::types::{
-        NavigationDatum, NavigationLookup,
-    };
+    use crate::execution::matching::row_loop::types::NavigationDatum;
     use crate::execution::matching::state_set::overflow_keys;
     use datafusion::common::DataFusionError;
     use datafusion::execution::memory_pool::{
@@ -515,14 +513,11 @@ mod tests {
         update(&layout, &memory, &mut fork, NavigationKind::Last, 7, false).unwrap();
         assert_ne!(fork.navigation_words().as_ptr(), original_ptr);
         assert_eq!(
-            original
-                .nav(&layout)
-                .primitive(NavigationLookup::Last { nav_slot: 0 }),
+            original.nav(&layout).primitive(NavigationLocation::Last(0)),
             NavigationDatum::Missing
         );
         assert_eq!(
-            fork.nav(&layout)
-                .primitive(NavigationLookup::Last { nav_slot: 0 }),
+            fork.nav(&layout).primitive(NavigationLocation::Last(0)),
             NavigationDatum::Value(7)
         );
         assert_eq!(pool.reserved(), 2 * bytes);
@@ -597,9 +592,9 @@ mod tests {
         }
         assert!(equivalent(&left, &right));
         assert_eq!(
-            left.nav(&layout).primitive(NavigationLookup::PrevBuffer {
-                buffer_idx: 0,
-                offset: MAX_PREV_DEPTH + 1
+            left.nav(&layout).primitive(NavigationLocation::PrevBuffer {
+                index: 0,
+                depth: MAX_PREV_DEPTH
             }),
             NavigationDatum::Value(1)
         );
@@ -654,10 +649,7 @@ mod tests {
                     .unwrap();
                 }
             }
-            let newest = NavigationLookup::PrevBuffer {
-                buffer_idx: 0,
-                offset: 1,
-            };
+            let newest = NavigationLocation::PrevBuffer { index: 0, depth: 0 };
             assert_eq!(
                 lhs.nav(&layout).primitive(newest),
                 NavigationDatum::Value(MAX_PREV_DEPTH as u64)
@@ -666,9 +658,9 @@ mod tests {
                 lhs.nav(&layout).primitive(newest),
                 rhs.nav(&layout).primitive(newest)
             );
-            let older = NavigationLookup::PrevBuffer {
-                buffer_idx: 0,
-                offset: MAX_PREV_DEPTH,
+            let older = NavigationLocation::PrevBuffer {
+                index: 0,
+                depth: MAX_PREV_DEPTH - 1,
             };
             assert_eq!(
                 lhs.nav(&layout).primitive(older),

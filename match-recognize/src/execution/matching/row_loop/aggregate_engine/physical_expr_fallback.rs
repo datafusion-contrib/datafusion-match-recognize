@@ -392,7 +392,7 @@ mod fallback_tests {
 
     #[test]
     fn hybrid_guard_prepares_one_batch_for_visited_leaves() {
-        use PhysicalHybridGuardExpr::{And, Local, Unknown};
+        use PhysicalHybridGuardExpr as Guard;
 
         let (matcher, collection) =
             fallback_case_with_extra_columns(COARSE_WORK_BATCH_SIZE, vec![1]);
@@ -402,20 +402,20 @@ mod fallback_tests {
         let base_columns = collection.batch(0).num_columns();
         let calls = Arc::new(AtomicUsize::new(0));
         let skipped_calls = Arc::new(AtomicUsize::new(0));
-        let first = Local(Arc::new(CountingBoolExpr::returning(
+        let first = Guard::Local(Arc::new(CountingBoolExpr::returning(
             Arc::clone(&calls),
             true,
         )));
-        let second = Local(Arc::new(CountingBoolExpr::returning(
+        let second = Guard::Local(Arc::new(CountingBoolExpr::returning(
             Arc::clone(&calls),
             false,
         )));
-        let skipped = Local(Arc::new(CountingBoolExpr::failing(Arc::clone(
+        let skipped = Guard::Local(Arc::new(CountingBoolExpr::failing(Arc::clone(
             &skipped_calls,
         ))));
-        let guard = And(
-            Box::new(And(Box::new(Unknown), Box::new(first))),
-            Box::new(And(Box::new(second), Box::new(skipped))),
+        let guard = Guard::And(
+            Box::new(Guard::And(Box::new(Guard::Unknown), Box::new(first))),
+            Box::new(Guard::And(Box::new(second), Box::new(skipped))),
         );
         let mut reports = Vec::new();
         let mut report = |units| {
@@ -424,7 +424,7 @@ mod fallback_tests {
         };
         assert_eq!(
             engine
-                .evaluate_physical_guard(&Unknown, 1, &mut report)
+                .evaluate_physical_guard(&Guard::Unknown, 1, &mut report)
                 .unwrap(),
             None,
         );

@@ -22,9 +22,9 @@
 //! when the rewrite requires it.
 
 use crate::core::{MatchMetadataColumn, managed_aggregate_col_name};
+use crate::functions::navigation_common::NavigationKind;
 use crate::planning::define::StaticAnalysis;
 use crate::planning::logical::valid_match_row_expr;
-use crate::planning::navigation_names::NavigationFunctionFamily;
 use crate::planning::semantic_metadata::{
     is_managed_classifier_navigation_window, is_sole_internal_sequence_ordering,
     is_structural_match_partition_column, window_references_semantic_metadata,
@@ -79,7 +79,7 @@ fn managed_window_target(
             if udf.as_ref() == udwf::mr_first_udwf().as_ref()
                 || udf.as_ref() == udwf::mr_last_udwf().as_ref() =>
         {
-            let family = NavigationFunctionFamily::from_window_udf(udf.as_ref())?;
+            let family = NavigationKind::from_window_udf(udf.as_ref())?;
             match args {
                 [value] => Some((family.internal_udaf(), vec![value.clone()])),
                 [value, mask] if mask == &expected_mask() => {
@@ -93,7 +93,7 @@ fn managed_window_target(
                     if offset == 0 {
                         Some((family.internal_udaf(), vec![value.clone()]))
                     } else {
-                        Some((family.offset_udaf(), vec![value.clone(), lit(offset)]))
+                        Some((family.matcher_udaf(), vec![value.clone(), lit(offset)]))
                     }
                 }
                 _ => None,
@@ -104,7 +104,7 @@ fn managed_window_target(
             if udf.as_ref() == udaf::mr_first_offset_udaf().as_ref()
                 || udf.as_ref() == udaf::mr_last_offset_udaf().as_ref() =>
         {
-            let family = NavigationFunctionFamily::from_aggregate_udf(udf.as_ref())?;
+            let family = NavigationKind::from_aggregate_udf(udf.as_ref())?;
             let [value, Expr::Literal(offset, _)] = args else {
                 return None;
             };
@@ -234,14 +234,7 @@ pub(super) fn extract_managed_aggregates(
             let func_name = wf.fun.name();
 
             let supported_name = is_ordinary_aggregate_name(func_name)
-                || match &wf.fun {
-                    WindowFunctionDefinition::AggregateUDF(udaf) => {
-                        NavigationFunctionFamily::from_aggregate_udf(udaf).is_some()
-                    }
-                    WindowFunctionDefinition::WindowUDF(udwf) => {
-                        NavigationFunctionFamily::from_window_udf(udwf).is_some()
-                    }
-                };
+                || NavigationKind::from_window_definition(&wf.fun).is_some();
             let scalar_inputs = wf
                 .params
                 .args

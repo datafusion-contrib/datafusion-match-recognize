@@ -19,6 +19,16 @@ use datafusion::arrow::buffer::{NullBuffer, OffsetBuffer};
 use datafusion::arrow::datatypes::Field;
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
+fn nav_measure(op: Operation, output: DataType) -> Measure {
+    Measure {
+        op,
+        value: Arc::new(Column::new("value", 0)),
+        mask: None,
+        output,
+        default_value: None,
+    }
+}
+
 #[test]
 fn boundaries_and_navigation_survive_every_batch_split() -> Result<()> {
     let schema = Arc::new(Schema::new(vec![
@@ -65,8 +75,8 @@ fn boundaries_and_navigation_survive_every_batch_split() -> Result<()> {
     let operations = [
         Operation::Count,
         Operation::Sum,
-        Operation::First(1),
-        Operation::Last(1),
+        Operation::first(1),
+        Operation::last(1),
     ];
     let expected = [
         vec![
@@ -318,12 +328,13 @@ fn navigation_carries_nested_values_and_repeats_payload() -> Result<()> {
         Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some(
             vec![Some(1), None],
         )]));
-    navigation(
-        Operation::First(0),
-        0,
+    let list_measure = nav_measure(Operation::first(0), first.data_type().clone());
+    shift(
+        &list_measure,
         &mut state,
         &first,
         &[true],
+        &[],
         |_| true,
         &reservation,
     )?;
@@ -331,24 +342,24 @@ fn navigation_carries_nested_values_and_repeats_payload() -> Result<()> {
         Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([Some(
             vec![Some(3)],
         )]));
-    let result = navigation(
-        Operation::First(0),
-        0,
+    let result = shift(
+        &list_measure,
         &mut state,
         &second,
         &[false],
+        &[],
         |_| true,
         &reservation,
     )?;
     assert_eq!(result.as_ref(), first.as_ref());
     let value = "x".repeat(200);
     let values: ArrayRef = Arc::new(StringArray::from(vec![value.as_str(); 20]));
-    let result = navigation(
-        Operation::First(0),
-        0,
+    let result = shift(
+        &nav_measure(Operation::first(0), DataType::Utf8),
         &mut Carry::default(),
         &values,
         &[false; 20],
+        &[],
         |_| true,
         &reservation,
     )?;
@@ -419,55 +430,13 @@ fn shift_prev_and_next_survive_every_batch_split_and_preserve_sql_nulls() -> Res
     let default_val = ScalarValue::Int64(Some(-99));
     let specs: Vec<(Operation, bool)> = vec![
         // (op, has_mask)
-        (
-            Operation::ShiftPrev {
-                anchor: Some(LogicalAnchor::First(1)),
-                offset: 1,
-            },
-            true,
-        ),
-        (
-            Operation::ShiftPrev {
-                anchor: Some(LogicalAnchor::Last(1)),
-                offset: 2,
-            },
-            true,
-        ),
-        (
-            Operation::ShiftNext {
-                anchor: Some(LogicalAnchor::First(1)),
-                offset: 1,
-            },
-            true,
-        ),
-        (
-            Operation::ShiftNext {
-                anchor: Some(LogicalAnchor::Last(1)),
-                offset: 2,
-            },
-            true,
-        ),
-        (
-            Operation::ShiftPrev {
-                anchor: None,
-                offset: 1,
-            },
-            false,
-        ),
-        (
-            Operation::ShiftNext {
-                anchor: None,
-                offset: 2,
-            },
-            false,
-        ),
-        (
-            Operation::ShiftNext {
-                anchor: Some(LogicalAnchor::Last(0)),
-                offset: 0,
-            },
-            true,
-        ),
+        (Operation::prev(Some(LogicalAnchor::First(1)), 1), true),
+        (Operation::prev(Some(LogicalAnchor::Last(1)), 2), true),
+        (Operation::next(Some(LogicalAnchor::First(1)), 1), true),
+        (Operation::next(Some(LogicalAnchor::Last(1)), 2), true),
+        (Operation::prev(None, 1), false),
+        (Operation::next(None, 2), false),
+        (Operation::next(Some(LogicalAnchor::Last(0)), 0), true),
     ];
 
     let mut fields = schema.fields().to_vec();
@@ -488,14 +457,7 @@ fn shift_prev_and_next_survive_every_batch_split_and_preserve_sql_nulls() -> Res
                 default_value: Some(default_val.clone()),
             })
             .collect();
-        let max_lookahead = measures
-            .iter()
-            .map(|m| match m.op {
-                Operation::ShiftNext { offset, .. } => offset,
-                _ => 0,
-            })
-            .max()
-            .unwrap_or(0);
+        let max_lookahead = measures.iter().map(Measure::lookahead).max().unwrap_or(0);
         let mut state = RunningState {
             measures,
             states: specs.iter().map(|_| Carry::default()).collect(),
@@ -602,10 +564,7 @@ fn shift_handles_null_typed_input_and_repeated_string_defaults() -> Result<()> {
     let reservation =
         MemoryConsumer::new("shift-null").register(TaskContext::default().memory_pool());
     let measure = Measure {
-        op: Operation::ShiftPrev {
-            anchor: Some(LogicalAnchor::First(0)),
-            offset: 1,
-        },
+        op: Operation::prev(Some(LogicalAnchor::First(0)), 1),
         value: Arc::new(Column::new("n", 0)),
         mask: None,
         output: DataType::Int64,
@@ -613,13 +572,11 @@ fn shift_handles_null_typed_input_and_repeated_string_defaults() -> Result<()> {
     };
     let null_values: ArrayRef = Arc::new(NullArray::new(3));
     let out = shift(
-        ShiftDirection::Prev,
-        Some(LogicalAnchor::First(0)),
-        1,
         &measure,
         &mut Carry::default(),
         &null_values,
         &[true, false, false],
+        &[],
         |row| row == 1,
         &reservation,
     )?;
@@ -628,14 +585,16 @@ fn shift_handles_null_typed_input_and_repeated_string_defaults() -> Result<()> {
     // row 2: retains SQL NULL from row 0.
     assert_eq!(out, &Int64Array::from(vec![Some(42), None, None]));
 
+    let next_measure = Measure {
+        op: Operation::next(Some(LogicalAnchor::First(0)), 1),
+        ..measure
+    };
     let next = shift(
-        ShiftDirection::Next(&[3; 3]),
-        Some(LogicalAnchor::First(0)),
-        1,
-        &measure,
+        &next_measure,
         &mut Carry::default(),
         &null_values,
         &[true, false, false],
+        &[3; 3],
         |row| row == 1,
         &reservation,
     )?;
@@ -647,10 +606,7 @@ fn shift_handles_null_typed_input_and_repeated_string_defaults() -> Result<()> {
     // A missing anchor repeats the resolved string default.
     let big_default = "d".repeat(200);
     let str_measure = Measure {
-        op: Operation::ShiftNext {
-            anchor: Some(LogicalAnchor::Last(0)),
-            offset: 1,
-        },
+        op: Operation::next(Some(LogicalAnchor::Last(0)), 1),
         value: Arc::new(Column::new("s", 0)),
         mask: None,
         output: DataType::Utf8View,
@@ -659,13 +615,11 @@ fn shift_handles_null_typed_input_and_repeated_string_defaults() -> Result<()> {
     let str_values: ArrayRef = Arc::new(StringViewArray::from(vec!["a"; 20]));
     let match_end = vec![20usize; 20];
     let result = shift(
-        ShiftDirection::Next(&match_end),
-        Some(LogicalAnchor::Last(0)),
-        1,
         &str_measure,
         &mut Carry::default(),
         &str_values,
         &[false; 20],
+        &match_end,
         |_| false,
         &reservation,
     )?;
@@ -700,10 +654,7 @@ fn lookahead_state(
     (
         RunningState {
             measures: vec![Measure {
-                op: Operation::ShiftNext {
-                    anchor: None,
-                    offset,
-                },
+                op: Operation::next(None, offset),
                 value: Arc::new(Column::new("seq", 1)),
                 mask: None,
                 output: DataType::Int64,
@@ -782,15 +733,9 @@ fn unused_shift_default_is_neither_materialized_nor_retained() -> Result<()> {
         );
         let measure = Measure {
             op: if next {
-                Operation::ShiftNext {
-                    anchor: None,
-                    offset: 0,
-                }
+                Operation::next(None, 0)
             } else {
-                Operation::ShiftPrev {
-                    anchor: None,
-                    offset: 0,
-                }
+                Operation::prev(None, 0)
             },
             value: Arc::new(Column::new("value", 0)),
             mask: None,
@@ -799,17 +744,11 @@ fn unused_shift_default_is_neither_materialized_nor_retained() -> Result<()> {
         };
         let mut carry = Carry::default();
         let out = shift(
-            if next {
-                ShiftDirection::Next(&[2, 2])
-            } else {
-                ShiftDirection::Prev
-            },
-            None,
-            0,
             &measure,
             &mut carry,
             &values,
             &[true, false],
+            &[2, 2],
             |_| true,
             &reservation,
         )?;
@@ -994,15 +933,9 @@ fn shift_exec(batches: Vec<RecordBatch>, next: bool) -> Result<StreamingMatchWin
         vec![expr],
         vec![Measure {
             op: if next {
-                Operation::ShiftNext {
-                    anchor: None,
-                    offset: 1,
-                }
+                Operation::next(None, 1)
             } else {
-                Operation::ShiftPrev {
-                    anchor: None,
-                    offset: 1,
-                }
+                Operation::prev(None, 1)
             },
             value,
             mask: None,
@@ -1138,10 +1071,7 @@ async fn errors_release_reservations_while_the_stream_is_still_alive() -> Result
         assert!(pool.reserved() > 0);
         let err = stream.next().await.unwrap().unwrap_err();
         assert!(
-            matches!(
-                err,
-                datafusion::common::DataFusionError::ResourcesExhausted(_)
-            ),
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
             "{err}"
         );
         assert_eq!(pool.reserved(), 0, "next={next}");
@@ -1417,11 +1347,14 @@ async fn oversized_logical_last_offsets_use_general_windows() -> Result<()> {
 fn navigation_reset_discards_dead_view_carry() -> Result<()> {
     let reservation = MemoryConsumer::new("reset navigation")
         .register(TaskContext::default().memory_pool());
-    for op in [Operation::First(0), Operation::Last(0)] {
+    for (op, expected) in [
+        (Operation::first(0), "first value in new match"),
+        (Operation::last(0), "second value in new match"),
+    ] {
         let old = ScalarValue::Utf8View(Some("x".repeat(1024 * 1024)));
         let mut state = Carry {
             value: Some(old.clone()),
-            history: VecDeque::from([old]),
+            history: VecDeque::from([Some(old)]),
             count: 1,
             ..Default::default()
         };
@@ -1432,25 +1365,18 @@ fn navigation_reset_discards_dead_view_carry() -> Result<()> {
             ])
             .gc(),
         );
-        let result = navigation(
-            op,
-            0,
+        let result = shift(
+            &nav_measure(op, DataType::Utf8View),
             &mut state,
             &values,
             &[true, false],
+            &[],
             |_| true,
             &reservation,
         )?;
         assert!(result.get_array_memory_size() < 4096);
         assert_eq!(result.as_string_view().value(0), "first value in new match");
-        assert_eq!(
-            result.as_string_view().value(1),
-            if matches!(op, Operation::First(_)) {
-                "first value in new match"
-            } else {
-                "second value in new match"
-            }
-        );
+        assert_eq!(result.as_string_view().value(1), expected);
     }
     Ok(())
 }
@@ -1493,16 +1419,15 @@ fn shift_reset_discards_dead_view_carry() -> Result<()> {
                 let reservation = MemoryConsumer::new("reset shift").register(&pool);
                 let mut state = Carry {
                     value: Some(old.clone()),
-                    shift_history: VecDeque::from([Some(old.clone())]),
+                    history: VecDeque::from([Some(old.clone())]),
                     prev_window: VecDeque::from([old.clone()]),
                     count: 1,
-                    ..Default::default()
                 };
                 let measure = Measure {
                     op: if next {
-                        Operation::ShiftNext { anchor, offset: 1 }
+                        Operation::next(anchor, 1)
                     } else {
-                        Operation::ShiftPrev { anchor, offset: 1 }
+                        Operation::prev(anchor, 1)
                     },
                     value: Arc::new(Column::new("value", 0)),
                     mask: None,
@@ -1510,17 +1435,11 @@ fn shift_reset_discards_dead_view_carry() -> Result<()> {
                     default_value: Some(default.clone()),
                 };
                 let result = shift(
-                    if next {
-                        ShiftDirection::Next(&[2, 2])
-                    } else {
-                        ShiftDirection::Prev
-                    },
-                    anchor,
-                    1,
                     &measure,
                     &mut state,
                     &values,
                     &[true, false],
+                    &[2, 2],
                     |_| true,
                     &reservation,
                 )?;
@@ -1642,30 +1561,31 @@ fn navigation_reuses_compact_nested_carry_prefix() -> Result<()> {
         Some(vec![Some(10)]),
         Some(vec![Some(20)]),
     ]));
-    for (op, offset) in [(Operation::First(0), 0), (Operation::Last(1), 1)] {
+    for op in [Operation::first(0), Operation::last(1)] {
         let mut state = Carry::default();
-        navigation(
-            op,
-            offset,
+        let measure = nav_measure(op, values.data_type().clone());
+        shift(
+            &measure,
             &mut state,
             &values,
             &[true, false],
+            &[],
             |_| true,
             &reservation,
         )?;
         let before: Vec<_> = state
             .value
             .iter()
-            .chain(state.history.iter())
+            .chain(state.history.iter().flatten())
             .cloned()
             .collect();
         // Neither row selects a new anchor; both outputs come from carry.
-        let result = navigation(
-            op,
-            offset,
+        let result = shift(
+            &measure,
             &mut state,
             &values,
             &[false, false],
+            &[],
             |_| false,
             &reservation,
         )?;
@@ -1673,7 +1593,11 @@ fn navigation_reuses_compact_nested_carry_prefix() -> Result<()> {
             result.as_ref(),
             concat(&[values.slice(0, 1).as_ref(), values.slice(0, 1).as_ref()])?.as_ref()
         );
-        let after: Vec<_> = state.value.iter().chain(state.history.iter()).collect();
+        let after: Vec<_> = state
+            .value
+            .iter()
+            .chain(state.history.iter().flatten())
+            .collect();
         assert_eq!(before.len(), after.len());
         for (before, after) in before.iter().zip(after) {
             let (ScalarValue::List(before), ScalarValue::List(after)) = (before, after)
@@ -1760,10 +1684,7 @@ fn single_measure_state(
     let mut fields = schema.fields().to_vec();
     fields.push(Arc::new(Field::new("result", measure.output.clone(), true)));
     let output = Arc::new(Schema::new(fields));
-    let max_lookahead = match measure.op {
-        Operation::ShiftNext { offset, .. } => offset,
-        _ => 0,
-    };
+    let max_lookahead = measure.lookahead();
     (
         RunningState {
             measures: vec![measure],
@@ -1814,7 +1735,7 @@ fn first_repeated_views_share_payload() -> Result<()> {
             let (mut state, output) = single_measure_state(
                 batch.schema(),
                 Measure {
-                    op: Operation::First(0),
+                    op: Operation::first(0),
                     value: Arc::new(Column::new("value", 2)),
                     mask: None,
                     output: values.data_type().clone(),
@@ -1878,24 +1799,19 @@ fn literal_navigation_broadcasts_one_row_across_batches() -> Result<()> {
     let literal = ScalarValue::Utf8(Some("x".repeat(64 * 1024)));
     let batch = lookahead_batch(Arc::new(Int64Array::from(vec![0; ROWS])), 0)?
         .project(&[0, 1])?;
-    for op in [
-        Operation::First(0),
-        Operation::Last(1),
-        Operation::ShiftPrev {
-            anchor: None,
-            offset: 2,
-        },
-        Operation::ShiftNext {
-            anchor: None,
-            offset: 2,
-        },
+    for (op, valid_rows) in [
+        (Operation::first(0), 0..8),
+        (Operation::last(1), 1..8),
+        (Operation::prev(None, 2), 2..8),
+        (Operation::next(None, 2), 0..6),
     ] {
         let measure = Measure {
             op,
             value: Arc::new(Literal::new(literal.clone())),
             mask: None,
             output: DataType::Utf8,
-            default_value: Some(ScalarValue::Utf8(None)),
+            default_value: matches!(op, Operation::Shift { anchor: None, .. })
+                .then_some(ScalarValue::Utf8(None)),
         };
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
         // The admitted input is only one physical row, regardless of match size.
@@ -1932,13 +1848,7 @@ fn literal_navigation_broadcasts_one_row_across_batches() -> Result<()> {
         )?;
         assert_eq!(actual.len(), 8);
         for row in 0..8 {
-            let is_null = match op {
-                Operation::First(_) => false,
-                Operation::Last(_) => row == 0,
-                Operation::ShiftPrev { .. } => row < 2,
-                Operation::ShiftNext { .. } => row >= 6,
-                _ => unreachable!(),
-            };
+            let is_null = !valid_rows.contains(&row);
             assert_eq!(
                 ScalarValue::try_from_array(&actual, row)?,
                 if is_null {
@@ -2149,12 +2059,13 @@ fn last_continuation_discards_superseded_view_carry_and_keeps_needed_carry() -> 
     let prev_payload = "x".repeat(1024 * 1024);
     let prev_values: ArrayRef =
         Arc::new(StringViewArray::from(vec![prev_payload.as_str()]).gc());
+    let last_measure = nav_measure(Operation::last(0), DataType::Utf8View);
     let run_last = |state: &mut Carry,
                     vals: &ArrayRef,
                     reset: &[bool],
                     sel: fn(usize) -> bool,
                     res: &MemoryReservation| {
-        navigation(Operation::Last(0), 0, state, vals, reset, sel, res)
+        shift(&last_measure, state, vals, reset, &[], sel, res)
     };
 
     // Row 0 replaces LAST(0)'s carry: the 1 MiB carry must neither materialize
@@ -2186,7 +2097,7 @@ fn last_continuation_discards_superseded_view_carry_and_keeps_needed_carry() -> 
     let reservation = MemoryConsumer::new("last-used-carry").register(&pool);
     let kept_carry = "carried value from previous batch";
     let mut state = Carry {
-        history: VecDeque::from([ScalarValue::Utf8View(Some(kept_carry.into()))]),
+        history: VecDeque::from([Some(ScalarValue::Utf8View(Some(kept_carry.into())))]),
         ..Default::default()
     };
     let out = run_last(
@@ -2276,7 +2187,7 @@ fn admission_rejects_non_integer_offsets_and_uncompactable_shift_output() -> Res
 fn streaming_min_max_supports_temporal_string_float32_and_boolean_across_batches()
 -> Result<()> {
     use datafusion::arrow::array::{
-        Date32Array, Float32Array, StringArray, StringViewArray,
+        Date32Array, DurationSecondArray, Float32Array, StringArray, StringViewArray,
         TimestampMicrosecondArray,
     };
 
@@ -2411,6 +2322,48 @@ fn streaming_min_max_supports_temporal_string_float32_and_boolean_across_batches
                 Some(true),
                 None,
                 Some(false),
+            ])),
+        ),
+        (
+            "decimal128_max",
+            Operation::Max,
+            Arc::new(
+                Decimal128Array::from(vec![
+                    Some(100),
+                    None,
+                    Some(250),
+                    Some(50),
+                    Some(20),
+                ])
+                .with_precision_and_scale(10, 2)?,
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![
+                    Some(100),
+                    Some(100),
+                    Some(250),
+                    Some(50),
+                    Some(50),
+                ])
+                .with_precision_and_scale(10, 2)?,
+            ),
+        ),
+        (
+            "duration_s_min",
+            Operation::Min,
+            Arc::new(DurationSecondArray::from(vec![
+                Some(30),
+                Some(10),
+                Some(20),
+                None,
+                Some(5),
+            ])),
+            Arc::new(DurationSecondArray::from(vec![
+                Some(30),
+                Some(10),
+                Some(10),
+                None,
+                Some(5),
             ])),
         ),
     ];

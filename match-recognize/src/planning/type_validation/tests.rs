@@ -16,8 +16,7 @@
 use super::*;
 use crate::core::{
     AfterMatchSkip, EmptyMatchesMode, MatchRecognizeDefinition, MatchRecognizeMeasure,
-    MatchRecognizeNamedExpression, MatchRecognizeNullOrdering,
-    MatchRecognizeOutputContract, MatchRecognizeOutputSpec, MatchRecognizeSortDirection,
+    MatchRecognizeNullOrdering, MatchRecognizeOutputSpec, MatchRecognizeSortDirection,
     MatchRecognizeSortExpr, Pattern, RowsPerMatch, Symbol, symbol_col_name,
 };
 use crate::planning::logical::{
@@ -71,7 +70,6 @@ fn source_spec() -> BoundMatchSpec {
         symbols: vec!["A".into()],
         definitions: vec![],
         measures: vec![],
-        output: MatchRecognizeOutputContract::Derived,
     }
 }
 
@@ -153,16 +151,9 @@ fn source_planning_rejects_computed_union_in_every_clause() {
     let mut measures = source_spec();
     measures.measures = vec![MatchRecognizeMeasure {
         name: Some("m".into()),
-        expression: expression.clone(),
+        expression,
     }];
-    let mut output = source_spec();
-    output.output = MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![
-        MatchRecognizeNamedExpression {
-            name: "m".into(),
-            expression,
-        },
-    ]);
-    for spec in [partition, order, define, measures, output] {
+    for spec in [partition, order, define, measures] {
         assert_union_error(plan_match_recognize_from_source(
             &mut DefaultMatchRecognizePlanningContext::new(),
             input(),

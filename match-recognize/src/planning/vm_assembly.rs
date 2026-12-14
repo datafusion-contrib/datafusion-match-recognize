@@ -26,7 +26,6 @@
 use crate::core::vm::NavigationSource;
 use std::collections::{BTreeMap, HashMap};
 
-use crate::planning::ManagedAggregateBackend;
 use crate::planning::logical::LogicalMatchProgram;
 use datafusion::common::DFSchema;
 // These types define the program layout consumed by the execution module.
@@ -90,11 +89,6 @@ pub(crate) enum VmAssemblyDowngrade {
         /// Deep-PREV buffers allocated before the rejected request.
         prev_buffers: usize,
     },
-    /// Assembly could not assign a runtime source for an aggregate result.
-    MissingAggregateValueSource {
-        /// Stable managed-aggregate index.
-        aggregate_id: usize,
-    },
     /// Cross-artifact validation rejected the assembled state-update program.
     InvalidArtifacts {
         /// Validation error suitable for diagnostics.
@@ -114,7 +108,7 @@ pub(crate) fn assemble_match_vm_state(
     debug_assert_eq!(program.managed_aggregates().len(), aggregates.len());
     if !aggregates
         .iter()
-        .any(|aggregate| aggregate.backend == ManagedAggregateBackend::Registers)
+        .any(|aggregate| aggregate.register.is_some())
     {
         return Ok(AssembledMatchVm::empty(
             program.symbols().len(),
@@ -142,14 +136,9 @@ pub(crate) fn assemble_match_vm_state(
     let mut navigation_requests = Vec::new();
 
     for (index, aggregate) in aggregates.iter().enumerate() {
-        if aggregate.backend != ManagedAggregateBackend::Registers {
+        let Some(recipe) = &aggregate.register else {
             continue;
-        }
-        let recipe = aggregate.register().ok_or(
-            VmAssemblyDowngrade::MissingAggregateValueSource {
-                aggregate_id: aggregate.logical.id().index(),
-            },
-        )?;
+        };
         match recipe {
             RegisterAggregateRecipe::LeadingFirst { column } => {
                 layouts[index].value_source = AggregateValueSource::CandidateStart {
@@ -597,11 +586,7 @@ mod decimal_scale_tests {
             &schema,
             MatchCompilerOptions::default(),
         );
-        assert!(
-            assemblies
-                .iter()
-                .all(|a| a.backend == ManagedAggregateBackend::Accumulator)
-        );
+        assert!(assemblies.iter().all(|a| a.register.is_none()));
         assert_eq!(
             assemble_match_vm_state(&program, &assemblies, &schema),
             Ok(AssembledMatchVm::empty(1, 2))

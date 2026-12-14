@@ -23,7 +23,9 @@ use crate::core::{
     MAX_VALID_MATCH_SEQUENCE_NUMBER, MIN_VALID_MATCH_SEQUENCE_NUMBER,
     MatchMetadataColumn, NavigationOffset, classifier_bits_col_name,
 };
-use crate::functions::navigation_common::nullable_navigation_data_type;
+use crate::functions::navigation_common::{
+    NavigationKind, nullable_navigation_data_type,
+};
 use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
 use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -45,7 +47,6 @@ use crate::planning::logical::utils::causal_window_frame;
 use crate::planning::logical::{
     LogicalMatchProgram, LogicalSymbolId, sequence_sort_expr, valid_match_row_expr,
 };
-use crate::planning::navigation_names::NavigationFunctionFamily;
 
 /// Semantic owner of one field in the logical Deferred history schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -293,8 +294,7 @@ fn is_next_operation(fun: &WindowFunctionDefinition) -> bool {
     match fun {
         AggregateUDF(udaf) => udaf.as_ref() == mr_next_udaf().as_ref(),
         WindowUDF(udwf) => {
-            NavigationFunctionFamily::from_window_udf(udwf)
-                == Some(NavigationFunctionFamily::Next)
+            NavigationKind::from_window_udf(udwf) == Some(NavigationKind::Next)
                 || udwf.as_ref() == lead_udwf().as_ref()
         }
     }
@@ -414,15 +414,14 @@ fn compile_operation(
         return plan_err!("MATCH_RECOGNIZE Deferred WindowUDF FILTER is unsupported");
     }
     if let WindowUDF(source) = &window.fun {
-        let Some(family) = NavigationFunctionFamily::from_window_udf(source) else {
+        let Some(family) = NavigationKind::from_window_udf(source) else {
             return plan_err!(
                 "MATCH_RECOGNIZE WindowUDF '{}' is unsupported",
                 source.name()
             );
         };
-        let package_edge = source.as_ref()
-            == crate::functions::udwf::mr_first_udwf().as_ref()
-            || source.as_ref() == crate::functions::udwf::mr_last_udwf().as_ref();
+        let package_edge =
+            family.is_edge() && source.as_ref() == family.matcher_udwf().as_ref();
         let mut target_udaf = family.internal_udaf();
         if package_edge {
             match window.params.args.len() {
@@ -430,7 +429,7 @@ fn compile_operation(
                 2 => window.params.filter = window.params.args.pop().map(Box::new),
                 3 => {
                     window.params.filter = window.params.args.pop().map(Box::new);
-                    target_udaf = family.offset_udaf();
+                    target_udaf = family.matcher_udaf();
                 }
                 _ => {
                     return plan_err!(
@@ -439,27 +438,19 @@ fn compile_operation(
                     );
                 }
             }
-        } else if matches!(
-            family,
-            NavigationFunctionFamily::First | NavigationFunctionFamily::Last
-        ) && window.params.args.len() != 1
-        {
+        } else if family.is_edge() && window.params.args.len() != 1 {
             return plan_err!(
                 "MATCH_RECOGNIZE Deferred {} expects one value",
                 source.name()
             );
         }
-        if matches!(
-            family,
-            NavigationFunctionFamily::First | NavigationFunctionFamily::Last
-        ) && window.params.args.len() == 1
-        {
+        if family.is_edge() && window.params.args.len() == 1 {
             // Native FIRST_VALUE/LAST_VALUE keep non-nullable REE value fields
             // and fail when 0 matched rows produce a NULL scalar.
             let arg_type = window.params.args[0].get_type(schema.as_ref())?;
             if nullable_navigation_data_type(&arg_type) != arg_type {
                 window.params.args.push(lit(0_u64));
-                target_udaf = family.offset_udaf();
+                target_udaf = family.matcher_udaf();
             }
         }
         window.fun = AggregateUDF(target_udaf);

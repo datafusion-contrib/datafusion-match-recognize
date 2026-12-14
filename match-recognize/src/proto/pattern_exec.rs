@@ -28,14 +28,14 @@ use datafusion_proto::protobuf::PhysicalPlanNode;
 use serde::{Deserialize, Serialize};
 
 use crate::config::MatchRecognizeConfig;
+use crate::core::Pattern;
 use crate::execution::physical::MatchRecognizePatternExec;
 use crate::execution::physical::exec::{
     BoundMatchPlan, MatchPlanDisplay, MatchPlanLayout, PlannedRuntimePolicy,
 };
 use crate::nfa::PatternCompileLimits;
 use crate::proto::program::{
-    WireExecutableMatchProgram, WirePattern, declared_symbols, decode_pattern,
-    decode_program, encode_pattern, encode_program,
+    WireExecutableMatchProgram, declared_symbols, decode_program, encode_program,
 };
 use crate::proto::{
     DecodeTables, EncodeTables, ExprRef, ProtoTableEnvelope, SortExprRef,
@@ -45,7 +45,7 @@ use crate::proto::{
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireMatchPlanDisplay {
-    pattern: WirePattern,
+    pattern: Pattern,
     symbol_execution_paths: Vec<String>,
 }
 
@@ -105,7 +105,7 @@ pub(crate) fn encode_pattern_exec(
         bypass_never_ordering: layout.bypass_never_ordering,
         program,
         display: WireMatchPlanDisplay {
-            pattern: encode_pattern(display.pattern()),
+            pattern: display.pattern().clone(),
             symbol_execution_paths: display.symbol_execution_paths().to_vec(),
         },
         pattern_compile_limits: policy.pattern_compile_limits(),
@@ -185,7 +185,7 @@ impl ExtensionPlanFromProto for MatchRecognizePatternExec {
 
         let symbols = declared_symbols(program.compiled_automaton())?;
         let display = MatchPlanDisplay::new(
-            decode_pattern(wire.display.pattern),
+            wire.display.pattern,
             symbols,
             wire.display.symbol_execution_paths,
             program.as_ref(),

@@ -24,10 +24,9 @@ use std::sync::Arc;
 
 use crate::core::MatchMetadataColumn;
 use crate::core::vm::{
-    AggregateKind, MAX_INLINE_REGISTERS, MAX_NAV_SLOTS, MAX_PREV_BUFFERS, MAX_REGISTERS,
-    MAX_VM_ROW_VALUES, NavigationLayout, NavigationUpdate, RegisterLayout,
-    RegisterWriter, SlotValueType, VmTier, is_retained_row_extrema_type,
-    is_temporal_word_type,
+    AggregateKind, MAX_INLINE_REGISTERS, MAX_REGISTERS, MAX_VM_ROW_VALUES,
+    NavigationUpdate, RegisterLayout, RegisterWriter, SlotValueType, VmTier,
+    is_retained_row_extrema_type, is_temporal_word_type,
 };
 use crate::planning::{ManagedAggregateBackend, ManagedAggregateBackendSet};
 use datafusion::arrow::datatypes::Schema;
@@ -81,9 +80,9 @@ pub(in crate::execution::matching) fn symbol_programs_reference_metadata_column(
 
 /// Compact index checked against both the logical table and its physical capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct VmIndex<const CAPACITY: usize>(u8);
+pub(crate) struct RegisterId(u8);
 
-impl<const CAPACITY: usize> VmIndex<CAPACITY> {
+impl RegisterId {
     #[inline(always)]
     pub(crate) const fn index(self) -> usize {
         self.0 as usize
@@ -91,7 +90,7 @@ impl<const CAPACITY: usize> VmIndex<CAPACITY> {
 
     /// Use only for an allocation already checked by `RegisterLayout::validate`.
     pub(in crate::execution::matching) fn from_validated(raw: usize) -> Self {
-        debug_assert!(raw < CAPACITY && u8::try_from(raw).is_ok());
+        debug_assert!(raw < MAX_REGISTERS && u8::try_from(raw).is_ok());
         Self(raw as u8)
     }
 
@@ -104,20 +103,16 @@ impl<const CAPACITY: usize> VmIndex<CAPACITY> {
         if width == 0
             || !raw
                 .checked_add(width)
-                .is_some_and(|end| end <= cardinality && end <= CAPACITY)
+                .is_some_and(|end| end <= cardinality && end <= MAX_REGISTERS)
             || u8::try_from(raw).is_err()
         {
             return Err(DataFusionError::Internal(format!(
-                "MATCH_RECOGNIZE executable {domain} binding is out of bounds: index={raw}, width={width}, cardinality={cardinality}, capacity={CAPACITY}"
+                "MATCH_RECOGNIZE executable {domain} binding is out of bounds: index={raw}, width={width}, cardinality={cardinality}, capacity={MAX_REGISTERS}"
             )));
         }
         Ok(Self(raw as u8))
     }
 }
-
-pub(crate) type RegisterId = VmIndex<MAX_REGISTERS>;
-pub(crate) type NavigationSlotId = VmIndex<MAX_NAV_SLOTS>;
-pub(crate) type PreviousBufferId = VmIndex<MAX_PREV_BUFFERS>;
 
 /// Scalar updates consume one packed input word. The planner promotes floating SUM
 /// and AVG inputs to the accumulator's Float64 representation before extraction.
@@ -571,7 +566,7 @@ pub(crate) fn bind_test_update_program(
     let packed = PackedNavigationLayout::try_new(
         layout
             .navigation_layout()
-            .unwrap_or(&NavigationLayout::default()),
+            .unwrap_or(&crate::core::vm::NavigationLayout::default()),
     )?;
     bind_update_program(layout, &packed, &bindings, &schema, &[], requests, 0)
 }
@@ -630,8 +625,8 @@ fn validate_extrema_output_type(
 ///
 /// Most raw column names and aggregate allocation metadata are construction
 /// inputs. The row loop retains these fixed-size facts after all operands, row
-/// bindings, and managed state sources have been bound; the separately owned
-/// navigation layout remains available for exact specialized-state compilation.
+/// bindings, and managed state sources have been bound. Lane and General share
+/// the packed navigation layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RuntimeVmLayout {
     initial_registers: [u64; MAX_REGISTERS],
@@ -687,7 +682,6 @@ impl RuntimeVmLayout {
 pub(crate) struct ValidatedVmProgram {
     pub(super) symbol_programs: Arc<[ExecutableSymbolProgram]>,
     pub(super) runtime_layout: RuntimeVmLayout,
-    pub(super) navigation_layout: Option<Arc<NavigationLayout>>,
     pub(super) packed_navigation_layout: Arc<PackedNavigationLayout>,
     pub(super) row_bindings: ResolvedRowBindings,
     pub(super) bound_state_cells: Arc<[BoundStateCell]>,
@@ -734,10 +728,6 @@ impl ValidatedVmProgram {
     #[inline]
     pub(crate) fn packed_navigation_layout(&self) -> &Arc<PackedNavigationLayout> {
         &self.packed_navigation_layout
-    }
-
-    pub(crate) fn navigation_layout(&self) -> Option<&NavigationLayout> {
-        self.navigation_layout.as_deref()
     }
 
     #[inline]
@@ -809,14 +799,13 @@ impl ValidatedVmProgram {
 #[cfg(test)]
 mod tests {
     use super::{
-        NavigationSlotId, PreviousBufferId, RegisterId, RegisterUpdate,
-        ValidatedVmProgram, WordUpdate, bind_test_update_program,
+        RegisterId, RegisterUpdate, ValidatedVmProgram, WordUpdate,
+        bind_test_update_program,
     };
     use crate::core::vm::{
-        AggregateKind, AggregateLayout, AggregateValueSource, MAX_NAV_SLOTS,
-        MAX_PREV_BUFFERS, MAX_REGISTERS, NavSlotInfo, NavigationLayout,
-        NavigationValueDomain, RegisterLayout, RegisterWriter, SlotInfo, SlotValueType,
-        StatisticalPopulation, VarianceProjection, VmTier,
+        AggregateKind, AggregateLayout, AggregateValueSource, MAX_REGISTERS, NavSlotInfo,
+        NavigationLayout, NavigationValueDomain, RegisterLayout, RegisterWriter,
+        SlotInfo, SlotValueType, StatisticalPopulation, VarianceProjection, VmTier,
     };
     use crate::core::{SymbolEvalMode, SymbolId};
     use crate::execution::matching::program::contracts::{
@@ -1029,25 +1018,16 @@ mod tests {
     }
 
     #[test]
-    fn typed_handles_respect_logical_width_and_physical_boundaries() {
-        macro_rules! capacity {
-            ($handle:ident, $limit:expr) => {{
-                let limit = $limit;
-                assert_eq!(
-                    $handle::try_bind(limit - 1, 1, limit, stringify!($handle))
-                        .unwrap()
-                        .index(),
-                    limit - 1
-                );
-                assert!(
-                    $handle::try_bind(limit, 1, limit + 1, stringify!($handle)).is_err()
-                );
-            }};
-        }
-        capacity!(RegisterId, MAX_REGISTERS);
-        capacity!(NavigationSlotId, MAX_NAV_SLOTS);
-        capacity!(PreviousBufferId, MAX_PREV_BUFFERS);
-        let error = NavigationSlotId::try_bind(1, 2, 2, "navigation slot").unwrap_err();
+    fn register_handles_respect_logical_width_and_physical_boundaries() {
+        let limit = MAX_REGISTERS;
+        assert_eq!(
+            RegisterId::try_bind(limit - 1, 1, limit, "register")
+                .unwrap()
+                .index(),
+            limit - 1
+        );
+        assert!(RegisterId::try_bind(limit, 1, limit + 1, "register").is_err());
+        let error = RegisterId::try_bind(1, 2, 2, "register").unwrap_err();
         assert!(error.to_string().contains("width=2"));
     }
 

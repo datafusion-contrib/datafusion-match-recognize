@@ -13,7 +13,7 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-use crate::core::{MatchRecognizeOutputContract, MatchRecognizeSpec};
+use crate::core::MatchRecognizeSpec;
 
 use super::BoundMatchExpr;
 
@@ -57,13 +57,6 @@ impl Drop for CanonicalBoundMatchSpec {
         }
         for measure in self.0.measures.drain(..) {
             measure.expression.drop_binary_tree();
-        }
-        if let MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) =
-            &mut self.0.output
-        {
-            for expr in expressions.drain(..) {
-                expr.expression.drop_binary_tree();
-            }
         }
     }
 }

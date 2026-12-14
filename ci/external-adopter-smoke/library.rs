@@ -30,9 +30,9 @@ mod tests {
     use datafusion_match_recognize::new_match_recognize_context;
     use datafusion_match_recognize::planning::{
         AfterMatchSkip, BoundMatchExpr, BoundMatchSpec,
-        DefaultMatchRecognizePlanningContext, EmptyMatchesMode,
-        MatchRecognizeDefinition, MatchRecognizeOutputContract, Pattern,
-        RepetitionQuantifier, RowsPerMatch, Symbol, plan_match_recognize_from_source,
+        DefaultMatchRecognizePlanningContext, EmptyMatchesMode, MatchRecognizeDefinition,
+        Pattern, RepetitionQuantifier, RowsPerMatch, Symbol,
+        plan_match_recognize_from_source,
     };
     use std::sync::Arc;
 
@@ -71,7 +71,6 @@ mod tests {
                 predicate,
             }],
             measures: vec![],
-            output: MatchRecognizeOutputContract::Derived,
         }
     }
 

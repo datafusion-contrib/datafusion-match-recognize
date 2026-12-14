@@ -56,8 +56,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::core::{
     AfterMatchSkip, EmptyMatchesMode, MatchRecognizeDefinition, MatchRecognizeMeasure,
-    MatchRecognizeNamedExpression, MatchRecognizeNullOrdering,
-    MatchRecognizeOutputContract, MatchRecognizeSortDirection, MatchRecognizeSortExpr,
+    MatchRecognizeNullOrdering, MatchRecognizeSortDirection, MatchRecognizeSortExpr,
     MatchRecognizeSpec, Pattern, RowsPerMatch, Symbol,
 };
 use crate::planning::logical::MatchRecognize;

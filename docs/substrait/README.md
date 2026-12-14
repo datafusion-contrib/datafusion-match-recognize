@@ -92,6 +92,10 @@ Import performs three main steps:
 3. Pass that bound source description to the planner, which does not depend on
    SQL parser types.
 
+V0 requires `output_contract.derived`. The importer rejects
+`output_contract.explicit` even when its expression list is empty. Use a
+standard projection above the extension to select or rename output fields.
+
 The importer does not accept parser nodes or the internal `__mr_*` columns
 created by later planning.
 

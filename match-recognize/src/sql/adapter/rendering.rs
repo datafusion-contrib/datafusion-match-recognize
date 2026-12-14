@@ -62,20 +62,5 @@ pub fn render_parsed_match_clause(spec: &ParsedMatchClause) -> String {
             ));
         }
     }
-    if let MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) =
-        &spec.output
-    {
-        out.push_str("OUTPUT\n");
-        if expressions.is_empty() {
-            out.push_str("  <empty>\n");
-        } else {
-            for expression in expressions {
-                out.push_str(&format!(
-                    "  {} := {}\n",
-                    expression.name, expression.expression
-                ));
-            }
-        }
-    }
     out.trim_end().to_string()
 }

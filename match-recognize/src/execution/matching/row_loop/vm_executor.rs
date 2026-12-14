@@ -134,8 +134,7 @@ mod tests {
     };
     use crate::execution::matching::row_loop::types::{
         AccountedCowSlice, ActiveNFAState, ActiveThread, NavigationDatum,
-        NavigationLookup, NavigationReadView, PackedNavigationLayout,
-        SharedRegisterFrame,
+        NavigationReadView, PackedNavigationLayout, SharedRegisterFrame,
     };
     use crate::execution::matching::static_test_support::CountingBoolExpr;
     use crate::execution::matching::symbol_columns::MultiBatchBoolColumns;
@@ -147,10 +146,7 @@ mod tests {
     };
     use crate::execution::storage::collection::BatchCollection;
     use crate::nfa::{AutomatonStateId, CompiledAutomaton};
-    use crate::planning::predicate::{
-        DirectPredicatePlan, VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
-        VmTriBool,
-    };
+    use crate::planning::predicate::{DirectPredicatePlan, VmScalarType, VmTriBool};
     use datafusion::arrow::array::{
         ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int64Array,
     };
@@ -491,7 +487,6 @@ mod tests {
         );
         let predicate_plan = BoundPredicate::bind_direct_predicate(
             &harness.schema,
-            &RegisterLayout::default(),
             &[],
             &ResolvedRowBindings::default(),
             &source_plan,
@@ -580,11 +575,7 @@ mod tests {
         let source_plan = predicate_test_helper::compile(
             col("decimal").gt(lit(ScalarValue::Decimal128(Some(0), 30, 2))),
             &[],
-            vec![VmPredicateInputColumn::new(
-                "decimal".into(),
-                Some(decimal_ty),
-                VmPredicateInputRole::RowValue,
-            )],
+            vec![("decimal", decimal_ty)],
         );
         let harness = build_a_harness(
             batch,
@@ -634,14 +625,14 @@ mod tests {
                 let stored = candidate.nav(&layout);
                 assert_eq!(
                     !matches!(
-                        stored.primitive(NavigationLookup::Last { nav_slot: 0 }),
+                        stored.primitive(NavigationLocation::Last(0)),
                         NavigationDatum::Value(_)
                     ),
                     float_words[row].is_none()
                 );
                 assert_eq!(
                     !matches!(
-                        stored.decimal128(NavigationLookup::Last { nav_slot: 2 }),
+                        stored.decimal128(NavigationLocation::Last(2)),
                         NavigationDatum::Value(_)
                     ),
                     decimal_values[row].is_none()
@@ -652,7 +643,7 @@ mod tests {
                 if let Some(value) = decimal_values[row] {
                     let words = (value as u64, (value >> 64) as u64);
                     assert_eq!(
-                        stored.decimal128(NavigationLookup::Last { nav_slot: 2 }),
+                        stored.decimal128(NavigationLocation::Last(2)),
                         NavigationDatum::Value(words)
                     );
                     assert_eq!(engine.input_decimal(3).unwrap(), words);
@@ -674,7 +665,7 @@ mod tests {
     }
 
     fn last_word(view: NavigationReadView<'_>, nav_slot: usize) -> u64 {
-        match view.primitive(NavigationLookup::Last { nav_slot }) {
+        match view.primitive(NavigationLocation::Last(nav_slot)) {
             NavigationDatum::Value(word) => word,
             _ => 0,
         }
@@ -1206,7 +1197,7 @@ mod tests {
             );
             let test_case = build_a_harness(
                 single_id_batch(values),
-                layout.clone(),
+                layout,
                 SymbolASpec {
                     pattern: Some(Pattern::Repetition(
                         Box::new(symbol_a()),
@@ -1260,7 +1251,6 @@ mod tests {
                 );
                 let probe = BoundPredicate::bind_direct_predicate(
                     &test_case.schema,
-                    &layout,
                     test_case.matcher.bound_state_cells(),
                     test_case.matcher.row_bindings(),
                     &source_plan,
@@ -1477,16 +1467,16 @@ mod tests {
 
         let stored = parent.nav(matcher.program.vm_program().packed_navigation_layout());
         assert_eq!(
-            stored.primitive(NavigationLookup::First { nav_slot: 0 }),
+            stored.primitive(NavigationLocation::First(0)),
             NavigationDatum::Value(10)
         );
         assert!(stored.is_first_set(1));
         assert_eq!(
-            stored.primitive(NavigationLookup::First { nav_slot: 1 }),
+            stored.primitive(NavigationLocation::First(1)),
             NavigationDatum::Null
         );
         assert_eq!(
-            stored.decimal128(NavigationLookup::First { nav_slot: 2 }),
+            stored.decimal128(NavigationLocation::First(2)),
             NavigationDatum::Value((100, 0))
         );
 

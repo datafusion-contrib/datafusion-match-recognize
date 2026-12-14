@@ -21,8 +21,8 @@ use crate::core::vm::NavigationSource;
 
 use crate::core::vm::{
     AggregateKind, AggregateLayout, AggregateValueSource, NavSlotInfo, NavigationLayout,
-    NavigationLocation, NavigationValueDomain, PrevBufferInfo, RegisterLayout, SlotInfo,
-    SlotValueType, StatisticalPopulation, VarianceProjection,
+    NavigationLocation, NavigationUpdate, NavigationValueDomain, PrevBufferInfo,
+    RegisterLayout, SlotInfo, SlotValueType, StatisticalPopulation, VarianceProjection,
 };
 use crate::execution::matching::row_loop::types::{
     NavigationReadView, PackedNavigationLayout,
@@ -44,8 +44,32 @@ fn bind_with_nonnull(
     let layout = binding_layout(&data_type, &source, nonnull_count_slot);
     bind_state_cells(&schema, &layout, &[data_type])
         .unwrap()
+        .0
         .pop()
         .unwrap()
+}
+
+// Read and write the very same frame layout, including the coupled LAST/PREV slot.
+pub(crate) fn bind_navigation(
+    data_type: DataType,
+    location: NavigationLocation,
+    domain: NavigationValueDomain,
+    default_value: Option<ScalarValue>,
+    nonnull_count_slot: Option<usize>,
+) -> Result<(BoundStateCell, PackedNavigationLayout, NavigationUpdate)> {
+    let source = AggregateValueSource::Navigation(NavigationSource {
+        location,
+        domain,
+        default_value,
+    });
+    let schema = Schema::new(vec![Field::new("value", data_type.clone(), true)]);
+    let layout = binding_layout(&data_type, &source, nonnull_count_slot);
+    let (mut cells, packed) = bind_state_cells(&schema, &layout, &[data_type])?;
+    Ok((
+        cells.pop().unwrap(),
+        packed,
+        layout.navigation_writers(0)[0],
+    ))
 }
 
 fn binding_layout(
@@ -255,7 +279,8 @@ fn temporal_register_and_navigation_readers_preserve_metadata_and_nulls() -> Res
         )
         .try_build()
         .unwrap();
-        let cells = bind_state_cells(&schema, &layout, std::slice::from_ref(&data_type))?;
+        let (cells, _) =
+            bind_state_cells(&schema, &layout, std::slice::from_ref(&data_type))?;
         assert_eq!(
             cells[0].read(&[raw, 0], NavigationReadView::Empty, &[])?,
             BoundStateRead::Scalar(null.clone())
@@ -273,66 +298,48 @@ fn temporal_register_and_navigation_readers_preserve_metadata_and_nulls() -> Res
             continue;
         }
 
-        let first = bind(
-            data_type.clone(),
-            AggregateValueSource::Navigation(NavigationSource {
-                location: NavigationLocation::First(0),
-                domain: NavigationValueDomain::Primitive,
-                default_value: None,
-            }),
-        );
-        let last = bind(
-            data_type.clone(),
-            AggregateValueSource::Navigation(NavigationSource {
-                location: NavigationLocation::Last(0),
-                domain: NavigationValueDomain::Primitive,
-                default_value: Some(value.clone()),
-            }),
-        );
-        let prev = bind(
-            data_type.clone(),
-            AggregateValueSource::Navigation(NavigationSource {
-                location: NavigationLocation::Prev(0),
-                domain: NavigationValueDomain::Primitive,
-                default_value: Some(value.clone()),
-            }),
-        );
-        let deep_prev = bind(
-            data_type.clone(),
-            AggregateValueSource::Navigation(NavigationSource {
-                location: NavigationLocation::PrevBuffer { index: 0, depth: 2 },
-                domain: NavigationValueDomain::Primitive,
-                default_value: Some(value.clone()),
-            }),
-        );
-        let registers = [0; 16];
-        assert_eq!(
-            first.read(&registers, NavigationReadView::Empty, &[])?,
-            BoundStateRead::Scalar(null.clone())
-        );
-        for cell in [&last, &prev, &deep_prev] {
+        for location in [
+            NavigationLocation::First(0),
+            NavigationLocation::Last(0),
+            NavigationLocation::Prev(0),
+            NavigationLocation::PrevBuffer { index: 0, depth: 2 },
+        ] {
+            let default =
+                (location != NavigationLocation::First(0)).then(|| value.clone());
+            let (cell, packed, writer) = bind_navigation(
+                data_type.clone(),
+                location,
+                NavigationValueDomain::Primitive,
+                default.clone(),
+                None,
+            )?;
             assert_eq!(
-                cell.read(&registers, NavigationReadView::Empty, &[])?,
-                BoundStateRead::Scalar(value.clone())
+                cell.read(&[], NavigationReadView::Empty, &[])?,
+                BoundStateRead::Scalar(default.unwrap_or_else(|| null.clone()))
             );
-        }
-        let mut navigation = TestNavigation::new(NavigationValueDomain::Primitive);
-        navigation.store_first(0, raw, false);
-        navigation.store_last(0, raw, false);
-        for cell in [&first, &last] {
-            assert_eq!(
-                cell.read(&registers, navigation.view(), &[])?,
-                BoundStateRead::Scalar(value.clone())
-            );
-        }
-        let mut null_navigation = TestNavigation::new(NavigationValueDomain::Primitive);
-        null_navigation.store_first(0, raw, true);
-        null_navigation.store_last(0, raw, true);
-        for cell in [&first, &last] {
-            assert_eq!(
-                cell.read(&registers, null_navigation.view(), &[])?,
-                BoundStateRead::Scalar(null.clone())
-            );
+            for is_null in [false, true] {
+                let mut words = vec![0; packed.frame_words()];
+                let mut frame = packed.view_mut(&mut words)?;
+                // Advance until the first row reaches this PREV depth.
+                let depth = match location {
+                    NavigationLocation::Prev(_) => 1,
+                    NavigationLocation::PrevBuffer { depth, .. } => depth,
+                    _ => 0,
+                };
+                frame.apply_update(writer, [raw, 0], is_null)?;
+                for _ in 0..depth {
+                    frame.apply_update(writer, [0; 2], !is_null)?;
+                }
+                assert_eq!(
+                    cell.read(&[], packed.view(&words)?, &[])?,
+                    BoundStateRead::Scalar(if is_null {
+                        null.clone()
+                    } else {
+                        value.clone()
+                    }),
+                    "{location:?}"
+                );
+            }
         }
     }
     Ok(())
@@ -436,35 +443,25 @@ fn nonnull_rule_returns_an_output_typed_null() -> Result<()> {
 #[test]
 fn navigation_readers_preserve_missing_null_values_and_bound_defaults() -> Result<()> {
     let registers = [0; 16];
-    let first = bind(
-        DataType::Int32,
-        AggregateValueSource::Navigation(NavigationSource {
-            location: NavigationLocation::First(0),
-            domain: NavigationValueDomain::Primitive,
-            default_value: None,
-        }),
-    );
-    let last = bind(
-        DataType::Int32,
-        AggregateValueSource::Navigation(NavigationSource {
-            location: NavigationLocation::Last(0),
-            domain: NavigationValueDomain::Primitive,
-            default_value: None,
-        }),
-    );
-    let mut navigation = TestNavigation::new(NavigationValueDomain::Primitive);
-    for (stage, expected) in [(0, None), (1, Some(11)), (2, None)] {
-        if expected.is_some() {
-            navigation.store_first(0, 11, false);
-            navigation.store_last(0, 11, false);
-        } else if stage == 2 {
-            navigation = TestNavigation::new(NavigationValueDomain::Primitive);
-            navigation.store_first(0, 11, true);
-            navigation.store_last(0, 11, true);
-        }
-        for cell in [&first, &last] {
+    for location in [NavigationLocation::First(0), NavigationLocation::Last(0)] {
+        let (cell, packed, writer) = bind_navigation(
+            DataType::Int32,
+            location,
+            NavigationValueDomain::Primitive,
+            None,
+            None,
+        )?;
+        for (is_null, expected) in
+            [(None, None), (Some(false), Some(11)), (Some(true), None)]
+        {
+            let mut words = vec![0; packed.frame_words()];
+            if let Some(is_null) = is_null {
+                packed
+                    .view_mut(&mut words)?
+                    .apply_update(writer, [11, 0], is_null)?;
+            }
             assert_eq!(
-                cell.read(&registers, navigation.view(), &[])?,
+                cell.read(&registers, packed.view(&words)?, &[])?,
                 BoundStateRead::Scalar(ScalarValue::Int32(expected))
             );
         }
@@ -569,17 +566,26 @@ fn managed_defaults_validate_source_encoding_before_target_typed_default() {
             _ => unreachable!("default validation uses PREV sources"),
         };
         let layout = binding_layout(&data_type, &layout_source, None);
-        let source_error =
-            BoundStateSource::try_bind(&source, &DataType::Float64, &schema, &layout, 0)
-                .unwrap_err()
-                .to_string();
+        let packed =
+            PackedNavigationLayout::try_new(layout.navigation_layout().unwrap()).unwrap();
+        let source_error = BoundStateSource::try_bind(
+            &source,
+            &DataType::Float64,
+            &schema,
+            &layout,
+            &packed,
+            0,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(
             source_error.contains("encoding") && !source_error.contains(fragment),
             "{source_error}"
         );
-        let error = BoundStateSource::try_bind(&source, &data_type, &schema, &layout, 0)
-            .unwrap_err()
-            .to_string();
+        let error =
+            BoundStateSource::try_bind(&source, &data_type, &schema, &layout, &packed, 0)
+                .unwrap_err()
+                .to_string();
         assert!(
             error.contains("VM scratch source binding failed for aggregate 0")
                 && error.contains(fragment),
@@ -790,47 +796,39 @@ fn statistical_register_reader_preserves_empty_singleton_and_sample_population_p
 
 #[test]
 fn offset_zero_prev_defaults_apply_only_to_missing_positions() -> Result<()> {
-    let registers = [0; 16];
-    let primitive = bind(
-        DataType::Int32,
-        AggregateValueSource::Navigation(NavigationSource {
-            location: NavigationLocation::Last(0),
-            domain: NavigationValueDomain::Primitive,
-            default_value: Some(ScalarValue::Int64(Some(7))),
-        }),
-    );
-    let decimal128 = bind(
-        DataType::Decimal128(10, 0),
-        AggregateValueSource::Navigation(NavigationSource {
-            location: NavigationLocation::Last(0),
-            domain: NavigationValueDomain::Decimal128,
-            default_value: Some(ScalarValue::Int64(Some(8))),
-        }),
-    );
-
-    assert_eq!(
-        primitive.read(&registers, NavigationReadView::Empty, &[])?,
-        BoundStateRead::Scalar(ScalarValue::Int32(Some(7)))
-    );
-    assert_eq!(
-        decimal128.read(&registers, NavigationReadView::Empty, &[])?,
-        BoundStateRead::Scalar(ScalarValue::Decimal128(Some(8), 10, 0))
-    );
-
-    let mut primitive_null = TestNavigation::new(NavigationValueDomain::Primitive);
-    primitive_null.store_last(0, 0, true);
-    assert_eq!(
-        primitive.read(&registers, primitive_null.view(), &[])?,
-        BoundStateRead::Scalar(ScalarValue::Int32(None))
-    );
-
-    let mut decimal128_null = TestNavigation::new(NavigationValueDomain::Decimal128);
-    decimal128_null.store_last_words(0, [0, 0], true);
-    assert_eq!(
-        decimal128.read(&registers, decimal128_null.view(), &[])?,
-        BoundStateRead::Scalar(ScalarValue::Decimal128(None, 10, 0))
-    );
-
+    for (domain, default, expected) in [
+        (
+            NavigationValueDomain::Primitive,
+            7,
+            ScalarValue::Int32(Some(7)),
+        ),
+        (
+            NavigationValueDomain::Decimal128,
+            8,
+            ScalarValue::Decimal128(Some(8), 10, 0),
+        ),
+    ] {
+        let dt = expected.data_type();
+        let (cell, packed, writer) = bind_navigation(
+            dt.clone(),
+            NavigationLocation::Last(0),
+            domain,
+            Some(ScalarValue::Int64(Some(default))),
+            None,
+        )?;
+        assert_eq!(
+            cell.read(&[], NavigationReadView::Empty, &[])?,
+            BoundStateRead::Scalar(expected)
+        );
+        let mut words = vec![0; packed.frame_words()];
+        packed
+            .view_mut(&mut words)?
+            .apply_update(writer, [0; 2], true)?;
+        assert_eq!(
+            cell.read(&[], packed.view(&words)?, &[])?,
+            BoundStateRead::Scalar(ScalarValue::try_from(&dt)?)
+        );
+    }
     Ok(())
 }
 
@@ -887,7 +885,7 @@ fn classifier_navigation_readers_decode_symbol_names_and_defaults() -> Result<()
     )
     .try_build()
     .unwrap();
-    let cells =
+    let (cells, packed) =
         bind_state_cells(&Schema::empty(), &layout, &[DataType::Utf8, DataType::Utf8])?;
     assert_eq!(
         cells[0].read(&registers, NavigationReadView::Empty, &symbol_names)?,
@@ -898,109 +896,23 @@ fn classifier_navigation_readers_decode_symbol_names_and_defaults() -> Result<()
         BoundStateRead::Scalar(ScalarValue::Utf8(Some("NONE".to_string())))
     );
 
-    let mut nav = TestNavigation::new(NavigationValueDomain::Classifier);
-    nav.store_first(0, 1, false);
-    nav.update_prev_last(1, 1, false);
-    nav.update_prev_last(1, 2, false);
+    let mut words = vec![0; packed.frame_words()];
+    for id in [1, 2] {
+        for writer in layout.navigation_writers(0) {
+            packed
+                .view_mut(&mut words)?
+                .apply_update(writer, [id, 0], false)?;
+        }
+    }
     assert_eq!(
-        cells[0].read(&registers, nav.view(), &symbol_names)?,
+        cells[0].read(&registers, packed.view(&words)?, &symbol_names)?,
         BoundStateRead::Scalar(ScalarValue::Utf8(Some("URGENT".to_string())))
     );
     assert_eq!(
-        cells[1].read(&registers, nav.view(), &symbol_names)?,
+        cells[1].read(&registers, packed.view(&words)?, &symbol_names)?,
         BoundStateRead::Scalar(ScalarValue::Utf8(Some("URGENT".to_string())))
     );
     Ok(())
-}
-
-/// Packed test frames keep reader tests independent of General's frame ownership.
-struct TestNavigation {
-    layout: PackedNavigationLayout,
-    words: Vec<u64>,
-    domain: NavigationValueDomain,
-}
-
-impl TestNavigation {
-    fn new(domain: NavigationValueDomain) -> Self {
-        let slot = |nav_slot| NavSlotInfo {
-            symbol_idx: None,
-            nav_slot,
-            value_idx: 0,
-            domain,
-        };
-        let slots = if domain == NavigationValueDomain::Decimal128 {
-            vec![slot(0)]
-        } else {
-            vec![slot(0), slot(1)]
-        };
-        let layout = PackedNavigationLayout::try_new(&NavigationLayout {
-            num_nav_slots: 2,
-            first_slots: slots.clone(),
-            last_slots: slots.clone(),
-            prev_slots: slots,
-            ..Default::default()
-        })
-        .unwrap();
-        let words = vec![0; layout.frame_words()];
-        Self {
-            layout,
-            words,
-            domain,
-        }
-    }
-    fn view(&self) -> NavigationReadView<'_> {
-        self.layout.view(&self.words).unwrap()
-    }
-    fn store(
-        &mut self,
-        slot: usize,
-        kind: crate::core::vm::NavigationKind,
-        words: [u64; 2],
-        null: bool,
-    ) {
-        self.layout
-            .view_mut(&mut self.words)
-            .unwrap()
-            .apply_update(
-                crate::core::vm::NavigationUpdate {
-                    kind,
-                    storage_idx: slot as u8,
-                    value_idx: 0,
-                    first_offset: 0,
-                    domain: self.domain,
-                },
-                words,
-                null,
-            )
-            .unwrap();
-    }
-    fn store_first(&mut self, slot: usize, value: u64, null: bool) {
-        self.store(
-            slot,
-            crate::core::vm::NavigationKind::First,
-            [value, 0],
-            null,
-        );
-    }
-    fn store_last(&mut self, slot: usize, value: u64, null: bool) {
-        self.store(
-            slot,
-            crate::core::vm::NavigationKind::Last,
-            [value, 0],
-            null,
-        );
-    }
-    fn store_last_words(&mut self, slot: usize, value: [u64; 2], null: bool) {
-        self.store(slot, crate::core::vm::NavigationKind::Last, value, null);
-    }
-    fn update_prev_last(&mut self, slot: usize, value: u64, null: bool) {
-        self.store(
-            slot,
-            crate::core::vm::NavigationKind::Prev,
-            [value, 0],
-            null,
-        );
-    }
 }
 
 #[test]
@@ -1106,7 +1018,8 @@ fn retained_input_hydration_preserves_absolute_rows_and_nulls() -> Result<()> {
     )
     .try_build()
     .unwrap();
-    let cells = bind_state_cells(&schema, &layout, &[DataType::Utf8, DataType::Utf8])?;
+    let (cells, _) =
+        bind_state_cells(&schema, &layout, &[DataType::Utf8, DataType::Utf8])?;
     let mut scalars = vec![];
     for (row, count, expected) in [(12, 1, Some("last")), (10, 1, None), (999, 0, None)] {
         let mut work = 0;

@@ -23,8 +23,7 @@ use datafusion::physical_expr::aggregate::LoweredAggregate;
 use serde::{Deserialize, Serialize};
 
 use super::decode_symbol_id;
-use super::output::WireMatchMetadataColumn;
-use crate::core::NavigationOffset;
+use crate::core::{MatchMetadataColumn, NavigationOffset};
 use crate::execution::common::expression::normalize_unordered_aggregate_ordering;
 use crate::execution::deferred::{
     DeferredAggregateOperation, DeferredEvaluatorFactory, DeferredMetadataColumnOwner,
@@ -37,7 +36,7 @@ use crate::proto::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum WireDeferredMetadataOwner {
-    Metadata(WireMatchMetadataColumn),
+    Metadata(MatchMetadataColumn),
     Classifier(usize),
 }
 
@@ -95,7 +94,7 @@ pub(super) fn encode_deferred_factory(
             .map(|&(schema_index, owner)| {
                 let wire_owner = match owner {
                     DeferredMetadataColumnOwner::Metadata(col) => {
-                        WireDeferredMetadataOwner::Metadata(col.into())
+                        WireDeferredMetadataOwner::Metadata(col)
                     }
                     DeferredMetadataColumnOwner::Classifier(sym) => {
                         WireDeferredMetadataOwner::Classifier(sym.index())
@@ -181,7 +180,7 @@ pub(super) fn decode_deferred_factory(
         .map(|(schema_index, owner)| {
             let owner = match owner {
                 WireDeferredMetadataOwner::Metadata(col) => {
-                    DeferredMetadataColumnOwner::Metadata(col.into())
+                    DeferredMetadataColumnOwner::Metadata(col)
                 }
                 WireDeferredMetadataOwner::Classifier(idx) => {
                     DeferredMetadataColumnOwner::Classifier(decode_symbol_id(

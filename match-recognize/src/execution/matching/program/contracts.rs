@@ -32,7 +32,8 @@ use crate::core::{
 use crate::core::{MatchRecognizeOutputSpec, RowsPerMatch};
 use crate::planning::predicate::{DirectPredicatePlan, VmSourceRef};
 use crate::planning::{
-    AccumulatorInputMode, ManagedAggregateBackend, RoutedPredicate, SymbolRelationships,
+    AccumulatorInputMode, HybridGuard, ManagedAggregateBackend, RoutedPredicate,
+    SymbolRelationships,
 };
 use datafusion::arrow::datatypes::{DataType, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result, internal_err};
@@ -118,32 +119,13 @@ pub(crate) struct ResolvedStaticExtraction {
 }
 
 /// Runtime guard tree for Hybrid symbol evaluation.
-#[derive(Clone)]
-pub(crate) enum PhysicalHybridGuardExpr {
-    /// Local-evaluable subtree.
-    Local(Arc<dyn PhysicalExpr>),
-    /// Subtree that requires deferred evaluation.
-    Unknown,
-    /// Logical AND.
-    And(Box<PhysicalHybridGuardExpr>, Box<PhysicalHybridGuardExpr>),
-    /// Logical OR.
-    Or(Box<PhysicalHybridGuardExpr>, Box<PhysicalHybridGuardExpr>),
-    /// Logical NOT.
-    Not(Box<PhysicalHybridGuardExpr>),
-}
+pub(crate) type PhysicalHybridGuardExpr = HybridGuard<Arc<dyn PhysicalExpr>>;
 
 impl std::fmt::Debug for PhysicalHybridGuardExpr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local(_) => f.write_str("Local(<expr>)"),
-            Self::Unknown => f.write_str("Unknown"),
-            Self::And(left, right) => {
-                f.debug_tuple("And").field(left).field(right).finish()
-            }
-            Self::Or(left, right) => {
-                f.debug_tuple("Or").field(left).field(right).finish()
-            }
-            Self::Not(inner) => f.debug_tuple("Not").field(inner).finish(),
+            _ => self.fmt_guard(f),
         }
     }
 }

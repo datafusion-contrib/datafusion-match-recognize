@@ -738,9 +738,6 @@ fn counted_serial_cycle_driver(rows: usize, overlap: bool) -> CollectionTestDriv
         NavSlotInfo, NavigationLayout, NavigationLocation, NavigationValueDomain,
     };
     use crate::execution::matching::add_nav_register_at;
-    use crate::planning::predicate::{
-        VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
-    };
     use datafusion::functions_aggregate::first_last::{
         first_value_udaf, last_value_udaf,
     };
@@ -818,11 +815,7 @@ fn counted_serial_cycle_driver(rows: usize, overlap: bool) -> CollectionTestDriv
                     .or(col(&name_first).lt_eq(col(&name_last))),
             ),
         &[VmScalarType::Int64; 4],
-        vec![VmPredicateInputColumn::new(
-            "__mr_symbol_b".into(),
-            Some(VmScalarType::Bool),
-            VmPredicateInputRole::RowValue,
-        )],
+        vec![("__mr_symbol_b", VmScalarType::Bool)],
     );
     let programs = SymbolProgramTable::try_new(
         vec![
@@ -1244,11 +1237,8 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
         DirectLinearCursor,
         direct_payload::{DirectRow, evaluate_direct_payload},
     };
-    use crate::execution::matching::row_loop::types::{
-        NavigationDatum, NavigationLookup,
-    };
+    use crate::execution::matching::row_loop::types::NavigationDatum;
     use crate::execution::storage::accumulator::MatchAccumulator;
-    use crate::planning::predicate::{VmPredicateInputColumn, VmPredicateInputRole};
     use datafusion::arrow::array::UInt64Array;
     use datafusion::functions_aggregate::first_last::last_value_udaf;
     use datafusion::logical_expr::{Operator, col};
@@ -1336,16 +1326,8 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
         ),
         &[VmScalarType::Int64],
         vec![
-            VmPredicateInputColumn::new(
-                "__mr_symbol_check".into(),
-                Some(VmScalarType::Bool),
-                VmPredicateInputRole::RowValue,
-            ),
-            VmPredicateInputColumn::new(
-                "amount".into(),
-                Some(VmScalarType::Int64),
-                VmPredicateInputRole::RowValue,
-            ),
+            ("__mr_symbol_check", VmScalarType::Bool),
+            ("amount", VmScalarType::Int64),
         ],
     );
     let field = |i, name| {
@@ -1564,7 +1546,7 @@ fn last_only_navigation_compiles_and_preserves_coalesced_summaries_and_nulls() {
                 layout
                     .view(&nav)
                     .unwrap()
-                    .primitive(NavigationLookup::Last { nav_slot: 0 }),
+                    .primitive(NavigationLocation::Last(0)),
                 NavigationDatum::Null
             );
         }

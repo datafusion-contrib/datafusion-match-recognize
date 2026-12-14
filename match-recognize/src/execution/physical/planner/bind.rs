@@ -31,8 +31,8 @@ use crate::execution::deferred::DeferredEvaluatorFactory;
 use crate::execution::matching::ExecutableMatchProgram;
 use crate::execution::matching::program::contracts::{
     AggregateProgram, ExecutableMatchProgramInput, ExecutableSymbolProgramInput,
-    PhysicalHybridGuardExpr, ResolvedStaticExtraction, ResolvedVmStaticInputs,
-    ScalarColumnBinding, SymbolProgramTable, UserSymbolProgram,
+    ResolvedStaticExtraction, ResolvedVmStaticInputs, ScalarColumnBinding,
+    SymbolProgramTable, UserSymbolProgram,
 };
 use crate::execution::matching::{
     ExecutableDirectCountSummary, ExecutableEdge, ExecutableOutputPlan,
@@ -50,9 +50,8 @@ use crate::planning::logical::{
     MatchRecognize,
 };
 use crate::planning::{
-    DeferredHistorySlotOwner, DeferredProgramSpec, LogicalHybridGuardExpr,
-    MatchCompilerOptions, NamedExpr, RoutedAggregate, RoutedMatchProgram,
-    SymbolRelationships, compile_match_program,
+    DeferredHistorySlotOwner, DeferredProgramSpec, MatchCompilerOptions, NamedExpr,
+    RoutedAggregate, RoutedMatchProgram, SymbolRelationships, compile_match_program,
 };
 use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{DataType, Schema};
@@ -93,29 +92,6 @@ impl PhysicalPredicateBinder<'_> {
             self.symbol_id,
         )?;
         Ok(physical)
-    }
-
-    fn bind_guard(
-        &self,
-        guard: &LogicalHybridGuardExpr,
-    ) -> Result<PhysicalHybridGuardExpr> {
-        match guard {
-            LogicalHybridGuardExpr::Local(expr) => {
-                Ok(PhysicalHybridGuardExpr::Local(self.bind(expr)?))
-            }
-            LogicalHybridGuardExpr::Unknown => Ok(PhysicalHybridGuardExpr::Unknown),
-            LogicalHybridGuardExpr::And(left, right) => Ok(PhysicalHybridGuardExpr::And(
-                Box::new(self.bind_guard(left)?),
-                Box::new(self.bind_guard(right)?),
-            )),
-            LogicalHybridGuardExpr::Or(left, right) => Ok(PhysicalHybridGuardExpr::Or(
-                Box::new(self.bind_guard(left)?),
-                Box::new(self.bind_guard(right)?),
-            )),
-            LogicalHybridGuardExpr::Not(inner) => Ok(PhysicalHybridGuardExpr::Not(
-                Box::new(self.bind_guard(inner)?),
-            )),
-        }
     }
 }
 
@@ -257,7 +233,7 @@ fn build_aggregate_programs(
     let mut aggregate_programs = Vec::with_capacity(routed_aggregates.len());
 
     for routed in routed_aggregates {
-        let agg = routed.logical();
+        let agg = &routed.logical;
         let func = agg.func();
         let physical_args = func
             .params
@@ -311,14 +287,14 @@ fn build_aggregate_programs(
         let agg_expr = normalize_unordered_aggregate_ordering(agg_expr, "managed")?;
 
         aggregate_programs.push(AggregateProgram::try_new(
-            routed.id(),
+            agg.id(),
             agg_expr,
             Expr::AggregateFunction(func.clone()).to_string(),
-            routed.backend(),
-            routed.accumulator_input_mode(),
-            routed.counts_every_row(),
-            bindings.managed[routed.id().index()],
-            routed.owner().map(|owner| bindings.runtime_symbol(owner)),
+            routed.backend,
+            routed.accumulator_input_mode,
+            routed.counts_every_row,
+            bindings.managed[agg.id().index()],
+            agg.symbol().map(|owner| bindings.runtime_symbol(owner)),
             input_schema,
         )?);
     }
@@ -392,7 +368,7 @@ fn build_symbol_programs(
             let hybrid_guard = symbol
                 .evaluator()
                 .hybrid_guard()
-                .map(|guard| binder.bind_guard(guard))
+                .map(|guard| guard.try_map(&mut |expr| binder.bind(expr)))
                 .transpose()?;
             let predicate = match symbol.predicate_outcome() {
                 crate::planning::RoutedPredicate::Direct(plan) => Some(plan.clone()),
@@ -913,11 +889,11 @@ impl<'a> PhysicalMatchBinder<'a> {
             prepared_pattern.compiled_automaton.as_ref(),
             |summary| {
                 routed.aggregates().iter().find_map(|aggregate| {
-                    let managed = aggregate.logical();
+                    let managed = &aggregate.logical;
                     let symbol = managed
                         .symbol()
                         .map(|id| mr.program().symbols()[id.index()].name());
-                    (aggregate.backend()
+                    (aggregate.backend
                         == crate::planning::ManagedAggregateBackend::Registers
                         && summary.matches_managed_reduction(managed.func(), symbol, mr))
                     .then_some(managed.id().index())
@@ -1246,12 +1222,12 @@ mod tests {
             vec![],
             Some(NullTreatment::IgnoreNulls),
         );
-        let routed = RoutedAggregate::new(
-            LogicalManagedAggregate::for_test(0, function, None),
-            ManagedAggregateBackend::Accumulator,
-            AccumulatorInputMode::Batch,
-            false,
-        );
+        let routed = RoutedAggregate {
+            logical: LogicalManagedAggregate::for_test(0, function, None),
+            backend: ManagedAggregateBackend::Accumulator,
+            accumulator_input_mode: AccumulatorInputMode::Batch,
+            counts_every_row: false,
+        };
         let bindings = MatcherInputBindings {
             runtime_symbols: vec![],
             static_symbols: vec![],

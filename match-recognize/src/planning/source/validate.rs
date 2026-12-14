@@ -29,7 +29,6 @@ pub(super) enum SourceClause {
     OrderBy,
     Define,
     Measures,
-    ExplicitOutput,
 }
 
 impl SourceClause {
@@ -39,12 +38,11 @@ impl SourceClause {
             Self::OrderBy => "ORDER BY",
             Self::Define => "DEFINE",
             Self::Measures => "MEASURES",
-            Self::ExplicitOutput => "explicit output",
         }
     }
 
     fn allows_row_pattern_constructs(self) -> bool {
-        matches!(self, Self::Define | Self::Measures | Self::ExplicitOutput)
+        matches!(self, Self::Define | Self::Measures)
     }
 
     fn allows_input_expr_windows(self) -> bool {

@@ -29,6 +29,7 @@ pub use output::{AfterMatchSkip, EmptyMatchesMode, RowsPerMatch};
 
 /// A pattern for matching in MATCH_RECOGNIZE.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum Pattern {
     /// A single symbol
     Symbol(Symbol),
@@ -51,6 +52,7 @@ pub enum Pattern {
 /// Separate variants represent impossible and empty matches, so callers do not
 /// need to encode either case as a synthetic pattern node.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum NormalizedPattern {
     /// Pattern can never match.
     Never,
@@ -62,6 +64,7 @@ pub enum NormalizedPattern {
 
 /// A symbol in a MATCH_RECOGNIZE pattern.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum Symbol {
     /// A named symbol
     Named(String),
@@ -79,6 +82,7 @@ pub enum Symbol {
 /// They do not define general atomic repetition for arbitrary pattern bodies,
 /// and programmatic or Substrait source requests cannot supply them.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum RepetitionQuantifier {
     /// Zero or more (*)
     ZeroOrMore,

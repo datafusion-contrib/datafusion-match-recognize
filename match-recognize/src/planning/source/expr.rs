@@ -497,21 +497,26 @@ impl<Input, InputColumn, PatternField, CastType>
             map_column,
             map_pattern,
             map_cast,
+            &mut |_| {},
         )
     }
 
     /// Convert all format-specific leaves while preserving the expression tree,
-    /// running `before_node` on each nonbinary node before mapping its children.
+    /// running `before_node` on each nonbinary node before mapping its children
+    /// and `after_aggregate` once an aggregate's arguments and sort keys are bound.
     ///
     /// If `before_node` or a child mapper fails, unvisited and partially mapped
     /// subtrees are torn down iteratively via [`Self::drop_binary_tree`].
-    pub(super) fn try_map_parts_with<BoundInput, BoundColumn, BoundPattern, BoundCast>(
+    pub(crate) fn try_map_parts_with<BoundInput, BoundColumn, BoundPattern, BoundCast>(
         self,
         before_node: &mut impl FnMut(&mut Self) -> Result<()>,
         map_input: &mut impl FnMut(Input) -> Result<BoundInput>,
         map_column: &mut impl FnMut(InputColumn) -> Result<BoundColumn>,
         map_pattern: &mut impl FnMut(PatternField) -> Result<BoundPattern>,
         map_cast: &mut impl FnMut(CastType) -> Result<BoundCast>,
+        after_aggregate: &mut impl FnMut(
+            &mut MatchAggregateCall<BoundInput, BoundColumn, BoundPattern, BoundCast>,
+        ),
     ) -> Result<MatchExpr<BoundInput, BoundColumn, BoundPattern, BoundCast>> {
         self.try_fold_binary(
             |expr| {
@@ -521,6 +526,7 @@ impl<Input, InputColumn, PatternField, CastType>
                     map_column,
                     map_pattern,
                     map_cast,
+                    after_aggregate,
                 )
             },
             |left, op, right| MatchExpr::Binary {
@@ -615,6 +621,9 @@ impl<Input, InputColumn, PatternField, CastType>
         map_column: &mut impl FnMut(InputColumn) -> Result<BoundColumn>,
         map_pattern: &mut impl FnMut(PatternField) -> Result<BoundPattern>,
         map_cast: &mut impl FnMut(CastType) -> Result<BoundCast>,
+        after_aggregate: &mut impl FnMut(
+            &mut MatchAggregateCall<BoundInput, BoundColumn, BoundPattern, BoundCast>,
+        ),
     ) -> Result<MatchExpr<BoundInput, BoundColumn, BoundPattern, BoundCast>> {
         let mut expr = ExprDropGuard::new(self);
         before_node(expr.as_mut())?;
@@ -626,6 +635,7 @@ impl<Input, InputColumn, PatternField, CastType>
                 map_column,
                 map_pattern,
                 map_cast,
+                after_aggregate,
             )
         };
         Ok(match expr {
@@ -700,7 +710,7 @@ impl<Input, InputColumn, PatternField, CastType>
                     .collect();
                 let mut children =
                     SourceChildren(children).try_map(map_child)?.into_iter();
-                MatchExpr::Aggregate(MatchAggregateCall {
+                let mut call = MatchAggregateCall {
                     name: aggregate.name,
                     args: children.by_ref().take(arg_count).collect(),
                     distinct: aggregate.distinct,
@@ -716,7 +726,9 @@ impl<Input, InputColumn, PatternField, CastType>
                         .collect(),
                     null_treatment: aggregate.null_treatment,
                     wildcard_symbol: aggregate.wildcard_symbol,
-                })
+                };
+                after_aggregate(&mut call);
+                MatchExpr::Aggregate(call)
             }
             Self::Alias { expr, name } => MatchExpr::Alias {
                 expr: Box::new(map_child(*expr)?),

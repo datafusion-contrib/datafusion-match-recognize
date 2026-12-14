@@ -1316,6 +1316,8 @@ fn measure_aliases_follow_identifier_normalization() {
         options.sql_parser.enable_ident_normalization = enable_ident_normalization;
         let context = AdapterTestContext(options);
         let clause = build_parsed_match_clause(&context, &table_factor).unwrap();
+        let rendered = render_parsed_match_clause(&clause);
+        assert!(!rendered.contains("\nOUTPUT\n"), "{rendered}");
         let names = clause
             .measures
             .into_iter()
@@ -1355,49 +1357,6 @@ async fn measure_aliases_normalize_in_sql_planning() -> Result<()> {
         .map(|field| field.name().as_str())
         .collect::<Vec<_>>();
     assert_eq!(fields, vec!["startprice", "EndPrice"]);
-    Ok(())
-}
-
-#[test]
-fn bind_parsed_match_clause_preserves_explicit_output_contract() -> Result<()> {
-    use datafusion::arrow::datatypes::{Field, Schema};
-
-    let mut context = AdapterTestContext(ConfigOptions::default());
-    let table_factor = Parser::new(&GenericDialect)
-        .try_with_sql("t MATCH_RECOGNIZE (PATTERN (A) DEFINE A AS true)")
-        .unwrap()
-        .parse_table_factor()
-        .unwrap();
-    let mut clause = build_parsed_match_clause(&context, &table_factor)?;
-    clause.definitions.clear();
-    clause.output = MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![
-        MatchRecognizeNamedExpression {
-            name: "out_price".to_string(),
-            expression: ParsedMatchExpr::PatternField(ParsedPatternField {
-                symbol: "A".to_string(),
-                column: Ident::new("price"),
-            }),
-        },
-    ]);
-
-    let schema = DFSchema::try_from(Schema::new(vec![Field::new(
-        "price",
-        ArrowDataType::Int64,
-        true,
-    )]))?;
-    let bound = bind_parsed_match_clause(&mut context, &schema, clause.clone())?;
-    assert_eq!(
-        bound.output,
-        MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![
-            MatchRecognizeNamedExpression {
-                name: "out_price".to_string(),
-                expression: BoundMatchExpr::PatternField(MatchPatternFieldRef {
-                    symbol: "A".to_string(),
-                    column: Column::from_name("price"),
-                }),
-            },
-        ])
-    );
     Ok(())
 }
 
@@ -1481,43 +1440,6 @@ fn deep_binary_adaptation_errors_and_ordinary_chains_do_not_overflow() {
     let adapted = adapt_test_expr(ordinary).unwrap();
     assert!(!adapted.structured);
     expression::dismantle_parsed_match_expr(adapted.expr);
-}
-
-#[test]
-fn render_parsed_match_clause_preserves_derived_and_renders_explicit_output() -> Result<()>
-{
-    let context = AdapterTestContext(ConfigOptions::default());
-    let table_factor = Parser::new(&GenericDialect)
-        .try_with_sql("t MATCH_RECOGNIZE (ORDER BY ts PATTERN (A) DEFINE A AS price > 0)")
-        .unwrap()
-        .parse_table_factor()
-        .unwrap();
-    let mut clause = build_parsed_match_clause(&context, &table_factor)?;
-    let derived_rendered = render_parsed_match_clause(&clause);
-    assert!(!derived_rendered.contains("OUTPUT"), "{derived_rendered}");
-
-    clause.output = MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![
-        MatchRecognizeNamedExpression {
-            name: "first_price".to_string(),
-            expression: ParsedMatchExpr::PatternField(ParsedPatternField {
-                symbol: "A".to_string(),
-                column: Ident::new("price"),
-            }),
-        },
-    ]);
-    let explicit_rendered = render_parsed_match_clause(&clause);
-    assert_eq!(
-        explicit_rendered,
-        format!("{derived_rendered}\nOUTPUT\n  first_price := A.price")
-    );
-
-    clause.output = MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![]);
-    let empty_rendered = render_parsed_match_clause(&clause);
-    assert_eq!(
-        empty_rendered,
-        format!("{derived_rendered}\nOUTPUT\n  <empty>")
-    );
-    Ok(())
 }
 
 #[test]

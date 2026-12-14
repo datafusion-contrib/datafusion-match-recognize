@@ -35,13 +35,6 @@ impl<'a> Inputs<'a> {
             }
             Source::MatchSequenceNumber => Value::I64(self.row.sequence),
             Source::Column(col, ty) => self.column(false, *col, *ty)?,
-            Source::Navigation(read, resolved, ty, count) => {
-                if count.is_some_and(|slot| self.registers[slot.index()] == 0) {
-                    Value::Null
-                } else {
-                    self.navigation(read, *resolved, *ty)?
-                }
-            }
             Source::Managed(slot, cell, ty) => {
                 if cell.has_no_nonnull_rows(self.registers) {
                     return Ok(Value::Null);
@@ -103,9 +96,7 @@ impl<'a> Inputs<'a> {
                         .transpose()?
                         .unwrap_or(Value::Null)
                     }
-                    BoundStateSource::Navigation(read) => {
-                        self.navigation(read, None, *ty)?
-                    }
+                    BoundStateSource::Navigation(read) => self.navigation(read, *ty)?,
                     // Statistical state keeps its existing shared projection implementation.
                     BoundStateSource::Variance { .. } => {
                         let BoundStateRead::Scalar(v) =
@@ -123,60 +114,41 @@ impl<'a> Inputs<'a> {
     fn navigation(
         &self,
         read: &'a BoundNavigation,
-        resolved: Option<super::super::types::PackedNavigationRead>,
         ty: VmScalarType,
     ) -> Result<Value<'a>, VmError> {
-        Ok(match read.domain {
+        let missing = || {
+            read.default_value
+                .as_ref()
+                .map_or(Ok(Value::Null), Value::scalar)
+        };
+        match read.domain {
             NavigationValueDomain::Decimal128 => {
-                match resolved.map_or_else(
-                    || self.nav.decimal128(read.lookup()),
-                    |r| match self.nav.resolved::<2>(r) {
-                        NavigationDatum::Value([lo, hi]) => {
-                            NavigationDatum::Value((lo, hi))
-                        }
-                        NavigationDatum::Null => NavigationDatum::Null,
-                        NavigationDatum::Missing => NavigationDatum::Missing,
-                    },
-                ) {
-                    NavigationDatum::Value((lo, hi)) => {
+                match self.nav.resolved::<2>(read.location) {
+                    NavigationDatum::Value([lo, hi]) => {
                         let VmScalarType::Decimal128 { precision, scale } = ty else {
                             return Err(VmError::TypeMismatch);
                         };
-                        Value::Decimal(i128_from_words(lo, hi), precision, scale)
+                        Ok(Value::Decimal(i128_from_words(lo, hi), precision, scale))
                     }
-                    NavigationDatum::Null => Value::Null,
-                    NavigationDatum::Missing => read
-                        .default_value
-                        .as_ref()
-                        .map(Value::scalar)
-                        .transpose()?
-                        .unwrap_or(Value::Null),
+                    NavigationDatum::Null => Ok(Value::Null),
+                    NavigationDatum::Missing => missing(),
                 }
             }
-            _ => match resolved.map_or_else(
-                || self.nav.primitive(read.lookup()),
-                |r| match self.nav.resolved::<1>(r) {
-                    NavigationDatum::Value([word]) => NavigationDatum::Value(word),
-                    NavigationDatum::Null => NavigationDatum::Null,
-                    NavigationDatum::Missing => NavigationDatum::Missing,
-                },
-            ) {
-                NavigationDatum::Value(word) => {
+            _ => match self.nav.resolved::<1>(read.location) {
+                NavigationDatum::Value([word]) => {
                     if read.domain == NavigationValueDomain::Classifier {
-                        Value::Str(BoundNavigation::classifier_name(word, self.symbols)?)
+                        Ok(Value::Str(BoundNavigation::classifier_name(
+                            word,
+                            self.symbols,
+                        )?))
                     } else {
-                        Value::word(word, ty)?
+                        Value::word(word, ty)
                     }
                 }
-                NavigationDatum::Null => Value::Null,
-                NavigationDatum::Missing => read
-                    .default_value
-                    .as_ref()
-                    .map(Value::scalar)
-                    .transpose()?
-                    .unwrap_or(Value::Null),
+                NavigationDatum::Null => Ok(Value::Null),
+                NavigationDatum::Missing => missing(),
             },
-        })
+        }
     }
 
     #[inline]

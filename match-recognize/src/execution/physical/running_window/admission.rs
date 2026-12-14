@@ -433,9 +433,7 @@ pub(crate) fn plan(
             measures.push(measure);
         }
         // The lookahead tail includes every passthrough column.
-        if measures
-            .iter()
-            .any(|m| matches!(m.op, Operation::ShiftNext { offset, .. } if offset > 0))
+        if measures.iter().any(|m| m.lookahead() > 0)
             && !input
                 .schema()
                 .fields()
@@ -638,9 +636,9 @@ impl Measure {
                 } else if fun == min_max::max_udaf().as_ref() {
                     Operation::Max
                 } else if fun == first_last::first_value_udaf().as_ref() {
-                    Operation::First(0)
+                    Operation::first(0)
                 } else if fun == first_last::last_value_udaf().as_ref() {
-                    Operation::Last(0)
+                    Operation::last(0)
                 } else {
                     return Ok(None);
                 };
@@ -710,9 +708,9 @@ impl Measure {
                         return Ok(None);
                     };
                     let op = if is_prev {
-                        Operation::ShiftPrev { anchor, offset }
+                        Operation::prev(anchor, offset)
                     } else {
-                        Operation::ShiftNext { anchor, offset }
+                        Operation::next(anchor, offset)
                     };
                     (op, mask, Some(default_value))
                 } else {
@@ -740,9 +738,9 @@ impl Measure {
                     }
                     (
                         if first {
-                            Operation::First(offset)
+                            Operation::first(offset)
                         } else {
-                            Operation::Last(offset)
+                            Operation::last(offset)
                         },
                         (args.len() > 1).then(|| Arc::clone(args.last().unwrap())),
                         None,
@@ -757,10 +755,7 @@ impl Measure {
         let input = value.data_type(schema)?;
         let supported = match op {
             Operation::Count => true,
-            Operation::First(_)
-            | Operation::Last(_)
-            | Operation::ShiftPrev { .. }
-            | Operation::ShiftNext { .. } => {
+            Operation::Shift { .. } => {
                 supports_streaming_compaction(&input)
                     && supports_streaming_compaction(&output)
             }

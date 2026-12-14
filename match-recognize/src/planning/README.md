@@ -101,7 +101,8 @@ adapters should use the complete-plan entry points.
 ## Build a plan without MATCH_RECOGNIZE SQL
 
 1. Build a `BoundMatchSpec` with bound input expressions, column references, and
-   Arrow types. Keep structured scalar and aggregate calls by name.
+   Arrow types. Keep structured scalar and aggregate calls by name. The planner
+   derives the output from the row mode, partition keys, input and measures.
 2. Call `plan_match_recognize_from_source` with a planning context to resolve
    those calls, validate, prepare, and finalize the request.
 3. Execute in a session installed through `datafusion-match-recognize`. Disabling

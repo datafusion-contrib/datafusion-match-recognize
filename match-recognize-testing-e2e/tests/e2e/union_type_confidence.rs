@@ -24,8 +24,7 @@ use datafusion::datasource::MemTable;
 use datafusion::logical_expr::{EmptyRelation, LogicalPlan};
 use datafusion_match_recognize::planning::{
     AfterMatchSkip, BoundMatchSpec, DefaultMatchRecognizePlanningContext,
-    EmptyMatchesMode, MatchRecognizeOutputContract, Pattern, RowsPerMatch, Symbol,
-    plan_match_recognize_from_source,
+    EmptyMatchesMode, Pattern, RowsPerMatch, Symbol, plan_match_recognize_from_source,
 };
 use match_recognize_test_utils::context::setup_datafusion_context;
 use tokio::time::timeout;
@@ -89,7 +88,6 @@ fn source_request() -> BoundMatchSpec {
         symbols: vec!["A".to_string()],
         definitions: vec![],
         measures: vec![],
-        output: MatchRecognizeOutputContract::Derived,
     }
 }
 

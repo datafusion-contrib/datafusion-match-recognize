@@ -268,11 +268,11 @@ fn mixed_aggregate_backends_preserve_register_count() {
         compile_match_program(&program, &schema, MatchCompilerOptions::default())
             .unwrap();
     assert_eq!(
-        routed.aggregates()[0].backend(),
+        routed.aggregates()[0].backend,
         ManagedAggregateBackend::Registers
     );
     assert_eq!(
-        routed.aggregates()[1].backend(),
+        routed.aggregates()[1].backend,
         ManagedAggregateBackend::Accumulator
     );
 }
@@ -330,7 +330,7 @@ fn value_domain_routes(
         build_aggregate_assemblies(&program, schema, MatchCompilerOptions::default());
     assemblies
         .into_iter()
-        .map(|assembly| assembly.backend)
+        .map(|assembly| assembly.backend())
         .collect()
 }
 
@@ -1034,9 +1034,11 @@ fn register_capacity_boundary_is_an_atomic_downgrade() {
             capacity: MAX_REGISTERS,
         })
     );
-    assert!(routed.aggregates().iter().all(|aggregate| {
-        aggregate.backend() == ManagedAggregateBackend::Accumulator
-    }));
+    assert!(
+        routed.aggregates().iter().all(|aggregate| {
+            aggregate.backend == ManagedAggregateBackend::Accumulator
+        })
+    );
     assert_eq!(routed.register_layout().num_slots(), 0);
     assert!(routed.symbols()[0].register_writers().is_empty());
     assert!(matches!(

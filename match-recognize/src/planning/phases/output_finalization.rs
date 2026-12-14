@@ -243,8 +243,8 @@ mod tests {
     fn all_rows_first_and_last_run_after_buffer_row_filter() -> Result<()> {
         use crate::core::{
             AfterMatchSkip, MatchRecognizeDefinition, MatchRecognizeMeasure,
-            MatchRecognizeNullOrdering, MatchRecognizeOutputContract,
-            MatchRecognizeSortDirection, MatchRecognizeSortExpr, Pattern, Symbol,
+            MatchRecognizeNullOrdering, MatchRecognizeSortDirection,
+            MatchRecognizeSortExpr, Pattern, Symbol,
         };
         use crate::functions::udwf::{mr_first_udwf, mr_last_udwf, mr_prev_udwf};
         use crate::planning::{
@@ -310,7 +310,6 @@ mod tests {
                     }),
                 },
             ],
-            output: MatchRecognizeOutputContract::Derived,
         };
 
         let plan = plan_match_recognize_from_source(

@@ -15,10 +15,11 @@
 
 use crate::core::{
     MAX_NAVIGATION_OFFSET, MatchMetadataColumn, MatchRecognizeDefinition,
-    MatchRecognizeMeasure, MatchRecognizeOutputContract, MatchRecognizeSortDirection,
-    NavigationOffset, NavigationOffsets, RowsPerMatch, classifier_bits_col_name,
+    MatchRecognizeMeasure, MatchRecognizeSortDirection, NavigationOffset,
+    NavigationOffsets, RowsPerMatch, classifier_bits_col_name,
     is_reserved_internal_column_name,
 };
+use crate::functions::navigation_common::NavigationKind;
 use crate::planning::define::{StaticAnalysis, is_static};
 use crate::planning::expr_safety::can_precompute;
 use crate::planning::logical::LoweredMatchSpec;
@@ -40,7 +41,7 @@ use datafusion::logical_expr::expr::{
 use datafusion::logical_expr::utils::{find_aggregate_exprs, find_window_exprs};
 use datafusion::logical_expr::{
     AggregateUDF, Expr, ExprSchemable, LogicalPlan, SortExpr, WindowFrame,
-    WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, WindowUDF, col, lit,
+    WindowFrameBound, WindowFrameUnits, WindowFunctionDefinition, col, lit,
 };
 #[cfg(test)]
 pub(crate) use functions::canonical_navigation_aggregate_params;
@@ -57,7 +58,6 @@ enum SourceClause<'a> {
     OrderBy,
     Define { symbol: &'a str },
     Measures,
-    ExplicitOutput,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,7 +161,6 @@ pub(crate) fn lower_bound_match_spec(
         symbols,
         definitions,
         measures,
-        output,
     } = spec;
 
     // Row-level keys cannot use the match's partition or order state.
@@ -302,31 +301,6 @@ pub(crate) fn lower_bound_match_spec(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let output = match output {
-        MatchRecognizeOutputContract::Derived => MatchRecognizeOutputContract::Derived,
-        MatchRecognizeOutputContract::ExplicitNamedExpressions(expressions) => {
-            let mut normalized = Vec::with_capacity(expressions.len());
-            for output in expressions {
-                let lowered = normalizer.lower_expr(
-                    SourceClause::ExplicitOutput,
-                    ExprRole::Scalar,
-                    output.expression,
-                )?;
-                crate::planning::type_validation::validate_expr(
-                    &lowered.expr,
-                    &expression_schema,
-                )?;
-                max_prev_offset = max_prev_offset.max(lowered.max_prev_offset);
-                max_next_offset = max_next_offset.max(lowered.max_next_offset);
-                normalized.push(crate::core::MatchRecognizeNamedExpression {
-                    name: output.name,
-                    expression: lowered.expr,
-                });
-            }
-            MatchRecognizeOutputContract::ExplicitNamedExpressions(normalized)
-        }
-    };
-
     Ok(LoweredSourceMatch {
         input,
         spec: LoweredMatchSpec {
@@ -353,7 +327,6 @@ pub(crate) fn lower_bound_match_spec(
             symbols,
             definitions,
             measures,
-            output,
         },
         navigation_offsets: NavigationOffsets::new(max_prev_offset, max_next_offset),
         source_partition_by,

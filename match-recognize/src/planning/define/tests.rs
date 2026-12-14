@@ -15,9 +15,8 @@
 
 use super::*;
 use crate::core::{
-    AfterMatchSkip, EmptyMatchesMode, MatchRecognizeDefinition,
-    MatchRecognizeOutputContract, MatchRecognizeOutputSpec, Pattern, RowsPerMatch,
-    Symbol, symbol_col_name,
+    AfterMatchSkip, EmptyMatchesMode, MatchRecognizeDefinition, MatchRecognizeOutputSpec,
+    Pattern, RowsPerMatch, Symbol, symbol_col_name,
 };
 use crate::planning::BoundMatchExpr;
 use crate::planning::bound_expr_lowering::lower_bound_match_spec;
@@ -56,7 +55,6 @@ fn spec(predicate: BoundMatchExpr) -> BoundMatchSpec {
             predicate,
         }],
         measures: vec![],
-        output: MatchRecognizeOutputContract::Derived,
     }
 }
 fn compare(value: BoundMatchExpr) -> BoundMatchExpr {
@@ -775,7 +773,6 @@ fn pattern_symbol_matching_input_table_qualifier_keeps_static_defines_static()
                     predicate,
                 })
                 .collect(),
-            output: MatchRecognizeOutputContract::Derived,
         }
     };
 

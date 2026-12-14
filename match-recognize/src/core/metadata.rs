@@ -51,6 +51,7 @@ struct MetadataDescriptor {
 
 /// Metadata columns produced at the matcher boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum MatchMetadataColumn {
     /// Pattern symbol assigned to the output row.
     Classifier,

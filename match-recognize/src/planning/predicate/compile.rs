@@ -18,12 +18,13 @@ use super::*;
 use datafusion::arrow::array::types::{
     Decimal128Type, Decimal256Type, DecimalType, validate_decimal_precision_and_scale,
 };
-use datafusion::arrow::datatypes::{DataType, TimeUnit};
+use datafusion::arrow::datatypes::{DataType, Fields, TimeUnit};
 use datafusion::arrow::error::ArrowError;
 use datafusion::common::ScalarValue;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::logical_expr::binary::BinaryTypeCoercer;
 use datafusion::logical_expr::{Expr, Operator};
+use std::collections::HashMap;
 
 pub fn validate_decimal_scalar_value(value: &ScalarValue) -> Result<(), ArrowError> {
     match value {
@@ -83,104 +84,36 @@ pub fn vm_scalar_type_from_data_type(ty: &DataType) -> Option<VmScalarType> {
         _ => return None,
     })
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VmMetadataComparisonColumn {
-    MatchNumber,
-    MatchSequenceNumber,
+
+/// Only row columns need a per-predicate index, assigned on first use.
+/// A known but unsupported input rejects just the predicates that read it.
+pub(crate) enum VmColumn {
+    Row(VmScalarType),
+    Bound(VmSourceRef),
+    Unsupported,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VmPredicateInputRole {
-    RowValue,
-    StaticPredicate { bool_idx: usize },
-    StaticScalar { scalar_idx: usize },
-    Classifier,
-    Metadata(VmMetadataComparisonColumn),
-}
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct VmManagedPredicateColumn {
-    slot_idx: usize,
-    column_name: String,
-    scalar_type: Option<VmScalarType>,
-}
-impl VmManagedPredicateColumn {
-    pub fn new(
-        slot_idx: usize,
-        column_name: String,
-        scalar_type: Option<VmScalarType>,
-    ) -> Self {
-        Self {
-            slot_idx,
-            column_name,
-            scalar_type,
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct VmPredicateInputColumn {
-    column_name: String,
-    ty: Option<VmScalarType>,
-    role: VmPredicateInputRole,
-}
-impl VmPredicateInputColumn {
-    pub fn new(
-        column_name: String,
-        ty: Option<VmScalarType>,
-        role: VmPredicateInputRole,
-    ) -> Self {
-        Self {
-            column_name,
-            ty,
-            role,
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+
+#[derive(Default)]
 pub struct VmCompileContext {
-    managed: Vec<VmManagedPredicateColumn>,
-    inputs: Vec<VmPredicateInputColumn>,
+    pub(crate) columns: HashMap<String, VmColumn>,
     limits: PredicateProgramLimits,
 }
+
 impl VmCompileContext {
-    pub fn try_new(
-        managed: Vec<VmManagedPredicateColumn>,
-        inputs: Vec<VmPredicateInputColumn>,
-    ) -> Result<Self, VmCompileError> {
-        use VmCompileError::*;
-        let mut names = std::collections::HashSet::new();
-        let mut previous = None;
-        for c in &managed {
-            u16::try_from(c.slot_idx).map_err(|_| ProgramTooLarge)?;
-            if !names.insert(&c.column_name) || previous.is_some_and(|p| p >= c.slot_idx)
-            {
-                return Err(BindingFailure);
-            }
-            previous = Some(c.slot_idx);
+    pub(crate) fn from_fields(fields: &Fields) -> Self {
+        let mut context = Self::default();
+        for field in fields {
+            // Binding by basename cannot distinguish qualified duplicates.
+            context
+                .columns
+                .entry(field.name().clone())
+                .and_modify(|column| *column = VmColumn::Unsupported)
+                .or_insert_with(|| {
+                    vm_scalar_type_from_data_type(field.data_type())
+                        .map_or(VmColumn::Unsupported, VmColumn::Row)
+                });
         }
-        let (mut bools, mut scalars) = (0, 0);
-        for c in &inputs {
-            if !names.insert(&c.column_name) {
-                return Err(BindingFailure);
-            }
-            let (next, index) = match c.role {
-                VmPredicateInputRole::StaticPredicate { bool_idx } => {
-                    (&mut bools, bool_idx)
-                }
-                VmPredicateInputRole::StaticScalar { scalar_idx } => {
-                    (&mut scalars, scalar_idx)
-                }
-                _ => continue,
-            };
-            u16::try_from(index).map_err(|_| ProgramTooLarge)?;
-            if index != *next {
-                return Err(BindingFailure);
-            }
-            *next += 1;
-        }
-        Ok(Self {
-            managed,
-            inputs,
-            limits: Default::default(),
-        })
+        context
     }
 
     #[cfg(test)]
@@ -264,66 +197,22 @@ impl Compiler<'_> {
                 )
             }
             Expr::Column(c) => {
-                let source = if let Some(c) = self
-                    .context
-                    .managed
-                    .iter()
-                    .find(|x| x.column_name == c.name)
-                {
-                    let ty = c.scalar_type.ok_or(UnsupportedSourceDomain)?;
-                    vm_scalar_type_from_data_type(&ty.arrow_type())
-                        .ok_or(UnsupportedSourceDomain)?;
-                    VmSourceRef::ManagedSlot {
-                        slot_idx: c.slot_idx as u16,
-                        ty,
-                    }
-                } else {
-                    let c = self
-                        .context
-                        .inputs
-                        .iter()
-                        .find(|x| x.column_name == c.name)
-                        .ok_or(BindingFailure)?;
-                    match c.role {
-                        VmPredicateInputRole::Metadata(
-                            VmMetadataComparisonColumn::MatchNumber,
-                        ) => VmSourceRef::MatchNumber,
-                        VmPredicateInputRole::Metadata(_) => {
-                            VmSourceRef::MatchSequenceNumber
-                        }
-                        VmPredicateInputRole::StaticPredicate { bool_idx } => {
-                            VmSourceRef::StaticPredicate {
-                                bool_idx: bool_idx as u16,
-                            }
-                        }
-                        VmPredicateInputRole::Classifier => {
-                            return Err(UnsupportedSourceDomain);
-                        }
-                        role => {
-                            let ty = c.ty.ok_or(UnsupportedSourceDomain)?;
-                            vm_scalar_type_from_data_type(&ty.arrow_type())
-                                .ok_or(UnsupportedSourceDomain)?;
-                            if let VmPredicateInputRole::StaticScalar { scalar_idx } =
-                                role
-                            {
-                                VmSourceRef::StaticScalar {
-                                    scalar_idx: scalar_idx as u16,
-                                    ty,
-                                }
-                            } else {
-                                let id = self
-                                    .rows
-                                    .iter()
-                                    .position(|n| n == &c.column_name)
-                                    .unwrap_or_else(|| {
-                                        self.rows.push(c.column_name.clone());
-                                        self.rows.len() - 1
-                                    });
-                                VmSourceRef::RowValue {
-                                    column_ref: id as u16,
-                                    ty,
-                                }
-                            }
+                let source = match self.context.columns.get(&c.name) {
+                    None => return Err(BindingFailure),
+                    Some(VmColumn::Unsupported) => return Err(UnsupportedSourceDomain),
+                    Some(VmColumn::Bound(source)) => source.clone(),
+                    Some(VmColumn::Row(ty)) => {
+                        let id = self
+                            .rows
+                            .iter()
+                            .position(|name| name == &c.name)
+                            .unwrap_or_else(|| {
+                                self.rows.push(c.name.clone());
+                                self.rows.len() - 1
+                            });
+                        VmSourceRef::RowValue {
+                            column_ref: u16::try_from(id).map_err(|_| ProgramTooLarge)?,
+                            ty: *ty,
                         }
                     }
                 };

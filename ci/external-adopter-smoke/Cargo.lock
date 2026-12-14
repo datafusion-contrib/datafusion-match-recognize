@@ -963,7 +963,9 @@ dependencies = [
  "parking_lot 0.12.5",
  "pbjson-types",
  "prost",
+ "prost-build",
  "smallvec",
+ "substrait",
  "tokio",
 ]
 

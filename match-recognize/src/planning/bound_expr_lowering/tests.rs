@@ -235,7 +235,6 @@ fn test_match_spec(
                 expression,
             })
             .collect(),
-        output: MatchRecognizeOutputContract::Derived,
     }
 }
 
@@ -592,26 +591,24 @@ fn all_rows_literal_counts_use_non_null_sequence_without_a_window() -> Result<()
         &Arc::new(test_input_schema()),
         &BTreeSet::from(["A".to_string()]),
     )?;
-    for clause in [SourceClause::Measures, SourceClause::ExplicitOutput] {
-        for argument in [
-            BoundMatchExpr::Literal(ScalarValue::Int64(Some(1))),
-            BoundMatchExpr::InputExpr(lit(1_i64)),
-            BoundMatchExpr::Literal(ScalarValue::Utf8(Some("row".to_string()))),
-            BoundMatchExpr::InputExpr(lit("row")),
-        ] {
-            let lowered = lower_test_expr(
-                clause,
-                true,
-                aggregate_call("count", vec![argument], vec![]),
-            )?;
-            assert!(find_window_exprs([&lowered.expr]).is_empty());
-            assert!(lowered.expr.column_refs().contains(&Column::from_name(
-                MatchMetadataColumn::MatchSequenceNumber.as_ref()
-            )));
-            let (_, field) = lowered.expr.to_field(schema.as_ref())?;
-            assert_eq!(field.data_type(), &DataType::Int64);
-            assert!(!field.is_nullable());
-        }
+    for argument in [
+        BoundMatchExpr::Literal(ScalarValue::Int64(Some(1))),
+        BoundMatchExpr::InputExpr(lit(1_i64)),
+        BoundMatchExpr::Literal(ScalarValue::Utf8(Some("row".to_string()))),
+        BoundMatchExpr::InputExpr(lit("row")),
+    ] {
+        let lowered = lower_test_expr(
+            SourceClause::Measures,
+            true,
+            aggregate_call("count", vec![argument], vec![]),
+        )?;
+        assert!(find_window_exprs([&lowered.expr]).is_empty());
+        assert!(lowered.expr.column_refs().contains(&Column::from_name(
+            MatchMetadataColumn::MatchSequenceNumber.as_ref()
+        )));
+        let (_, field) = lowered.expr.to_field(schema.as_ref())?;
+        assert_eq!(field.data_type(), &DataType::Int64);
+        assert!(!field.is_nullable());
     }
 
     let expression = aggregate_call(
@@ -1585,27 +1582,25 @@ fn count_distinct_symbol_wildcard_is_rejected() {
 
 #[test]
 fn all_rows_aggregate_order_by_is_rejected() {
-    for clause in [SourceClause::Measures, SourceClause::ExplicitOutput] {
-        for call in [
-            aggregate_call(
-                "count",
-                vec![BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)))],
-                vec![source_price_sort(false, true)],
-            ),
-            aggregate_call(
-                "sum",
-                vec![source_price_column()],
-                vec![source_price_sort(false, true)],
-            ),
-        ] {
-            let err = lower_test_expr(clause, true, call)
-                .expect_err("ALL ROWS PER MATCH aggregate ORDER BY should be rejected");
-            assert!(
-                matches!(err, datafusion::common::DataFusionError::Plan(_)),
-                "{err}"
-            );
-            assert!(err.to_string().contains("ALL ROWS PER MATCH"), "{err}");
-        }
+    for call in [
+        aggregate_call(
+            "count",
+            vec![BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)))],
+            vec![source_price_sort(false, true)],
+        ),
+        aggregate_call(
+            "sum",
+            vec![source_price_column()],
+            vec![source_price_sort(false, true)],
+        ),
+    ] {
+        let err = lower_test_expr(SourceClause::Measures, true, call)
+            .expect_err("ALL ROWS PER MATCH aggregate ORDER BY should be rejected");
+        assert!(
+            matches!(err, datafusion::common::DataFusionError::Plan(_)),
+            "{err}"
+        );
+        assert!(err.to_string().contains("ALL ROWS PER MATCH"), "{err}");
     }
 }
 
@@ -2024,20 +2019,23 @@ fn navigation_requires_column_reference_or_classifier() -> Result<()> {
 }
 
 #[test]
-fn next_zero_offset_uses_current_row_upper_bound() -> Result<()> {
-    assert_eq!(
-        functions::measures_navigation_frame("next", NavigationOffset::ZERO).end_bound,
-        WindowFrameBound::CurrentRow
-    );
-    assert_eq!(
-        functions::partition_navigation_frame("next", NavigationOffset::ZERO).end_bound,
-        WindowFrameBound::CurrentRow
-    );
-    assert_eq!(
-        functions::measures_navigation_frame("next", NavigationOffset::ONE).end_bound,
-        WindowFrameBound::Following(ScalarValue::UInt64(Some(1)))
-    );
-    Ok(())
+fn next_zero_offset_uses_current_row_upper_bound() {
+    for start in [
+        WindowFrameBound::Preceding(ScalarValue::UInt64(None)),
+        WindowFrameBound::CurrentRow,
+    ] {
+        let frame = |offset| {
+            functions::navigation_frame(NavigationKind::Next, offset, start.clone())
+        };
+        assert_eq!(
+            frame(NavigationOffset::ZERO).end_bound,
+            WindowFrameBound::CurrentRow
+        );
+        assert_eq!(
+            frame(NavigationOffset::ONE).end_bound,
+            WindowFrameBound::Following(ScalarValue::UInt64(Some(1)))
+        );
+    }
 }
 
 #[test]

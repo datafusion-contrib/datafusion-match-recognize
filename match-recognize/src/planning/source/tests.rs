@@ -16,9 +16,8 @@
 use std::sync::Arc;
 
 use crate::core::{
-    AfterMatchSkip, MatchRecognizeDefinition, MatchRecognizeMeasure,
-    MatchRecognizeNamedExpression, MatchRecognizeOutputContract, Pattern, RowsPerMatch,
-    Symbol,
+    AfterMatchSkip, MatchRecognizeDefinition, MatchRecognizeMeasure, Pattern,
+    RowsPerMatch, Symbol,
 };
 use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
 use datafusion::common::{Column, DFSchema, Result, ScalarValue, TableReference};
@@ -67,7 +66,6 @@ fn base_spec(expression: BoundMatchExpr) -> BoundMatchSpec {
             name: Some("m".to_string()),
             expression,
         }],
-        output: MatchRecognizeOutputContract::Derived,
     }
 }
 
@@ -1213,7 +1211,6 @@ fn canonicalizes_expression_level_pattern_symbols() -> Result<()> {
                 }),
             },
         ],
-        output: MatchRecognizeOutputContract::Derived,
     };
 
     let canonical = canonicalize_default(&schema, spec)?;
@@ -1400,7 +1397,7 @@ fn rejects_navigation_in_aggregate_arguments_before_lowering() {
                 default: None,
             },
             false,
-            "explicit output",
+            "MEASURES",
         ),
         (
             MatchNavigation::Next {
@@ -1448,14 +1445,6 @@ fn rejects_navigation_in_aggregate_arguments_before_lowering() {
                     BoundMatchExpr::Literal(ScalarValue::Int64(Some(0))),
                 ),
             });
-            spec.measures.clear();
-        } else if clause == "explicit output" {
-            spec.output = MatchRecognizeOutputContract::ExplicitNamedExpressions(vec![
-                MatchRecognizeNamedExpression {
-                    name: "m".into(),
-                    expression: aggregate,
-                },
-            ]);
             spec.measures.clear();
         }
         let error = canonicalize_default(&schema, spec).unwrap_err();

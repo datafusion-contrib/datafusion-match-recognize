@@ -444,16 +444,18 @@ fn structured_expression_export_is_rejected() {
             )
             .unwrap(),
             payload::SourceExpression {
-                kind: Some(payload::source_expression::Kind::Like(payload::LikeExpr {
-                    negated: true,
-                    expr: Some(Box::new(payload::SourceExpression {
-                        kind: Some(payload::source_expression::Kind::InputField(0)),
-                    })),
-                    pattern: Some(Box::new(encoded_text.clone())),
-                    escape_char: escape_char.map(|ch| ch.to_string()),
-                    case_insensitive: !similar,
-                    similar,
-                }))
+                kind: Some(payload::source_expression::Kind::Like(Box::new(
+                    payload::LikeExpr {
+                        negated: true,
+                        expr: Some(Box::new(payload::SourceExpression {
+                            kind: Some(payload::source_expression::Kind::InputField(0)),
+                        })),
+                        pattern: Some(Box::new(encoded_text.clone())),
+                        escape_char: escape_char.map(|ch| ch.to_string()),
+                        case_insensitive: !similar,
+                        similar,
+                    }
+                )))
             }
         );
     }
@@ -804,17 +806,17 @@ fn compile_expr(expr: &ExprSpec) -> payload::SourceExpression {
             expr,
             offset,
             default,
-        } => Kind::Navigation(payload::NavigationFunction {
+        } => Kind::Navigation(Box::new(payload::NavigationFunction {
             kind: *function as i32,
             expr: Some(Box::new(compile_expr(expr))),
             offset: offset.as_ref().map(|expr| Box::new(compile_expr(expr))),
             default: default.as_ref().map(|expr| Box::new(compile_expr(expr))),
-        }),
+        })),
         ExprSpec::Aggregate {
             name,
             args,
             wildcard_symbol,
-        } => Kind::Aggregate(payload::AggregateCall {
+        } => Kind::Aggregate(Box::new(payload::AggregateCall {
             name: name.clone(),
             args: args.iter().map(compile_expr).collect(),
             distinct: false,
@@ -822,18 +824,20 @@ fn compile_expr(expr: &ExprSpec) -> payload::SourceExpression {
             order_by: Vec::new(),
             null_treatment: payload::NullTreatment::Unspecified as i32,
             wildcard_symbol: wildcard_symbol.clone(),
-        }),
+        })),
         ExprSpec::Literal { value } => Kind::InputExpression(literal_expr(value)),
-        ExprSpec::Binary { left, op, right } => Kind::Binary(payload::BinaryExpr {
-            left: Some(Box::new(compile_expr(left))),
-            op: *op as i32,
-            right: Some(Box::new(compile_expr(right))),
-        }),
+        ExprSpec::Binary { left, op, right } => {
+            Kind::Binary(Box::new(payload::BinaryExpr {
+                left: Some(Box::new(compile_expr(left))),
+                op: *op as i32,
+                right: Some(Box::new(compile_expr(right))),
+            }))
+        }
         ExprSpec::Predicate { predicate, expr } => {
-            Kind::Predicate(payload::PredicateExpr {
+            Kind::Predicate(Box::new(payload::PredicateExpr {
                 kind: *predicate as i32,
                 expr: Some(Box::new(compile_expr(expr))),
-            })
+            }))
         }
     };
     payload::SourceExpression { kind: Some(kind) }
@@ -881,12 +885,12 @@ fn compile_pattern(pattern: &PatternSpec) -> payload::RowPattern {
         PatternSpec::Repeat {
             pattern,
             quantifier,
-        } => Kind::Repetition(payload::PatternRepetition {
+        } => Kind::Repetition(Box::new(payload::PatternRepetition {
             pattern: Some(Box::new(compile_pattern(pattern))),
             quantifier: *quantifier as i32,
             lower: 0,
             upper: 0,
-        }),
+        })),
     };
     payload::RowPattern { kind: Some(kind) }
 }

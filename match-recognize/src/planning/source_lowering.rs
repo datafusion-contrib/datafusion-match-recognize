@@ -16,8 +16,8 @@
 use std::sync::Arc;
 
 use crate::core::{
-    MatchMetadataColumn, MatchRecognizeOutputContract, MatchRecognizeOutputSpec,
-    MatchRecognizeSortDirection, NavigationOffsets, RowsPerMatch,
+    MatchMetadataColumn, MatchRecognizeOutputSpec, MatchRecognizeSortDirection,
+    NavigationOffsets, RowsPerMatch,
 };
 use crate::planning::NamedExpr;
 use crate::planning::bound_expr_lowering::LoweredSourceMatch;
@@ -59,7 +59,7 @@ struct AssembledSourceMatch {
 /// use datafusion::logical_expr::{LogicalPlan, LogicalPlanBuilder, lit};
 /// use datafusion_match_recognize::planning::{
 ///     AfterMatchSkip, BoundMatchSpec, DefaultMatchRecognizePlanningContext,
-///     EmptyMatchesMode, MatchRecognizeOutputContract, Pattern, RowsPerMatch, Symbol,
+///     EmptyMatchesMode, Pattern, RowsPerMatch, Symbol,
 ///     plan_match_recognize_from_source,
 /// };
 ///
@@ -74,7 +74,6 @@ struct AssembledSourceMatch {
 ///     symbols: vec!["A".to_string()],
 ///     definitions: vec![],
 ///     measures: vec![],
-///     output: MatchRecognizeOutputContract::Derived,
 /// };
 /// let mut context = DefaultMatchRecognizePlanningContext::new();
 /// plan_match_recognize_from_source(&mut context, input, spec)
@@ -232,14 +231,6 @@ fn assemble_match_recognize_from_source(
         mut volatile_key_exprs,
     } = lowered;
     let requirements = bound_source.requirements();
-    if matches!(
-        spec.output,
-        MatchRecognizeOutputContract::ExplicitNamedExpressions(_)
-    ) {
-        return datafusion::common::plan_err!(
-            "MATCH_RECOGNIZE source lowering does not support explicit output contracts yet"
-        );
-    }
     // The public projection uses the source schema and expressions.
     let table_schema = Arc::clone(bound_source.input().schema());
     let (input, key_exprs) = materialize_partition_keys(input, &mut spec)?;
