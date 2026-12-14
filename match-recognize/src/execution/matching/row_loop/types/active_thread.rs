@@ -112,6 +112,24 @@ impl ActiveThread {
         }
     }
 
+    /// Fork scalar/register state while transferring exclusive ownership of
+    /// accumulators and position histories to the returned successor.
+    ///
+    /// Callers must prove that every remaining transition on `self` updates no
+    /// accumulator or tracked position and cannot survive into `next_active`.
+    pub fn fork_moving_owned_history(&mut self) -> Self {
+        Self {
+            inner: self.inner,
+            navigation: self.navigation.clone(),
+            register_spill: self.register_spill.clone(),
+            accumulators: self.accumulators.take(),
+            position_tracking: self.position_tracking.take(),
+            labeled_position_tracking: self.labeled_position_tracking.take(),
+            primitive_values: self.primitive_values.clone(),
+            is_consumed: false,
+        }
+    }
+
     #[inline]
     pub fn take_transition_state(&mut self) -> Self {
         let match_start_row = self.inner.match_start_row;

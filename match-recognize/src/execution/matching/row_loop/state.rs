@@ -38,7 +38,8 @@ pub(crate) use progress::{
     ResumeFrame, ScanState, TransitionLoopState, WorkGovernor,
 };
 pub(crate) use scan_context::{
-    CollectionIdentity, CollectionWindow, PendingCollectionSetup, ScanContext,
+    CollectionIdentity, CollectionWindow, HeadProviderMode, PendingCollectionSetup,
+    ScanContext,
 };
 
 #[cfg(test)]

@@ -84,7 +84,7 @@ mod expr_safety;
 #[cfg(feature = "substrait")]
 pub(crate) use expr_safety::decimal128_arithmetic_type;
 pub(crate) use expr_safety::{
-    boolean_transport_narrows, cast_is_safe, comparison_type_is_safe,
+    boolean_transport_narrows, cast_is_safe, comparison_type_is_safe, integer_range,
     scalar_ordering_type_is_safe,
 };
 mod expressions;

@@ -28,6 +28,7 @@ use crate::execution::matching::PatternMatcher;
 use crate::execution::matching::pattern_optimization::PrunedPatternPreparation;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
 use crate::execution::matching::row_loop::continuation::ActiveVariant;
+pub(crate) use crate::execution::matching::row_loop::continuation::HeadProviderMode;
 use crate::execution::matching::row_loop::continuation::ScanContinuation;
 use crate::execution::matching::row_loop::continuation::ScanFrontiers;
 use crate::execution::matching::row_loop::continuation::ScanResources;
@@ -241,6 +242,48 @@ impl ScanContext {
             .map(ScanContinuation::bound_provider)
     }
 
+    pub(crate) fn can_resume_forward_only(&self, origin: usize) -> bool {
+        let Some(continuation) = &self.continuation else {
+            return false;
+        };
+        if self.selected_output.is_some()
+            || self.direct_suffix.is_some()
+            || self.static_start_search.is_some()
+            || !self.scan_state.resume.is_start_row()
+            || !self.selection_is_open()
+        {
+            return false;
+        }
+        if self
+            .lane_scan
+            .as_ref()
+            .is_some_and(|lane| lane.candidate_is_live() && !lane.is_at_row_boundary())
+        {
+            return false;
+        }
+        usize::try_from(continuation.frontiers().next_unread_abs().as_u64()) == Ok(origin)
+    }
+
+    /// Request replay from the validated `replay_from` floor when a forward-only
+    /// head needs rows before its bound provider, or promote to `Full` when
+    /// `retry` and its required lookbehind already lie inside the current provider.
+    pub(crate) fn request_head_replay(&mut self, retry: Option<AbsoluteRow>) -> bool {
+        let HeadProviderMode::ForwardOnly { replay_from } = self.head_mode else {
+            return false;
+        };
+        if let Some(row) = retry
+            && self
+                .continuation
+                .as_ref()
+                .is_some_and(|continuation| continuation.covers_retry(row))
+        {
+            self.head_mode = HeadProviderMode::Full;
+            return false;
+        }
+        self.head_mode = HeadProviderMode::ReplayFrom(replay_from);
+        true
+    }
+
     pub(crate) fn bind_continuation_head(
         &mut self,
         provider_origin: usize,
@@ -380,10 +423,8 @@ impl ScanContext {
         let next_start = self
             .direct_suffix
             .as_ref()
-            .and_then(|(_, cursor)| cursor.suffix_run)
-            .map_or(self.cursor.row_idx, |(peel, _, _)| {
-                peel.min(self.cursor.row_idx)
-            });
+            .and_then(|(_, cursor)| cursor.suffix.peel())
+            .map_or(self.cursor.row_idx, |peel| peel.min(self.cursor.row_idx));
         let next_start = absolute_row_from_usize(next_start, "next candidate start")?;
         if next_start < partition_start {
             return datafusion::common::internal_err!(

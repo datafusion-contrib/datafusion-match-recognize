@@ -130,3 +130,33 @@ pub(crate) fn normalize_unordered_aggregate_ordering(
     }
     Ok(aggregate)
 }
+
+/// Recognize a supported immutable DataFusion built-in aggregate by exact
+/// `Arc::ptr_eq` on `AggregateUDF::inner()`, never by function name alone.
+pub(crate) fn exact_supported_builtin(
+    fun: &datafusion::logical_expr::AggregateUDF,
+) -> Option<&str> {
+    use datafusion::functions_aggregate::{
+        average::avg_udaf,
+        bool_and_or::{bool_and_udaf, bool_or_udaf},
+        count::count_udaf,
+        min_max::{max_udaf, min_udaf},
+        sum::sum_udaf,
+    };
+    use datafusion::logical_expr::Volatility;
+
+    if fun.signature().volatility != Volatility::Immutable {
+        return None;
+    }
+    let canonical = match fun.name() {
+        "count" => count_udaf(),
+        "sum" => sum_udaf(),
+        "avg" => avg_udaf(),
+        "min" => min_udaf(),
+        "max" => max_udaf(),
+        "bool_and" => bool_and_udaf(),
+        "bool_or" => bool_or_udaf(),
+        _ => return None,
+    };
+    Arc::ptr_eq(fun.inner(), canonical.inner()).then_some(fun.name())
+}

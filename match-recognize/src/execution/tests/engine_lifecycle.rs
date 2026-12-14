@@ -95,6 +95,7 @@ struct Observation {
 #[derive(Clone)]
 pub(in crate::execution) struct Observer {
     last: Arc<Mutex<Option<Observation>>>,
+    head_events: Arc<Mutex<Vec<String>>>,
     pool: Arc<dyn MemoryPool>,
     until_scan: Arc<Mutex<Option<MemoryReservation>>>,
 }
@@ -112,6 +113,27 @@ impl Observer {
         if phase == Phase::Scan {
             // A head-preparation ceiling ends before allocating matcher scratch.
             self.until_scan.lock().take();
+        }
+        if matches!(phase, Phase::Preparing | Phase::Replay) {
+            let (start, origin, end, kind) = extent;
+            let verb = if phase == Phase::Replay {
+                "replay"
+            } else {
+                "prepare"
+            };
+            let from = if origin != start {
+                format!(" from {origin}")
+            } else {
+                String::new()
+            };
+            let tail = match kind {
+                PhysicalHeadEnd::OpenTail => "",
+                PhysicalHeadEnd::PartitionBoundary => " (boundary)",
+                PhysicalHeadEnd::InputEnd => " (end)",
+            };
+            self.head_events
+                .lock()
+                .push(format!("{verb} {start}..{end}{from}{tail}"));
         }
         *self.last.lock() = Some(Observation {
             phase,
@@ -144,6 +166,16 @@ impl TestHarness {
         rows_per_match: RowsPerMatch,
         threshold: usize,
         limit: usize,
+    ) -> Self {
+        Self::new_with_deferred_history(pattern, rows_per_match, threshold, limit, false)
+    }
+
+    fn new_with_deferred_history(
+        pattern: Pattern,
+        rows_per_match: RowsPerMatch,
+        threshold: usize,
+        limit: usize,
+        has_deferred_history_operations: bool,
     ) -> Self {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(limit));
         let runtime = Arc::new(
@@ -182,7 +214,8 @@ impl TestHarness {
                     input.set_rows_per_match(rows_per_match);
                     input.after_match_skip = ResolvedAfterMatchSkip::PastLastRow;
                     input.max_define_lookahead_rows = crate::core::NavigationOffset::ZERO;
-                    input.has_deferred_history_operations = false;
+                    input.has_deferred_history_operations =
+                        has_deferred_history_operations;
                     if matches!(input.output.rows_per_match(), RowsPerMatch::OneRow) {
                         input.output = ExecutableOutputPlan::try_direct_counts(
                             &schema,
@@ -203,6 +236,7 @@ impl TestHarness {
             .with_abort_signal(Arc::clone(&abort));
         let observer = Observer {
             last: Default::default(),
+            head_events: Default::default(),
             pool: Arc::clone(&pool),
             until_scan: Default::default(),
         };
@@ -379,7 +413,13 @@ fn replay_case(
     std::sync::Weak<dyn datafusion::arrow::array::Array>,
 ) {
     let pattern = repeated("A", RepetitionQuantifier::Range(1, 513));
-    let mut f = TestHarness::new(pattern, RowsPerMatch::OneRow, 100, usize::MAX);
+    let mut f = TestHarness::new_with_deferred_history(
+        pattern,
+        RowsPerMatch::OneRow,
+        100,
+        usize::MAX,
+        true,
+    );
     let mut first = None;
     for i in 0..300 {
         let b = make_batch(&make_schema(), vec![1]);
@@ -622,4 +662,109 @@ fn queued_head_cannot_replace_a_suspended_physical_head() {
     assert_eq!(ids(&rows), (0..768).collect::<Vec<_>>());
     drop(rows);
     f.assert_fused();
+}
+
+#[test]
+fn forward_only_open_heads_defer_replay_until_emission_and_release_on_cancel_or_oom() {
+    let schema = make_schema();
+    let false_a = || {
+        symbol_batch(
+            &schema,
+            [UInt32Array::from(vec![1])],
+            [BooleanArray::from(vec![false])],
+        )
+    };
+    let mut transcript = Vec::new();
+    for mode in ["complete", "cancel", "oom"] {
+        let limit = if mode == "oom" {
+            256 * 1024
+        } else {
+            usize::MAX
+        };
+        let mut f = TestHarness::new(
+            repeated("A", RepetitionQuantifier::Range(1, 513)),
+            RowsPerMatch::OneRow,
+            100,
+            limit,
+        );
+        let mut first = None;
+        for _ in 0..300 {
+            let b = make_batch(&schema, vec![1]);
+            first.get_or_insert_with(|| Arc::downgrade(b.column(0)));
+            f.send(b);
+            assert!(f.drain(false).unwrap().is_empty());
+        }
+        assert_eq!(f.observer.last.lock().unwrap().history, (0, 300));
+        assert_eq!(
+            (
+                f.metrics.replay_batches.value(),
+                f.metrics.replay_key_descriptors.value()
+            ),
+            (0, 0)
+        );
+
+        for i in 0..100 {
+            f.send(if i == 0 {
+                false_a()
+            } else {
+                make_batch(&schema, vec![1])
+            });
+        }
+        let outcome = if mode == "oom" {
+            let reserve = MemoryConsumer::new("forward-replay-limit").register(&f.pool);
+            f.wait(|o| o.is_some_and(|o| o.phase == Phase::Scan && o.extent.1 == 300));
+            reserve.try_grow(limit - f.pool.reserved()).unwrap();
+            f.source.close_channel();
+            assert!(matches!(
+                f.drain(true),
+                Err(DataFusionError::ResourcesExhausted(_))
+            ));
+            assert_eq!(f.pool.reserved(), reserve.size());
+            drop(reserve);
+            "oom".into()
+        } else {
+            f.wait(|o| {
+                o.is_some_and(|o| {
+                    o.phase == Phase::Replay
+                        && o.extent == (0, 300, 400, PhysicalHeadEnd::OpenTail)
+                })
+            });
+            assert!(first.as_ref().unwrap().upgrade().is_some());
+            if mode == "cancel" {
+                f.abort.store(true, Ordering::Release);
+                assert!(f.drain(true).unwrap_err().to_string().contains("cancelled"));
+                "cancelled".into()
+            } else {
+                f.source.close_channel();
+                let out = f.drain(true).unwrap();
+                let nums = numbers(&out);
+                drop(out);
+                format!("matches={nums:?}")
+            }
+        };
+        let events = f.observer.head_events.lock().clone();
+        assert_eq!(
+            &events[..4],
+            [
+                "prepare 0..100",
+                "prepare 100..200",
+                "prepare 200..300",
+                "prepare 300..400"
+            ]
+        );
+        let released = first.unwrap().upgrade().is_none();
+        f.assert_fused();
+        transcript.push(format!(
+            "{mode}: {} => {outcome} (replays={}, released={released})",
+            events[4..].join(" -> "),
+            f.metrics.replay_batches.value(),
+        ));
+    }
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+complete: replay 0..400 from 300 -> prepare 0..400 from 300 -> replay 301..400 from 400 (end) -> prepare 301..400 from 400 (end) => matches=[1, 2] (replays=2, released=true)
+cancel: replay 0..400 from 300 => cancelled (replays=1, released=true)
+oom: replay 0..400 from 300 => oom (replays=1, released=true)"
+    );
 }

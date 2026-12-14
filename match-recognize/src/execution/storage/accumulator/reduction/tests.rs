@@ -711,12 +711,16 @@ fn wide_contiguous_and_named_reductions_preserve_results() -> Result<()> {
     )?;
     let reg_acc = MatchAccumulator::try_new_unbounded(f.compiled.clone(), 8, reg_plan)?;
     assert_eq!(
-        reg_acc.compact_demand_for_registers(|id, _| id == 0),
+        reg_acc.compact_demand_for_registers(false, |id, _| id == 0),
         ClassifierDemand::Symbols(0)
     );
     assert_eq!(
-        reg_acc.compact_demand_for_registers(|_, _| false),
+        reg_acc.compact_demand_for_registers(false, |_, _| false),
         ClassifierDemand::All
+    );
+    assert_eq!(
+        acc.compact_demand_for_registers(true, |_, _| false),
+        ClassifierDemand::Symbols(a.packed_membership_bit().unwrap())
     );
     let base_selected = scan.selected_runs()?.unwrap();
     let mut cap_mem =

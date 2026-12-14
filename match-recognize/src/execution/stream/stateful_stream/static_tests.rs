@@ -423,11 +423,24 @@ mod replay_free_coop_tests {
             .collect()
     }
 
-    fn sql_ctx(
+    fn find_exec(p: &Arc<dyn ExecutionPlan>) -> &MatchRecognizePatternExec {
+        p.downcast_ref::<MatchRecognizePatternExec>()
+            .unwrap_or_else(|| find_exec(p.children()[0]))
+    }
+
+    fn split_batches(b: &RecordBatch, n: usize) -> Vec<RecordBatch> {
+        (0..b.num_rows())
+            .step_by(n)
+            .map(|s| b.slice(s, (b.num_rows() - s).min(n)))
+            .collect()
+    }
+
+    fn sql_ctx_sorted(
         off: bool,
         schema: Arc<Schema>,
         batches: Vec<RecordBatch>,
         rows: usize,
+        sort_cols: &[&str],
     ) -> Result<SessionContext> {
         let mut cfg = SessionConfig::new()
             .with_target_partitions(1)
@@ -442,10 +455,22 @@ mod replay_free_coop_tests {
                 .with_default_features()
                 .with_config(cfg),
         )?;
-        let tbl = MemTable::try_new(schema, vec![batches])?
-            .with_sort_order(vec![vec![col("ts").sort(true, false)]]);
+        let sort = sort_cols
+            .iter()
+            .map(|c| col(*c).sort(true, false))
+            .collect();
+        let tbl = MemTable::try_new(schema, vec![batches])?.with_sort_order(vec![sort]);
         ctx.register_table("t", Arc::new(tbl))?;
         Ok(ctx)
+    }
+
+    fn sql_ctx(
+        off: bool,
+        schema: Arc<Schema>,
+        batches: Vec<RecordBatch>,
+        rows: usize,
+    ) -> Result<SessionContext> {
+        sql_ctx_sorted(off, schema, batches, rows, &["ts"])
     }
 
     async fn budget_stream(
@@ -529,20 +554,21 @@ mod replay_free_coop_tests {
         counter: impl Fn(&PatternMetrics) -> usize,
     ) -> Result<(Vec<RecordBatch>, usize, usize, (usize, usize, usize), usize)> {
         let (mut yields, mut prev, mut out) = (0, 0, Vec::new());
-        loop {
-            let poll =
-                futures::future::poll_fn(|cx| Poll::Ready(stream.poll_next_unpin(cx)))
-                    .await;
-            let now = counter(&probe);
-            match poll {
-                Poll::Pending if now > prev => {
+        while let Some(batch) = futures::future::poll_fn(|cx| {
+            let poll = stream.poll_next_unpin(cx);
+            if poll.is_pending() {
+                let now = counter(&probe);
+                if now > prev {
                     yields += 1;
                     prev = now;
                 }
-                Poll::Pending => {}
-                Poll::Ready(Some(b)) => out.push(b?),
-                Poll::Ready(None) => break,
             }
+            poll
+        })
+        .await
+        .transpose()?
+        {
+            out.push(batch);
         }
         drop(stream);
         let rep = (
@@ -951,10 +977,6 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
         use crate::execution::classification::ClassifiedRowsProbe;
         use datafusion::arrow::compute::concat_batches;
 
-        fn find_exec(p: &Arc<dyn ExecutionPlan>) -> &MatchRecognizePatternExec {
-            p.downcast_ref::<MatchRecognizePatternExec>()
-                .unwrap_or_else(|| find_exec(p.children()[0]))
-        }
         let gate_tag = |e: &MatchRecognizePatternExec| {
             let (sc, p, pol) = (e.children()[0].schema(), e.program(), e.policy());
             let r =
@@ -967,12 +989,7 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
             };
             format!("{m}({cw}->{rw})")
         };
-        let chunks = |b: &RecordBatch, n: usize| -> Vec<RecordBatch> {
-            (0..b.num_rows())
-                .step_by(n)
-                .map(|s| b.slice(s, (b.num_rows() - s).min(n)))
-                .collect()
-        };
+        let chunks = split_batches;
         let nrows =
             |b: &[RecordBatch]| b.iter().map(RecordBatch::num_rows).sum::<usize>();
         let run = |bs: Vec<RecordBatch>, sz: usize, sql: String| async move {
@@ -1097,6 +1114,526 @@ multi_batch_utf8 => parity=true replay=0/0 floor>0=true post_drop=0"
              ctrl_neighbor => narrow(2->2)\n\
              ctrl_demanded => narrow(5->5)\n\
              ctrl_scratch => narrow(2->2) scratch=true"
+        );
+        Ok(())
+    }
+
+    async fn run_probe(
+        sql: &str,
+        batches: Vec<RecordBatch>,
+        batch_size: usize,
+        sort_cols: &[&str],
+        yield_budget: Option<usize>,
+    ) -> Result<(RecordBatch, PatternMetrics, usize)> {
+        use datafusion::arrow::compute::concat_batches;
+        let expected_batches = batches.len();
+        let ctx =
+            sql_ctx_sorted(false, batches[0].schema(), batches, batch_size, sort_cols)?;
+        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+        let exec = find_exec(&plan);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+        let rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool))
+            .build_arc()?;
+        let tctx = Arc::new(
+            TaskContext::default().with_runtime(rt).with_session_config(
+                SessionConfig::new()
+                    .with_target_partitions(1)
+                    .with_batch_size(batch_size),
+            ),
+        );
+        let child = exec.children()[0].execute(0, Arc::clone(&tctx))?;
+        let slice = yield_budget
+            .map(|b| SliceControl::for_test_budget(NonZeroUsize::new(b).unwrap()))
+            .unwrap_or_default();
+        let stream = match_aware_stream(
+            ExecutePatternInput {
+                input: MatchInput::Ordered(child),
+                program: Arc::clone(exec.program()),
+                partition_by_sort_keys: exec.partition_by_sort_keys()?,
+                retention: exec.policy().retention(),
+                replay_free_pruning: exec.policy().replay_free_pruning(),
+                candidate_start_core_rows: None,
+                output_batch_size: None,
+                flush_threshold: batch_size,
+                fetch: None,
+                config: MatchRecognizeConfig::default(),
+                metrics_set: ExecutionPlanMetricsSet::new(),
+                task_context: tctx,
+                partition: 0,
+            },
+            slice,
+        )?;
+        let probe = stream.metrics_for_test().clone();
+        let (out, yields, _, _, post) =
+            drain_counting(stream, pool, probe.clone(), |m| m.accepted_edges.value())
+                .await?;
+        assert_eq!(post, 0, "memory leaked for {sql}");
+        assert_eq!(probe.input_batches.value(), expected_batches, "for {sql}");
+        Ok((concat_batches(&exec.schema(), &out)?, probe, yields))
+    }
+
+    fn make_r1_batch(
+        rows: usize,
+        mut row_fn: impl FnMut(usize) -> (i64, i64, i32, i32),
+    ) -> Result<RecordBatch> {
+        let data: Vec<_> = (0..rows).map(&mut row_fn).collect();
+        Ok(RecordBatch::try_from_iter([
+            ("p", i64a(data.iter().map(|r| r.0))),
+            ("ts", i64a(data.iter().map(|r| r.1))),
+            (
+                "y",
+                Arc::new(Int32Array::from_iter_values(data.iter().map(|r| r.2)))
+                    as ArrayRef,
+            ),
+            (
+                "flag",
+                Arc::new(Int32Array::from_iter_values(data.iter().map(|r| r.3)))
+                    as ArrayRef,
+            ),
+        ])?)
+    }
+
+    fn i64_pairs(b: &RecordBatch) -> Vec<(i64, i64)> {
+        let lo = b.column(0).as_primitive::<Int64Type>();
+        let hi = b.column(1).as_primitive::<Int64Type>();
+        (0..b.num_rows())
+            .map(|r| (lo.value(r), hi.value(r)))
+            .collect()
+    }
+
+    fn mr_lo_hi(tail: &str) -> String {
+        format!(
+            "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi ONE ROW PER MATCH {tail})"
+        )
+    }
+
+    #[tokio::test]
+    async fn extrema_presence_general_linear_edges() -> Result<()> {
+        // G4: ^(A|B)+ C with overlapping A/B and MAX(A.y) keeps General accepted_edges
+        // linear (O(N) vs O(N^2) under count-tracked extrema) and matches exact threshold.
+        let mut edges = Vec::new();
+        for (rows, cmp, expected_rows) in
+            [(64usize, "< 0", 0usize), (128, "< 0", 0), (16, "= 100", 1)]
+        {
+            let sql = format!(
+                "SELECT n FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (^ (A | B)+ C) DEFINE A AS flag = 0, B AS y = 100, C AS MAX(A.y) {cmp})"
+            );
+            let batch = make_r1_batch(rows, |i| (0, i as i64, 100, 0))?;
+            let (out, m, _) = run_probe(&sql, vec![batch], rows, &["ts"], None).await?;
+            assert_eq!(m.route_scan_generic.value(), 1, "rows={rows} cmp={cmp}");
+            assert_eq!(out.num_rows(), expected_rows, "rows={rows} cmp={cmp}");
+            if expected_rows == 1 {
+                assert_eq!(first_i64_row(&out), [rows as i64]);
+            } else {
+                edges.push(m.accepted_edges.value());
+            }
+        }
+        let [e64, e128] = edges[..] else {
+            unreachable!()
+        };
+        assert!(
+            e64 >= 64 && e128 <= e64 * 2 + e64 / 4,
+            "expected linear General accepted_edges: e64={e64}, e128={e128}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn monotone_general_failure_floor_after_lane_capacity_miss() -> Result<()> {
+        let routes = |m: &PatternMetrics| {
+            (
+                m.route_scan_specialized.value(),
+                m.route_scan_generic.value(),
+                m.replay_floor_advances.value() > 0,
+            )
+        };
+        let gap = make_r1_batch(416, |i| {
+            let f = if matches!(i, 127 | 255) {
+                9
+            } else {
+                (i % 2) as i32
+            };
+            (0, i as i64, 0, f)
+        })?;
+        let alt = make_r1_batch(256, |i| (0, i as i64, 0, (i % 2) as i32))?;
+        let nonmono =
+            make_r1_batch(160, |i| (0, i as i64, 0, if i == 159 { 2 } else { 0 }))?;
+
+        // Two failed General runs + gaps + winner under forced cooperative yields.
+        let (out, m, yields) = run_probe(
+            "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES FIRST(A.ts) AS lo, LAST(B.ts) AS hi, COUNT(A.*) AS ca, MATCH_NUMBER() AS mn \
+             ONE ROW PER MATCH PATTERN ((A | C)+ (B | D)) \
+             DEFINE A AS flag = 0, C AS flag = 1, B AS COUNT(A.*) >= 70, D AS COUNT(C.*) >= 90000)",
+            split_batches(&gap, 32),
+            32,
+            &["ts"],
+            Some(1),
+        )
+        .await?;
+        assert!(yields > 0);
+        assert_eq!(
+            (routes(&m), i64_pairs(&out)),
+            ((1, 3, true), vec![(256, 415)])
+        );
+
+        // ALL ROWS WITH UNMATCHED ROWS preserves every row across ForwardOnly promotion.
+        let (out, m, _) = run_probe(
+            "SELECT ts, c FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES CLASSIFIER() AS c ALL ROWS PER MATCH WITH UNMATCHED ROWS \
+             PATTERN ((A | C)+ (B | D)) \
+             DEFINE A AS flag = 0, C AS flag = 1, B AS COUNT(A.*) >= 90000, D AS COUNT(C.*) >= 90000)",
+            split_batches(&alt, 32),
+            32,
+            &["ts"],
+            None,
+        )
+        .await?;
+        let ts = out.column(0).as_primitive::<Int64Type>();
+        assert_eq!(routes(&m), (1, 1, true));
+        assert_eq!(
+            (
+                out.num_rows(),
+                out.column(1).null_count(),
+                ts.value(0),
+                ts.value(255)
+            ),
+            (256, 256, 0, 255)
+        );
+
+        // Genuine non-monotone Lane fork miss still retries General and finds the late winner.
+        let (out, m, _) = run_probe(
+            "SELECT lo, hi FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES FIRST(A.ts) AS lo, LAST(C.ts) AS hi ONE ROW PER MATCH \
+             PATTERN (A+ B+ C) \
+             DEFINE A AS flag = 0, B AS flag = 0 AND ts >= 135, C AS flag = 2 AND COUNT(A.*) = 20)",
+            split_batches(&nonmono, 32),
+            32,
+            &["ts"],
+            None,
+        )
+        .await?;
+        let (sp, generic, floor) = routes(&m);
+        assert!(!floor && sp == 1 && generic > 1);
+        assert_eq!(i64_pairs(&out), [(115, 159)]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn distinct_readonly_exit_copies_and_diverging_siblings_sql() -> Result<()> {
+        use crate::execution::matching::row_loop::types::{
+            reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
+        };
+
+        let b32 =
+            make_r1_batch(32, |i| (0, i as i64, 1, if i % 8 == 0 { 1 } else { 0 }))?;
+        let b4 = make_r1_batch(4, |i| (0, i as i64, (i as i32 + 1) * 10, i as i32))?;
+        let diverge = "PATTERN (^ (A | C)+ B) DEFINE A AS ts < 3, C AS ts > 0 AND ts < 3, B AS ts = 3 AND COUNT(DISTINCT A.y) = 1";
+        let mut tr = Vec::new();
+        for (label, batch, tail, budget) in [
+            (
+                "^A+ B >=31",
+                &b32,
+                "PATTERN (^ A+ B) DEFINE A AS ts >= 0, B AS COUNT(DISTINCT A.ts) >= 31",
+                None,
+            ),
+            (
+                "^A+ B >=32",
+                &b32,
+                "PATTERN (^ A+ B) DEFINE A AS ts >= 0, B AS COUNT(DISTINCT A.ts) >= 32",
+                None,
+            ),
+            (
+                "^(A|C)+ B disjoint",
+                &b32,
+                "PATTERN (^ (A | C)+ B) DEFINE A AS flag = 0, C AS flag = 1, B AS COUNT(DISTINCT A.y) >= 1000",
+                None,
+            ),
+            ("^(A|C)+ B diverge", &b4, diverge, None),
+            ("^(A|C)+ B diverge [budget=1]", &b4, diverge, Some(1)),
+        ] {
+            reset_shared_copy_counts_for_test();
+            let (out, m, pending) = run_probe(
+                &mr_lo_hi(tail),
+                vec![batch.clone()],
+                batch.num_rows(),
+                &["ts"],
+                budget,
+            )
+            .await?;
+            let (clones, pos_copies) = shared_copy_counts_for_test();
+            assert_eq!(m.route_scan_generic.value(), 1, "{label}");
+            if budget.is_some() {
+                assert!(pending > 0, "{label}: expected forced suspension");
+            }
+            let mode = if clones == 0 && pos_copies == 0 {
+                "no copies"
+            } else {
+                assert!(clones > 0 && pos_copies > 0, "{label}");
+                "forked"
+            };
+            tr.push(format!("{label} -> {mode} winners={:?}", i64_pairs(&out)));
+        }
+        assert_eq!(
+            tr.join("\n"),
+            "\
+^A+ B >=31 -> no copies winners=[(0, 31)]
+^A+ B >=32 -> no copies winners=[]
+^(A|C)+ B disjoint -> no copies winners=[]
+^(A|C)+ B diverge -> forked winners=[(0, 3)]
+^(A|C)+ B diverge [budget=1] -> forked winners=[(0, 3)]"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forward_only_continuations_bound_descriptors_binds_and_preserve_edge_cases()
+    -> Result<()> {
+        async fn assert_parity(
+            sql: &str,
+            full: &RecordBatch,
+            sort_cols: &[&str],
+            yield_budget: Option<usize>,
+            max_replays: usize,
+        ) -> Result<(RecordBatch, PatternMetrics, PatternMetrics)> {
+            let (got, m, _) =
+                run_probe(sql, split_batches(full, 4), 4, sort_cols, yield_budget)
+                    .await?;
+            let (exp, ref_m, _) = run_probe(
+                sql,
+                vec![full.clone()],
+                full.num_rows().max(1),
+                sort_cols,
+                None,
+            )
+            .await?;
+            assert_eq!(got, exp, "parity for {sql}");
+            assert!(
+                m.replay_batches.value() <= max_replays,
+                "replays={} > {max_replays} for {sql}",
+                m.replay_batches.value()
+            );
+            Ok((got, m, ref_m))
+        }
+
+        // 1. O(H) replay descriptors & binds for AVG, CandidateStart (Int32, nullable,
+        // Utf8) and RetainedRow (MIN Utf8), plus an offset-prepared FIRST control.
+        let r1_sql = |all: bool, a: &str, b: &str| {
+            let (cols, mode) = if all {
+                ("ts, n", "ALL ROWS PER MATCH")
+            } else {
+                ("n", "ONE ROW PER MATCH")
+            };
+            format!(
+                "SELECT {cols} FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS n {mode} AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS {a}, B AS {b})"
+            )
+        };
+        for n in [128usize, 256] {
+            let h = n / 4;
+            let batch = RecordBatch::try_from_iter([
+                (
+                    "ts",
+                    Arc::new(Int64Array::from_iter_values(0..n as i64)) as ArrayRef,
+                ),
+                (
+                    "y",
+                    Arc::new(Int32Array::from_iter_values(
+                        (0..n).map(|i| if i + 1 == n { 200 } else { 100 }),
+                    )) as ArrayRef,
+                ),
+                (
+                    "ny",
+                    Arc::new(Int32Array::from_iter(
+                        (0..n).map(|i| (i != 0).then_some(100)),
+                    )) as ArrayRef,
+                ),
+                (
+                    "s",
+                    Arc::new(StringArray::from_iter_values((0..n).map(|i| match i {
+                        0 => "m",
+                        i if i == n / 2 => "b",
+                        i if i + 1 == n => "z",
+                        _ => "p",
+                    }))) as ArrayRef,
+                ),
+            ])?;
+            let replay = (1, n, h, 2 * h);
+            for (all, b, expected) in [
+                (false, "y > AVG(A.y)", (0, 0, 0, h)),
+                (true, "y > AVG(A.y)", replay),
+                (false, "y > FIRST(A.y)", replay),
+                (true, "y > FIRST(A.y)", replay),
+                (false, "FIRST(A.ny) IS NULL AND y = 200", replay),
+                (false, "FIRST(A.s) = 'm' AND s = 'z'", replay),
+                (false, "MIN(A.s) = 'b' AND s = 'z'", replay),
+            ] {
+                let sql = r1_sql(all, "ts >= 0", b);
+                let (got, m, _) =
+                    assert_parity(&sql, &batch, &["ts"], None, expected.0).await?;
+                assert_eq!(got.num_rows(), if all { n } else { 1 }, "{sql}");
+                assert_eq!(
+                    (
+                        m.replay_batches.value(),
+                        m.replay_prepared_rows.value(),
+                        m.replay_key_descriptors.value(),
+                        m.bound_input_batches.value(),
+                    ),
+                    expected,
+                    "{sql}"
+                );
+            }
+            if n == 128 {
+                let offset_ctrl =
+                    r1_sql(false, "PREV(y, 1, 100) <= y AND y < 200", "y > FIRST(A.y)");
+                let (got, ctrl, _) =
+                    assert_parity(&offset_ctrl, &batch, &["ts"], None, h).await?;
+                assert_eq!(got.num_rows(), 1);
+                assert!(ctrl.replay_batches.value() >= h - 1);
+            }
+        }
+
+        // 2. Mid-head winners, General+UNMATCHED, partition+offsets, early SKIP table,
+        // failed prefix retry, F1 cross-head, zero-replay promotion, Lane empty fallback.
+        let gen_b = make_r1_batch(64, |i| {
+            (
+                0,
+                i as i64,
+                if i == 33 { 200 } else { 100 },
+                i32::from(i == 33),
+            )
+        })?;
+        for (sql, batch, sort_cols, max_rep) in [
+            (
+                mr_lo_hi("AFTER MATCH SKIP TO NEXT ROW PATTERN (A+ B) DEFINE A AS y = 100, B AS y > AVG(A.y)"),
+                make_r1_batch(64, |i| (0, i as i64, if i == 33 || i == 63 { 200 } else { 100 }, 0))?,
+                &["ts"][..],
+                3,
+            ),
+            (
+                mr_lo_hi("AFTER MATCH SKIP TO LAST A PATTERN (A+ B+ C) DEFINE A AS flag = 0, B AS flag = 1, C AS flag = 2 AND y > AVG(A.y)"),
+                make_r1_batch(64, |i| match i {
+                    29 | 61 => (0, i as i64, 300, 0),
+                    30..=32 | 62 => (0, i as i64, 150, 1),
+                    33 | 63 => (0, i as i64, 200, 2),
+                    _ => (0, i as i64, 100, 0),
+                })?,
+                &["ts"][..],
+                4,
+            ),
+            (
+                "SELECT ts, c, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES CLASSIFIER() AS c, MATCH_NUMBER() AS mn ALL ROWS PER MATCH WITH UNMATCHED ROWS AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS y = 200 AND COUNT(DISTINCT A.ts) >= 1)".into(),
+                gen_b.clone(),
+                &["ts"][..],
+                2,
+            ),
+            (
+                "SELECT p, lo, hi, py, ny FROM t MATCH_RECOGNIZE (PARTITION BY p ORDER BY ts MEASURES FIRST(ts) AS lo, LAST(ts) AS hi, PREV(y, 2, -1) AS py, NEXT(y, 1, -1) AS ny ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS PREV(y, 1, 100) <= y AND y < 200, B AS y > AVG(A.y) AND NEXT(y, 1, 0) >= 0)".into(),
+                make_r1_batch(66, |i| ((i / 22) as i64, (i % 22) as i64, if i % 22 == 21 { 200 } else { 100 }, 0))?,
+                &["p", "ts"][..],
+                3,
+            ),
+        ] {
+            let (got, _, _) = assert_parity(&sql, &batch, sort_cols, Some(1), max_rep).await?;
+            if sort_cols.len() == 2 {
+                assert_eq!(got.num_rows(), 3);
+            }
+        }
+
+        let early = make_r1_batch(48, |i| match i {
+            0..=7 | 36..=40 => (0, i as i64, 100, 0),
+            8..=34 => (0, i as i64, 100, 1),
+            _ => (0, i as i64, 100, 2),
+        })?;
+        let mut tr = Vec::new();
+        for (skip, max_rep) in
+            [("PAST LAST ROW", 2), ("TO NEXT ROW", 5), ("TO LAST A", 5)]
+        {
+            let sql = mr_lo_hi(&format!(
+                "AFTER MATCH SKIP {skip} PATTERN (A A+ (B+ C)?) DEFINE A AS flag = 0, B AS flag = 1, C AS flag = 3"
+            ));
+            let (got, _, _) =
+                assert_parity(&sql, &early, &["ts"], Some(1), max_rep).await?;
+            tr.push(format!("SKIP {skip} => {:?}", i64_pairs(&got)));
+        }
+
+        let fail_retry = make_r1_batch(64, |i| match i {
+            0 => (0, 0, 10_000, 0),
+            33 => (0, 33, 150, 1),
+            _ => (0, i as i64, 100, 0),
+        })?;
+        for (tag, b_pred) in [
+            ("avg", "y > AVG(A.y)"),
+            ("first", "y > FIRST(A.y)"),
+            ("first_gen", "COUNT(DISTINCT A.ts) >= 1 AND y > FIRST(A.y)"),
+            (
+                "first_phys",
+                "SQRT(CAST(FIRST(A.y) AS DOUBLE)) < SQRT(CAST(y AS DOUBLE))",
+            ),
+        ] {
+            let (got, _, _) = assert_parity(
+                &mr_lo_hi(&format!(
+                    "AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS {b_pred}"
+                )),
+                &fail_retry,
+                &["ts"],
+                Some(1),
+                2,
+            )
+            .await?;
+            tr.push(format!("failed_retry[{tag}] => {:?}", i64_pairs(&got)));
+        }
+
+        // Cross-head failure at row 123 invokes F1 StaticStartSearch (starts=1) + 2-row EOF tail.
+        let f1_b =
+            make_r1_batch(128, |i| (0, i as i64, 100, if i >= 123 { 2 } else { 0 }))?;
+        let (got, m, _) = assert_parity("SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C) DEFINE A AS flag = 0, B AS flag = 0, C AS flag = 1)", &f1_b, &["ts"], Some(1), 2).await?;
+        assert_eq!(
+            (
+                got.num_rows(),
+                m.replay_batches.value(),
+                m.replay_prepared_rows.value(),
+                m.candidate_starts.value(),
+                m.route_scan_specialized.value(),
+            ),
+            (0, 2, 122, 1, 1)
+        );
+
+        // Failure at row 33 promotes to Full without replaying 0..32 (only 1-row EOF tail).
+        let promo_b =
+            make_r1_batch(36, |i| (0, i as i64, 100, if i < 33 { 0 } else { 2 }))?;
+        let (got, m, _) = assert_parity("SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B) DEFINE A AS flag = 0, B AS flag = 1)", &promo_b, &["ts"], None, 1).await?;
+        assert_eq!(
+            (
+                got.num_rows(),
+                m.replay_batches.value(),
+                m.replay_prepared_rows.value()
+            ),
+            (0, 1, 1)
+        );
+
+        // Nullable Lane empty fallback keeps exhausted Lane until rebind (spec=64 matches ref).
+        let (_, m, ref_m) = assert_parity("SELECT ts, mn FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES MATCH_NUMBER() AS mn ALL ROWS PER MATCH SHOW EMPTY MATCHES AFTER MATCH SKIP PAST LAST ROW PATTERN ((A+ B)?) DEFINE A AS flag = 0, B AS flag = 2)", &gen_b, &["ts"], Some(1), 4).await?;
+        let counts = |p: &PatternMetrics| {
+            (
+                p.route_scan_specialized.value(),
+                p.route_scan_generic.value(),
+                p.candidate_starts.value(),
+            )
+        };
+        assert_eq!(counts(&m), (64, 63, 63));
+        assert_eq!(counts(&m), counts(&ref_m));
+
+        assert_eq!(
+            tr.join("\n"),
+            "\
+SKIP PAST LAST ROW => [(0, 7), (36, 40)]
+SKIP TO NEXT ROW => [(0, 7), (1, 7), (2, 7), (3, 7), (4, 7), (5, 7), (6, 7), (36, 40), (37, 40), (38, 40), (39, 40)]
+SKIP TO LAST A => [(0, 7), (36, 40)]
+failed_retry[avg] => [(1, 33)]
+failed_retry[first] => [(1, 33)]
+failed_retry[first_gen] => [(1, 33)]
+failed_retry[first_phys] => [(1, 33)]"
         );
         Ok(())
     }

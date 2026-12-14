@@ -186,7 +186,7 @@ plan, numbering, and cleanup boundaries.
 | Strategy | Use | Fallback |
 | --- | --- | --- |
 | Direct linear scan | Eligible Lane programs over prepared membership or typed candidate state. | Unresolved forks, demanded predicates, or higher-priority empty alternatives replay on Lane or General NFA. |
-| Lane scan | Admitted graph and compressed-path program in fixed bounded storage without the general path arena (static or register/navigation-backed stateful). | Unsupported graphs/state select General at plan time; optimistic capacity misses replay the start on General and stay on General for that partition. |
+| Lane scan | Admitted graph and compressed-path program in fixed bounded storage without the general path arena (static or register/navigation-backed stateful). | Unsupported graphs/state select General at plan time; optimistic capacity misses replay the start on General and disable Lane scan for that partition (zero-run direct suffix reuse may still serve later closed runs). |
 | General NFA | Handles every valid executable program that does not pass a specialization gate. | — (complete fallback). |
 
 For direct linear scans, compiled edges track immediate-acceptance priority and
@@ -195,15 +195,20 @@ spans, per-symbol counts, or first/last endpoints avoids allocating classifier
 history (`output.compact_matches` counts winners published from compact
 histories). See [`collection/direct.rs`](../../match-recognize/src/execution/matching/collection/direct.rs).
 
-Uncapped, unanchored single-step terminal repeats with memoryless static
-predicates also reuse closed suffixes inside this driver. Entry and every
-accepting target must have identical ordered continuation lists, so overlapping
-symbols choose the same first enabled branch independently of the match start.
+Uncapped, unanchored single-step terminal repeats (`m >= 1`) with memoryless
+static predicates also reuse closed suffixes inside this driver. Every
+compulsory non-accepting layer and every accepting target must share the same
+ordered continuation choices, with identical destinations at each depth and in
+the accepting self-loop, so overlapping choices choose the same first enabled
+branch independently of the match start both before and after acceptance.
+The closed suffix retires once fewer than `min_match_rows` rows remain, and
+skippable short runs (`< m` before a gap) advance directly past the failed run.
 The driver discovers the run once, then peels requested symbol counts and
 endpoints in amortized O((1 + requested symbols) × run length) work. Captures
-keep their existing memory reservation. Completed-run and peel-search cursors
-survive yields and output flushes; input retention includes an unfinished peel.
-Open batches and discovery yields hand the unpublished start to resumable Lane.
+keep their existing memory reservation. Completed-run, discovery, and peel-search cursors survive yields and output
+flushes across retained batches; input retention includes an unfinished peel.
+Open head boundaries still hand the unpublished start to resumable Lane (or
+General if Lane was disabled on that partition by a capacity miss).
 Transcript-dependent output and `SKIP PAST LAST ROW` keep ordinary execution.
 
 <a id="start-guards"></a>
@@ -386,6 +391,33 @@ have observable effects.
 For closed end-anchored searches, an interior-reachability proof can also skip
 starts before the contiguous trailing suffix of the pattern's static alphabet.
 
+### Greedy prefixes with aggregate conditions
+
+For a static greedy prefix such as `A+` or `(A | C){2,}`, extending a
+later start back to the beginning of the run preserves its symbol choices.
+At a given exit row each prefix aggregate then sees a superset of its inputs.
+For example, if `latency >= MIN(A.latency)` fails, dropping earlier rows
+can only raise the minimum or leave it unchanged. An all-NULL suffix yields
+NULL, which also fails.
+
+The Lane compiler checks that every continuing edge uses a prefix symbol.
+Each terminal exit outside the prefix must leave registers unchanged and
+be static or have a direct predicate that stays rejected on subsets. This
+covers alternatives such as `(A | C)+ (B | D)`. DirectLinear, inline forks
+and resumable Lane scans can skip the failed run. After a winner they can
+advance past its losing extension only with `SKIP PAST LAST ROW`.
+
+The compiler tracks which way values can move as the prefix shrinks.
+`MIN` can increase, while `MAX` and `COUNT` can decrease. Ordered comparisons
+can combine two aggregates, and `AND` or `OR` can combine these tests with
+static guards. For example, with `INT` inputs,
+`MAX(A.x)::BIGINT >= 2 * MIN(A.x)::BIGINT + 3` qualifies. Integer bounds
+must prove that every intermediate fits its declared width. Direct floating
+extrema use the same NaN ordering as comparisons. Decimal128 extrema can
+also be compared directly. Floating arithmetic, possible integer wraparound,
+non-strict tests such as `MIN(A.x) IS NULL`, and evaluations that could
+raise errors or have side effects retain ordinary retries.
+
 <a id="optimistic-capacity-admission"></a>
 
 ### Optimistic capacity admission
@@ -404,6 +436,10 @@ discards the unpublished attempt, releases Lane storage, and restarts General at
 the same absolute row using retained input (preserving completed work and
 cancellation accounting). Subsequent starts in that logical partition stay on
 General across batch boundaries; the next logical partition may try Lane again.
+For monotone-exit programs (`can_prune_aggregate_prefix`), a failed General
+attempt after a capacity miss still advances its replay floor to the final
+dispatch row (`next_unread - 1`), skipping earlier starts reached through the
+static prefix.
 SQL evaluation errors, cancellation, and memory-pool failures propagate
 normally.
 

@@ -42,6 +42,7 @@ use crate::execution::matching::ResolvedInputColumn;
 use crate::execution::matching::row_loop::arena::SingleRowArrayArena;
 use crate::execution::matching::{ExecutableUserSymbolProgram, PatternMatcher};
 use crate::execution::storage::collection::BatchCollection;
+use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 
 /// Reusable row values, aggregate results, and temporary evaluation buffers.
 /// Keeping them separate lets the row loop borrow the engine and its buffers
@@ -209,6 +210,7 @@ pub(crate) struct AggregateEngine<'a, 'state> {
     pub(crate) matcher: &'a PatternMatcher,
     pub(crate) variant: &'a ExecutablePatternVariant,
     pub(crate) input_buffer: &'a BatchCollection,
+    pub(crate) history_buffer: Option<&'a SharedHistoryBuffer>,
     pub(crate) managed_agg_indices: &'a [ResolvedInputColumn],
 
     // Mutable state
@@ -248,6 +250,7 @@ impl<'a, 'state> AggregateEngine<'a, 'state> {
             matcher,
             variant,
             input_buffer,
+            history_buffer: None,
             managed_agg_indices,
             state,
             define_cache_gen,

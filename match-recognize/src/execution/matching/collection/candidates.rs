@@ -25,6 +25,7 @@ use super::boundary::*;
 use crate::execution::matching::row_loop::lane_scan::start_search::{
     StaticSearchStep, StaticStartSearch, graph_work_threshold,
 };
+use crate::execution::matching::row_loop::state::HeadProviderMode;
 
 pub(super) enum ScanWinner {
     Lane(AcceptingCandidate),
@@ -107,6 +108,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         // Direct suffixes may be parked between ordinary candidate transactions.
         self.scan_ctx.direct_suffix = None;
         self.scan_ctx.static_start_search = None;
+        self.scan_ctx.head_mode = HeadProviderMode::Full;
         self.scan_ctx.collection.poison();
         Err(primary_error)
     }
@@ -126,7 +128,10 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 .saturating_add(self.scan_ctx.scan_state.current_row),
         };
         // Start at the replay floor. It may already be past the failed span.
-        if next_row < self.end_row
+        // Inside an anchor sub-window, widen to the remaining cutoff-bounded
+        // start range once so one search covers every later start.
+        let search_end = self.search_end_row.unwrap_or(self.end_row);
+        if next_row < search_end
             && !self.scan_ctx.scan_state.rejected_payload
             && self.scan_ctx.static_start_search.is_none()
             && self.min_match_rows > 0
@@ -136,12 +141,15 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         {
             self.scan_ctx.static_start_search = StaticStartSearch::try_new(
                 self.variant(),
-                next_row..self.end_row,
+                next_row..search_end,
                 self.read_end_row,
                 self.setup.final_flush,
                 scan_end,
                 &self.scan_ctx.lane_state_memory,
             )?;
+            if self.scan_ctx.static_start_search.is_some() {
+                self.end_row = search_end;
+            }
         }
         if matches!(self.skip_direct, SkipDirect::Failed { .. }) {
             self.skip_direct = SkipDirect::None;
@@ -223,19 +231,43 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             scan_min_retained = frontiers.min_retained_input_abs().as_u64(),
             output_min_unfinalized:? = unmatched_retention_floor;
             "candidate at {}: {:?}", self.row_idx, boundary);
+        let stop_at_candidate = |ctx: &mut ScanContext, row_idx| {
+            ctx.cursor = NextMatchCursor { row_idx };
+            Ok(Step::Stop(ComputeStep::Complete))
+        };
         match boundary {
             Boundary::NeedPrecedence | Boundary::NeedNext => {
-                self.scan_ctx.cursor = NextMatchCursor {
-                    row_idx: self.row_idx,
-                };
-                Ok(Step::Stop(ComputeStep::Complete))
+                stop_at_candidate(self.scan_ctx, self.row_idx)
             }
-            Boundary::NoMatch => Ok(Step::Failed(absolute_row_to_usize(
-                frontiers.replay_start_abs(),
-                "candidate replay start",
-            )?)),
+            Boundary::NoMatch => {
+                let mut replay_start = frontiers.replay_start_abs();
+                if !lane
+                    && self.scan_ctx.partition.lane_disabled
+                    && self.variant().can_prune_aggregate_prefix(self.matcher)
+                {
+                    // Every earlier start can be reached through a static prefix.
+                    // Keep the final dispatch row: a dead terminal may have
+                    // survived one step.
+                    replay_start = replay_start.max(AbsoluteRow::new(
+                        frontiers.next_unread_abs().as_u64().saturating_sub(1),
+                    ));
+                }
+                if self.scan_ctx.request_head_replay(Some(replay_start)) {
+                    return stop_at_candidate(self.scan_ctx, self.row_idx);
+                }
+                if replay_start > frontiers.replay_start_abs() {
+                    self.metrics.replay_floor_advances.add(1);
+                }
+                Ok(Step::Failed(absolute_row_to_usize(
+                    replay_start,
+                    "candidate replay start",
+                )?))
+            }
             Boundary::Commit => {
                 let candidate = incumbent.expect("commit requires an incumbent");
+                if self.scan_ctx.request_head_replay(None) {
+                    return stop_at_candidate(self.scan_ctx, self.row_idx);
+                }
                 Ok(Step::Selected(if lane {
                     ScanWinner::Lane(candidate)
                 } else {
@@ -523,6 +555,17 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         self.inline_only = false;
         if self.run_scan(scan_in_progress)? == ComputeStep::Yield {
             return Ok(Step::Stop(self.yield_progress(ComputeStep::Yield)?));
+        }
+        if matches!(self.scan_ctx.head_mode, HeadProviderMode::ReplayFrom(_)) {
+            if self.scan_ctx.has_live_continuation() {
+                self.checkpoint_live_continuation()?;
+                self.scan_ctx.cursor = NextMatchCursor {
+                    row_idx: self.row_idx,
+                };
+            } else {
+                self.candidate_cleanup_finalized = true;
+            }
+            return Ok(Step::Stop(ComputeStep::Complete));
         }
         let local_lane = self.scan_ctx.lane_candidate_is_live()
             && !self.scan_ctx.has_live_continuation();
@@ -896,6 +939,12 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
             source: ScanSource {
                 provider: &self.setup.provider,
                 input_buffer: self.setup.input_buffer,
+                history_buffer: self.setup.history_buffer.filter(|_| {
+                    matches!(
+                        self.scan_ctx.head_mode,
+                        HeadProviderMode::ForwardOnly { .. }
+                    )
+                }),
             },
             range: ScanRange {
                 row_idx: provider_row,
@@ -987,29 +1036,35 @@ mod tests {
         ab_pattern_fixture(a, b, ab_pattern(), |_| {})
     }
 
-    fn ab_batch(
-        a: Vec<bool>,
-        b: Vec<bool>,
+    fn packed_symbols_batch(
+        symbols: &[(&str, &[bool])],
     ) -> Result<datafusion::arrow::record_batch::RecordBatch> {
         use datafusion::arrow::array::{
             ArrayRef, BooleanArray, UInt32Array, UInt64Array,
         };
         use datafusion::arrow::record_batch::RecordBatch;
-        let rows = a.len();
-        let packed = UInt64Array::from_iter_values(
-            a.iter()
-                .zip(&b)
-                .map(|(&a, &b)| (u64::from(a) << 1) | (u64::from(b) << 2)),
-        );
-        Ok(RecordBatch::try_from_iter([
-            (
-                "id",
-                Arc::new(UInt32Array::from_iter_values(0..rows as u32)) as ArrayRef,
-            ),
-            ("__mr_symbol_a", Arc::new(BooleanArray::from(a)) as ArrayRef),
-            ("__mr_symbol_b", Arc::new(BooleanArray::from(b)) as ArrayRef),
-            ("packed", Arc::new(packed) as ArrayRef),
-        ])?)
+        let rows = symbols[0].1.len();
+        let packed = UInt64Array::from_iter_values((0..rows).map(|row| {
+            symbols
+                .iter()
+                .enumerate()
+                .fold(0u64, |mask, (idx, (_, flags))| {
+                    mask | (u64::from(flags[row]) << (idx + 1))
+                })
+        }));
+        let mut cols: Vec<(String, ArrayRef)> = Vec::with_capacity(symbols.len() + 2);
+        cols.push((
+            "id".into(),
+            Arc::new(UInt32Array::from_iter_values(0..rows as u32)),
+        ));
+        for &(name, flags) in symbols {
+            cols.push((
+                crate::core::symbol_col_name(name),
+                Arc::new(BooleanArray::from(flags.to_vec())),
+            ));
+        }
+        cols.push(("packed".into(), Arc::new(packed)));
+        Ok(RecordBatch::try_from_iter(cols)?)
     }
 
     fn ab_pattern_fixture(
@@ -1018,23 +1073,30 @@ mod tests {
         pattern: Pattern,
         configure: impl FnOnce(&mut ExecutableMatchProgramInput),
     ) -> Result<CollectionTestDriver> {
+        packed_pattern_fixture(&[("A", &a), ("B", &b)], pattern, configure)
+    }
+
+    fn packed_pattern_fixture(
+        symbols: &[(&str, &[bool])],
+        pattern: Pattern,
+        configure: impl FnOnce(&mut ExecutableMatchProgramInput),
+    ) -> Result<CollectionTestDriver> {
         use crate::core::vm::RegisterLayout;
         use crate::core::{NormalizedPattern, RowsPerMatch};
         use crate::execution::matching::{
             test_output_program, test_symbol_programs_with_vm_for_automaton,
         };
-        let rows = a.len();
-        let batch = ab_batch(a, b)?;
+        let rows = symbols[0].1.len();
+        let batch = packed_symbols_batch(symbols)?;
+        let names: Vec<String> = symbols.iter().map(|&(n, _)| n.into()).collect();
         let pattern = NormalizedPattern::Ast(pattern);
-        let compiled = Arc::new(crate::nfa::CompiledAutomaton::compile(
-            &pattern,
-            &["A".into(), "B".into()],
-        )?);
+        let compiled =
+            Arc::new(crate::nfa::CompiledAutomaton::compile(&pattern, &names)?);
         let programs = test_symbol_programs_with_vm_for_automaton(
             &compiled,
             &[],
             &[],
-            vec![vec![], vec![]],
+            vec![vec![]; symbols.len()],
             RegisterLayout::empty_compact(0),
         );
         let output = test_output_program(&batch, &compiled, vec![], RowsPerMatch::OneRow);
@@ -1045,7 +1107,7 @@ mod tests {
             pattern,
             compiled,
             &config,
-            rows,
+            rows.max(16),
             output,
             |input| {
                 input.symbols.symbol_programs = programs;
@@ -1053,7 +1115,7 @@ mod tests {
                 configure(input);
             },
         )?;
-        driver.matcher.program.packed_lane_column = Some(3);
+        driver.matcher.program.packed_lane_column = Some(symbols.len() + 1);
         let slots = driver.matcher.bound_input_slots();
         let memory = crate::execution::common::memory::new_unbounded_state_memory();
         while !driver
@@ -1452,6 +1514,92 @@ mod tests {
                     &[rows as u32 - 3, rows as u32 - 2]
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_jump_anchor_windows_share_one_search_across_remaining_starts() -> Result<()>
+    {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::UInt32Type;
+
+        let sym = |s: &str| Pattern::Symbol(Symbol::Named(s.into()));
+        let pattern = Pattern::Concat(vec![
+            sym("A"),
+            sym("B"),
+            Pattern::Repetition(Box::new(sym("C")), RepetitionQuantifier::OneOrMore),
+            sym("D"),
+            sym("E"),
+        ]);
+        let run = |rows: usize, stride: usize, late_winner: bool| -> Result<_> {
+            let (a, b) = (
+                vec![true; rows],
+                (0..rows).map(|r| r % stride == 0).collect::<Vec<_>>(),
+            );
+            let (mut c, mut d, mut e) =
+                (vec![true; rows], vec![false; rows], vec![false; rows]);
+            if late_winner {
+                c[rows / 2 + 1] = false;
+            }
+            d[rows - 2] = true;
+            e[if late_winner { rows - 1 } else { rows - 4 }] = true;
+            let mut driver = packed_pattern_fixture(
+                &[("A", &a), ("B", &b), ("C", &c), ("D", &d), ("E", &e)],
+                pattern.clone(),
+                |_| {},
+            )?;
+            let clauses = driver
+                .matcher
+                .program
+                .automaton()
+                .required_anchors()
+                .iter()
+                .map(|cl| crate::nfa::RequiredAnchor {
+                    mask: cl.mask << 1,
+                    ..*cl
+                })
+                .collect();
+            driver.matcher.program.packed_anchors = Some(Arc::new(PackedAnchors {
+                column: 6,
+                clauses,
+                start_mask: 2,
+                bounded_jump: true,
+            }));
+            let (mut saw_search, mut completed) = (false, false);
+            for _ in 0..rows * 32 {
+                let step = driver.step(YieldPolicy::from_test_budget(7), None)?;
+                saw_search |= driver
+                    .scratch
+                    .as_ref()
+                    .is_some_and(|s| s.static_start_search.is_some());
+                if step == ComputeStep::Complete {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed && saw_search);
+            let s = driver.scratch.as_ref().unwrap();
+            let (work, matches) =
+                (scan_work(s), (s.partition.next_match_number - 1) as usize);
+            driver.flush_output(rows, true, None)?;
+            let span = (!driver.pending_output.is_empty()).then(|| {
+                let out = driver.concat_output();
+                let ids = out.column(0).as_primitive::<UInt32Type>().values();
+                (ids[0], *ids.last().unwrap())
+            });
+            Ok((work, span, matches))
+        };
+
+        for (stride, expected_late) in [(16, (527, 1023)), (2, (513, 1023))] {
+            let (work_1024, span_fail, m_fail) = run(1024, stride, false)?;
+            let (work_2048, span_fail2, m_fail2) = run(2048, stride, false)?;
+            assert_eq!((span_fail, m_fail, span_fail2, m_fail2), (None, 0, None, 0));
+            assert!(
+                work_1024 >= 1024 && work_2048 <= work_1024 * 2 + work_1024 / 4,
+                "stride={stride}: work_1024={work_1024}, work_2048={work_2048}"
+            );
+            assert_eq!(run(1024, stride, true)?.1, Some(expected_late));
         }
         Ok(())
     }

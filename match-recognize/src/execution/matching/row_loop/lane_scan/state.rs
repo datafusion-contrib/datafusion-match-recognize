@@ -44,7 +44,7 @@ pub(super) enum DirectScan {
     Disabled,
 }
 
-/// Per-row safe next-start floor tracking for static Lane scans (used on
+/// Per-row safe next-start floor tracking for Lane scans (used on
 /// candidate failure, and under `SKIP PAST LAST ROW` after an early incumbent).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum LaneReplayFloorMode {

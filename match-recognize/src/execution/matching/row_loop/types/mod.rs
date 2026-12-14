@@ -50,6 +50,10 @@ fn try_compare_position_tracking<E: crate::core::PositionHistoryEntry>(
 ) -> Result<bool> {
     match (a, b) {
         (Some(pa), Some(pb)) => {
+            if pa.shares_storage(pb) {
+                completed(1)?;
+                return Ok(true);
+            }
             if pa.iter().len() != pb.iter().len() {
                 completed(1)?;
                 return Ok(false);
@@ -79,4 +83,7 @@ fn try_compare_position_tracking<E: crate::core::PositionHistoryEntry>(
 pub(crate) use shared_sets::{AccountedCowSlice, SharedRegisterFrame};
 
 #[cfg(test)]
-pub(crate) use shared_sets::SharedNavigationFrame;
+pub(crate) use shared_sets::{
+    SharedNavigationFrame, consuming_fail_on_eval_udaf,
+    reset_shared_copy_counts_for_test, shared_copy_counts_for_test,
+};

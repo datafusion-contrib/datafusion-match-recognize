@@ -236,6 +236,40 @@ pub(crate) struct DeferredPredicateProgram {
     pub(crate) extra_columns: Vec<usize>,
 }
 
+fn operation_is_grouping_invariant(
+    op: &DeferredAggregateOperation,
+    types: &[DataType],
+) -> bool {
+    use crate::execution::common::expression::exact_supported_builtin;
+
+    let agg = &op.lowered.aggregate;
+    if agg.is_distinct() || !agg.order_bys().is_empty() {
+        return false;
+    }
+    let Some(name) = exact_supported_builtin(agg.fun()) else {
+        return false;
+    };
+    match (name, &types[..op.input_exprs.len()]) {
+        ("count" | "bool_and" | "bool_or", _) => true,
+        ("sum", [ty]) => ty.is_integer(),
+        ("min" | "max", [ty]) => {
+            ty.is_integer()
+                || matches!(
+                    ty,
+                    DataType::Boolean
+                        | DataType::Utf8
+                        | DataType::LargeUtf8
+                        | DataType::Utf8View
+                        | DataType::Binary
+                        | DataType::LargeBinary
+                        | DataType::BinaryView
+                        | DataType::FixedSizeBinary(_)
+                )
+        }
+        _ => false,
+    }
+}
+
 /// Only the operations and direct history values demanded by one symbol.
 pub(crate) struct DeferredSymbolPredicateProgram {
     pub(crate) operation_indices: Vec<usize>,
@@ -394,6 +428,9 @@ impl Debug for DeferredEvaluatorFactory {
 pub(super) struct BoundHistoryOperation {
     pub(super) planned: DeferredAggregateOperation,
     pub(super) types: Vec<DataType>,
+    /// True when the operation is an immutable built-in invariant to how rows
+    /// are grouped across `update_batch` calls.
+    pub(super) grouping_invariant: bool,
 }
 
 /// Physical expression bindings shared by every scan of the same plan.
@@ -488,8 +525,14 @@ impl BoundHistoryProgram {
                             expr.return_field(&history.schema)
                                 .map(|field| field.data_type().clone())
                         })
-                        .collect::<Result<_>>()?;
-                    Ok(BoundHistoryOperation { planned, types })
+                        .collect::<Result<Vec<_>>>()?;
+                    let grouping_invariant =
+                        operation_is_grouping_invariant(&planned, &types);
+                    Ok(BoundHistoryOperation {
+                        planned,
+                        types,
+                        grouping_invariant,
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?,
             history,

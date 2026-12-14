@@ -817,6 +817,7 @@ fn test_session<'a, 'ctx>(
         source: ScanSource {
             provider,
             input_buffer: input,
+            history_buffer: None,
         },
         range: ScanRange {
             row_idx: 0,
@@ -1785,4 +1786,104 @@ fn cancelled_forked_managed_and_history_work_retries_exactly() {
         WIDE_AGGREGATE_PROGRAMS,
         1,
     );
+}
+
+#[test]
+fn opaque_custom_udaf_preserves_consuming_state_and_callback_errors() {
+    use crate::core::RepetitionQuantifier;
+    use crate::execution::matching::row_loop::types::{
+        consuming_fail_on_eval_udaf, reset_shared_copy_counts_for_test,
+        shared_copy_counts_for_test,
+    };
+    use datafusion::logical_expr::Operator;
+    use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+    use datafusion::scalar::ScalarValue;
+
+    let normalized = NormalizedPattern::Ast(Pattern::Concat(vec![
+        Pattern::Symbol(Symbol::Start),
+        Pattern::Repetition(
+            Box::new(Pattern::Symbol(Symbol::Named("A".into()))),
+            RepetitionQuantifier::OneOrMore,
+        ),
+        Pattern::Symbol(Symbol::Named("B".into())),
+    ]));
+    let compiled = Arc::new(
+        CompiledAutomaton::compile(&normalized, &["A".into(), "B".into()]).unwrap(),
+    );
+    let (sym_a, sym_b) = (
+        SymbolId::try_new(1, compiled.num_symbols()).unwrap(),
+        SymbolId::try_new(2, compiled.num_symbols()).unwrap(),
+    );
+    let agg_col = managed_aggregate_col_name(0);
+    // Two rows: row 0 A = eval #1, row 1 A = eval #2, row 1 B = eval #3.
+    let batch = RecordBatch::try_from_iter([
+        ("t", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+        (
+            "__mr_symbol_a",
+            Arc::new(BooleanArray::from(vec![true, true])),
+        ),
+        (agg_col.as_str(), Arc::new(Int64Array::from(vec![0, 0]))),
+    ])
+    .unwrap();
+    let schema = batch.schema();
+    // Named "count" to prove pure-builtin detection uses Arc::ptr_eq, not name.
+    let (udaf, eval_calls) = consuming_fail_on_eval_udaf("count", 3);
+    let agg_expr = Arc::new(
+        AggregateExprBuilder::new(udaf, vec![Arc::new(Column::new("t", 0))])
+            .schema(Arc::clone(&schema))
+            .alias(&agg_col)
+            .distinct()
+            .build()
+            .unwrap(),
+    );
+    let agg_program = AggregateProgram::try_new(
+        AggregateId::try_new(0, 1).unwrap(),
+        Arc::clone(&agg_expr),
+        agg_expr.name().to_owned(),
+        ManagedAggregateBackend::Accumulator,
+        AccumulatorInputMode::Batch,
+        false,
+        ResolvedInputColumn::new_validated(2),
+        Some(sym_a),
+        schema.as_ref(),
+    )
+    .unwrap();
+    let b_pred: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+        Arc::new(Column::new(&agg_col, 2)),
+        Operator::GtEq,
+        Arc::new(Literal::new(ScalarValue::Int64(Some(100)))),
+    ));
+    let symbol_programs =
+        test_symbol_programs_for_automaton(&compiled, &[(sym_b, b_pred)], 1);
+    let matcher = build_test_matcher(
+        Arc::clone(&schema),
+        normalized,
+        compiled,
+        &MatchRecognizeConfig::default(),
+        move |input| {
+            input.aggregate_programs = vec![agg_program];
+            input.symbols.symbol_programs = symbol_programs;
+        },
+    )
+    .unwrap();
+    let tables = matcher.program.aggregate_hot_tables();
+    assert!(
+        !tables.all_pure_builtin_accumulators && !tables.readonly_primitive_snapshots
+    );
+    let collection = BatchCollection::try_new(vec![batch], schema).unwrap();
+    let provider = MultiBatchBoolColumns::from_columns(
+        vec![None, Some(BooleanArray::from(vec![true, true])), None],
+        vec![],
+        vec![],
+        2,
+    );
+    let mut ctx = initialized_scan_context(&matcher);
+    let mut session = test_session(&matcher, &provider, &collection, &mut ctx);
+    session.range.read_end_row = 2;
+    session.range.has_virtual_row = true;
+    reset_shared_copy_counts_for_test();
+    let err = matcher.start_candidate_scan(session).unwrap_err();
+    assert!(err.to_string().contains("custom evaluate error"), "{err}");
+    assert_eq!(eval_calls.load(Ordering::SeqCst), 3);
+    assert!(shared_copy_counts_for_test().0 > 0);
 }

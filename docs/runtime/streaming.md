@@ -84,13 +84,18 @@ across batches. With `SKIP PAST LAST ROW`, any later winner ends farther ahead.
 The matcher keeps an unfinished extension for possible retries.
 For example, in `(A B)+`, a failed `B` can make the preceding `A` the next start.
 
-To guarantee bounded memory on an endless stream, every reachable cycle in
-that scan must visit an accepting state. Both `(A B)+` and `B A{4,}` qualify
-with suitable predicates such as `A AS MAX(A.qty) - MIN(A.qty) <= 40`.
-Stateful `A+ B` can wait arbitrarily long for its first `B`, so retries may
-need the entire prefix. Static patterns have separate proofs for skipping
-failed starts. Even with bounded memory, a greedy match can delay output
-until the run ends.
+Memory stays bounded on an endless stream if every reachable cycle visits
+an accepting state. Both `(A B)+` and `B A{4,}` qualify with suitable
+predicates such as `A AS MAX(A.qty) - MIN(A.qty) <= 40`.
+
+A static greedy prefix with a [monotone aggregate condition](matching.md#greedy-prefixes-with-aggregate-conditions)
+can also release rows before its first winner. For example, `A+ B` with
+`A AS qty > 0, B AS qty >= MIN(A.qty)` on integers can discard earlier
+batches while waiting for `B`. Reversing the comparison can make a later
+start succeed, so the matcher may need the entire prefix. Branching prefixes
+can also skip retries, but a scan that may restart on General must retain
+its input. Eviction still requires proven Lane capacity. Even with bounded
+memory, a greedy match can delay output until the run ends.
 
 Boundary-only programs, `ALL ROWS PER MATCH WITH UNMATCHED ROWS`, and unbounded
 patterns that lack bounded streaming storage (such as
@@ -136,6 +141,16 @@ retained history       new physical head       buffered future
 |---------------- compute extent [6, 12) -----|
 ```
 
+When a live continuation has no deferred history operations and spans a single
+continuing open tail, the driver may first bind a forward-only compute extent
+covering just the new physical head `[8, 12)` while leaving the retained-input
+floor unchanged in history. When the head uses the unshifted history schema and
+replay-free eviction is off, `CandidateStart` and `RetainedRow` reads/updates
+borrow rows before `origin` directly from retained history; offset-prepared
+heads remain restricted to current-row-only continuations. Any retry, Lane
+fallback, or match emission that needs earlier rows stops the forward pass and
+replays the full compute extent from the retained floor on demand.
+
 During a synchronous scan, the start guard, candidate scanner and output
 encoder borrow one view of these rows. Extending a key or reading the next
 physical head builds a new view. A suspended match keeps its absolute positions
@@ -152,9 +167,11 @@ The ranges have distinct meanings:
 
 Coordinates stored across calls are absolute and zero-based, so they remain
 valid when old batches are released. Each half-open range includes its start
-and excludes its end. A compute extent must contain the complete saved frontiers
-and required lookbehind. Missing context is an error; the matcher never clamps
-a saved coordinate or resumes with less history.
+and excludes its end. Ordinary compute extents must contain the complete saved
+frontiers and required lookbehind, and forward-only compute extents still
+validate that their origin does not pass the next unread row. Missing context
+is an error; the matcher never clamps a saved coordinate or resumes with less
+history than the active mode requires.
 
 Rows needed by live candidates, history, lookbehind, and unpublished output
 remain retained. On bounded sources, long live matches that cannot evict history

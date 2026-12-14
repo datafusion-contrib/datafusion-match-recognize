@@ -92,6 +92,10 @@ pub struct PatternMetrics {
     pub(crate) eviction_pin_sizing_chunks: Count,
     #[cfg(test)]
     pub(crate) eviction_pin_copy_chunks: Count,
+    #[cfg(test)]
+    pub(crate) replay_key_descriptors: Count,
+    #[cfg(test)]
+    pub(crate) bound_input_batches: Count,
     poll_time_max: Arc<PollTimeMax>,
     pub route_scan_specialized: Count,
     pub route_scan_generic: Count,
@@ -201,6 +205,10 @@ impl PatternMetrics {
             eviction_pin_sizing_chunks: Count::default(),
             #[cfg(test)]
             eviction_pin_copy_chunks: Count::default(),
+            #[cfg(test)]
+            replay_key_descriptors: Count::default(),
+            #[cfg(test)]
+            bound_input_batches: Count::default(),
             route_scan_specialized: count("route.scan.specialized"),
             route_scan_generic: count("route.scan.generic"),
             route_evaluator_static: count("route.evaluator.static"),

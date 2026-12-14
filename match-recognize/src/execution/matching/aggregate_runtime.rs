@@ -64,6 +64,57 @@ impl ManagedAccumulatorEvaluator {
             aggregators: aggregators.into(),
         }
     }
+
+    /// True when every managed accumulator is an immutable DataFusion built-in
+    /// whose `evaluate()` is pure and idempotent on unchanged state.
+    pub(crate) fn all_pure_builtin_accumulators(
+        factories: &[Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>],
+    ) -> bool {
+        use crate::execution::common::expression::exact_supported_builtin;
+
+        factories
+            .iter()
+            .all(|factory| exact_supported_builtin(factory.fun()).is_some())
+    }
+
+    /// Whether `symbol` updates none of the managed accumulators.
+    #[inline]
+    pub(crate) fn symbol_updates_no_aggregates(&self, symbol: SymbolId) -> bool {
+        !self
+            .aggregators
+            .iter()
+            .any(|agg| should_update_for_symbol(agg.symbol_id, symbol))
+    }
+
+    /// Hydrate scalar scratch from a complete pre-transition primitive snapshot
+    /// when this symbol updates no managed accumulator.
+    pub(crate) fn hydrate_from_primitive_snapshot<Report>(
+        &self,
+        snapshot: &[AggregateValue],
+        out_results: &mut Vec<ScalarValue>,
+        report_completed_work: &mut Report,
+    ) -> Result<bool>
+    where
+        Report: FnMut(usize) -> Result<()>,
+    {
+        if snapshot.len() != self.aggregators.len() {
+            return Ok(false);
+        }
+        out_results.clear();
+        let mut work = CoarseWorkCounter::new();
+        let hydrate_result = (|| {
+            for (agg, &value) in self.aggregators.iter().zip(snapshot.iter()) {
+                let scalar = value.to_scalar(&agg.output_type);
+                let accounting = work.complete_one(report_completed_work);
+                let scalar = scalar?;
+                accounting?;
+                out_results.push(scalar);
+            }
+            Ok(())
+        })();
+        work.finish_result(hydrate_result, report_completed_work)?;
+        Ok(true)
+    }
 }
 
 impl ManagedAccumulatorEvaluator {

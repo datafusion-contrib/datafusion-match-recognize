@@ -67,6 +67,15 @@ impl DirectHistory {
         self.captures.as_mut()
     }
 
+    pub(crate) fn matches_suffix_demand(&self, demand: ClassifierDemand) -> bool {
+        matches!(
+            demand,
+            ClassifierDemand::Symbols(mask)
+                if self.extent_only
+                    && self.captures.as_ref().map_or(0, SymbolCaptures::mask) == mask
+        )
+    }
+
     pub(crate) fn tracks_runs(&self) -> bool {
         !self.extent_only
     }

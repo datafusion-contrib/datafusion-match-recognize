@@ -684,6 +684,44 @@ async fn short_open_tail_waits_before_evaluating_fallible_define() -> Result<()>
 }
 
 #[tokio::test]
+async fn monotone_exit_evicts_before_and_after_a_winner() -> Result<()> {
+    let sql = sql_mr(
+        "",
+        "cnt, f, l",
+        "COUNT(A.*) AS cnt, FIRST(A.ts) AS f, LAST(B.ts) AS l",
+        "A{3,} B",
+        "A AS v > 0, B AS flag >= MIN(A.v)",
+    );
+    // Every row can continue A. Keep an early winner while evicting its
+    // losing extension, or replace it when the last row also qualifies.
+    for (first, last, expected) in [
+        (0, 0, vec![]),
+        (100, 0, vec![vec![256, 0, 256]]),
+        (100, 100, vec![vec![65_535, 0, 65_535]]),
+    ] {
+        let bs = mk3(
+            (0..65_536).map(|i| {
+                (
+                    100,
+                    match i {
+                        256 => first,
+                        65_535 => last,
+                        _ => 0,
+                    },
+                )
+            }),
+            256,
+        )?;
+        let (rows, (_, replayed, advances)) =
+            run(&bs, &["ts"], &sql, 512 * 1024, false).await?;
+        assert_eq!(rows, expected);
+        assert_eq!(replayed, 0);
+        assert!(advances > 0);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn stateful_lane_releases_accepted_prefix_and_retries_failed_rows() -> Result<()> {
     let sql = sql_mr(
         "",
@@ -1118,7 +1156,7 @@ overlap_alt_2 => rows=[[0, 1], [2, 1]] parity=true
 overlap_alt_3 => rows=[[0, 1], [1, 1], [2, 2]] parity=true
 bounded_rep => rows=[[2, 11]] parity=true
 freeze/off=false => rows=0 mode=pruned re_prepared=0 floor=>0
-freeze/off=true => rows=0 mode=buffered re_prepared=2176 floor=0
+freeze/off=true => rows=0 mode=buffered re_prepared=256 floor=0
 in_batch_boundary => matches=256 scan=256/0 parity=true replay=0/0 floor=0
 split_limit_10 => matches=10 parity=true replay=0/0 floor=>0
 ambiguous_ab => rows=[[1, 701]] parity=true replay=0/0 floor=>0
@@ -2032,6 +2070,11 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
         ("stateful_pair", &["ts"], q("(A B)+", &range_ab)),
         ("stateful_prefix", &["ts"], q("B A+", &range_ab)),
         (
+            "monotone",
+            &["ts"],
+            q("A+ B", "A AS v > 0, B AS flag >= MIN(A.v)"),
+        ),
+        (
             "float_measure",
             &["ts"],
             sql_mr("", "peak", "MAX(A.price) AS peak", "A+", range_price),
@@ -2089,6 +2132,12 @@ async fn plan_properties_boundedness_halo_and_streaming_limit_early_stop() -> Re
             q("A{4,}", RANGE_DEF).replace("PAST LAST ROW", "TO NEXT ROW"),
         ),
         ("stateful_suffix", false, &["ts"], q("A{4,} B", &range_ab)),
+        (
+            "wrapping",
+            false,
+            &["ts"],
+            q("A+ B", "A AS v > 0, B AS flag >= 2 * MIN(A.v)"),
+        ),
         (
             "start_read",
             false,
@@ -2296,6 +2345,7 @@ finite/rep_ab => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 finite/stateful => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 finite/stateful_pair => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 finite/stateful_prefix => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
+finite/monotone => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 finite/float_measure => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 finite/decimal_measure => base=Unbounded(finite) fetch5=Bounded limit=(Some(5),Bounded)
 infinite/alt1 => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
@@ -2311,6 +2361,7 @@ infinite/off => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinit
 infinite/stateful_off => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/stateful_overlap => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/stateful_suffix => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
+infinite/wrapping => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/start_read => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/navigation => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)
 infinite/retained_row => limit_err=true base=Unbounded(infinite) fetch5=Unbounded(infinite)

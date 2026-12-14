@@ -146,6 +146,30 @@ pub(super) fn absolute_transition_row(
         })
 }
 
+/// Compute the acceptance position and anchor environment following `absolute_row`.
+#[inline]
+pub(super) fn acceptance_boundary<P: AnchorPolicy>(
+    compiled: &CompiledAutomaton,
+    anchor_policy: &P,
+    absolute_row: AbsoluteRow,
+) -> Result<(AbsoluteRow, Option<AnchorEnvironment>)> {
+    let acceptance_row = absolute_row
+        .checked_add(PhysicalRowCount::new(1))
+        .ok_or_else(|| {
+            datafusion::common::DataFusionError::ResourcesExhausted(
+                "MATCH_RECOGNIZE acceptance position exceeds u64".into(),
+            )
+        })?;
+    let mut accepting_policy = *anchor_policy;
+    if compiled.has_anchors() {
+        accepting_policy.update_row(absolute_row_to_usize(
+            acceptance_row,
+            "acceptance position",
+        )?);
+    }
+    Ok((acceptance_row, accepting_policy.anchor_environment()))
+}
+
 impl<'a> TransitionKernel<'a> {
     #[allow(
         clippy::too_many_arguments,
@@ -203,21 +227,8 @@ impl<'a> TransitionKernel<'a> {
             // Consumption decides in the current row's environment; stopping
             // decides at the following boundary. Keep the live policy on the
             // consumed row so other transitions from this source see it too.
-            let mut accepting_policy = *anchor_policy;
-            let acceptance_row = absolute_row
-                .checked_add(PhysicalRowCount::new(1))
-                .ok_or_else(|| {
-                    datafusion::common::DataFusionError::ResourcesExhausted(
-                        "MATCH_RECOGNIZE acceptance position exceeds u64".into(),
-                    )
-                })?;
-            if self.compiled.has_anchors() {
-                accepting_policy.update_row(absolute_row_to_usize(
-                    acceptance_row,
-                    "acceptance position",
-                )?);
-            }
-            let accept_env = accepting_policy.anchor_environment();
+            let (acceptance_row, accept_env) =
+                acceptance_boundary(self.compiled, anchor_policy, absolute_row)?;
             if let Some(accepting_rank) = self
                 .compiled
                 .accepting_preference_rank(request.next_state_id, accept_env)

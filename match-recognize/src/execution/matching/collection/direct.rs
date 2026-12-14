@@ -29,7 +29,8 @@ use crate::core::AbsoluteRow;
 use crate::execution::matching::ResolvedAfterMatchSkip;
 use crate::execution::matching::row_loop::compiled_program::ExecutablePatternVariant;
 use crate::execution::matching::row_loop::lane_scan::{
-    ClassifierDemand, DirectLinearCursor, DirectScratch, LaneScanState,
+    ClassifierDemand, DirectLinearCursor, DirectScratch, DirectSuffixReuse,
+    LaneScanState, SuffixState,
     direct_payload::{DirectRouteCounters, direct_quantum},
 };
 use crate::execution::matching::row_loop::state::WorkGovernor;
@@ -271,9 +272,16 @@ impl<'a> ClosedDirectDriver<'a> {
         // decline on NaN or decimal overflow; `try_publish_bound_winner` hands
         // off those rare winners to `LaneRunner` with full symbol runs.
         let cells = matcher.bound_state_cells();
-        let base_demand = accumulator.compact_demand_for_registers(|id, ty| {
-            cells.get(id).is_some_and(|c| c.may_have_winning_value(ty))
-        });
+        // A single-symbol suffix loop assigns that label to every row of every
+        // match (and 0 to every other label), so captured endpoints answer
+        // nonzero offsets and named reductions without retaining runs.
+        let all_symbols_contiguous = program
+            .suffix_reuse
+            .is_some_and(|reuse| reuse.body_mask.count_ones() == 1);
+        let base_demand = accumulator
+            .compact_demand_for_registers(all_symbols_contiguous, |id, ty| {
+                cells.get(id).is_some_and(|c| c.may_have_winning_value(ty))
+            });
         let mut classifier_demand = match after_match_skip {
             ResolvedAfterMatchSkip::ToFirst { symbol_id, .. }
             | ResolvedAfterMatchSkip::ToLast { symbol_id, .. } => {
@@ -323,12 +331,22 @@ impl<'a> ClosedDirectDriver<'a> {
         })
     }
 
+    #[inline]
+    pub(super) fn suffix_reuse(&self) -> Option<DirectSuffixReuse> {
+        self.program.suffix_reuse.filter(|_| {
+            !matches!(
+                self.matcher.program.after_match_skip(),
+                ResolvedAfterMatchSkip::PastLastRow
+            ) && matches!(self.classifier_demand, ClassifierDemand::Symbols(_))
+        })
+    }
+
     pub(crate) fn into_suffix_cursor(
         self,
     ) -> Option<(Arc<LaneScanProgram>, DirectLinearCursor)> {
         self.cursor
-            .suffix_run
-            .map(|_| (Arc::clone(self.program), self.cursor))
+            .can_park_suffix()
+            .then(|| (Arc::clone(self.program), self.cursor))
     }
 
     #[inline]
@@ -409,13 +427,18 @@ impl<'a> ClosedDirectDriver<'a> {
     ) -> Result<ClosedSegmentOutcome> {
         // One closed driver may visit multiple partitions before yielding.
         // Retain a suffix only when the incoming span can resume that run.
-        if !self.cursor.suffix_run.is_some_and(|(peel, end, _)| {
-            peel >= span.partition_start
-                && peel <= span.start_row
-                && span.start_row < end
-                && end <= span.read_end_row
-        }) {
-            self.cursor.suffix_run = None;
+        let safe_read_end = span.read_end_row.saturating_sub(span.max_next_offset);
+        if self.suffix_reuse().is_none()
+            || !self.cursor.can_resume_suffix(
+                span.partition_start,
+                span.start_row,
+                safe_read_end,
+                self.global_offset,
+                self.min_match_rows,
+                self.classifier_demand,
+            )
+        {
+            self.cursor.clear_suffix();
         }
         if !self.history_configured {
             self.cursor
@@ -424,7 +447,6 @@ impl<'a> ClosedDirectDriver<'a> {
         }
         let start_anchored = self.program.requires_partition_start();
         let min_tail_rows = self.min_tail_rows();
-        let safe_read_end = span.read_end_row.saturating_sub(span.max_next_offset);
         let mut row_idx = span.start_row;
 
         while row_idx < span.end_row {
@@ -456,8 +478,13 @@ impl<'a> ClosedDirectDriver<'a> {
             if row_idx >= batch_span_end {
                 return Ok(ClosedSegmentOutcome::handoff_at(row_idx));
             }
-            absolute_row_from_usize(batch_span_end, "continuous batch end")?;
-            let max_steps = batch_span_end - row_idx;
+            let max_span_end = if self.suffix_reuse().is_some() {
+                safe_read_end
+            } else {
+                batch_span_end
+            };
+            absolute_row_from_usize(max_span_end, "continuous batch end")?;
+            let max_steps = max_span_end - row_idx;
             if i64::try_from(max_steps).is_err()
                 || (self.variant.requires_position_offset()
                     && u32::try_from(max_steps - 1).is_err())
@@ -496,55 +523,64 @@ impl<'a> ClosedDirectDriver<'a> {
         }
         Ok(ClosedSegmentOutcome::Complete(row_idx))
     }
+}
 
-    /// Phase 1 uses the ordinary direct scan and closes only at a rejected row
-    /// or EOF. Phase 2 retains its capture start, end, and first-occurrence probe
-    /// across both cooperative suspension and output flushing.
-    fn drive_suffix_reuse_run(
-        &mut self,
-        start: usize,
-        governor: &mut WorkGovernor,
-        work: &mut usize,
-        symbol: impl Fn(usize) -> u64,
-    ) -> Result<Option<ClosedSegmentOutcome>> {
-        let (mut peel, end, mut probe) = self.cursor.suffix_run.unwrap();
+/// Phase 1 uses the ordinary direct scan and closes only at a rejected row
+/// or EOF. Phase 2 retains its capture start, end, and first-occurrence probe
+/// across both cooperative suspension and output flushing.
+#[expect(clippy::too_many_arguments)]
+fn advance_suffix_reuse_run(
+    cursor: &mut DirectLinearCursor,
+    quantum: usize,
+    yield_policy: YieldPolicy,
+    matcher: &PatternMatcher,
+    start: usize,
+    governor: &mut WorkGovernor,
+    work: &mut usize,
+    mut symbol: impl FnMut(usize) -> u64,
+) -> Result<Option<ClosedSegmentOutcome>> {
+    let SuffixState::Closed {
+        mut peel,
+        end,
+        mut probe,
+    } = cursor.suffix
+    else {
+        unreachable!("advance_suffix_reuse_run requires a closed suffix");
+    };
 
-        // Searching each requested symbol only moves forward over this run:
-        // O((1 + requested symbols) * run length), with no capture-list shifts.
-        while peel < start && self.cursor.captures_mut().is_some() {
-            let captures = self.cursor.captures_mut().expect("requested captures");
-            let bit = symbol(peel);
-            let done =
-                captures.peel_prefix_row(bit, AbsoluteRow::new(peel as u64), || {
-                    let probe_start = probe;
-                    while probe < end && (probe == probe_start || *work < self.quantum) {
-                        let found = symbol(probe) == bit;
-                        *work += 1;
-                        probe += 1;
-                        if found {
-                            return Ok(Some(AbsoluteRow::new((probe - 1) as u64)));
-                        }
+    // Searching each requested symbol only moves forward over this run:
+    // O((1 + requested symbols) * run length), with no capture-list shifts.
+    while peel < start && cursor.captures_mut().is_some() {
+        let captures = cursor.captures_mut().expect("requested captures");
+        let bit = symbol(peel);
+        let done =
+            captures.peel_prefix_row(bit, AbsoluteRow::new(peel as u64), || {
+                let probe_start = probe;
+                while probe < end && (probe == probe_start || *work < quantum) {
+                    let found = symbol(probe) == bit;
+                    *work += 1;
+                    probe += 1;
+                    if found {
+                        return Ok(Some(AbsoluteRow::new((probe - 1) as u64)));
                     }
-                    Ok(None)
-                })?;
-            if done {
-                peel += 1;
-                probe = peel + 1;
-                *work += 1;
-            }
-            self.cursor.suffix_run = Some((peel, end, probe));
-            if *work >= self.quantum {
-                governor.record_completed(std::mem::take(work), || {
-                    self.matcher.is_aborted()
-                })?;
-                if governor.take_yield_if_due_hot(self.yield_policy) {
-                    return Ok(Some(ClosedSegmentOutcome::Yield(start)));
                 }
+                Ok(None)
+            })?;
+        if done {
+            peel += 1;
+            probe = peel + 1;
+            *work += 1;
+        }
+        cursor.suffix = SuffixState::Closed { peel, end, probe };
+        if *work >= quantum {
+            governor.record_completed(std::mem::take(work), || matcher.is_aborted())?;
+            if governor.take_yield_if_due_hot(yield_policy) {
+                return Ok(Some(ClosedSegmentOutcome::Yield(start)));
             }
         }
-        self.cursor.select_suffix_start(start);
-        Ok(None)
     }
+    cursor.select_suffix_start(start);
+    Ok(None)
 }
 
 impl MatchAwareCandidates<'_, '_> {
@@ -587,7 +623,6 @@ impl MatchAwareCandidates<'_, '_> {
             .variant
             .resolve(self.matcher.program.base_variant());
         if self.matcher.program.config().compact_paths_disabled
-            || self.scan_ctx.partition.lane_disabled
             || !self.out.can_append_direct_winner()
             || self.row_idx < self.setup.provider_origin
             || self.row_idx >= self.end_row
@@ -606,6 +641,12 @@ impl MatchAwareCandidates<'_, '_> {
         ) else {
             return Ok(DirectStop::Handoff);
         };
+        // A zero-run suffix-reuse driver uses fixed O(1) captures and never
+        // allocates Lane path runs, so a prior LaneRunner run-capacity miss
+        // on an open start does not disqualify it.
+        if self.scan_ctx.partition.lane_disabled && driver.suffix_reuse().is_none() {
+            return Ok(DirectStop::Handoff);
+        }
         if self.matcher.is_aborted() {
             return internal_err!("MATCH_RECOGNIZE execution cancelled");
         }
@@ -637,9 +678,6 @@ impl MatchAwareCandidates<'_, '_> {
         let resources = self.scan_ctx.resources_mut();
         if let Some((program, cursor)) = resources.direct_suffix.take()
             && Arc::ptr_eq(&program, driver.program)
-            && cursor.suffix_run.is_some_and(|(peel, end, _)| {
-                peel <= span.start_row && span.start_row < end
-            })
         {
             driver.cursor = cursor;
         }

@@ -35,6 +35,7 @@ use datafusion::common::ScalarValue;
 mod binding;
 mod eval;
 mod inputs;
+mod monotone;
 mod values;
 pub(crate) use binding::*;
 pub(crate) use eval::evaluate_bound_predicate;

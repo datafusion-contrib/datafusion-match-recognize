@@ -118,9 +118,10 @@ pub(crate) fn start_local_candidate_scan<'a, 'ctx>(
             && !program.requires_partition_end()
         {
             lane.set_replay_floor_mode(LaneReplayFloorMode::MandatoryStartAnchor);
-        } else if matcher.program.is_purely_static_skippable()
-            && program.greedy_prefix_mask != 0
-            && (program.greedy_prefix_covers_continuations || !shadow_ok)
+        } else if session.program.can_prune_aggregate_prefix(matcher)
+            || (matcher.program.is_purely_static_skippable()
+                && program.greedy_prefix_mask != 0
+                && (program.greedy_prefix_covers_continuations || !shadow_ok))
         {
             lane.set_replay_floor_mode(LaneReplayFloorMode::GreedyPrefix {
                 prefix_mask: program.greedy_prefix_mask,
@@ -201,11 +202,32 @@ fn run_or_restart<'a, 'ctx>(
     }
 
     let mut session = runner.session;
-    let restart_row = session
+    let candidate_start = session
         .ctx
         .lane_scan_state()
         .and_then(LaneScanState::candidate_start)
-        .and_then(|start| start.checked_offset_from(coordinates.provider_origin_abs))
+        .ok_or_else(|| invalid("capacity restart escaped retained input"))?;
+    if session.ctx.request_head_replay(Some(candidate_start)) {
+        // Keep an exhausted nullable Lane live across the rebind so the full
+        // head hands straight to General without rescanning Lane. Capacity
+        // misses still discard and disable Lane for the partition.
+        if capacity_miss {
+            let start = crate::execution::common::coordinates::absolute_row_to_usize(
+                candidate_start,
+                "capacity restart start",
+            )?;
+            session.ctx.discard_candidate_scan();
+            session.ctx.lane_scan = None;
+            session.ctx.partition.lane_disabled = true;
+            session.ctx.cursor =
+                crate::execution::matching::row_loop::continuation::NextMatchCursor {
+                    row_idx: start,
+                };
+        }
+        return Ok(ComputeStep::Complete);
+    }
+    let restart_row = candidate_start
+        .checked_offset_from(coordinates.provider_origin_abs)
         .and_then(|offset| usize::try_from(offset.as_u64()).ok())
         .filter(|&row| row <= coordinates.work_len)
         .ok_or_else(|| invalid("capacity restart escaped retained input"))?;
@@ -359,6 +381,7 @@ impl LaneRunner<'_, '_, '_> {
         let next_match_number = session.ctx.partition.next_match_number;
         let executable = session.program;
         let input = session.source.input_buffer;
+        let history_buffer = session.source.history_buffer;
         let partition_len = self.coordinates.partition_len;
         let global_offset = session.range.global_row_offset;
         let resources = session.ctx.resources_mut();
@@ -494,6 +517,7 @@ impl LaneRunner<'_, '_, '_> {
             global_offset,
             next_match_number,
         );
+        engine.history_buffer = history_buffer;
         if eligible & program.payload_symbols != 0 {
             let location = partition_start
                 .checked_add(current_row)

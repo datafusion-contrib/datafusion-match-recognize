@@ -25,6 +25,7 @@ use crate::core::vm::{
     AggregateValueSource, NavigationLocation, NavigationSource, NavigationValueDomain,
     RegisterLayout, StateCellSource, temporal_scalar_from_bits,
 };
+use crate::execution::common::coordinates::absolute_row_to_usize;
 use crate::execution::common::progress::CoarseWorkBatch;
 use crate::execution::matching::program::validated_vm::{
     NavigationSlotId, PreviousBufferId, RegisterId,
@@ -36,6 +37,7 @@ use crate::execution::matching::row_loop::types::{
 };
 use crate::execution::matching::{ResolvedInputColumn, WinningValue};
 use crate::execution::storage::collection::BatchCollection;
+use crate::execution::storage::history_buffer::SharedHistoryBuffer;
 use crate::planning::predicate::validate_decimal_scalar_value;
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -228,6 +230,7 @@ pub(crate) enum BoundStateRead {
 #[derive(Clone, Copy)]
 pub(crate) struct CandidateInput<'a> {
     collection: &'a BatchCollection,
+    history: Option<&'a SharedHistoryBuffer>,
     start: AbsoluteRow,
     origin: usize,
 }
@@ -235,11 +238,13 @@ pub(crate) struct CandidateInput<'a> {
 impl<'a> CandidateInput<'a> {
     pub(crate) fn new(
         collection: &'a BatchCollection,
+        history: Option<&'a SharedHistoryBuffer>,
         start: AbsoluteRow,
         origin: usize,
     ) -> Self {
         Self {
             collection,
+            history,
             start,
             origin,
         }
@@ -250,18 +255,24 @@ impl<'a> CandidateInput<'a> {
         target: AbsoluteRow,
     ) -> Result<(&'a RecordBatch, usize)> {
         // A live candidate's retention floor keeps every row from its start available.
-        let row = usize::try_from(target.as_u64())
-            .ok()
-            .and_then(|row| row.checked_sub(self.origin))
-            .filter(|&row| row < self.collection.num_rows())
-            .ok_or_else(|| {
-                DataFusionError::Internal(
-                    "MATCH_RECOGNIZE retained candidate row is outside retained input"
-                        .into(),
-                )
-            })?;
-        let (batch, row) = self.collection.locate(row);
-        Ok((self.collection.batch(batch), row))
+        let row = absolute_row_to_usize(target, "retained candidate row")?;
+        if let Some(rel) = row.checked_sub(self.origin)
+            && rel < self.collection.num_rows()
+        {
+            let (batch, local) = self.collection.locate(rel);
+            return Ok((self.collection.batch(batch), local));
+        }
+        // Forward-only heads with unshifted schema borrow rows before `origin`
+        // directly from retained history until the candidate finishes.
+        if row < self.origin
+            && let Some(history) = self.history
+        {
+            let (batch, local) = history.locate(row)?;
+            return Ok((history.batch(batch), local));
+        }
+        Err(DataFusionError::Internal(
+            "MATCH_RECOGNIZE retained candidate row is outside retained input".into(),
+        ))
     }
 
     pub(crate) fn batch_row(self) -> Result<(&'a RecordBatch, usize)> {

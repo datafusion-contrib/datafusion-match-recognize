@@ -324,6 +324,20 @@ fn wrapping_integer_arithmetic_requires_lossless_coercion() {
 }
 
 #[test]
+fn negation_requires_a_safe_cast_excluding_the_signed_minimum() {
+    let schema = nullable_schema([("x", DataType::Int32)]);
+    let neg = |e| {
+        Expr::Negative(Box::new(Expr::Cast(Cast::new(
+            Box::new(e),
+            DataType::Int64,
+        ))))
+    };
+    assert!(can_precompute(&neg(col("x")), &schema));
+    assert!(!can_precompute(&neg(lit(i64::MIN)), &schema));
+    assert!(!can_precompute(&neg(lit(u64::MAX)), &schema));
+}
+
+#[test]
 fn nested_float_preparation_keeps_width_and_rejects_mixed_arithmetic() {
     assert!(can_precompute(
         &((lit(2_f32) * lit(3_f32)) + lit(1_f32)),

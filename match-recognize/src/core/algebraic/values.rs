@@ -18,8 +18,8 @@
 //! [`AggregateValue`] preserves each result's domain when converting to and
 //! from DataFusion scalars.
 
-use datafusion::arrow::datatypes::i256;
-use datafusion::common::ScalarValue;
+use datafusion::arrow::datatypes::{DataType, i256};
+use datafusion::common::{Result, ScalarValue};
 
 /// A primitive aggregate result retained with candidate state.
 ///
@@ -100,6 +100,26 @@ impl AggregateValue {
             ScalarValue::Boolean(Some(v)) => Some(Self::Boolean(*v)),
             _ => None,
         }
+    }
+
+    /// Reconstruct the typed DataFusion scalar represented by this primitive value.
+    pub fn to_scalar(self, output_type: &DataType) -> Result<ScalarValue> {
+        Ok(match self {
+            Self::Int8(v) => ScalarValue::Int8(Some(v)),
+            Self::Int16(v) => ScalarValue::Int16(Some(v)),
+            Self::Int32(v) => ScalarValue::Int32(Some(v)),
+            Self::Int64(v) => ScalarValue::Int64(Some(v)),
+            Self::UInt8(v) => ScalarValue::UInt8(Some(v)),
+            Self::UInt16(v) => ScalarValue::UInt16(Some(v)),
+            Self::UInt32(v) => ScalarValue::UInt32(Some(v)),
+            Self::UInt64(v) => ScalarValue::UInt64(Some(v)),
+            Self::Float32(v) => ScalarValue::Float32(Some(v)),
+            Self::Float64(v) => ScalarValue::Float64(Some(v)),
+            Self::Decimal128(v, p, s) => ScalarValue::Decimal128(Some(v), p, s),
+            Self::Decimal256(v, p, s) => ScalarValue::Decimal256(Some(v), p, s),
+            Self::Boolean(v) => ScalarValue::Boolean(Some(v)),
+            Self::Null => ScalarValue::try_from(output_type)?,
+        })
     }
 }
 

@@ -250,8 +250,12 @@ impl PlannedRuntimePolicy {
                                 || !lane.sim_dom.is_empty())))
             })
             && supports_pruned_output(bound);
+        // A monotone exit lets GreedyPrefix advance even before the first
+        // winner. Its proof only applies when skipping evaluation is safe.
         let bounded_streaming_memory = replay_free_pruning
-            && lane.is_some_and(|lane| lane.bounded_replay_lag.is_some());
+            && (lane.is_some_and(|lane| lane.bounded_replay_lag.is_some())
+                || (program.can_skip_candidate_evaluation
+                    && program.base_variant().has_monotone_exit()));
         Self {
             pattern_compile_limits,
             compact_paths_disabled,

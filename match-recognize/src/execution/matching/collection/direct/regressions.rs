@@ -133,6 +133,7 @@ pub(in super::super) fn candidates(
         lane: lane_scan::LaneCollection::new(),
         starts: Default::default(),
         end_row: rows,
+        search_end_row: None,
         read_end_row: rows,
         out: &mut driver.accumulator,
         pending_output: &mut driver.pending_output,

@@ -53,13 +53,15 @@ pub(super) use compiler::build_admitted_lane;
 pub(crate) use compiler::{LaneCompileOutcome, try_compile};
 pub(crate) use compiler::{LaneSessionFacts, control_rejection_with_navigation};
 pub(crate) use direct_linear::{
-    DirectLinearCursor, DirectLinearStep, DirectScratch, StaticProbe,
+    DirectLinearCursor, DirectLinearStep, DirectScratch, StaticProbe, SuffixState,
 };
 pub(crate) use executor::{
     LaneCollection, resume_candidate_scan, start_local_candidate_scan,
 };
-pub(crate) use ir::LaneScanProgram;
-pub(crate) use ir::{LaneBoundaryAnchors, LaneRejection, LaneState, SymbolFacts};
+pub(crate) use ir::{
+    DirectSuffixReuse, LaneBoundaryAnchors, LaneRejection, LaneScanProgram, LaneState,
+    SymbolFacts,
+};
 pub(crate) use state::{LaneEvictionPrep, LaneScanState, is_lane_capacity_miss};
 
 #[cfg(test)]

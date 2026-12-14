@@ -21,8 +21,8 @@ use crate::core::AbsoluteRow;
 use crate::core::vm::{i128_from_words, i128_to_words};
 use crate::execution::common::progress::CoarseWorkCounter;
 use crate::execution::matching::program::validated_vm::{
-    BoundRegisterWriter, DecimalUpdate, ExecutableAccumulationProgram, RegisterUpdate,
-    RetainedRowUpdate, WordUpdate,
+    BoundRegisterWriter, DecimalUpdate, ExecutableAccumulationProgram, NonNullTracker,
+    RegisterUpdate, RetainedRowUpdate, WordUpdate,
 };
 use datafusion::arrow::array::{
     Array, BinaryArray, BinaryViewArray, FixedSizeBinaryArray, LargeBinaryArray,
@@ -114,6 +114,14 @@ fn increment_register(registers: &mut [u64], slot: RegisterId) {
 }
 
 #[inline(always)]
+fn update_nonnull_tracker(registers: &mut [u64], tracker: NonNullTracker) {
+    match tracker {
+        NonNullTracker::Presence(slot) => write_register(registers, slot, 0, 1),
+        NonNullTracker::Count(slot) => increment_register(registers, slot),
+    }
+}
+
+#[inline(always)]
 fn apply_decimal(
     kernel: DecimalUpdate,
     registers: &mut [u64],
@@ -170,15 +178,17 @@ fn apply_retained_row_extrema(
     kernel: RetainedRowUpdate,
     registers: &mut [u64],
     slot: RegisterId,
-    nonnull_count: Option<RegisterId>,
+    nonnull_count: Option<NonNullTracker>,
     column_idx: usize,
     agg_engine: &AggregateEngine<'_, '_>,
 ) -> Result<()> {
-    let count_slot = nonnull_count.ok_or_else(|| {
-        datafusion::common::internal_datafusion_err!(
-            "MATCH_RECOGNIZE retained-row MIN/MAX writer missing non-null count tracker"
-        )
-    })?;
+    let count_slot = nonnull_count
+        .ok_or_else(|| {
+            datafusion::common::internal_datafusion_err!(
+                "MATCH_RECOGNIZE retained-row MIN/MAX writer missing non-null count tracker"
+            )
+        })?
+        .slot();
     let cur_rel = agg_engine
         .partition_start_row
         .checked_add(agg_engine.current_row)
@@ -206,16 +216,9 @@ fn apply_retained_row_extrema(
     if prev_raw == current_abs.as_u64() {
         return Ok(());
     }
-    let prev_rel = usize::try_from(prev_raw)
-        .ok()
-        .and_then(|row| row.checked_sub(agg_engine.global_row_offset))
-        .filter(|&row| row < agg_engine.input_buffer.num_rows())
-        .ok_or_else(|| {
-            datafusion::common::internal_datafusion_err!(
-                "MATCH_RECOGNIZE retained-row MIN/MAX row is outside retained input"
-            )
-        })?;
-    let (prev_batch_idx, prev_local) = agg_engine.input_buffer.locate(prev_rel);
+    let (prev_batch, prev_local) = agg_engine
+        .candidate_input()
+        .batch_row_at(AbsoluteRow::new(prev_raw))?;
     let (cur_batch_idx, cur_local) = agg_engine
         .cached_batch_location
         .unwrap_or_else(|| agg_engine.input_buffer.locate(cur_rel));
@@ -224,15 +227,7 @@ fn apply_retained_row_extrema(
         .batch(cur_batch_idx)
         .column(column_idx)
         .as_ref();
-    let prev_array = if prev_batch_idx == cur_batch_idx {
-        cur_array
-    } else {
-        agg_engine
-            .input_buffer
-            .batch(prev_batch_idx)
-            .column(column_idx)
-            .as_ref()
-    };
+    let prev_array = prev_batch.column(column_idx).as_ref();
     let cur = retained_row_bytes(cur_array, cur_local)?;
     let prev = retained_row_bytes(prev_array, prev_local)?;
     // Strict comparison retains the earliest winning row on ties.
@@ -300,8 +295,8 @@ pub(in crate::execution::matching::row_loop) fn apply_direct_updates<
             RegisterUpdate::RetainedRow(..) => return None,
         }
         completed += 1;
-        if let Some(count) = writer.nonnull_count {
-            increment_register(reg_slice, count);
+        if let Some(tracker) = writer.nonnull_count {
+            update_nonnull_tracker(reg_slice, tracker);
             completed += 1;
         }
     }
@@ -353,8 +348,8 @@ where
             }
         }
         work.complete_one(report_completed_work)?;
-        if let Some(count) = writer.nonnull_count {
-            increment_register(reg_slice, count);
+        if let Some(tracker) = writer.nonnull_count {
+            update_nonnull_tracker(reg_slice, tracker);
             work.complete_one(report_completed_work)?;
         }
     }
@@ -468,7 +463,9 @@ mod tests {
     #[test]
     fn bound_writers_skip_both_value_and_tracker_on_null_inputs()
     -> datafusion::common::Result<()> {
-        use super::{BoundRegisterWriter, RegisterUpdate, apply_direct_updates};
+        use super::{
+            BoundRegisterWriter, NonNullTracker, RegisterUpdate, apply_direct_updates,
+        };
         use crate::execution::common::memory::new_unbounded_state_memory;
         use crate::execution::storage::collection::BatchCollection;
         use datafusion::arrow::array::{ArrayRef, Decimal128Array, Int64Array};
@@ -484,7 +481,7 @@ mod tests {
                 force_float: true,
                 nullable: true,
                 slot: reg(0),
-                nonnull_count: Some(reg(1)),
+                nonnull_count: Some(NonNullTracker::Count(reg(1))),
                 update: RegisterUpdate::Word(WordUpdate::AddF64),
             },
             BoundRegisterWriter {
@@ -493,10 +490,20 @@ mod tests {
                 force_float: false,
                 nullable: true,
                 slot: reg(2),
-                nonnull_count: Some(reg(4)),
+                nonnull_count: Some(NonNullTracker::Count(reg(4))),
                 update: RegisterUpdate::Decimal(DecimalUpdate::Add),
             },
         ];
+        let extrema = [BoundRegisterWriter {
+            column: 1,
+            input: 1,
+            force_float: false,
+            nullable: true,
+            slot: reg(0),
+            nonnull_count: Some(NonNullTracker::Presence(reg(1))),
+            update: RegisterUpdate::Word(WordUpdate::Max),
+        }];
+        let mut transcript = Vec::new();
         for nullable in [false, true] {
             let second = (!nullable).then_some(2);
             let batch = RecordBatch::try_from_iter([
@@ -517,12 +524,9 @@ mod tests {
             let mut source = BatchCollection::try_new(vec![batch], schema)?;
             let memory = new_unbounded_state_memory();
             assert!(source.bind_input_chunk(0, &[0, 1], &memory, &mut |_| Ok(()))?);
-            let row = source.bound_row(0, 0);
+            let (row0, row1) = (source.bound_row(0, 0), source.bound_row(0, 1));
             let mut regs = [0; 5];
-            assert_eq!(
-                apply_direct_updates::<false>(row, &mut regs, &writers),
-                Some(6)
-            );
+            let w0 = apply_direct_updates::<false>(row0, &mut regs, &writers);
             assert_eq!(
                 regs,
                 [
@@ -533,26 +537,52 @@ mod tests {
                     1
                 ]
             );
-            if nullable {
-                let original = regs;
-                assert_eq!(
-                    apply_direct_updates::<false>(
-                        source.bound_row(0, 1),
-                        &mut regs,
-                        &writers
-                    ),
-                    Some(2)
-                );
-                assert_eq!(regs, original);
-            } else {
+            if !nullable {
                 let mut nonnull = [0; 5];
                 assert_eq!(
-                    apply_direct_updates::<true>(row, &mut nonnull, &writers),
-                    Some(6)
+                    apply_direct_updates::<true>(row0, &mut nonnull, &writers),
+                    w0
                 );
                 assert_eq!(regs, nonnull);
             }
+            let before_row1 = regs;
+            let w1 = apply_direct_updates::<false>(row1, &mut regs, &writers);
+            if nullable {
+                assert_eq!(regs, before_row1);
+            }
+            let tail = second.map_or_else(|| "NULL".into(), |v| v.to_string());
+            let dec_delta = i128_from_words(regs[2], regs[3]) - exact;
+            transcript.push(format!(
+                "SUM f64=[-7, {tail}] dec=[exact, {tail}] -> work=({},{}) f64={} dec=exact+{dec_delta} counts=({},{})",
+                w0.unwrap(),
+                w1.unwrap(),
+                f64::from_bits(regs[0]),
+                regs[1],
+                regs[4],
+            ));
+            let mut ext_regs = [i64::MIN as u64, 0];
+            let ew0 = apply_direct_updates::<false>(row0, &mut ext_regs, &extrema);
+            let ext_before_row1 = ext_regs;
+            let ew1 = apply_direct_updates::<false>(row1, &mut ext_regs, &extrema);
+            if nullable {
+                assert_eq!(ext_regs, ext_before_row1);
+            }
+            transcript.push(format!(
+                "MAX i64=[-7, {tail}] -> work=({},{}) max={} presence={}",
+                ew0.unwrap(),
+                ew1.unwrap(),
+                ext_regs[0] as i64,
+                ext_regs[1],
+            ));
         }
+        assert_eq!(
+            transcript.join("\n"),
+            "\
+SUM f64=[-7, 2] dec=[exact, 2] -> work=(6,6) f64=-5 dec=exact+2 counts=(2,2)
+MAX i64=[-7, 2] -> work=(3,3) max=2 presence=1
+SUM f64=[-7, NULL] dec=[exact, NULL] -> work=(6,2) f64=-7 dec=exact+0 counts=(1,1)
+MAX i64=[-7, NULL] -> work=(3,1) max=-7 presence=1"
+        );
         Ok(())
     }
 

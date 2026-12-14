@@ -81,6 +81,23 @@ impl DerefMut for AccumulatorSet {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ACCUMULATOR_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static POSITION_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_shared_copy_counts_for_test() {
+    ACCUMULATOR_CLONES.set(0);
+    POSITION_COPIES.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn shared_copy_counts_for_test() -> (usize, usize) {
+    (ACCUMULATOR_CLONES.get(), POSITION_COPIES.get())
+}
+
 /// Clone one accumulator set for disposable successor mutation.
 ///
 /// `state()` may consume its source, so both the retained source and its copy
@@ -97,6 +114,8 @@ pub(crate) fn clone_accumulator_set_governed<Report>(
 where
     Report: FnMut(usize) -> Result<()>,
 {
+    #[cfg(test)]
+    ACCUMULATOR_CLONES.set(ACCUMULATOR_CLONES.get() + 1);
     let clone_memory = accumulators.memory.new_empty();
     let mut work = crate::execution::common::progress::CoarseWorkCounter::new();
     let clone_result = (|| {
@@ -414,6 +433,10 @@ impl<E: PositionHistoryEntry> HistoryTable<E> {
         let (history_table, set_digest) = (&mut self.0, &mut self.1);
         let histories = Arc::make_mut(history_table);
         let history = &mut histories[aggregate_id.index()];
+        #[cfg(test)]
+        if Arc::strong_count(history) > 1 {
+            POSITION_COPIES.set(POSITION_COPIES.get() + history.history.as_slice().len());
+        }
         let history = Arc::make_mut(history);
         let old_slot_digest = slot_digest(aggregate_id.index(), history.digest);
         let previous_len = history.history.as_slice().len();
@@ -437,6 +460,11 @@ impl<E: PositionHistoryEntry> HistoryTable<E> {
     #[inline]
     pub(crate) fn fingerprint(&self) -> u64 {
         self.1
+    }
+
+    #[inline]
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -654,6 +682,9 @@ impl PartialEq for PrimitiveValueSet {
 }
 
 #[cfg(test)]
+pub(crate) use tests::consuming_fail_on_eval_udaf;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn accounted_slice_exclusive_copy_and_last_owner_mutation_reuse_allocation() {
@@ -719,6 +750,7 @@ mod tests {
         Create(usize),
         Conversion(usize),
         Merge(usize),
+        Evaluate(usize),
     }
 
     #[derive(Debug)]
@@ -729,6 +761,7 @@ mod tests {
         state_calls: AtomicUsize,
         create_calls: AtomicUsize,
         merge_calls: AtomicUsize,
+        eval_calls: Arc<AtomicUsize>,
     }
 
     impl CloneProbe {
@@ -744,6 +777,7 @@ mod tests {
                 state_calls: AtomicUsize::new(0),
                 create_calls: AtomicUsize::new(0),
                 merge_calls: AtomicUsize::new(0),
+                eval_calls: Arc::new(AtomicUsize::new(0)),
             })
         }
     }
@@ -769,6 +803,11 @@ mod tests {
         }
 
         fn evaluate(&mut self) -> Result<ScalarValue> {
+            let call = self.probe.eval_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if matches!(self.probe.failure, CloneFailure::Evaluate(fail) if call == fail)
+            {
+                return datafusion::common::exec_err!("custom evaluate error");
+            }
             Ok(ScalarValue::Int64(Some(self.value)))
         }
 
@@ -831,6 +870,26 @@ mod tests {
             state_taken: false,
             payload: Vec::new(),
         })
+    }
+
+    pub(crate) fn consuming_fail_on_eval_udaf(
+        name: &str,
+        fail_on_eval: usize,
+    ) -> (
+        Arc<datafusion::logical_expr::AggregateUDF>,
+        Arc<AtomicUsize>,
+    ) {
+        let probe = CloneProbe::new(CloneFailure::Evaluate(fail_on_eval), 1, 0);
+        let calls = Arc::clone(&probe.eval_calls);
+        let udaf = Arc::new(create_udaf(
+            name,
+            vec![DataType::Int64],
+            Arc::new(DataType::Int64),
+            Volatility::Immutable,
+            Arc::new(move |_| Ok(consuming_accumulator(&probe, 0))),
+            Arc::new(vec![DataType::Int64]),
+        ));
+        (udaf, calls)
     }
 
     fn consuming_factory(probe: &Arc<CloneProbe>) -> Arc<AggregateFunctionExpr> {
@@ -1357,6 +1416,51 @@ mod tests {
                 vec![(offset(0), 1), (offset(1), 1)]
             };
             assert_eq!(fork[index].as_slice(), expected);
+        }
+
+        // Shared slots compare equal in O(1) even after another slot detaches.
+        let cmp = |l: &PositionTrackingSet, r: &PositionTrackingSet| {
+            let mut work = 0;
+            let eq =
+                super::super::try_compare_position_tracking(Some(l), Some(r), &mut |u| {
+                    work += u;
+                    Ok(())
+                })
+                .unwrap();
+            (eq, work)
+        };
+        let base = PositionTrackingSet::new(
+            vec![
+                AggregationPositions::try_from_entries((0..64).map(offset)).unwrap(),
+                AggregationPositions::try_from_entries([offset(0)]).unwrap(),
+            ]
+            .into_boxed_slice(),
+        );
+        assert_eq!(cmp(&base, &base.clone()), (true, 1));
+        let (mut left, mut right) = (base.clone(), base);
+        left.try_append(aggregate(1, 2), offset(1)).unwrap();
+        right.try_append(aggregate(1, 2), offset(1)).unwrap();
+        assert!(!left.shares_storage(&right) && Arc::ptr_eq(&left.0[0], &right.0[0]));
+        assert_eq!(cmp(&left, &right), (true, 3));
+
+        // Shared and detached PrimitiveValueSets keep NaN != NaN.
+        let nan = super::AggregateValue::Float64(f64::NAN);
+        let pbase = super::PrimitiveValueSet::new(vec![nan].into_boxed_slice());
+        for other in [
+            pbase.clone(),
+            super::PrimitiveValueSet::new(vec![nan].into_boxed_slice()),
+        ] {
+            let mut work = 0;
+            assert!(
+                !pbase
+                    .try_eq(&other, &mut |u| {
+                        work += u;
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+            assert_ne!(pbase, other);
+            assert_eq!(work, 1);
         }
     }
 }

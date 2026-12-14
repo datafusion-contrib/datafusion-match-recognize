@@ -119,13 +119,14 @@ impl MatchAccumulator {
     /// driver adds any independent demand from the restart rule.
     #[cfg(test)]
     pub(crate) fn compact_demand(&self) -> ClassifierDemand {
-        self.compact_demand_for_registers(|_, _| false)
+        self.compact_demand_for_registers(false, |_, _| false)
     }
 
     /// Demand for `ClosedDirectDriver`, omitting symbol history for summaries
-    /// satisfied from the winner's register frame.
+    /// satisfied from the winner's register frame or provably contiguous labels.
     pub(crate) fn compact_demand_for_registers(
         &self,
+        all_symbols_contiguous: bool,
         has_register_value: impl Fn(usize, &datafusion::arrow::datatypes::DataType) -> bool,
     ) -> ClassifierDemand {
         if !self.supports_compact_selected() || self.output.needs_compact_classifier() {
@@ -150,10 +151,14 @@ impl MatchAccumulator {
             let offset_edge = summary.edge().is_some_and(|e| e.logical_offset > 0);
             if let Some(symbol) = summary.symbol_id() {
                 match symbol.packed_membership_bit() {
-                    Some(bit) => packed_mask |= bit,
+                    Some(bit) => {
+                        packed_mask |= bit;
+                        if !all_symbols_contiguous {
+                            needs_runs |= summary.reduction().is_some() || offset_edge;
+                        }
+                    }
                     None => needs_runs = true,
                 }
-                needs_runs |= summary.reduction().is_some() || offset_edge;
             } else {
                 needs_runs |= matches!(
                     summary.metadata(),

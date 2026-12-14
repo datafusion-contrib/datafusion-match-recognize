@@ -258,6 +258,7 @@ where
             session.range.global_row_offset,
             next_match_number,
         );
+        agg_engine.history_buffer = session.source.history_buffer;
         agg_engine.prepare_or_resume_transition_row(
             current_row,
             partition_len,

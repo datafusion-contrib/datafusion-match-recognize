@@ -78,22 +78,28 @@ fn test_case(
     )
 }
 
-fn case_with_aggregate(
+fn aggregate_case(
     prices: Vec<i64>,
     expected: ArrayRef,
     volatile: bool,
     function: Arc<AggregateUDF>,
     lhs: Arc<dyn PhysicalExpr>,
-) -> Result<TestHarness> {
+    symbol_count: usize,
+    filter_sym_a: bool,
+) -> Result<(TestHarness, Vec<SymbolId>)> {
     let schema = Arc::new(Schema::new(vec![
         Field::new("price", DataType::Int64, false),
         Field::new("expected", expected.data_type().clone(), false),
     ]));
-    let history = Arc::new(Schema::new(vec![
+    let mut history_fields = vec![
         schema.field(0).clone(),
         schema.field(1).clone(),
         MatchMetadataColumn::PathId.arrow_field().as_ref().clone(),
-    ]));
+    ];
+    if filter_sym_a {
+        history_fields.push(Field::new("is_a", DataType::Boolean, true));
+    }
+    let history = Arc::new(Schema::new(history_fields));
     let collection = BatchCollection::try_new(
         vec![RecordBatch::try_new(
             Arc::clone(&schema),
@@ -145,46 +151,78 @@ fn case_with_aggregate(
     ]));
     let op = DeferredAggregateOperation::new(LoweredAggregate {
         aggregate,
-        filter: None,
+        filter: filter_sym_a
+            .then(|| Arc::new(Column::new("is_a", 3)) as Arc<dyn PhysicalExpr>),
         order_bys: Vec::new(),
     });
-    let history = DeferredSchemaColumnPlan::try_new_history(
-        history,
-        vec![
-            HistorySource::Input(0),
-            HistorySource::Input(1),
-            HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
-                MatchMetadataColumn::PathId,
-            )),
-        ],
-    )?;
+    let mut expressions = vec![None];
+    let mut names = vec![None];
+    let mut symbols = Vec::with_capacity(symbol_count);
+    for idx in 1..=symbol_count {
+        expressions.push((!filter_sym_a || idx > 1).then(|| Arc::clone(&predicate)));
+        names.push(Some(if symbol_count == 1 {
+            "A".to_owned()
+        } else {
+            format!("S{idx}")
+        }));
+        symbols.push(SymbolId::try_new(idx, symbol_count + 1).unwrap());
+    }
+    let mut sources = vec![
+        HistorySource::Input(0),
+        HistorySource::Input(1),
+        HistorySource::Encoded(DeferredMetadataColumnOwner::Metadata(
+            MatchMetadataColumn::PathId,
+        )),
+    ];
+    if filter_sym_a {
+        sources.push(HistorySource::Encoded(
+            DeferredMetadataColumnOwner::Classifier(symbols[0]),
+        ));
+    }
     let factory = DeferredEvaluatorFactory::try_new(
-        history,
+        DeferredSchemaColumnPlan::try_new_history(history, sources)?,
         vec![op],
         DeferredPredicateProgram {
-            expressions: vec![None, Some(predicate)],
+            expressions,
             schema: result,
             extra_columns: vec![1],
         },
-        &[None, Some("A".to_owned())],
+        &names,
     )?;
-    Ok(TestHarness {
-        factory,
-        collection,
-        inputs,
-    })
+    Ok((
+        TestHarness {
+            factory,
+            collection,
+            inputs,
+        },
+        symbols,
+    ))
 }
 
-fn path(row: usize, parent: Option<u32>, depth: u32) -> PathNode {
+fn case_with_aggregate(
+    prices: Vec<i64>,
+    expected: ArrayRef,
+    volatile: bool,
+    function: Arc<AggregateUDF>,
+    lhs: Arc<dyn PhysicalExpr>,
+) -> Result<TestHarness> {
+    Ok(aggregate_case(prices, expected, volatile, function, lhs, 1, false)?.0)
+}
+
+fn path_sym(row: usize, sym: usize, parent: Option<u32>, depth: u32) -> PathNode {
     PathNode {
         step: PathStep {
             row: AbsoluteRow::new(row as u64),
-            sym: Sym::from_index(1),
+            sym: Sym::from_index(sym),
             excluded: false,
         },
         prev: parent,
         depth,
     }
+}
+
+fn path(row: usize, parent: Option<u32>, depth: u32) -> PathNode {
+    path_sym(row, 1, parent, depth)
 }
 
 fn memory(bytes: usize) -> (Arc<dyn MemoryPool>, MemoryReservation) {
@@ -210,7 +248,27 @@ fn verdict_in(
     node: u32,
     part: std::ops::Range<usize>,
 ) -> Result<bool> {
-    h.begin(node, SymbolId::try_new(1, 2).unwrap(), 1)?;
+    verdict_step(
+        h,
+        tc,
+        arena,
+        node,
+        SymbolId::try_new(1, 2).unwrap(),
+        1,
+        part,
+    )
+}
+
+fn verdict_step(
+    h: &mut CandidateHistory,
+    tc: &TestHarness,
+    arena: &[PathNode],
+    node: u32,
+    sym: SymbolId,
+    match_number: u64,
+    part: std::ops::Range<usize>,
+) -> Result<bool> {
+    h.begin(node, sym, match_number)?;
     let mut checkpoints = 0;
     loop {
         let mut work = 0;
@@ -346,30 +404,47 @@ fn candidate_history_truncates_volatile_prefixes_and_releases_memory() -> Result
 // The scalar result of this opaque UDAF distinguishes two legal native update
 // groupings by floating rounding. A branch must replay the original grouping.
 #[derive(Debug, Default)]
-struct BatchFloatSum(f64);
+struct BatchFloatSum {
+    sum: f64,
+    payload: Vec<u8>,
+    payload_bytes: usize,
+}
+
+impl BatchFloatSum {
+    fn with_payload(payload_bytes: usize) -> Self {
+        Self {
+            sum: 0.0,
+            payload: Vec::new(),
+            payload_bytes,
+        }
+    }
+}
 
 impl Accumulator for BatchFloatSum {
     fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
         let input = values[0].as_any().downcast_ref::<Int64Array>().unwrap();
-        self.0 += input.iter().flatten().map(|v| v as f64).sum::<f64>();
+        self.sum += input.iter().flatten().map(|v| v as f64).sum::<f64>();
+        if self.payload_bytes > 0 && self.payload.is_empty() {
+            self.payload = vec![0u8; self.payload_bytes];
+        }
         Ok(())
     }
 
     fn evaluate(&mut self) -> Result<ScalarValue> {
-        Ok(ScalarValue::Int64(Some(self.0 as i64)))
+        Ok(ScalarValue::Int64(Some(self.sum as i64)))
     }
 
     fn size(&self) -> usize {
-        size_of::<Self>()
+        size_of::<Self>() + self.payload.capacity()
     }
 
     fn state(&mut self) -> Result<Vec<ScalarValue>> {
-        Ok(vec![ScalarValue::Float64(Some(self.0))])
+        Ok(vec![ScalarValue::Float64(Some(self.sum))])
     }
 
     fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
         let partials = states[0].as_any().downcast_ref::<Float64Array>().unwrap();
-        self.0 += partials.iter().flatten().sum::<f64>();
+        self.sum += partials.iter().flatten().sum::<f64>();
         Ok(())
     }
 }
@@ -403,9 +478,11 @@ fn candidate_history_replays_opaque_udaf_update_boundaries() -> Result<()> {
         path(3, None, 0),
         path(4, Some(2), 3),
     ];
-    for node in [0, 2, 3, 4] {
+    for node in [0, 2, 3] {
         assert!(verdict(&mut history, &f, &nodes, node, 5)?, "node {node}");
     }
+    assert_eq!(history.boundary_searches, 0);
+    assert!(verdict(&mut history, &f, &nodes, 4, 5)?);
     assert_eq!(
         *f.inputs.lock().unwrap(),
         vec![
@@ -417,7 +494,7 @@ fn candidate_history_replays_opaque_udaf_update_boundaries() -> Result<()> {
             vec![6]
         ]
     );
-    assert_eq!(history.replayed_rows(), 3);
+    assert_eq!((history.gathered_rows(), history.boundary_searches), (8, 3));
     Ok(())
 }
 
@@ -636,5 +713,268 @@ fn candidate_history_bounds_lookbehind_chunks_clamps_partition_and_skips_boundar
         drop(h);
         assert_eq!(pool.reserved(), 0);
     }
+    Ok(())
+}
+
+#[test]
+fn excluded_sibling_reuse_exact_grouping_and_alternating_history() -> Result<()> {
+    let n = 32usize;
+    let prices: Vec<i64> = (1..=n as i64).collect();
+    let sum_col = || Arc::new(Column::new("s", 0)) as Arc<dyn PhysicalExpr>;
+    let sum_fn = datafusion::functions_aggregate::sum::sum_udaf;
+    let (pool, res) = memory(8 << 20);
+
+    // D1: grouping-invariant SUM(A.price) reuses its A parent across accepting and
+    // rejected+discarded B siblings, with zero boundary searches or truncate scans.
+    let expected_accept: Vec<i64> =
+        (0..n).map(|k| prices[..k].iter().sum::<i64>()).collect();
+    for (accepting, expected) in [(true, expected_accept), (false, vec![-1; n])] {
+        let (tc, syms) = aggregate_case(
+            prices.clone(),
+            Arc::new(Int64Array::from(expected)),
+            false,
+            sum_fn(),
+            sum_col(),
+            2,
+            true,
+        )?;
+        let mut h = tc.factory.candidate_history(&res)?;
+        let mut nodes = vec![path_sym(0, 1, None, 0)];
+        let mut last_a = 0u32;
+        for row in 1..n {
+            let b_idx = nodes.len() as u32;
+            nodes.push(path_sym(row, 2, Some(last_a), row as u32));
+            assert_eq!(
+                verdict_step(&mut h, &tc, &nodes, b_idx, syms[1], 1, 0..n)?,
+                accepting
+            );
+            if !accepting {
+                h.discard(b_idx);
+                nodes.pop();
+            }
+            let prev_a = last_a;
+            last_a = nodes.len() as u32;
+            nodes.push(path_sym(row, 1, Some(prev_a), row as u32));
+        }
+        assert_eq!(
+            (
+                h.gathered_rows(),
+                h.trace_visits(),
+                h.boundary_searches,
+                h.truncate_scans
+            ),
+            ((2 * (n - 1)) as u64, (3 * (n - 1) - 1) as u64, 0, 0)
+        );
+        let before = h.gathered_rows();
+        h.truncate(0);
+        nodes.push(path_sym(n - 1, 2, Some(last_a), n as u32));
+        let _ = verdict_step(
+            &mut h,
+            &tc,
+            &nodes,
+            nodes.len() as u32 - 1,
+            syms[1],
+            1,
+            0..n,
+        )?;
+        assert_eq!(
+            (h.truncate_scans, h.gathered_rows() - before),
+            (1, (n + 1) as u64)
+        );
+        drop(h);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    // Opaque UDAF and volatile aggregate share one 3-ancestor sibling path: neither
+    // may promote A0 to a boundary or cache rejected B1's delta under A0.
+    let opaque = Arc::new(create_udaf(
+        "batch_float_sum_sibling",
+        vec![DataType::Int64],
+        Arc::new(DataType::Int64),
+        Volatility::Immutable,
+        Arc::new(|_| Ok(Box::new(BatchFloatSum::default()))),
+        Arc::new(vec![DataType::Float64]),
+    ));
+    let large = 1_i64 << 53;
+    let sibling_nodes = [
+        path_sym(0, 1, None, 0),
+        path_sym(1, 2, Some(0), 1),
+        path_sym(1, 1, Some(0), 1),
+        path_sym(2, 1, Some(2), 2),
+        path_sym(3, 2, Some(3), 3),
+    ];
+    let mut transcript = Vec::new();
+    for (label, ps, exp, volatile, udaf) in [
+        (
+            "opaque BatchFloatSum",
+            vec![1, large, -large, 0],
+            vec![0, 1, 0, 0],
+            false,
+            opaque,
+        ),
+        (
+            "volatile SUM(A.price)",
+            vec![5, 7, 11, 0],
+            vec![0, -1, 0, 23],
+            true,
+            sum_fn(),
+        ),
+    ] {
+        let (tc, syms) = aggregate_case(
+            ps,
+            Arc::new(Int64Array::from(exp)),
+            volatile,
+            udaf,
+            sum_col(),
+            2,
+            true,
+        )?;
+        let mut h = tc.factory.candidate_history(&res)?;
+        let b1 = verdict_step(&mut h, &tc, &sibling_nodes, 1, syms[1], 1, 0..4)?;
+        if !b1 {
+            h.discard(1);
+        }
+        let b4 = verdict_step(&mut h, &tc, &sibling_nodes, 4, syms[1], 1, 0..4)?;
+        transcript.push(format!(
+            "{label}: B1={b1} B4={b4} inputs={:?}",
+            *tc.inputs.lock().unwrap()
+        ));
+        drop(h);
+        assert_eq!(pool.reserved(), 0);
+    }
+    assert_eq!(
+        transcript.join("\n"),
+        "\
+opaque BatchFloatSum: B1=true B4=true inputs=[[1], [1, 9007199254740992, -9007199254740992]]
+volatile SUM(A.price): B1=false B4=true inputs=[[5], [5, 7, 11]]"
+    );
+
+    // D2: alternating two deferred symbols retain per-symbol live state.
+    let prefix_sums: Vec<i64> = (1..=n as i64).map(|k| k * (k + 1) / 2).collect();
+    let (tc, syms) = aggregate_case(
+        prices,
+        Arc::new(Int64Array::from(prefix_sums)),
+        false,
+        sum_fn(),
+        sum_col(),
+        2,
+        false,
+    )?;
+    let mut h = tc.factory.candidate_history(&res)?;
+    let mut nodes = Vec::with_capacity(n);
+    for i in 0..n {
+        nodes.push(path_sym(
+            i,
+            (i % 2) + 1,
+            (i as u32).checked_sub(1),
+            i as u32,
+        ));
+        assert!(verdict_step(
+            &mut h,
+            &tc,
+            &nodes,
+            i as u32,
+            syms[i % 2],
+            1,
+            0..n
+        )?);
+    }
+    assert_eq!(
+        (
+            h.gathered_rows(),
+            h.trace_visits(),
+            h.boundary_storage().0,
+            h.boundary_searches,
+            h.truncate_scans
+        ),
+        ((2 * n - 1) as u64, (3 * n - 3) as u64, n, 0, 0)
+    );
+    h.truncate(n / 2);
+    assert_eq!((h.boundary_storage().0, h.truncate_scans), (n / 2, 1));
+    drop(h);
+    assert_eq!(pool.reserved(), 0);
+    Ok(())
+}
+
+#[test]
+fn many_symbol_history_skips_scans_and_releases_discarded_accumulators() -> Result<()> {
+    const ACC_BYTES: usize = 256 << 10;
+    let symbol_count = 64usize;
+    let udaf = Arc::new(create_udaf(
+        "large_buffer_sum",
+        vec![DataType::Int64],
+        Arc::new(DataType::Int64),
+        Volatility::Immutable,
+        Arc::new(|_| Ok(Box::new(BatchFloatSum::with_payload(ACC_BYTES)))),
+        Arc::new(vec![DataType::Float64]),
+    ));
+    let (tc, symbols) = aggregate_case(
+        vec![10, 10, 20],
+        Arc::new(Int64Array::from(vec![-1, 10, 20])),
+        false,
+        udaf,
+        Arc::new(Column::new("s", 0)),
+        symbol_count,
+        false,
+    )?;
+    // 768 KiB fits at most 2 live 256 KiB accumulators, never 64 leaked ones.
+    let (pool, reservation) = memory(768 << 10);
+    let mut h = tc.factory.candidate_history(&reservation)?;
+    let baseline = pool.reserved();
+    let live_accs = |p: &Arc<dyn MemoryPool>| (p.reserved() - baseline) / ACC_BYTES;
+    let check = |h: &mut CandidateHistory, nodes: &[PathNode], node, sym_idx, m| {
+        verdict_step(h, &tc, nodes, node, symbols[sym_idx], m, 0..3)
+    };
+    let mut nodes: Vec<PathNode> = (0..symbol_count)
+        .map(|i| path_sym(0, i + 1, None, 0))
+        .collect();
+    for i in 0..symbol_count {
+        assert!(!check(&mut h, &nodes, i as u32, i, 1)?);
+        assert_eq!(live_accs(&pool), 0);
+        h.discard(i as u32);
+    }
+    assert_eq!((h.truncate_scans, h.boundary_searches), (0, 0));
+
+    let retained = nodes.len() as u32;
+    nodes.push(path_sym(1, 1, None, 0));
+    assert!(check(&mut h, &nodes, retained, 0, 1)?);
+    assert_eq!(live_accs(&pool), 1);
+    for i in 1..symbol_count {
+        let idx = nodes.len() as u32;
+        nodes.push(path_sym(0, i + 1, None, 0));
+        assert!(!check(&mut h, &nodes, idx, i, 1)?);
+        h.discard(idx);
+    }
+    assert_eq!(
+        (live_accs(&pool), h.truncate_scans, h.boundary_searches),
+        (1, 0, 0)
+    );
+
+    // Pending invalidation above retained_end frees S2 without scanning all 64 symbols.
+    let pending = nodes.len() as u32;
+    nodes.push(path_sym(1, 2, None, 0));
+    h.begin(pending, symbols[1], 1)?;
+    while live_accs(&pool) < 2 {
+        assert_eq!(
+            h.advance(&tc.collection, &nodes, 0, 0, 3, &mut |_| Ok(()))?,
+            None
+        );
+    }
+    h.discard(pending);
+    assert_eq!((live_accs(&pool), h.truncate_scans), (1, 0));
+
+    // Arena reuse, explicit discard, and match-number reset each truncate & release memory.
+    nodes[retained as usize] = path_sym(2, 3, None, 0);
+    assert!(check(&mut h, &nodes, retained, 2, 1)?);
+    assert_eq!((live_accs(&pool), h.truncate_scans), (1, 1));
+    h.discard(retained);
+    assert_eq!((live_accs(&pool), h.truncate_scans), (0, 2));
+    nodes[retained as usize] = path_sym(1, 1, None, 0);
+    assert!(check(&mut h, &nodes, retained, 0, 1)?);
+    nodes[0] = path_sym(0, 4, None, 0);
+    assert!(!check(&mut h, &nodes, 0, 3, 2)?);
+    assert_eq!((live_accs(&pool), h.truncate_scans), (0, 3));
+    drop(h);
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }

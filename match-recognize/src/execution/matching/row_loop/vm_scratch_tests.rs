@@ -1084,7 +1084,7 @@ fn retained_input_hydration_preserves_absolute_rows_and_nulls() -> Result<()> {
         ]))],
     )?;
     let collection = BatchCollection::try_new(vec![batch], Arc::clone(&schema))?;
-    let input = CandidateInput::new(&collection, AbsoluteRow::new(11), 10);
+    let input = CandidateInput::new(&collection, None, AbsoluteRow::new(11), 10);
     let layout = RegisterLayout::builder(
         2,
         vec![

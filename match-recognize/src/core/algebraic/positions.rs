@@ -188,6 +188,10 @@ impl<E: PositionHistoryEntry> PositionHistory<E> {
     where
         F: FnMut(usize) -> Result<(), Error>,
     {
+        if std::ptr::eq(self, other) {
+            completed(1)?;
+            return Ok(true);
+        }
         if self.entries.len() != other.entries.len() {
             completed(1)?;
             return Ok(false);
@@ -306,6 +310,14 @@ mod tests {
         different: Vec<E>,
     ) {
         let left = PositionHistory::try_from_entries(values.iter().copied()).unwrap();
+        let mut self_completed = 0;
+        let same = left
+            .try_eq(&left, &mut |units| {
+                self_completed += units;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!((same, self_completed), (true, 1));
         for other in [values.to_vec(), different] {
             let expected = sorted_slice_eq(values, &other);
             let right = PositionHistory::try_from_entries(other).unwrap();

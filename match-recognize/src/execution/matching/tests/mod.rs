@@ -85,11 +85,11 @@ fn compact_symbol_programs(compiled: &CompiledAutomaton) -> SymbolProgramTable {
     )
 }
 
-fn sym(name: &str) -> Pattern {
+pub(super) fn sym(name: &str) -> Pattern {
     Pattern::Symbol(Symbol::Named(name.into()))
 }
 
-fn rep(pattern: Pattern, quantifier: RepetitionQuantifier) -> Pattern {
+pub(super) fn rep(pattern: Pattern, quantifier: RepetitionQuantifier) -> Pattern {
     Pattern::Repetition(Box::new(pattern), quantifier)
 }
 
@@ -97,7 +97,7 @@ fn concat(parts: Vec<Pattern>) -> Pattern {
     Pattern::Concat(parts)
 }
 
-fn alt(parts: Vec<Pattern>) -> Pattern {
+pub(super) fn alt(parts: Vec<Pattern>) -> Pattern {
     Pattern::Alternation(parts)
 }
 

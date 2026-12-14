@@ -119,59 +119,41 @@ fn packed_windows_preserve_skip_past_a_match_crossing_candidate_end() -> Result<
     Ok(())
 }
 
+fn suffix_fixture(
+    pattern: NormalizedPattern,
+    slices: &[&[u64]],
+) -> Result<DirectFixture> {
+    static_packed_fixture(pattern, &["A", "B"], slices, |input, _| {
+        let n = input.symbols.automaton.num_symbols();
+        let (a, b) = (
+            SymbolId::try_new(1, n).unwrap(),
+            SymbolId::try_new(2, n).unwrap(),
+        );
+        input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
+        input.output = direct_counts_output(
+            input.input_schema.as_ref(),
+            input.symbols.automaton.as_ref(),
+            &[("n", None), ("ca", Some(a)), ("cb", Some(b))],
+        )
+        .unwrap();
+    })
+}
+
 #[test]
 fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<()> {
+    use crate::execution::matching::tests::{alt, rep, sym};
     use std::cell::Cell;
-    let pattern = NormalizedPattern::Ast(Pattern::Repetition(
-        Box::new(Pattern::Alternation(vec![
-            Pattern::Symbol(Symbol::Named("A".into())),
-            Pattern::Symbol(Symbol::Named("B".into())),
-        ])),
+    let pattern = NormalizedPattern::Ast(rep(
+        alt(vec![sym("A"), sym("B")]),
         RepetitionQuantifier::OneOrMore,
     ));
-    let compiled = Arc::new(CompiledAutomaton::compile(
-        &pattern,
-        &["A".into(), "B".into()],
-    )?);
-    let a = SymbolId::try_new(1, compiled.num_symbols()).unwrap();
-    let b = SymbolId::try_new(2, compiled.num_symbols()).unwrap();
-    let base = RecordBatch::try_from_iter([
-        ("id", Arc::new(Int64Array::from(vec![0])) as ArrayRef),
-        ("__mr_symbol_a", Arc::new(BooleanArray::from(vec![true]))),
-        ("__mr_symbol_b", Arc::new(BooleanArray::from(vec![true]))),
-    ])?;
-    let (batch, agg, _) = add_count_register(base, a);
-    let output = direct_counts_output(
-        batch.schema().as_ref(),
-        &compiled,
-        &[("a", Some(a)), ("b", Some(b))],
-    )?;
-    let matcher = build_direct_matcher(
-        DirectMatcherSpec {
-            schema: batch.schema(),
-            pattern,
-            compiled: Arc::clone(&compiled),
-            programs: vec![static_symbol(a), static_symbol(b)],
-            agg,
-            output: Arc::clone(&output),
-            packed_lane_col: None,
-        },
-        |input| input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow,
-        |_| {},
-    )?;
-    let (collection, memory) = bind_collection(vec![batch], &matcher)?;
-    let mut runner = DirectDriverRunner::new(
-        &matcher,
-        &collection,
-        &compiled,
-        &output,
-        1024,
-        YieldPolicy::Disabled,
-    )?;
+    let fixture = suffix_fixture(pattern, &[&[6]])?;
+    let (a, b) = (fixture.symbol_id(1), fixture.symbol_id(2));
+    let mut runner = fixture.runner(1024, YieldPolicy::Disabled)?;
     runner
         .driver
         .cursor
-        .configure_history(ClassifierDemand::Symbols(3), &memory)?;
+        .configure_history(ClassifierDemand::Symbols(3), &fixture.memory)?;
     let probes = Cell::new(0);
     let length = 1024;
     let symbol = |r| {
@@ -207,8 +189,12 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
         loop {
             // Prior work can already consume this poll's entire quantum.
             runner.work = runner.driver.quantum;
-            let before = runner.driver.cursor.suffix_run.unwrap();
-            match runner.driver.drive_suffix_reuse_run(
+            let before = runner.driver.cursor.suffix;
+            match advance_suffix_reuse_run(
+                &mut runner.driver.cursor,
+                runner.driver.quantum,
+                runner.driver.yield_policy,
+                runner.driver.matcher,
                 start,
                 &mut runner.governor,
                 &mut runner.work,
@@ -217,7 +203,7 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
                 None => break,
                 Some(ClosedSegmentOutcome::Yield(next)) => {
                     assert_eq!(next, start);
-                    assert_ne!(runner.driver.cursor.suffix_run.unwrap(), before);
+                    assert_ne!(runner.driver.cursor.suffix, before);
                     yields += 1;
                     assert!(yields < 4 * length, "suffix probe must terminate");
                 }
@@ -234,10 +220,380 @@ fn suffix_reuse_bounds_probe_work_and_resumes_inside_capture_search() -> Result<
     assert!(yields > 100);
     assert!(
         probes.get() < 4 * length,
-        "probes={} must stay linear",
+        "probes={} must stay linear even under forced per-probe yields",
         probes.get()
     );
     assert!(runner.accumulator.is_empty());
+    Ok(())
+}
+
+#[test]
+fn multi_batch_suffix_reuse_bounds_work_and_handles_aligned_eof() -> Result<()> {
+    use crate::execution::matching::tests::{alt, rep, sym};
+    use RepetitionQuantifier as Q;
+
+    let ab = alt(vec![sym("A"), sym("B")]);
+    let ab_plus = NormalizedPattern::Ast(rep(ab.clone(), Q::OneOrMore));
+    let a_ge3 = NormalizedPattern::Ast(rep(sym("A"), Q::AtLeast(3)));
+    let ab_ge3 = NormalizedPattern::Ast(rep(ab, Q::AtLeast(3)));
+    let a2_plus = NormalizedPattern::Ast(rep(rep(sym("A"), Q::Exactly(2)), Q::OneOrMore));
+
+    enum Mode {
+        Direct { budget: usize, flush: usize },
+        Aligned { final_flush: bool },
+        Parity,
+        Generic,
+    }
+
+    let drive = |pattern: &NormalizedPattern,
+                 words: &[u64],
+                 chunks: usize,
+                 mode: Mode|
+     -> Result<(Option<RecordBatch>, u64)> {
+        let rows = words.len();
+        let slices: Vec<&[u64]> = words.chunks(rows.div_ceil(chunks)).collect();
+        assert_eq!(slices.len(), chunks);
+        let (budget, flush, final_flush) = match mode {
+            Mode::Direct { budget, flush } => (budget, flush, true),
+            Mode::Aligned { final_flush } => (16, 1024, final_flush),
+            Mode::Parity => (2, 2, true),
+            Mode::Generic => (0, 1024, true),
+        };
+        let mut fixture = suffix_fixture(pattern.clone(), &slices)?;
+        fixture
+            .matcher
+            .force_generic_scan_for_test(matches!(mode, Mode::Generic));
+        let policy = if budget == 0 {
+            YieldPolicy::Disabled
+        } else {
+            YieldPolicy::from_test_budget(budget)
+        };
+        let mut driver = collection_driver(&mut fixture, flush)?;
+        driver.final_flush = final_flush;
+        let (mut parked_at_end, mut completed) = (false, false);
+        for _ in 0..100_000 {
+            let step = driver.step(policy, None)?;
+            parked_at_end |= driver
+                .scratch
+                .as_ref()
+                .and_then(|s| s.direct_suffix.as_ref())
+                .is_some_and(|(_, c)| {
+                    c.suffix == SuffixState::Discovering && c.next_row() == rows
+                });
+            if step == ComputeStep::Complete {
+                completed = true;
+                break;
+            }
+        }
+        assert!(completed);
+        let s = driver.scratch.as_ref().unwrap();
+        assert!(s.direct_suffix.is_none());
+        if matches!(mode, Mode::Aligned { .. }) {
+            assert!(parked_at_end, "expected yield at next_row == read_end_row");
+        }
+        let work = s.scan_state.governor.progress_epoch_for_observation();
+        if !final_flush {
+            assert!(
+                s.lane_continuation_is_live()
+                    && driver.pending_output.is_empty()
+                    && driver.accumulator.is_empty()
+            );
+            return Ok((None, work));
+        }
+        assert!(!s.has_live_continuation());
+        driver.flush_output(rows, true, None)?;
+        let out = (!driver.pending_output.is_empty()).then(|| driver.concat_output());
+        if matches!(mode, Mode::Direct { .. } | Mode::Aligned { .. }) {
+            let direct = driver.metrics.route_scan_direct_linear.value();
+            assert_eq!(
+                (
+                    driver.metrics.route_scan_specialized.value(),
+                    driver.metrics.route_scan_generic.value(),
+                ),
+                (direct, 0)
+            );
+            assert_eq!(
+                direct,
+                out.as_ref().map_or(rows / 16, RecordBatch::num_rows)
+            );
+        }
+        Ok((out, work))
+    };
+
+    let gap_words = |rows: usize, single_a: bool| -> Vec<u64> {
+        (0..rows)
+            .map(|r| {
+                if r == rows / 2 {
+                    0
+                } else if single_a {
+                    2
+                } else if r % 11 == 0 {
+                    6
+                } else if r % 11 < 4 {
+                    2
+                } else {
+                    4
+                }
+            })
+            .collect()
+    };
+    for (pattern, single_a, min_len) in [
+        (&ab_plus, false, 1usize),
+        (&a_ge3, true, 3),
+        (&ab_ge3, false, 3),
+    ] {
+        let (w256, w512) = (gap_words(256, single_a), gap_words(512, single_a));
+        let expected_256 = drive(pattern, &w256, 1, Mode::Generic)?.0.unwrap();
+        let expected_512 = drive(pattern, &w512, 1, Mode::Generic)?.0.unwrap();
+        assert_eq!(expected_256.num_rows(), 255 - 2 * (min_len - 1));
+        assert_eq!(expected_512.num_rows(), 511 - 2 * (min_len - 1));
+        for (chunks, budget, flush) in [(1, 7, 19), (2, 7, 19), (8, 7, 19), (8, 0, 1024)]
+        {
+            let (o256, work256) =
+                drive(pattern, &w256, chunks, Mode::Direct { budget, flush })?;
+            let (o512, work512) =
+                drive(pattern, &w512, chunks, Mode::Direct { budget, flush })?;
+            assert_eq!(o256.unwrap(), expected_256);
+            assert_eq!(o512.unwrap(), expected_512);
+            assert!(
+                work256 >= 256 && work512 <= work256 * 2 + work256 / 4,
+                "min={min_len} chunks={chunks} budget={budget}: work256={work256} work512={work512}"
+            );
+        }
+
+        // Aligned final-row yield across 4x16 batches: EOF closes directly; open tail resumes Lane.
+        let aligned: Vec<u64> = (0..64)
+            .map(|r| if single_a || r % 16 < 8 { 2 } else { 4 })
+            .collect();
+        let (eof, eof_work) =
+            drive(pattern, &aligned, 4, Mode::Aligned { final_flush: true })?;
+        assert_eq!(eof.unwrap().num_rows(), 64 - min_len + 1);
+        assert!(
+            eof_work < 64 * 16,
+            "min={min_len} aligned EOF work={eof_work}"
+        );
+        drive(pattern, &aligned, 4, Mode::Aligned { final_flush: false })?;
+    }
+
+    // Repeated A^(m-1) runs followed by gaps skip straight to the gap (O(N), 1 attempt/block).
+    let a_ge16 = NormalizedPattern::Ast(rep(sym("A"), Q::AtLeast(16)));
+    let mut short_work = Vec::new();
+    for (rows, chunks) in [(256usize, 4), (512, 8)] {
+        let words: Vec<u64> = (0..rows)
+            .map(|r| if r % 16 == 15 { 0 } else { 2 })
+            .collect();
+        let (out, work) = drive(
+            &a_ge16,
+            &words,
+            chunks,
+            Mode::Direct {
+                budget: 7,
+                flush: 19,
+            },
+        )?;
+        assert!(
+            out.is_none() && work < 6 * rows as u64,
+            "rows={rows} work={work}"
+        );
+        short_work.push(work);
+    }
+    assert!(
+        short_work[1] <= short_work[0] * 2 + short_work[0] / 4,
+        "A^(m-1) gap work must scale linearly: {short_work:?}"
+    );
+
+    // m-1, m, m+1 across interior gaps, batch boundaries, and EOF; overlap before/after
+    // acceptance; and (A{2})+ negative control (starts 0 and 1 end on different rows).
+    let mut transcript = Vec::new();
+    for (label, pattern, words, chunks) in [
+        (
+            "A{3,} gaps+eof2",
+            &a_ge3,
+            &[2, 2, 0, 2, 2, 2, 0, 2, 2, 2, 2, 0, 2, 2][..],
+            5,
+        ),
+        ("A{3,} eof3", &a_ge3, &[2, 2, 0, 2, 2, 2][..], 2),
+        ("A{3,} eof4", &a_ge3, &[2, 2, 0, 2, 2, 2, 2][..], 3),
+        ("(A|B){3,} post-acc", &ab_ge3, &[2, 4, 6, 6, 4][..], 2),
+        ("(A|B){3,} pre-acc", &ab_ge3, &[6, 4, 2, 4][..], 2),
+        ("(A{2})+ 5xA", &a2_plus, &[2, 2, 2, 2, 2][..], 2),
+    ] {
+        let expected = drive(pattern, words, 1, Mode::Generic)?.0.unwrap();
+        let actual = drive(pattern, words, chunks, Mode::Parity)?.0.unwrap();
+        assert_eq!(actual, expected, "{label}");
+        transcript.push(format!(
+            "{label}: n={:?} A={:?} B={:?}",
+            i64_values(&actual, 0),
+            i64_values(&actual, 1),
+            i64_values(&actual, 2),
+        ));
+    }
+    assert_eq!(
+        transcript.join("\n"),
+        [
+            "A{3,} gaps+eof2: n=[3, 4, 3] A=[3, 4, 3] B=[0, 0, 0]",
+            "A{3,} eof3: n=[3] A=[3] B=[0]",
+            "A{3,} eof4: n=[4, 3] A=[4, 3] B=[0, 0]",
+            "(A|B){3,} post-acc: n=[5, 4, 3] A=[3, 2, 2] B=[2, 2, 1]",
+            "(A|B){3,} pre-acc: n=[4, 3] A=[2, 1] B=[2, 2]",
+            "(A{2})+ 5xA: n=[4, 4, 2, 2] A=[4, 4, 2, 2] B=[0, 0, 0, 0]",
+        ]
+        .join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn wide_unpacked_suffix_reuse_hands_off_cleanly_under_unit_yield_budget() -> Result<()> {
+    let names: Vec<String> = (1..=32).map(|i| format!("A{i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let pattern = NormalizedPattern::Ast(Pattern::Repetition(
+        Box::new(Pattern::Alternation(
+            names
+                .iter()
+                .map(|n| Pattern::Symbol(Symbol::Named(n.clone())))
+                .collect(),
+        )),
+        RepetitionQuantifier::OneOrMore,
+    ));
+    let (rows, words, policy) = (
+        8,
+        vec![((1u64 << 32) - 1) << 1; 8],
+        YieldPolicy::from_test_budget(1),
+    );
+    for lane_disabled in [false, true] {
+        let mut fixture =
+            static_packed_fixture(pattern.clone(), &refs, &[&words], |input, _| {
+                input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow;
+            })?;
+        fixture.matcher.program.packed_lane_column = None;
+        let mut runner = fixture.runner(1024, policy)?;
+        assert!(runner.driver.suffix_reuse().is_some());
+        assert!(matches!(
+            runner.drive(0..rows, &fixture.memory)?,
+            ClosedSegmentOutcome::Handoff {
+                row_idx: 0,
+                skip_direct: SkipDirect::AtRow(0),
+            }
+        ));
+        assert!(runner.driver.into_suffix_cursor().is_none());
+
+        let mut driver = collection_driver(&mut fixture, 1024)?;
+        driver.scratch.as_mut().unwrap().partition.lane_disabled = lane_disabled;
+        let mut steps = 0;
+        while driver.step(policy, None)? != ComputeStep::Complete {
+            steps += 1;
+            assert!(steps < 4_096);
+        }
+        driver.flush_output(rows, true, None)?;
+        assert!(driver.scratch.as_ref().unwrap().direct_suffix.is_none());
+        assert_eq!(
+            i64_values(&driver.concat_output(), 0),
+            [8, 7, 6, 5, 4, 3, 2, 1]
+        );
+        let m = &driver.metrics;
+        assert_eq!(
+            (
+                m.route_scan_specialized.value(),
+                m.route_scan_generic.value(),
+                m.candidate_starts.value(),
+            ),
+            if lane_disabled {
+                (0, rows, rows)
+            } else {
+                (rows, 0, rows)
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn contiguous_suffix_loop_omits_runs_for_offset_edges_and_keeps_linear_work() -> Result<()>
+{
+    use crate::execution::matching::ExecutableEdge;
+
+    let run_offset = |symbols: &[&str], words: &[u64]| -> Result<_> {
+        let body = if symbols.len() == 1 {
+            Pattern::Symbol(Symbol::Named(symbols[0].into()))
+        } else {
+            Pattern::Alternation(
+                symbols
+                    .iter()
+                    .map(|s| Pattern::Symbol(Symbol::Named((*s).into())))
+                    .collect(),
+            )
+        };
+        let mut fixture = static_packed_fixture(
+            NormalizedPattern::Ast(Pattern::Repetition(
+                Box::new(body),
+                RepetitionQuantifier::OneOrMore,
+            )),
+            symbols,
+            &[words],
+            |input, _| input.after_match_skip = ResolvedAfterMatchSkip::ToNextRow,
+        )?;
+        let a = fixture.symbol_id(1);
+        let summaries = [("f1", false), ("l1", true)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, last))| {
+                ExecutableDirectCountSummary::new_edge_spec(
+                    MatchSummaryField::new(
+                        i,
+                        Arc::new(Field::new(name, DataType::UInt64, true)),
+                    ),
+                    Some(a),
+                    ExecutableEdge {
+                        input_column: 0,
+                        last,
+                        logical_offset: 1,
+                        physical_shift: 0,
+                        default_value: None,
+                    },
+                )
+            })
+            .collect();
+        fixture.output = ExecutableOutputPlan::try_direct_counts(
+            fixture.collection.schema().as_ref(),
+            MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+            Arc::from([]),
+            summaries,
+            &fixture.compiled,
+        )?;
+        let demand = fixture
+            .runner(words.len() + 1, YieldPolicy::Disabled)?
+            .driver
+            .classifier_demand;
+        let (driver, out) = drive_collection_to_completion(
+            &mut fixture,
+            words.len() + 1,
+            YieldPolicy::Disabled,
+            10_000,
+            true,
+        )?;
+        assert_eq!(out.num_rows(), words.len());
+        let work = driver
+            .scratch
+            .as_ref()
+            .unwrap()
+            .scan_state
+            .governor
+            .progress_epoch_for_observation();
+        Ok((demand, work))
+    };
+
+    let (d128, w128) = run_offset(&["A"], &vec![2; 128])?;
+    let (_, w256) = run_offset(&["A"], &vec![2; 256])?;
+    assert_eq!(d128, ClassifierDemand::Symbols(1));
+    assert!(
+        w128 >= 128 && w256 <= w128 * 2 + w128 / 4,
+        "w128={w128} w256={w256}"
+    );
+    assert_eq!(
+        run_offset(&["A", "B"], &[2, 4, 2])?.0,
+        ClassifierDemand::AllWithCaptures(1)
+    );
     Ok(())
 }
 
@@ -638,6 +994,41 @@ fn incremental_count_fixture(
     })
 }
 
+fn collection_driver(
+    fixture: &mut DirectFixture,
+    flush_threshold: usize,
+) -> Result<CollectionTestDriver<&mut PatternMatcher>> {
+    let rows = fixture.collection.num_rows();
+    let batch0 = fixture.collection.batch(0).clone();
+    let multi = (fixture.collection.num_batches() > 1).then(|| {
+        let batches = (0..fixture.collection.num_batches())
+            .map(|i| fixture.collection.batch(i).clone())
+            .collect();
+        BatchCollection::try_new(batches, Arc::clone(fixture.collection.schema()))
+    });
+    let (compiled, output) = (Arc::clone(&fixture.compiled), Arc::clone(&fixture.output));
+    let harness = RowOutputHarness::new(
+        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+        Arc::from([]),
+        RowsPerMatch::OneRow,
+    );
+    let mut driver = CollectionTestDriver::try_new_with_matcher(
+        batch0,
+        flush_threshold,
+        harness,
+        &mut fixture.matcher,
+    )?;
+    driver.accumulator =
+        MatchAccumulator::try_new_unbounded(compiled, flush_threshold, output)?;
+    if let Some(collection) = multi {
+        driver.replace_collection(collection?)?;
+    }
+    driver.end_row = rows;
+    driver.final_flush = true;
+    driver.enable_matcher_metrics();
+    Ok(driver)
+}
+
 fn drive_collection_to_completion(
     fixture: &mut DirectFixture,
     flush_threshold: usize,
@@ -645,23 +1036,8 @@ fn drive_collection_to_completion(
     max_steps: usize,
     assert_direct_admitted: bool,
 ) -> Result<(CollectionTestDriver<&mut PatternMatcher>, RecordBatch)> {
-    let batch = fixture.collection.batch(0).clone();
-    let rows = batch.num_rows();
-    let compiled = Arc::clone(&fixture.compiled);
-    let output = Arc::clone(&fixture.output);
-    let harness = RowOutputHarness::new(
-        MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-        Arc::from([]),
-        RowsPerMatch::OneRow,
-    );
-    let mut driver = CollectionTestDriver::try_new_with_matcher(
-        batch,
-        flush_threshold,
-        harness,
-        &mut fixture.matcher,
-    )?;
-    driver.accumulator =
-        MatchAccumulator::try_new_unbounded(compiled, flush_threshold, output)?;
+    let rows = fixture.collection.num_rows();
+    let mut driver = collection_driver(fixture, flush_threshold)?;
     if assert_direct_admitted {
         assert!(
             ClosedDirectDriver::try_new(
@@ -674,7 +1050,6 @@ fn drive_collection_to_completion(
             .is_some()
         );
     }
-    driver.enable_matcher_metrics();
     let mut steps = 0;
     while driver.step(policy, None)? != ComputeStep::Complete {
         steps += 1;

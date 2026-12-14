@@ -307,7 +307,7 @@ impl AwareEngine {
                 return Ok(EngineStep::Done);
             }
         }
-        if self.active.is_some() {
+        while self.active.is_some() {
             self.advance_head().await?;
             if let Some(batch) = self.output.pop_front() {
                 return Ok(EngineStep::Emit(batch));
@@ -330,73 +330,134 @@ impl AwareEngine {
             self.pending_head = selected;
             return Ok(());
         }
-        // Locals drop in reverse binding order, including at suspended awaits.
-        // Keep the lease alive until all raw/replayed data owners have dropped.
-        let SelectedHead {
-            mut memory,
-            mut raw,
-            origin,
-            end,
-        } = selected.unwrap_or_else(|| SelectedHead {
+        let selected = selected.unwrap_or_else(|| SelectedHead {
             raw: RawPhysicalHead::empty_input_end(self.input.ordered.buffer.schema()),
             origin: self.input.selected_end,
             end: self.input.selected_end,
             memory: self.input.memory.new_empty(),
         });
-        let head_end = raw.end();
         let prev = self.matcher.program.config().max_prev_offset;
         let start = self
             .scan
             .min_replay_input_row(prev)?
-            .map_or(origin, |floor| floor.min(origin));
-        if start < origin {
-            self.metrics.replay_batches.add(1);
-            self.metrics.replay_prepared_rows.add(origin - start);
+            .map_or(selected.origin, |floor| floor.min(selected.origin));
+        if start == selected.origin
+            || (selected.origin < selected.end
+                && selected.raw.is_single_continuing_tail()
+                && self.scan.try_forward_head(
+                    &self.matcher,
+                    selected.origin,
+                    start,
+                    self.offsets.is_none(),
+                ))
+        {
+            let origin = selected.origin;
+            self.finish_install_head(selected, origin).await
+        } else {
+            // Locals drop in reverse binding order, including at suspended awaits.
+            // Keep the lease alive until all raw/replayed data owners have dropped.
+            let SelectedHead {
+                memory,
+                raw,
+                origin,
+                end,
+            } = selected;
+            let head_end = raw.end();
             #[cfg(test)]
             self.observe_head(Phase::RawRetirement, start, origin, end, head_end);
-            let mut retiring = raw.into_retirement(memory);
-            self.input
-                .chunks(|_, work| Ok(retiring.advance_chunk(work)?.then_some(())))
-                .await?;
-            memory = retiring.into_memory();
-            memory.try_resize(0)?;
-            self.input.slice.yield_if_expired().await;
-            #[cfg(test)]
-            self.observe_head(Phase::Replay, start, origin, end, head_end);
-            let mut replay = PreparingReplayCollection::try_new(
-                &self.input.ordered.history,
-                start,
-                end,
-                self.input.ordered.buffer.schema(),
-                memory,
-            )?;
-            self.input
-                .chunks(|ordered, work| {
-                    Ok(replay.advance_chunk(&ordered.history, work)?.then_some(()))
-                })
-                .await?;
-            // Declare the lease first: tuple return order puts it last.
-            let reservation;
-            let rows;
-            let keys;
-            (rows, keys, reservation) = replay.into_parts();
-            self.input.slice.yield_if_expired().await;
-            #[cfg(test)]
-            self.observe_head(Phase::ReplayKeys, start, origin, end, head_end);
-            let open_tail = self.scan.open_tail_key()?;
-            (raw, memory) = PartitionedBuffer::prepare_replay_keys(
-                rows,
-                keys,
-                open_tail,
-                head_end,
-                reservation,
-                &mut self.input.governor,
-                &self.input.slice,
-                || self.matcher.is_aborted(),
-            )
-            .await?;
-            self.input.slice.yield_if_expired().await;
+            let memory = self.drain_retirement(raw.into_retirement(memory)).await?;
+            self.install_replayed_head(start, origin, end, head_end, memory)
+                .await
         }
+    }
+
+    async fn drain_retirement(
+        &mut self,
+        mut retiring: RetiringHead,
+    ) -> Result<MemoryReservation> {
+        self.input
+            .chunks(|_, work| Ok(retiring.advance_chunk(work)?.then_some(())))
+            .await?;
+        let memory = retiring.into_memory();
+        memory.try_resize(0)?;
+        self.input.slice.yield_if_expired().await;
+        Ok(memory)
+    }
+
+    async fn install_replayed_head(
+        &mut self,
+        start: usize,
+        origin: usize,
+        end: usize,
+        head_end: PhysicalHeadEnd,
+        memory: MemoryReservation,
+    ) -> Result<()> {
+        self.metrics.replay_batches.add(1);
+        self.metrics.replay_prepared_rows.add(origin - start);
+        #[cfg(test)]
+        self.observe_head(Phase::Replay, start, origin, end, head_end);
+        let mut replay = PreparingReplayCollection::try_new(
+            &self.input.ordered.history,
+            start,
+            end,
+            self.input.ordered.buffer.schema(),
+            memory,
+        )?;
+        self.input
+            .chunks(|ordered, work| {
+                Ok(replay.advance_chunk(&ordered.history, work)?.then_some(()))
+            })
+            .await?;
+        // Declare the lease first: tuple return order puts it last.
+        let reservation;
+        let rows;
+        let keys;
+        (rows, keys, reservation) = replay.into_parts();
+        #[cfg(test)]
+        self.metrics.replay_key_descriptors.add(keys.len());
+        self.input.slice.yield_if_expired().await;
+        #[cfg(test)]
+        self.observe_head(Phase::ReplayKeys, start, origin, end, head_end);
+        let open_tail = self.scan.open_tail_key()?;
+        let memory;
+        let raw;
+        (raw, memory) = PartitionedBuffer::prepare_replay_keys(
+            rows,
+            keys,
+            open_tail,
+            head_end,
+            reservation,
+            &mut self.input.governor,
+            &self.input.slice,
+            || self.matcher.is_aborted(),
+        )
+        .await?;
+        self.input.slice.yield_if_expired().await;
+        self.finish_install_head(
+            SelectedHead {
+                raw,
+                origin,
+                end,
+                memory,
+            },
+            start,
+        )
+        .await
+    }
+
+    async fn finish_install_head(
+        &mut self,
+        selected: SelectedHead,
+        start: usize,
+    ) -> Result<()> {
+        // Keep the lease alive until all collection and partition handles drop.
+        let SelectedHead {
+            mut memory,
+            raw,
+            origin,
+            end,
+        } = selected;
+        let head_end = raw.end();
         let (mut collection, head) = raw.into_parts();
         if end.checked_sub(start) != Some(collection.num_rows())
             || (end == origin && head_end != PhysicalHeadEnd::InputEnd)
@@ -416,6 +477,8 @@ impl AwareEngine {
         }
         if !self.bound_slots.is_empty() {
             let mut batch = 0;
+            #[cfg(test)]
+            let bound_batches = &self.metrics.bound_input_batches;
             self.input
                 .chunks(|_, work| {
                     if batch == collection.num_batches() {
@@ -428,6 +491,8 @@ impl AwareEngine {
                         work,
                     )? {
                         batch += 1;
+                        #[cfg(test)]
+                        bound_batches.add(1);
                     }
                     Ok(None)
                 })
@@ -512,16 +577,20 @@ impl AwareEngine {
             self.input.slice.yield_once().await;
         }
         drop(bound);
+        let replay_start = self.scan.take_head_replay_start();
         self.matcher.services.selected_output_buffer = None;
         self.input.slice.yield_if_expired().await;
         #[cfg(test)]
         self.observe_head(Phase::Retirement, start, origin, end, head_end);
-        let mut retired = RetiringHead::new(collection, memory);
-        self.input
-            .chunks(|_, work| Ok(retired.advance_chunk(work)?.then_some(())))
+        let memory = self
+            .drain_retirement(RetiringHead::new(collection, memory))
             .await?;
-        drop(retired);
-        self.input.slice.yield_if_expired().await;
+        if let Some(replay_start) = replay_start {
+            return self
+                .install_replayed_head(replay_start, origin, end, head_end, memory)
+                .await;
+        }
+        drop(memory);
         if self.scan.replay_free_pruning {
             let scan_floor = self
                 .scan

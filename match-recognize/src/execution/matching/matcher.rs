@@ -45,8 +45,6 @@ use super::program::validated_vm::{RuntimeVmLayout, ValidatedVmProgram};
 use super::program::{ExecutableMatchProgram, PreparedMatcherProgram};
 use super::row_loop;
 use super::row_loop::compiled_program::ExecutablePatternVariant;
-#[cfg(test)]
-use super::symbol_program::ExecutableSymbolProgram;
 
 #[derive(Debug, Clone)]
 pub(crate) struct MatcherConfiguration {
@@ -379,22 +377,37 @@ pub(crate) struct AggregateHotTables {
     pub(crate) evaluator: ManagedAccumulatorEvaluator,
     pub(crate) factories: Arc<[Arc<AggregateFunctionExpr>]>,
     pub(crate) columns: Arc<[ResolvedInputColumn]>,
+    pub(crate) all_pure_builtin_accumulators: bool,
+    /// True when read-only exits can hydrate from primitive snapshots (all
+    /// managed accumulators are qualified pure built-ins with representable outputs).
+    pub(crate) readonly_primitive_snapshots: bool,
 }
 
 impl AggregateHotTables {
     pub(super) fn from_programs(programs: &[AggregateProgram]) -> Self {
+        let factories: Arc<[Arc<AggregateFunctionExpr>]> = programs
+            .iter()
+            .map(|program| Arc::clone(program.expression()))
+            .collect::<Vec<_>>()
+            .into();
+        let all_pure_builtin_accumulators =
+            ManagedAccumulatorEvaluator::all_pure_builtin_accumulators(&factories);
+        let readonly_primitive_snapshots = !programs.is_empty()
+            && all_pure_builtin_accumulators
+            && programs.iter().all(|program| {
+                program.symbol_id().is_some()
+                    && aggregate_value_supports_data_type(program.output_type())
+            });
         Self {
             evaluator: ManagedAccumulatorEvaluator::new(programs.iter()),
-            factories: programs
-                .iter()
-                .map(|program| Arc::clone(program.expression()))
-                .collect::<Vec<_>>()
-                .into(),
+            factories,
             columns: programs
                 .iter()
                 .map(AggregateProgram::column)
                 .collect::<Vec<_>>()
                 .into(),
+            all_pure_builtin_accumulators,
+            readonly_primitive_snapshots,
         }
     }
 }
@@ -454,7 +467,9 @@ impl PatternMatcher {
 
     #[inline]
     #[cfg(test)]
-    pub(crate) fn symbol_programs(&self) -> &[ExecutableSymbolProgram] {
+    pub(crate) fn symbol_programs(
+        &self,
+    ) -> &[super::symbol_program::ExecutableSymbolProgram] {
         self.program.vm_program().symbol_programs()
     }
 
@@ -488,6 +503,30 @@ impl PatternMatcher {
     #[inline]
     pub(crate) fn bound_state_cells(&self) -> &[row_loop::vm_scratch::BoundStateCell] {
         self.program.vm_program().bound_state_cells()
+    }
+
+    /// Whether a live continuation can advance across a forward-only head
+    /// (`next_unread..end`), deferring retained-history replay until retry,
+    /// fallback, or match emission.
+    ///
+    /// When `borrow_history` is `true` (unshifted head schema matching retained
+    /// history and replay-free eviction disabled), `CandidateStart` and
+    /// `RetainedRow` cells resolve rows before `origin` directly from history.
+    /// Validated VM construction requires every retained-row writer to pair
+    /// with a `BoundStateSource::RetainedRow` reader.
+    pub(crate) fn can_advance_forward_only(&self, borrow_history: bool) -> bool {
+        use row_loop::vm_scratch::BoundStateSource;
+        if self.program.prepared.has_deferred_history_operations {
+            return false;
+        }
+        borrow_history
+            || !self.bound_state_cells().iter().any(|cell| {
+                matches!(
+                    cell.source(),
+                    BoundStateSource::CandidateStart { .. }
+                        | BoundStateSource::RetainedRow { .. }
+                )
+            })
     }
 
     fn build_matcher_config(
