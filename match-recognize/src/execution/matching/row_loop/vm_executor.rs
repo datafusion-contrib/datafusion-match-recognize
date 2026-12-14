@@ -147,10 +147,7 @@ mod tests {
     };
     use crate::execution::storage::collection::BatchCollection;
     use crate::nfa::{AutomatonStateId, CompiledAutomaton};
-    use crate::planning::predicate::{
-        DirectPredicatePlan, VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
-        VmTriBool,
-    };
+    use crate::planning::predicate::{DirectPredicatePlan, VmScalarType, VmTriBool};
     use datafusion::arrow::array::{
         ArrayRef, BooleanArray, Decimal128Array, Float32Array, Int64Array,
     };
@@ -580,11 +577,7 @@ mod tests {
         let source_plan = predicate_test_helper::compile(
             col("decimal").gt(lit(ScalarValue::Decimal128(Some(0), 30, 2))),
             &[],
-            vec![VmPredicateInputColumn::new(
-                "decimal".into(),
-                Some(decimal_ty),
-                VmPredicateInputRole::RowValue,
-            )],
+            vec![("decimal", decimal_ty)],
         );
         let harness = build_a_harness(
             batch,

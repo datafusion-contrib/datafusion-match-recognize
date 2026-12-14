@@ -15,41 +15,39 @@
 
 //! Compile execution test_cases through the same source expression compiler as SQL.
 
+use crate::core::{MatchMetadataColumn, managed_aggregate_col_name};
 use crate::planning::predicate::{
-    DirectPredicatePlan, VmCompileContext, VmManagedPredicateColumn,
-    VmMetadataComparisonColumn, VmPredicateInputColumn, VmPredicateInputRole,
-    VmScalarType, compile_direct_predicate,
+    DirectPredicatePlan, VmColumn, VmCompileContext, VmScalarType, VmSourceRef,
+    compile_direct_predicate,
 };
 use datafusion::logical_expr::{Expr, col, lit};
 
 pub(crate) fn compile(
     expr: Expr,
     managed: &[VmScalarType],
-    mut inputs: Vec<VmPredicateInputColumn>,
+    rows: Vec<(&str, VmScalarType)>,
 ) -> DirectPredicatePlan {
-    use VmMetadataComparisonColumn::{MatchNumber, MatchSequenceNumber};
-    for (name, source) in [
-        ("__mr_match_number", MatchNumber),
-        ("__mr_match_sequence_number", MatchSequenceNumber),
-    ] {
-        inputs.push(VmPredicateInputColumn::new(
-            name.into(),
-            Some(VmScalarType::Int64),
-            VmPredicateInputRole::Metadata(source),
-        ));
+    let mut context = VmCompileContext::default();
+    for (name, ty) in rows {
+        context.columns.insert(name.into(), VmColumn::Row(ty));
     }
-    let managed = managed
-        .iter()
-        .enumerate()
-        .map(|(slot, ty)| {
-            VmManagedPredicateColumn::new(
-                slot,
-                format!("__mr_managed_agg_{slot}"),
-                Some(*ty),
-            )
-        })
-        .collect();
-    let context = VmCompileContext::try_new(managed, inputs).unwrap();
+    context.columns.insert(
+        MatchMetadataColumn::MatchNumber.to_string(),
+        VmColumn::Bound(VmSourceRef::MatchNumber),
+    );
+    context.columns.insert(
+        MatchMetadataColumn::MatchSequenceNumber.to_string(),
+        VmColumn::Bound(VmSourceRef::MatchSequenceNumber),
+    );
+    for (slot, &ty) in managed.iter().enumerate() {
+        context.columns.insert(
+            managed_aggregate_col_name(slot),
+            VmColumn::Bound(VmSourceRef::ManagedSlot {
+                slot_idx: slot.try_into().unwrap(),
+                ty,
+            }),
+        );
+    }
     compile_direct_predicate(&expr, &context).unwrap()
 }
 
@@ -58,19 +56,18 @@ pub(crate) fn positive_match_number() -> DirectPredicatePlan {
 }
 
 pub(crate) fn static_boolean(index: usize, scalar: bool) -> DirectPredicatePlan {
-    let inputs = (0..=index)
-        .map(|i| {
-            let role = if scalar {
-                VmPredicateInputRole::StaticScalar { scalar_idx: i }
-            } else {
-                VmPredicateInputRole::StaticPredicate { bool_idx: i }
-            };
-            VmPredicateInputColumn::new(
-                format!("flag_{i}"),
-                Some(VmScalarType::Bool),
-                role,
-            )
-        })
-        .collect();
-    compile(col(format!("flag_{index}")), &[], inputs)
+    let index = index.try_into().unwrap();
+    let source = if scalar {
+        VmSourceRef::StaticScalar {
+            scalar_idx: index,
+            ty: VmScalarType::Bool,
+        }
+    } else {
+        VmSourceRef::StaticPredicate { bool_idx: index }
+    };
+    let mut context = VmCompileContext::default();
+    context
+        .columns
+        .insert("flag".into(), VmColumn::Bound(source));
+    compile_direct_predicate(&col("flag"), &context).unwrap()
 }

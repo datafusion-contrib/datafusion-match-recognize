@@ -36,9 +36,7 @@ use crate::execution::matching::{
 };
 use crate::execution::metrics::PatternMetrics;
 use crate::nfa::CompiledAutomaton;
-use crate::planning::predicate::{
-    DirectPredicatePlan, VmPredicateInputColumn, VmPredicateInputRole, VmScalarType,
-};
+use crate::planning::predicate::{DirectPredicatePlan, VmScalarType};
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::array::{ArrayRef, BooleanArray, Int64Array, UInt64Array};
 use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
@@ -1158,11 +1156,7 @@ fn closed_direct_driver_hands_off_short_and_trailing_tails_when_skip_disallowed(
                 .gt_eq(lit(0_i64)),
         ),
         &[VmScalarType::Int64],
-        vec![VmPredicateInputColumn::new(
-            "v".into(),
-            Some(VmScalarType::Int64),
-            VmPredicateInputRole::RowValue,
-        )],
+        vec![("v", VmScalarType::Int64)],
     );
 
     for (label, values, b_flags, expected_handoff, expected_match_number) in [

@@ -316,7 +316,6 @@ fn fallible_define_on_short_and_trailing_min_match_rows_tails_raises_error() {
         ExecutableDirectCountSummary, ExecutableOutputPlan,
     };
     use crate::execution::storage::accumulator::MatchAccumulator;
-    use crate::planning::predicate::{VmPredicateInputColumn, VmPredicateInputRole};
     use datafusion::arrow::array::UInt64Array;
     use datafusion::common::{ScalarValue, config::ConfigOptions};
     use datafusion::logical_expr::{Operator, col, lit};
@@ -338,11 +337,7 @@ fn fallible_define_on_short_and_trailing_min_match_rows_tails_raises_error() {
                 .gt_eq(lit(0_i64)),
         ),
         &[VmScalarType::Int64],
-        vec![VmPredicateInputColumn::new(
-            "v".into(),
-            Some(VmScalarType::Int64),
-            VmPredicateInputRole::RowValue,
-        )],
+        vec![("v", VmScalarType::Int64)],
     );
     let layout = RegisterLayout::builder(
         1,

@@ -15,8 +15,7 @@
 
 use super::*;
 use crate::planning::predicate::{
-    PredicateProgramLimits, VmCompileContext, VmCompileError, VmPredicateInputColumn,
-    VmPredicateInputRole, compile_direct_predicate, vm_scalar_type_from_data_type,
+    PredicateProgramLimits, VmCompileContext, VmCompileError, compile_direct_predicate,
 };
 use datafusion::logical_expr::{ColumnarValue, Expr, Operator, binary_expr, col, lit};
 use datafusion::physical_expr_common::datum::apply_cmp;
@@ -50,21 +49,7 @@ fn match_number_source_checks_sql_bigint_boundary() {
 }
 
 fn bound(expr: &Expr, schema: &Schema) -> BoundPredicate {
-    let context = VmCompileContext::try_new(
-        vec![],
-        schema
-            .fields()
-            .iter()
-            .map(|f| {
-                VmPredicateInputColumn::new(
-                    f.name().clone(),
-                    vm_scalar_type_from_data_type(f.data_type()),
-                    VmPredicateInputRole::RowValue,
-                )
-            })
-            .collect(),
-    )
-    .unwrap();
+    let context = VmCompileContext::from_fields(schema.fields());
     let plan = compile_direct_predicate(expr, &context).unwrap();
     BoundPredicate::bind_direct_predicate(
         schema,
@@ -918,15 +903,8 @@ fn resolved_navigation_sources_preserve_missing_defaults_nulls_and_classifiers()
 fn column_binding_accepts_nullability_changes_and_checks_nulls_at_runtime() {
     use datafusion::arrow::datatypes::Field;
 
-    let context = VmCompileContext::try_new(
-        vec![],
-        vec![VmPredicateInputColumn::new(
-            "x".to_string(),
-            Some(VmScalarType::Int64),
-            VmPredicateInputRole::RowValue,
-        )],
-    )
-    .unwrap();
+    let schema = Schema::new(vec![Field::new("x", DataType::Int64, false)]);
+    let context = VmCompileContext::from_fields(schema.fields());
     let plan = compile_direct_predicate(&col("x").gt(lit(0_i64)), &context).unwrap();
     for actual_nullable in [true, false] {
         let schema = Arc::new(Schema::new(vec![Field::new(

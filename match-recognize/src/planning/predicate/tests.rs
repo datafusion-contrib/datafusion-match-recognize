@@ -18,6 +18,23 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::expr::WindowFunction;
 use datafusion::logical_expr::{Expr, WindowFunctionDefinition, col, lit};
+
+#[test]
+fn row_columns_are_numbered_in_first_use_order_per_predicate() {
+    use datafusion::arrow::datatypes::{Field, Schema};
+
+    let schema = Schema::new(vec![
+        Field::new("x", DataType::Int64, true),
+        Field::new("y", DataType::Int64, false),
+    ]);
+    let context = VmCompileContext::from_fields(schema.fields());
+    let expr = col("y").gt(col("x")).and(col("y").gt(lit(0_i64)));
+    let first = compile_direct_predicate(&expr, &context).unwrap();
+    assert_eq!(first.row_columns(), ["y", "x"]);
+    let second = compile_direct_predicate(&col("x").is_null(), &context).unwrap();
+    assert_eq!(second.row_columns(), ["x"]);
+}
+
 #[test]
 fn unsupported_domains_and_operations_fall_back_as_whole_expressions() {
     let decimal = lit(ScalarValue::Decimal128(Some(100), 10, 2));
@@ -96,19 +113,20 @@ fn budgets_bound_source_nodes_and_live_stack_without_reordering() {
     assert_eq!(missing, Err(VmCompileError::BindingFailure));
 }
 
-fn support_context(
-    managed_columns: Vec<VmManagedPredicateColumn>,
-    input_columns: Vec<VmPredicateInputColumn>,
-) -> VmCompileContext {
-    VmCompileContext::try_new(managed_columns, input_columns).unwrap()
-}
-
-fn managed_col(name: &str, ty: Option<VmScalarType>) -> VmManagedPredicateColumn {
-    VmManagedPredicateColumn::new(0, name.to_string(), ty)
-}
-
-fn row_col(name: &str, ty: Option<VmScalarType>) -> VmPredicateInputColumn {
-    VmPredicateInputColumn::new(name.to_string(), ty, VmPredicateInputRole::RowValue)
+fn support_context(ty: Option<VmScalarType>) -> VmCompileContext {
+    let mut context = VmCompileContext::default();
+    let managed = ty.map(|ty| VmSourceRef::ManagedSlot { slot_idx: 0, ty });
+    context.columns.insert(
+        "__mr_managed_agg_0".into(),
+        managed.map_or(VmColumn::Unsupported, VmColumn::Bound),
+    );
+    context
+        .columns
+        .insert("x".into(), ty.map_or(VmColumn::Unsupported, VmColumn::Row));
+    context
+        .columns
+        .insert("__mr_classifier_a".into(), VmColumn::Unsupported);
+    context
 }
 
 fn direct_prev(column_name: &str, classifier_name: &str) -> Expr {
@@ -132,10 +150,7 @@ fn direct_prev(column_name: &str, classifier_name: &str) -> Expr {
 
 #[test]
 fn missing_managed_placeholder_reports_unsupported_source_domain() {
-    let context = support_context(
-        vec![managed_col("__mr_managed_agg_0", None)],
-        vec![row_col("x", Some(VmScalarType::Int64))],
-    );
+    let context = support_context(None);
     let error =
         compile_direct_predicate(&col("__mr_managed_agg_0").gt(lit(0_i64)), &context)
             .unwrap_err();
@@ -148,11 +163,8 @@ fn compile_predicate_accepts_q16_decimal_subtraction() {
         precision: 15,
         scale: 2,
     };
-    let context = support_context(
-        vec![managed_col("__mr_managed_agg_0", Some(decimal_scalar))],
-        vec![row_col("l_quantity", Some(decimal_scalar))],
-    );
-    let diff = col("l_quantity") - col("__mr_managed_agg_0");
+    let context = support_context(Some(decimal_scalar));
+    let diff = col("x") - col("__mr_managed_agg_0");
     let limit = lit(ScalarValue::Decimal128(Some(200), 16, 2));
     let abs_expr = datafusion::functions::math::abs()
         .call(vec![diff.clone()])
@@ -183,20 +195,12 @@ fn managed_values_compile_while_raw_navigation_calls_fall_back() {
     ] {
         let ty = vm_scalar_type_from_data_type(&threshold.data_type());
         assert_eq!(ty.is_some(), should_compile);
-        let context = support_context(
-            vec![managed_col("managed", ty)],
-            vec![
-                row_col("x", ty),
-                VmPredicateInputColumn::new(
-                    "__mr_classifier_a".to_string(),
-                    Some(VmScalarType::Bool),
-                    VmPredicateInputRole::Classifier,
-                ),
-            ],
-        );
+        let context = support_context(ty);
         let threshold = lit(threshold);
-        let result =
-            compile_direct_predicate(&col("managed").eq(threshold.clone()), &context);
+        let result = compile_direct_predicate(
+            &col("__mr_managed_agg_0").eq(threshold.clone()),
+            &context,
+        );
         assert_eq!(result.is_ok(), should_compile);
         let direct = direct_prev("x", "__mr_classifier_a").eq(threshold);
         assert!(compile_direct_predicate(&direct, &context).is_err());
