@@ -13,16 +13,19 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Primitive aggregates evaluated over rows assigned to the winning match.
+//! Typed value reductions evaluated over rows assigned to the winning match.
 use super::{LogicalSelectedMatchSummary, assigned_classifier};
 use crate::core::is_reserved_internal_column_name;
+use crate::planning::type_validation::{
+    can_have_nulls_outside_bitmap, validate_data_type,
+};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{Column, DFSchema};
 use datafusion::functions_aggregate::{average, count, min_max, sum};
 use datafusion::logical_expr::{AggregateUDF, Expr, ExprSchemable};
 use std::sync::Arc;
 
-/// Reduction over an original primitive input column in match order.
+/// Reduction over an original input column in match order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "proto", derive(serde::Serialize, serde::Deserialize))]
 pub enum SelectedReductionOp {
@@ -54,11 +57,15 @@ impl SelectedReductionOp {
     /// Whether the typed winner reducer implements this exact input and result.
     pub fn accepts(self, input: &DataType, output: &DataType) -> bool {
         use DataType::{Decimal128, Float32, Float64, Int32, Int64};
-        if !matches!(input, Int32 | Int64 | Float32 | Float64 | Decimal128(..)) {
-            return false;
-        }
         match self {
-            Self::Count => *output == Int64,
+            Self::Count => {
+                *output == Int64
+                    && !can_have_nulls_outside_bitmap(input)
+                    && validate_data_type(input).is_ok()
+            }
+            _ if !matches!(input, Int32 | Int64 | Float32 | Float64 | Decimal128(..)) => {
+                false
+            }
             Self::Min | Self::Max => {
                 (matches!(input, Int32 | Int64 | Float64 | Decimal128(..))
                     && input == output)
@@ -420,6 +427,65 @@ mod tests {
             .expect("__mr_expr_0 should be accepted as a direct reduction input");
         assert_eq!(prep_red.column.name, "__mr_expr_0");
         assert_eq!(prep_red.op, SelectedReductionOp::Sum);
+        Ok(())
+    }
+
+    #[test]
+    fn selected_count_accepts_physical_validity_types_and_rejects_logical_nulls()
+    -> Result<()> {
+        use datafusion::arrow::datatypes::{Field, TimeUnit, UnionFields, UnionMode};
+
+        let ts = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let st = DataType::Struct(vec![Field::new("a", DataType::Utf8, true)].into());
+        let list = DataType::List(Arc::new(Field::new("item", DataType::Int32, true)));
+        let union = DataType::Union(
+            UnionFields::try_new(vec![0], vec![Field::new("a", DataType::Int32, true)])?,
+            UnionMode::Sparse,
+        );
+        for ok_ty in [
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Utf8View,
+            DataType::Binary,
+            DataType::Boolean,
+            DataType::Date32,
+            ts.clone(),
+            DataType::Decimal256(40, 2),
+            st,
+            list,
+        ] {
+            assert!(
+                SelectedReductionOp::Count.accepts(&ok_ty, &DataType::Int64),
+                "COUNT should accept {ok_ty}"
+            );
+            assert!(!SelectedReductionOp::Count.accepts(&ok_ty, &DataType::Float64));
+        }
+        for bad_ty in [
+            DataType::Null,
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", DataType::Utf8, true)),
+            ),
+            union.clone(),
+            DataType::List(Arc::new(Field::new("item", union, true))),
+        ] {
+            assert!(
+                !SelectedReductionOp::Count.accepts(&bad_ty, &DataType::Int64),
+                "COUNT must reject {bad_ty}"
+            );
+        }
+        for non_count in [
+            SelectedReductionOp::Avg,
+            SelectedReductionOp::Sum,
+            SelectedReductionOp::Min,
+            SelectedReductionOp::Max,
+        ] {
+            for ty in [&DataType::Utf8, &DataType::Boolean, &ts] {
+                assert!(!non_count.accepts(ty, &DataType::Float64));
+                assert!(!non_count.accepts(ty, ty));
+            }
+        }
         Ok(())
     }
 }

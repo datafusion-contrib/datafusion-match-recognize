@@ -1092,7 +1092,8 @@ fn build_executable_output_plan(
                         let input_field = physical_input_schema.fields().get(index)?;
                         let managed_aggregate = winning_register(summary);
                         // Reuse a count already computed by DEFINE. Otherwise a
-                        // required primitive needs only the winner's symbol count.
+                        // required column with physical validity needs only the
+                        // winner's symbol count.
                         if reduction.op == SelectedReductionOp::Count
                             && managed_aggregate.is_none()
                             && !input_field.is_nullable()

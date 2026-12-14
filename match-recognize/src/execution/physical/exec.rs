@@ -218,20 +218,20 @@ impl PlannedRuntimePolicy {
         compact_paths_disabled: bool,
         replay_free_disabled: bool,
     ) -> Self {
+        use crate::core::vm::StateCellSource;
+
         let program = bound.program.as_ref();
         let retention = PartitionRetention::for_program(program);
         let lane = program.base_variant().lane_scan_program();
         // Exact capacity rules out forks only with a nonempty frame.
-        // Even overflow recovery must be local, so exclude row coordinates.
+        // Even overflow recovery must be local, so allow registers and packed
+        // navigation while excluding CandidateStart and RetainedRow reads.
         let vm = program.vm_program();
-        let local_registers = vm.aggregate_backend_set().is_registers_only()
-            && vm
-                .bound_state_cells()
-                .iter()
-                .all(|cell| cell.source().is_register_state_local())
-            && vm
-                .navigation_layout()
-                .is_none_or(|layout| !layout.has_navigation());
+        let local_state = vm.aggregate_backend_set().is_registers_only()
+            && vm.bound_state_cells().iter().all(|cell| {
+                cell.source().is_register_state_local()
+                    || matches!(cell.source(), StateCellSource::Navigation(_))
+            });
         let replay_free_pruning = !replay_free_disabled
             && !compact_paths_disabled
             && retention == PartitionRetention::ThresholdSafe
@@ -243,7 +243,7 @@ impl PlannedRuntimePolicy {
             && lane.is_some_and(|lane| {
                 lane.exact_capacity
                     && !lane.requires_partition_end()
-                    && (local_registers
+                    && (local_state
                         || program.is_mandatory_start_anchor_prunable()
                         || (program.is_purely_static_skippable()
                             && (lane.greedy_prefix_mask != 0
