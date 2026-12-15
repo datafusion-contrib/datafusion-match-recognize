@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Version numbers follow `0.<datafusion-major>.<patch>` while pre-1.0 for Apache
 DataFusion compatibility alignment (for example, `0.56.x` for DataFusion `56`).
 
+## [0.56.3] - 2026-12-15
+
+Preview release for Apache DataFusion `56.0.0`.
+
+### Changed
+
+- Enable bounded-memory streaming for stateful register-backed patterns and
+  packed `DEFINE` navigation, and admit physical-validity `COUNT(col)` in
+  native `ONE ROW PER MATCH` summaries
+- Eliminate quadratic scan bottlenecks across direct, streaming, general, and
+  deferred execution, and simplify planning, execution, and plan serialization
+- Remove the unreachable `MatchRecognizeSpec.output` field,
+  `MatchRecognizeOutputContract`, `MatchRecognizeNamedExpression`, and
+  `MatchRecognizeSpecError::DuplicateOutputName`; the Substrait importer now
+  rejects `output_contract.explicit` immediately (use a projection above the
+  matcher)
+
+### Fixed
+
+- Coerce aggregate arguments when aligning Substrait summaries
+
 ## [0.56.2] - 2026-12-10
 
 Preview release for Apache DataFusion `56.0.0`.
@@ -94,6 +115,7 @@ Initial public preview of `datafusion-match-recognize` and
   `HashGroupedOrderExec` and `HashGroupedOrderRule` for per-partition ordering,
   pre-sort bitmask pruning, and radix hash-partitioned spilling
 
+[0.56.3]: https://github.com/datafusion-contrib/datafusion-match-recognize/compare/v0.56.2...v0.56.3
 [0.56.2]: https://github.com/datafusion-contrib/datafusion-match-recognize/compare/v0.56.1...v0.56.2
 [0.56.1]: https://github.com/datafusion-contrib/datafusion-match-recognize/compare/v0.56.0...v0.56.1
 [0.56.0]: https://github.com/datafusion-contrib/datafusion-match-recognize/releases/tag/v0.56.0
