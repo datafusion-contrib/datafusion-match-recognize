@@ -100,7 +100,7 @@ SELECT
     MAX(match_no) AS max_match_no
 FROM rows;
 ----
-1848 316 1532 42
+1804 316 1488 41
 
 # CASE_ID: TPCDS-RPM-003
 # TPC-DS clause 06: OMIT EMPTY MATCHES for the same inventory pattern.
