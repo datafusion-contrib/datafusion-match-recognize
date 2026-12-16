@@ -6,12 +6,14 @@ and `sqltests`.
 
 ## Suite separation
 
-- [`core/`](core/) (`--suite core`, default): **48** orthogonal cross-engine
-  workloads (`C01`–`C48`) in 12 equal-weight groups of 4 over generated TPC-H
-  tables (`lineitem`, `orders`, `customer`, `part`, `partsupp`, `supplier`,
-  `nation`, `region`). All 48 are standard SQL:2016 queries verified against
-  DataFusion and native DuckDB (`--tier duckdb-portable`); 47 (`--tier portable`,
-  all except `COUNT(DISTINCT)` `C20`) also target Trino.
+- [`core/`](core/) (`--suite core`, default): **50** orthogonal cross-engine
+  workloads (`C01`–`C50`) across 12 groups (4 queries per group, plus 2
+  `ALL ROWS` window canaries `C49` and `C50` in `streaming-and-unmatched`)
+  over generated TPC-H tables (`lineitem`, `orders`, `customer`, `part`,
+  `partsupp`, `supplier`, `nation`, `region`). All 50 are standard SQL:2016
+  queries verified against DataFusion and native DuckDB
+  (`--tier duckdb-portable`); 48 (`--tier portable`, all except
+  `COUNT(DISTINCT)` `C20` and `MEDIAN` `C49`) also target Trino.
 - [`diagnostics/`](diagnostics/) (`--suite diagnostic`): **23** targeted
   optimization diagnostics (`D01`–`D23`) covering packed comparisons/navigation,
   retained static memberships across multi-head threshold replay (`D22`, `D23`),
@@ -29,8 +31,9 @@ and `sqltests`.
 
 ## Core workload groups
 
-Each of the 12 Core groups carries equal weight (4 queries per group, 1 `.slt`
-shard per group):
+The 12 Core groups map to 1 `.slt` shard per group (4 queries each, plus the
+`C49` generic-`Accumulator` and `C50` `BoundedWindowAggExec` fallback canaries
+in `streaming-and-unmatched`):
 
 | Group | IDs | Coverage |
 | --- | --- | --- |
@@ -42,7 +45,7 @@ shard per group):
 | `scale-skew-stress` | `C21`–`C24` | High-fanout tiny stateful `ALL ROWS` partitions, three massive partitions with long sustained runs (`{10,}`), Zipfian partition skew, late-failing deep prefix traps |
 | `ordering-and-streams` | `C25`–`C28` | `VARCHAR` partitions with `DATE DESC` and string `FIRST`, unpartitioned unbounded stateful scans, string dispatch-receipt correlation, multi-table `nation`/`customer` disjunction with `ABS` `PREV` |
 | `pipelines-composition` | `C29`–`C32` | Chained `MR -> MR`, dual independently-ordered `MR JOIN MR`, post-filter & unused-measure pruning (`MR -> GROUP BY`), upstream `LAG` window into `MATCH_RECOGNIZE` |
-| `streaming-and-unmatched` | `C33`–`C36` | Running string/date `MIN`/`MAX` (`StreamingMatchWindowExec`), running `STDDEV_SAMP`/`VAR_SAMP` (`BoundedWindowAggExec` fallback), `WITH UNMATCHED ROWS` + `SKIP TO NEXT ROW`, `SHOW EMPTY` synthetic-filter pushdown |
+| `streaming-and-unmatched` | `C33`–`C36`, `C49`–`C50` | Running string/date `MIN`/`MAX` and `STDDEV_SAMP`/`VAR_SAMP` (`StreamingMatchWindowExec`), `WITH UNMATCHED ROWS` + `SKIP TO NEXT ROW`, `SHOW EMPTY` synthetic-filter pushdown, running `MEDIAN` (`StreamingMatchWindowExec` generic `Accumulator`, `duckdb-portable`), running expression-arg `SUM(CASE)`/`AVG(p - 80000)` (`BoundedWindowAggExec` fallback canary) |
 | `types-predicates-regs` | `C37`–`C40` | `BOOL_AND`/`BOOL_OR` registers, nullable `IS DISTINCT FROM`/`CASE`/`COALESCE`, narrow `SMALLINT`/`INT`/`REAL` widening, >16-slot spilled register file (`SUM`/`AVG` dedup) |
 | `nav-temporal-strings` | `C41`–`C44` | Deep logical offsets `LAST(A.p, 10)`/`FIRST(A.p, 5)` (`MAX_PREV_DEPTH=31`), `DATE + INTERVAL` sessionization, `TIMESTAMP + INTERVAL` burst detection, multi-function string `DEFINE` (`UPPER`/`TRIM`/`REPLACE`/`CONCAT`/`LIKE`) |
 | `patterns-pruning-motifs` | `C45`–`C48` | Nested bounded quantifiers `((UP{1,3} FLAT{,2}){2,4} DROP)` + widening int arithmetic, live 8-way priority-sensitive alternation, near-zero-match deep rejection (`HashGrouped` pruning + single-batch precheck), 6M-row interval coalescing |
@@ -62,7 +65,7 @@ and keep query shapes fixed when comparing engine revisions.
 ## Running benchmarks
 
 ```bash
-# Default honest cross-engine Core suite (C01–C48)
+# Default honest cross-engine Core suite (C01–C50)
 cargo mt b -s 1 -n 5
 
 # Cross-engine portable tier (DataFusion, DuckDB, Trino) with AB/BA interleaving

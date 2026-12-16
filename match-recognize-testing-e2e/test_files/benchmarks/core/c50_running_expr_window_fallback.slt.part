@@ -1,0 +1,42 @@
+# C50: Running expression-arg SUM(CASE) and AVG(p - 80000) in ALL ROWS forcing window fallback
+# CASE_ID: BM-CORE-C50
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: streaming-and-unmatched
+# BENCHMARK_TIER: portable
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+query IIIRR
+WITH ord AS (
+    SELECT
+        o_custkey,
+        o_orderdate,
+        o_orderkey,
+        CAST(o_totalprice AS DOUBLE) AS p
+    FROM orders
+),
+matched_rows AS (
+    SELECT mn, run_hi_sum, run_excess_avg
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            MATCH_NUMBER() AS mn,
+            SUM(CASE WHEN p >= 150000.0 THEN p ELSE 0.0 END) AS run_hi_sum,
+            AVG(p - 80000.0) AS run_excess_avg
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (HIGH_O{3,})
+        DEFINE
+            HIGH_O AS p >= 80000.0
+    )
+)
+SELECT
+    COUNT(*) AS row_cnt,
+    COUNT(run_hi_sum) AS non_null_sum_cnt,
+    MAX(mn) AS max_mn,
+    ROUND(SUM(run_hi_sum) / 1000.0, 2) AS sum_hi_k,
+    ROUND(SUM(run_excess_avg) / 1000.0, 2) AS sum_excess_k
+FROM matched_rows
+----
+8157 8157 6 3972705.37 819972.11

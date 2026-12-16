@@ -1,4 +1,4 @@
-# C34: Running STDDEV_SAMP and VAR_SAMP in ALL ROWS forcing window fallback
+# C34: Running STDDEV_SAMP, VAR_SAMP, and AVG in ALL ROWS (StreamingMatchWindowExec)
 # CASE_ID: BM-CORE-C34
 # BENCHMARK_SUITE: core
 # BENCHMARK_GROUP: streaming-and-unmatched
