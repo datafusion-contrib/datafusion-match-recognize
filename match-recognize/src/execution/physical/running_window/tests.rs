@@ -2972,7 +2972,6 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
     use datafusion::execution::SessionStateBuilder;
     use datafusion::logical_expr::{Volatility, create_udaf};
     use datafusion::physical_plan::projection::ProjectionExec;
-    use datafusion::physical_plan::windows::{BoundedWindowAggExec, WindowAggExec};
     use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
     use datafusion::prelude::SessionConfig;
 
@@ -3108,9 +3107,7 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
             "expected StreamingMatchWindowExec:\n{display}"
         );
         assert!(
-            !streaming.exists(|p| Ok(
-                p.is::<BoundedWindowAggExec>() || p.is::<WindowAggExec>()
-            ))?,
+            !streaming.exists(|p| Ok(admission::windows(p.as_ref()).is_some()))?,
             "unexpected general window fallback:\n{display}"
         );
         if expect_pruned_classifier {
@@ -3179,9 +3176,7 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
             "{measure} must not use StreamingMatchWindowExec:\n{display}"
         );
         assert!(
-            plan.exists(|p| Ok(
-                p.is::<BoundedWindowAggExec>() || p.is::<WindowAggExec>()
-            ))?,
+            plan.exists(|p| Ok(admission::windows(p.as_ref()).is_some()))?,
             "{measure} must use general window:\n{display}"
         );
     }

@@ -54,7 +54,7 @@ use datafusion::physical_planner::{PhysicalPlanner, create_window_expr};
 
 type WindowPlanParts<'a> = (&'a [Arc<dyn WindowExpr>], &'a Arc<dyn ExecutionPlan>);
 
-fn windows(plan: &dyn ExecutionPlan) -> Option<WindowPlanParts<'_>> {
+pub(super) fn windows(plan: &dyn ExecutionPlan) -> Option<WindowPlanParts<'_>> {
     #[cfg(feature = "proto")]
     if let Some(f) = plan.downcast_ref::<FilteredWindowAggExec>() {
         return windows(f.inner().as_ref());
