@@ -233,7 +233,7 @@ async fn cse_stacked_running_measures_use_streaming_windows() -> TestResult<()> 
                 MAX(ord) AS run_max
             ALL ROWS PER MATCH
             AFTER MATCH SKIP PAST LAST ROW
-            PATTERN (A B+ C)
+            PATTERN ((A B+ C)?)
             DEFINE
                 A AS ord % 4 = 1,
                 B AS ord % 4 IN (2, 3),

@@ -2840,7 +2840,7 @@ async fn parallel_keyed_halo_deduplicates_duplicate_partition_keys() -> Result<(
         transcript.join("\n"),
         "\
 duplicate PARTITION BY (no ORDER BY) => Sort -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order)
-duplicate PARTITION BY (ORDER BY ts) => Sort -> Sort -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order)
+duplicate PARTITION BY (ORDER BY ts) => Sort -> BoundedWindow -> Sort -> HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order)
 PREV window + ORDER BY k, mn => HaloFinalize(renumber=true, parallel_keyed) -> Repartition(Hash([k], 4), in=4, preserve_order) -> Matcher(PackedComparisons) -> Repartition(Hash([k, __mr_halo_chunk_id], 4), in=4, preserve_order) -> HaloChunk(core=8, parallel_keyed) -> BoundedWindow -> Repartition(Hash([k], 4), in=4, preserve_order)"
     );
     assert_eq!(

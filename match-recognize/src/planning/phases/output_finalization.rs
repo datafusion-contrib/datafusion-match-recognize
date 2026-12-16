@@ -54,10 +54,18 @@ pub(crate) fn finalize_output_with_navigation_offsets(
         mut measures_exprs,
         has_exclusions,
     } = assembled;
-    if rows_per_match == &RowsPerMatch::AllRows(EmptyMatchesMode::Omit)
-        && navigation_offsets.is_zero()
-        && !has_exclusions
-    {
+    let rows_always_classified = matches!(
+        rows_per_match,
+        RowsPerMatch::AllRows(EmptyMatchesMode::Omit)
+    ) || (matches!(
+        rows_per_match,
+        RowsPerMatch::AllRows(EmptyMatchesMode::Show)
+    ) && !matcher
+        .program()
+        .pattern()
+        .structural_info()
+        .can_match_empty());
+    if rows_always_classified {
         measures::omit_classified_row_filter(&mut measures_exprs)?;
     }
     let matcher_finalizes_summaries =

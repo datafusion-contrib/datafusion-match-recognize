@@ -45,23 +45,68 @@ use crate::planning::logical::utils::{
     prepare_windows,
 };
 
-/// Every emitted row in an ordinary nonempty match has a classifier. Lowering
-/// adds this exact filter to whole-match aggregates without a source FILTER.
+/// Every emitted row in a non-empty `ALL ROWS` match has a non-null classifier
+/// once navigation buffer rows are removed. Lowering adds `__mr_classifier IS
+/// NOT NULL` (or `selected_row_filter_expr`) to whole-match aggregates,
+/// unqualified `FIRST`/`LAST` edge windows, and running constant `COUNT(*)`.
+/// Stripping those provably-true guards lets `MatchRecognizePatternExec` prune
+/// unused `__mr_classifier` columns and avoids redundant per-row mask work.
+///
 /// Symbol-scoped measures carry their symbol mask; user FILTERs retain their
 /// condition, including its SQL NULL semantics.
 pub(crate) fn omit_classified_row_filter(measures: &mut [NamedExpr]) -> Result<()> {
+    use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
+    use crate::planning::logical::selected_row_filter_expr;
+    use datafusion::logical_expr::lit;
+    use datafusion::prelude::coalesce;
+
     let classified = is_matched_expr();
+    let selected = selected_row_filter_expr();
+    let running_count = coalesce(vec![
+        col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
+        lit(0_i64),
+    ]);
     for measure in measures {
         measure.expr = measure
             .expr
             .clone()
             .transform_up(|mut expr| {
-                if let Expr::WindowFunction(window) = &mut expr
-                    && matches!(window.fun, WindowFunctionDefinition::AggregateUDF(_))
-                    && window.params.filter.as_deref() == Some(&classified)
+                if let Expr::WindowFunction(window) = &mut expr {
+                    match &window.fun {
+                        WindowFunctionDefinition::AggregateUDF(_)
+                            if window.params.filter.as_deref() == Some(&classified) =>
+                        {
+                            window.params.filter = None;
+                            return Ok(Transformed::yes(expr));
+                        }
+                        WindowFunctionDefinition::WindowUDF(udf)
+                            if udf.as_ref() == mr_first_udwf().as_ref()
+                                || udf.as_ref() == mr_last_udwf().as_ref() =>
+                        {
+                            let args = &mut window.params.args;
+                            if args.len() == 2
+                                && (args[1] == selected || args[1] == classified)
+                            {
+                                args.truncate(1);
+                                return Ok(Transformed::yes(expr));
+                            }
+                            if args.len() == 3
+                                && (args[2] == selected || args[2] == classified)
+                            {
+                                args[2] = lit(true);
+                                return Ok(Transformed::yes(expr));
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Expr::Case(case) = &expr
+                    && case.expr.is_none()
+                    && case.else_expr.as_deref() == Some(&lit(0_i64))
+                    && let [(when, then)] = case.when_then_expr.as_slice()
+                    && when.as_ref() == &classified
+                    && then.as_ref() == &running_count
                 {
-                    window.params.filter = None;
-                    return Ok(Transformed::yes(expr));
+                    return Ok(Transformed::yes(running_count.clone()));
                 }
                 Ok(Transformed::no(expr))
             })
