@@ -37,17 +37,27 @@ actual selected symbols, not from input predicate membership.
 `ALL ROWS` running measures use independent windows above the matcher.
 [`StreamingMatchWindowExec`](../../match-recognize/src/execution/physical/running_window.rs)
 handles causal `ROWS UNBOUNDED PRECEDING` through `CURRENT ROW` measures with
-supported aggregates, `FIRST`/`LAST`, or `PREV`, and bounded-lookahead `NEXT`
-over `ROWS UNBOUNDED PRECEDING` through `k FOLLOWING` (with physical shift and
-logical `LAST` offsets `<= 1024` rows). It follows contiguous matches without
-a grouping map, retaining only current aggregate values, bounded navigation
+specialized unboxed kernels for common aggregates (`COUNT`, `SUM`, `AVG`,
+`STDDEV`/`STDDEV_POP`/`VAR_SAMP`/`VAR_POP` sharing the online Welford
+`VarianceState` across sibling projections on the same input/mask, `MIN`/`MAX`),
+a generic causal DataFusion `Accumulator` path for any other built-in or custom
+UDAF (including `MEDIAN`, `COVAR_*`/`CORR`/`REGR_*`, `BOOL_AND`/`BOOL_OR`,
+`ARRAY_AGG`, `STRING_AGG`, and `DISTINCT` aggregates with `Accumulator::size()`
+memory accounting), `FIRST`/`LAST`, or `PREV`, and bounded-lookahead `NEXT` over
+`ROWS UNBOUNDED PRECEDING` through `k FOLLOWING` (with physical shift and
+logical `LAST` offsets `<= 1024` rows). It follows contiguous matches without a
+grouping map, retaining only current aggregate state, bounded navigation
 history, and—for `NEXT`—at most `k` compacted tail rows across batches.
 Admission proves the partition keys, match number, and ascending match sequence
 through intervening projections, filters, and compatible windows before
-physical distribution and sorting enforcement. Unmatched rows qualify only when
-every mask rejects them. Running `SUM` wraps on overflow for DataFusion parity
-(both integer and `Decimal128`), while decimal averaging delegates to
-DataFusion's decimal division.
+physical distribution and sorting enforcement. On non-empty-capable `ALL ROWS`
+patterns (outside `WITH UNMATCHED ROWS`), planning strips provably-true
+`__mr_classifier IS NOT NULL` guards from whole-match aggregates, unqualified
+`FIRST`/`LAST`, and `COUNT(*)` so unused `__mr_classifier` columns are pruned
+from matcher output. Unmatched rows qualify only when every mask rejects them.
+Running `SUM` wraps on overflow for DataFusion parity (both integer and
+`Decimal128`), while decimal averaging delegates to DataFusion's decimal
+division.
 
 Other measures retain DataFusion's `WindowAggExec` or `BoundedWindowAggExec`.
 Each window partitions by match number and the SQL partition keys, so overlapping

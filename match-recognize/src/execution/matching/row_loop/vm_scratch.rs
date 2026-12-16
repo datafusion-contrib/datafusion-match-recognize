@@ -27,9 +27,9 @@ use crate::core::vm::{
 };
 use crate::execution::common::coordinates::absolute_row_to_usize;
 use crate::execution::common::progress::CoarseWorkBatch;
+use crate::execution::common::statistical_state::VarianceState;
 use crate::execution::matching::program::validated_vm::RegisterId;
 use crate::execution::matching::row_loop::row_data::resolve_optional_column;
-use crate::execution::matching::row_loop::statistical_state::VarianceState;
 use crate::execution::matching::row_loop::types::{
     NavigationDatum, NavigationReadView, PackedNavigationLayout, PackedNavigationRead,
 };
