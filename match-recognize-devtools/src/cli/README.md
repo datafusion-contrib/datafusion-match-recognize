@@ -54,7 +54,7 @@ cargo mt <command> --help
   remaining engines and queries, saving partial `--output` JSON for engines
   with at least one result.
 - **`bench` suites and selectors**: `bench` (`b`) defaults to `--suite core`
-  (`C01`–`C48`). Use `--suite diagnostic` (optionally `--auto-control`),
+  (`C01`–`C50`). Use `--suite diagnostic` (optionally `--auto-control`),
   `--suite all`, `--tier portable|trino-portable|duckdb-portable`,
   `--counterbalanced`, `--presorted`, or named IDs/ranges (`-q C01,C09`,
   `-q D05-D07`). `bench --list` (`-l`) lists every built-in query without

@@ -735,10 +735,11 @@ async fn core_operators_and_sql_modes_round_trip() -> Result<()> {
         // StreamingMatchWindowExec (causal + lookahead + unmatched symbol-filtered)
         (
             "streaming_window_causal_next",
-            "SELECT k, ts, mn, cls, run_sum, run_cnt, first_v, next_v FROM events MATCH_RECOGNIZE (
+            "SELECT k, ts, mn, cls, run_sum, run_cnt, run_std, run_vp, first_v, next_v FROM events MATCH_RECOGNIZE (
                  PARTITION BY k ORDER BY ts
                  MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cls, SUM(val) AS run_sum,
-                          COUNT(*) AS run_cnt, FIRST(val) AS first_v, NEXT(val, 1) AS next_v
+                          COUNT(*) AS run_cnt, STDDEV_SAMP(val) AS run_std,
+                          VAR_POP(val) AS run_vp, FIRST(val) AS first_v, NEXT(val, 1) AS next_v
                  ALL ROWS PER MATCH PATTERN (A B+) DEFINE A AS val < 25, B AS val > PREV(val)
              ) ORDER BY k, ts",
             mr_win,
@@ -755,32 +756,54 @@ async fn core_operators_and_sql_modes_round_trip() -> Result<()> {
             mr_win,
             false,
         ),
-        // FilteredWindowAggExec fallback (preserves AggregateExpr FILTER clauses)
+        // StreamingMatchWindowExec generic Accumulator (DISTINCT + ARRAY_AGG + unmatched)
         (
-            "fallback_window_count_distinct_symbol",
+            "streaming_window_count_distinct_symbol",
             "SELECT k, ts, mn, rcd_b FROM events MATCH_RECOGNIZE (
                  PARTITION BY k ORDER BY ts
                  MEASURES MATCH_NUMBER() AS mn, COUNT(DISTINCT B.val) AS rcd_b
                  ALL ROWS PER MATCH PATTERN (A B+) DEFINE A AS val < 25, B AS val >= 25
              ) ORDER BY k, ts",
-            mr_bw,
+            mr_win,
             false,
         ),
         (
-            "fallback_window_mixed_array_agg_symbol",
+            "streaming_window_mixed_array_agg_symbol",
             "SELECT k, ts, mn, cnt_b, tags_b FROM events MATCH_RECOGNIZE (
                  PARTITION BY k ORDER BY ts
                  MEASURES MATCH_NUMBER() AS mn, COUNT(B.*) AS cnt_b, ARRAY_AGG(B.tag) AS tags_b
+                 ALL ROWS PER MATCH PATTERN (A B+) DEFINE A AS val < 25, B AS val >= 25
+             ) ORDER BY k, ts",
+            mr_win,
+            false,
+        ),
+        (
+            "streaming_window_unmatched_count_distinct",
+            "SELECT k, ts, mn, rcd FROM events MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, COUNT(DISTINCT val) AS rcd
+                 ALL ROWS PER MATCH WITH UNMATCHED ROWS PATTERN (A B)
+                 DEFINE A AS val < 25, B AS val >= 25
+             ) ORDER BY k, ts",
+            mr_win,
+            false,
+        ),
+        // FilteredWindowAggExec fallback (preserves AggregateExpr FILTER clauses)
+        (
+            "fallback_window_filtered_complex_expr",
+            "SELECT k, ts, mn, s_b FROM events MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, SUM(B.val + 1) AS s_b
                  ALL ROWS PER MATCH PATTERN (A B+) DEFINE A AS val < 25, B AS val >= 25
              ) ORDER BY k, ts",
             mr_bw,
             false,
         ),
         (
-            "fallback_window_unmatched_count_distinct",
-            "SELECT k, ts, mn, rcd FROM events MATCH_RECOGNIZE (
+            "fallback_window_unmatched_complex_filter",
+            "SELECT k, ts, mn, s_filt FROM events MATCH_RECOGNIZE (
                  PARTITION BY k ORDER BY ts
-                 MEASURES MATCH_NUMBER() AS mn, COUNT(DISTINCT val) AS rcd
+                 MEASURES MATCH_NUMBER() AS mn, SUM(val) FILTER (WHERE val > 15) AS s_filt
                  ALL ROWS PER MATCH WITH UNMATCHED ROWS PATTERN (A B)
                  DEFINE A AS val < 25, B AS val >= 25
              ) ORDER BY k, ts",

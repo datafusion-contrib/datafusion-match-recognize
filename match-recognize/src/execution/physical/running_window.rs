@@ -24,12 +24,15 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::core::vm::{StatisticalPopulation, VarianceProjection};
 use crate::execution::common::decimal::DecimalAverager;
+use crate::execution::common::statistical_state::VarianceState;
 use datafusion::arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array,
-    FixedSizeListArray, Float64Array, GenericStringBuilder, Int32Array, Int64Array,
-    LargeListArray, LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray,
-    StringViewArray, StringViewBuilder, StructArray, UInt64Array, new_null_array,
+    Decimal128Builder, FixedSizeListArray, Float64Array, Float64Builder,
+    GenericStringBuilder, Int32Array, Int64Array, Int64Builder, LargeListArray,
+    LargeStringArray, ListArray, MapArray, PrimitiveArray, StringArray, StringViewArray,
+    StringViewBuilder, StructArray, UInt64Array, new_null_array,
 };
 use datafusion::arrow::compute::{cast, concat, concat_batches, take};
 use datafusion::arrow::datatypes::{
@@ -44,11 +47,14 @@ use datafusion::execution::{
     memory_pool::{MemoryConsumer, MemoryReservation},
 };
 use datafusion::logical_expr::ColumnarValue;
+use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
 use datafusion::physical_expr::window::WindowExpr;
 use datafusion::physical_expr::{
     Distribution, LexRequirement, OrderingRequirements, PhysicalExpr,
-    PhysicalSortRequirement, expressions::Column, projection::ProjectionMapping,
+    PhysicalSortRequirement, expressions::Column, physical_exprs_equal,
+    projection::ProjectionMapping,
 };
+use datafusion::physical_plan::Accumulator;
 use datafusion::physical_plan::execution_plan::CardinalityEffect;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet, RecordOutput,
@@ -73,11 +79,12 @@ pub(crate) use admission::{MatchWindow, plan, wrap_cow};
 /// Bounds the navigation scalar carry and the `NEXT` tail lookahead buffer.
 const MAX_STREAMING_SHIFT_OFFSET: usize = 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Operation {
     Count,
     Sum,
     Avg,
+    Variance(VarianceProjection),
     Min,
     Max,
     /// Physical shift (`PREV`/`NEXT`) and/or logical navigation (`FIRST`/`LAST`).
@@ -88,6 +95,9 @@ enum Operation {
         offset: usize,
         forward: bool,
     },
+    /// Generic causal DataFusion `Accumulator` for any built-in or custom UDAF
+    /// not handled by a specialized unboxed kernel above.
+    Accumulator(Arc<AggregateFunctionExpr>),
 }
 
 impl Operation {
@@ -800,6 +810,8 @@ impl ExecutionPlan for FilteredWindowAggExec {
 struct Carry {
     value: Option<ScalarValue>,
     count: u64,
+    variance: VarianceState,
+    accumulator: Option<Box<dyn Accumulator>>,
     prev_window: VecDeque<ScalarValue>,
     history: VecDeque<Option<ScalarValue>>,
 }
@@ -807,6 +819,7 @@ struct Carry {
 impl Carry {
     fn retained_bytes(&self) -> usize {
         self.value.as_ref().map_or(0, ScalarValue::size)
+            + self.accumulator.as_ref().map_or(0, |acc| acc.size())
             + ScalarValue::size_of_vec_deque(&self.prev_window)
             + self.history.capacity() * size_of::<Option<ScalarValue>>()
             + self
@@ -922,6 +935,25 @@ impl RunningState {
             .as_any()
             .downcast_ref::<Int64Array>()
             .unwrap();
+        enum KeyCol<'a> {
+            Int64(&'a Int64Array),
+            Int32(&'a Int32Array),
+            Other(&'a ArrayRef),
+        }
+        let key_cols: Vec<KeyCol<'_>> = self
+            .keys
+            .iter()
+            .map(|&column| {
+                let col = combined.column(column);
+                if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+                    KeyCol::Int64(a)
+                } else if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+                    KeyCol::Int32(a)
+                } else {
+                    KeyCol::Other(col)
+                }
+            })
+            .collect();
         let mut reset = Vec::with_capacity(total);
         for row in 0..total {
             let previous = if row == 0 {
@@ -937,22 +969,18 @@ impl RunningState {
             // Match numbers normally distinguish boundaries by themselves. Keys
             // are consulted only when both metadata counters could continue.
             if !new {
-                for (key, &column) in self.keys.iter().enumerate() {
-                    let col = combined.column(column);
+                for (key, key_col) in key_cols.iter().enumerate() {
                     let differs = if row > 0 {
-                        if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-                            a.is_null(row) != a.is_null(row - 1)
-                                || (a.is_valid(row) && a.value(row) != a.value(row - 1))
-                        } else if let Some(a) = col.as_any().downcast_ref::<Int32Array>()
-                        {
-                            a.is_null(row) != a.is_null(row - 1)
-                                || (a.is_valid(row) && a.value(row) != a.value(row - 1))
-                        } else {
-                            ScalarValue::try_from_array(col, row)?
-                                != ScalarValue::try_from_array(col, row - 1)?
+                        match key_col {
+                            KeyCol::Int64(a) => prim_differs(a, row),
+                            KeyCol::Int32(a) => prim_differs(a, row),
+                            KeyCol::Other(col) => {
+                                ScalarValue::try_from_array(col, row)?
+                                    != ScalarValue::try_from_array(col, row - 1)?
+                            }
                         }
                     } else {
-                        ScalarValue::try_from_array(col, 0)?
+                        ScalarValue::try_from_array(combined.column(self.keys[key]), 0)?
                             != self.previous.as_ref().unwrap().2[key]
                     };
                     if differs {
@@ -1001,20 +1029,73 @@ impl RunningState {
         self.reservation
             .try_grow(emit_batch.get_array_memory_size())?;
         let mut columns = emit_batch.columns().to_vec();
-        for (measure, state) in self.measures.iter().zip(&mut self.states) {
-            let previous_carry_bytes = state.retained_bytes();
-            let mask = measure
+        let mut measure_outputs: Vec<Option<ArrayRef>> = vec![None; self.measures.len()];
+        for idx in 0..self.measures.len() {
+            if measure_outputs[idx].is_some() {
+                continue;
+            }
+            let measure = &self.measures[idx];
+            let mask_array = measure
                 .mask
                 .as_ref()
                 .map(|m| m.evaluate(&emit_batch)?.into_array(emit_len))
                 .transpose()?;
-            let mask = mask
+            let mask = mask_array
                 .as_ref()
                 .map(|m| m.as_any().downcast_ref::<BooleanArray>().unwrap());
             let selected = |row| {
                 !mn.is_null(row) && mask.is_none_or(|m| m.is_valid(row) && m.value(row))
             };
-            let output = match measure.op {
+            if let Operation::Variance(lead_proj) = measure.op {
+                // Share one Welford pass across sibling STDDEV/VAR measures
+                // reading the exact same `(value, mask)`.
+                let mut indices = vec![idx];
+                let mut projections = vec![lead_proj];
+                for (other_idx, (out_slot, other)) in measure_outputs
+                    .iter()
+                    .zip(&self.measures)
+                    .enumerate()
+                    .skip(idx + 1)
+                {
+                    if out_slot.is_none()
+                        && let Operation::Variance(proj) = other.op
+                        && physical_exprs_equal(
+                            std::slice::from_ref(&measure.value),
+                            std::slice::from_ref(&other.value),
+                        )
+                        && optional_physical_expr_equal(
+                            measure.mask.as_ref(),
+                            other.mask.as_ref(),
+                        )
+                    {
+                        indices.push(other_idx);
+                        projections.push(proj);
+                    }
+                }
+                let previous_carry_bytes = self.states[idx].retained_bytes();
+                let values = measure.value.evaluate(&emit_batch)?.into_array(emit_len)?;
+                let group_outputs = variance_group(
+                    &values,
+                    &projections,
+                    &mut self.states[idx],
+                    &reset[..emit_len],
+                    selected,
+                )?;
+                let out_bytes: usize = group_outputs
+                    .iter()
+                    .map(|a| a.get_array_memory_size())
+                    .sum();
+                self.reservation.shrink(previous_carry_bytes);
+                self.reservation
+                    .try_grow(self.states[idx].retained_bytes() + out_bytes)?;
+                for (member_idx, out) in indices.into_iter().zip(group_outputs) {
+                    measure_outputs[member_idx] = Some(out);
+                }
+                continue;
+            }
+            let state = &mut self.states[idx];
+            let previous_carry_bytes = state.retained_bytes();
+            let output = match &measure.op {
                 Operation::Shift { .. } => {
                     let input = if measure.lookahead() > 0 {
                         combined
@@ -1051,6 +1132,19 @@ impl RunningState {
                             }
                     })
                 }
+                Operation::Accumulator(agg) => {
+                    let eval_args = agg
+                        .expressions()
+                        .iter()
+                        .map(|expr| match expr.evaluate(&emit_batch)? {
+                            ColumnarValue::Array(arr) => Ok(EvalArg::Array(arr)),
+                            ColumnarValue::Scalar(scalar) => {
+                                Ok(EvalArg::ScalarOne(scalar.to_array_of_size(1)?))
+                            }
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    accumulate(agg, state, &eval_args, &reset[..emit_len], selected)?
+                }
                 _ => {
                     let values =
                         measure.value.evaluate(&emit_batch)?.into_array(emit_len)?;
@@ -1060,8 +1154,9 @@ impl RunningState {
             self.reservation.shrink(previous_carry_bytes);
             self.reservation
                 .try_grow(state.retained_bytes() + output.get_array_memory_size())?;
-            columns.push(output);
+            measure_outputs[idx] = Some(output);
         }
+        columns.extend(measure_outputs.into_iter().map(Option::unwrap));
         Ok(RecordBatch::try_new(schema, columns)?)
     }
 }
@@ -1431,6 +1526,130 @@ fn count(
     Arc::new(Int64Array::from(out))
 }
 
+#[inline]
+fn prim_differs<T: ArrowPrimitiveType>(a: &PrimitiveArray<T>, row: usize) -> bool
+where
+    T::Native: PartialEq,
+{
+    a.is_null(row) != a.is_null(row - 1)
+        || (a.is_valid(row) && a.value(row) != a.value(row - 1))
+}
+
+enum EvalArg {
+    Array(ArrayRef),
+    ScalarOne(ArrayRef),
+}
+
+fn optional_physical_expr_equal(
+    left: Option<&Arc<dyn PhysicalExpr>>,
+    right: Option<&Arc<dyn PhysicalExpr>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(l), Some(r)) => {
+            physical_exprs_equal(std::slice::from_ref(l), std::slice::from_ref(r))
+        }
+        _ => false,
+    }
+}
+
+fn accumulate(
+    agg: &AggregateFunctionExpr,
+    state: &mut Carry,
+    args: &[EvalArg],
+    reset: &[bool],
+    selected: impl Fn(usize) -> bool,
+) -> Result<ArrayRef> {
+    let mut out = Vec::with_capacity(reset.len());
+    let mut row_args = Vec::with_capacity(args.len());
+    for (row, &new) in reset.iter().enumerate() {
+        if state.accumulator.is_none() || (new && state.count > 0) {
+            state.accumulator = Some(agg.create_accumulator()?);
+            state.count = 0;
+            state.value = None;
+        }
+        let acc = state.accumulator.as_mut().unwrap();
+        if selected(row) {
+            row_args.clear();
+            for arg in args {
+                match arg {
+                    EvalArg::Array(arr) => row_args.push(arr.slice(row, 1)),
+                    EvalArg::ScalarOne(one) => row_args.push(Arc::clone(one)),
+                }
+            }
+            acc.update_batch(&row_args)?;
+            state.count += 1;
+            state.value = None;
+        }
+        let val = match &state.value {
+            Some(cached) => cached.clone(),
+            None => {
+                let v = acc.evaluate()?;
+                state.value = Some(v.clone());
+                v
+            }
+        };
+        out.push(val);
+    }
+    ScalarValue::iter_to_array(out)
+}
+
+fn variance_group(
+    values: &ArrayRef,
+    projections: &[VarianceProjection],
+    state: &mut Carry,
+    reset: &[bool],
+    selected: impl Fn(usize) -> bool,
+) -> Result<Vec<ArrayRef>> {
+    use StatisticalPopulation::{Population, Sample};
+    use VarianceProjection::{Stddev, Variance};
+
+    let values = if values.data_type() != &DataType::Float64 {
+        cast(values, &DataType::Float64)?
+    } else {
+        Arc::clone(values)
+    };
+    let Some(arr) = values.as_any().downcast_ref::<Float64Array>() else {
+        return datafusion::common::internal_err!(
+            "expected Float64Array for variance measure, got {}",
+            values.data_type()
+        );
+    };
+    let want_sample = projections
+        .iter()
+        .any(|p| matches!(p, Variance(Sample) | Stddev(Sample)));
+    let want_pop = projections
+        .iter()
+        .any(|p| matches!(p, Variance(Population) | Stddev(Population)));
+    let mut builders: Vec<Float64Builder> = (0..projections.len())
+        .map(|_| Float64Builder::with_capacity(arr.len()))
+        .collect();
+    let mut variance = state.variance;
+    for (row, &new) in reset.iter().enumerate() {
+        if new {
+            variance = VarianceState::default();
+        }
+        if selected(row) && arr.is_valid(row) {
+            variance.update(arr.value(row));
+        }
+        let sample = want_sample.then(|| variance.variance(Sample)).flatten();
+        let pop = want_pop.then(|| variance.variance(Population)).flatten();
+        for (builder, &proj) in builders.iter_mut().zip(projections) {
+            builder.append_option(match proj {
+                Variance(Sample) => sample,
+                Stddev(Sample) => sample.map(f64::sqrt),
+                Variance(Population) => pop,
+                Stddev(Population) => pop.map(f64::sqrt),
+            });
+        }
+    }
+    state.variance = variance;
+    Ok(builders
+        .into_iter()
+        .map(|mut b| Arc::new(b.finish()) as ArrayRef)
+        .collect())
+}
+
 fn numeric(
     measure: &Measure,
     state: &mut Carry,
@@ -1442,7 +1661,7 @@ fn numeric(
         Operation::Avg,
         DataType::Decimal128(p, s),
         DataType::Decimal128(_, input_scale),
-    ) = (measure.op, &measure.output, values.data_type())
+    ) = (&measure.op, &measure.output, values.data_type())
     {
         Some(DecimalAverager::<Decimal128Type>::try_new(
             *input_scale,
@@ -1460,11 +1679,12 @@ fn numeric(
     if matches!(measure.op, Operation::Sum | Operation::Avg)
         && let Some(arr) = values.as_any().downcast_ref::<Float64Array>()
     {
+        let is_avg = matches!(measure.op, Operation::Avg);
         let mut sum = match state.value {
             Some(ScalarValue::Float64(v)) => v,
             _ => None,
         };
-        let mut out = Vec::with_capacity(arr.len());
+        let mut out = Float64Builder::with_capacity(arr.len());
         for (row, &new) in reset.iter().enumerate() {
             if new {
                 sum = None;
@@ -1482,22 +1702,23 @@ fn numeric(
                     Some(old) => old + v,
                 });
             }
-            out.push(match (measure.op, sum) {
-                (Operation::Avg, Some(s)) => Some(s / state.count as f64),
-                (_, s) => s,
+            out.append_option(if is_avg {
+                sum.map(|s| s / state.count as f64)
+            } else {
+                sum
             });
         }
         state.value = sum.map(|v| ScalarValue::Float64(Some(v)));
-        return Ok(Arc::new(Float64Array::from(out)));
+        return Ok(Arc::new(out.finish()));
     }
-    if measure.op == Operation::Sum
+    if matches!(measure.op, Operation::Sum)
         && let Some(arr) = values.as_any().downcast_ref::<Int64Array>()
     {
         let mut sum = match state.value {
             Some(ScalarValue::Int64(v)) => v,
             _ => None,
         };
-        let mut out = Vec::with_capacity(arr.len());
+        let mut out = Int64Builder::with_capacity(arr.len());
         for (row, &new) in reset.iter().enumerate() {
             if new {
                 sum = None;
@@ -1508,12 +1729,12 @@ fn numeric(
                 state.count += 1;
                 sum = Some(sum.map_or(v, |old| old.wrapping_add(v)));
             }
-            out.push(sum);
+            out.append_option(sum);
         }
         state.value = sum.map(|v| ScalarValue::Int64(Some(v)));
-        return Ok(Arc::new(Int64Array::from(out)));
+        return Ok(Arc::new(out.finish()));
     }
-    if (measure.op == Operation::Sum || average.is_some())
+    if (matches!(measure.op, Operation::Sum) || average.is_some())
         && let (Some(arr), DataType::Decimal128(out_p, out_s)) = (
             values.as_any().downcast_ref::<Decimal128Array>(),
             &measure.output,
@@ -1523,7 +1744,8 @@ fn numeric(
             Some(ScalarValue::Decimal128(v, _, _)) => v,
             _ => None,
         };
-        let mut out = Vec::with_capacity(arr.len());
+        let mut out = Decimal128Builder::with_capacity(arr.len())
+            .with_precision_and_scale(*out_p, *out_s)?;
         for (row, &new) in reset.iter().enumerate() {
             if new {
                 sum = None;
@@ -1545,21 +1767,19 @@ fn numeric(
                     }
                 });
             }
-            out.push(match (&average, sum) {
+            out.append_option(match (&average, sum) {
                 (Some(avg), Some(v)) => Some(avg.avg(v, state.count as i128)?),
                 (_, s) => s,
             });
         }
         state.value =
             sum.map(|v| ScalarValue::Decimal128(Some(v), arr.precision(), arr.scale()));
-        return Ok(Arc::new(
-            Decimal128Array::from(out).with_precision_and_scale(*out_p, *out_s)?,
-        ));
+        return Ok(Arc::new(out.finish()));
     }
     if matches!(measure.op, Operation::Min | Operation::Max)
         && let Some(arr) = running_min_max_fast(
             &values,
-            measure.op == Operation::Min,
+            matches!(measure.op, Operation::Min),
             state,
             reset,
             &selected,

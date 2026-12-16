@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 
 use super::*;
+use crate::core::vm::StatisticalPopulation;
 use crate::core::{EmptyMatchesMode, MatchMetadataColumn, RowsPerMatch};
 use crate::execution::physical::MatchRecognizePatternExec;
 use crate::execution::physical::planner::is_match_recognize_logical_node;
@@ -53,7 +54,7 @@ use datafusion::physical_planner::{PhysicalPlanner, create_window_expr};
 
 type WindowPlanParts<'a> = (&'a [Arc<dyn WindowExpr>], &'a Arc<dyn ExecutionPlan>);
 
-fn windows(plan: &dyn ExecutionPlan) -> Option<WindowPlanParts<'_>> {
+pub(super) fn windows(plan: &dyn ExecutionPlan) -> Option<WindowPlanParts<'_>> {
     #[cfg(feature = "proto")]
     if let Some(f) = plan.downcast_ref::<FilteredWindowAggExec>() {
         return windows(f.inner().as_ref());
@@ -409,11 +410,9 @@ pub(crate) fn plan(
             let Expr::WindowFunction(w) = strip_aliases(logical) else {
                 return Ok(None);
             };
-            if w.params.distinct
-                || w.params.null_treatment.is_some_and(|n| {
-                    n != datafusion::logical_expr::expr::NullTreatment::RespectNulls
-                })
-            {
+            if w.params.null_treatment.is_some_and(|n| {
+                n != datafusion::logical_expr::expr::NullTreatment::RespectNulls
+            }) {
                 return Ok(None);
             }
             let filter = compile_filter(logical)?;
@@ -591,218 +590,152 @@ impl Measure {
         let Some(value) = args.first() else {
             return Ok(None);
         };
-        // Keep evaluation timing unchanged: arbitrary expressions belong in a
-        // child projection. The only inline casts admitted here are infallible
-        // numeric widening introduced by aggregate coercion.
-        let direct = value.is::<Column>() || value.is::<Literal>();
-        let widening = value.downcast_ref::<CastExpr>().is_some_and(|cast| {
-            cast.expr().is::<Column>()
-                && matches!(
-                    (cast.expr().data_type(schema).ok(), cast.cast_type()),
-                    (Some(DataType::Int32), DataType::Int64 | DataType::Float64)
-                        | (Some(DataType::Int64 | DataType::Float32), DataType::Float64)
-                )
-        });
-        if !direct && !widening {
-            return Ok(None);
-        }
         let output = expr.field()?.data_type().clone();
-        let (op, mask, default_value) =
-            if let Some(a) = expr.as_any().downcast_ref::<PlainAggregateWindowExpr>() {
-                if frame_following != 0 {
-                    return Ok(None);
+        let (op, mask, default_value) = if let Some(a) =
+            expr.as_any().downcast_ref::<PlainAggregateWindowExpr>()
+        {
+            if frame_following != 0 {
+                return Ok(None);
+            }
+            let agg = a.get_aggregate_expr();
+            let agg_args = agg.expressions();
+            if agg.ignore_nulls()
+                || agg.is_reversed()
+                || !agg.order_bys().is_empty()
+                || agg_args.is_empty()
+                || !agg_args.iter().all(|arg| is_infallible_arg(arg, schema))
+            {
+                return Ok(None);
+            }
+            let input = value.data_type(schema)?;
+            let specialized = if !agg.is_distinct() && agg_args.len() == 1 {
+                specialized_aggregate_op(agg.fun(), &input, &output)
+            } else {
+                None
+            };
+            let op = match specialized {
+                Some(op) => op,
+                None if can_stream_accumulator(agg, &output) => {
+                    Operation::Accumulator(Arc::new(agg.clone()))
                 }
-                let agg = a.get_aggregate_expr();
-                if agg.is_distinct()
-                    || agg.ignore_nulls()
-                    || !agg.order_bys().is_empty()
-                    || args.len() != 1
-                {
-                    return Ok(None);
-                }
-                // Compare registered implementations, not user-replaceable names.
-                use datafusion::functions_aggregate::{
-                    average, count, first_last, min_max, sum,
+                None => return Ok(None),
+            };
+            (op, filter, None)
+        } else if let Some(s) = expr.as_any().downcast_ref::<StandardWindowExpr>() {
+            if filter.is_some() || !is_infallible_arg(value, schema) {
+                return Ok(None);
+            }
+            let input = value.data_type(schema)?;
+            if !supports_streaming_compaction(&input)
+                || !supports_streaming_compaction(&output)
+            {
+                return Ok(None);
+            }
+            let Some(udf) = s
+                .get_standard_func_expr()
+                .as_any()
+                .downcast_ref::<WindowUDFExpr>()
+            else {
+                return Ok(None);
+            };
+            use crate::functions::udwf::{
+                mr_first_udwf, mr_last_udwf, mr_next_udwf, mr_prev_udwf,
+            };
+            use datafusion::functions_window::nth_value::{
+                first_value_udwf, last_value_udwf,
+            };
+            let fun = udf.fun();
+            let is_prev = fun == &mr_prev_udwf();
+            let is_next = fun == &mr_next_udwf();
+            if is_prev || is_next {
+                let (mask, anchor) = match args.len() {
+                    3 => (None, None),
+                    4 => (Some(Arc::clone(&args[3])), Some(LogicalAnchor::Last(0))),
+                    6 => {
+                        let Ok(is_first) = extract_bool_from_exprs(&args, 3) else {
+                            return Ok(None);
+                        };
+                        let Some(lo) = streaming_logical_offset(&args, 4, is_first)
+                        else {
+                            return Ok(None);
+                        };
+                        let anchor = if is_first {
+                            LogicalAnchor::First(lo)
+                        } else {
+                            LogicalAnchor::Last(lo)
+                        };
+                        (Some(Arc::clone(&args[5])), Some(anchor))
+                    }
+                    _ => return Ok(None),
                 };
-                let fun = agg.fun();
-                let op = if fun == count::count_udaf().as_ref() {
-                    Operation::Count
-                } else if fun == sum::sum_udaf().as_ref() {
-                    Operation::Sum
-                } else if fun == average::avg_udaf().as_ref() {
-                    Operation::Avg
-                } else if fun == min_max::min_udaf().as_ref() {
-                    Operation::Min
-                } else if fun == min_max::max_udaf().as_ref() {
-                    Operation::Max
-                } else if fun == first_last::first_value_udaf().as_ref() {
-                    Operation::first(0)
-                } else if fun == first_last::last_value_udaf().as_ref() {
-                    Operation::last(0)
-                } else {
+                let Ok(offset) = extract_offset_from_exprs(&args, 1) else {
                     return Ok(None);
                 };
-                (op, filter, None)
-            } else if let Some(s) = expr.as_any().downcast_ref::<StandardWindowExpr>() {
-                if filter.is_some() {
+                if offset > MAX_STREAMING_SHIFT_OFFSET {
                     return Ok(None);
                 }
-                let Some(udf) = s
-                    .get_standard_func_expr()
-                    .as_any()
-                    .downcast_ref::<WindowUDFExpr>()
+                if is_prev && frame_following != 0 {
+                    return Ok(None);
+                }
+                if is_next && frame_following < offset {
+                    return Ok(None);
+                }
+                let Ok(raw_default) = extract_default_from_exprs(&args, 2) else {
+                    return Ok(None);
+                };
+                // Resolve the default now; if casting would fail at runtime,
+                // decline admission so WindowAggExec preserves exact error timing
+                // on empty vs non-empty inputs.
+                let Some(default_value) =
+                    resolve_navigation_default(&raw_default, &output).ok()
                 else {
                     return Ok(None);
                 };
-                use crate::functions::udwf::{
-                    mr_first_udwf, mr_last_udwf, mr_next_udwf, mr_prev_udwf,
-                };
-                use datafusion::functions_window::nth_value::{
-                    first_value_udwf, last_value_udwf,
-                };
-                let fun = udf.fun();
-                let is_prev = fun == &mr_prev_udwf();
-                let is_next = fun == &mr_next_udwf();
-                if is_prev || is_next {
-                    let (mask, anchor) = match args.len() {
-                        3 => (None, None),
-                        4 => (Some(Arc::clone(&args[3])), Some(LogicalAnchor::Last(0))),
-                        6 => {
-                            let Ok(is_first) = extract_bool_from_exprs(&args, 3) else {
-                                return Ok(None);
-                            };
-                            let Some(lo) = streaming_logical_offset(&args, 4, is_first)
-                            else {
-                                return Ok(None);
-                            };
-                            let anchor = if is_first {
-                                LogicalAnchor::First(lo)
-                            } else {
-                                LogicalAnchor::Last(lo)
-                            };
-                            (Some(Arc::clone(&args[5])), Some(anchor))
-                        }
-                        _ => return Ok(None),
-                    };
-                    let Ok(offset) = extract_offset_from_exprs(&args, 1) else {
-                        return Ok(None);
-                    };
-                    if offset > MAX_STREAMING_SHIFT_OFFSET {
-                        return Ok(None);
-                    }
-                    if is_prev && frame_following != 0 {
-                        return Ok(None);
-                    }
-                    if is_next && frame_following < offset {
-                        return Ok(None);
-                    }
-                    let Ok(raw_default) = extract_default_from_exprs(&args, 2) else {
-                        return Ok(None);
-                    };
-                    // Resolve the default now; if casting would fail at runtime,
-                    // decline admission so WindowAggExec preserves exact error timing
-                    // on empty vs non-empty inputs.
-                    let Some(default_value) =
-                        resolve_navigation_default(&raw_default, &output).ok()
-                    else {
-                        return Ok(None);
-                    };
-                    let op = if is_prev {
-                        Operation::prev(anchor, offset)
-                    } else {
-                        Operation::next(anchor, offset)
-                    };
-                    (op, mask, Some(default_value))
+                let op = if is_prev {
+                    Operation::prev(anchor, offset)
                 } else {
-                    if frame_following != 0 {
-                        return Ok(None);
-                    }
-                    let builtin_first = fun == &first_value_udwf();
-                    let builtin_last = fun == &last_value_udwf();
-                    let first = fun == &mr_first_udwf() || builtin_first;
-                    if (!first && fun != &mr_last_udwf() && !builtin_last)
-                        || ((builtin_first || builtin_last) && args.len() != 1)
-                    {
-                        return Ok(None);
-                    }
-                    let offset = if args.len() == 3 {
-                        let Some(n) = streaming_logical_offset(&args, 1, first) else {
-                            return Ok(None);
-                        };
-                        n
-                    } else {
-                        0
-                    };
-                    if !(1..=3).contains(&args.len()) {
-                        return Ok(None);
-                    }
-                    (
-                        if first {
-                            Operation::first(offset)
-                        } else {
-                            Operation::last(offset)
-                        },
-                        (args.len() > 1).then(|| Arc::clone(args.last().unwrap())),
-                        None,
-                    )
-                }
+                    Operation::next(anchor, offset)
+                };
+                (op, mask, Some(default_value))
             } else {
-                return Ok(None);
-            };
-        if mask.as_ref().is_some_and(|m| !simple_mask(m)) {
+                if frame_following != 0 {
+                    return Ok(None);
+                }
+                let builtin_first = fun == &first_value_udwf();
+                let builtin_last = fun == &last_value_udwf();
+                let first = fun == &mr_first_udwf() || builtin_first;
+                if (!first && fun != &mr_last_udwf() && !builtin_last)
+                    || ((builtin_first || builtin_last) && args.len() != 1)
+                {
+                    return Ok(None);
+                }
+                let offset = if args.len() == 3 {
+                    let Some(n) = streaming_logical_offset(&args, 1, first) else {
+                        return Ok(None);
+                    };
+                    n
+                } else {
+                    0
+                };
+                if !(1..=3).contains(&args.len()) {
+                    return Ok(None);
+                }
+                let raw_mask = (args.len() > 1).then(|| Arc::clone(args.last().unwrap()));
+                let mask = raw_mask.filter(|m| !is_literal_true(m));
+                (
+                    if first {
+                        Operation::first(offset)
+                    } else {
+                        Operation::last(offset)
+                    },
+                    mask,
+                    None,
+                )
+            }
+        } else {
             return Ok(None);
-        }
-        let input = value.data_type(schema)?;
-        let supported = match op {
-            Operation::Count => true,
-            Operation::Shift { .. } => {
-                supports_streaming_compaction(&input)
-                    && supports_streaming_compaction(&output)
-            }
-            Operation::Avg => matches!(
-                input,
-                DataType::Int32
-                    | DataType::Int64
-                    | DataType::Float32
-                    | DataType::Float64
-                    | DataType::Decimal128(1..=25, _)
-            ),
-            Operation::Sum => matches!(
-                input,
-                DataType::Int32
-                    | DataType::Int64
-                    | DataType::Float64
-                    | DataType::Decimal128(_, _)
-            ),
-            Operation::Min | Operation::Max => {
-                input == output
-                    && matches!(
-                        input,
-                        DataType::Boolean
-                            | DataType::Int8
-                            | DataType::Int16
-                            | DataType::Int32
-                            | DataType::Int64
-                            | DataType::UInt8
-                            | DataType::UInt16
-                            | DataType::UInt32
-                            | DataType::UInt64
-                            | DataType::Float32
-                            | DataType::Float64
-                            | DataType::Decimal128(_, _)
-                            | DataType::Date32
-                            | DataType::Date64
-                            | DataType::Time32(_)
-                            | DataType::Time64(_)
-                            | DataType::Timestamp(_, _)
-                            | DataType::Duration(_)
-                            | DataType::Utf8
-                            | DataType::LargeUtf8
-                            | DataType::Utf8View
-                    )
-            }
         };
-        if !supported
+        if mask.as_ref().is_some_and(|m| !simple_mask(m))
             || mask
                 .as_ref()
                 .is_some_and(|m| m.data_type(schema).ok() != Some(DataType::Boolean))
@@ -817,6 +750,149 @@ impl Measure {
             default_value,
         }))
     }
+}
+
+fn widens_to_float64(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Decimal128(_, _)
+    )
+}
+
+/// Keep evaluation timing unchanged: arbitrary expressions belong in a child
+/// projection. The only inline casts admitted here are infallible widening
+/// casts introduced by aggregate coercion.
+fn is_infallible_arg(expr: &Arc<dyn PhysicalExpr>, schema: &Schema) -> bool {
+    expr.is::<Column>()
+        || expr.is::<Literal>()
+        || expr.downcast_ref::<CastExpr>().is_some_and(|cast| {
+            (cast.expr().is::<Column>() || cast.expr().is::<Literal>())
+                && cast.expr().data_type(schema).ok().is_some_and(|src| {
+                    matches!(
+                        (&src, cast.cast_type()),
+                        (DataType::Int32, DataType::Int64)
+                            | (DataType::Utf8, DataType::LargeUtf8 | DataType::Utf8View)
+                            | (
+                                DataType::Binary,
+                                DataType::LargeBinary | DataType::BinaryView
+                            )
+                    ) || (cast.cast_type() == &DataType::Float64
+                        && widens_to_float64(&src))
+                })
+        })
+}
+
+fn is_literal_true(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<Literal>()
+        .is_some_and(|lit| matches!(lit.value(), ScalarValue::Boolean(Some(true))))
+}
+
+/// Bind a registered built-in aggregate to an unboxed specialized kernel when
+/// its input/output types are supported; otherwise callers fall through to
+/// `Operation::Accumulator`.
+fn specialized_aggregate_op(
+    fun: &datafusion::logical_expr::AggregateUDF,
+    input: &DataType,
+    output: &DataType,
+) -> Option<Operation> {
+    // Compare registered implementations, not user-replaceable names.
+    use StatisticalPopulation::{Population, Sample};
+    use VarianceProjection::{Stddev, Variance};
+    use datafusion::functions_aggregate::{
+        average, count, first_last, min_max, stddev, sum, variance,
+    };
+    let op = if fun == count::count_udaf().as_ref() {
+        Operation::Count
+    } else if fun == sum::sum_udaf().as_ref() {
+        Operation::Sum
+    } else if fun == average::avg_udaf().as_ref() {
+        Operation::Avg
+    } else if fun == stddev::stddev_udaf().as_ref() {
+        Operation::Variance(Stddev(Sample))
+    } else if fun == stddev::stddev_pop_udaf().as_ref() {
+        Operation::Variance(Stddev(Population))
+    } else if fun == variance::var_samp_udaf().as_ref() {
+        Operation::Variance(Variance(Sample))
+    } else if fun == variance::var_pop_udaf().as_ref() {
+        Operation::Variance(Variance(Population))
+    } else if fun == min_max::min_udaf().as_ref() {
+        Operation::Min
+    } else if fun == min_max::max_udaf().as_ref() {
+        Operation::Max
+    } else if fun == first_last::first_value_udaf().as_ref() {
+        Operation::first(0)
+    } else if fun == first_last::last_value_udaf().as_ref() {
+        Operation::last(0)
+    } else {
+        return None;
+    };
+    let supported = match op {
+        Operation::Count => true,
+        Operation::Sum => matches!(
+            input,
+            DataType::Int32
+                | DataType::Int64
+                | DataType::Float64
+                | DataType::Decimal128(_, _)
+        ),
+        Operation::Avg => matches!(
+            input,
+            DataType::Int32
+                | DataType::Int64
+                | DataType::Float32
+                | DataType::Float64
+                | DataType::Decimal128(1..=25, _)
+        ),
+        Operation::Variance(_) => {
+            *output == DataType::Float64
+                && (*input == DataType::Float64 || widens_to_float64(input))
+        }
+        Operation::Min | Operation::Max => {
+            input == output
+                && (widens_to_float64(input)
+                    || matches!(
+                        input,
+                        DataType::Boolean
+                            | DataType::Float64
+                            | DataType::Date32
+                            | DataType::Date64
+                            | DataType::Time32(_)
+                            | DataType::Time64(_)
+                            | DataType::Timestamp(_, _)
+                            | DataType::Duration(_)
+                            | DataType::Utf8
+                            | DataType::LargeUtf8
+                            | DataType::Utf8View
+                    ))
+        }
+        Operation::Shift { .. } => {
+            supports_streaming_compaction(input) && supports_streaming_compaction(output)
+        }
+        Operation::Accumulator(_) => unreachable!(),
+    };
+    supported.then_some(op)
+}
+
+/// Probe once at plan time that the UDAF provides a working row-by-row
+/// `Accumulator` whose empty state converts cleanly into the declared output
+/// Arrow `DataType`.
+fn can_stream_accumulator(agg: &AggregateFunctionExpr, output: &DataType) -> bool {
+    let Ok(mut acc) = agg.create_accumulator() else {
+        return false;
+    };
+    let Ok(empty) = acc.evaluate() else {
+        return false;
+    };
+    empty.data_type() == *output && ScalarValue::iter_to_array([empty]).is_ok()
 }
 
 /// Strict logical offset admission for `FIRST`/`LAST` and anchored shifts.

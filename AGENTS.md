@@ -74,7 +74,7 @@ generated diff including shared includes, and recheck without `--complete`.
 
 See the [validation table](CONTRIBUTING.md#validate-the-change) for Markdown,
 workspace compilation, and broader local CI checks. For performance or planner
-changes, diff plans across the built-in benchmark queries (`C01–C48`,
+changes, diff plans across the built-in benchmark queries (`C01–C50`,
 `D01–D23`, TPC-DS `Q01–Q16`) to catch unintended plan regressions, and compare
 work counts alongside latency; follow the
 [benchmarking guide](docs/workflows/benchmarking.md).

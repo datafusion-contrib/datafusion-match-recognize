@@ -137,8 +137,8 @@ fn boundaries_and_navigation_survive_every_batch_split() -> Result<()> {
         let mut state = RunningState {
             measures: operations
                 .iter()
-                .map(|&op| Measure {
-                    op,
+                .map(|op| Measure {
+                    op: op.clone(),
                     value: Arc::new(Column::new("value", 3)),
                     mask: Some(Arc::new(Column::new("mask", 4))),
                     output: DataType::Int64,
@@ -449,8 +449,8 @@ fn shift_prev_and_next_survive_every_batch_split_and_preserve_sql_nulls() -> Res
     let run_with_batch_size = |batch_size: usize| -> Result<Vec<Vec<Option<i64>>>> {
         let measures: Vec<Measure> = specs
             .iter()
-            .map(|&(op, has_mask)| Measure {
-                op,
+            .map(|(op, has_mask)| Measure {
+                op: op.clone(),
                 value: Arc::new(Column::new("value", 3)),
                 mask: has_mask.then(|| Arc::new(Column::new("mask", 4)) as _),
                 output: DataType::Int64,
@@ -1422,6 +1422,7 @@ fn shift_reset_discards_dead_view_carry() -> Result<()> {
                     history: VecDeque::from([Some(old.clone())]),
                     prev_window: VecDeque::from([old.clone()]),
                     count: 1,
+                    ..Carry::default()
                 };
                 let measure = Measure {
                     op: if next {
@@ -1805,13 +1806,14 @@ fn literal_navigation_broadcasts_one_row_across_batches() -> Result<()> {
         (Operation::prev(None, 2), 2..8),
         (Operation::next(None, 2), 0..6),
     ] {
+        let default_value = matches!(op, Operation::Shift { anchor: None, .. })
+            .then_some(ScalarValue::Utf8(None));
         let measure = Measure {
-            op,
+            op: op.clone(),
             value: Arc::new(Literal::new(literal.clone())),
             mask: None,
             output: DataType::Utf8,
-            default_value: matches!(op, Operation::Shift { anchor: None, .. })
-                .then_some(ScalarValue::Utf8(None)),
+            default_value,
         };
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
         // The admitted input is only one physical row, regardless of match size.
@@ -2826,5 +2828,357 @@ async fn unbounded_filtered_window_keeps_streaming_parity() -> Result<()> {
             (4, 2, Some(40)),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn variance_and_stddev_survive_every_batch_split() -> Result<()> {
+    use crate::core::vm::StatisticalPopulation::{Population, Sample};
+    use crate::execution::common::statistical_state::datafusion_statistical_accumulator;
+    use datafusion::functions_aggregate::stddev::{stddev_pop_udaf, stddev_udaf};
+    use datafusion::functions_aggregate::variance::{var_pop_udaf, var_samp_udaf};
+
+    let rows = [
+        (Some(1i64), 1i64, 1i64, None, true),
+        (Some(1), 2, 1, Some(1e16), true),
+        (Some(1), 3, 1, Some(999.0), false),
+        (Some(1), 4, 1, Some(1e16 + 2.0), true),
+        (Some(1), 5, 1, Some(1e16 + 4.0), true),
+        (Some(1), 6, 1, Some(-0.0), true),
+        (Some(1), 7, 1, Some(0.0), true),
+        (None, 0, 1, Some(50.0), true),
+        (None, 0, 1, Some(60.0), true),
+        (Some(2), 1, 1, Some(f64::NAN), true),
+        (Some(2), 2, 1, Some(1.0), true),
+        (Some(1), 1, 2, Some(f64::INFINITY), true),
+        (Some(1), 2, 2, Some(f64::NEG_INFINITY), true),
+    ];
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("mn", DataType::Int64, true),
+        Field::new("seq", DataType::Int64, false),
+        Field::new("part", DataType::Int64, false),
+        Field::new("value", DataType::Float64, true),
+        Field::new("mask", DataType::Boolean, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from_iter(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.1))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
+            Arc::new(Float64Array::from_iter(rows.iter().map(|r| r.3))),
+            Arc::new(BooleanArray::from_iter(rows.iter().map(|r| Some(r.4)))),
+        ],
+    )?;
+    let specs = [
+        (
+            Operation::Variance(VarianceProjection::Stddev(Sample)),
+            stddev_udaf(),
+        ),
+        (
+            Operation::Variance(VarianceProjection::Stddev(Population)),
+            stddev_pop_udaf(),
+        ),
+        (
+            Operation::Variance(VarianceProjection::Variance(Sample)),
+            var_samp_udaf(),
+        ),
+        (
+            Operation::Variance(VarianceProjection::Variance(Population)),
+            var_pop_udaf(),
+        ),
+    ];
+    let expected: Vec<Vec<Option<u64>>> = specs
+        .iter()
+        .map(|(_, udaf)| {
+            let mut acc = datafusion_statistical_accumulator(udaf);
+            rows.iter()
+                .enumerate()
+                .map(|(i, &(mn, seq, part, val, mask))| {
+                    let prev = i.checked_sub(1).map(|p| rows[p]);
+                    if mn.is_none()
+                        || prev.is_none_or(|p| {
+                            p.0.is_none() || p.2 != part || p.0 != mn || seq <= p.1
+                        })
+                    {
+                        acc = datafusion_statistical_accumulator(udaf);
+                    }
+                    if mn.is_some() && mask {
+                        acc.update_batch(&[Arc::new(Float64Array::from(vec![val]))])?;
+                    }
+                    match acc.evaluate()? {
+                        ScalarValue::Float64(v) => Ok(v.map(f64::to_bits)),
+                        other => panic!("expected Float64 scalar, got {other:?}"),
+                    }
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut fields = schema.fields().to_vec();
+    fields.extend(
+        (0..specs.len())
+            .map(|i| Arc::new(Field::new(format!("r{i}"), DataType::Float64, true))),
+    );
+    let output = Arc::new(Schema::new(fields));
+
+    for size in 1..=rows.len() {
+        let mut state = RunningState {
+            measures: specs
+                .iter()
+                .map(|(op, _)| Measure {
+                    op: op.clone(),
+                    value: Arc::new(Column::new("value", 3)),
+                    mask: Some(Arc::new(Column::new("mask", 4))),
+                    output: DataType::Float64,
+                    default_value: None,
+                })
+                .collect(),
+            states: specs.iter().map(|_| Carry::default()).collect(),
+            keys: vec![2],
+            mn: 0,
+            seq: 1,
+            previous: None,
+            pending: None,
+            max_lookahead: 0,
+            input_schema: Arc::clone(&schema),
+            reservation: MemoryConsumer::new("test")
+                .register(TaskContext::default().memory_pool()),
+        };
+        let mut actual: Vec<Vec<Option<u64>>> = vec![Vec::new(); specs.len()];
+        for start in (0..rows.len()).step_by(size) {
+            let out = state.batch(
+                batch.slice(start, size.min(rows.len() - start)),
+                Arc::clone(&output),
+            )?;
+            for (i, bits) in actual.iter_mut().enumerate() {
+                let arr = out
+                    .column(5 + i)
+                    .as_any()
+                    .downcast_ref::<Float64Array>()
+                    .unwrap();
+                bits.extend(arr.iter().map(|v| v.map(f64::to_bits)));
+            }
+        }
+        assert_eq!(actual, expected, "batch_size={size}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
+    use datafusion::common::tree_node::TreeNode;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::logical_expr::{Volatility, create_udaf};
+    use datafusion::physical_plan::projection::ProjectionExec;
+    use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
+    use datafusion::prelude::SessionConfig;
+
+    #[derive(Debug, Default)]
+    struct RunningSumSq(f64);
+    impl Accumulator for RunningSumSq {
+        fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+            let a = values[0].as_any().downcast_ref::<Float64Array>().unwrap();
+            self.0 += a.iter().flatten().map(|v| v * v).sum::<f64>();
+            Ok(())
+        }
+        fn evaluate(&mut self) -> Result<ScalarValue> {
+            Ok(ScalarValue::Float64(Some(self.0)))
+        }
+        fn size(&self) -> usize {
+            size_of_val(self)
+        }
+        fn state(&mut self) -> Result<Vec<ScalarValue>> {
+            Ok(vec![ScalarValue::Float64(Some(self.0))])
+        }
+        fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+            let a = states[0].as_any().downcast_ref::<Float64Array>().unwrap();
+            self.0 += a.iter().flatten().sum::<f64>();
+            Ok(())
+        }
+    }
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new()
+            .with_default_features()
+            .with_config(
+                SessionConfig::new()
+                    .with_target_partitions(1)
+                    .with_batch_size(2),
+            ),
+    )?;
+    ctx.register_udaf(create_udaf(
+        "running_sum_sq",
+        vec![DataType::Float64],
+        Arc::new(DataType::Float64),
+        Volatility::Immutable,
+        Arc::new(|_| Ok(Box::new(RunningSumSq::default()))),
+        Arc::new(vec![DataType::Float64]),
+    ));
+    ctx.sql(
+        "CREATE TABLE t AS
+         SELECT CAST(k AS BIGINT) k, CAST(ts AS BIGINT) ts,
+                CAST(f64_v AS DOUBLE) f64_v, CAST(i32_v AS INT) i32_v,
+                CAST(i64_v AS BIGINT) i64_v, CAST(f32_v AS FLOAT) f32_v,
+                CAST(dec_v AS DECIMAL(10, 2)) dec_v, flag, tag
+         FROM (VALUES
+             (1, 1, 10.0,  10,   10,   10.5,   10.50,  true,  'a'),
+             (1, 2, NULL,  NULL, NULL, NULL,   NULL,   NULL,  NULL),
+             (1, 3, 20.0,  20,   20,   20.25,  20.25,  true,  'b'),
+             (1, 4, 35.0,  20,   35,   35.75,  35.75,  false, 'c'),
+             (1, 5, 5.0,   5,    5,    5.0,    5.00,   true,  'd'),
+             (2, 1, 100.0, 100,  100,  100.0,  100.00, false, 'x'),
+             (2, 2, 125.0, 125,  125,  125.5,  125.50, true,  'y'),
+             (2, 3, 150.0, 125,  150,  150.25, 150.25, true,  'z'),
+             (2, 4, 0.0,   0,    0,    0.0,    0.00,   false, 'w')
+         ) AS v(k, ts, f64_v, i32_v, i64_v, f32_v, dec_v, flag, tag)",
+    )
+    .await?
+    .collect()
+    .await?;
+    let reference_planner = DefaultPhysicalPlanner::with_extension_planners(vec![
+        crate::advanced::physical_extension_planner(),
+    ]);
+
+    let admitted_cases = [
+        // Specialized Welford + widening + non-empty classifier pruning.
+        (
+            "SELECT k, ts, mn, s1, s2, sp, v1, v2, vp, si32, si64, vf32, vdec, f1, l1, cnt
+             FROM t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, STDDEV_SAMP(f64_v) AS s1, STDDEV(f64_v) AS s2,
+                          STDDEV_POP(f64_v) AS sp, VAR_SAMP(f64_v) AS v1, VARIANCE(f64_v) AS v2,
+                          VAR_POP(f64_v) AS vp, STDDEV_SAMP(i32_v) AS si32, STDDEV_POP(i64_v) AS si64,
+                          VAR_SAMP(f32_v) AS vf32, VAR_POP(dec_v) AS vdec, FIRST(f64_v) AS f1,
+                          LAST(f64_v) AS l1, COUNT(*) AS cnt
+                 ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS f64_v IS NULL OR f64_v >= 10.0
+             ) ORDER BY k, ts",
+            true,
+        ),
+        // Generic Accumulator: MEDIAN, DISTINCT, 2-arg COVAR, BOOL_*, ARRAY/STRING_AGG, custom UDAF.
+        (
+            "SELECT k, ts, mn, med, avg_v, sum_d, cd, cov, ba, bo, arr, sa, udaf_v
+             FROM t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, MEDIAN(f64_v) AS med, AVG(f64_v) AS avg_v,
+                          SUM(DISTINCT i32_v) AS sum_d, COUNT(DISTINCT i32_v) AS cd,
+                          COVAR_SAMP(f64_v, i64_v) AS cov, BOOL_AND(flag) AS ba, BOOL_OR(flag) AS bo,
+                          ARRAY_AGG(tag) AS arr, STRING_AGG(tag, ',') AS sa,
+                          running_sum_sq(f64_v) AS udaf_v
+                 ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS f64_v IS NULL OR f64_v >= 10.0
+             ) ORDER BY k, ts",
+            true,
+        ),
+        // Symbol-filtered + WITH UNMATCHED ROWS across specialized and generic Accumulator.
+        (
+            "SELECT k, ts, mn, sa, vb, med_a, cd_b, arr_a, udaf_b
+             FROM t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, STDDEV_SAMP(A.f64_v) AS sa, VAR_POP(B.dec_v) AS vb,
+                          MEDIAN(A.f64_v) AS med_a, COUNT(DISTINCT B.i32_v) AS cd_b,
+                          ARRAY_AGG(A.tag) AS arr_a, running_sum_sq(B.f64_v) AS udaf_b
+                 ALL ROWS PER MATCH WITH UNMATCHED ROWS PATTERN (A B+)
+                 DEFINE A AS f64_v >= 10.0 AND f64_v < 110.0, B AS f64_v IS NULL OR f64_v >= 20.0
+             ) ORDER BY k, ts",
+            false,
+        ),
+        // Empty-capable PATTERN (A*) with SHOW EMPTY MATCHES preserves empty NULL/0 semantics.
+        (
+            "SELECT k, ts, mn, s, a, f1, l1, cnt, med
+             FROM t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts
+                 MEASURES MATCH_NUMBER() AS mn, STDDEV_SAMP(f64_v) AS s, AVG(f64_v) AS a,
+                          FIRST(f64_v) AS f1, LAST(f64_v) AS l1, COUNT(*) AS cnt, MEDIAN(f64_v) AS med
+                 ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (A*) DEFINE A AS f64_v >= 20.0
+             ) ORDER BY k, ts, mn",
+            false,
+        ),
+    ];
+
+    for (sql, expect_pruned_classifier) in admitted_cases {
+        let logical = ctx.sql(sql).await?.into_optimized_plan()?;
+        let streaming = ctx.state().create_physical_plan(&logical).await?;
+        let display = datafusion::physical_plan::displayable(streaming.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(
+            streaming.exists(|p| Ok(p.is::<StreamingMatchWindowExec>()))?,
+            "expected StreamingMatchWindowExec:\n{display}"
+        );
+        assert!(
+            !streaming.exists(|p| Ok(admission::windows(p.as_ref()).is_some()))?,
+            "unexpected general window fallback:\n{display}"
+        );
+        if expect_pruned_classifier {
+            assert!(
+                !display.contains("__mr_classifier"),
+                "expected unused __mr_classifier to be pruned:\n{display}"
+            );
+            assert!(
+                !streaming.exists(|p| Ok(p
+                    .downcast_ref::<StreamingMatchWindowExec>()
+                    .is_some_and(|w| w.input().is::<ProjectionExec>())))?,
+                "expected no classifier ProjectionExec under StreamingMatchWindowExec:\n{display}"
+            );
+        }
+        let reference = reference_planner
+            .create_physical_plan(&logical, &ctx.state())
+            .await?;
+        let actual = concat_batches(
+            &streaming.schema(),
+            &datafusion::physical_plan::collect(streaming, ctx.task_ctx()).await?,
+        )?;
+        let expected = concat_batches(
+            &reference.schema(),
+            &datafusion::physical_plan::collect(reference, ctx.task_ctx()).await?,
+        )?;
+        assert_eq!(
+            (actual.num_rows(), actual.num_columns()),
+            (expected.num_rows(), expected.num_columns())
+        );
+        for c in 0..actual.num_columns() {
+            if let (Some(a), Some(e)) = (
+                actual.column(c).as_any().downcast_ref::<Float64Array>(),
+                expected.column(c).as_any().downcast_ref::<Float64Array>(),
+            ) {
+                let bits = |arr: &Float64Array| {
+                    arr.iter().map(|v| v.map(f64::to_bits)).collect::<Vec<_>>()
+                };
+                assert_eq!(bits(a), bits(e), "col={c}, sql={sql}");
+            } else {
+                assert_eq!(
+                    actual.column(c).as_ref(),
+                    expected.column(c).as_ref(),
+                    "col={c}, sql={sql}"
+                );
+            }
+        }
+    }
+
+    for measure in [
+        "AVG(f64_v + 1.0)",
+        "AVG(f64_v) FILTER (WHERE f64_v > 15.0)",
+        "STDDEV_SAMP(DISTINCT f64_v)",
+    ] {
+        let sql = format!(
+            "SELECT k, ts, m FROM t MATCH_RECOGNIZE (
+                 PARTITION BY k ORDER BY ts MEASURES {measure} AS m ALL ROWS PER MATCH
+                 PATTERN (A+) DEFINE A AS f64_v IS NULL OR f64_v >= 10.0
+             ) ORDER BY k, ts"
+        );
+        let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let display = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(false)
+            .to_string();
+        assert!(
+            !plan.exists(|p| Ok(p.is::<StreamingMatchWindowExec>()))?,
+            "{measure} must not use StreamingMatchWindowExec:\n{display}"
+        );
+        assert!(
+            plan.exists(|p| Ok(admission::windows(p.as_ref()).is_some()))?,
+            "{measure} must use general window:\n{display}"
+        );
+    }
     Ok(())
 }

@@ -26,4 +26,5 @@ pub(crate) mod memory;
 pub(crate) mod nulls;
 pub(crate) mod progress;
 pub(crate) mod scheduling;
+pub(crate) mod statistical_state;
 pub(crate) mod work;

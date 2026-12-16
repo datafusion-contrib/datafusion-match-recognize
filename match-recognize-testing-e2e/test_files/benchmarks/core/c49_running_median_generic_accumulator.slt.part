@@ -1,0 +1,44 @@
+# C49: Running MEDIAN and AVG in ALL ROWS (generic Accumulator in StreamingMatchWindowExec)
+# CASE_ID: BM-CORE-C49
+# BENCHMARK_SUITE: core
+# BENCHMARK_GROUP: streaming-and-unmatched
+# BENCHMARK_TIER: duckdb-portable
+# BENCHMARK_PRESORT: orders | o_custkey; o_orderdate ASC, o_orderkey ASC
+
+# Trino does not provide a built-in MEDIAN aggregate function.
+skipif trino
+query IIIRR
+WITH ord AS (
+    SELECT
+        o_custkey,
+        o_orderdate,
+        o_orderkey,
+        CAST(o_totalprice AS DOUBLE) AS p
+    FROM orders
+),
+matched_rows AS (
+    SELECT mn, run_med, run_avg
+    FROM ord
+    MATCH_RECOGNIZE (
+        PARTITION BY o_custkey
+        ORDER BY o_orderdate, o_orderkey
+        MEASURES
+            MATCH_NUMBER() AS mn,
+            MEDIAN(p) AS run_med,
+            AVG(p) AS run_avg
+        ALL ROWS PER MATCH
+        AFTER MATCH SKIP PAST LAST ROW
+        PATTERN (HIGH_O{3,})
+        DEFINE
+            HIGH_O AS p >= 80000.0
+    )
+)
+SELECT
+    COUNT(*) AS row_cnt,
+    COUNT(run_med) AS non_null_med_cnt,
+    MAX(mn) AS max_mn,
+    ROUND(SUM(run_med) / 1000.0, 2) AS sum_med_k,
+    ROUND(SUM(run_avg) / 1000.0, 2) AS sum_avg_k
+FROM matched_rows
+----
+8157 8157 6 1447073.84 1472532.11

@@ -38,7 +38,6 @@ pub(super) mod row_data;
 pub(super) mod scan;
 pub(crate) mod state;
 pub(crate) use crate::execution::common::memory as state_growth;
-mod statistical_state;
 pub(super) mod symbol_evaluator;
 mod transition_kernel;
 #[cfg(test)]

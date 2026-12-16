@@ -15,11 +15,11 @@
 
 //! Executes a validated VM accumulation program.
 
-use super::super::statistical_state::VarianceState;
 use super::*;
 use crate::core::AbsoluteRow;
 use crate::core::vm::{i128_from_words, i128_to_words};
 use crate::execution::common::progress::CoarseWorkCounter;
+use crate::execution::common::statistical_state::VarianceState;
 use crate::execution::matching::program::validated_vm::{
     BoundRegisterWriter, DecimalUpdate, ExecutableAccumulationProgram, NonNullTracker,
     RegisterUpdate, RetainedRowUpdate, WordUpdate,
@@ -594,10 +594,10 @@ MAX i64=[-7, NULL] -> work=(3,1) max=-7 presence=1"
             RegisterWriter, SlotInfo, SlotValueType, StatisticalPopulation,
             VarianceProjection,
         };
+        use crate::execution::common::statistical_state::datafusion_statistical_accumulator;
         use crate::execution::matching::program::validated_vm::{
             BoundRegisterWriter, RegisterUpdate, bind_test_update_program,
         };
-        use crate::execution::matching::row_loop::statistical_state::datafusion_statistical_accumulator;
         use datafusion::arrow::array::Float64Array;
         use datafusion::functions_aggregate::variance::var_pop_udaf;
         use datafusion::scalar::ScalarValue;

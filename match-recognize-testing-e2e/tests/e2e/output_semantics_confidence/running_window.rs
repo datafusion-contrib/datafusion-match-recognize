@@ -163,7 +163,11 @@ async fn streaming_declines_unmasked_unmatched_and_noncausal_windows() -> TestRe
                             };
                             match variant {
                                 0 => fun.params.filter = None,
-                                1 => fun.params.distinct = true,
+                                1 => {
+                                    fun.params.null_treatment = Some(
+                                        datafusion::logical_expr::expr::NullTreatment::IgnoreNulls,
+                                    )
+                                }
                                 _ => {
                                     fun.params.window_frame = WindowFrame::new_bounds(
                                         fun.params.window_frame.units,

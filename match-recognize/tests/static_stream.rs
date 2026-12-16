@@ -1403,7 +1403,7 @@ async fn running_sums_cover_overlapping_winners_and_nulls_across_batches() {
 
         let distinct = query.replace("SUM(v)", "SUM(DISTINCT v)");
         let display = physical_plan_text(&ctx, &distinct).await;
-        assert!(display.contains("WindowAggExec"), "{display}");
+        assert!(display.contains("StreamingMatchWindowExec"), "{display}");
         assert_eq!(rows(&ctx, &distinct).await, actual);
 
         // Repeat 9 in partition 1's second match (9, NULL, 9) so dropping DISTINCT

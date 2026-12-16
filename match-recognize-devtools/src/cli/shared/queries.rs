@@ -64,7 +64,7 @@ impl BenchmarkQuery {
 /// Which benchmark suite a built-in query belongs to.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, ValueEnum)]
 pub enum BenchmarkSuite {
-    /// Honest cross-engine core suite (`C01`..`C48`).
+    /// Honest cross-engine core suite (`C01`..`C50`).
     #[default]
     Core,
     /// Optimization diagnostic suite (`D01`..`D23`).
@@ -1591,8 +1591,8 @@ mod tests {
 
         assert_eq!(
             core_queries.len(),
-            48,
-            "Suite A must contain exactly 48 Core queries"
+            50,
+            "Suite A must contain exactly 50 Core queries"
         );
         let mut group_counts: HashMap<&str, usize> = HashMap::new();
         for (index, query) in core_queries.iter().enumerate() {
@@ -1624,9 +1624,14 @@ mod tests {
             "Suite A must span 12 orthogonal groups"
         );
         for (group, count) in &group_counts {
+            let expected = if *group == "streaming-and-unmatched" {
+                6
+            } else {
+                4
+            };
             assert_eq!(
-                *count, 4,
-                "Suite A group '{group}' must have equal weight (4 queries)"
+                *count, expected,
+                "Suite A group '{group}' must contain {expected} queries"
             );
         }
 

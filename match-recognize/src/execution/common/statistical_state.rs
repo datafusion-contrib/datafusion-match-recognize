@@ -27,15 +27,15 @@ use crate::core::vm::{StatisticalPopulation, VarianceProjection};
 /// The field order is also the intended packed register order.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[repr(C)]
-pub(super) struct VarianceState {
-    pub(super) mean: f64,
-    pub(super) m2: f64,
-    pub(super) count: u64,
+pub(crate) struct VarianceState {
+    pub(crate) mean: f64,
+    pub(crate) m2: f64,
+    pub(crate) count: u64,
 }
 
 impl VarianceState {
     #[inline(always)]
-    pub(super) fn from_registers(registers: &[u64], slot: usize) -> Self {
+    pub(crate) fn from_registers(registers: &[u64], slot: usize) -> Self {
         Self {
             mean: f64::from_bits(registers[slot]),
             m2: f64::from_bits(registers[slot + 1]),
@@ -45,7 +45,7 @@ impl VarianceState {
 
     /// Applies one non-NULL input using DataFusion's Welford update order.
     #[inline(always)]
-    pub(super) fn update(&mut self, value: f64) {
+    pub(crate) fn update(&mut self, value: f64) {
         let new_count = self.count + 1;
         let delta1 = value - self.mean;
         let new_mean = delta1 / new_count as f64 + self.mean;
@@ -58,7 +58,7 @@ impl VarianceState {
     }
 
     #[inline]
-    pub(super) fn project(self, projection: VarianceProjection) -> Option<f64> {
+    pub(crate) fn project(self, projection: VarianceProjection) -> Option<f64> {
         let (population, stddev) = match projection {
             VarianceProjection::Variance(population) => (population, false),
             VarianceProjection::Stddev(population) => (population, true),
@@ -68,7 +68,7 @@ impl VarianceState {
     }
 
     #[inline]
-    fn variance(self, population: StatisticalPopulation) -> Option<f64> {
+    pub(crate) fn variance(self, population: StatisticalPopulation) -> Option<f64> {
         let divisor = match population {
             StatisticalPopulation::Population => self.count,
             StatisticalPopulation::Sample if self.count > 0 => self.count - 1,
