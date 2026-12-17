@@ -19,10 +19,12 @@ use super::is_infallible_physical_expr;
 use crate::planning::logical::MatchRecognize;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::ScalarValue;
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::functions_window::lead_lag::{WindowShift, WindowShiftKind};
 use datafusion::logical_expr::{Expr, LogicalPlan, WindowFunctionDefinition};
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::{
+    Column, LambdaExpr, LambdaVariable, Literal,
+};
 use datafusion::physical_expr::projection::ProjectionExpr;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::window::{StandardWindowExpr, WindowExpr};
@@ -224,6 +226,11 @@ pub(in crate::execution) type CheckedWindows = (
     Vec<(Arc<dyn PhysicalExpr>, Column)>,
 );
 
+fn contains_lambda(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.exists(|e| Ok(e.is::<LambdaExpr>() || e.is::<LambdaVariable>()))
+        .unwrap_or(true)
+}
+
 pub(in crate::execution) fn checked_windows_on(
     mut input: &Arc<dyn ExecutionPlan>,
     raw: &[ProjectionExpr],
@@ -232,6 +239,12 @@ pub(in crate::execution) fn checked_windows_on(
     order: &[PhysicalSortExpr],
 ) -> Option<CheckedWindows> {
     window_input(input)?;
+    // DataFusion 56 assigns `LambdaVariable` indices from `input_schema.fields().len()`;
+    // replacing the window child with a narrower base input or wider synthetic
+    // projection shifts lambda slots or aliases them onto captured columns.
+    if raw.iter().any(|p| contains_lambda(&p.expr)) {
+        return None;
+    }
     let mut directions = logical_directions(mr)?;
     // The matcher binds keys against its public prefix. Windows bind against
     // the unprojected input. Compare those expressions in the same coordinate space.
@@ -387,10 +400,19 @@ pub(in crate::execution) fn reuse_computed_window_args(
         .iter()
         .map(|proj| {
             let rewritten = Arc::clone(&proj.expr)
-                .transform_up(|node| {
+                .transform_down(|node| {
+                    if node.is::<LambdaExpr>() || node.is::<LambdaVariable>() {
+                        return Ok(Transformed::new(
+                            node,
+                            false,
+                            TreeNodeRecursion::Jump,
+                        ));
+                    }
                     if let Some((_, col)) = computed.iter().find(|(e, _)| e.eq(&node)) {
-                        Ok(Transformed::yes(
-                            Arc::new(col.clone()) as Arc<dyn PhysicalExpr>
+                        Ok(Transformed::new(
+                            Arc::new(col.clone()) as Arc<dyn PhysicalExpr>,
+                            true,
+                            TreeNodeRecursion::Jump,
                         ))
                     } else {
                         Ok(Transformed::no(node))

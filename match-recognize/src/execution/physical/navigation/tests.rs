@@ -2747,3 +2747,115 @@ async fn strict_comparison_null_test_validates_arrow_leaf_types() -> Result<()> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn window_absorption_and_arg_reuse_preserve_lambda_indices() -> Result<()> {
+    use datafusion::physical_expr::expressions::{LambdaExpr, LambdaVariable};
+
+    let vp1 = bin_p(
+        col_p("v", 1),
+        Operator::Plus,
+        lit_p(ScalarValue::Int64(Some(1))),
+    );
+    let x: Arc<dyn PhysicalExpr> = Arc::new(LambdaVariable::new(
+        3,
+        Arc::new(Field::new("x", DataType::Int64, false)),
+    ));
+    let lam: Arc<dyn PhysicalExpr> = Arc::new(LambdaExpr::try_new(
+        vec!["x".into()],
+        bin_p(x, Operator::Plus, Arc::clone(&vp1)),
+    )?);
+    let synth = Column::new("__mr_window_arg_3", 3);
+    let out = reuse_computed_window_args(
+        &[
+            ProjectionExpr::new(Arc::clone(&vp1), "plain"),
+            ProjectionExpr::new(Arc::clone(&lam), "in_lambda"),
+        ],
+        &[(vp1, synth.clone())],
+    );
+    assert_eq!(out[0].expr.downcast_ref::<Column>(), Some(&synth));
+    assert!(out[1].expr.eq(&lam));
+
+    #[cfg(feature = "sql")]
+    {
+        use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array};
+        use datafusion::arrow::datatypes::Int64Type;
+        use datafusion::execution::SessionStateBuilder;
+
+        let ctx = crate::new_match_recognize_context(
+            SessionStateBuilder::new().with_default_features(),
+        )?;
+        let batch = RecordBatch::try_from_iter([
+            ("ts", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef),
+            ("v", Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef),
+        ])?;
+        ctx.register_batch("t", batch)?;
+        let cases = [
+            (
+                "v0",
+                "LAG(v)",
+                "array_transform([100], x -> x + 1)",
+                101,
+                false,
+            ),
+            ("v1", "LAG(v)", "array_transform([v], x -> x + 1)", 21, true),
+            (
+                "v2",
+                "LAG(v + 1)",
+                "array_transform([100], x -> x + 1)",
+                101,
+                false,
+            ),
+            (
+                "v3",
+                "LAG(v + 1)",
+                "array_transform([100], x -> x + (v + 1))",
+                121,
+                true,
+            ),
+        ];
+        ctx.sql("SET datafusion.sql_parser.dialect = 'databricks'")
+            .await?
+            .collect()
+            .await?;
+        for (v, lag, arr, _, _) in cases {
+            let ddl = format!(
+                "CREATE VIEW {v} AS SELECT ts, v, {lag} OVER (ORDER BY ts) AS prev_v, \
+                 {arr} AS arr FROM t"
+            );
+            ctx.sql(&ddl).await?.collect().await?;
+        }
+        ctx.sql("SET datafusion.sql_parser.dialect = 'generic'")
+            .await?
+            .collect()
+            .await?;
+        for (v, _, _, want, keep_win) in cases {
+            let sql = format!(
+                "SELECT ts, arr FROM {v} MATCH_RECOGNIZE (ORDER BY ts \
+                 ALL ROWS PER MATCH PATTERN (A) DEFINE A AS v > prev_v) ORDER BY ts"
+            );
+            let df = ctx.sql(&sql).await?;
+            let plan = displayable(df.clone().create_physical_plan().await?.as_ref())
+                .indent(true)
+                .to_string();
+            assert!(
+                !keep_win
+                    || (plan.contains("WindowAggExec")
+                        && !plan.contains("PackedNavigation")),
+                "{v} must keep WindowAggExec:\n{plan}"
+            );
+            let batches = df.collect().await?;
+            let got: Vec<Vec<i64>> = batches
+                .iter()
+                .flat_map(|b| {
+                    let l = b.column(1).as_list::<i32>();
+                    (0..b.num_rows()).map(move |i| {
+                        l.value(i).as_primitive::<Int64Type>().values().to_vec()
+                    })
+                })
+                .collect();
+            assert_eq!(got, vec![vec![want]], "{v}");
+        }
+    }
+    Ok(())
+}
