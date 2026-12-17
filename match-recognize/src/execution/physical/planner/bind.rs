@@ -46,8 +46,7 @@ use crate::execution::physical::exec::{
 use crate::execution::physical::statistical_absence::exact_static_symbol_absence;
 use crate::planning::logical::{
     InternalSlotOwner, InternalSlotRequirement, LogicalMatchOutput, LogicalMatchProgram,
-    LogicalSelectedMatchSummary, LogicalSymbol, LogicalSymbolId, LogicalSymbolPredicate,
-    MatchRecognize,
+    LogicalSymbol, LogicalSymbolId, LogicalSymbolPredicate, MatchRecognize,
 };
 use crate::planning::{
     DeferredHistorySlotOwner, DeferredProgramSpec, MatchCompilerOptions, NamedExpr,
@@ -710,6 +709,7 @@ pub(in crate::execution) struct PhysicalMatchBinder<'a> {
     config: &'a MatchRecognizeConfig,
     pattern: Option<crate::execution::physical::exec::PreparedPattern>,
     relationships: Option<SymbolRelationships>,
+    winning_registers: Option<Vec<Option<usize>>>,
 }
 
 impl<'a> PhysicalMatchBinder<'a> {
@@ -726,6 +726,7 @@ impl<'a> PhysicalMatchBinder<'a> {
             config,
             pattern: None,
             relationships: None,
+            winning_registers: None,
         }
     }
 
@@ -882,23 +883,43 @@ impl<'a> PhysicalMatchBinder<'a> {
             )?)),
             None => None,
         };
+        let summaries = mr.program().output().selected_match_summaries();
+        // Reuse winning-register bindings across `virtual_input::compact`
+        // rebinding, where `mr.input()` becomes a schema-only `EmptyRelation`
+        // that can no longer trace prepared `__mr_expr_*` widening projections.
+        if self
+            .winning_registers
+            .as_ref()
+            .is_none_or(|cached| cached.len() != summaries.len())
+        {
+            let resolved = summaries
+                .iter()
+                .map(|summary| {
+                    routed.aggregates().iter().find_map(|aggregate| {
+                        let managed = &aggregate.logical;
+                        let symbol = managed
+                            .symbol()
+                            .map(|id| mr.program().symbols()[id.index()].name());
+                        (aggregate.backend
+                            == crate::planning::ManagedAggregateBackend::Registers
+                            && summary.matches_managed_reduction(
+                                managed.func(),
+                                symbol,
+                                mr,
+                            ))
+                        .then_some(managed.id().index())
+                    })
+                })
+                .collect();
+            self.winning_registers = Some(resolved);
+        }
+        let winning_registers = self.winning_registers.as_deref().unwrap_or_default();
         let output = build_executable_output_plan(
             mr,
             &bindings.runtime_symbols,
             input_with_symbols.schema().as_ref(),
             prepared_pattern.compiled_automaton.as_ref(),
-            |summary| {
-                routed.aggregates().iter().find_map(|aggregate| {
-                    let managed = &aggregate.logical;
-                    let symbol = managed
-                        .symbol()
-                        .map(|id| mr.program().symbols()[id.index()].name());
-                    (aggregate.backend
-                        == crate::planning::ManagedAggregateBackend::Registers
-                        && summary.matches_managed_reduction(managed.func(), symbol, mr))
-                    .then_some(managed.id().index())
-                })
-            },
+            winning_registers,
         )?;
 
         let after_match_skip = bindings.bind_after_match_skip(mr.program())?;
@@ -1017,7 +1038,7 @@ fn build_executable_output_plan(
     runtime_symbols: &[SymbolId],
     physical_input_schema: &Schema,
     automaton: &crate::nfa::CompiledAutomaton,
-    winning_register: impl Fn(&LogicalSelectedMatchSummary) -> Option<usize>,
+    winning_registers: &[Option<usize>],
 ) -> Result<Arc<ExecutableOutputPlan>> {
     let output = mr.program().output();
     let classifier_ids =
@@ -1041,7 +1062,8 @@ fn build_executable_output_plan(
             let logical_row_schema = input_spec.build_df_schema(mr.input().schema())?;
             let direct = summaries
                 .iter()
-                .map(|summary| {
+                .enumerate()
+                .map(|(summary_idx, summary)| {
                     let path = summary.selected_path_summary();
                     let reduction = summary.selected_reduction(&logical_row_schema);
                     let classifier = match (path.as_ref(), reduction.as_ref()) {
@@ -1066,7 +1088,8 @@ fn build_executable_output_plan(
                     if let Some(reduction) = reduction {
                         let index = input_index(reduction.column)?;
                         let input_field = physical_input_schema.fields().get(index)?;
-                        let managed_aggregate = winning_register(summary);
+                        let managed_aggregate =
+                            winning_registers.get(summary_idx).copied().flatten();
                         // Reuse a count already computed by DEFINE. Otherwise a
                         // required column with physical validity needs only the
                         // winner's symbol count.

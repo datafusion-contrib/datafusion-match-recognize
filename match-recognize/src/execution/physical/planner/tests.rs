@@ -3113,3 +3113,64 @@ async fn cte_computed_lag_absorption_and_temporal_min_max_native_summaries() -> 
     );
     Ok(())
 }
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn compact_rebind_preserves_direct_register_for_widened_avg() -> Result<()> {
+    use datafusion::arrow::array::Float64Array;
+    use datafusion::common::tree_node::TreeNodeRecursion;
+
+    let rows = [
+        (1, 1, 10),
+        (1, 2, 25),
+        (1, 3, 100),
+        (1, 4, 30),
+        (1, 5, 50),
+        (1, 6, 200),
+    ];
+    let batch = k_ts_val_batch(rows)?;
+    let ctx = stats_halo_ctx(vec![vec![batch]], vec![], 6, None, 1, 64, |_| {})?;
+    let sql = "SELECT first_ts, avg_v FROM t MATCH_RECOGNIZE (
+                   ORDER BY ts MEASURES FIRST(A.ts) AS first_ts, AVG(A.val) AS avg_v
+                   ONE ROW PER MATCH PATTERN (A+ B)
+                   DEFINE A AS val < 100 AND AVG(A.val) <= 40.0, B AS val >= 100
+               ) ORDER BY first_ts";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let mut matcher = None;
+    plan.apply(|node| {
+        if node.downcast_ref::<MatchRecognizePatternExec>().is_some() {
+            matcher = Some(Arc::clone(node));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    let matcher = matcher.expect("expected MatchRecognizePatternExec");
+    let vi = matcher
+        .downcast_ref::<MatchRecognizePatternExec>()
+        .unwrap()
+        .program()
+        .virtual_input
+        .as_ref()
+        .expect("expected virtual_input compaction");
+    assert!(vi.working_schema.fields().len() < vi.fallback_schema.fields().len());
+    let rendered = plan_display(plan.as_ref());
+    assert!(
+        rendered.contains("AVG(A.val):DirectRegister")
+            && !rendered.contains("DirectSliceAgg"),
+        "{rendered}"
+    );
+    let out = collect_concat(&ctx, plan).await?;
+    assert_int64_columns(&out, &[("first_ts", &[Some(1), Some(4)])]);
+    let avgs = out
+        .column_by_name("avg_v")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(avgs.iter().collect::<Vec<_>>(), [Some(17.5), Some(40.0)]);
+    let winning = matcher
+        .metrics()
+        .and_then(|m| m.sum_by_name("output.winning_register_values"))
+        .map(|v| v.as_usize());
+    assert_eq!(winning, Some(2));
+    Ok(())
+}
