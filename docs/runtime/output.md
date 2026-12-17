@@ -135,13 +135,15 @@ non-NULL literal reads the selected-row sequence directly. Excluded rows
 contribute before output filtering; empty matches count zero. Unmatched rows
 retain NULL measure values through their final projection.
 This avoids a separate DataFusion window for information already encoded by
-the matcher. Value-dependent and symbol-qualified running counts use the
-selected-row windows described above; simple Boolean filters can also qualify
-for streaming evaluation. `DISTINCT`, aggregate `ORDER BY`, and counts with
-fallible or volatile arguments retain ordinary DataFusion window/aggregate
-evaluation (explicit `FINAL` modifiers are rejected during SQL parsing; see
-[unsupported constructs](../sql/reference.md#unsupported-constructs) and the
-[porting guide](../sql/porting.md#rewrite-unsupported-selection-features)).
+the matcher. Value-dependent, symbol-qualified, and streaming-eligible
+`DISTINCT` running counts use the selected-row windows described above
+(`DISTINCT` uses the generic `Accumulator` path; simple Boolean filters also
+qualify for streaming evaluation). Unsupported `DISTINCT` UDAFs (lacking a
+row-by-row `Accumulator`), aggregate `ORDER BY`, `IGNORE NULLS`, complex
+filters, and non-direct/fallible/volatile arguments retain ordinary DataFusion
+window evaluation (explicit `FINAL` modifiers are rejected during SQL parsing;
+see [unsupported constructs](../sql/reference.md#unsupported-constructs) and
+the [porting guide](../sql/porting.md#rewrite-unsupported-selection-features)).
 
 <a id="partition-end-terminal-row"></a>
 
