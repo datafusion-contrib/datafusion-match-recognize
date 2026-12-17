@@ -28,7 +28,7 @@ use crate::execution::matching::{
 };
 use crate::execution::physical::navigation::{
     ShiftMap, bind_rule_excluding, checked_windows_on, flatten_projections,
-    is_infallible_physical_expr,
+    is_infallible_physical_expr, reuse_computed_window_args,
 };
 use crate::planning::boolean_transport_narrows;
 use crate::planning::logical::MatchRecognize;
@@ -185,22 +185,29 @@ pub(in crate::execution) fn bind_post_order_input(
         let (base, flat) = flatten_projections(projection);
         if allow_windows
             && !program.has_deferred_evaluator_factory()
-            && let Some((source, shifts)) =
+            && let Some((source, shifts, computed)) =
                 checked_windows_on(base, &flat, mr, partition, order)
-            && let Some(bound) = bind_projection(
+        {
+            let rewritten = reuse_computed_window_args(&flat, &computed);
+            let source_schema = if computed.is_empty() {
+                base.schema()
+            } else {
+                source.schema()
+            };
+            if let Some(bound) = bind_projection(
                 ProjectionView {
                     schema: Arc::clone(&output_schema),
-                    exprs: &flat,
-                    source_schema: base.schema(),
+                    exprs: &rewritten,
+                    source_schema,
                 },
                 program,
                 mr.program().symbols(),
                 &protected,
-                source,
+                &source,
                 &shifts,
-            )?
-        {
-            return Ok(Some(bound));
+            )? {
+                return Ok(Some(bound));
+            }
         }
         // Ordered window absorption above always takes precedence over retaining
         // a pre-exchange Boolean projection.
@@ -255,22 +262,28 @@ pub(in crate::execution) fn bind_post_order_input(
     {
         let schema = input.schema();
         let identity = identity_projection_exprs(&schema);
-        if let Some((source, shifts)) =
+        if let Some((source, shifts, computed)) =
             checked_windows_on(input, &identity, mr, partition, order)
-            && let Some(bound) = bind_projection(
+        {
+            let source_schema = if computed.is_empty() {
+                Arc::clone(&schema)
+            } else {
+                source.schema()
+            };
+            if let Some(bound) = bind_projection(
                 ProjectionView {
                     schema: Arc::clone(&schema),
                     exprs: &identity,
-                    source_schema: schema,
+                    source_schema,
                 },
                 program,
                 mr.program().symbols(),
                 &protected,
-                source,
+                &source,
                 &shifts,
-            )?
-        {
-            return Ok(Some(bound));
+            )? {
+                return Ok(Some(bound));
+            }
         }
     }
     bind_identity_lane(input, program, mr, &protected)

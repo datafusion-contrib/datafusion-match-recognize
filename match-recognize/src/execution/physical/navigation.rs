@@ -28,7 +28,7 @@ use projection::is_wrapping_binary;
 pub(super) use projection::{flatten_projections, is_infallible_physical_expr};
 #[cfg(test)]
 use windows::literal_default_shift;
-pub(super) use windows::{ShiftMap, checked_windows_on};
+pub(super) use windows::{ShiftMap, checked_windows_on, reuse_computed_window_args};
 
 use crate::execution::classification::{OffsetExpression, StaticRule};
 use binding::bind_neighbor;

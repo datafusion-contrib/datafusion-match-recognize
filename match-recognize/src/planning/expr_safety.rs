@@ -1309,6 +1309,22 @@ pub(crate) fn cast_is_safe(source: &DataType, target: &DataType) -> bool {
             let extra = target_scale - scale;
             extra >= 0 && precision + extra <= target_precision
         }
+        (DataType::Decimal128(..), _) if integer_range(target).is_some() => {
+            let (Some((precision, scale)), Some((low, high))) =
+                (decimal128_parts(source), integer_range(target))
+            else {
+                return false;
+            };
+            // Negative decimals fail casting to unsigned integers; for signed
+            // targets, bound `|v| / 10^scale` by `10^(precision - scale)` (sound
+            // under both truncation and rounding).
+            low < 0
+                && scale >= 0
+                && u32::try_from(precision - scale)
+                    .ok()
+                    .and_then(|digits| 10_i128.checked_pow(digits))
+                    .is_some_and(|bound| -bound >= low && bound <= high)
+        }
         (_, DataType::Decimal128(..)) => {
             let Some((precision, scale)) = decimal128_parts(target) else {
                 return false;
