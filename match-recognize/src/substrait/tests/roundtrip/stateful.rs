@@ -229,6 +229,61 @@ async fn shared_widened_sum_roundtrips_in_define_and_measures() -> Result<()> {
 }
 
 #[tokio::test]
+async fn shared_computed_one_row_summaries_stay_native_after_roundtrip() -> Result<()> {
+    use datafusion::physical_plan::aggregates::AggregateExec;
+
+    let ctx = export_context().await?;
+    let direct = sql_plan(
+        &ctx,
+        "WITH ticks AS (SELECT k, ts, CAST(price AS DOUBLE) AS price FROM export_input)
+         SELECT k, total, mean FROM ticks MATCH_RECOGNIZE (
+             PARTITION BY k ORDER BY ts
+             MEASURES SUM(A.price * 2.0) AS total, AVG(A.price * 2.0) AS mean
+             ONE ROW PER MATCH PATTERN (A+)
+             DEFINE A AS SUM(A.price * 2.0) < 70
+         ) ORDER BY k, total",
+    )
+    .await?;
+    let columns = [
+        ("k", DataType::Int64, true),
+        ("total", DataType::Float64, true),
+        ("mean", DataType::Float64, true),
+    ];
+    let expected = [
+        vec![1_i64.into(), 30.0_f64.into(), 30.0_f64.into()],
+        vec![1_i64.into(), 60.0_f64.into(), 30.0_f64.into()],
+        vec![2_i64.into(), 36.0_f64.into(), 12.0_f64.into()],
+    ];
+    let optimized = ctx.state().optimize(&direct)?;
+    for candidate in [direct, optimized] {
+        let exported = to_substrait_plan_with_match_recognize(&candidate, &ctx.state())?;
+        assert!(root_payload(&exported)?.semantic_node_finalizes_one_row);
+        let imported =
+            from_substrait_plan_with_match_recognize(&ctx.state(), &exported).await?;
+        assert!(
+            !imported.exists(|node| Ok(matches!(node, LogicalPlan::Aggregate(_))))?,
+            "imported OneRowNode must not downgrade to Aggregate:\n{}",
+            imported.display_indent()
+        );
+        let node = match_recognize_node(&imported).expect("imported one-row matcher");
+        assert!(node.program().output().finalizes_selected_summaries());
+        let physical = ctx
+            .execute_logical_plan(imported.clone())
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert!(
+            !physical.exists(|node| Ok(node.is::<AggregateExec>()))?,
+            "imported OneRowNode must not plan AggregateExec:\n{}",
+            datafusion::physical_plan::displayable(physical.as_ref()).indent(true)
+        );
+        assert_output(&ctx, candidate, &columns, &expected).await?;
+        assert_output(&ctx, imported, &columns, &expected).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn lifted_sum_inputs_preserve_their_expression() -> Result<()> {
     let ctx = export_context().await?;
     let direct = sql_plan(

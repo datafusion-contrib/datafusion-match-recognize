@@ -260,6 +260,7 @@ fn assemble_match_recognize_from_source(
     } else {
         Vec::new()
     };
+    let mut pre_define_summary_schema = None;
     let mut native_summaries = if native_one_row_policy.allows_native()
         && matches!(table_rows_per_match, RowsPerMatch::OneRow)
     {
@@ -278,12 +279,14 @@ fn assemble_match_recognize_from_source(
             summary_input_schema.as_ref(),
             pattern_info.min_match_rows() > 0,
         )?;
-        measures::plan_selected_match_summaries(
+        let summaries = measures::plan_selected_match_summaries(
             &measures_exprs,
             summary_input_schema.as_ref(),
             &measures::one_row_group_exprs(&partition_by),
-            native_one_row_policy != NativeOneRowPlanningPolicy::Required,
-        )
+            true,
+        );
+        pre_define_summary_schema = Some(summary_input_schema);
+        summaries
     } else {
         None
     };
@@ -314,8 +317,20 @@ fn assemble_match_recognize_from_source(
             &spec.symbols,
             &partition_by,
             navigation_offsets,
-            native_one_row_policy != NativeOneRowPlanningPolicy::Required,
         )?;
+    }
+    if native_summaries.is_none()
+        && matches!(native_one_row_policy, NativeOneRowPlanningPolicy::Required)
+        && let Some(summary_input_schema) = pre_define_summary_schema
+    {
+        // Legacy V0 Substrait OneRowNode payloads may carry non-direct measures
+        // that Substrait import expands via `grouped_output_plan`.
+        native_summaries = measures::plan_selected_match_summaries(
+            &measures_exprs,
+            summary_input_schema.as_ref(),
+            &measures::one_row_group_exprs(&partition_by),
+            false,
+        );
     }
     if matches!(native_one_row_policy, NativeOneRowPlanningPolicy::Required)
         && native_summaries.is_none()
@@ -397,7 +412,6 @@ fn plan_summaries_with_prepared_exprs(
     symbols: &[String],
     partition_by: &[Expr],
     navigation_offsets: NavigationOffsets,
-    direct_only: bool,
 ) -> Result<Option<measures::SelectedMatchSummaryPlan>> {
     use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode};
     use datafusion::logical_expr::col;
@@ -480,7 +494,7 @@ fn plan_summaries_with_prepared_exprs(
         &rewritten,
         summary_schema.as_ref(),
         &measures::one_row_group_exprs(partition_by),
-        direct_only,
+        true,
     ))
 }
 
