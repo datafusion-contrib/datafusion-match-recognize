@@ -1451,9 +1451,12 @@ fn load_slt_group(
                     options.dataset,
                 )?;
                 input_paths.insert(PathBuf::from(included_path));
+                comments.clear();
+            }
+            Record::Injected(Injected::EndInclude(_)) => {
+                comments.clear();
             }
             Record::Include { .. }
-            | Record::Injected(Injected::EndInclude(_))
             | Record::Condition(_)
             | Record::Connection(Connection::Default)
             | Record::Newline => {}
@@ -2066,6 +2069,44 @@ statement workload.slt
         assert_eq!(
             commands.iter().map(QueryCommand::sql).collect::<Vec<_>>(),
             ["SELECT 7"]
+        );
+    }
+
+    #[test]
+    fn include_boundaries_clear_pending_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let included = dir.path().join("c01_first.slt.part");
+        let wrapper = dir.path().join("wrapper.slt");
+        std::fs::write(
+            &included,
+            "# C01: Included query\nquery I\nSELECT 1\n----\n1\n\n# Trailing note\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &wrapper,
+            concat!(
+                "# Wrapper shard header\n\n",
+                "include c01_first.slt.part\n\n",
+                "# Wrapper follow-up\n",
+                "query I\nSELECT 2\n----\n2\n",
+            ),
+        )
+        .unwrap();
+
+        let commands =
+            load_slt_commands(&wrapper, dir.path(), QueryResolutionOptions::default())
+                .unwrap();
+        let names: Vec<_> = commands
+            .iter()
+            .filter_map(QueryCommand::as_query)
+            .map(|query| query.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "c01_first.slt#1: C01: Included query",
+                "wrapper#1: Wrapper follow-up",
+            ]
         );
     }
 
