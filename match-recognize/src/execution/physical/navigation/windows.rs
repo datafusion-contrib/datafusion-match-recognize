@@ -393,7 +393,15 @@ pub(in crate::execution) fn reuse_computed_window_args(
     exprs: &[ProjectionExpr],
     computed: &[(Arc<dyn PhysicalExpr>, Column)],
 ) -> Vec<ProjectionExpr> {
-    if computed.is_empty() {
+    // Only reuse operands that reference at least one column: rewriting literals
+    // or column-free constants into `Column` turns `ColumnarValue::Scalar` into
+    // `ColumnarValue::Array`, breaking scalar-argument functions such as
+    // `date_trunc`, `date_part`, and `get_field`.
+    let reusable: Vec<_> = computed
+        .iter()
+        .filter(|(e, _)| !collect_columns(e).is_empty())
+        .collect();
+    if reusable.is_empty() {
         return exprs.to_vec();
     }
     exprs
@@ -408,7 +416,9 @@ pub(in crate::execution) fn reuse_computed_window_args(
                             TreeNodeRecursion::Jump,
                         ));
                     }
-                    if let Some((_, col)) = computed.iter().find(|(e, _)| e.eq(&node)) {
+                    if let Some((_, col)) =
+                        reusable.iter().copied().find(|(e, _)| e.eq(&node))
+                    {
                         Ok(Transformed::new(
                             Arc::new(col.clone()) as Arc<dyn PhysicalExpr>,
                             true,
