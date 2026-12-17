@@ -370,6 +370,7 @@ struct Pending {
     path: Vec<PathNodeIndex>,
     preceding: Range<usize>,
     tail: Range<usize>,
+    tail_origin: usize,
     saved: Vec<PathDelta>,
     phase: Phase,
     extras: Option<PredicateExtraState>,
@@ -515,6 +516,7 @@ impl CandidateHistory {
             path: Vec::new(),
             preceding: 0..0,
             tail: 0..0,
+            tail_origin: 0,
             saved: Vec::new(),
             phase: Phase::Start,
             extras: None,
@@ -623,6 +625,7 @@ impl CandidateHistory {
                             "candidate row overflow"
                         )
                     })?;
+                check.tail_origin = after;
                 check.tail = after.max(head)
                     ..after
                         .saturating_add(lookahead.as_usize())
@@ -788,50 +791,55 @@ impl CandidateHistory {
                 {
                     Phase::Result
                 } else {
-                    let (preceding, start, following) = if !check.preceding.is_empty() {
-                        let end = check
-                            .preceding
-                            .start
-                            .saturating_add(COARSE_WORK_BATCH_SIZE)
-                            .min(check.preceding.end);
-                        let range = check.preceding.start..end;
-                        check.preceding.start = end;
-                        (range, check.path.len(), 0..0)
-                    } else if !check.path.is_empty() {
-                        let mut start =
-                            check.path.len().saturating_sub(COARSE_WORK_BATCH_SIZE);
-                        // Recreate the same update_batch boundaries on a branch switch.
-                        // A floating SUM or opaque UDAF can distinguish different
-                        // groupings of identical inputs. Four bytes per checked node
-                        // suffice for deterministic inputs; volatile inputs own deltas.
-                        if halo_free && let Some(&last_boundary) = state.boundaries.last()
-                        {
-                            for index in (start..check.path.len()).rev() {
-                                let node = check.path[index];
-                                if node > last_boundary {
-                                    break;
-                                }
-                                #[cfg(test)]
-                                {
-                                    self.boundary_searches += 1;
-                                }
-                                if state.boundaries.binary_search(&node).is_ok() {
-                                    start = index;
-                                    break;
+                    let (preceding, leading_after, start, following, trailing_before) =
+                        if !check.preceding.is_empty() {
+                            let end = check
+                                .preceding
+                                .start
+                                .saturating_add(COARSE_WORK_BATCH_SIZE)
+                                .min(check.preceding.end);
+                            let range = check.preceding.start..end;
+                            let leading_after = check.preceding.end - range.end;
+                            check.preceding.start = end;
+                            (range, leading_after, check.path.len(), 0..0, 0)
+                        } else if !check.path.is_empty() {
+                            let mut start =
+                                check.path.len().saturating_sub(COARSE_WORK_BATCH_SIZE);
+                            // Recreate the same update_batch boundaries on a branch switch.
+                            // A floating SUM or opaque UDAF can distinguish different
+                            // groupings of identical inputs. Four bytes per checked node
+                            // suffice for deterministic inputs; volatile inputs own deltas.
+                            if halo_free
+                                && let Some(&last_boundary) = state.boundaries.last()
+                            {
+                                for index in (start..check.path.len()).rev() {
+                                    let node = check.path[index];
+                                    if node > last_boundary {
+                                        break;
+                                    }
+                                    #[cfg(test)]
+                                    {
+                                        self.boundary_searches += 1;
+                                    }
+                                    if state.boundaries.binary_search(&node).is_ok() {
+                                        start = index;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        (0..0, start, 0..0)
-                    } else {
-                        let end = check
-                            .tail
-                            .start
-                            .saturating_add(COARSE_WORK_BATCH_SIZE)
-                            .min(check.tail.end);
-                        let range = check.tail.start..end;
-                        check.tail.start = end;
-                        (0..0, check.path.len(), range)
-                    };
+                            (0..0, 0, start, 0..0, 0)
+                        } else {
+                            let end = check
+                                .tail
+                                .start
+                                .saturating_add(COARSE_WORK_BATCH_SIZE)
+                                .min(check.tail.end);
+                            let range = check.tail.start..end;
+                            let trailing_before =
+                                range.start.saturating_sub(check.tail_origin);
+                            check.tail.start = end;
+                            (0..0, 0, check.path.len(), range, trailing_before)
+                        };
                     let nodes = &check.path[start..];
                     let gather = HistoryPreparation::candidate_chunk(
                         &self.program.history,
@@ -839,8 +847,10 @@ impl CandidateHistory {
                         &self.program.encoder,
                         arena,
                         preceding,
+                        leading_after,
                         nodes,
                         following,
+                        trailing_before,
                         check.node,
                         check.match_number,
                         head,

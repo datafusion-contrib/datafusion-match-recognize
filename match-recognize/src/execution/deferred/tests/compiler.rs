@@ -856,6 +856,68 @@ fn deferred_prev_match_number_and_mixed_fallible_halo_isolation() -> Result<()> 
 }
 
 #[test]
+fn deferred_halo_depth_and_compound_anchor_isolate_fallible_rows() -> Result<()> {
+    use datafusion::logical_expr::{WindowFrame, WindowFrameBound, WindowFrameUnits};
+
+    let (x, pr) = (col("x"), valid_match_row_expr());
+    let div = lit(100_i64) / x.clone();
+    let nav = |f: Arc<AggregateUDF>, val: Expr, o: u64, anchor: Option<(bool, u64)>| {
+        let is_next = f.as_ref() == mr_next_udaf().as_ref();
+        let mut args = vec![val, lit(o), lit(99_i64), pr.clone()];
+        if let Some((is_first, lo)) = anchor {
+            args.extend([lit(is_first), lit(lo)]);
+        }
+        let mut wf = WindowFunction::new(WindowFunctionDefinition::AggregateUDF(f), args);
+        if is_next {
+            wf.params.window_frame = WindowFrame::new_bounds(
+                WindowFrameUnits::Rows,
+                WindowFrameBound::CurrentRow,
+                WindowFrameBound::Following(ScalarValue::UInt64(Some(o))),
+            );
+        }
+        Expr::WindowFunction(Box::new(wf))
+    };
+    let pf = nav(mr_prev_udaf(), div.clone(), 1, Some((true, 1)));
+    let nl = nav(mr_next_udaf(), div.clone(), 1, Some((false, 1)));
+    let def = LogicalSymbolInput::deferred;
+    let syms = ["A", "B", "C", "D", "E", "F"];
+    let a = (nav(mr_prev_udaf(), x.clone(), 2, None)
+        + nav(mr_prev_udaf(), div.clone(), 1, None))
+    .eq(lit(20_i64));
+    let b = (nav(mr_next_udaf(), x.clone(), 2, None) + nav(mr_next_udaf(), div, 1, None))
+        .eq(lit(20_i64));
+    let c = (nav(mr_prev_udaf(), x.clone(), 1, None) + pf.clone()).eq(lit(25_i64));
+    let d = (nav(mr_next_udaf(), x, 1, None) + nl.clone()).eq(lit(20_i64));
+    let defs = vec![
+        def("A", a),
+        def("B", b),
+        def("C", c),
+        def("D", d),
+        def("E", pf.eq(lit(20_i64))),
+        def("F", nl.eq(lit(20_i64))),
+    ];
+    let xf = Field::new("x", DataType::Int64, false);
+    let spec = compile_deferred_symbols(xf.clone(), concat_symbols(&syms), defs)?;
+    let schema = Arc::new(Schema::new(vec![xf]));
+    let f = build_factory(&spec, &schema, &syms)?;
+    let vals: ArrayRef = Arc::new(Int64Array::from(vec![0, 5, 10, 20, 5, 0]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![vals])?;
+    let coll = BatchCollection::try_new(vec![batch], schema)?;
+    let two = |r0, r1, s1| vec![path_node(r0, 1, None, 0), path_node(r1, s1, Some(0), 1)];
+    for (nodes, want) in [
+        (vec![path_node(2, 1, None, 0)], (true, 3)),
+        (vec![path_node(3, 2, None, 0)], (true, 3)),
+        (two(1, 2, 3), (true, 3)),
+        (two(3, 4, 4), (true, 3)),
+        (two(1, 2, 5), (true, 2)),
+        (two(3, 4, 6), (true, 2)),
+    ] {
+        assert_eq!(eval_history(&f, &coll, &nodes, 1, 0, 0..6)?, want);
+    }
+    Ok(())
+}
+
+#[test]
 fn deferred_non_nullable_ree_edges_evaluate_null_and_matched_rows() -> Result<()> {
     use crate::core::classifier_bits_col_name;
     use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};

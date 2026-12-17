@@ -113,6 +113,8 @@ fn ignore_history_work(_units: usize) -> Result<()> {
 struct PathMetadataProvider<'a> {
     steps: &'a [PathStep],
     leading_halo: usize,
+    leading_after: usize,
+    trailing_before: usize,
     num_rows: usize,
     sequence_start: i64,
 }
@@ -131,7 +133,16 @@ impl PathMetadataProvider<'_> {
                 .min(self.num_rows);
             for index in start..end {
                 let value = match index.checked_sub(self.leading_halo) {
-                    None => -1,
+                    None => (self.leading_halo - index)
+                        .checked_add(self.leading_after)
+                        .and_then(|d| i64::try_from(d).ok())
+                        .and_then(i64::checked_neg)
+                        .ok_or_else(|| {
+                            DataFusionError::ResourcesExhausted(
+                                "MATCH_RECOGNIZE match-sequence leading halo offset cannot be represented as Int64"
+                                    .to_string(),
+                            )
+                        })?,
                     Some(step_index) if step_index < self.steps.len() => {
                         let offset = i64::try_from(step_index).map_err(|_| {
                             DataFusionError::ResourcesExhausted(
@@ -146,7 +157,17 @@ impl PathMetadataProvider<'_> {
                             )
                         })?
                     }
-                    Some(_) => MAX_VALID_MATCH_SEQUENCE_NUMBER + 1,
+                    Some(step_index) => (step_index - self.steps.len())
+                        .checked_add(1)
+                        .and_then(|d| d.checked_add(self.trailing_before))
+                        .and_then(|d| i64::try_from(d).ok())
+                        .and_then(|d| MAX_VALID_MATCH_SEQUENCE_NUMBER.checked_add(d))
+                        .ok_or_else(|| {
+                            DataFusionError::ResourcesExhausted(
+                                "MATCH_RECOGNIZE match-sequence trailing halo offset cannot be represented as Int64"
+                                    .to_string(),
+                            )
+                        })?,
                 };
                 values.push(value);
             }
@@ -257,6 +278,8 @@ impl MetadataEncoder {
         &self,
         steps: &[PathStep],
         leading_halo: usize,
+        leading_after: usize,
+        trailing_before: usize,
         match_number: u64,
         path_id: i64,
         num_rows: usize,
@@ -272,6 +295,8 @@ impl MetadataEncoder {
         let provider = PathMetadataProvider {
             steps,
             leading_halo,
+            leading_after,
+            trailing_before,
             num_rows,
             sequence_start,
         };
@@ -329,6 +354,8 @@ impl MetadataEncoder {
     ) -> Result<Vec<ArrayRef>> {
         self.encode_metadata_with_leading_halo(
             steps,
+            0,
+            0,
             0,
             match_number,
             path_id,
@@ -393,8 +420,8 @@ pub(super) struct HistoryPreparation {
 impl HistoryPreparation {
     /// Admit one bounded part of a proposed path in chronological order.
     /// The scanner records ancestry newest-first. Preceding and following halo
-    /// rows carry no match label, sequence number or exclusion, even when they
-    /// share a batch.
+    /// rows carry directional distance sequence sentinels and no match label or
+    /// exclusion, even when they share a batch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn candidate_chunk(
         plan: &DeferredSchemaColumnPlan,
@@ -402,8 +429,10 @@ impl HistoryPreparation {
         encoder: &MetadataEncoder,
         arena: &[PathNode],
         preceding: Range<usize>,
+        leading_after: usize,
         reversed: &[u32],
         following: Range<usize>,
+        trailing_before: usize,
         candidate: u32,
         match_number: u64,
         head: usize,
@@ -468,6 +497,8 @@ impl HistoryPreparation {
         let metadata_columns = encoder.encode_metadata_with_leading_halo(
             &steps,
             leading_halo,
+            leading_after,
+            trailing_before,
             match_number,
             i64::from(candidate) + 1,
             rows,

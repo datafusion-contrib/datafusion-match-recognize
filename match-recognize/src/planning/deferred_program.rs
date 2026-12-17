@@ -280,14 +280,51 @@ fn literal_nonnegative_u64(expr: &Expr) -> Option<u64> {
     crate::planning::bound_expr_lowering::literal_nonnegative_u64(value)
 }
 
-fn lookahead_frame(args: &[Expr], current_frame: &WindowFrame) -> WindowFrame {
-    let end_bound = match &current_frame.end_bound {
-        Following(value) if !value.is_null() => Following(value.clone()),
-        _ => Following(ScalarValue::UInt64(Some(
-            args.get(1).and_then(literal_nonnegative_u64).unwrap_or(1),
-        ))),
+fn compound_anchor(args: &[Expr]) -> Option<(bool, u64)> {
+    let [
+        _,
+        _,
+        _,
+        _,
+        Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
+        lo,
+    ] = args
+    else {
+        return None;
     };
-    WindowFrame::new_bounds(Rows, CurrentRow, end_bound)
+    literal_nonnegative_u64(lo).map(|lo| (*is_first, lo))
+}
+
+fn effective_halo_offset(raw_offset: u64, args: &[Expr], is_prev: bool) -> u64 {
+    match compound_anchor(args) {
+        Some((is_first, lo)) if is_first == is_prev => raw_offset.saturating_sub(lo),
+        _ => raw_offset,
+    }
+}
+
+fn lookahead_frame(args: &[Expr], current_frame: &WindowFrame) -> WindowFrame {
+    let raw_offset = match &current_frame.end_bound {
+        Following(value) if !value.is_null() => {
+            crate::planning::bound_expr_lowering::literal_nonnegative_u64(value)
+        }
+        _ => Some(args.get(1).and_then(literal_nonnegative_u64).unwrap_or(1)),
+    };
+    let Some(raw_offset) = raw_offset else {
+        return WindowFrame::new_bounds(
+            Rows,
+            CurrentRow,
+            current_frame.end_bound.clone(),
+        );
+    };
+    let effective = effective_halo_offset(raw_offset, args, false);
+    if effective == 0 {
+        return causal_window_frame();
+    }
+    WindowFrame::new_bounds(
+        Rows,
+        CurrentRow,
+        Following(ScalarValue::UInt64(Some(effective))),
+    )
 }
 
 fn is_next_operation(fun: &WindowFunctionDefinition) -> bool {
@@ -579,7 +616,7 @@ fn operation_lookbehind_rows(
     {
         return Ok(NavigationOffset::ZERO);
     }
-    let offset = match window.params.args.get(1) {
+    let raw_offset = match window.params.args.get(1) {
         Some(Expr::Literal(value, _)) if value.is_null() => 1,
         Some(arg) => literal_nonnegative_u64(arg).ok_or_else(|| {
             internal(
@@ -588,6 +625,7 @@ fn operation_lookbehind_rows(
         })?,
         None => 1,
     };
+    let offset = effective_halo_offset(raw_offset, &window.params.args, true);
     NavigationOffset::try_from_u64(offset).ok_or_else(|| {
         DataFusionError::Plan(format!(
             "MATCH_RECOGNIZE lookbehind offset {offset} cannot be represented on this execution platform"
@@ -610,16 +648,38 @@ fn protect_causal_operations_from_halo(
     for (operation, &(op_lookahead, op_lookbehind)) in
         operations.iter_mut().zip(operation_halos)
     {
-        let guard = match (
-            !op_lookahead.is_zero(),
-            !op_lookbehind.is_zero(),
-            !max_lookahead_rows.is_zero(),
-            !max_lookbehind_rows.is_zero(),
-        ) {
-            (false, false, true, _) | (false, false, _, true) => valid_match_row_expr(),
-            (false, true, true, _) => seq().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER)),
-            (true, false, _, true) => seq().gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER)),
-            _ => continue,
+        let (lower, upper) = match (!op_lookahead.is_zero(), !op_lookbehind.is_zero()) {
+            (false, false) => (Some(valid_match_row_expr()), None),
+            (false, true) => (
+                if max_lookbehind_rows > op_lookbehind {
+                    i64::try_from(op_lookbehind.as_usize())
+                        .ok()
+                        .and_then(i64::checked_neg)
+                        .map(|min| seq().gt_eq(lit(min)))
+                } else {
+                    None
+                },
+                (!max_lookahead_rows.is_zero())
+                    .then(|| seq().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER))),
+            ),
+            (true, false) => (
+                (!max_lookbehind_rows.is_zero())
+                    .then(|| seq().gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER))),
+                if max_lookahead_rows > op_lookahead {
+                    i64::try_from(op_lookahead.as_usize())
+                        .ok()
+                        .and_then(|d| MAX_VALID_MATCH_SEQUENCE_NUMBER.checked_add(d))
+                        .map(|max| seq().lt_eq(lit(max)))
+                } else {
+                    None
+                },
+            ),
+            (true, true) => (None, None),
+        };
+        let guard = match (lower, upper) {
+            (Some(lower), Some(upper)) => lower.and(upper),
+            (Some(bound), None) | (None, Some(bound)) => bound,
+            (None, None) => continue,
         };
         let Expr::WindowFunction(window) = &mut operation.expr else {
             return internal_err!("Deferred operation is not a normalized window");
@@ -1396,6 +1456,90 @@ mod tests {
         let pg = seq.clone().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER));
         let ng = seq.gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER));
         assert_eq!([0, 1, 2].map(mf), [pr, Some(&pg), Some(&ng)]);
+        Ok(())
+    }
+
+    #[test]
+    fn halo_depth_guards_and_compound_anchor_shrinkage() -> Result<()> {
+        let xf = Field::new("x", DataType::Int64, true);
+        let schema = DFSchema::try_from(Schema::new(vec![xf]))?;
+        let (x, pr) = (col("x"), valid_match_row_expr());
+        let seq = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
+        let nav = |f, o: u64, anchor: Option<(bool, u64)>, following: bool| {
+            let mut args = vec![x.clone(), lit(o), lit(0_i64), pr.clone()];
+            if let Some((is_first, lo)) = anchor {
+                args.extend([lit(is_first), lit(lo)]);
+            }
+            let mut wf = WindowFunction::new(AggregateUDF(f), args);
+            if following {
+                let bound = Following(ScalarValue::UInt64(Some(o)));
+                wf.params.window_frame = WindowFrame::new_bounds(Rows, CurrentRow, bound);
+            }
+            Expr::WindowFunction(Box::new(wf))
+        };
+        let compile = |pred: Expr| -> Result<DeferredProgramSpec> {
+            let pat = Pattern::Symbol(Symbol::Named("A".into()));
+            let p = LogicalMatchProgram::try_new(program_input(
+                pat,
+                vec![LogicalSymbolInput::deferred("A", pred)],
+            ))?;
+            Ok(compile_deferred_program(&p, &schema)?.expect("deferred"))
+        };
+        let filters = |spec: &DeferredProgramSpec| -> Vec<Option<Expr>> {
+            spec.operations()
+                .iter()
+                .map(|op| match op.expr() {
+                    Expr::WindowFunction(w) => w.params.filter.as_deref().cloned(),
+                    e => panic!("{e:?}"),
+                })
+                .collect()
+        };
+        let p2 = nav(mr_prev_udaf(), 2, None, false);
+        let p1 = nav(mr_prev_udaf(), 1, None, false);
+        let n2 = nav(mr_next_udaf(), 2, None, true);
+        let n1 = nav(mr_next_udaf(), 1, None, true);
+        let min_g = seq.clone().gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER));
+        let max_g = seq.clone().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER));
+        let p1_g = seq.clone().gt_eq(lit(-1_i64));
+        let n1_g = seq.lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER + 1));
+        assert_eq!(
+            filters(&compile((p2.clone() + p1.clone()).gt(lit(0_i64)))?),
+            vec![None, Some(p1_g.clone())]
+        );
+        assert_eq!(
+            filters(&compile((n2.clone() + n1.clone()).gt(lit(0_i64)))?),
+            vec![None, Some(n1_g.clone())]
+        );
+        assert_eq!(
+            filters(&compile((p2 + p1 + n2 + n1).gt(lit(0_i64)))?),
+            vec![
+                Some(max_g.clone()),
+                Some(p1_g.and(max_g)),
+                Some(min_g.clone()),
+                Some(min_g.and(n1_g)),
+            ]
+        );
+        for (f, o, anchor, following, want) in [
+            (mr_prev_udaf(), 1, Some((true, 1)), false, (0, 0)),
+            (mr_prev_udaf(), 3, Some((true, 1)), false, (0, 2)),
+            (mr_prev_udaf(), 2, Some((false, 1)), false, (0, 2)),
+            (mr_next_udaf(), 1, Some((false, 1)), true, (0, 0)),
+            (mr_next_udaf(), 3, Some((false, 1)), true, (2, 0)),
+            (mr_next_udaf(), 2, Some((true, 1)), true, (2, 0)),
+        ] {
+            let spec = compile(nav(f, o, anchor, following).gt(lit(0_i64)))?;
+            let got = (
+                spec.max_lookahead_rows().as_usize(),
+                spec.max_lookbehind_rows().as_usize(),
+            );
+            assert_eq!(got, want);
+            if want.0 == 0 && following {
+                let Expr::WindowFunction(w) = spec.operations()[0].expr() else {
+                    panic!("expected window");
+                };
+                assert_eq!(w.params.window_frame, causal_window_frame());
+            }
+        }
         Ok(())
     }
 }
