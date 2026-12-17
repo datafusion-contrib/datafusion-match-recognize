@@ -203,12 +203,24 @@ pub(crate) fn plan_match_recognize_native_one_row_node_from_source_with_capabili
 enum NativeOneRowPlanningPolicy {
     Disabled,
     Opportunistic,
+    #[cfg(feature = "substrait")]
     Required,
 }
 
 impl NativeOneRowPlanningPolicy {
     const fn allows_native(self) -> bool {
         !matches!(self, Self::Disabled)
+    }
+
+    const fn is_required(self) -> bool {
+        #[cfg(feature = "substrait")]
+        {
+            matches!(self, Self::Required)
+        }
+        #[cfg(not(feature = "substrait"))]
+        {
+            false
+        }
     }
 }
 
@@ -320,7 +332,7 @@ fn assemble_match_recognize_from_source(
         )?;
     }
     if native_summaries.is_none()
-        && matches!(native_one_row_policy, NativeOneRowPlanningPolicy::Required)
+        && native_one_row_policy.is_required()
         && let Some(summary_input_schema) = pre_define_summary_schema
     {
         // Legacy V0 Substrait OneRowNode payloads may carry non-direct measures
@@ -332,9 +344,7 @@ fn assemble_match_recognize_from_source(
             false,
         );
     }
-    if matches!(native_one_row_policy, NativeOneRowPlanningPolicy::Required)
-        && native_summaries.is_none()
-    {
+    if native_one_row_policy.is_required() && native_summaries.is_none() {
         return datafusion::common::plan_err!(
             "MATCH_RECOGNIZE semantic node requires native ONE ROW finalization, but its complete measure program is not eligible"
         );
