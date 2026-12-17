@@ -2925,3 +2925,191 @@ async fn stateful_and_offset_grouped_plans_omit_unused_order_by_columns() -> Res
     }
     Ok(())
 }
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn cte_computed_lag_absorption_and_temporal_min_max_native_summaries() -> Result<()>
+{
+    use datafusion::arrow::array::{
+        Date32Array, Decimal128Array, Int64Array, TimestampMicrosecondArray,
+    };
+    use datafusion::arrow::datatypes::{Field, Schema, TimeUnit};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion::datasource::MemTable;
+    use datafusion::execution::SessionStateBuilder;
+    use datafusion::physical_plan::aggregates::AggregateExec;
+    use datafusion::physical_plan::windows::BoundedWindowAggExec;
+    use datafusion::prelude::SessionConfig;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, false),
+        Field::new("ord", DataType::Int64, false),
+        Field::new("qty", DataType::Decimal128(15, 2), false),
+        Field::new("wide_qty", DataType::Decimal128(20, 0), false),
+        Field::new("d", DataType::Date32, true),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 1, 1, 1, 2, 2, 2])),
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 1, 2, 3])),
+            Arc::new(
+                Decimal128Array::from(vec![1000, 2000, 2100, 1200, 500, 1500, 700])
+                    .with_precision_and_scale(15, 2)?,
+            ),
+            Arc::new(
+                Decimal128Array::from(vec![10, 20, 21, 12, 5, 15, 7])
+                    .with_precision_and_scale(20, 0)?,
+            ),
+            Arc::new(Date32Array::from(vec![
+                Some(10),
+                Some(25),
+                None,
+                Some(18),
+                None,
+                None,
+                Some(5),
+            ])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![
+                    Some(100),
+                    Some(500),
+                    None,
+                    Some(250),
+                    None,
+                    None,
+                    Some(50),
+                ])
+                .with_timezone("UTC"),
+            ),
+        ],
+    )?;
+    let make_ctx = |disable_grouped: bool| -> Result<SessionContext> {
+        let mut cfg = SessionConfig::new().with_target_partitions(2);
+        let mut mr = MatchRecognizeConfig::default();
+        mr.diagnostics.disable_hash_grouped_ordering = disable_grouped;
+        cfg.options_mut().extensions.insert(mr);
+        let ctx = crate::new_match_recognize_context(
+            SessionStateBuilder::new()
+                .with_default_features()
+                .with_config(cfg),
+        )?;
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(
+                Arc::clone(&schema),
+                vec![vec![batch.clone()]],
+            )?),
+        )?;
+        Ok(ctx)
+    };
+    let ctx = make_ctx(false)?;
+    let ref_ctx = make_ctx(true)?;
+
+    // 1. CTE (`SubqueryAlias`) + `LAG(CAST(Decimal128(15, 2) AS BIGINT))` absorbs
+    // `BoundedWindowAggExec` and deduplicates the cast so raw `qty` is dropped.
+    let lag_sql = "
+        WITH steps AS (
+            SELECT k, ord, CAST(qty AS BIGINT) AS q,
+                   LAG(CAST(qty AS BIGINT)) OVER (PARTITION BY k ORDER BY ord) AS prev_q
+            FROM t
+        )
+        SELECT k, first_o, last_o FROM steps
+        MATCH_RECOGNIZE (
+            PARTITION BY k ORDER BY ord
+            MEASURES FIRST(J.ord) AS first_o, LAST(D.ord) AS last_o
+            ONE ROW PER MATCH PATTERN (J H* D)
+            DEFINE J AS q > prev_q + 5, H AS q <= prev_q + 5, D AS q < prev_q - 3
+        ) ORDER BY k, first_o";
+    let lag_plan = ctx.sql(lag_sql).await?.create_physical_plan().await?;
+    let mut has_window = false;
+    let mut has_grouped = false;
+    lag_plan.apply(|node| {
+        has_window |= node.is::<BoundedWindowAggExec>();
+        if let Some(m) = node.downcast_ref::<MatchRecognizePatternExec>() {
+            has_grouped |= m.uses_unordered_grouped_input();
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(
+        !has_window,
+        "CTE computed LAG should absorb BoundedWindowAggExec"
+    );
+    assert!(
+        has_grouped,
+        "CTE computed LAG should restore unordered HashGrouped input"
+    );
+    assert_eq!(
+        pretty_format_batches(
+            &datafusion::physical_plan::collect(lag_plan, ctx.task_ctx()).await?
+        )?
+        .to_string(),
+        pretty_format_batches(&ref_ctx.sql(lag_sql).await?.collect().await?)?.to_string()
+    );
+
+    // 2. Fallible `CAST(Decimal128(20, 0) AS BIGINT)` inside LAG must keep the window.
+    let unsafe_lag_sql = "
+        WITH steps AS (
+            SELECT k, ord, CAST(wide_qty AS BIGINT) AS q,
+                   LAG(CAST(wide_qty AS BIGINT)) OVER (PARTITION BY k ORDER BY ord) AS prev_q
+            FROM t
+        )
+        SELECT k, first_o FROM steps
+        MATCH_RECOGNIZE (
+            PARTITION BY k ORDER BY ord
+            MEASURES FIRST(J.ord) AS first_o
+            ONE ROW PER MATCH PATTERN (J)
+            DEFINE J AS q > prev_q
+        )";
+    let unsafe_plan = ctx
+        .sql(unsafe_lag_sql)
+        .await?
+        .create_physical_plan()
+        .await?;
+    let mut kept_window = false;
+    unsafe_plan.apply(|node| {
+        kept_window |= node.is::<BoundedWindowAggExec>();
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(
+        kept_window,
+        "fallible Decimal128(20, 0) cast must not be pushed below sort"
+    );
+
+    // 3. Temporal ONE ROW PER MATCH MIN/MAX (Date32 + TZ Timestamp, including
+    // register reuse and all-NULL matches) plans native_one_row without AggregateExec.
+    let temp_sql = "
+        SELECT k, min_d, max_d, max_ts FROM t
+        MATCH_RECOGNIZE (
+            PARTITION BY k ORDER BY ord
+            MEASURES MIN(A.d) AS min_d, MAX(d) AS max_d, MAX(ts) AS max_ts
+            ONE ROW PER MATCH PATTERN (A+)
+            DEFINE A AS ord >= 1 AND (MAX(d) IS NULL OR MAX(d) >= DATE '1970-01-01')
+        ) ORDER BY k";
+    let temp_plan = ctx.sql(temp_sql).await?.create_physical_plan().await?;
+    let mut has_agg = false;
+    temp_plan.apply(|node| {
+        has_agg |= node.is::<AggregateExec>();
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(
+        !has_agg,
+        "temporal MIN/MAX ONE ROW should use native_one_row"
+    );
+    assert_eq!(
+        pretty_format_batches(
+            &datafusion::physical_plan::collect(temp_plan, ctx.task_ctx()).await?
+        )?
+        .to_string(),
+        pretty_format_batches(&ref_ctx.sql(temp_sql).await?.collect().await?)?
+            .to_string()
+    );
+    Ok(())
+}

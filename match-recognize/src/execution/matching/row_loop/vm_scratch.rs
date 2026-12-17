@@ -133,12 +133,26 @@ impl BoundStateCell {
         }
         let valid = !self.has_no_nonnull_rows(registers);
         let value = match (&self.source, output_type) {
-            (BoundStateSource::Register { slot }, DataType::Int32) => {
-                WinningValue::Int32(valid.then(|| registers[slot.index()] as i32))
-            }
-            (BoundStateSource::Register { slot }, DataType::Int64) => {
-                WinningValue::Int64(valid.then(|| registers[slot.index()] as i64))
-            }
+            (
+                BoundStateSource::Register { slot },
+                DataType::Int32
+                | DataType::Date32
+                | DataType::Time32(
+                    datafusion::arrow::datatypes::TimeUnit::Second
+                    | datafusion::arrow::datatypes::TimeUnit::Millisecond,
+                ),
+            ) => WinningValue::Int32(valid.then(|| registers[slot.index()] as i32)),
+            (
+                BoundStateSource::Register { slot },
+                DataType::Int64
+                | DataType::Date64
+                | DataType::Time64(
+                    datafusion::arrow::datatypes::TimeUnit::Microsecond
+                    | datafusion::arrow::datatypes::TimeUnit::Nanosecond,
+                )
+                | DataType::Timestamp(_, _)
+                | DataType::Duration(_),
+            ) => WinningValue::Int64(valid.then(|| registers[slot.index()] as i64)),
             (BoundStateSource::Register { slot }, DataType::Float64) => {
                 WinningValue::Float64(
                     valid.then(|| f64::from_bits(registers[slot.index()])),
