@@ -777,7 +777,7 @@ fn direct_small_and_large_stacks_agree_with_instrumented_evaluation() {
                         &mut stats,
                     )
                     .unwrap();
-                let actual = predicate.evaluate_direct_row(
+                let actual = predicate.evaluate_direct_row::<false>(
                     DirectRow {
                         current: None,
                         candidate_start: None,
@@ -1600,5 +1600,216 @@ fn direct_sql_like_matches_arrow_kernels_across_ascii_utf8_escapes_and_long_patt
     );
     assert!(
         compile_direct_predicate(&coalesce_huge, &VmCompileContext::default()).is_err()
+    );
+}
+
+#[test]
+fn fused_f64_casts_and_temporal_intervals_run_on_primitive_direct_path() {
+    use super::super::vm_scratch::{bind_state_cells, source_tests::bind_navigation};
+    use crate::core::vm::{
+        AggregateLayout, AggregateValueSource, NavigationLocation, RegisterLayout,
+    };
+    use crate::execution::common::memory::new_unbounded_state_memory;
+    use crate::execution::matching::predicate_test_helper::compile;
+    use crate::execution::storage::collection::BatchCollection;
+    use datafusion::arrow::datatypes::{Field, IntervalDayTime};
+    use datafusion::logical_expr::expr::Cast;
+
+    let cast_f64 = |e: Expr| Expr::Cast(Cast::new(Box::new(e), DataType::Float64));
+
+    // 1. Decimal128 column + CandidateStart + RegisterD128 + Navigation + Decimal literal
+    //    all fuse to `primitive_direct == true` and agree with `Inputs::load` across
+    //    fast-path (|raw| <= 2^53), slow-path (|raw| > 2^53), NULL, and cross-batch
+    //    `NO_NULLS = true` current + nullable `candidate_start`.
+    let dec_ty = DataType::Decimal128(38, 2);
+    let schema = Arc::new(Schema::new(vec![Field::new("d", dec_ty.clone(), true)]));
+    let aggs = vec![
+        AggregateLayout {
+            value_source: AggregateValueSource::CandidateStart { column: "d".into() },
+            ..Default::default()
+        },
+        AggregateLayout {
+            value_source: AggregateValueSource::RegisterD128 { slot: 0 },
+            ..Default::default()
+        },
+    ];
+    let layout = RegisterLayout::builder(2, aggs).try_build().unwrap();
+    let (mut cells, _) =
+        bind_state_cells(&schema, &layout, &[dec_ty.clone(), dec_ty.clone()]).unwrap();
+    let (nav_cell, nav_layout, nav_writer) = bind_navigation(
+        dec_ty.clone(),
+        NavigationLocation::Last(0),
+        NavigationValueDomain::Decimal128,
+        Some(ScalarValue::Decimal128(Some(500), 38, 2)),
+        None,
+    )
+    .unwrap();
+    cells.push(nav_cell);
+
+    let vm_dec = VmScalarType::Decimal128 {
+        precision: 38,
+        scale: 2,
+    };
+    let dec_lit = lit(ScalarValue::Decimal128(Some(100), 38, 2)); // 1.00
+    let expr = (cast_f64(col("d")) + cast_f64(col("__mr_managed_agg_1")))
+        .gt_eq(cast_f64(col("__mr_managed_agg_2")) + cast_f64(dec_lit))
+        .and(cast_f64(col("__mr_managed_agg_0")).is_not_null());
+    let plan = compile(expr, &[vm_dec, vm_dec, vm_dec], vec![("d", vm_dec)]);
+    let pred = BoundPredicate::bind_direct_predicate(
+        &schema,
+        &cells,
+        &ResolvedRowBindings::default(),
+        &plan,
+    )
+    .unwrap();
+    assert!(pred.primitive_direct);
+    assert!(
+        pred.sources
+            .iter()
+            .any(|s| matches!(s, Source::ColumnAsF64(0)))
+    );
+    assert!(
+        pred.sources
+            .iter()
+            .filter(|s| matches!(s, Source::ManagedAsF64(..)))
+            .count()
+            == 3
+    );
+
+    let big = (1_i128 << 53) + 17;
+    let non_null_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(
+            Decimal128Array::from(vec![Some(1234), Some(-big), Some(big)])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    let nullable_batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(
+            Decimal128Array::from(vec![None, Some(250)])
+                .with_precision_and_scale(38, 2)
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    let memory = new_unbounded_state_memory();
+    let mut coll =
+        BatchCollection::try_new(vec![nullable_batch, non_null_batch], schema).unwrap();
+    assert!(
+        coll.bind_input_chunk(0, &[0], &memory, &mut |_| Ok(()))
+            .unwrap()
+    );
+    assert!(
+        coll.bind_input_chunk(1, &[0], &memory, &mut |_| Ok(()))
+            .unwrap()
+    );
+    assert!(!coll.bound_batch(0).unwrap().all_bound_non_null());
+    assert!(coll.bound_batch(1).unwrap().all_bound_non_null());
+
+    let reg_sum = big;
+    let registers = [reg_sum as u64, (reg_sum >> 64) as u64];
+    let mut nav_words = vec![0; nav_layout.frame_words()];
+    for nav_state in [0_u8, 1, 2] {
+        if nav_state == 1 {
+            nav_layout
+                .view_mut(&mut nav_words)
+                .unwrap()
+                .apply_update(nav_writer, [0, 0], true)
+                .unwrap();
+        } else if nav_state == 2 {
+            let v: i128 = 1000;
+            nav_layout
+                .view_mut(&mut nav_words)
+                .unwrap()
+                .apply_update(nav_writer, [v as u64, (v >> 64) as u64], false)
+                .unwrap();
+        }
+        let nav = nav_layout.view(&nav_words).unwrap();
+        for start_row in 0..2 {
+            for cur_row in 0..3 {
+                let row = DirectRow {
+                    current: coll.bound_row(1, cur_row),
+                    candidate_start: coll.bound_row(0, start_row),
+                    sequence: 1,
+                    match_number: 1,
+                };
+                let inputs = Inputs {
+                    row,
+                    registers: &registers,
+                    nav,
+                    candidate: None,
+                    batch: None,
+                    aggregates: &[],
+                    symbols: &[],
+                };
+                let expected = pred
+                    .evaluate(|s| inputs.load(s), &mut VmIrEvalStats::default())
+                    .unwrap()
+                    == VmTriBool::True;
+                assert_eq!(
+                    pred.evaluate_direct_row::<false>(row, &registers, nav),
+                    Some(expected),
+                    "NO_NULLS=false mismatch: nav={nav_state} start={start_row} cur={cur_row}"
+                );
+                // Current batch (1) is non-null while candidate_start batch (0) has NULL at row 0.
+                assert_eq!(
+                    pred.evaluate_direct_row::<true>(row, &registers, nav),
+                    Some(expected),
+                    "NO_NULLS=true mismatch: nav={nav_state} start={start_row} cur={cur_row}"
+                );
+            }
+        }
+    }
+
+    // 2. Date32 + Interval promotes to `primitive_direct == true` and still returns
+    //    `None` on calendar overflow so Lane replays the physical evaluator.
+    let date_schema =
+        Arc::new(Schema::new(vec![Field::new("dt", DataType::Date32, false)]));
+    let interval = lit(ScalarValue::IntervalDayTime(Some(IntervalDayTime::new(
+        14, 0,
+    ))));
+    let date_pred = bound(
+        &binary_expr(col("dt"), Operator::Plus, interval).gt(col("dt")),
+        &date_schema,
+    );
+    assert!(date_pred.primitive_direct);
+    let max_day = date32_bound(0, i64::from(i32::MAX), true) as i32;
+    let date_batch = RecordBatch::try_new(
+        Arc::clone(&date_schema),
+        vec![Arc::new(Date32Array::from(vec![19_000, max_day]))],
+    )
+    .unwrap();
+    let mut date_coll = BatchCollection::try_new(vec![date_batch], date_schema).unwrap();
+    assert!(
+        date_coll
+            .bind_input_chunk(0, &[0], &memory, &mut |_| Ok(()))
+            .unwrap()
+    );
+    let ok_row = DirectRow {
+        current: date_coll.bound_row(0, 0),
+        candidate_start: None,
+        sequence: 1,
+        match_number: 1,
+    };
+    let overflow_row = DirectRow {
+        current: date_coll.bound_row(0, 1),
+        candidate_start: None,
+        sequence: 1,
+        match_number: 1,
+    };
+    assert_eq!(
+        date_pred.evaluate_direct_row::<true>(ok_row, &[], NavigationReadView::Empty),
+        Some(true)
+    );
+    assert_eq!(
+        date_pred.evaluate_direct_row::<true>(
+            overflow_row,
+            &[],
+            NavigationReadView::Empty
+        ),
+        None
     );
 }

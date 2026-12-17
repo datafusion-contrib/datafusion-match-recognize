@@ -232,6 +232,11 @@ impl PrimitiveValue {
             };
         }
         Ok(match (self, rhs) {
+            (Self::I64(a), Self::I64(b))
+                if matches!(op, O::AddInterval | O::SubInterval) =>
+            {
+                Self::I64(eval_temporal_interval(a, b, op, ty)?)
+            }
             (Self::I64(a), Self::I64(b)) => Self::I64(match ty {
                 // Pinned DataFusion BinaryExpr defaults to `fail_on_overflow = false`
                 // and wraps integers at their declared width via Arrow `*_wrapping`
@@ -348,11 +353,9 @@ impl<'a> Value<'a> {
         }
         Ok(match (self, target) {
             (Self::Null, _) => Self::Null,
-            (Self::Decimal(v, _, s), T::Float64) => Self::F64(f64::from_bits(
-                crate::execution::storage::bound_columns::decode_decimal128_to_f64_bits(
-                    v, s,
-                ),
-            )),
+            (Self::Decimal(v, _, s), T::Float64) => {
+                Self::F64(f64::from_bits(decode_decimal128_to_f64_bits(v, s)))
+            }
             (Self::F64(v), T::Decimal128 { precision, scale }) => {
                 let raw = datafusion::arrow::compute::float_to_decimal::<
                     datafusion::arrow::datatypes::Decimal128Type,
@@ -421,15 +424,6 @@ impl<'a> Value<'a> {
                 return Err(VmError::TypeMismatch);
             };
             return eval_like(haystack, pattern, op == O::ILike).map(Self::Bool);
-        }
-        if matches!(op, O::AddInterval | O::SubInterval) {
-            if matches!(self, Self::Null) || matches!(rhs, Self::Null) {
-                return Ok(Self::Null);
-            }
-            let (Self::I64(a), Self::I64(b)) = (self, rhs) else {
-                return Err(VmError::TypeMismatch);
-            };
-            return eval_temporal_interval(a, b, op, ty).map(Self::I64);
         }
         if let (Some(a), Some(b)) = (self.as_primitive(), rhs.as_primitive()) {
             return Ok(a.binary(op, ty, b)?.into_value());
@@ -543,7 +537,7 @@ fn eval_temporal_interval(
     b: i64,
     op: VmBinaryOp,
     ty: VmScalarType,
-) -> Result<i64, VmError> {
+) -> Result<i64, PrimitiveError> {
     use datafusion::arrow::temporal_conversions::{
         MICROSECONDS_IN_DAY, MILLISECONDS_IN_DAY, SECONDS_IN_DAY,
     };
@@ -551,9 +545,9 @@ fn eval_temporal_interval(
     let res = match op {
         VmBinaryOp::AddInterval => a.checked_add(b),
         VmBinaryOp::SubInterval => a.checked_sub(b),
-        _ => return Err(VmError::TypeMismatch),
+        _ => return Err(PrimitiveError::TypeMismatch),
     }
-    .ok_or(VmError::Overflow)?;
+    .ok_or(PrimitiveError::Overflow)?;
 
     let safe_limit = match ty {
         VmScalarType::Date32 => SAFE_CALENDAR_DAYS,
@@ -583,7 +577,7 @@ fn eval_temporal_interval(
             unit: TimeUnit::Nanosecond,
             timezone_aware: false,
         } => return Ok(res),
-        _ => return Err(VmError::TypeMismatch),
+        _ => return Err(PrimitiveError::TypeMismatch),
     };
 
     if (-safe_limit..=safe_limit).contains(&a)
@@ -601,7 +595,7 @@ fn eval_temporal_interval_cold(
     res: i64,
     op: VmBinaryOp,
     ty: VmScalarType,
-) -> Result<i64, VmError> {
+) -> Result<i64, PrimitiveError> {
     use datafusion::arrow::datatypes::{Date32Type, Date64Type, IntervalDayTime};
     use datafusion::arrow::temporal_conversions::{
         MILLISECONDS_IN_DAY, timestamp_ms_to_datetime, timestamp_s_to_datetime,
@@ -618,18 +612,18 @@ fn eval_temporal_interval_cold(
             };
             (valid(a) && valid(res))
                 .then_some(res)
-                .ok_or(VmError::Overflow)
+                .ok_or(PrimitiveError::Overflow)
         }
         VmScalarType::Date64 => {
-            let days =
-                i32::try_from(b / MILLISECONDS_IN_DAY).map_err(|_| VmError::Overflow)?;
+            let days = i32::try_from(b / MILLISECONDS_IN_DAY)
+                .map_err(|_| PrimitiveError::Overflow)?;
             let iv = IntervalDayTime::new(days, 0);
             match op {
                 VmBinaryOp::AddInterval => Date64Type::add_day_time_opt(a, iv),
                 VmBinaryOp::SubInterval => Date64Type::subtract_day_time_opt(a, iv),
                 _ => None,
             }
-            .ok_or(VmError::Overflow)
+            .ok_or(PrimitiveError::Overflow)
         }
         VmScalarType::Timestamp {
             unit: TimeUnit::Second,
@@ -637,22 +631,22 @@ fn eval_temporal_interval_cold(
         } => (timestamp_s_to_datetime(a).is_some()
             && timestamp_s_to_datetime(res).is_some())
         .then_some(res)
-        .ok_or(VmError::Overflow),
+        .ok_or(PrimitiveError::Overflow),
         VmScalarType::Timestamp {
             unit: TimeUnit::Millisecond,
             timezone_aware: false,
         } => (timestamp_ms_to_datetime(a).is_some()
             && timestamp_ms_to_datetime(res).is_some())
         .then_some(res)
-        .ok_or(VmError::Overflow),
+        .ok_or(PrimitiveError::Overflow),
         VmScalarType::Timestamp {
             unit: TimeUnit::Microsecond,
             timezone_aware: false,
         } => (timestamp_us_to_datetime(a).is_some()
             && timestamp_us_to_datetime(res).is_some())
         .then_some(res)
-        .ok_or(VmError::Overflow),
-        _ => Err(VmError::TypeMismatch),
+        .ok_or(PrimitiveError::Overflow),
+        _ => Err(PrimitiveError::TypeMismatch),
     }
 }
 

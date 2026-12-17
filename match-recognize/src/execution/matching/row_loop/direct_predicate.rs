@@ -25,6 +25,7 @@ use super::vm_scratch::{
 };
 use crate::core::vm::NavigationValueDomain;
 pub(crate) use crate::execution::common::coordinates::checked_match_number;
+use crate::execution::storage::bound_columns::decode_decimal128_to_f64_bits;
 use crate::planning::predicate::{
     DirectPredicatePlan, PredicateNode, VmBinaryOp, VmScalarType, VmSourceRef, VmTriBool,
     VmUnaryOp,

@@ -37,12 +37,17 @@ fn decode_decimal128_to_f64_bits_slow(raw: i128, scale: i8) -> u64 {
         .to_bits()
 }
 
+const POW10_F64: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
 #[inline]
 pub(crate) fn decode_decimal128_to_f64_bits(raw: i128, scale: i8) -> u64 {
-    // Both `raw as f64` (|raw| <= 2^53) and `10^scale` (0 <= scale <= 22)
+    // Both `raw as i64 as f64` (|raw| <= 2^53) and `10^scale` (0 <= scale <= 22)
     // are exact in IEEE 754 f64, so a single division rounds once.
     if raw.unsigned_abs() <= (1_u128 << 53) && (0..=22).contains(&scale) {
-        ((raw as f64) / 10_f64.powi(i32::from(scale))).to_bits()
+        (((raw as i64) as f64) / POW10_F64[scale as usize]).to_bits()
     } else {
         decode_decimal128_to_f64_bits_slow(raw, scale)
     }
