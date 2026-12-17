@@ -328,8 +328,7 @@ fn gather_views_compact_bucketed<T: ByteViewType>(
                 ))
             })?;
         } else if cur_buf.capacity() - cur_buf.len() < len_usize {
-            let need = len_usize - (cur_buf.capacity() - cur_buf.len());
-            cur_buf.try_reserve_exact(need).map_err(|error| {
+            cur_buf.try_reserve_exact(len_usize).map_err(|error| {
                 DataFusionError::ResourcesExhausted(format!(
                     "byte-view gather could not reserve {len_usize} bytes: {error}"
                 ))
