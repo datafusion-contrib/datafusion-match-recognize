@@ -199,11 +199,92 @@ pub(crate) async fn sort_keyed<K: Copy + Ord, T: Copy + Ord>(
     Ok(SortOutcome::Sorted)
 }
 
+/// Fixed-width unsigned big-endian sortable key supporting in-place MSD radix sort.
+pub(crate) trait RadixKey: Copy + Ord {
+    fn zero() -> Self;
+    fn diff_or(self, base: Self, acc: Self) -> Self;
+    fn highest_bit(self) -> Option<usize>;
+    /// Extract the 8-bit window `[shift .. shift + 8)` (LSB = bit 0).
+    fn bits8(self, shift: usize) -> usize;
+}
+
+impl RadixKey for u64 {
+    #[inline(always)]
+    fn zero() -> Self {
+        0
+    }
+
+    #[inline(always)]
+    fn diff_or(self, base: Self, acc: Self) -> Self {
+        acc | (self ^ base)
+    }
+
+    #[inline(always)]
+    fn highest_bit(self) -> Option<usize> {
+        (self != 0).then(|| 63 - self.leading_zeros() as usize)
+    }
+
+    #[inline(always)]
+    fn bits8(self, shift: usize) -> usize {
+        ((self >> shift) & 0xFF) as usize
+    }
+}
+
+impl<const W: usize> RadixKey for [u64; W] {
+    #[inline(always)]
+    fn zero() -> Self {
+        [0; W]
+    }
+
+    #[inline(always)]
+    fn diff_or(self, base: Self, acc: Self) -> Self {
+        std::array::from_fn(|i| acc[i] | (self[i] ^ base[i]))
+    }
+
+    #[inline(always)]
+    fn highest_bit(self) -> Option<usize> {
+        // `[u64; W]` stores most-significant word first (`self[0]` is MSW).
+        for (i, &w) in self.iter().enumerate() {
+            if w != 0 {
+                return Some((W - 1 - i) * 64 + (63 - w.leading_zeros() as usize));
+            }
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn bits8(self, shift: usize) -> usize {
+        let word_from_lsb = shift >> 6;
+        let bit_in_word = shift & 63;
+        let w = W - 1 - word_from_lsb;
+        let lo = self[w] >> bit_in_word;
+        let combined = if bit_in_word > 56 && w > 0 {
+            lo | (self[w - 1] << (64 - bit_in_word))
+        } else {
+            lo
+        };
+        (combined & 0xFF) as usize
+    }
+}
+
+const RADIX_BUCKETS: usize = 256;
+/// Bucket size at or below which in-place MSD switches to L1-hot `sort_unstable`.
+const MSD_LEAF_ROWS: usize = 1024;
+
+struct ScanResult {
+    ordered: bool,
+    top_bit: Option<usize>,
+    counts: Option<[usize; RADIX_BUCKETS]>,
+}
+
 /// Cooperatively sort a large slice of already-keyed `(K, T)` entries in place.
 ///
-/// Sorts `quantum`-sized runs in place (zero allocation when already ordered or
-/// fitting in a single run), and merges multiple runs with a pool-accounted copy.
-pub(crate) async fn sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
+/// Uses an in-place top-8-bit MSD (American Flag) radix partition with a
+/// sample-predicted single-pass ordered/histogram scan and L1-hot `sort_unstable`
+/// leaves, requiring zero scratch copy for normal key distributions. Only
+/// degenerate `> quantum` buckets with all-identical keys fall back to
+/// pool-accounted bounded run merge.
+pub(crate) async fn sort_prekeyed<K: RadixKey, T: Copy + Ord>(
     entries: &mut [(K, T)],
     budget: CooperativeBudget,
     clock: &mut Instant,
@@ -213,6 +294,217 @@ pub(crate) async fn sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
         return Ok(SortOutcome::SkippedAlreadyOrdered);
     }
     let quantum = budget.rows_per_quantum.max(1);
+    if entries.len() <= quantum {
+        if entries.windows(2).all(|w| w[0] <= w[1]) {
+            return Ok(SortOutcome::SkippedAlreadyOrdered);
+        }
+        entries.sort_unstable();
+        return Ok(SortOutcome::Sorted);
+    }
+
+    let root = scan_ordered_and_counts(entries, quantum, budget, clock).await;
+    if root.ordered {
+        return Ok(SortOutcome::SkippedAlreadyOrdered);
+    }
+
+    let leaf = MSD_LEAF_ROWS.min(quantum);
+    // `(lo, hi, pre_scan)` where `None` computes `scan_ordered_and_counts`
+    // lazily on pop so each sub-bucket stays L2-hot into permutation.
+    let mut stack: Vec<(usize, usize, Option<ScanResult>)> =
+        vec![(0, entries.len(), Some(root))];
+    let mut work = 0usize;
+
+    while let Some((lo, hi, pre_scan)) = stack.pop() {
+        let len = hi - lo;
+        if len <= leaf {
+            entries[lo..hi].sort_unstable();
+            work += len;
+            if work >= quantum {
+                maybe_yield(budget, clock).await;
+                work = 0;
+            }
+            continue;
+        }
+        let scan = match pre_scan {
+            Some(scan) => scan,
+            None => {
+                let scan =
+                    scan_ordered_and_counts(&entries[lo..hi], quantum, budget, clock)
+                        .await;
+                if scan.ordered {
+                    work = 0;
+                    continue;
+                }
+                scan
+            }
+        };
+        let Some(tb) = scan.top_bit else {
+            // All keys in `entries[lo..hi]` are identical; sort ties cooperatively.
+            if len <= quantum {
+                entries[lo..hi].sort_unstable();
+                maybe_yield(budget, clock).await;
+            } else {
+                merge_sort_prekeyed(&mut entries[lo..hi], budget, clock, memory).await?;
+            }
+            work = 0;
+            continue;
+        };
+
+        let shift = tb.saturating_sub(7);
+        let counts = match scan.counts {
+            Some(c) => c,
+            None => count_buckets(&entries[lo..hi], shift, quantum, budget, clock).await,
+        };
+        let mut starts = [0usize; RADIX_BUCKETS];
+        let mut ends = [0usize; RADIX_BUCKETS];
+        let mut sum = 0usize;
+        for b in 0..RADIX_BUCKETS {
+            starts[b] = sum;
+            sum += counts[b];
+            ends[b] = sum;
+        }
+        let mut cursors = starts;
+        let slice = &mut entries[lo..hi];
+        work = 0;
+        for b in 0..RADIX_BUCKETS {
+            while cursors[b] < ends[b] {
+                let idx = cursors[b];
+                let mut item = slice[idx];
+                let mut target = item.0.bits8(shift);
+                if target == b {
+                    cursors[b] = idx + 1;
+                    work += 1;
+                    if work >= quantum {
+                        maybe_yield(budget, clock).await;
+                        work = 0;
+                    }
+                    continue;
+                }
+                loop {
+                    let dst = cursors[target];
+                    cursors[target] = dst + 1;
+                    std::mem::swap(&mut item, &mut slice[dst]);
+                    work += 1;
+                    target = item.0.bits8(shift);
+                    if target == b {
+                        slice[idx] = item;
+                        cursors[b] = idx + 1;
+                        work += 1;
+                        break;
+                    }
+                    if work >= quantum {
+                        maybe_yield(budget, clock).await;
+                        work = 0;
+                    }
+                }
+                if work >= quantum {
+                    maybe_yield(budget, clock).await;
+                    work = 0;
+                }
+            }
+        }
+
+        for b in (0..RADIX_BUCKETS).rev() {
+            if counts[b] > 1 {
+                stack.push((lo + starts[b], lo + ends[b], None));
+            }
+        }
+    }
+    Ok(SortOutcome::Sorted)
+}
+
+async fn count_buckets<K: RadixKey, T: Copy>(
+    entries: &[(K, T)],
+    shift: usize,
+    quantum: usize,
+    budget: CooperativeBudget,
+    clock: &mut Instant,
+) -> [usize; RADIX_BUCKETS] {
+    let mut counts = [0usize; RADIX_BUCKETS];
+    for chunk in entries.chunks(quantum) {
+        for &(key, _) in chunk {
+            counts[key.bits8(shift)] += 1;
+        }
+        maybe_yield(budget, clock).await;
+    }
+    counts
+}
+
+/// Scan `entries` once to detect already-ordered input, find the highest
+/// differing key bit, and speculatively accumulate 256-way bucket counts from a
+/// 64-row sample's top bit (exact whenever the sample captures the highest bit).
+async fn scan_ordered_and_counts<K: RadixKey, T: Copy + Ord>(
+    entries: &[(K, T)],
+    quantum: usize,
+    budget: CooperativeBudget,
+    clock: &mut Instant,
+) -> ScanResult {
+    let first_key = entries[0].0;
+    let mut sample_diff = K::zero();
+    let last = entries.len() - 1;
+    for s in 1..=63usize {
+        let idx = (last * s) / 63;
+        sample_diff = entries[idx].0.diff_or(first_key, sample_diff);
+    }
+
+    let mut diff = K::zero();
+    let mut ordered = true;
+    let mut prev = entries[0];
+    if let Some(sample_tb) = sample_diff.highest_bit() {
+        let pred_shift = sample_tb.saturating_sub(7);
+        let mut counts = [0usize; RADIX_BUCKETS];
+        for chunk in entries.chunks(quantum) {
+            if ordered {
+                for &item in chunk {
+                    diff = item.0.diff_or(first_key, diff);
+                    ordered &= prev <= item;
+                    prev = item;
+                    counts[item.0.bits8(pred_shift)] += 1;
+                }
+            } else {
+                for &(key, _) in chunk {
+                    diff = key.diff_or(first_key, diff);
+                    counts[key.bits8(pred_shift)] += 1;
+                }
+            }
+            maybe_yield(budget, clock).await;
+        }
+        let top_bit = diff.highest_bit();
+        ScanResult {
+            ordered,
+            top_bit,
+            counts: (top_bit == Some(sample_tb)).then_some(counts),
+        }
+    } else {
+        for chunk in entries.chunks(quantum) {
+            if ordered {
+                for &item in chunk {
+                    diff = item.0.diff_or(first_key, diff);
+                    ordered &= prev <= item;
+                    prev = item;
+                }
+            } else {
+                for &(key, _) in chunk {
+                    diff = key.diff_or(first_key, diff);
+                }
+            }
+            maybe_yield(budget, clock).await;
+        }
+        ScanResult {
+            ordered,
+            top_bit: diff.highest_bit(),
+            counts: None,
+        }
+    }
+}
+
+async fn merge_sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
+    entries: &mut [(K, T)],
+    budget: CooperativeBudget,
+    clock: &mut Instant,
+    memory: &MemoryReservation,
+) -> Result<()> {
+    let quantum = budget.rows_per_quantum.max(1);
     let count = entries.len().div_ceil(quantum);
     let mut ordered = true;
     let mut prev_last = None;
@@ -220,13 +512,9 @@ pub(crate) async fn sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
         sort_run(chunk, &mut ordered, &mut prev_last);
         maybe_yield(budget, clock).await;
     }
-    if ordered {
-        return Ok(SortOutcome::SkippedAlreadyOrdered);
+    if ordered || count <= 1 {
+        return Ok(());
     }
-    if count <= 1 {
-        return Ok(SortOutcome::Sorted);
-    }
-
     let mut scratch = ScratchReservation::new(memory);
     let copy_bytes = entries
         .len()
@@ -254,7 +542,7 @@ pub(crate) async fn sort_prekeyed<K: Copy + Ord, T: Copy + Ord>(
         clock,
     )
     .await;
-    Ok(SortOutcome::Sorted)
+    Ok(())
 }
 
 pub(crate) fn gather(rows: &[RowRef], order: &[Vec<ArrayRef>]) -> Result<SortColumns> {
@@ -351,14 +639,12 @@ mod tests {
                     }
                 }
             };
-            if deny {
+            if deny && !matches!(kind, SortKind::Prekeyed) {
                 assert!(matches!(
                     result,
                     Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
                 ));
-                if !matches!(kind, SortKind::Prekeyed) {
-                    assert_eq!(pending, 0);
-                }
+                assert_eq!(pending, 0);
             } else {
                 assert_eq!(result?, SortOutcome::Sorted);
                 if matches!(kind, SortKind::Prekeyed) {
@@ -523,5 +809,93 @@ mod tests {
     #[tokio::test]
     async fn bounded_sort_keyed_equal_keys_break_ties_by_row_ref() -> Result<()> {
         check_equal_key_ties(true).await
+    }
+
+    #[tokio::test]
+    async fn prekeyed_msd_radix_covers_multi_level_wide_and_equal_key_ties() -> Result<()>
+    {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let owner = MemoryConsumer::new("radix prekeyed").register(&pool);
+        let mut clock = Instant::now();
+
+        // Low-cardinality keys with multiple levels and duplicate keys.
+        let mut odd: Vec<(u64, u32)> =
+            (0..120u32).map(|i| (((i * 37) % 19) as u64, i)).collect();
+        let mut expected_odd = odd.clone();
+        expected_odd.sort();
+        assert_eq!(
+            sort_prekeyed(&mut odd, YIELD_BUDGET, &mut clock, &owner).await?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(odd, expected_odd);
+
+        // Multi-word `[u64; 2]` crossing the 64-bit word boundary (`shift` in 57..63).
+        let mut wide: Vec<([u64; 2], u32)> = (0..120u32)
+            .map(|i| {
+                let hi = u64::from(i % 5);
+                let lo = (u64::from((i * 29) % 64) << 58) | u64::from(i % 7);
+                ([hi, lo], i)
+            })
+            .collect();
+        let mut expected_wide = wide.clone();
+        expected_wide.sort();
+        assert_eq!(
+            sort_prekeyed(&mut wide, YIELD_BUDGET, &mut clock, &owner).await?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(wide, expected_wide);
+
+        // Reversed tie payloads across buckets break ties by payload.
+        let mut rev_ties: Vec<(u64, u32)> =
+            (0..64u32).rev().map(|i| ((i % 7) as u64, i)).collect();
+        let mut expected_rev = rev_ties.clone();
+        expected_rev.sort();
+        assert_eq!(
+            sort_prekeyed(&mut rev_ties, YIELD_BUDGET, &mut clock, &owner).await?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(rev_ties, expected_rev);
+
+        // Outlier bit missed by the 64-row sample exercises the recount path,
+        // and singleton buckets at level 1 verify write-back from `buf`.
+        let mut outlier: Vec<(u64, u32)> = (0..200u32)
+            .rev()
+            .map(|i| {
+                (
+                    if i == 1 {
+                        1u64 << 40
+                    } else {
+                        u64::from(i % 13)
+                    },
+                    i,
+                )
+            })
+            .collect();
+        let mut expected_outlier = outlier.clone();
+        expected_outlier.sort();
+        assert_eq!(
+            sort_prekeyed(&mut outlier, YIELD_BUDGET, &mut clock, &owner).await?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(outlier, expected_outlier);
+
+        // Equal-key large slice exercises the bounded merge fallback and respects pool denial.
+        let mut eq_rev: Vec<(u64, u32)> = (0..64u32).rev().map(|i| (42u64, i)).collect();
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+        let tiny_owner = MemoryConsumer::new("eq deny").register(&tiny_pool);
+        assert!(matches!(
+            sort_prekeyed(&mut eq_rev, YIELD_BUDGET, &mut clock, &tiny_owner).await,
+            Err(datafusion::common::DataFusionError::ResourcesExhausted(_))
+        ));
+        assert_eq!(tiny_pool.reserved(), 0);
+        let mut expected_eq = eq_rev.clone();
+        expected_eq.sort();
+        assert_eq!(
+            sort_prekeyed(&mut eq_rev, YIELD_BUDGET, &mut clock, &owner).await?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(eq_rev, expected_eq);
+        assert_eq!(pool.reserved(), 0);
+        Ok(())
     }
 }
