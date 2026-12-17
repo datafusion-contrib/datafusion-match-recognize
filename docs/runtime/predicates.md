@@ -179,7 +179,7 @@ including supported `FILTER` `CASE` inputs) admits nested `+`, `-`, `*`, `/`, an
 divisor) with lossless coercion of both safe operands to the same integer type,
 and `Decimal128` operations/casts whose declared types prove every intermediate
 and final result fits within precision 38 with nonnegative scale (accommodating scale alignment, carry digits, and full
-multiplication products without losing scale). Integer negation after a lossless
+multiplication products without losing scale), as well as `Decimal128` casts to signed integers when `scale >= 0` and `10^(precision - scale)` fits the target range. Integer negation after a lossless
 cast to a wider signed type is safe when the input cannot equal the target
 type's minimum. `SUM`/`AVG` widening resolves
 before preparation without changing scalar widths, and backend admission stays

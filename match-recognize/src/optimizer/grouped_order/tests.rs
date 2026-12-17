@@ -500,11 +500,13 @@ async fn upstream_window_feeding_matcher_rewrites_sort_while_downstream_does_not
     let ctx = context()?;
     let cfg = ConfigOptions::default();
 
-    // Upstream CTE window feeding MATCH_RECOGNIZE on the same partition/order:
-    // its SortExec becomes HashGroupedOrderExec(emit=PartitionKeyOrder).
+    // Upstream CTE window feeding MATCH_RECOGNIZE on the same partition/order
+    // (using ROW_NUMBER(), which stays an upstream window rather than lowering
+    // into matcher-owned physical offsets): its SortExec becomes
+    // HashGroupedOrderExec(emit=PartitionKeyOrder).
     let upstream_sql = "WITH stepped AS (
             SELECT p, seq, v,
-                   LAG(v) OVER (PARTITION BY p ORDER BY seq) AS prev_v
+                   ROW_NUMBER() OVER (PARTITION BY p ORDER BY seq) AS rn
             FROM ticks
         )
         SELECT p, seq, v FROM stepped MATCH_RECOGNIZE (
@@ -512,7 +514,7 @@ async fn upstream_window_feeding_matcher_rewrites_sort_while_downstream_does_not
             ALL ROWS PER MATCH
             AFTER MATCH SKIP PAST LAST ROW
             PATTERN (UP+)
-            DEFINE UP AS prev_v IS NOT NULL AND v > prev_v
+            DEFINE UP AS rn > 1 AND v > 0
         )
         ORDER BY p, seq";
     let original = ctx.sql(upstream_sql).await?.create_physical_plan().await?;
