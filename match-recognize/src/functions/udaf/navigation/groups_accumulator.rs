@@ -778,7 +778,6 @@ mod tests {
                 Arc::new(Int64Array::from(vec![1; 2])),
                 Arc::new(Int32Array::from(vec![7; 2])),
                 Arc::new(BooleanArray::from(vec![true; 2])),
-                Arc::new(BooleanArray::from(vec![true; 2])),
             ];
             let default = ScalarValue::Int32(Some(7));
             let mut grouped = NavigationGroupsAccumulator::try_new(

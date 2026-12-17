@@ -192,7 +192,6 @@ fn logical_program_validation_keeps_matcher_owned_navigation_inputs() -> Result<
                 col("value"),
                 lit(datafusion::common::ScalarValue::UInt64(Some(1))),
                 lit(datafusion::common::ScalarValue::Null),
-                classifier.clone().is_not_null(),
                 classifier.is_not_null(),
             ],
             distinct: false,

@@ -658,7 +658,7 @@ impl AggregateProgram {
                 .any(|column| column.name() == classifier_col)
         };
         let reads_classifier = match accumulator_input_mode {
-            // PREV carries internal classifier-validity masks in args[3..5];
+            // PREV carries its internal classifier-validity mask in args[3];
             // only value (arg 0) and default (arg 2) are semantic inputs.
             AccumulatorInputMode::PreviousValue => {
                 input_expressions.first().is_some_and(expr_reads_classifier)

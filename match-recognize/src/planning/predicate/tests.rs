@@ -134,7 +134,6 @@ fn direct_prev(column_name: &str, classifier_name: &str) -> Expr {
         col(column_name),
         lit(ScalarValue::UInt64(Some(1))),
         lit(ScalarValue::Null),
-        crate::planning::logical::is_matched_expr(),
         col(classifier_name),
     ];
     Expr::WindowFunction(Box::new(WindowFunction {

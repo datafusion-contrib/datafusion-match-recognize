@@ -312,8 +312,8 @@ pub(crate) struct NavigationArgs {
 }
 
 pub(crate) const EDGE_OFFSET_UDAF_ARG_COUNT: usize = 2;
-pub(crate) const NAVIGATION_UDAF_ARG_COUNT: usize = 5;
-pub(crate) const COMPOUND_NAVIGATION_UDAF_ARG_COUNT: usize = 7;
+pub(crate) const NAVIGATION_UDAF_ARG_COUNT: usize = 4;
+pub(crate) const COMPOUND_NAVIGATION_UDAF_ARG_COUNT: usize = 6;
 
 pub(crate) const fn base_state_fields(kind: NavigationKind) -> usize {
     if kind.is_shift() { 2 } else { 1 }
@@ -501,8 +501,8 @@ pub(crate) fn parse_navigation_args(
         }),
         NavigationKind::Prev | NavigationKind::Next => {
             let anchor = if exprs.len() == COMPOUND_NAVIGATION_UDAF_ARG_COUNT {
-                let is_first = extract_bool_from_exprs(exprs, 5)?;
-                let logical_offset = extract_logical_offset_from_exprs(exprs, 6)?;
+                let is_first = extract_bool_from_exprs(exprs, 4)?;
+                let logical_offset = extract_logical_offset_from_exprs(exprs, 5)?;
                 if is_first {
                     LogicalAnchor::First(logical_offset)
                 } else {
@@ -525,9 +525,9 @@ pub(crate) fn parse_navigation_args(
 ///
 /// For `FIRST`/`LAST` offset aggregates, planning supplies two fixed arguments
 /// (`expr`, `logical_offset`) and uses SQL `FILTER` for row selection.
-/// For `PREV`/`NEXT`, planning supplies five fixed arguments (`expr`, `offset`,
-/// `default`, `is_matched`, `classifier_mask`) or seven fixed arguments for
-/// compound `PREV`/`NEXT(FIRST/LAST(...))` (`..., logical_is_first, logical_offset`).
+/// For `PREV`/`NEXT`, planning supplies four fixed arguments (`expr`, `offset`,
+/// `default`, `classifier_mask`) or six fixed arguments for compound
+/// `PREV`/`NEXT(FIRST/LAST(...))` (`..., logical_is_first, logical_offset`).
 /// Any `ORDER BY` expressions follow the fixed arguments.
 ///
 /// When `values[0]` arrives as an uncoerced `NullArray` (`DataType::Null`) while
@@ -546,12 +546,12 @@ pub(crate) fn decode_navigation_batch_args<'a>(
     let batch_len = raw_value_array.len();
 
     let symbol_mask = if kind.is_shift() {
-        let classifier = require_navigation_value(values, 4, context)?;
+        let classifier = require_navigation_value(values, 3, context)?;
         let expand = classifier.len() == 1 && batch_len != 1;
         if !expand {
-            require_same_len(classifier, 4, batch_len, context)?;
+            require_same_len(classifier, 3, batch_len, context)?;
         }
-        let mask = require_boolean_mask(classifier, 4, context)?;
+        let mask = require_boolean_mask(classifier, 3, context)?;
         let symbol_mask = if expand {
             let scalar = mask.is_valid(0).then(|| mask.value(0));
             ScalarValue::Boolean(scalar).to_array_of_size(batch_len)?
@@ -785,7 +785,6 @@ mod tests {
             Arc::new(Int32Array::from(vec![1, 2])),
             Arc::new(Int64Array::from(vec![1, 1])),
             Arc::new(Int32Array::from(vec![None, None])),
-            Arc::new(BooleanArray::from(vec![true, true])),
             symbol,
         ]
     }
@@ -796,7 +795,6 @@ mod tests {
             ScalarValue::Int32(Some(1)),
             ScalarValue::UInt64(Some(2)),
             ScalarValue::Int32(Some(9)),
-            ScalarValue::Boolean(Some(true)),
         ]
         .into_iter()
         .map(|value| Arc::new(Literal::new(value)) as Arc<dyn PhysicalExpr>)
@@ -805,20 +803,20 @@ mod tests {
             parse_navigation_args(NavigationKind::Prev, &exprs)
                 .unwrap_err()
                 .to_string()
-                .contains("expects 5 or 7 internal arguments")
+                .contains("expects 4 or 6 internal arguments")
         );
         exprs.push(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
         let args = parse_navigation_args(NavigationKind::Prev, &exprs).unwrap();
         assert_eq!(args.offset, 2);
         assert_eq!(args.default_value, ScalarValue::Int32(Some(9)));
         assert_eq!(args.anchor, LogicalAnchor::Last(0));
-        assert_eq!(args.fixed_arg_count, 5);
+        assert_eq!(args.fixed_arg_count, 4);
 
         exprs.push(Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))));
         exprs.push(Arc::new(Literal::new(ScalarValue::UInt64(Some(3)))));
         let compound = parse_navigation_args(NavigationKind::Prev, &exprs).unwrap();
         assert_eq!(compound.anchor, LogicalAnchor::First(3));
-        assert_eq!(compound.fixed_arg_count, 7);
+        assert_eq!(compound.fixed_arg_count, 6);
 
         let edge_exprs: Vec<Arc<dyn PhysicalExpr>> = vec![
             Arc::new(Literal::new(ScalarValue::Int32(Some(1)))),
@@ -843,7 +841,7 @@ mod tests {
         .unwrap();
         assert_eq!(args.batch_len, 2);
         assert!(Arc::ptr_eq(&args.value_array, &values[0]));
-        assert!(Arc::ptr_eq(args.symbol_mask.as_ref().unwrap(), &values[4]));
+        assert!(Arc::ptr_eq(args.symbol_mask.as_ref().unwrap(), &values[3]));
         assert!(args.ordering_arrays.is_empty());
 
         for scalar in [Some(true), Some(false), None] {
@@ -874,7 +872,6 @@ mod tests {
             Arc::new(NullArray::new(3)),
             Arc::new(Int64Array::from(vec![1, 1, 1])),
             Arc::new(Int64Array::from(vec![42, 42, 42])),
-            Arc::new(BooleanArray::from(vec![true, true, true])),
             Arc::new(BooleanArray::from(vec![false, true, true])),
         ];
 
@@ -913,20 +910,20 @@ mod tests {
     fn navigation_decoder_reports_argument_shape_type_and_length() {
         let ordinary = qualified_values(Arc::new(BooleanArray::from(vec![true, false])));
         let mut wrong_symbol_type = ordinary.clone();
-        wrong_symbol_type[4] = ordinary[0].clone();
+        wrong_symbol_type[3] = ordinary[0].clone();
         let mut unexpected_extra = ordinary.clone();
         unexpected_extra.push(Arc::new(Int64Array::from(vec![1, 2])));
         for (values, diagnostic) in [
-            (ordinary[..1].to_vec(), "expects argument 4"),
-            (ordinary[..4].to_vec(), "expects argument 4"),
-            (wrong_symbol_type, "argument 4 must be a BooleanArray"),
+            (ordinary[..1].to_vec(), "expects argument 3"),
+            (ordinary[..3].to_vec(), "expects argument 3"),
+            (wrong_symbol_type, "argument 3 must be a BooleanArray"),
             (
                 qualified_values(Arc::new(BooleanArray::from(vec![true, false, true]))),
-                "argument 4 has length 3, expected 2",
+                "argument 3 has length 3, expected 2",
             ),
             (
                 unexpected_extra,
-                "expects 5 arguments without ORDER BY, got 6",
+                "expects 4 arguments without ORDER BY, got 5",
             ),
         ] {
             let error = decode_navigation_batch_args(
@@ -967,7 +964,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded.ordering_arrays.len(), 1);
-        assert!(Arc::ptr_eq(&decoded.ordering_arrays[0], &valid[5]));
+        assert!(Arc::ptr_eq(&decoded.ordering_arrays[0], &valid[4]));
 
         let mut wrong_len = base.clone();
         wrong_len.push(Arc::new(Int64Array::from(vec![10])));
@@ -975,7 +972,7 @@ mod tests {
         wrong_type.push(Arc::new(Int32Array::from(vec![10, 20])));
         for (values, diagnostic) in [
             (base, "expects 1 ordering argument(s), got 0"),
-            (wrong_len, "argument 5 has length 1, expected 2"),
+            (wrong_len, "argument 4 has length 1, expected 2"),
             (
                 wrong_type,
                 "ordering argument 0 has type Int32, expected Int64",
@@ -1207,11 +1204,10 @@ mod tests {
             1,
             ScalarValue::Null,
         );
-        let batch: [ArrayRef; 5] = [
+        let batch: [ArrayRef; 4] = [
             Arc::clone(&non_null_dict),
             Arc::new(UInt64Array::from(vec![1_u64; 3])),
             new_null_array(&DataType::Null, 3),
-            Arc::new(BooleanArray::from(vec![true; 3])),
             Arc::new(BooleanArray::from(vec![true; 3])),
         ];
         grouped.update_batch(&batch, &[0, 0, 1], None, 2).unwrap();

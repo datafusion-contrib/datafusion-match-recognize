@@ -1254,13 +1254,7 @@ mod tests {
 
         let next = WindowFunction::new(
             AggregateUDF(mr_next_udaf()),
-            vec![
-                col("x"),
-                lit(1_u64),
-                lit(0_i64),
-                col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
-                path_row.clone(),
-            ],
+            vec![col("x"), lit(1_u64), lit(0_i64), path_row.clone()],
         );
 
         let predicate = Expr::WindowFunction(Box::new(filtered_agg))
@@ -1277,6 +1271,11 @@ mod tests {
             .expect("deferred symbol must compile");
         assert_eq!(spec.max_lookahead_rows(), NavigationOffset::ONE);
         assert_eq!(spec.operations().len(), 4);
+        assert!(
+            !spec
+                .history_owners()
+                .contains(&HistoryOwner::Metadata(MatchMetadataColumn::Classifier))
+        );
 
         let filters: Vec<Option<&Expr>> = spec
             .operations()
@@ -1323,7 +1322,7 @@ mod tests {
         let agg = |f, args| WindowFunction::new(AggregateUDF(f), args);
         let win = |f, args| Expr::WindowFunction(Box::new(agg(f, args)));
         let prev = |v, o: u64, d| {
-            let args = vec![v, lit(o), d, cls.clone().is_not_null(), path_row.clone()];
+            let args = vec![v, lit(o), d, path_row.clone()];
             win(mr_prev_udaf(), args)
         };
         let mut filt = agg(array_agg_udaf(), vec![x.clone()]);
@@ -1364,13 +1363,7 @@ mod tests {
         let seq = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
         let next = win(
             mr_next_udaf(),
-            vec![
-                x.clone(),
-                lit(1_u64),
-                lit(0_i64),
-                cls.clone().is_not_null(),
-                path_row.clone(),
-            ],
+            vec![x.clone(), lit(1_u64), lit(0_i64), path_row.clone()],
         );
         let mixed = LogicalMatchProgram::try_new(program_input(
             Pattern::Concat(vec![sym("A"), sym("B")]),

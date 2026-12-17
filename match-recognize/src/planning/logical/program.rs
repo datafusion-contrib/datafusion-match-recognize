@@ -1049,7 +1049,6 @@ pub(crate) fn managed_aggregate_is_infallible(
             value,
             Expr::Literal(ScalarValue::UInt64(Some(0)), _),
             Expr::Literal(default, _),
-            matched,
             classifier,
         ] = func.params.args.as_slice()
         else {
@@ -1057,12 +1056,9 @@ pub(crate) fn managed_aggregate_is_infallible(
         };
         return value.get_type(input_schema).is_ok_and(|ty| {
             scalar_ordering_type_is_safe(&ty) && default.data_type() == ty
-        }) && matched
+        }) && classifier
             .get_type(input_schema)
-            .is_ok_and(|ty| ty == DataType::Boolean)
-            && classifier
-                .get_type(input_schema)
-                .is_ok_and(|ty| ty == DataType::Boolean);
+            .is_ok_and(|ty| ty == DataType::Boolean);
     }
     let [arg] = func.params.args.as_slice() else {
         return false;

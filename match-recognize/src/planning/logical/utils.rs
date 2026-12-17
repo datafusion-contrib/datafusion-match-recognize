@@ -891,24 +891,31 @@ pub(crate) fn guard_navigation_value(
         Some(Expr::Literal(scalar, _)) => scalar_to_usize(scalar).ok(),
         _ => None,
     };
-    let compound_anchor = match args {
-        [
-            _,
-            _,
-            _,
-            Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
-            Expr::Literal(lo, _),
-            _,
-        ]
-        | [
-            _,
-            _,
-            _,
-            _,
-            _,
-            Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
-            Expr::Literal(lo, _),
-        ] => scalar_to_usize(lo).ok().map(|lo| (*is_first, lo)),
+    // Distinguish 6-arg compound UDWF `[..., is_first, lo, mask]` (`Some(5)`)
+    // from 6-arg compound UDAF `[..., mask, is_first, lo]` (`Some(3)`).
+    let compound_anchor = match (&*args, mask_index) {
+        (
+            [
+                _,
+                _,
+                _,
+                Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
+                Expr::Literal(lo, _),
+                _,
+            ],
+            Some(5),
+        )
+        | (
+            [
+                _,
+                _,
+                _,
+                _,
+                Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
+                Expr::Literal(lo, _),
+            ],
+            Some(3),
+        ) => scalar_to_usize(lo).ok().map(|lo| (*is_first, lo)),
         _ => None,
     };
     let effective_halo = match (literal_offset, compound_anchor) {
@@ -1694,17 +1701,18 @@ mod expr_rebasing_tests {
             ];
             guard_navigation_value(&mut udwf, Some(5), previous, &schema)?;
             assert_eq!(udwf[0], expected_case);
-            let mut udaf = vec![
-                val.clone(),
-                offset,
-                lit(ScalarValue::Null),
-                col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
-                col("mask"),
-                lit(is_first),
-                lit(lo),
-            ];
-            guard_navigation_value(&mut udaf, Some(4), previous, &schema)?;
-            assert_eq!(udaf[0], expected_case);
+            for mask in [col("mask"), lit(true)] {
+                let mut udaf = vec![
+                    val.clone(),
+                    offset.clone(),
+                    lit(ScalarValue::Null),
+                    mask,
+                    lit(is_first),
+                    lit(lo),
+                ];
+                guard_navigation_value(&mut udaf, Some(3), previous, &schema)?;
+                assert_eq!(udaf[0], expected_case);
+            }
         }
         Ok(())
     }

@@ -121,7 +121,6 @@ fn shift_fields(val: Field, def: DataType, compound: bool) -> Vec<FieldRef> {
         Arc::new(val),
         Arc::new(Field::new("offset", DataType::UInt64, false)),
         Arc::new(Field::new("default", def, true)),
-        Arc::new(Field::new("is_matched", DataType::Boolean, false)),
         Arc::new(Field::new("symbol_mask", DataType::Boolean, false)),
     ];
     if compound {
@@ -145,8 +144,7 @@ fn null_shift_args(
         Arc::new(Column::new("val", 0)),
         Arc::new(Literal::new(ScalarValue::UInt64(Some(1)))),
         Arc::new(Literal::new(default)),
-        Arc::new(Column::new("is_matched", 3)),
-        Arc::new(Column::new("symbol_mask", 4)),
+        Arc::new(Column::new("symbol_mask", 3)),
         Arc::new(Literal::new(ScalarValue::Boolean(Some(is_first)))),
         Arc::new(Literal::new(ScalarValue::UInt64(Some(0)))),
     ];
@@ -164,7 +162,6 @@ fn null_shift_batch(
         new_null_array(value_type, len),
         Arc::new(UInt64Array::from(vec![1; len])),
         default.to_array_of_size(len).unwrap(),
-        bool_values(vec![true; len]),
         bool_values(mask),
         bool_values(vec![is_first; len]),
         Arc::new(UInt64Array::from(vec![0; len])),
@@ -276,14 +273,14 @@ fn grouped_prefix_state_uses_only_referenced_batches() -> datafusion::common::Re
         .build()?,
     );
     let mut group0 = dictionary_history_batch(first_values);
-    group0[4] = bool_values(vec![true, false]);
+    group0[3] = bool_values(vec![true, false]);
     let mut group1 = dictionary_history_batch(second_values);
-    group1[4] = bool_values(vec![false, true]);
+    group1[3] = bool_values(vec![false, true]);
     let assert_state = |state: &[ArrayRef],
                         expected_input: &[ArrayRef]|
      -> datafusion::common::Result<()> {
         assert_eq!(state.len(), 2);
-        for (column, index) in state.iter().zip([0, 4]) {
+        for (column, index) in state.iter().zip([0, 3]) {
             let list = column.as_list::<i32>();
             assert_eq!(list.len(), 1);
             let dt = state_history_data_type(expected_input[index].data_type());
@@ -685,28 +682,20 @@ fn batch(
     default: i32,
 ) -> Vec<ArrayRef> {
     let len = values.len();
-    let matched = bool_values(matched);
     vec![
         int_values(values),
         offset_values(len, offset),
         int_values(vec![default; len]),
-        Arc::clone(&matched),
-        matched,
+        bool_values(matched),
     ]
 }
 
-fn qualified_batch(
-    values: Vec<i32>,
-    matched: Vec<bool>,
-    symbol: Vec<bool>,
-    offset: i64,
-) -> Vec<ArrayRef> {
+fn qualified_batch(values: Vec<i32>, symbol: Vec<bool>, offset: i64) -> Vec<ArrayRef> {
     let len = values.len();
     vec![
         int_values(values),
         offset_values(len, offset),
         nullable_int_values(vec![None; len]),
-        bool_values(matched),
         bool_values(symbol),
     ]
 }
@@ -737,10 +726,10 @@ fn assert_grouped_result(result: ArrayRef, expected: &[i32]) {
 
 fn grouped_input_weak_refs(values: &[ArrayRef]) -> Vec<Weak<dyn Array>> {
     // The value and classifier mask (plus any ordering columns) are retained;
-    // offset, default, and legacy is_matched arrays are not stored.
+    // offset and default arrays are not stored.
     values[..1]
         .iter()
-        .chain(&values[4..])
+        .chain(&values[3..])
         .map(Arc::downgrade)
         .collect()
 }
@@ -764,19 +753,14 @@ fn assert_grouped_prefix_result(
 
 #[test]
 fn single_state_preserves_symbol_mask_for_grouped_merge() {
-    let input = qualified_batch(
-        vec![10, 20, 30],
-        vec![false, true, true],
-        vec![false, true, false],
-        1,
-    );
+    let input = qualified_batch(vec![10, 20, 30], vec![false, true, false], 1);
     let mut single = new_single(NavigationKind::Next, 1, ScalarValue::Null);
     single.update_batch(&input).unwrap();
     let state = single_state_arrays(&mut single);
     assert_eq!(state.len(), 2);
     assert_eq!(
         state[1].as_list::<i32>().value(0).as_boolean(),
-        input[4].as_boolean()
+        input[3].as_boolean()
     );
     let mut grouped = new_grouped(NavigationKind::Next, 1, ScalarValue::Null);
     grouped.merge_batch(&state, &[0], 1).unwrap();
@@ -788,12 +772,7 @@ fn single_merges_multiple_state_rows_after_update() {
     let mut grouped = new_grouped(NavigationKind::Prev, 1, ScalarValue::Null);
     grouped
         .update_batch(
-            &qualified_batch(
-                vec![20, 30, 40],
-                vec![true; 3],
-                vec![false, true, false],
-                1,
-            ),
+            &qualified_batch(vec![20, 30, 40], vec![false, true, false], 1),
             &[0, 1, 2],
             None,
             3,
@@ -882,12 +861,7 @@ fn symbol_masks_choose_the_anchor_before_physical_navigation() {
     for (kind, symbol_mask) in cases {
         let mut accumulator = new_single(kind, 1, ScalarValue::Int32(None));
         accumulator
-            .update_batch(&qualified_batch(
-                vec![10, 20, 30, 40, 50],
-                vec![true; 5],
-                symbol_mask,
-                1,
-            ))
+            .update_batch(&qualified_batch(vec![10, 20, 30, 40, 50], symbol_mask, 1))
             .unwrap();
         assert_eq!(
             accumulator.evaluate().unwrap(),
@@ -985,7 +959,7 @@ fn accumulator_factories_validate_and_cast_defaults() {
 #[test]
 fn both_accumulators_forward_classifier_mask_errors() {
     let values = batch(vec![10, 20], vec![true, true], 1, 0);
-    let missing_classifier = &values[..4];
+    let missing_classifier = &values[..3];
     let mut single = new_single(NavigationKind::Prev, 1, ScalarValue::Int32(None));
     let mut grouped = new_grouped(NavigationKind::Prev, 1, ScalarValue::Int32(None));
     let empty = batch(vec![], vec![], 1, 0);
@@ -998,7 +972,7 @@ fn both_accumulators_forward_classifier_mask_errors() {
             .unwrap_err(),
     ];
     for error in errors {
-        assert!(error.to_string().contains("expects argument 4"));
+        assert!(error.to_string().contains("expects argument 3"));
     }
 }
 
@@ -1205,7 +1179,7 @@ fn grouped_merge_after_prefix_preserves_rebased_groups_and_releases_state() {
             let symbols = (0..rows)
                 .map(|row| kind == NavigationKind::Prev || row % 2 == 0)
                 .collect();
-            let values = qualified_batch(values, vec![true; rows], symbols, 1);
+            let values = qualified_batch(values, symbols, 1);
             let mut partial = make_accumulator();
             partial
                 .update_batch(&values, &groups, None, rows / 2)
@@ -1250,17 +1224,16 @@ fn grouped_prefix_emission_keeps_shared_batches_until_the_last_live_group() {
             } else {
                 vec![true, false, true, false, true]
             };
-            let mut values = batch(vec![10, 20, 100, 200, 999], masks.clone(), 1, -1);
-            values[4] = bool_values(masks);
+            let values = batch(vec![10, 20, 100, 200, 999], masks, 1, -1);
             let shared = grouped_input_weak_refs(&values);
-            let ignored_matched = Arc::downgrade(&values[3]);
+            let ignored_offset = Arc::downgrade(&values[1]);
             let mut accumulator = new_grouped(kind, 1, ScalarValue::Int32(Some(-1)));
             let filter = BooleanArray::from(vec![true, true, true, true, false]);
             accumulator
                 .update_batch(&values, &[0, 0, 1, 1, 1], Some(&filter), 2)
                 .unwrap();
             drop(values);
-            assert!(ignored_matched.upgrade().is_none());
+            assert!(ignored_offset.upgrade().is_none());
             let shared_size = accumulator.size();
 
             let filtered = batch(vec![777, 888], vec![true; 2], 1, -1);
@@ -1409,8 +1382,7 @@ fn single_shift_size_counts_shared_slice_buffers_once() {
                     source[0].slice(row, 1),
                     Arc::clone(&offset),
                     Arc::clone(&default),
-                    Arc::clone(&mask),
-                    Arc::clone(&mask),
+                    mask,
                 ];
                 accumulator.update_batch(&values).unwrap();
             }
@@ -1561,12 +1533,11 @@ fn seq_ordering() -> NavigationOrdering {
 
 fn ordered_qualified_batch(
     values: Vec<i32>,
-    matched: Vec<bool>,
     symbol: Vec<bool>,
     offset: i64,
     seq: Vec<i64>,
 ) -> Vec<ArrayRef> {
-    let mut arrays = qualified_batch(values, matched, symbol, offset);
+    let mut arrays = qualified_batch(values, symbol, offset);
     arrays.push(Arc::new(Int64Array::from(seq)));
     arrays
 }
@@ -1689,7 +1660,6 @@ fn udf_accumulator_and_groups_accumulator_respect_order_bys() {
         Field::new("val", DataType::Int32, true),
         Field::new("offset", DataType::Int64, false),
         Field::new("default", DataType::Int32, true),
-        Field::new("is_matched", DataType::Boolean, false),
         Field::new("symbol_mask", DataType::Boolean, false),
         Field::new("seq", DataType::Int64, false),
     ]);
@@ -1697,11 +1667,10 @@ fn udf_accumulator_and_groups_accumulator_respect_order_bys() {
         Arc::new(Column::new("val", 0)),
         Arc::new(Literal::new(ScalarValue::Int64(Some(1)))),
         Arc::new(Literal::new(ScalarValue::Int32(Some(-1)))),
-        Arc::new(Column::new("is_matched", 3)),
-        Arc::new(Column::new("symbol_mask", 4)),
+        Arc::new(Column::new("symbol_mask", 3)),
     ];
     let order_bys = [PhysicalSortExpr::new(
-        Arc::new(Column::new("seq", 5)),
+        Arc::new(Column::new("seq", 4)),
         SortOptions::new(false, false),
     )];
 
@@ -1715,20 +1684,10 @@ fn udf_accumulator_and_groups_accumulator_respect_order_bys() {
             &order_bys,
         );
 
-        let late_batch = ordered_qualified_batch(
-            vec![30, 40],
-            vec![true, false],
-            vec![true, false],
-            1,
-            vec![3, 4],
-        );
-        let early_batch = ordered_qualified_batch(
-            vec![10, 20],
-            vec![true, true],
-            vec![true, false],
-            1,
-            vec![1, 2],
-        );
+        let late_batch =
+            ordered_qualified_batch(vec![30, 40], vec![true, false], 1, vec![3, 4]);
+        let early_batch =
+            ordered_qualified_batch(vec![10, 20], vec![true, false], 1, vec![1, 2]);
 
         assert_ordered_merge(&udf, args, [&late_batch, &early_batch], Some(expected));
     }
@@ -1737,33 +1696,17 @@ fn udf_accumulator_and_groups_accumulator_respect_order_bys() {
 #[test]
 fn ordered_single_and_grouped_merge_in_order_by_order_not_arrival_order() {
     // Logical sequence ordered by seq ASC:
-    //   pos 0: seq=-1,  val=100, matched=false, symbol=false (leading halo)
-    //   pos 1: seq=1,   val=10,  matched=true,  symbol=true
-    //   pos 2: seq=2,   val=20,  matched=true,  symbol=false
-    //   pos 3: seq=3,   val=30,  matched=true,  symbol=true  (last symbol anchor)
-    //   pos 4: seq=4,   val=40,  matched=true,  symbol=false
-    //   pos 5: seq=100, val=900, matched=false, symbol=false (trailing halo)
-    let slice_a = ordered_qualified_batch(
-        vec![100, 30],
-        vec![false, true],
-        vec![false, true],
-        1,
-        vec![-1, 3],
-    );
-    let slice_b = ordered_qualified_batch(
-        vec![10, 40],
-        vec![true, true],
-        vec![true, false],
-        1,
-        vec![1, 4],
-    );
-    let slice_c = ordered_qualified_batch(
-        vec![20, 900],
-        vec![true, false],
-        vec![false, false],
-        1,
-        vec![2, 100],
-    );
+    //   pos 0: seq=-1,  val=100, symbol=false (leading halo)
+    //   pos 1: seq=1,   val=10,  symbol=true
+    //   pos 2: seq=2,   val=20,  symbol=false
+    //   pos 3: seq=3,   val=30,  symbol=true  (last symbol anchor)
+    //   pos 4: seq=4,   val=40,  symbol=false
+    //   pos 5: seq=100, val=900, symbol=false (trailing halo)
+    let slice_a =
+        ordered_qualified_batch(vec![100, 30], vec![false, true], 1, vec![-1, 3]);
+    let slice_b = ordered_qualified_batch(vec![10, 40], vec![true, false], 1, vec![1, 4]);
+    let slice_c =
+        ordered_qualified_batch(vec![20, 900], vec![false, false], 1, vec![2, 100]);
 
     let cases = [
         (NavigationKind::Prev, 1, 20),
@@ -1862,17 +1805,11 @@ fn ordered_accumulators_support_desc_nulls_first_and_multi_key_order_by() {
     //   2: (10,   "b") -> val=300 (symbol=false)
     //   3: (10,   "b") -> val=301 (symbol=true, tie preserves arrival order: 300 before 301)
     //   4: (5,    NULL)-> val=400 (symbol=false)
-    let mut part1 =
-        qualified_batch(vec![400, 300], vec![true, true], vec![false, false], 1);
+    let mut part1 = qualified_batch(vec![400, 300], vec![false, false], 1);
     part1.push(Arc::new(Int64Array::from(vec![Some(5), Some(10)])));
     part1.push(Arc::new(StringArray::from(vec![None, Some("b")])));
 
-    let mut part2 = qualified_batch(
-        vec![301, 100, 200],
-        vec![true, false, true],
-        vec![true, false, true],
-        1,
-    );
+    let mut part2 = qualified_batch(vec![301, 100, 200], vec![true, false, true], 1);
     part2.push(Arc::new(Int64Array::from(vec![Some(10), None, Some(10)])));
     part2.push(Arc::new(StringArray::from(vec![
         Some("b"),
@@ -1930,7 +1867,6 @@ fn ordered_grouped_convert_to_state_prefix_release_and_validation() {
             &ordered_qualified_batch(
                 vec![30, 20, 10],
                 vec![true, true, true],
-                vec![true, true, true],
                 1,
                 vec![300, 200, 100],
             ),
@@ -1953,25 +1889,15 @@ fn ordered_grouped_convert_to_state_prefix_release_and_validation() {
     // 2. Prefix EmitTo::First releases retired ordering arrays and Rows memory.
     let mut acc =
         new_ordered_grouped(NavigationKind::Prev, 1, ScalarValue::Int32(Some(-1)));
-    let first_input = ordered_qualified_batch(
-        vec![20, 10],
-        vec![true, true],
-        vec![true, true],
-        1,
-        vec![2, 1],
-    );
-    let first_ord_weak = Arc::downgrade(&first_input[5]);
+    let first_input =
+        ordered_qualified_batch(vec![20, 10], vec![true, true], 1, vec![2, 1]);
+    let first_ord_weak = Arc::downgrade(&first_input[4]);
     acc.update_batch(&first_input, &[0, 0], None, 1).unwrap();
     drop(first_input);
 
-    let second_input = ordered_qualified_batch(
-        vec![200, 100],
-        vec![true, true],
-        vec![true, true],
-        1,
-        vec![20, 10],
-    );
-    let second_ord_weak = Arc::downgrade(&second_input[5]);
+    let second_input =
+        ordered_qualified_batch(vec![200, 100], vec![true, true], 1, vec![20, 10]);
+    let second_ord_weak = Arc::downgrade(&second_input[4]);
     acc.update_batch(&second_input, &[1, 1], None, 2).unwrap();
     drop(second_input);
     let two_group_size = acc.size();
@@ -1989,7 +1915,6 @@ fn ordered_grouped_convert_to_state_prefix_release_and_validation() {
     producer
         .update_batch(&ordered_qualified_batch(
             vec![20, 10],
-            vec![true, true],
             vec![true, true],
             1,
             vec![2, 1],
@@ -2323,19 +2248,17 @@ fn compound_shift_accumulators_prev_and_next_over_first_and_last() {
         Field::new("val", DataType::Int32, true),
         Field::new("po", DataType::UInt64, false),
         Field::new("def", DataType::Int32, true),
-        Field::new("is_matched", DataType::Boolean, false),
         Field::new("mask", DataType::Boolean, false),
         Field::new("is_first", DataType::Boolean, false),
         Field::new("lo", DataType::UInt64, false),
         Field::new("seq", DataType::Int64, false),
     ]);
     let order_bys = [PhysicalSortExpr::new(
-        Arc::new(Column::new("seq", 7)),
+        Arc::new(Column::new("seq", 6)),
         SortOptions::new(false, false),
     )];
 
     let make_batch = |vals: Vec<Option<i32>>,
-                      matched: Vec<bool>,
                       mask: Vec<bool>,
                       seqs: Vec<i64>,
                       po: u64,
@@ -2347,7 +2270,6 @@ fn compound_shift_accumulators_prev_and_next_over_first_and_last() {
             nullable_int_values(vals),
             Arc::new(UInt64Array::from(vec![po; n])),
             int_values(vec![-1; n]),
-            bool_values(matched),
             bool_values(mask),
             bool_values(vec![is_first; n]),
             Arc::new(UInt64Array::from(vec![lo; n])),
@@ -2375,8 +2297,7 @@ fn compound_shift_accumulators_prev_and_next_over_first_and_last() {
             Arc::new(Column::new("val", 0)),
             Arc::new(Literal::new(ScalarValue::UInt64(Some(po)))),
             Arc::new(Literal::new(ScalarValue::Int32(Some(-1)))),
-            Arc::new(Column::new("is_matched", 3)),
-            Arc::new(Column::new("mask", 4)),
+            Arc::new(Column::new("mask", 3)),
             Arc::new(Literal::new(ScalarValue::Boolean(Some(is_first)))),
             Arc::new(Literal::new(ScalarValue::UInt64(Some(lo)))),
         ];
@@ -2392,7 +2313,6 @@ fn compound_shift_accumulators_prev_and_next_over_first_and_last() {
         let part_late = make_batch(
             vec![Some(900), None, Some(50)],
             vec![false, true, true],
-            vec![false, true, true],
             vec![100, 3, 5],
             po,
             is_first,
@@ -2400,7 +2320,6 @@ fn compound_shift_accumulators_prev_and_next_over_first_and_last() {
         );
         let part_early = make_batch(
             vec![Some(40), Some(100), Some(20), Some(10)],
-            vec![true, false, true, true],
             vec![false, false, false, true],
             vec![4, -1, 2, 1],
             po,
@@ -2573,7 +2492,7 @@ fn shift_udaf_coerces_null_value_to_default_type_and_preserves_non_null_types() 
             DataType::Int64,
             false,
         );
-        let bad_types: Vec<DataType> = bad_fields[..4]
+        let bad_types: Vec<DataType> = bad_fields[..3]
             .iter()
             .map(|field| field.data_type().clone())
             .collect();
@@ -2581,8 +2500,8 @@ fn shift_udaf_coerces_null_value_to_default_type_and_preserves_non_null_types() 
             udf.coerce_types(&bad_types),
             Err(DataFusionError::Plan(_))
         ));
-        assert!(fields_with_udf(&bad_fields[..4], udf.as_ref()).is_err());
-        assert!(udf.return_field(&bad_fields[..4]).is_err());
+        assert!(fields_with_udf(&bad_fields[..3], udf.as_ref()).is_err());
+        assert!(udf.return_field(&bad_fields[..3]).is_err());
     }
 
     // Edge-offset UDAFs (FIRST/LAST) have no default and leave Null values unchanged.
@@ -2611,7 +2530,7 @@ fn shift_udaf_evaluates_coerced_null_with_default_and_all_null() {
     let all_batch = null_shift_batch(&DataType::Int64, default, true, vec![true, false]);
 
     let udf = NavigationAgg::new(NavigationKind::Prev);
-    for arg_count in [5usize, 7] {
+    for arg_count in [4usize, 6] {
         let args = accumulator_args(
             "nav",
             &schema,
@@ -2647,17 +2566,17 @@ fn shift_udaf_evaluates_coerced_null_with_default_and_all_null() {
     let null_args = accumulator_args(
         "nav",
         &null_schema,
-        &null_exprs[..5],
+        &null_exprs[..4],
         Arc::new(Field::new("nav", DataType::Null, true)),
         &[],
     );
     let mut single_null = udf.accumulator(null_args.clone()).unwrap();
-    single_null.update_batch(&null_batch[..5]).unwrap();
+    single_null.update_batch(&null_batch[..4]).unwrap();
     assert_eq!(single_null.evaluate().unwrap(), ScalarValue::Null);
 
     let mut grouped_null = udf.create_groups_accumulator(null_args.clone()).unwrap();
     grouped_null
-        .update_batch(&null_batch[..5], &[0, 0], None, 1)
+        .update_batch(&null_batch[..4], &[0, 0], None, 1)
         .unwrap();
     let null_result = grouped_null.evaluate(EmitTo::All).unwrap();
     assert_eq!(null_result.data_type(), &DataType::Null);
@@ -2691,7 +2610,7 @@ fn shift_udaf_normalizes_uncoerced_null_array_to_concrete_return_type() {
         combined_mask.extend(out_of_bounds_mask);
         let grouped_batch = make_uncoerced_batch(combined_mask);
 
-        for arg_count in [5usize, 7] {
+        for arg_count in [4usize, 6] {
             let return_field = udf.return_field(&schema.fields()[..arg_count]).unwrap();
             assert_eq!(return_field.data_type(), &DataType::Int64);
 

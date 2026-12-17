@@ -45,7 +45,6 @@ struct CrossSymbolNavigationRewrite {
     value: NavigationValue,
     value_type: DataType,
     default: ScalarValue,
-    is_matched: Expr,
     classifier_mask: Expr,
     compound_anchor: Option<(Expr, Expr)>,
 }
@@ -93,9 +92,9 @@ fn eligible_cross_symbol_navigation(
     let prev = function.as_ref() == crate::functions::udaf::mr_prev_udaf().as_ref();
     let next = rewrite_next
         && function.as_ref() == crate::functions::udaf::mr_next_udaf().as_ref();
-    let is_compound = window.params.args.len() == 7;
+    let is_compound = window.params.args.len() == 6;
     if (!prev && !next)
-        || (!is_compound && window.params.args.len() != 5)
+        || (!is_compound && window.params.args.len() != 4)
         || window.params.filter.is_some()
         || window.params.distinct
         || window.params.null_treatment.is_some()
@@ -107,7 +106,7 @@ fn eligible_cross_symbol_navigation(
         let (
             Expr::Literal(ScalarValue::Boolean(Some(_)), _),
             Expr::Literal(logical_offset, _),
-        ) = (&window.params.args[5], &window.params.args[6])
+        ) = (&window.params.args[4], &window.params.args[5])
         else {
             return None;
         };
@@ -151,14 +150,14 @@ fn eligible_cross_symbol_navigation(
     if offset == 0 {
         return None;
     }
-    let mask_valid = match &window.params.args[4] {
+    let mask_valid = match &window.params.args[3] {
         // At this phase, generated match columns are exactly the known symbol
         // classifiers.
         Expr::Column(mask) => {
             mask.relation.is_none()
                 && mask.name.starts_with("__mr_classifier_")
                 && !crate::planning::define::is_static(
-                    &window.params.args[4],
+                    &window.params.args[3],
                     static_analysis,
                 )
         }
@@ -269,10 +268,9 @@ fn eligible_cross_symbol_navigation(
         value,
         value_type,
         default: window_default,
-        is_matched: window.params.args[3].clone(),
-        classifier_mask: window.params.args[4].clone(),
+        classifier_mask: window.params.args[3].clone(),
         compound_anchor: is_compound
-            .then(|| (window.params.args[5].clone(), window.params.args[6].clone())),
+            .then(|| (window.params.args[4].clone(), window.params.args[5].clone())),
     })
 }
 
@@ -347,7 +345,6 @@ pub(super) fn materialize_cross_symbol_navigation(
                 Expr::Column(bindings.column(window)?),
                 lit(0_u64),
                 default,
-                rewrite.is_matched.clone(),
                 rewrite.classifier_mask.clone(),
             ];
             if let Some((is_first, lo)) = &rewrite.compound_anchor {
@@ -575,7 +572,7 @@ mod tests {
         mask: Expr,
         anchor: Option<(Expr, Expr)>,
     ) -> WindowFunction {
-        let mut args = vec![value, lit(offset), default, valid_match_row_expr(), mask];
+        let mut args = vec![value, lit(offset), default, mask];
         if let Some((is_first, logical_offset)) = anchor {
             args.extend([is_first, logical_offset]);
         }
@@ -697,7 +694,7 @@ mod tests {
         ));
         let typed_null = ScalarValue::try_from(&data_type)?;
         for is_next in [false, true] {
-            // Five arguments represent qualified PREV/NEXT. Seven retain
+            // Four arguments represent qualified PREV/NEXT. Six retain
             // the FIRST/LAST anchor and its logical offset.
             for anchor in [None, Some(true), Some(false)] {
                 for (value, default, eligible) in [
@@ -1175,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn compound_seven_arg_navigation_rewrites_qualified_and_unqualified_and_declines_zero_offset()
+    fn compound_six_arg_navigation_rewrites_qualified_and_unqualified_and_declines_zero_offset()
     -> Result<()> {
         let fixture = NavFixture::new(vec![Field::new("v", DataType::Int64, true)])?;
         for (label, is_next, mask, is_first, lo) in [
@@ -1215,7 +1212,7 @@ mod tests {
             assert_eq!(rewrite.classifier_mask, mask, "{label}");
         }
 
-        // Physical offset 0 on both plain 5-arg and compound 7-arg navigation
+        // Physical offset 0 on both plain 4-arg and compound 6-arg navigation
         // is declined so causal/Deferred execution reads the anchor directly
         // without materializing a zero-offset LAG/LEAD window.
         for is_next in [false, true] {

@@ -321,7 +321,7 @@ fn deferred_window(next_offset: Option<i64>) -> Expr {
     let window = if let Some(offset) = next_offset {
         WindowFunction::new(
             WindowFunctionDefinition::AggregateUDF(crate::functions::udaf::mr_next_udaf()),
-            vec![col("a"), lit(offset), lit(0_i64), lit(true), lit(true)],
+            vec![col("a"), lit(offset), lit(0_i64), lit(true)],
         )
     } else {
         let mut window = WindowFunction::new(

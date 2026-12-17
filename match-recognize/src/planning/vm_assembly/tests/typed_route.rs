@@ -1410,7 +1410,7 @@ fn navigation_recipes_require_canonical_offsets_and_shapes() {
         ),
     ] {
         let mut aggregate = aggregate.clone();
-        aggregate.func.params.args = vec![col("value"), depth, default, mask, lit(true)];
+        aggregate.func.params.args = vec![col("value"), depth, default, mask];
         aggregate.func.params.args.extend(tail);
         assert_eq!(value_domain_routes(&[aggregate], &schema), [expected]);
     }

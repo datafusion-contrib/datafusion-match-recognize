@@ -777,7 +777,6 @@ mod input_tests {
                 col("__mr_expr_0"),
                 lit(0_u64),
                 lit(ScalarValue::Null),
-                crate::planning::logical::valid_match_row_expr(),
                 col(classifier_bits_col_name("A")),
             ]),
         ] {
@@ -830,7 +829,6 @@ mod input_tests {
     {
         use crate::functions::udaf::mr_prev_udaf;
         use crate::planning::logical::utils::build_match_aware_schema;
-        use crate::planning::logical::valid_match_row_expr;
         use datafusion::arrow::datatypes::{TimeUnit, UnionFields, UnionMode};
         use datafusion::functions_aggregate::{
             average::avg_udaf, count::count_udaf, first_last::first_value,
@@ -901,7 +899,6 @@ mod input_tests {
                 col("a"),
                 lit(0_u64),
                 default,
-                valid_match_row_expr(),
                 col(classifier_bits_col_name("B")),
             ])
         };

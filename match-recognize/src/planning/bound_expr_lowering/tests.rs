@@ -1253,7 +1253,7 @@ fn define_prev_next_separates_input_and_match_dependent_navigation() -> Result<(
         );
         assert_eq!(window.fun.name(), expected_function);
         if metadata && qualifier != Some("B") {
-            assert_eq!(window.params.args[4], valid_match_row_expr());
+            assert_eq!(window.params.args[3], valid_match_row_expr());
         }
         assert_eq!(
             matches!(&window.fun, WindowFunctionDefinition::WindowUDF(_)),
@@ -2075,7 +2075,7 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
     };
     assert_eq!(agg.func.as_ref(), mr_first_offset_udaf().as_ref());
 
-    // 3) NEXT(FIRST(A.price, 1), 0, -1) in DEFINE lowers to causal 7-arg __mr_prev_agg.
+    // 3) NEXT(FIRST(A.price, 1), 0, -1) in DEFINE lowers to causal 6-arg __mr_prev_agg.
     let next_first = lower_test_expr(
         SourceClause::Define { symbol: "B" },
         false,
@@ -2093,10 +2093,10 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
         win.fun,
         WindowFunctionDefinition::AggregateUDF(mr_prev_udaf())
     );
-    assert_eq!(win.params.args.len(), 7);
+    assert_eq!(win.params.args.len(), 6);
     assert_eq!(win.params.args[1], lit(0_u64));
-    assert_eq!(win.params.args[5], lit(true));
-    assert_eq!(win.params.args[6], lit(1_u64));
+    assert_eq!(win.params.args[4], lit(true));
+    assert_eq!(win.params.args[5], lit(1_u64));
 
     // 4) ALL ROWS compound PREV(FIRST(A.price, 1), 2, -1) emits 6-arg mr_prev_udwf (mask last).
     let all_rows = lower_test_expr(
@@ -2498,7 +2498,7 @@ fn define_prev_next_dictionary_and_ree_fall_back_to_deferred() -> Result<()> {
                 let w = lower_nav(&mut norm, ("A", p, 1), e.clone(), d.clone())?;
                 assert_eq!(&w.fun, if *deferred { &def } else { &nat }, "{dt}");
                 if *deferred {
-                    assert_eq!(w.params.args[4], valid_match_row_expr());
+                    assert_eq!(w.params.args[3], valid_match_row_expr());
                 }
             }
         }
@@ -2527,8 +2527,8 @@ fn define_next_zero_offset_folds_to_causal_prev_without_compound_anchor() -> Res
         let w = lower_nav(&mut norm, (sym, false, 0), expr, def)?;
         let a = &w.params.args;
         assert_eq!(
-            (&w.fun, a.len(), &a[1], &a[4]),
-            (&mr_prev, 5, &lit(0_u64), &mask)
+            (&w.fun, a.len(), &a[1], &a[3]),
+            (&mr_prev, 4, &lit(0_u64), &mask)
         );
         assert_eq!(w.params.window_frame, causal_window_frame());
     }

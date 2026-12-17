@@ -1036,7 +1036,7 @@ fn protected_ordering_uses_an_ordinary_aggregate() {
 #[test]
 fn direct_navigation_requires_input_endpoints() {
     let schema = summary_input_schema();
-    let shift_args = || vec![col("value"), lit(1_i64), lit(0_i64), lit(true), lit(true)];
+    let shift_args = || vec![col("value"), lit(1_i64), lit(0_i64), lit(true)];
     let mut navigation = vec![
         ("first", matcher_edge_summary(first_value_udaf())),
         ("last", matcher_edge_summary(last_value_udaf())),

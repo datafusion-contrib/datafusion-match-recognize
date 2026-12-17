@@ -702,13 +702,7 @@ fn symbol_lookahead_and_predicate_extras_are_narrow() -> Result<()> {
     let sum = agg_window(sum_udaf(), vec![col("x")]);
     let next = agg_window(
         mr_next_udaf(),
-        vec![
-            col("x"),
-            lit(1_u64),
-            lit(0_i64),
-            col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
-            valid_match_row_expr(),
-        ],
+        vec![col("x"), lit(1_u64), lit(0_i64), valid_match_row_expr()],
     );
     let spec = compile_deferred_symbols(
         Field::new("x", DataType::Int64, false),
@@ -767,12 +761,10 @@ fn deferred_prev_reads_pre_match_halo_clamped_to_partition_without_polluting_cau
     use datafusion::logical_expr::when;
 
     let (x, v) = (col("x"), valid_match_row_expr());
-    let m = col(MatchMetadataColumn::Classifier.as_ref()).is_not_null();
     let sum = agg_window(sum_udaf(), vec![x.clone()]);
     let cnt = agg_window(count_udaf(), vec![x.clone()]);
-    let nav = |f, o: u64, d: i64| {
-        agg_window(f, vec![x.clone(), lit(o), lit(d), m.clone(), v.clone()])
-    };
+    let nav =
+        |f, o: u64, d: i64| agg_window(f, vec![x.clone(), lit(o), lit(d), v.clone()]);
     let score =
         nav(mr_prev_udaf(), 2, -1) + nav(mr_next_udaf(), 1, -2) + sum.clone() + cnt;
     let want_b = when(x.clone().eq(lit(40_i64)), lit(142_i64)).otherwise(lit(81_i64))?;
@@ -830,12 +822,7 @@ fn deferred_prev_match_number_and_mixed_fallible_halo_isolation() -> Result<()> 
     let cls = col(MatchMetadataColumn::Classifier.as_ref());
     let mn = col(MatchMetadataColumn::MatchNumber.as_ref());
     let div = lit(100_i64) / x.clone();
-    let nav = |f, val, d| {
-        agg_window(
-            f,
-            vec![val, lit(1_u64), d, cls.clone().is_not_null(), pr.clone()],
-        )
-    };
+    let nav = |f, val, d| agg_window(f, vec![val, lit(1_u64), d, pr.clone()]);
     let a = nav(mr_prev_udaf(), x.clone() + mn, lit(0_i64))
         .eq(lit(17_i64))
         .and(nav(mr_prev_udaf(), cls.clone(), lit("START")).eq(lit("START")));

@@ -903,7 +903,7 @@ impl BoundExprLowerer<'_> {
                     .map(classifier_mask_expr)
                     .unwrap_or_else(is_matched_expr)
             };
-            let mut args = vec![value_expr, offset_lit, default, is_matched_expr(), mask];
+            let mut args = vec![value_expr, offset_lit, default, mask];
             if let Some((is_first, logical_offset)) = compound_anchor {
                 args.extend([lit(is_first), lit(logical_offset.as_u64())]);
             }

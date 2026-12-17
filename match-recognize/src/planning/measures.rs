@@ -179,10 +179,10 @@ pub(crate) fn aggregate_selected_rows(
                 || aggregate.func.as_ref() == mr_next_udaf().as_ref())
         {
             // PREV/NEXT keep all rows for physical offsets and carry their
-            // anchor mask in args[4], with no FILTER to guard eager evaluation.
+            // anchor mask in args[3], with no FILTER to guard eager evaluation.
             guard_navigation_value(
                 &mut aggregate.params.args,
-                Some(4),
+                Some(3),
                 aggregate.func.as_ref() == mr_prev_udaf().as_ref(),
                 plan.schema(),
             )?;

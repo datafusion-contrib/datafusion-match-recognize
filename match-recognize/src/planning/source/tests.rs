@@ -1149,7 +1149,7 @@ fn source_input_windows_reject_reserved_internal_aggregate_names() {
     });
     let window = Expr::WindowFunction(Box::new(WindowFunction::new(
         WindowFunctionDefinition::AggregateUDF(mr_prev_udaf()),
-        vec![col("price"), lit(1_i64), lit(0_i64), lit(true), lit(true)],
+        vec![col("price"), lit(1_i64), lit(0_i64), lit(true)],
     )));
     let spec = BoundMatchSpec {
         definitions: vec![MatchRecognizeDefinition {
