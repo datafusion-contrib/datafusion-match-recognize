@@ -153,17 +153,13 @@ impl ExecutableMatchProgram {
         }
     }
 
-    /// Grouped input can avoid gathering unused columns. Derived fields are
-    /// supplied after ordering; their raw operands must remain available.
+    /// Grouped input can avoid gathering unused columns (such as `ORDER BY`
+    /// columns not referenced by classification, predicates, aggregates,
+    /// offsets, or measures). Derived fields are supplied after ordering; their
+    /// raw operands must remain available.
     pub(crate) fn referenced_input_columns(&self, width: usize) -> Vec<bool> {
-        // Candidate evaluators and offsets can read private working-schema slots.
-        // Keep their transport conservative until all such uses are represented.
-        if !self.can_skip_candidate_evaluation
-            || self.offset_columns.is_some()
-            || self
-                .user_symbol_programs()
-                .any(|s| s.evaluator().mode() != SymbolEvalMode::Static)
-            || !self.aggregate_programs.is_empty()
+        if self.deferred_evaluator_factory.is_some()
+            || self.prepared.has_deferred_history_operations
         {
             return vec![true; width];
         }
@@ -173,22 +169,75 @@ impl ExecutableMatchProgram {
         if self.is_infallible_never() {
             return needed;
         }
-        let absorbed = self
-            .classification
-            .as_ref()
-            .map(|c| {
-                c.classifier.mark_referenced_input_columns(&mut needed);
-                c.predicates
-                    .iter()
-                    .map(|p| p.output)
-                    .collect::<std::collections::HashSet<_>>()
-            })
-            .unwrap_or_default();
-        for symbol in self.base_variant().active_symbol_columns().columns() {
-            if !absorbed.contains(&symbol.column.index())
-                && let Some(slot) = needed.get_mut(symbol.column.index())
-            {
+        let mut derived = std::collections::HashSet::new();
+        if let Some(c) = &self.classification {
+            c.classifier.mark_referenced_input_columns(&mut needed);
+            for d in &c.demanded {
+                d.classifier.mark_referenced_input_columns(&mut needed);
+                derived.insert(d.output);
+            }
+            for p in &c.predicates {
+                if let crate::execution::classification::PredicateValidity::Column(col) =
+                    p.validity
+                    && let Some(slot) = needed.get_mut(col)
+                {
+                    *slot = true;
+                }
+                if !p.passthrough {
+                    derived.insert(p.output);
+                }
+            }
+            if let Some(lane) = c.lane_column {
+                derived.insert(lane);
+            }
+        }
+        let mut mark = |idx: usize| {
+            if let Some(slot) = needed.get_mut(idx) {
                 *slot = true;
+            }
+        };
+        if let Some(offsets) = &self.offset_columns {
+            for &(out_col, ref neighbor) in &offsets.columns {
+                mark(neighbor.column);
+                derived.insert(out_col);
+            }
+        }
+        for symbol in self.base_variant().active_symbol_columns().columns() {
+            if !derived.contains(&symbol.column.index()) {
+                mark(symbol.column.index());
+            }
+        }
+        self.vm_program().visit_bound_input_columns(|col| {
+            if !derived.contains(&col) {
+                mark(col);
+            }
+        });
+        for col in &self.vm_program().row_bindings().static_predicate_columns {
+            if !derived.contains(&col.index()) {
+                mark(col.index());
+            }
+        }
+        let managed_outputs: std::collections::HashSet<_> = self
+            .aggregate_programs
+            .iter()
+            .map(|a| a.column().index())
+            .collect();
+        let mark_expr = |expr: &Arc<dyn PhysicalExpr>, mark: &mut dyn FnMut(usize)| {
+            for col in datafusion::physical_expr::utils::collect_columns(expr) {
+                let idx = col.index();
+                if !derived.contains(&idx) && !managed_outputs.contains(&idx) {
+                    mark(idx);
+                }
+            }
+        };
+        for agg in self.aggregate_programs.iter() {
+            for expr in agg.input_expressions() {
+                mark_expr(expr, &mut mark);
+            }
+        }
+        for user in self.user_symbol_programs() {
+            if let Some(expr) = user.evaluator().source_expr() {
+                mark_expr(expr, &mut mark);
             }
         }
         needed

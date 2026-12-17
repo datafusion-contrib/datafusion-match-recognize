@@ -256,26 +256,22 @@ pub(crate) fn columns_from_rows(
             }
         }
         let view_plan = view_plans.and_then(|p| p[column].as_ref());
-        if let (
-            Some(bucket),
-            Some(
-                plan @ (ByteViewColumnPlan::InlineOnly { .. }
-                | ByteViewColumnPlan::Shared { .. }),
-            ),
-        ) = (bucket, view_plan)
-        {
-            push_column(
-                match field.data_type() {
-                    DataType::Utf8View => gather_views_bucketed::<StringViewType>(
-                        batches, column, bucket, plan,
-                    ),
-                    DataType::BinaryView => gather_views_bucketed::<BinaryViewType>(
-                        batches, column, bucket, plan,
-                    ),
-                    _ => unreachable!("byte-view plan"),
-                },
-                ColumnCharge::UnsharedByteView,
-            )?;
+        if let (Some(bucket), Some(plan)) = (bucket, view_plan) {
+            let (array, reused_source_buffers) = match field.data_type() {
+                DataType::Utf8View => gather_views_bucketed::<StringViewType>(
+                    batches, column, rows, bucket, plan,
+                )?,
+                DataType::BinaryView => gather_views_bucketed::<BinaryViewType>(
+                    batches, column, rows, bucket, plan,
+                )?,
+                _ => unreachable!("byte-view plan"),
+            };
+            let charge = if reused_source_buffers {
+                ColumnCharge::UnsharedByteView
+            } else {
+                ColumnCharge::Full
+            };
+            push_column(array, charge)?;
             continue;
         }
         // Sparse tails visit only referenced batches. Remap compact coordinates

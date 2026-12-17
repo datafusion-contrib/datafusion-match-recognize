@@ -2853,3 +2853,75 @@ PREV window + ORDER BY k, mn => HaloFinalize(renumber=true, parallel_keyed) -> R
     );
     Ok(())
 }
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn stateful_and_offset_grouped_plans_omit_unused_order_by_columns() -> Result<()> {
+    use datafusion::arrow::util::pretty::pretty_format_batches;
+    use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+    use datafusion_hash_grouped_order::HashGroupedOrderExec;
+
+    let batch = k_ts_val_batch([
+        (1, 30, 10),
+        (1, 10, 12),
+        (1, 20, 14),
+        (1, 40, 16),
+        (2, 20, 20),
+        (2, 10, 15),
+    ])?;
+    let make_ctx = |disable_grouped: bool| -> Result<SessionContext> {
+        stats_halo_ctx(vec![vec![batch.clone()]], vec![], 6, Some(2), 2, 64, |mr| {
+            mr.diagnostics.disable_hash_grouped_ordering = disable_grouped;
+        })
+    };
+    let grouped_ctx = make_ctx(false)?;
+    let sort_ctx = make_ctx(true)?;
+
+    for sql in [
+        // Stateful running AVG where `ts` is ORDER BY only (unread by DEFINE/MEASURES).
+        "SELECT k, cnt, last_v FROM t MATCH_RECOGNIZE (
+             PARTITION BY k ORDER BY ts
+             MEASURES COUNT(*) AS cnt, LAST(A.val) AS last_v
+             ONE ROW PER MATCH PATTERN (A{2,})
+             DEFINE A AS CAST(val AS DOUBLE) >= AVG(CAST(A.val AS DOUBLE))
+         ) ORDER BY k, cnt, last_v",
+        // PREV offset query where `ts` is ORDER BY only.
+        "SELECT k, last_v FROM t MATCH_RECOGNIZE (
+             PARTITION BY k ORDER BY ts
+             MEASURES LAST(B.val) AS last_v
+             ONE ROW PER MATCH PATTERN (A B+)
+             DEFINE A AS val >= 10, B AS val > PREV(val)
+         ) ORDER BY k, last_v",
+    ] {
+        let plan = grouped_ctx.sql(sql).await?.create_physical_plan().await?;
+        let mut checked = false;
+        plan.apply(|node| {
+            if let Some(matcher) = node.downcast_ref::<MatchRecognizePatternExec>() {
+                let grouped = matcher
+                    .children()
+                    .first()
+                    .and_then(|c| c.downcast_ref::<HashGroupedOrderExec>())
+                    .expect("HashGroupedOrderExec");
+                let ts_idx = grouped.schema().index_of("ts")?;
+                let needed = matcher
+                    .program()
+                    .referenced_input_columns(grouped.schema().fields().len());
+                assert!(
+                    !needed[ts_idx],
+                    "unused ORDER BY column `ts` should be omitted: {needed:?}\nSQL: {sql}"
+                );
+                checked = true;
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert!(checked, "expected grouped MatchRecognizePatternExec");
+        let actual = pretty_format_batches(
+            &datafusion::physical_plan::collect(plan, grouped_ctx.task_ctx()).await?,
+        )?
+        .to_string();
+        let expected = pretty_format_batches(&sort_ctx.sql(sql).await?.collect().await?)?
+            .to_string();
+        assert_eq!(actual, expected);
+    }
+    Ok(())
+}

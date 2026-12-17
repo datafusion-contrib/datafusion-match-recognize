@@ -27,9 +27,11 @@ use datafusion::arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer}
 use datafusion::arrow::datatypes::{ArrowPrimitiveType, ByteViewType, DataType};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::bit_util::{get_bit, set_bit, unset_bit};
-use datafusion::common::ScalarValue;
+use datafusion::common::{DataFusionError, Result, ScalarValue};
 
-use super::byte_view::ByteViewColumnPlan;
+use super::byte_view::{
+    ByteViewColumnPlan, MAX_VIEW_BLOCK_BYTES, SharedViewRemap, share_byte_views,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct BucketEntry {
@@ -215,24 +217,13 @@ pub(super) fn gather_primitive_single<T: ArrowPrimitiveType>(
     Arc::new(out)
 }
 
-pub(super) fn gather_views_bucketed<T: ByteViewType>(
+fn gather_views_shared_bucketed<T: ByteViewType>(
     batches: &[RecordBatch],
     column: usize,
     plan: &BatchBucketPlan,
-    view_plan: &ByteViewColumnPlan,
+    any_nulls: bool,
+    shared: Option<&SharedViewRemap>,
 ) -> ArrayRef {
-    let (any_nulls, shared) = match view_plan {
-        ByteViewColumnPlan::InlineOnly { any_nulls } => (*any_nulls, None),
-        ByteViewColumnPlan::Shared {
-            any_nulls,
-            array_buf_offsets,
-            flat_remap,
-            buffers,
-        } => (*any_nulls, Some((array_buf_offsets, flat_remap, buffers))),
-        ByteViewColumnPlan::Compact { .. } => {
-            unreachable!("compact gather stays sequential")
-        }
-    };
     let len = plan.entries.len();
     let mut views = vec![0u128; len];
     let mut validity = if any_nulls {
@@ -248,7 +239,7 @@ pub(super) fn gather_views_bucketed<T: ByteViewType>(
             .as_any()
             .downcast_ref::<GenericByteViewArray<T>>()
             .expect("byte-view schema");
-        let remap = shared.map(|(offsets, remap, _)| &remap[offsets[b as usize]..]);
+        let remap = shared.map(|s| &s.flat_remap[s.array_buf_offsets[b as usize]..]);
         any_null |= scatter_values(
             arr.views().as_ref(),
             if any_nulls { arr.nulls() } else { None },
@@ -270,7 +261,7 @@ pub(super) fn gather_views_bucketed<T: ByteViewType>(
         );
     }
     let buffers = if any_out_of_line {
-        Arc::clone(shared.expect("shared buffers").2)
+        Arc::clone(&shared.expect("shared buffers").buffers)
     } else {
         Arc::from([])
     };
@@ -285,6 +276,254 @@ pub(super) fn gather_views_bucketed<T: ByteViewType>(
     };
     debug_assert!(out.to_data().validate_full().is_ok());
     Arc::new(out)
+}
+
+fn gather_views_compact_bucketed<T: ByteViewType>(
+    batches: &[RecordBatch],
+    column: usize,
+    plan: &BatchBucketPlan,
+    any_nulls: bool,
+    live_bytes: usize,
+) -> Result<ArrayRef> {
+    let len = plan.entries.len();
+    let mut views = vec![0u128; len];
+    let mut validity = if any_nulls {
+        vec![0xff; len.div_ceil(8)]
+    } else {
+        Vec::new()
+    };
+    let mut remaining_live = live_bytes;
+    let mut data_buffers: Vec<Buffer> = Vec::with_capacity(
+        (live_bytes / MAX_VIEW_BLOCK_BYTES)
+            .saturating_add(1)
+            .min(len),
+    );
+    let mut cur_buf: Vec<u8> = Vec::new();
+    let initial_cap = remaining_live.min(MAX_VIEW_BLOCK_BYTES);
+    cur_buf.try_reserve_exact(initial_cap).map_err(|error| {
+        DataFusionError::ResourcesExhausted(format!(
+            "byte-view gather could not reserve {initial_cap} bytes: {error}"
+        ))
+    })?;
+    let mut any_null = false;
+    let copy_view = |raw: u128,
+                     src_bufs: &[Buffer],
+                     data_buffers: &mut Vec<Buffer>,
+                     cur_buf: &mut Vec<u8>,
+                     remaining_live: &mut usize|
+     -> Result<u128> {
+        let len_u32 = raw as u32;
+        if len_u32 <= 12 {
+            return Ok(raw);
+        }
+        let len_usize = len_u32 as usize;
+        if !cur_buf.is_empty()
+            && cur_buf.len().saturating_add(len_usize) > MAX_VIEW_BLOCK_BYTES
+        {
+            data_buffers.push(Buffer::from_vec(std::mem::take(cur_buf)));
+            let next_cap = (*remaining_live).min(MAX_VIEW_BLOCK_BYTES).max(len_usize);
+            cur_buf.try_reserve_exact(next_cap).map_err(|error| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "byte-view gather could not reserve {next_cap} bytes: {error}"
+                ))
+            })?;
+        } else if cur_buf.capacity() - cur_buf.len() < len_usize {
+            let need = len_usize - (cur_buf.capacity() - cur_buf.len());
+            cur_buf.try_reserve_exact(need).map_err(|error| {
+                DataFusionError::ResourcesExhausted(format!(
+                    "byte-view gather could not reserve {len_usize} bytes: {error}"
+                ))
+            })?;
+        }
+        let bv = ByteView::from(raw);
+        let src_off = bv.offset as usize;
+        let src =
+            &src_bufs[bv.buffer_index as usize].as_slice()[src_off..src_off + len_usize];
+        let new_off = cur_buf.len() as u32;
+        let new_buf_idx = u32::try_from(data_buffers.len()).map_err(|_| {
+            DataFusionError::ResourcesExhausted(
+                "byte-view gather exceeded u32 buffer count".into(),
+            )
+        })?;
+        cur_buf.extend_from_slice(src);
+        *remaining_live = remaining_live.saturating_sub(len_usize);
+        Ok(bv
+            .with_buffer_index(new_buf_idx)
+            .with_offset(new_off)
+            .as_u128())
+    };
+    for &b in plan.non_empty() {
+        let arr = batches[b as usize]
+            .column(column)
+            .as_any()
+            .downcast_ref::<GenericByteViewArray<T>>()
+            .expect("byte-view schema");
+        let src_views = arr.views().as_ref();
+        let src_bufs = arr.data_buffers();
+        let entries = plan.entries_for(b);
+        if any_nulls && let Some(nulls) = arr.nulls().filter(|n| n.null_count() > 0) {
+            for entry in entries {
+                let dst = entry.dst_pos as usize;
+                let row = entry.src_row as usize;
+                if nulls.is_null(row) {
+                    validity[dst >> 3] &= !(1u8 << (dst & 7));
+                    any_null = true;
+                } else {
+                    views[dst] = copy_view(
+                        src_views[row],
+                        src_bufs,
+                        &mut data_buffers,
+                        &mut cur_buf,
+                        &mut remaining_live,
+                    )?;
+                }
+            }
+        } else {
+            for entry in entries {
+                views[entry.dst_pos as usize] = copy_view(
+                    src_views[entry.src_row as usize],
+                    src_bufs,
+                    &mut data_buffers,
+                    &mut cur_buf,
+                    &mut remaining_live,
+                )?;
+            }
+        }
+    }
+    if !cur_buf.is_empty() {
+        data_buffers.push(Buffer::from_vec(cur_buf));
+    }
+    // SAFETY: Inline views are copied verbatim from valid source arrays; out-of-line
+    // views preserve length and 4-byte prefix while pointing to exact copies in
+    // `data_buffers`. Null rows carry 0 views and false validity bits.
+    let out = unsafe {
+        GenericByteViewArray::<T>::new_unchecked(
+            views.into(),
+            data_buffers.into(),
+            gathered_nulls(validity, len, any_null),
+        )
+    };
+    debug_assert!(out.to_data().validate_full().is_ok());
+    Ok(Arc::new(out))
+}
+
+/// Bucketed byte-view gather returning `(array, reused_source_buffers)`.
+pub(super) fn gather_views_bucketed<T: ByteViewType>(
+    batches: &[RecordBatch],
+    column: usize,
+    rows: &[RowRef],
+    plan: &BatchBucketPlan,
+    view_plan: &ByteViewColumnPlan,
+) -> Result<(ArrayRef, bool)> {
+    match view_plan {
+        ByteViewColumnPlan::InlineOnly { any_nulls } => Ok((
+            gather_views_shared_bucketed::<T>(batches, column, plan, *any_nulls, None),
+            true,
+        )),
+        ByteViewColumnPlan::Shared { any_nulls, remap } => Ok((
+            gather_views_shared_bucketed::<T>(
+                batches,
+                column,
+                plan,
+                *any_nulls,
+                Some(remap),
+            ),
+            true,
+        )),
+        ByteViewColumnPlan::Compact {
+            any_nulls,
+            copy_limit,
+            remap,
+        } => {
+            // Pass 1: sum live out-of-line bytes sequentially per source batch
+            // (early-exiting past `copy_limit`) before choosing share vs compact.
+            let mut live_bytes = 0usize;
+            'scan: for &b in plan.non_empty() {
+                let arr = batches[b as usize]
+                    .column(column)
+                    .as_any()
+                    .downcast_ref::<GenericByteViewArray<T>>()
+                    .expect("byte-view schema");
+                let src_views = arr.views().as_ref();
+                let entries = plan.entries_for(b);
+                if *any_nulls
+                    && let Some(nulls) = arr.nulls().filter(|n| n.null_count() > 0)
+                {
+                    for entry in entries {
+                        let row = entry.src_row as usize;
+                        if !nulls.is_null(row) {
+                            let len = src_views[row] as u32;
+                            if len > 12 {
+                                live_bytes = live_bytes.saturating_add(len as usize);
+                                if live_bytes > *copy_limit {
+                                    break 'scan;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for entry in entries {
+                        let len = src_views[entry.src_row as usize] as u32;
+                        if len > 12 {
+                            live_bytes = live_bytes.saturating_add(len as usize);
+                            if live_bytes > *copy_limit {
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+            if live_bytes == 0 {
+                Ok((
+                    gather_views_shared_bucketed::<T>(
+                        batches, column, plan, *any_nulls, None,
+                    ),
+                    true,
+                ))
+            } else if live_bytes > *copy_limit {
+                if let Some(remap) = remap {
+                    Ok((
+                        gather_views_shared_bucketed::<T>(
+                            batches,
+                            column,
+                            plan,
+                            *any_nulls,
+                            Some(remap),
+                        ),
+                        true,
+                    ))
+                } else {
+                    let typed: Vec<&GenericByteViewArray<T>> = batches
+                        .iter()
+                        .map(|b| {
+                            b.column(column)
+                                .as_any()
+                                .downcast_ref::<GenericByteViewArray<T>>()
+                                .expect("byte-view schema")
+                        })
+                        .collect();
+                    let mut views = Vec::new();
+                    views.try_reserve_exact(rows.len()).map_err(|error| {
+                        DataFusionError::ResourcesExhausted(format!(
+                            "byte-view gather could not reserve {} views: {error}",
+                            rows.len()
+                        ))
+                    })?;
+                    Ok((
+                        share_byte_views::<T>(&typed, rows, *any_nulls, views)?,
+                        true,
+                    ))
+                }
+            } else {
+                Ok((
+                    gather_views_compact_bucketed::<T>(
+                        batches, column, plan, *any_nulls, live_bytes,
+                    )?,
+                    false,
+                ))
+            }
+        }
+    }
 }
 
 #[inline]
