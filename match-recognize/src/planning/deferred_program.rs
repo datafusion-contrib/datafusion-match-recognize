@@ -986,168 +986,94 @@ mod tests {
     }
 
     #[test]
-    fn deferred_match_edges_become_native_filtered_aggregates() -> Result<()> {
-        let metadata = Metadata::new().with("source", "value");
-        let schema = Arc::new(DFSchema::try_from(Arc::new(Schema::new(vec![
-            Field::new("value", DataType::Int64, true).with_metadata(metadata.clone()),
-            Field::new("mask", DataType::Boolean, true),
-        ])))?);
-        for (package_window, native_window, aggregate) in [
-            (
-                crate::functions::udwf::mr_first_udwf(),
-                datafusion::functions_window::nth_value::first_value_udwf(),
-                datafusion::functions_aggregate::first_last::first_value_udaf(),
-            ),
-            (
-                crate::functions::udwf::mr_last_udwf(),
-                datafusion::functions_window::nth_value::last_value_udwf(),
-                datafusion::functions_aggregate::first_last::last_value_udaf(),
-            ),
-        ] {
-            let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                WindowUDF(package_window.clone()),
-                vec![col("value"), col("mask")],
-            )));
-            let operation = compile_operation(0, expr, &schema)?;
-            let field = operation.result_field();
-            let Expr::WindowFunction(window) = operation.expr() else {
-                panic!("deferred edge must remain a window operation");
-            };
-            assert!(matches!(
-                &window.fun,
-                AggregateUDF(actual) if actual.as_ref() == aggregate.as_ref()
-            ));
-            assert_eq!(window.params.args, vec![col("value")]);
-            assert_eq!(window.params.filter.as_deref(), Some(&col("mask")));
-            assert_eq!(field.metadata(), &metadata);
-
-            let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                WindowUDF(package_window),
-                vec![col("value")],
-            )));
-            let operation = compile_operation(0, expr, &schema)?;
-            let Expr::WindowFunction(window) = operation.expr() else {
-                panic!("unmasked deferred edge must remain a window operation");
-            };
-            assert_eq!(window.params.args, vec![col("value")]);
-            assert_eq!(window.params.filter, None);
-
-            let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                WindowUDF(native_window),
-                vec![col("value")],
-            )));
-            let operation = compile_operation(0, expr, &schema)?;
-            let field = operation.result_field();
-            let Expr::WindowFunction(window) = operation.expr() else {
-                panic!("native deferred edge must remain a window operation");
-            };
-            assert!(matches!(
-                &window.fun,
-                AggregateUDF(actual) if actual.as_ref() == aggregate.as_ref()
-            ));
-            assert_eq!(window.params.args, vec![col("value")]);
-            assert_eq!(window.params.filter, None);
-            assert_eq!(field.metadata(), &metadata);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn deferred_logical_offset_edges_compile_to_offset_aggregates() -> Result<()> {
-        let metadata = Metadata::new().with("source", "value");
-        let schema = Arc::new(DFSchema::try_from(Arc::new(Schema::new(vec![
-            Field::new("value", DataType::Int64, true).with_metadata(metadata.clone()),
-            Field::new("mask", DataType::Boolean, true),
-        ])))?);
-        for (package_window, offset_aggregate) in [
-            (
-                crate::functions::udwf::mr_first_udwf(),
-                crate::functions::udaf::mr_first_offset_udaf(),
-            ),
-            (
-                crate::functions::udwf::mr_last_udwf(),
-                crate::functions::udaf::mr_last_offset_udaf(),
-            ),
-        ] {
-            let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                WindowUDF(package_window),
-                vec![col("value"), lit(2_u64), col("mask")],
-            )));
-            let operation = compile_operation(0, expr, &schema)?;
-            let Expr::WindowFunction(window) = operation.expr() else {
-                panic!("deferred logical-offset edge must remain a window operation");
-            };
-            assert!(matches!(
-                &window.fun,
-                AggregateUDF(actual) if actual.as_ref() == offset_aggregate.as_ref()
-            ));
-            assert_eq!(window.params.args, vec![col("value"), lit(2_u64)]);
-            assert_eq!(window.params.filter.as_deref(), Some(&col("mask")));
-            assert_eq!(operation.result_field().metadata(), &metadata);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn deferred_non_nullable_ree_edges_compile_to_offset_aggregates() -> Result<()> {
+    fn deferred_edges_compile_to_native_or_offset_aggregates() -> Result<()> {
         use crate::functions::udaf::{mr_first_offset_udaf, mr_last_offset_udaf};
         use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
+        use datafusion::functions_aggregate::first_last::{
+            first_value_udaf, last_value_udaf,
+        };
         use datafusion::functions_window::nth_value::{
             first_value_udwf, last_value_udwf,
         };
 
-        let metadata = Metadata::new().with("source", "ree");
         let ree = DataType::RunEndEncoded(
             Arc::new(Field::new("run_ends", DataType::Int16, false)),
             Arc::new(Field::new("values", DataType::Int64, false)),
         );
-        let expected_type = nullable_navigation_data_type(&ree);
+        let source = |name: &str| Metadata::new().with("source", name);
         let schema = Arc::new(DFSchema::try_from(Arc::new(Schema::new(vec![
-            Field::new("ree", ree, false).with_metadata(metadata.clone()),
+            Field::new("value", DataType::Int64, true).with_metadata(source("value")),
+            Field::new("ree", ree.clone(), false).with_metadata(source("ree")),
             Field::new("mask", DataType::Boolean, true),
         ])))?);
-        let (r, m) = (col("ree"), col("mask"));
-        for (pkg, native, offset_agg) in [
-            (mr_first_udwf(), first_value_udwf(), mr_first_offset_udaf()),
-            (mr_last_udwf(), last_value_udwf(), mr_last_offset_udaf()),
+        let m = col("mask");
+        // Native FIRST_VALUE/LAST_VALUE serve nullable values; non-nullable REE
+        // values need the zero-offset package aggregate to return NULL safely.
+        for (column, native_zero, expected_type) in [
+            ("value", true, DataType::Int64),
+            ("ree", false, nullable_navigation_data_type(&ree)),
         ] {
-            for (udwf, args, want_args, want_filter) in [
+            let (c, metadata) = (col(column), source(column));
+            for (pkg, native, native_agg, offset_agg) in [
                 (
-                    pkg.clone(),
-                    vec![r.clone(), m.clone()],
-                    vec![r.clone(), lit(0_u64)],
-                    Some(&m),
+                    mr_first_udwf(),
+                    first_value_udwf(),
+                    first_value_udaf(),
+                    mr_first_offset_udaf(),
                 ),
                 (
-                    pkg.clone(),
-                    vec![r.clone()],
-                    vec![r.clone(), lit(0_u64)],
-                    None,
-                ),
-                (native, vec![r.clone()], vec![r.clone(), lit(0_u64)], None),
-                (
-                    pkg,
-                    vec![r.clone(), lit(2_u64), m.clone()],
-                    vec![r.clone(), lit(2_u64)],
-                    Some(&m),
+                    mr_last_udwf(),
+                    last_value_udwf(),
+                    last_value_udaf(),
+                    mr_last_offset_udaf(),
                 ),
             ] {
-                let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                    WindowUDF(udwf),
-                    args,
-                )));
-                let op = compile_operation(0, expr, &schema)?;
-                let Expr::WindowFunction(w) = op.expr() else {
-                    panic!("deferred REE edge must remain a window operation");
+                let (zero_agg, zero_args) = if native_zero {
+                    (native_agg, vec![c.clone()])
+                } else {
+                    (offset_agg.clone(), vec![c.clone(), lit(0_u64)])
                 };
-                assert!(
-                    matches!(&w.fun, AggregateUDF(a) if a.as_ref() == offset_agg.as_ref())
-                );
-                assert_eq!(w.params.args, want_args);
-                assert_eq!(w.params.filter.as_deref(), want_filter);
-                assert_eq!(op.result_field().data_type(), &expected_type);
-                assert!(op.result_field().is_nullable());
-                assert_eq!(op.result_field().metadata(), &metadata);
+                for (udwf, args, want_agg, want_args, want_filter) in [
+                    (
+                        pkg.clone(),
+                        vec![c.clone(), m.clone()],
+                        &zero_agg,
+                        zero_args.clone(),
+                        Some(&m),
+                    ),
+                    (
+                        pkg.clone(),
+                        vec![c.clone()],
+                        &zero_agg,
+                        zero_args.clone(),
+                        None,
+                    ),
+                    (native, vec![c.clone()], &zero_agg, zero_args, None),
+                    (
+                        pkg,
+                        vec![c.clone(), lit(2_u64), m.clone()],
+                        &offset_agg,
+                        vec![c.clone(), lit(2_u64)],
+                        Some(&m),
+                    ),
+                ] {
+                    let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
+                        WindowUDF(udwf),
+                        args,
+                    )));
+                    let op = compile_operation(0, expr, &schema)?;
+                    let Expr::WindowFunction(w) = op.expr() else {
+                        panic!("deferred {column} edge must remain a window operation");
+                    };
+                    assert!(
+                        matches!(&w.fun, AggregateUDF(a) if a.as_ref() == want_agg.as_ref())
+                    );
+                    assert_eq!(w.params.args, want_args);
+                    assert_eq!(w.params.filter.as_deref(), want_filter);
+                    assert_eq!(op.result_field().data_type(), &expected_type);
+                    assert!(op.result_field().is_nullable());
+                    assert_eq!(op.result_field().metadata(), &metadata);
+                }
             }
         }
         Ok(())
