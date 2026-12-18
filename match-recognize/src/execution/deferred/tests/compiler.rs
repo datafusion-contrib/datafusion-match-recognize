@@ -33,6 +33,9 @@ use datafusion::arrow::array::{Array, ArrayRef, BooleanArray, Int64Array, String
 use datafusion::arrow::datatypes::{DataType, FieldRef, Metadata};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Column, ScalarValue, TableReference};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryPool, UnboundedMemoryPool,
+};
 use datafusion::functions_aggregate::count::count_udaf;
 use datafusion::functions_aggregate::first_last::{first_value_udaf, last_value_udaf};
 use datafusion::functions_aggregate::sum::sum_udaf;
@@ -153,7 +156,8 @@ fn eval_history(
     head: usize,
     partition: Range<usize>,
 ) -> Result<(bool, u64)> {
-    let memory = new_unbounded_state_memory();
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    let memory = MemoryConsumer::new("deferred test history").register(&pool);
     let mut history = factory.candidate_history(&memory)?;
     let node = (nodes.len() - 1) as u32;
     let symbol = SymbolId::try_new(
@@ -162,7 +166,7 @@ fn eval_history(
     )
     .unwrap();
     history.begin(node, symbol, match_number)?;
-    loop {
+    let result = loop {
         if let Some(accepted) = history.advance(
             collection,
             nodes,
@@ -171,9 +175,12 @@ fn eval_history(
             partition.end,
             &mut |_| Ok(()),
         )? {
-            return Ok((accepted, history.gathered_rows()));
+            break (accepted, history.gathered_rows());
         }
-    }
+    };
+    drop(history);
+    assert_eq!(pool.reserved(), 0, "candidate history leaked a reservation");
+    Ok(result)
 }
 
 fn eval_single_row(
@@ -971,5 +978,125 @@ fn deferred_non_nullable_ree_edges_evaluate_null_and_matched_rows() -> Result<()
             assert_eq!(eval_history(&factory, &coll, nodes, 1, 0, 0..3)?.0, want);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn deferred_zero_offset_navigation_filters_non_anchor_rows_and_preserves_nonzero_shift()
+-> Result<()> {
+    use crate::core::classifier_bits_col_name;
+    use datafusion::logical_expr::{ColumnarValue, create_udf};
+    use std::sync::Mutex;
+
+    let x = col("x");
+    let div = lit(10_i64) / x.clone();
+    let mask_a = col(classifier_bits_col_name("A"));
+    let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let observed = Arc::clone(&seen);
+    let probe = create_udf(
+        "probe_anchor_x",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |args: &[ColumnarValue]| {
+            let ColumnarValue::Array(array) = &args[0] else {
+                unreachable!("expected x array");
+            };
+            let values = array.as_any().downcast_ref::<Int64Array>().unwrap();
+            observed.lock().unwrap().extend_from_slice(values.values());
+            Ok(args[0].clone())
+        }),
+    )
+    .call(vec![x.clone()]);
+    let null = || lit(ScalarValue::Null);
+    let prev = |args| agg_window(mr_prev_udaf(), args);
+    let pred_b =
+        prev(vec![div.clone(), lit(0_u64), null(), mask_a.clone()]).gt(lit(0_i64));
+    let pred_c = agg_window(
+        mr_next_udaf(),
+        vec![div.clone(), lit(0_i64), lit(-1_i64), mask_a.clone()],
+    )
+    .lt(lit(0_i64));
+    let pred_d = prev(vec![
+        div,
+        lit(0_u64),
+        lit(-1_i64),
+        mask_a.clone(),
+        lit(true),
+        lit(0_u64),
+    ])
+    .eq(lit(5_i64));
+    let pred_e = prev(vec![x, lit(1_u64), lit(-1_i64), mask_a.clone()]).eq(lit(10_i64));
+    let pred_f = prev(vec![probe, lit(0_u64), null(), mask_a]).eq(lit(10_i64));
+
+    let def = LogicalSymbolInput::deferred;
+    let xf = Field::new("x", DataType::Int64, false);
+    let schema = Arc::new(Schema::new(vec![xf.clone()]));
+    let build = |syms: &[&str], defs| -> Result<DeferredEvaluatorFactory> {
+        let spec = compile_deferred_symbols(xf.clone(), concat_symbols(syms), defs)?;
+        build_factory(&spec, &schema, syms)
+    };
+    let halo_free = build(
+        &["A", "B", "C", "D", "F"],
+        vec![
+            def("A", lit(true)),
+            def("B", pred_b.clone()),
+            def("C", pred_c),
+            def("D", pred_d),
+            def("F", pred_f),
+        ],
+    )?;
+    let with_halo = build(
+        &["A", "B", "C", "E"],
+        vec![
+            def("A", lit(true)),
+            def("B", pred_b),
+            def("C", lit(true)),
+            def("E", pred_e),
+        ],
+    )?;
+    // Filtered offset-0 PREV/NEXT are not built-in grouping-invariant aggregates.
+    assert!(
+        halo_free
+            .program
+            .operations
+            .iter()
+            .chain(&with_halo.program.operations)
+            .all(|op| !op.grouping_invariant)
+    );
+
+    let vals: ArrayRef = Arc::new(Int64Array::from(vec![2, 10, 0, 10, 20, 0]));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), vec![vals])?;
+    let coll = BatchCollection::try_new(vec![batch], schema)?;
+    // Linear path of `(row, symbol)` steps; the last step is the candidate.
+    let path = |steps: &[(usize, usize)]| -> Vec<PathNode> {
+        steps
+            .iter()
+            .zip(0_u32..)
+            .map(|(&(row, sym), depth)| path_node(row, sym, depth.checked_sub(1), depth))
+            .collect()
+    };
+    for (factory, steps, want) in [
+        // Halo-free offset-0 PREV/NEXT (4-arg, 6-arg compound, volatile) skip
+        // non-anchor rows.
+        (&halo_free, vec![(1, 1), (2, 2)], true),
+        (&halo_free, vec![(2, 3)], true),
+        (&halo_free, vec![(1, 1), (2, 3)], false),
+        (&halo_free, vec![(0, 1), (1, 1), (2, 4)], true),
+        (&halo_free, vec![(1, 1), (2, 4)], false),
+        (&halo_free, vec![(1, 1), (2, 5)], true),
+        (&halo_free, vec![(2, 5)], false),
+        // Halo-protected offset-0 PREV still skips non-anchor rows, while
+        // non-zero PREV(A.x, 1) still observes non-anchor and pre-match
+        // physical neighbors.
+        (&with_halo, vec![(1, 1), (2, 2)], true),
+        (&with_halo, vec![(3, 3), (4, 1), (5, 4)], true),
+        (&with_halo, vec![(4, 1), (5, 4)], true),
+    ] {
+        let accepted = eval_history(factory, &coll, &path(&steps), 1, 0, 0..6)?.0;
+        assert_eq!(accepted, want, "{steps:?}");
+    }
+    // Only the anchor row reaches the volatile probe; `with_halo` never calls it.
+    assert_eq!(*seen.lock().unwrap(), vec![10]);
     Ok(())
 }
