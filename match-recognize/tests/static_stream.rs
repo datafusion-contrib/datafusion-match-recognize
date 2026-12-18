@@ -446,8 +446,19 @@ async fn closed_store_emits_before_open_store_has_enough_following_rows() {
             col("seq").sort(true, false),
         ]);
     ctx.register_table("stores", Arc::new(table)).unwrap();
-    // The view exposes an ordinary SQL window for comparison with matcher-private NEXT.
-    ctx.sql("CREATE VIEW ordered_stores AS SELECT store, seq, LEAD(seq,100,CAST(-1 AS INT)) OVER (
+    // Views expose an ordinary SQL window (NTH_VALUE stays in WindowAggExec)
+    // alongside an absorbable view-wrapped LEAD for comparison with matcher-private NEXT.
+    ctx.sql(
+        "CREATE VIEW ordered_stores AS SELECT store, seq, NTH_VALUE(seq,101) OVER (
+        PARTITION BY store ORDER BY seq ROWS BETWEEN CURRENT ROW AND 100 FOLLOWING
+    ) AS following_seq FROM stores",
+    )
+    .await
+    .unwrap()
+    .collect()
+    .await
+    .unwrap();
+    ctx.sql("CREATE VIEW ordered_stores_lead AS SELECT store, seq, LEAD(seq,100,CAST(-1 AS INT)) OVER (
         PARTITION BY store ORDER BY seq ROWS BETWEEN CURRENT ROW AND 100 FOLLOWING
     ) AS following_seq FROM stores")
         .await
@@ -458,7 +469,8 @@ async fn closed_store_emits_before_open_store_has_enough_following_rows() {
     for (source, predicate, packed) in [
         ("stores", "NEXT(seq,100) IS NULL", true),
         ("stores", "NEXT(seq,100) IS NULL AND seq >= 0", true),
-        ("ordered_stores", "following_seq = -1", false),
+        ("ordered_stores_lead", "following_seq = -1", true),
+        ("ordered_stores", "following_seq IS NULL", false),
     ] {
         let sql = format!("SELECT store, seq FROM {source} MATCH_RECOGNIZE (
             PARTITION BY store ORDER BY seq ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS {predicate})");

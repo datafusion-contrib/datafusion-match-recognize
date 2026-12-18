@@ -134,8 +134,8 @@ fn boundaries_and_navigation_survive_every_batch_split() -> Result<()> {
     );
     let output = Arc::new(Schema::new(fields));
     for size in 1..=batch.num_rows() {
-        let mut state = RunningState {
-            measures: operations
+        let mut state = RunningState::new(
+            operations
                 .iter()
                 .map(|op| Measure {
                     op: op.clone(),
@@ -145,17 +145,12 @@ fn boundaries_and_navigation_survive_every_batch_split() -> Result<()> {
                     default_value: None,
                 })
                 .collect(),
-            states: operations.iter().map(|_| Carry::default()).collect(),
-            keys: vec![2],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead: 0,
-            input_schema: Arc::clone(&schema),
-            reservation: MemoryConsumer::new("test")
-                .register(TaskContext::default().memory_pool()),
-        };
+            vec![2],
+            0,
+            1,
+            Arc::clone(&schema),
+            MemoryConsumer::new("test").register(TaskContext::default().memory_pool()),
+        );
         let mut actual = vec![vec![]; 4];
         for start in (0..batch.num_rows()).step_by(size) {
             let result = state.batch(
@@ -457,20 +452,15 @@ fn shift_prev_and_next_survive_every_batch_split_and_preserve_sql_nulls() -> Res
                 default_value: Some(default_val.clone()),
             })
             .collect();
-        let max_lookahead = measures.iter().map(Measure::lookahead).max().unwrap_or(0);
-        let mut state = RunningState {
+        let mut state = RunningState::new(
             measures,
-            states: specs.iter().map(|_| Carry::default()).collect(),
-            keys: vec![2],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead,
-            input_schema: Arc::clone(&schema),
-            reservation: MemoryConsumer::new("test-shift")
+            vec![2],
+            0,
+            1,
+            Arc::clone(&schema),
+            MemoryConsumer::new("test-shift")
                 .register(TaskContext::default().memory_pool()),
-        };
+        );
         let mut out_cols = vec![Vec::new(); specs.len()];
         let mut push_batch = |res: RecordBatch| {
             for (i, dst) in out_cols.iter_mut().enumerate() {
@@ -652,24 +642,20 @@ fn lookahead_state(
     fields.push(Arc::new(Field::new("next", DataType::Int64, true)));
     let output = Arc::new(Schema::new(fields));
     (
-        RunningState {
-            measures: vec![Measure {
+        RunningState::new(
+            vec![Measure {
                 op: Operation::next(None, offset),
                 value: Arc::new(Column::new("seq", 1)),
                 mask: None,
                 output: DataType::Int64,
                 default_value: Some(ScalarValue::Int64(None)),
             }],
-            states: vec![Carry::default()],
-            keys: vec![],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead: offset,
-            input_schema: schema,
-            reservation: MemoryConsumer::new("lookahead-test").register(pool),
-        },
+            vec![],
+            0,
+            1,
+            schema,
+            MemoryConsumer::new("lookahead-test").register(pool),
+        ),
         output,
     )
 }
@@ -1645,28 +1631,22 @@ fn compacted_partition_key_reservation_is_refunded_on_drop() -> Result<()> {
     out_fields.push(Arc::new(Field::new("cnt", DataType::Int64, true)));
     let output = Arc::new(Schema::new(out_fields));
 
-    let make_state = |pool: &Arc<dyn MemoryPool>| RunningState {
-        measures: vec![Measure {
+    let large_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let mut state = RunningState::new(
+        vec![Measure {
             op: Operation::Count,
             value: Arc::new(Column::new("val", 3)),
             mask: None,
             output: DataType::Int64,
             default_value: None,
         }],
-        states: vec![Carry::default()],
-        keys: vec![2],
-        mn: 0,
-        seq: 1,
-        previous: None,
-        pending: None,
-        max_lookahead: 0,
-        input_schema: Arc::clone(&schema),
-        reservation: MemoryConsumer::new("partition-key-test").register(pool),
-    };
-
-    let large_pool: Arc<dyn MemoryPool> =
-        Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let mut state = make_state(&large_pool);
+        vec![2],
+        0,
+        1,
+        Arc::clone(&schema),
+        MemoryConsumer::new("partition-key-test").register(&large_pool),
+    );
     let out = state.batch(batch, output)?;
     assert_eq!(out.num_rows(), 1);
     assert!(state.previous.is_some());
@@ -1685,20 +1665,15 @@ fn single_measure_state(
     let mut fields = schema.fields().to_vec();
     fields.push(Arc::new(Field::new("result", measure.output.clone(), true)));
     let output = Arc::new(Schema::new(fields));
-    let max_lookahead = measure.lookahead();
     (
-        RunningState {
-            measures: vec![measure],
-            states: vec![Carry::default()],
-            keys: vec![],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead,
-            input_schema: schema,
-            reservation: MemoryConsumer::new("single-measure-test").register(pool),
-        },
+        RunningState::new(
+            vec![measure],
+            vec![],
+            0,
+            1,
+            schema,
+            MemoryConsumer::new("single-measure-test").register(pool),
+        ),
         output,
     )
 }
@@ -2923,8 +2898,8 @@ fn variance_and_stddev_survive_every_batch_split() -> Result<()> {
     let output = Arc::new(Schema::new(fields));
 
     for size in 1..=rows.len() {
-        let mut state = RunningState {
-            measures: specs
+        let mut state = RunningState::new(
+            specs
                 .iter()
                 .map(|(op, _)| Measure {
                     op: op.clone(),
@@ -2934,17 +2909,12 @@ fn variance_and_stddev_survive_every_batch_split() -> Result<()> {
                     default_value: None,
                 })
                 .collect(),
-            states: specs.iter().map(|_| Carry::default()).collect(),
-            keys: vec![2],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead: 0,
-            input_schema: Arc::clone(&schema),
-            reservation: MemoryConsumer::new("test")
-                .register(TaskContext::default().memory_pool()),
-        };
+            vec![2],
+            0,
+            1,
+            Arc::clone(&schema),
+            MemoryConsumer::new("test").register(TaskContext::default().memory_pool()),
+        );
         let mut actual: Vec<Vec<Option<u64>>> = vec![Vec::new(); specs.len()];
         for start in (0..rows.len()).step_by(size) {
             let out = state.batch(
@@ -2971,6 +2941,8 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
     use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::logical_expr::{Volatility, create_udaf};
+    use datafusion::physical_expr::expressions::Literal;
+    use datafusion::physical_expr::window::PlainAggregateWindowExpr;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
     use datafusion::prelude::SessionConfig;
@@ -3096,6 +3068,7 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
         ),
     ];
 
+    let (mut saw_covar_arg1, mut saw_string_agg_sep) = (false, false);
     for (sql, expect_pruned_classifier) in admitted_cases {
         let logical = ctx.sql(sql).await?.into_optimized_plan()?;
         let streaming = ctx.state().create_physical_plan(&logical).await?;
@@ -3106,6 +3079,49 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
             streaming.exists(|p| Ok(p.is::<StreamingMatchWindowExec>()))?,
             "expected StreamingMatchWindowExec:\n{display}"
         );
+        streaming.apply(|p| {
+            let Some(w) = p.downcast_ref::<StreamingMatchWindowExec>() else {
+                return Ok(TreeNodeRecursion::Continue);
+            };
+            let mut visited = Vec::new();
+            assert_eq!(
+                w.apply_expressions(&mut |e| {
+                    visited.push(Arc::clone(e));
+                    Ok(TreeNodeRecursion::Continue)
+                })?,
+                TreeNodeRecursion::Continue
+            );
+            for (expr, m) in w.window_expr().iter().zip(&w.measures) {
+                let args = if expr.as_any().is::<PlainAggregateWindowExpr>() {
+                    expr.expressions()
+                } else {
+                    vec![Arc::clone(&m.value)]
+                };
+                for (i, arg) in args.iter().enumerate() {
+                    assert!(visited.iter().any(|v| Arc::ptr_eq(v, arg)), "{arg}");
+                    if i > 0 {
+                        saw_covar_arg1 |= arg.exists(|e| {
+                            Ok(e.downcast_ref::<Column>()
+                                .is_some_and(|c| c.name() == "i64_v"))
+                        })?;
+                        saw_string_agg_sep |=
+                            arg.downcast_ref::<Literal>().is_some_and(|l| {
+                                l.value().try_as_str().flatten() == Some(",")
+                            });
+                    }
+                }
+                if let Some(mask) = &m.mask {
+                    assert!(visited.iter().any(|v| Arc::ptr_eq(v, mask)), "{mask}");
+                }
+            }
+            let mut seen = 0;
+            let stop = w.apply_expressions(&mut |_| {
+                seen += 1;
+                Ok(TreeNodeRecursion::Stop)
+            })?;
+            assert_eq!((stop, seen), (TreeNodeRecursion::Stop, 1));
+            Ok(TreeNodeRecursion::Continue)
+        })?;
         assert!(
             !streaming.exists(|p| Ok(admission::windows(p.as_ref()).is_some()))?,
             "unexpected general window fallback:\n{display}"
@@ -3155,6 +3171,10 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
             }
         }
     }
+    assert!(
+        saw_covar_arg1 && saw_string_agg_sep,
+        "expected apply_expressions to visit COVAR_SAMP i64_v and STRING_AGG ','"
+    );
 
     for measure in [
         "AVG(f64_v + 1.0)",

@@ -126,7 +126,6 @@ pub(super) fn make_vm_navigation_aggregate(
                 col(col_name),
                 lit(ScalarValue::UInt64(Some(depth as u64))),
                 lit(default_value),
-                lit(true),
                 col(classifier_column),
             ],
         ),

@@ -1375,13 +1375,7 @@ mod grouped_output_tests {
             .with_navigation_offsets(nav);
         let aggregate = AggregateFunction::new_udf(
             func,
-            vec![
-                col(col_name),
-                lit(1_u64),
-                lit(42_i64),
-                is_matched_expr(),
-                is_matched_expr(),
-            ],
+            vec![col(col_name), lit(1_u64), lit(42_i64), is_matched_expr()],
             false,
             None,
             vec![sequence_sort_expr()],

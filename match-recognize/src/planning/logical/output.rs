@@ -251,7 +251,7 @@ fn direct_shift_summary<'a>(
     let params = &aggregate.params;
     if params.filter.is_some()
         || !matches!(params.order_by.as_slice(), [sort] if is_internal_sequence_ordering(sort))
-        || !(params.args.len() == 5 || params.args.len() == 7)
+        || !(params.args.len() == 4 || params.args.len() == 6)
     {
         return None;
     }
@@ -269,9 +269,6 @@ fn direct_shift_summary<'a>(
     if is_reserved_internal_column_name(&column.name) {
         return None;
     }
-    if params.args[3] != is_matched_expr() {
-        return None;
-    }
     let offset = parse_shift_offset_expr(&params.args[1])?;
     let physical_shift = if is_prev {
         offset.checked_neg()?
@@ -279,15 +276,15 @@ fn direct_shift_summary<'a>(
         offset
     };
     let default_value = extract_literal_default(&params.args[2], target_type)?;
-    let mask = &params.args[4];
+    let mask = &params.args[3];
     let classifier =
         assigned_classifier(mask).or_else(|| explicit_edge_classifier(mask))?;
-    let (last, logical_offset) = if params.args.len() == 7 {
-        let Expr::Literal(ScalarValue::Boolean(Some(is_first)), _) = &params.args[5]
+    let (last, logical_offset) = if params.args.len() == 6 {
+        let Expr::Literal(ScalarValue::Boolean(Some(is_first)), _) = &params.args[4]
         else {
             return None;
         };
-        let lo = parse_logical_offset_expr(&params.args[6])?;
+        let lo = parse_logical_offset_expr(&params.args[5])?;
         (!is_first, lo)
     } else {
         (true, 0)

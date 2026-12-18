@@ -167,14 +167,34 @@ fn prepared_integer_comparisons_require_lossless_domains_and_exact_literals() ->
         ),
         &schema,
     )?);
+    for value in [0_i64, i64::MIN] {
+        assert!(
+            same_prepared_expression(
+                &compare(col("wide"), Operator::Eq, lit(value)),
+                &compare(
+                    cast(col("wide"), DataType::Decimal128(20, 0)),
+                    Operator::Eq,
+                    lit(ScalarValue::Decimal128(Some(i128::from(value)), 20, 0)),
+                ),
+                &schema,
+            )?,
+            "lossless Int64 -> Decimal128(20, 0) for {value}"
+        );
+    }
     for (column, target) in [
         ("wide", DataType::Int32),
         ("wide", DataType::UInt64),
         ("unsigned", DataType::Int64),
         ("wide", DataType::Float64),
-        ("wide", DataType::Decimal128(20, 0)),
+        ("wide", DataType::Decimal128(18, 0)),
+        ("unsigned", DataType::Decimal128(19, 0)),
     ] {
-        let actual = compare(col(column), Operator::Eq, lit(0_i64));
+        let source_type = schema.field_with_unqualified_name(column)?.data_type();
+        let actual = compare(
+            col(column),
+            Operator::Eq,
+            lit(ScalarValue::Int64(Some(0)).cast_to(source_type)?),
+        );
         let retained = compare(
             cast(col(column), target.clone()),
             Operator::Eq,

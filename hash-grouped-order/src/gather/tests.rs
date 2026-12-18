@@ -1129,17 +1129,15 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
         shared_plans[1],
         Some(ByteViewColumnPlan::Shared {
             any_nulls: true,
-            ref buffers,
-            ..
-        }) if buffers.len() == build_values.data_buffers().len()
+            ref remap,
+        }) if remap.buffers.len() == build_values.data_buffers().len()
     ));
     assert!(matches!(
         shared_plans[2],
         Some(ByteViewColumnPlan::Shared {
             any_nulls: true,
-            ref buffers,
-            ..
-        }) if buffers.len() == num_batches
+            ref remap,
+        }) if remap.buffers.len() == num_batches
     ));
     assert!(byte_view_plans_allocated_bytes(&shared_plans) > 0);
 
@@ -1207,11 +1205,74 @@ async fn precomputed_byte_view_plans_share_compact_and_inline() -> Result<()> {
         None,
         None,
     )?;
+    let mut bucket = BatchBucketPlan::new(num_batches, rows.len());
+    bucket.build(num_batches, &rows);
+    let out_bounded_bucketed = columns_from_rows(
+        &batches,
+        &rows,
+        |_| None,
+        false,
+        Some(&bounded_plans),
+        Some(&bucket),
+        None,
+    )?;
     let unplanned =
         columns_from_rows(&batches, &rows, |_| None, false, None, None, None)?;
-    for (actual, expected) in out_bounded.iter().zip(&unplanned) {
+    for ((actual, bucketed), expected) in out_bounded
+        .iter()
+        .zip(&out_bounded_bucketed)
+        .zip(&unplanned)
+    {
         assert_eq!(actual.to_data(), expected.to_data());
+        assert_eq!(bucketed.to_data(), expected.to_data());
     }
+    // Dense gather where `shared_col` exceeds `copy_limit` reuses `remap.buffers`
+    // zero-copy across sequential and bucketed paths, while `frag_col` compacts.
+    let dense_rows: Vec<_> = (0..num_batches)
+        .flat_map(|b| (2..10).map(move |r| RowRef::new(b as u32, r as u32)))
+        .collect();
+    let mut dense_bucket = BatchBucketPlan::new(num_batches, dense_rows.len());
+    dense_bucket.build(num_batches, &dense_rows);
+    let dense_seq = columns_from_rows(
+        &batches,
+        &dense_rows,
+        |_| None,
+        false,
+        Some(&bounded_plans),
+        None,
+        None,
+    )?;
+    let dense_bkt = columns_from_rows(
+        &batches,
+        &dense_rows,
+        |_| None,
+        false,
+        Some(&bounded_plans),
+        Some(&dense_bucket),
+        None,
+    )?;
+    let bounded_shared_a = dense_seq[1]
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    let bounded_shared_b = dense_bkt[1]
+        .as_any()
+        .downcast_ref::<StringViewArray>()
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        bounded_shared_a.data_buffers(),
+        bounded_shared_b.data_buffers()
+    ));
+    assert_eq!(bounded_shared_a.to_data(), bounded_shared_b.to_data());
+    assert_eq!(
+        out_bounded_bucketed[2]
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .unwrap()
+            .data_buffers()
+            .len(),
+        1
+    );
 
     let inline_a = out_a[0].as_any().downcast_ref::<StringViewArray>().unwrap();
     let shared_a = out_a[1].as_any().downcast_ref::<StringViewArray>().unwrap();

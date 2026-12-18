@@ -16,7 +16,8 @@
 //! Helpers used by more than one runtime component.
 //!
 //! Buffer management remains in `storage`, asynchronous polling in `stream`,
-//! NFA execution in `matching`, and partition scheduling in `processor`.
+//! NFA execution and partition scheduling in `matching`, and deferred history
+//! evaluation in `deferred`.
 
 pub(crate) mod compaction;
 pub(crate) mod coordinates;

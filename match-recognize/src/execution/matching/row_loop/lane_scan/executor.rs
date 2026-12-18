@@ -802,7 +802,7 @@ impl MatchAwareLaneEffects<'_, '_, '_, '_> {
                                 .current_match_sequence_number,
                             match_number: engine.next_match_number,
                         };
-                        if let Some(accepted) = predicate.evaluate_direct_row(
+                        if let Some(accepted) = predicate.evaluate_direct_row::<false>(
                             direct_row,
                             scratch.registers,
                             navigation,

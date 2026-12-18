@@ -246,7 +246,6 @@ mod tests {
             col("price"),
             lit(ScalarValue::UInt64(Some(1))),
             lit(ScalarValue::Null),
-            matcher_mask.clone(),
             matcher_mask,
         ];
         assert!(!aggregate_references_semantic_metadata(&prev(base.clone())));

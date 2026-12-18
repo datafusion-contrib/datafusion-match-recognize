@@ -231,16 +231,16 @@ impl<'a> ClosedDirectDriver<'a> {
         } else {
             let mut entries = SmallVec::<[(usize, u64, BoolColKind); 8]>::new();
             let active_cols = variant.active_symbol_columns().columns();
-            for symbol in symbols.physical_symbols() {
-                let index = symbol.id.index();
+            for &id in symbols.physical_symbols() {
+                let index = id.index();
                 if index >= u64::BITS as usize {
                     return None;
                 }
                 let bit = 1u64 << index;
-                if !symbol.publishes_match || symbols.eager_bitmap & bit != 0 {
+                if symbols.eager_bitmap & bit != 0 {
                     continue;
                 }
-                let col = active_cols.iter().find(|c| c.id == symbol.id)?;
+                let col = active_cols.iter().find(|c| c.id == id)?;
                 entries.push((col.column.index(), bit, BoolColKind::StaticSymbol));
             }
             for &id in symbols.static_precheck_ids() {

@@ -807,9 +807,11 @@ impl BoundExprLowerer<'_> {
         let value_expr = if input_value_field.is_none() && !offset_value.is_zero() {
             // Non-zero PREV/NEXT can step onto leading/trailing halo rows whose
             // `__mr_match_sequence_number` carries internal sentinels (`-d` /
-            // `MAX_VALID_MATCH_SEQUENCE_NUMBER + d`). Mask out-of-match rows to
-            // SQL NULL so sentinels never leak or overflow user expressions.
-            Self::mask_halo_sequence_number(value.expr)?
+            // `MAX_VALID_MATCH_SEQUENCE_NUMBER + d`) and whose `__mr_excluded`
+            // is encoded as non-null `false`. Mask out-of-match rows to SQL
+            // NULL so internal halo values never leak or overflow user
+            // expressions (consistent with `CLASSIFIER()`).
+            Self::mask_halo_row_metadata(value.expr)?
         } else {
             value.expr
         };
@@ -903,7 +905,7 @@ impl BoundExprLowerer<'_> {
                     .map(classifier_mask_expr)
                     .unwrap_or_else(is_matched_expr)
             };
-            let mut args = vec![value_expr, offset_lit, default, is_matched_expr(), mask];
+            let mut args = vec![value_expr, offset_lit, default, mask];
             if let Some((is_first, logical_offset)) = compound_anchor {
                 args.extend([lit(is_first), lit(logical_offset.as_u64())]);
             }
@@ -984,10 +986,14 @@ impl BoundExprLowerer<'_> {
         Ok(out)
     }
 
-    fn mask_halo_sequence_number(expr: Expr) -> Result<Expr> {
+    fn mask_halo_row_metadata(expr: Expr) -> Result<Expr> {
         let seq_name = MatchMetadataColumn::MatchSequenceNumber.as_ref();
+        let excluded_name = MatchMetadataColumn::Excluded.as_ref();
         expr.transform_up(|node| match node {
-            Expr::Column(col) if col.relation.is_none() && col.name == seq_name => {
+            Expr::Column(col)
+                if col.relation.is_none()
+                    && (col.name == seq_name || col.name == excluded_name) =>
+            {
                 Ok(Transformed::yes(Expr::Case(Case::new(
                     None,
                     vec![(

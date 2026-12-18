@@ -22,7 +22,8 @@ use crate::execution::classification::{
     StaticRule, is_strict_comparison,
 };
 use crate::execution::physical::classification::{
-    comparison_expr, comparison_type, membership, raw_column, typed_literal,
+    comparison_expr, comparison_type, is_current_column, membership, raw_column,
+    typed_literal,
 };
 use datafusion::arrow::datatypes::{DataType, Schema};
 use datafusion::common::ScalarValue;
@@ -51,7 +52,7 @@ pub(super) fn bind_neighbor(
         .map_or((col, 0, None), |(source, shift, default)| {
             (source, *shift, default.clone())
         });
-    (source.index() < width).then_some(())?;
+    is_current_column(source.index(), width, shifts).then_some(())?;
     Some(Neighbor {
         column: raw_column(raw, source)?,
         shift,
@@ -175,7 +176,7 @@ fn validate_coalesce_column<'a>(
     original: &'a Schema,
 ) -> Option<(&'a DataType, Option<&'a ScalarValue>)> {
     let source = shifts.get(&col.index()).map_or(col, |(src, ..)| src);
-    if source.index() >= width {
+    if !is_current_column(source.index(), width, shifts) {
         return None;
     }
     let ty = original.fields().get(col.index())?.data_type();
@@ -314,7 +315,7 @@ pub(super) fn bind_coalesce_comparison(
             let coalesced_shift =
                 shifts.get(&coalesced.index()).map_or(0, |(_, s, _)| *s);
             let other_shift = shifts.get(&other_col.index()).map_or(0, |(_, s, _)| *s);
-            if other_source.index() >= width
+            if !is_current_column(other_source.index(), width, shifts)
                 || (coalesced_shift != 0 && other_shift != 0)
                 || original.fields().get(other_col.index())?.data_type() != ty
                 || original.fields().get(other_source.index())?.data_type() != ty
@@ -377,6 +378,7 @@ pub(super) fn bind_coalesce_comparison(
 fn existing_raw_column(
     raw: &[ProjectionExpr],
     operand: &Arc<dyn PhysicalExpr>,
+    shifts: &ShiftMap,
     width: usize,
     excluded: &HashSet<usize>,
 ) -> Option<usize> {
@@ -386,7 +388,9 @@ fn existing_raw_column(
     raw.iter().enumerate().position(|(i, e)| {
         !excluded.contains(&i)
             && e.expr.eq(operand)
-            && collect_columns(&e.expr).iter().all(|c| c.index() < width)
+            && collect_columns(&e.expr)
+                .iter()
+                .all(|c| is_current_column(c.index(), width, shifts))
     })
 }
 
@@ -425,7 +429,7 @@ fn bind_null_atom(
             null,
         ));
     }
-    let column = existing_raw_column(raw, arg, width, excluded)?;
+    let column = existing_raw_column(raw, arg, shifts, width, excluded)?;
     Some(StaticAtom::IsNull(
         Neighbor {
             column,
@@ -531,7 +535,7 @@ pub(super) fn bind_atom(
 ) -> Option<StaticAtom> {
     let expr = membership(expr);
     let bind_current = |col: &Column, raw: &mut Vec<ProjectionExpr>| {
-        (col.index() < width).then_some(())?;
+        is_current_column(col.index(), width, shifts).then_some(())?;
         raw_column(raw, col)
     };
     Some(if let Some(lit) = expr.downcast_ref::<Literal>() {
@@ -565,13 +569,13 @@ pub(super) fn bind_atom(
         let neighbor = bind_neighbor(col, shifts, width, raw)?;
         neighbor_literal_atom(&neighbor, op, value)
     } else if let Some((operand, op, lit)) = comparison_expr(expr)
-        && let Some(column) = existing_raw_column(raw, operand, width, excluded)
+        && let Some(column) = existing_raw_column(raw, operand, shifts, width, excluded)
     {
         let ty = raw[column].expr.data_type(original).ok()?;
         let value = typed_literal(&ty, lit)?;
         StaticClassification::supports_comparison(op, &value).then_some(())?;
         StaticAtom::Literal(column, op, value)
-    } else if let Some(column) = existing_raw_column(raw, expr, width, excluded)
+    } else if let Some(column) = existing_raw_column(raw, expr, shifts, width, excluded)
         && raw[column].expr.data_type(original).ok() == Some(DataType::Boolean)
     {
         StaticAtom::Literal(column, Operator::Eq, ScalarValue::Boolean(Some(true)))
@@ -579,7 +583,7 @@ pub(super) fn bind_atom(
         let binary = expr.downcast_ref::<BinaryExpr>()?;
         let left = binary.left().downcast_ref::<Column>()?;
         let right = binary.right().downcast_ref::<Column>()?;
-        let (current, op, shifted) = if left.index() < width {
+        let (current, op, shifted) = if is_current_column(left.index(), width, shifts) {
             (left, *binary.op(), right)
         } else {
             (right, binary.op().swap()?, left)

@@ -92,7 +92,7 @@ SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
     MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
     ONE ROW PER MATCH
     PATTERN (A+)
-    DEFINE A AS LAST(A.v) * 0 >= 0
+    DEFINE A AS MIN(A.v) * 0 >= 0
 )
 ----
 1 1 3
@@ -204,7 +204,7 @@ SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
     MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
     ONE ROW PER MATCH
     PATTERN (A+)
-    DEFINE A AS TRUNC(LAST(A.v)) >= 0
+    DEFINE A AS TRUNC(FIRST(A.v)) >= 0
 )
 ----
 1 1 3
@@ -232,7 +232,7 @@ SELECT mn, s, e FROM wp07_nan MATCH_RECOGNIZE (
     MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
     ONE ROW PER MATCH
     PATTERN (A+)
-    DEFINE A AS LAST(A.v) > CAST('Infinity' AS DOUBLE)
+    DEFINE A AS MIN(A.v) > CAST('Infinity' AS DOUBLE)
 )
 ----
 1 1 1

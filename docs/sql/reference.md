@@ -211,11 +211,12 @@ input-only expressions, volatile values, volatile partition or ordering keys,
 and `MATCH_NUMBER()`. Only forms referencing row-scoped metadata
 (`CLASSIFIER()`, `MATCH_SEQUENCE_NUMBER()`, or `EXCLUDED()`) keep
 candidate-bounded `PREV` (targets before the candidate start return the
-default). `NEXT` reads forward to the end of the SQL partition and masks
-out-of-match `MATCH_SEQUENCE_NUMBER()` values to `NULL`. Missing history always
-remains distinct from a reachable row containing SQL `NULL`. See the
-[predicate reference](../runtime/predicates.md) and
-[state reference](../runtime/match_state.md) for execution details;
+default). `NEXT` reads forward to the end of the SQL partition, and
+`PREV`/`NEXT` over row-scoped metadata mask out-of-match halo
+`MATCH_SEQUENCE_NUMBER()` and `EXCLUDED()` values to `NULL` (consistent with
+`CLASSIFIER()`). Missing history always remains distinct from a reachable row
+containing SQL `NULL`. See the [predicate reference](../runtime/predicates.md)
+and [state reference](../runtime/match_state.md) for execution details;
 `MEASURES` use the shared selected-output implementation.
 
 ## Expressions and functions

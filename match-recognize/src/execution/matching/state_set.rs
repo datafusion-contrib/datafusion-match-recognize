@@ -29,7 +29,8 @@
 use super::PatternMatcher;
 use crate::core::{AbsoluteRow, AggregateValue};
 use crate::execution::common::memory::try_reserve_accounted;
-use crate::execution::matching::path::{PathNode, PathNodeIndex, PathStepEquivalence};
+use crate::execution::deferred::DeferredHistoryProjection;
+use crate::execution::matching::path::{PathNode, PathNodeIndex};
 use crate::execution::matching::row_loop::state::WorkGovernor;
 use crate::execution::matching::row_loop::types::ActiveThread;
 use crate::nfa::{AutomatonStateId, CompiledAutomaton};
@@ -290,7 +291,7 @@ impl PathEquivalenceCheck {
     pub(crate) fn advance(
         &mut self,
         node_arena: &[PathNode],
-        history: &dyn PathStepEquivalence,
+        history: &DeferredHistoryProjection,
         completed: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<Option<bool>> {
         for _ in 0..HISTORY_EQUIVALENCE_BATCH_SIZE {

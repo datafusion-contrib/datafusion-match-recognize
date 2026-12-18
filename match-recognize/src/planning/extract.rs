@@ -125,27 +125,12 @@ fn managed_window_target(
         WindowFunctionDefinition::AggregateUDF(udf)
             if udf.as_ref() == udaf::mr_prev_udaf().as_ref() =>
         {
-            let [
-                _,
-                Expr::Literal(offset, _),
-                _,
-                is_matched,
-                mask,
-                logical_offset @ ..,
-            ] = args
-            else {
+            let [_, Expr::Literal(offset, _), _, mask, logical_offset @ ..] = args else {
                 return None;
             };
             let offset =
                 crate::planning::bound_expr_lowering::literal_nonnegative_u64(offset)?;
-            let is_matched_ok = *is_matched
-                == crate::planning::logical::is_matched_expr()
-                || *is_matched == valid_match_row_expr()
-                || matches!(
-                    is_matched,
-                    Expr::Literal(ScalarValue::Boolean(Some(true)), _)
-                );
-            if !is_matched_ok || !matches_mask(mask) {
+            if !matches_mask(mask) {
                 return None;
             }
             match logical_offset {
@@ -631,7 +616,6 @@ mod tests {
                 col("x"),
                 lit(offset),
                 lit(-1_i64),
-                valid_match_row_expr(),
                 mask,
                 lit(true),
                 lit(1_u64),

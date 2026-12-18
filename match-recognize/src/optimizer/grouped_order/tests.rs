@@ -500,11 +500,13 @@ async fn upstream_window_feeding_matcher_rewrites_sort_while_downstream_does_not
     let ctx = context()?;
     let cfg = ConfigOptions::default();
 
-    // Upstream CTE window feeding MATCH_RECOGNIZE on the same partition/order:
-    // its SortExec becomes HashGroupedOrderExec(emit=PartitionKeyOrder).
+    // Upstream CTE window feeding MATCH_RECOGNIZE on the same partition/order
+    // (using ROW_NUMBER(), which stays an upstream window rather than lowering
+    // into matcher-owned physical offsets): its SortExec becomes
+    // HashGroupedOrderExec(emit=PartitionKeyOrder).
     let upstream_sql = "WITH stepped AS (
             SELECT p, seq, v,
-                   LAG(v) OVER (PARTITION BY p ORDER BY seq) AS prev_v
+                   ROW_NUMBER() OVER (PARTITION BY p ORDER BY seq) AS rn
             FROM ticks
         )
         SELECT p, seq, v FROM stepped MATCH_RECOGNIZE (
@@ -512,7 +514,7 @@ async fn upstream_window_feeding_matcher_rewrites_sort_while_downstream_does_not
             ALL ROWS PER MATCH
             AFTER MATCH SKIP PAST LAST ROW
             PATTERN (UP+)
-            DEFINE UP AS prev_v IS NOT NULL AND v > prev_v
+            DEFINE UP AS rn > 1 AND v > 0
         )
         ORDER BY p, seq";
     let original = ctx.sql(upstream_sql).await?.create_physical_plan().await?;
@@ -1664,6 +1666,102 @@ async fn pre_window_factoring_c28_drops_wide_strings_and_preserves_prev_semantic
                 .values(),
             &[3]
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn through_alias_projection_skips_lambda_sort_keys() -> Result<()> {
+    use datafusion::arrow::array::{ArrayRef, AsArray, Int64Array, ListArray};
+    use datafusion::arrow::buffer::OffsetBuffer;
+    use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_plan::displayable;
+    use datafusion::physical_plan::projection::ProjectionExec;
+
+    let ctx = context()?;
+    let p: ArrayRef = Arc::new(Int64Array::from(vec![2, 1, 1, 1, 2, 1]));
+    let ts: ArrayRef = Arc::new(Int64Array::from(vec![1, 1, 2, 1, 1, 1]));
+    let arr: ArrayRef = Arc::new(ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Int64, false)),
+        OffsetBuffer::from_lengths([1; 6]),
+        Arc::new(Int64Array::from(vec![50, 30, 5, 10, 40, 20])),
+        None,
+    )?);
+    ctx.register_batch(
+        "t",
+        RecordBatch::try_from_iter([("p", p), ("ts", ts), ("arr", arr)])?,
+    )?;
+    let cases = [
+        ("v_str", "'tag' AS tag", "tag"),
+        ("v_int", "999 AS x", "x"),
+        ("v_col", "p AS x", "x"),
+    ];
+    let mut setup = vec![
+        "SET datafusion.execution.target_partitions = 1".to_string(),
+        "SET datafusion.sql_parser.enable_subquery_sort_elimination = false".to_string(),
+        "SET datafusion.sql_parser.dialect = 'databricks'".to_string(),
+    ];
+    for (view, extra, _) in cases {
+        setup.push(format!(
+            "CREATE VIEW {view} AS SELECT p, ts, arr, {extra} FROM \
+             (SELECT p, ts, arr FROM t ORDER BY p ASC NULLS LAST, ts ASC NULLS LAST, \
+              array_transform(arr, x -> x + 1) ASC NULLS LAST) AS s"
+        ));
+    }
+    setup.push("SET datafusion.sql_parser.dialect = 'generic'".to_string());
+    for stmt in &setup {
+        ctx.sql(stmt).await?.collect().await?;
+    }
+
+    let cfg = ConfigOptions::default();
+    for (view, _, col) in cases {
+        let sql = format!(
+            "SELECT p, ts, pos, arr, {col} FROM {view} MATCH_RECOGNIZE ( \
+             PARTITION BY p ORDER BY ts MEASURES COUNT(*) AS pos \
+             ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS true) ORDER BY p, pos"
+        );
+        let orig = ctx.sql(&sql).await?.create_physical_plan().await?;
+        let proj = matcher(&orig)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected matcher in {view}:\n{}",
+                    displayable(orig.as_ref()).indent(true)
+                )
+            })
+            .children()[0];
+        let proj = proj.downcast_ref::<ProjectionExec>().unwrap_or_else(|| {
+            panic!(
+                "expected ProjectionExec below matcher in {view}:\n{}",
+                displayable(orig.as_ref()).indent(true)
+            )
+        });
+        assert!(
+            proj.expr().len() == 4
+                && proj
+                    .input()
+                    .downcast_ref::<SortExec>()
+                    .is_some_and(|sort| sort.expr().len() == 3),
+            "expected 4-column ProjectionExec -> 3-key SortExec in {view}:\n{}",
+            displayable(orig.as_ref()).indent(true)
+        );
+        let rewritten = optimize(Arc::clone(&orig), &cfg)?;
+        assert!(group(&rewritten).is_none() && Arc::ptr_eq(&orig, &rewritten));
+        check_plan_tree_sanity(&rewritten, &cfg.optimizer)?;
+        let schema = rewritten.schema();
+        let expected = collect(reset_plan_states(orig)?, ctx.task_ctx()).await?;
+        let actual = collect(reset_plan_states(rewritten)?, ctx.task_ctx()).await?;
+        let actual = concat_batches(&schema, &actual)?;
+        assert_eq!(actual, concat_batches(&schema, &expected)?, "{view}");
+        let col_i64 = |i| actual.column(i).as_primitive::<Int64Type>().values();
+        assert_eq!(col_i64(0), &[1, 1, 1, 1, 2, 2], "{view}");
+        assert_eq!(col_i64(1), &[1, 1, 1, 2, 1, 1], "{view}");
+        assert_eq!(col_i64(2), &[1, 2, 3, 4, 1, 2], "{view}");
+        let list = actual.column(3).as_list::<i32>();
+        let elems: Vec<i64> = (0..actual.num_rows())
+            .map(|i| list.value(i).as_primitive::<Int64Type>().value(0))
+            .collect();
+        assert_eq!(elems, [10, 20, 30, 5, 40, 50], "{view}");
     }
     Ok(())
 }

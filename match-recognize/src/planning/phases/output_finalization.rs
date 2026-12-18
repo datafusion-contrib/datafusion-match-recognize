@@ -189,7 +189,7 @@ pub(crate) fn finalize_output_with_navigation_offsets(
 /// windows run after it so buffer rows cannot change or fail their evaluation.
 ///
 /// `ONE ROW PER MATCH` is the exception. Its `PREV` and `NEXT` aggregates need
-/// the buffer and distinguish real rows with their `is_matched` argument.
+/// the buffer and distinguish real rows with their classifier mask argument.
 /// Native `FIRST_VALUE`/`LAST_VALUE` and ordinary aggregates exclude buffer
 /// rows through their own filters. Retaining an empty-match marker row still
 /// creates the output group even though no value passes those filters.

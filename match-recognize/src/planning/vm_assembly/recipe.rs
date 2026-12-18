@@ -609,11 +609,8 @@ impl NavigationRequest {
                         Expr::Literal(ScalarValue::UInt64(Some(offset)), _),
                         Expr::Literal(default, _),
                         mask,
-                        valid,
                     ],
-                ) if supported_mask(mask) && supported_mask(valid) => {
-                    (column, *offset, false, Some(default))
-                }
+                ) if supported_mask(mask) => (column, *offset, false, Some(default)),
                 (
                     Prev,
                     [
@@ -621,13 +618,10 @@ impl NavigationRequest {
                         Expr::Literal(ScalarValue::UInt64(Some(0)), _),
                         Expr::Literal(default, _),
                         mask,
-                        valid,
                         Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
                         Expr::Literal(ScalarValue::UInt64(Some(offset)), _),
                     ],
-                ) if supported_mask(mask) && supported_mask(valid) => {
-                    (column, *offset, *is_first, Some(default))
-                }
+                ) if supported_mask(mask) => (column, *offset, *is_first, Some(default)),
                 _ => return None,
             };
         let offset = usize::try_from(offset).ok()?;

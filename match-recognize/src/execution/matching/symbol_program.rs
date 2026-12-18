@@ -130,11 +130,6 @@ impl ExecutableSymbolEvaluator {
     }
 
     #[inline]
-    pub(crate) const fn has_bound_source(&self) -> bool {
-        matches!(self, Self::Incremental(_) | Self::History(Some(_)))
-    }
-
-    #[inline]
     pub(crate) const fn mode(&self) -> SymbolEvalMode {
         match self {
             Self::Static => SymbolEvalMode::Static,

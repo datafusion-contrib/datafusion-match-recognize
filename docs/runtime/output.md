@@ -135,13 +135,15 @@ non-NULL literal reads the selected-row sequence directly. Excluded rows
 contribute before output filtering; empty matches count zero. Unmatched rows
 retain NULL measure values through their final projection.
 This avoids a separate DataFusion window for information already encoded by
-the matcher. Value-dependent and symbol-qualified running counts use the
-selected-row windows described above; simple Boolean filters can also qualify
-for streaming evaluation. `DISTINCT`, aggregate `ORDER BY`, and counts with
-fallible or volatile arguments retain ordinary DataFusion window/aggregate
-evaluation (explicit `FINAL` modifiers are rejected during SQL parsing; see
-[unsupported constructs](../sql/reference.md#unsupported-constructs) and the
-[porting guide](../sql/porting.md#rewrite-unsupported-selection-features)).
+the matcher. Value-dependent, symbol-qualified, and streaming-eligible
+`DISTINCT` running counts use the selected-row windows described above
+(`DISTINCT` uses the generic `Accumulator` path; simple Boolean filters also
+qualify for streaming evaluation). Unsupported `DISTINCT` UDAFs (lacking a
+row-by-row `Accumulator`), aggregate `ORDER BY`, `IGNORE NULLS`, complex
+filters, and non-direct/fallible/volatile arguments retain ordinary DataFusion
+window evaluation (explicit `FINAL` modifiers are rejected during SQL parsing;
+see [unsupported constructs](../sql/reference.md#unsupported-constructs) and
+the [porting guide](../sql/porting.md#rewrite-unsupported-selection-features)).
 
 <a id="partition-end-terminal-row"></a>
 
@@ -205,7 +207,7 @@ and `AFTER MATCH SKIP`.
 | Row counts | Direct (`DirectCount` / shared) | `COUNT(*)` and `COUNT(symbol.*)`; an empty descriptor list still publishes one representative row per match. |
 | Input endpoints | Direct (`DirectEdge`) | `FIRST`/`LAST` with literal logical offsets `0..=256` (`MAX_DIRECT_EDGE_OFFSET = 256`), physical `PREV`/`NEXT` (checked separately for physical shift bounds and optional literal defaults), and compound `PREV`/`NEXT(FIRST/LAST(...))` over retained match and partition history without emitting synthetic navigation buffer rows. Missing symbols or out-of-bounds targets yield `NULL` or the literal default while preserving in-bounds SQL `NULL`s. Logical offsets `> 256` retain ordinary evaluation. |
 | Metadata endpoints | Direct | Bare or `FIRST`/`LAST` `CLASSIFIER()` and `MATCH_SEQUENCE_NUMBER()`. Nonempty bare metadata selects the last assigned row; `FIRST`/`LAST` include excluded rows. For an empty match, bare sequence number is `1` and classifier / explicit `FIRST`/`LAST` metadata are `NULL`. |
-| Numeric reductions | Direct (`DirectSliceAgg` / `DirectRegister`) | `SUM`, `MIN`, `MAX`, and `AVG` on `Int32`, `Int64`, `Float32`, `Float64`, and `Decimal128`, subject to supported result types (`Float32` requires `Float64` results; decimal-result `AVG` requires precision at most 25 and nonnegative scale). Infallible widening casts from `Int32` to `Int64`, and from `Int32`, `Int64`, `Float32`, or `Decimal128` to `Float64`, are also admitted. `DirectRegister` forwards an already-computed `DEFINE` register from a winning candidate; `DirectSliceAgg` reduces assigned rows from the elected match. Both include excluded assignments and skip `NULL`s (empty selection gives `NULL`). |
+| Numeric & temporal reductions | Direct (`DirectSliceAgg` / `DirectRegister`) | `SUM`, `MIN`, `MAX`, and `AVG` on `Int32`, `Int64`, `Float32`, `Float64`, and `Decimal128`, plus `MIN` and `MAX` on temporal word types (`Date32`, `Date64`, `Time32(Second)`/`Time32(Millisecond)`, `Time64(Microsecond)`/`Time64(Nanosecond)`, `Timestamp`, and `Duration`), subject to supported result types (`Float32` requires `Float64` results; decimal-result `AVG` requires precision at most 25 and nonnegative scale). Infallible widening casts from `Int32` to `Int64`, and from `Int32`, `Int64`, `Float32`, or `Decimal128` to `Float64`, are also admitted. `DirectRegister` forwards an already-computed `DEFINE` register from a winning candidate; `DirectSliceAgg` reduces assigned rows from the elected match. Both include excluded assignments and skip `NULL`s (empty selection gives `NULL`). |
 | Column counts | Direct (`DirectSliceAgg` / `DirectRegister` / `DirectCount`) | `COUNT(column)` on any validated Arrow type with physical validity (excluding `Null`, `Dictionary`, `RunEndEncoded`, and `Union`). Required columns without a reused `DEFINE` register lower to `DirectCount`; nullable columns count physical validity bits without copying values (empty selection gives `0`). |
 | General measures | DataFusion aggregate | Any measure list with a user `FILTER`, `DISTINCT`, reduction `ORDER BY`, unsupported type/argument, or logical offset `> 256`. |
 

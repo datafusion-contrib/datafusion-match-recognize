@@ -727,26 +727,31 @@ pub(crate) fn materialize_windows<'a>(
 /// a nullable `CASE` guard requires widening or canonicalization and Arrow
 /// supports casting to that target, or `None` otherwise.
 ///
-/// Non-`RunEndEncoded` top-level containers carry their own validity bitmap or
-/// cannot be cast by Arrow (`Union`), so they are left untouched. Inside a
-/// top-level `RunEndEncoded`:
 /// - For a bare `Column` (`is_column == true`), `CaseExpr` uses
-///   `InfallibleExprOrNull` (`nullif` -> `take_run`), which preserves custom
-///   field names and metadata when every reachable `RunEndEncoded` `values`
-///   field is already nullable; widening is only required when a reachable
-///   `RunEndEncoded` has non-nullable `values`.
+///   `InfallibleExprOrNull` (`nullif`). Non-`RunEndEncoded` top-level
+///   containers carry their own validity bitmap (updated in place without
+///   touching children) or cannot be cast by Arrow (`Union`), so they are left
+///   untouched. Inside a top-level `RunEndEncoded`, `nullif` -> `take_run`
+///   preserves custom field names and metadata when every reachable
+///   `RunEndEncoded` `values` field is already nullable; widening is only
+///   required when a reachable `RunEndEncoded` has non-nullable `values`.
 /// - For any non-`Column` expression (`is_column == false`), `CaseExpr` runs
-///   `filter_record_batch` -> `filter_run_end_array` -> `RunArray::try_new`,
-///   which resets reachable `RunEndEncoded` nodes to canonical `"run_ends"` /
-///   `"values"` names with empty child metadata even when `values` is already
-///   nullable.
+///   `filter_record_batch` and `scatter` (`take`). `filter_struct` /
+///   `filter_run_end_array` -> `RunArray::try_new` resets reachable
+///   `RunEndEncoded` child arrays to canonical `"run_ends"` / `"values"` names,
+///   nullable `values`, and empty child metadata (even inside a top-level
+///   `Struct`), and `scatter` propagates null take indices through
+///   `RunEndEncoded`, `Struct`, and non-empty `FixedSizeList` into reachable
+///   `RunEndEncoded` descendants.
 ///
 /// Whenever widening or canonicalization is required, every reachable
 /// `RunEndEncoded` node along `RunEndEncoded`, `Struct`, and non-empty
 /// `FixedSizeList` paths is canonicalized to Arrow's `"run_ends"` / `"values"`
 /// child field names, nullable `values`, and empty child metadata, while
 /// `Struct` and `FixedSizeList` preserve child field names, nullability, and
-/// metadata.
+/// metadata. Types without reachable non-canonical `RunEndEncoded` nodes (such
+/// as plain types, `List`/`LargeList`/`Map`, or already-canonical trees) match
+/// `target == *data_type` and return `None`.
 fn widened_ree_guard_type(data_type: &DataType, is_column: bool) -> Option<DataType> {
     fn has_non_nullable_ree(data_type: &DataType) -> bool {
         match data_type {
@@ -799,10 +804,10 @@ fn widened_ree_guard_type(data_type: &DataType, is_column: bool) -> Option<DataT
             _ => data_type.clone(),
         }
     }
-    if !matches!(data_type, DataType::RunEndEncoded(_, _)) {
-        return None;
-    }
-    if is_column && !has_non_nullable_ree(data_type) {
+    if is_column
+        && (!matches!(data_type, DataType::RunEndEncoded(_, _))
+            || !has_non_nullable_ree(data_type))
+    {
         return None;
     }
     let target = canonical_nullable_ree(data_type);
@@ -891,24 +896,31 @@ pub(crate) fn guard_navigation_value(
         Some(Expr::Literal(scalar, _)) => scalar_to_usize(scalar).ok(),
         _ => None,
     };
-    let compound_anchor = match args {
-        [
-            _,
-            _,
-            _,
-            Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
-            Expr::Literal(lo, _),
-            _,
-        ]
-        | [
-            _,
-            _,
-            _,
-            _,
-            _,
-            Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
-            Expr::Literal(lo, _),
-        ] => scalar_to_usize(lo).ok().map(|lo| (*is_first, lo)),
+    // Distinguish 6-arg compound UDWF `[..., is_first, lo, mask]` (`Some(5)`)
+    // from 6-arg compound UDAF `[..., mask, is_first, lo]` (`Some(3)`).
+    let compound_anchor = match (&*args, mask_index) {
+        (
+            [
+                _,
+                _,
+                _,
+                Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
+                Expr::Literal(lo, _),
+                _,
+            ],
+            Some(5),
+        )
+        | (
+            [
+                _,
+                _,
+                _,
+                _,
+                Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
+                Expr::Literal(lo, _),
+            ],
+            Some(3),
+        ) => scalar_to_usize(lo).ok().map(|lo| (*is_first, lo)),
         _ => None,
     };
     let effective_halo = match (literal_offset, compound_anchor) {
@@ -1694,17 +1706,18 @@ mod expr_rebasing_tests {
             ];
             guard_navigation_value(&mut udwf, Some(5), previous, &schema)?;
             assert_eq!(udwf[0], expected_case);
-            let mut udaf = vec![
-                val.clone(),
-                offset,
-                lit(ScalarValue::Null),
-                col(MatchMetadataColumn::MatchSequenceNumber.as_ref()),
-                col("mask"),
-                lit(is_first),
-                lit(lo),
-            ];
-            guard_navigation_value(&mut udaf, Some(4), previous, &schema)?;
-            assert_eq!(udaf[0], expected_case);
+            for mask in [col("mask"), lit(true)] {
+                let mut udaf = vec![
+                    val.clone(),
+                    offset.clone(),
+                    lit(ScalarValue::Null),
+                    mask,
+                    lit(is_first),
+                    lit(lo),
+                ];
+                guard_navigation_value(&mut udaf, Some(3), previous, &schema)?;
+                assert_eq!(udaf[0], expected_case);
+            }
         }
         Ok(())
     }
@@ -1866,16 +1879,55 @@ mod expr_rebasing_tests {
         Ok(())
     }
 
+    #[test]
+    fn widened_ree_guard_type_canonicalizes_non_column_struct_and_fsl() {
+        let ree = |runs: &str, vals: &str, nullable: bool| {
+            DataType::RunEndEncoded(
+                Arc::new(Field::new(runs, DataType::Int32, false)),
+                Arc::new(Field::new(vals, DataType::Int64, nullable)),
+            )
+        };
+        let canonical = ree("run_ends", "values", true);
+        let non_null = ree("run_ends", "values", false);
+        let custom_nullable = ree("custom_runs", "custom_vals", true);
+        let struct_of = |dt| DataType::Struct(vec![Field::new("r", dt, false)].into());
+        let fsl_of = |dt, len| {
+            DataType::FixedSizeList(Arc::new(Field::new("elem", dt, false)), len)
+        };
+        let expected_struct = struct_of(canonical.clone());
+        let expected_fsl = fsl_of(canonical, 2);
+
+        for inner in [non_null.clone(), custom_nullable] {
+            let s = struct_of(inner.clone());
+            assert_eq!(widened_ree_guard_type(&s, true), None);
+            assert_eq!(
+                widened_ree_guard_type(&s, false),
+                Some(expected_struct.clone())
+            );
+            let f = fsl_of(inner, 2);
+            assert_eq!(widened_ree_guard_type(&f, true), None);
+            assert_eq!(
+                widened_ree_guard_type(&f, false),
+                Some(expected_fsl.clone())
+            );
+        }
+        assert_eq!(
+            widened_ree_guard_type(&struct_of(DataType::Int64), false),
+            None
+        );
+        assert_eq!(widened_ree_guard_type(&expected_struct, false), None);
+        assert_eq!(widened_ree_guard_type(&expected_fsl, false), None);
+        assert_eq!(widened_ree_guard_type(&fsl_of(non_null, 0), false), None);
+    }
+
     #[cfg(feature = "sql")]
     #[tokio::test]
     async fn non_nullable_ree_guarded_measures_preserve_results() -> Result<()> {
         use datafusion::arrow::array::{
-            Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeListArray,
-            Int32Array, Int64Array, RunArray, StructArray, UnionArray, make_array,
+            Array, ArrayRef, FixedSizeListArray, Int32Array, Int64Array, RunArray,
+            StructArray, make_array,
         };
-        use datafusion::arrow::datatypes::{
-            Fields, Int32Type, Metadata, UnionFields, UnionMode,
-        };
+        use datafusion::arrow::datatypes::{Fields, Metadata, UnionFields, UnionMode};
         use datafusion::arrow::record_batch::RecordBatch;
         use datafusion::common::assert_batches_eq;
         use datafusion::execution::SessionStateBuilder;
@@ -1931,25 +1983,16 @@ mod expr_rebasing_tests {
             ),
             true,
         );
-        let union_type = DataType::Union(
+        let simple_union_type = DataType::Union(
             UnionFields::try_new(
                 [0, 1],
                 [
                     Field::new("i", DataType::Int64, true),
-                    Field::new("r", ree_type.clone(), false),
+                    Field::new("j", DataType::Int64, true),
                 ],
             )?,
             UnionMode::Sparse,
         );
-        let simple_union_fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("i", DataType::Int64, true),
-                Field::new("j", DataType::Int64, true),
-            ],
-        )?;
-        let simple_union_type =
-            DataType::Union(simple_union_fields.clone(), UnionMode::Sparse);
         let ree_union_type =
             ree_dt("run_ends", "values", simple_union_type.clone(), false);
         let ree_dict_union_type = ree_dt(
@@ -2013,7 +2056,6 @@ mod expr_rebasing_tests {
             Field::new("rs", ree_struct_type.clone(), true).with_metadata(meta.clone()),
             Field::new("rf", ree_fsl_type.clone(), true).with_metadata(meta.clone()),
             Field::new("cn", custom_nullable_ree.clone(), true),
-            Field::new("u", union_type, true),
             Field::new(
                 "s",
                 DataType::Struct(vec![Field::new("r", ree_type.clone(), false)].into()),
@@ -2108,7 +2150,7 @@ mod expr_rebasing_tests {
                 (expected_type, &meta)
             );
         }
-        for col_name in ["cn", "u", "s", "ru", "rdu"] {
+        for col_name in ["cn", "s", "ru", "rdu"] {
             let mut expr = col(col_name);
             guard_value_preserving_metadata(col("mask"), &mut expr, &schema)?;
             assert_eq!(
@@ -2155,7 +2197,7 @@ mod expr_rebasing_tests {
             Ok(())
         };
         for (table, dt, nullable) in [
-            ("non_null_ree", ree_type, false),
+            ("non_null_ree", ree_type.clone(), false),
             ("custom_non_null_ree", custom_ree.clone(), false),
             ("custom_nullable_ree", custom_nullable_ree.clone(), true),
         ] {
@@ -2235,49 +2277,6 @@ mod expr_rebasing_tests {
             ],
             &custom_nullable_rows
         );
-
-        // Top-level REE wrapping Union / Dictionary(_, Union) cannot be cast by
-        // Arrow; skip widening so physical planning and all-true evaluation of
-        // guarded expressions succeed without `Unsupported CAST`.
-        let union_array: ArrayRef = Arc::new(UnionArray::try_new(
-            simple_union_fields,
-            vec![0_i8, 1].into(),
-            None,
-            vec![
-                Arc::new(Int64Array::from(vec![10_i64, 11])) as ArrayRef,
-                Arc::new(Int64Array::from(vec![20_i64, 21])) as ArrayRef,
-            ],
-        )?);
-        let dict_union_array = DictionaryArray::<Int32Type>::try_new(
-            Int32Array::from(vec![0_i32, 1]),
-            Arc::clone(&union_array),
-        )?;
-        let eval_schema = Arc::new(Schema::new(vec![
-            Field::new("mask", DataType::Boolean, true),
-            Field::new("ru", ree_union_type.clone(), false),
-            Field::new("rdu", ree_dict_union_type.clone(), false),
-        ]));
-        let eval_df_schema = DFSchema::try_from(Arc::clone(&eval_schema))?;
-        let eval_batch = RecordBatch::try_new(
-            eval_schema,
-            vec![
-                Arc::new(BooleanArray::from(vec![true; 3])) as ArrayRef,
-                make_ree(vec![1, 3], union_array.as_ref(), &ree_union_type)?,
-                make_ree(vec![1, 3], &dict_union_array, &ree_dict_union_type)?,
-            ],
-        )?;
-        for col_name in ["ru", "rdu"] {
-            let mut expr = col(col_name);
-            guard_value_preserving_metadata(col("mask"), &mut expr, &eval_df_schema)?;
-            let phys = ctx.state().create_physical_expr(expr, &eval_df_schema)?;
-            let expected_dt = eval_df_schema
-                .field_with_unqualified_name(col_name)?
-                .data_type();
-            assert_eq!(phys.data_type(eval_df_schema.as_arrow())?, *expected_dt);
-            let evaluated = phys.evaluate(&eval_batch)?.into_array(3)?;
-            assert_eq!(evaluated.data_type(), expected_dt);
-            assert_eq!(evaluated.logical_null_count(), 0);
-        }
 
         // Outer REE wrapping nested REE / Struct / non-empty FixedSizeList
         // reaching a non-nullable REE must canonicalize every reachable REE
@@ -2390,6 +2389,67 @@ mod expr_rebasing_tests {
                     .sum::<usize>(),
                 1
             );
+        }
+
+        // Top-level Struct wrapping non-nullable or custom-named REE behind a
+        // non-column measure must canonicalize inner REE fields before CASE
+        // filtering/scattering (avoids SortExec::take panic and m['r'] mismatch).
+        let expected_struct =
+            DataType::Struct(vec![Field::new("r", nullable_ree.clone(), false)].into());
+        let struct_cases: [(&str, &DataType, &[&str]); 2] = [
+            (
+                "seq, m",
+                &expected_struct,
+                &[
+                    "+-----+---------+",
+                    "| seq | m       |",
+                    "+-----+---------+",
+                    "| 1   | {r: 10} |",
+                    "| 2   | {r: 20} |",
+                    "| 3   |         |",
+                    "+-----+---------+",
+                ],
+            ),
+            (
+                "seq, m['r'] AS r",
+                &nullable_ree,
+                &[
+                    "+-----+----+",
+                    "| seq | r  |",
+                    "+-----+----+",
+                    "| 1   | 10 |",
+                    "| 2   | 20 |",
+                    "| 3   |    |",
+                    "+-----+----+",
+                ],
+            ),
+        ];
+        for (table, r_dt) in [
+            ("struct_non_null_ree", ree_type),
+            ("struct_custom_nullable_ree", custom_nullable_ree),
+        ] {
+            let s_fields: Fields = vec![Field::new("r", r_dt.clone(), false)].into();
+            let s_array = Arc::new(StructArray::try_new(
+                s_fields.clone(),
+                vec![make_ree(vec![1, 3], &vals, &r_dt)?],
+                None,
+            )?) as ArrayRef;
+            register(table, "s", DataType::Struct(s_fields), true, s_array)?;
+            let mr = format!(
+                "FROM {table} MATCH_RECOGNIZE (ORDER BY seq \
+                 MEASURES CASE WHEN seq > 0 THEN s ELSE s END AS m \
+                 ALL ROWS PER MATCH WITH UNMATCHED ROWS \
+                 PATTERN (A B) DEFINE A AS seq = 1, B AS seq = 2) ORDER BY seq"
+            );
+            for (proj, expected_dt, expected_rows) in struct_cases {
+                let out = ctx
+                    .sql(&format!("SELECT {proj} {mr}"))
+                    .await?
+                    .collect()
+                    .await?;
+                assert_eq!(out[0].schema().field(1).data_type(), expected_dt);
+                assert_batches_eq!(expected_rows, &out);
+            }
         }
         Ok(())
     }

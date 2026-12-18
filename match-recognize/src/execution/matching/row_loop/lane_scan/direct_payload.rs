@@ -187,12 +187,25 @@ pub(crate) fn evaluate_direct_payload<const NO_NULLS: bool>(
                             return Ok(None);
                         };
                         let value = match store.domain {
-                            NavigationValueDomain::Primitive => row
-                                .read_word_checked(column, false)
-                                .map(|v| v.map(|word| [word, 0])),
-                            NavigationValueDomain::Decimal128 => row
-                                .read_decimal_checked(column)
-                                .map(|v| v.map(|raw| [raw as u64, (raw >> 64) as u64])),
+                            NavigationValueDomain::Primitive => {
+                                if NO_NULLS {
+                                    row.read_word_non_null(column, false)
+                                        .map(|word| Some([word, 0]))
+                                } else {
+                                    row.read_word_checked(column, false)
+                                        .map(|v| v.map(|word| [word, 0]))
+                                }
+                            }
+                            NavigationValueDomain::Decimal128 => {
+                                if NO_NULLS {
+                                    row.read_decimal_non_null(column)
+                                        .map(|raw| Some([raw as u64, (raw >> 64) as u64]))
+                                } else {
+                                    row.read_decimal_checked(column).map(|v| {
+                                        v.map(|raw| [raw as u64, (raw >> 64) as u64])
+                                    })
+                                }
+                            }
                             NavigationValueDomain::Classifier => unreachable!(),
                         };
                         let Some(value) = value else {
@@ -221,7 +234,7 @@ pub(crate) fn evaluate_direct_payload<const NO_NULLS: bool>(
             } else {
                 NavigationReadView::Empty
             };
-            predicate.evaluate_direct_row(row, registers, nav)
+            predicate.evaluate_direct_row::<NO_NULLS>(row, registers, nav)
         }
         _ => None,
     };

@@ -221,7 +221,6 @@ fn incremental_prev_case() -> PhysicalSegmentationHarness {
                 Arc::new(Column::new("score", schema.index_of("score").unwrap())),
                 Arc::new(Literal::new(ScalarValue::Int64(Some(3)))),
                 Arc::new(Literal::new(ScalarValue::Int64(None))),
-                Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
                 Arc::new(Column::new(
                     "__mr_symbol_a",
                     schema.index_of("__mr_symbol_a").unwrap(),

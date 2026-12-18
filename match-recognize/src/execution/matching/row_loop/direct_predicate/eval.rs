@@ -35,7 +35,7 @@ pub(super) enum Op {
 const _: () = assert!(size_of::<Op>() <= 8);
 
 #[inline(always)]
-fn load_primitive(
+fn load_primitive<const NO_NULLS: bool>(
     source: &Source,
     row: DirectRow<'_>,
     registers: &[u64],
@@ -47,10 +47,28 @@ fn load_primitive(
             checked_match_number(row.match_number).ok()?,
         )),
         Source::MatchSequenceNumber => Some(PrimitiveValue::I64(row.sequence)),
-        Source::Column(col, ty) => match row.current?.read_word_checked(*col, false)? {
-            Some(w) => PrimitiveValue::word(w, *ty).ok(),
-            None => Some(PrimitiveValue::Null),
-        },
+        Source::Column(col, ty) => {
+            let w = if NO_NULLS {
+                row.current?.read_word_non_null(*col, false)?
+            } else {
+                match row.current?.read_word_checked(*col, false)? {
+                    Some(w) => w,
+                    None => return Some(PrimitiveValue::Null),
+                }
+            };
+            PrimitiveValue::word(w, *ty).ok()
+        }
+        Source::ColumnAsF64(col) => {
+            let bits = if NO_NULLS {
+                row.current?.read_word_non_null(*col, true)?
+            } else {
+                match row.current?.read_word_checked(*col, true)? {
+                    Some(w) => w,
+                    None => return Some(PrimitiveValue::Null),
+                }
+            };
+            Some(PrimitiveValue::F64(f64::from_bits(bits)))
+        }
         Source::Managed(_, cell, ty) => {
             if cell.has_no_nonnull_rows(registers) {
                 return Some(PrimitiveValue::Null);
@@ -70,6 +88,8 @@ fn load_primitive(
                     .map_or(PrimitiveValue::Null, PrimitiveValue::F64),
                 ),
                 BoundStateSource::CandidateStart { column } => {
+                    // `NO_NULLS` applies only to the current batch, never to an
+                    // earlier candidate-start batch that may contain nulls.
                     match row
                         .candidate_start?
                         .read_word_checked(column.index(), false)?
@@ -93,7 +113,48 @@ fn load_primitive(
                 _ => None,
             }
         }
-        Source::Literal(_) => None,
+        Source::ManagedAsF64(_, cell, VmScalarType::Decimal128 { scale, .. }) => {
+            if cell.has_no_nonnull_rows(registers) {
+                return Some(PrimitiveValue::Null);
+            }
+            let bits = match cell.source() {
+                BoundStateSource::RegisterD128 { slot } => {
+                    let raw = i128_from_words(
+                        registers[slot.index()],
+                        registers[slot.index() + 1],
+                    );
+                    decode_decimal128_to_f64_bits(raw, *scale)
+                }
+                BoundStateSource::CandidateStart { column } => {
+                    match row
+                        .candidate_start?
+                        .read_word_checked(column.index(), true)?
+                    {
+                        Some(w) => w,
+                        None => return Some(PrimitiveValue::Null),
+                    }
+                }
+                BoundStateSource::Navigation(read) => {
+                    match nav.resolved::<2>(read.location) {
+                        NavigationDatum::Value([lo, hi]) => {
+                            decode_decimal128_to_f64_bits(i128_from_words(lo, hi), *scale)
+                        }
+                        NavigationDatum::Null => return Some(PrimitiveValue::Null),
+                        NavigationDatum::Missing => match read.default_value.as_ref() {
+                            None => return Some(PrimitiveValue::Null),
+                            Some(v) if v.is_null() => return Some(PrimitiveValue::Null),
+                            Some(ScalarValue::Decimal128(Some(raw), _, s)) => {
+                                decode_decimal128_to_f64_bits(*raw, *s)
+                            }
+                            _ => return None,
+                        },
+                    }
+                }
+                _ => return None,
+            };
+            Some(PrimitiveValue::F64(f64::from_bits(bits)))
+        }
+        Source::ManagedAsF64(..) | Source::Literal(_) => None,
     }
 }
 
@@ -198,7 +259,7 @@ impl BoundPredicate {
     }
 
     #[inline]
-    fn evaluate_primitive(
+    fn evaluate_primitive<const NO_NULLS: bool>(
         &self,
         row: DirectRow<'_>,
         registers: &[u64],
@@ -211,14 +272,14 @@ impl BoundPredicate {
             [PrimitiveValue::Null; 8],
             false,
             stats,
-            |s| load_primitive(s, row, registers, nav)
+            |s| load_primitive::<NO_NULLS>(s, row, registers, nav)
                 .ok_or(PrimitiveError::TypeMismatch),
             PrimitiveError::TypeMismatch
         )
     }
 
     #[inline]
-    pub(crate) fn evaluate_direct_row(
+    pub(crate) fn evaluate_direct_row<const NO_NULLS: bool>(
         &self,
         row: DirectRow<'_>,
         registers: &[u64],
@@ -229,10 +290,20 @@ impl BoundPredicate {
         }
         if self.primitive_direct {
             return self
-                .evaluate_primitive(row, registers, nav)
+                .evaluate_primitive::<NO_NULLS>(row, registers, nav)
                 .ok()
                 .map(|v| v == VmTriBool::True);
         }
+        self.evaluate_direct_row_value(row, registers, nav)
+    }
+
+    #[inline(never)]
+    fn evaluate_direct_row_value(
+        &self,
+        row: DirectRow<'_>,
+        registers: &[u64],
+        nav: NavigationReadView<'_>,
+    ) -> Option<bool> {
         let inputs = Inputs {
             row,
             registers,

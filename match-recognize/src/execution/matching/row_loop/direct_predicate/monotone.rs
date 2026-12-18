@@ -156,6 +156,9 @@ impl BoundPredicate {
                     Source::Column(_, ty) => {
                         Term(Fixed, Some(*ty), integer_range(&ty.arrow_type()))
                     }
+                    Source::ColumnAsF64(_) => {
+                        Term(Fixed, Some(VmScalarType::Float64), None)
+                    }
                     Source::Const(v) => {
                         let n = match v {
                             PrimitiveValue::I64(n) => Some(i128::from(*n)),

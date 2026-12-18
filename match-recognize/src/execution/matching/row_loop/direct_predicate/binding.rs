@@ -22,9 +22,28 @@ pub(super) enum Source {
     Const(PrimitiveValue),
     Literal(ScalarValue),
     Column(usize, VmScalarType),
+    ColumnAsF64(usize),
     Managed(usize, BoundStateCell, VmScalarType),
+    ManagedAsF64(usize, BoundStateCell, VmScalarType),
     MatchNumber,
     MatchSequenceNumber,
+}
+
+fn is_f64_cast_numeric(ty: VmScalarType) -> bool {
+    matches!(
+        ty,
+        VmScalarType::Int8
+            | VmScalarType::Int16
+            | VmScalarType::Int32
+            | VmScalarType::Int64
+            | VmScalarType::UInt8
+            | VmScalarType::UInt16
+            | VmScalarType::UInt32
+            | VmScalarType::UInt64
+            | VmScalarType::Float32
+            | VmScalarType::Float64
+            | VmScalarType::Decimal128 { .. }
+    )
 }
 #[derive(Debug, Clone)]
 pub(crate) struct RowValueSourceBindings {
@@ -156,6 +175,56 @@ impl BoundPredicate {
                             Task::Visit(*left),
                         ]);
                     }
+                    PredicateNode::Cast {
+                        target_ty: VmScalarType::Float64,
+                        input,
+                    } if matches!(
+                        plan.nodes()[*input as usize],
+                        PredicateNode::Source(_)
+                    ) =>
+                    {
+                        let PredicateNode::Source(s) = &plan.nodes()[*input as usize]
+                        else {
+                            unreachable!()
+                        };
+                        let idx = u32::try_from(sources.len()).map_err(|_| {
+                            invalid_binding("predicate source table overflow".into())
+                        })?;
+                        match bind(s)? {
+                            Source::Column(col, ty) if is_f64_cast_numeric(ty) => {
+                                sources.push(Source::ColumnAsF64(col));
+                                ops.push(Op::Read(idx));
+                            }
+                            Source::Managed(slot, cell, ty)
+                                if matches!(ty, VmScalarType::Decimal128 { .. })
+                                    && matches!(
+                                        cell.source(),
+                                        BoundStateSource::RegisterD128 { .. }
+                                            | BoundStateSource::CandidateStart { .. }
+                                            | BoundStateSource::Navigation(_)
+                                    ) =>
+                            {
+                                sources.push(Source::ManagedAsF64(slot, cell, ty));
+                                ops.push(Op::Read(idx));
+                            }
+                            Source::Literal(ScalarValue::Decimal128(v, _, s)) => {
+                                sources.push(Source::Const(v.map_or(
+                                    PrimitiveValue::Null,
+                                    |raw| {
+                                        PrimitiveValue::F64(f64::from_bits(
+                                            decode_decimal128_to_f64_bits(raw, s),
+                                        ))
+                                    },
+                                )));
+                                ops.push(Op::Read(idx));
+                            }
+                            other => {
+                                sources.push(other);
+                                ops.push(Op::Read(idx));
+                                ops.push(Op::Unary(Unary::Cast(VmScalarType::Float64)));
+                            }
+                        }
+                    }
                     node => {
                         let (op, input) = match node {
                             PredicateNode::Unary { op, out_ty, input } => {
@@ -216,13 +285,16 @@ impl BoundPredicate {
             }
         }
         let register_only = sources.iter().all(|source| match source {
-            Source::Column(..) => false,
-            Source::Managed(_, cell, _) => cell.source().is_register_state_local(),
+            Source::Column(..) | Source::ColumnAsF64(..) => false,
+            Source::Managed(_, cell, _) | Source::ManagedAsF64(_, cell, _) => {
+                cell.source().is_register_state_local()
+            }
             _ => true,
         });
         let direct = sources.iter().all(|source| match source {
             Source::Column(_, ty) => !ty.is_string(),
-            Source::Managed(_, cell, ty) => {
+            Source::ColumnAsF64(_) => true,
+            Source::Managed(_, cell, ty) | Source::ManagedAsF64(_, cell, ty) => {
                 !ty.is_string()
                     && !matches!(
                         cell.source(),
@@ -240,9 +312,10 @@ impl BoundPredicate {
         let primitive_direct = direct
             && max_stack <= 8
             && sources.iter().all(|source| match source {
-                Source::Const(_) | Source::MatchNumber | Source::MatchSequenceNumber => {
-                    true
-                }
+                Source::Const(_)
+                | Source::MatchNumber
+                | Source::MatchSequenceNumber
+                | Source::ColumnAsF64(_) => true,
                 Source::Literal(_) => false,
                 Source::Column(_, ty) => is_primitive_type(*ty),
                 Source::Managed(_, cell, ty) => {
@@ -260,16 +333,25 @@ impl BoundPredicate {
                             _ => false,
                         }
                 }
+                Source::ManagedAsF64(_, cell, ty) => {
+                    matches!(ty, VmScalarType::Decimal128 { .. })
+                        && match cell.source() {
+                            BoundStateSource::RegisterD128 { .. }
+                            | BoundStateSource::CandidateStart { .. } => true,
+                            BoundStateSource::Navigation(read) => {
+                                read.domain == NavigationValueDomain::Decimal128
+                                    && read.default_value.as_ref().is_none_or(|v| {
+                                        v.is_null()
+                                            || matches!(v, ScalarValue::Decimal128(..))
+                                    })
+                            }
+                            _ => false,
+                        }
+                }
             })
             && ops.iter().all(|op| match op {
                 Op::Unary(Unary::Cast(ty)) => is_primitive_type(*ty),
-                Op::Binary(
-                    VmBinaryOp::AddInterval
-                    | VmBinaryOp::SubInterval
-                    | VmBinaryOp::Like
-                    | VmBinaryOp::ILike,
-                    _,
-                ) => false,
+                Op::Binary(VmBinaryOp::Like | VmBinaryOp::ILike, _) => false,
                 Op::Binary(_, ty) => is_primitive_type(*ty),
                 _ => true,
             });
@@ -278,6 +360,7 @@ impl BoundPredicate {
                 !matches!(
                     source,
                     Source::Managed(_, _, VmScalarType::Decimal128 { .. })
+                        | Source::ManagedAsF64(..)
                 )
             })
             && ops.iter().all(|op| {

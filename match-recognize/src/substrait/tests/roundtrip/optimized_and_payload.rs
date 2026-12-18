@@ -381,9 +381,7 @@ async fn changed_static_masks_do_not_recompute_original_define() -> Result<()> {
     })?;
     for (changed, optimize, rejection) in [
         (projected, false, "rewritten prepared column"),
-        // Projection validation now reaches the missing original DEFINE input
-        // before the final source-column recovery check.
-        (merged, true, "No field named export_input.price"),
+        (merged, true, "rewritten prepared column"),
         (window, false, "rewritten prepared column"),
     ] {
         let changed = if optimize {

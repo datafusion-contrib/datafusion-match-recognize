@@ -16,6 +16,7 @@
 //! Typed value reductions evaluated over rows assigned to the winning match.
 use super::{LogicalSelectedMatchSummary, assigned_classifier};
 use crate::core::is_reserved_internal_column_name;
+use crate::core::vm::is_temporal_word_type;
 use crate::planning::type_validation::{
     can_have_nulls_outside_bitmap, validate_data_type,
 };
@@ -63,15 +64,16 @@ impl SelectedReductionOp {
                     && !can_have_nulls_outside_bitmap(input)
                     && validate_data_type(input).is_ok()
             }
-            _ if !matches!(input, Int32 | Int64 | Float32 | Float64 | Decimal128(..)) => {
-                false
-            }
             Self::Min | Self::Max => {
-                (matches!(input, Int32 | Int64 | Float64 | Decimal128(..))
-                    && input == output)
+                (input == output
+                    && (matches!(input, Int32 | Int64 | Float64 | Decimal128(..))
+                        || is_temporal_word_type(input)))
                     || (*input == Int32 && *output == Int64)
                     || (matches!(input, Int32 | Int64 | Float32 | Decimal128(..))
                         && *output == Float64)
+            }
+            _ if !matches!(input, Int32 | Int64 | Float32 | Float64 | Decimal128(..)) => {
+                false
             }
             Self::Sum => match input {
                 Int32 | Int64 => matches!(output, Int64 | Float64),
@@ -475,13 +477,42 @@ mod tests {
                 "COUNT must reject {bad_ty}"
             );
         }
+        for temporal in [
+            DataType::Date32,
+            DataType::Date64,
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time32(TimeUnit::Millisecond),
+            DataType::Time64(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Nanosecond),
+            ts.clone(),
+            DataType::Duration(TimeUnit::Millisecond),
+        ] {
+            for op in [SelectedReductionOp::Min, SelectedReductionOp::Max] {
+                assert!(op.accepts(&temporal, &temporal), "{op:?} {temporal}");
+                assert!(!op.accepts(&temporal, &DataType::Float64));
+                assert!(!op.accepts(&temporal, &DataType::Int64));
+            }
+            for op in [SelectedReductionOp::Avg, SelectedReductionOp::Sum] {
+                assert!(!op.accepts(&temporal, &temporal));
+                assert!(!op.accepts(&temporal, &DataType::Float64));
+            }
+        }
+        // Invalid Arrow Time32/Time64 units remain rejected for MIN/MAX.
+        assert!(!SelectedReductionOp::Min.accepts(
+            &DataType::Time32(TimeUnit::Nanosecond),
+            &DataType::Time32(TimeUnit::Nanosecond),
+        ));
+        assert!(!SelectedReductionOp::Max.accepts(
+            &DataType::Time64(TimeUnit::Second),
+            &DataType::Time64(TimeUnit::Second),
+        ));
         for non_count in [
             SelectedReductionOp::Avg,
             SelectedReductionOp::Sum,
             SelectedReductionOp::Min,
             SelectedReductionOp::Max,
         ] {
-            for ty in [&DataType::Utf8, &DataType::Boolean, &ts] {
+            for ty in [&DataType::Utf8, &DataType::Boolean] {
                 assert!(!non_count.accepts(ty, &DataType::Float64));
                 assert!(!non_count.accepts(ty, ty));
             }

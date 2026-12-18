@@ -35,78 +35,88 @@ impl<'a> Inputs<'a> {
             }
             Source::MatchSequenceNumber => Value::I64(self.row.sequence),
             Source::Column(col, ty) => self.column(false, *col, *ty)?,
-            Source::Managed(slot, cell, ty) => {
-                if cell.has_no_nonnull_rows(self.registers) {
-                    return Ok(Value::Null);
-                }
-                // Aggregate accumulators retain DataFusion's wrapping coefficients.
-                // Precision is checked by arithmetic/casts, never by a source read.
-                let decimal = |v| {
-                    let VmScalarType::Decimal128 { precision, scale } = ty else {
-                        return Err(VmError::TypeMismatch);
-                    };
-                    Ok(Value::Decimal(v, *precision, *scale))
+            Source::ColumnAsF64(col) => self.column_as_f64(*col)?,
+            Source::Managed(slot, cell, ty) => self.load_managed(*slot, cell, *ty)?,
+            Source::ManagedAsF64(slot, cell, ty) => self
+                .load_managed(*slot, cell, *ty)?
+                .cast(VmScalarType::Float64)?,
+        })
+    }
+
+    #[inline]
+    fn load_managed(
+        &self,
+        slot: usize,
+        cell: &'a BoundStateCell,
+        ty: VmScalarType,
+    ) -> Result<Value<'a>, VmError> {
+        if cell.has_no_nonnull_rows(self.registers) {
+            return Ok(Value::Null);
+        }
+        // Aggregate accumulators retain DataFusion's wrapping coefficients.
+        // Precision is checked by arithmetic/casts, never by a source read.
+        let decimal = |v| {
+            let VmScalarType::Decimal128 { precision, scale } = ty else {
+                return Err(VmError::TypeMismatch);
+            };
+            Ok(Value::Decimal(v, precision, scale))
+        };
+        Ok(match cell.source() {
+            BoundStateSource::Register { slot } => {
+                Value::word(self.registers[slot.index()], ty)?
+            }
+            BoundStateSource::RegisterD128 { slot } => decimal(i128_from_words(
+                self.registers[slot.index()],
+                self.registers[slot.index() + 1],
+            ))?,
+            BoundStateSource::CandidateStart { column } => {
+                self.column(true, column.index(), ty)?
+            }
+            BoundStateSource::RetainedRow { slot, column } => {
+                let (batch, row) =
+                    self.candidate.ok_or(VmError::InvalidSource)?.batch_row_at(
+                        crate::core::AbsoluteRow::new(self.registers[slot.index()]),
+                    )?;
+                array_value(batch.column(column.index()).as_ref(), row)?
+            }
+            BoundStateSource::AccumulatorOwned => {
+                Value::scalar(self.aggregates.get(slot).ok_or(VmError::InvalidSource)?)?
+            }
+            BoundStateSource::Avg {
+                sum_slot,
+                count_slot,
+            } => register_average(
+                self.registers[sum_slot.index()],
+                self.registers[count_slot.index()],
+            )
+            .map_or(Value::Null, Value::F64),
+            BoundStateSource::AvgDecimal128 {
+                sum_slot,
+                count_slot,
+                scale_factor,
+            } => {
+                let sum = i128_from_words(
+                    self.registers[sum_slot.index()],
+                    self.registers[sum_slot.index() + 1],
+                );
+                register_decimal_average(
+                    sum,
+                    self.registers[count_slot.index()],
+                    *scale_factor,
+                )?
+                .map(decimal)
+                .transpose()?
+                .unwrap_or(Value::Null)
+            }
+            BoundStateSource::Navigation(read) => self.navigation(read, ty)?,
+            // Statistical state keeps its existing shared projection implementation.
+            BoundStateSource::Variance { .. } => {
+                let BoundStateRead::Scalar(v) =
+                    cell.read(self.registers, self.nav, self.symbols)?
+                else {
+                    return Err(VmError::InvalidSource);
                 };
-                match cell.source() {
-                    BoundStateSource::Register { slot } => {
-                        Value::word(self.registers[slot.index()], *ty)?
-                    }
-                    BoundStateSource::RegisterD128 { slot } => decimal(i128_from_words(
-                        self.registers[slot.index()],
-                        self.registers[slot.index() + 1],
-                    ))?,
-                    BoundStateSource::CandidateStart { column } => {
-                        self.column(true, column.index(), *ty)?
-                    }
-                    BoundStateSource::RetainedRow { slot, column } => {
-                        let (batch, row) = self
-                            .candidate
-                            .ok_or(VmError::InvalidSource)?
-                            .batch_row_at(crate::core::AbsoluteRow::new(
-                                self.registers[slot.index()],
-                            ))?;
-                        array_value(batch.column(column.index()).as_ref(), row)?
-                    }
-                    BoundStateSource::AccumulatorOwned => Value::scalar(
-                        self.aggregates.get(*slot).ok_or(VmError::InvalidSource)?,
-                    )?,
-                    BoundStateSource::Avg {
-                        sum_slot,
-                        count_slot,
-                    } => register_average(
-                        self.registers[sum_slot.index()],
-                        self.registers[count_slot.index()],
-                    )
-                    .map_or(Value::Null, Value::F64),
-                    BoundStateSource::AvgDecimal128 {
-                        sum_slot,
-                        count_slot,
-                        scale_factor,
-                    } => {
-                        let sum = i128_from_words(
-                            self.registers[sum_slot.index()],
-                            self.registers[sum_slot.index() + 1],
-                        );
-                        register_decimal_average(
-                            sum,
-                            self.registers[count_slot.index()],
-                            *scale_factor,
-                        )?
-                        .map(decimal)
-                        .transpose()?
-                        .unwrap_or(Value::Null)
-                    }
-                    BoundStateSource::Navigation(read) => self.navigation(read, *ty)?,
-                    // Statistical state keeps its existing shared projection implementation.
-                    BoundStateSource::Variance { .. } => {
-                        let BoundStateRead::Scalar(v) =
-                            cell.read(self.registers, self.nav, self.symbols)?
-                        else {
-                            return Err(VmError::InvalidSource);
-                        };
-                        Value::scalar(&v)?.owned()?
-                    }
-                }
+                Value::scalar(&v)?.owned()?
             }
         })
     }
@@ -149,6 +159,25 @@ impl<'a> Inputs<'a> {
                 NavigationDatum::Missing => missing(),
             },
         }
+    }
+
+    #[inline]
+    fn column_as_f64(&self, column: usize) -> Result<Value<'a>, VmError> {
+        if let Some(row) = self.row.current
+            && let Some(value) = row.read_word_checked(column, true)
+        {
+            return Ok(value.map_or(Value::Null, |w| Value::F64(f64::from_bits(w))));
+        }
+        let (batch, row) = self.batch.ok_or(VmError::InvalidSource)?;
+        array_value(
+            batch
+                .columns()
+                .get(column)
+                .ok_or(VmError::InvalidSource)?
+                .as_ref(),
+            row,
+        )?
+        .cast(VmScalarType::Float64)
     }
 
     #[inline]

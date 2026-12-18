@@ -108,6 +108,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         // Direct suffixes may be parked between ordinary candidate transactions.
         self.scan_ctx.direct_suffix = None;
         self.scan_ctx.static_start_search = None;
+        self.scan_ctx.direct_skip_until = 0;
         self.scan_ctx.head_mode = HeadProviderMode::Full;
         self.scan_ctx.collection.poison();
         Err(primary_error)
@@ -423,7 +424,17 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 SkipDirect::AtRow(row) if row == self.row_idx => {
                     self.skip_direct = SkipDirect::None;
                 }
-                SkipDirect::Until(end) if self.row_idx < end => {}
+                SkipDirect::Until(end)
+                    if !self.setup.final_flush && self.row_idx < end =>
+                {
+                    self.scan_ctx.direct_skip_until =
+                        self.scan_ctx.direct_skip_until.max(end);
+                }
+                _ if !self.setup.final_flush
+                    && self.row_idx < self.scan_ctx.direct_skip_until =>
+                {
+                    self.skip_direct = SkipDirect::None;
+                }
                 _ => {
                     self.skip_direct = SkipDirect::None;
                     match self.drive_direct_window()? {
@@ -435,7 +446,14 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                                 self.yield_progress(ComputeStep::Yield)?,
                             ));
                         }
-                        direct::DirectStop::Handoff => {}
+                        direct::DirectStop::Handoff => {
+                            if !self.setup.final_flush
+                                && let SkipDirect::Until(end) = self.skip_direct
+                            {
+                                self.scan_ctx.direct_skip_until =
+                                    self.scan_ctx.direct_skip_until.max(end);
+                            }
+                        }
                     }
                 }
             }
@@ -799,7 +817,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                     units += 1;
                     let plan = self.variant().symbol_execution_plan();
                     if plan.eager_bitmap & (1u64 << id.index()) != 0
-                        || (plan.physical_symbols().iter().any(|s| s.id == id)
+                        || (plan.physical_symbols().contains(&id)
                             && self.setup.provider.get_bool_with_loc(id, location))
                     {
                         matches = true;
@@ -1735,9 +1753,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn replay_free_open_head_keeps_disjoint_in_batch_matches_on_direct_linear()
-    -> Result<()> {
+    fn direct_counts_ab_driver(
+        a: Vec<bool>,
+        b: Vec<bool>,
+        pattern: Pattern,
+        disjoint: bool,
+    ) -> Result<CollectionTestDriver> {
         use crate::core::{MatchRecognizeOutputSpec, MatchSummaryField};
         use crate::execution::matching::{
             ExecutableDirectCountSummary, ExecutableOutputPlan,
@@ -1745,6 +1766,40 @@ mod tests {
         use crate::planning::SymbolRelationships;
         use datafusion::arrow::datatypes::{DataType, Field};
 
+        let mut driver = ab_pattern_fixture(a, b, pattern, |input| {
+            if disjoint {
+                input.symbols.relationships = SymbolRelationships {
+                    disjoint: vec![("A".into(), "B".into())],
+                    implies: vec![],
+                };
+            }
+            input.output = ExecutableOutputPlan::try_direct_counts(
+                input.input_schema.as_ref(),
+                MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+                Arc::from([]),
+                vec![ExecutableDirectCountSummary::new(
+                    MatchSummaryField::new(
+                        0,
+                        Arc::new(Field::new("cnt", DataType::Int64, false)),
+                    ),
+                    None,
+                )],
+                input.symbols.automaton.as_ref(),
+            )
+            .unwrap();
+        })?;
+        driver.accumulator = MatchAccumulator::try_new_unbounded(
+            driver.matcher.automaton_arc(),
+            1024,
+            Arc::clone(driver.matcher.program.prepared.output_plan()),
+        )?;
+        driver.matcher.program.config.replay_free_pruning = true;
+        Ok(driver)
+    }
+
+    #[test]
+    fn replay_free_open_head_keeps_disjoint_in_batch_matches_on_direct_linear()
+    -> Result<()> {
         let mask = |n, f: fn(usize) -> bool| (0..n).map(f).collect::<Vec<_>>();
         let rep_a = mask(510, |i| i % 3 != 2);
         let mut tail_a = vec![true, true, true, false];
@@ -1791,34 +1846,7 @@ mod tests {
                         min_rows: usize|
          -> Result<String> {
             let len = a.len();
-            let mut driver = ab_pattern_fixture(a, b, pattern, |input| {
-                if disjoint {
-                    input.symbols.relationships = SymbolRelationships {
-                        disjoint: vec![("A".into(), "B".into())],
-                        implies: vec![],
-                    };
-                }
-                input.output = ExecutableOutputPlan::try_direct_counts(
-                    input.input_schema.as_ref(),
-                    MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-                    Arc::from([]),
-                    vec![ExecutableDirectCountSummary::new(
-                        MatchSummaryField::new(
-                            0,
-                            Arc::new(Field::new("cnt", DataType::Int64, false)),
-                        ),
-                        None,
-                    )],
-                    input.symbols.automaton.as_ref(),
-                )
-                .unwrap();
-            })?;
-            driver.accumulator = MatchAccumulator::try_new_unbounded(
-                driver.matcher.automaton_arc(),
-                1024,
-                Arc::clone(driver.matcher.program.prepared.output_plan()),
-            )?;
-            driver.matcher.program.config.replay_free_pruning = true;
+            let mut driver = direct_counts_ab_driver(a, b, pattern, disjoint)?;
             driver.enable_matcher_metrics();
             let base = driver.matcher.program.base_variant();
             assert_eq!(
@@ -1891,6 +1919,128 @@ short_tail: direct=16 starts=1 live=true retained=65
 exit_free_head: direct=0 starts=170 live=false
 exit_free_tail: direct=1 starts=170 live=false
 bounded_ab2: direct=10 starts=1 live=true matches=10"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn open_head_probe_yield_skips_direct_until_batch_end() -> Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+
+        let run = |a: Vec<bool>, b: Vec<bool>, policy: YieldPolicy| -> Result<_> {
+            let rows = a.len();
+            let mut driver = direct_counts_ab_driver(a, b, ab_pattern(), true)?;
+            driver.final_flush = false;
+            let base = driver.matcher.program.base_variant();
+            assert_ne!(
+                base.lane_scan_program().unwrap().direct_open_head_exit_mask,
+                0
+            );
+            let (mut yields, mut max_step_work) = (0usize, 0u64);
+            loop {
+                let before = scan_work(driver.scratch.as_ref().unwrap());
+                let step = driver.step(policy, None)?;
+                max_step_work = max_step_work
+                    .max(scan_work(driver.scratch.as_ref().unwrap()) - before);
+                if step == ComputeStep::Complete {
+                    break;
+                }
+                yields += 1;
+                assert!(yields <= rows * 4, "open-head scan must complete");
+            }
+            let scratch = driver.scratch.as_ref().unwrap();
+            let (work, cursor, live) = (
+                scan_work(scratch),
+                scratch.cursor.row_idx,
+                scratch.has_live_continuation(),
+            );
+            driver.flush_output(rows, false, None)?;
+            let counts = if driver.pending_output.is_empty() {
+                Vec::new()
+            } else {
+                driver
+                    .concat_output()
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            };
+            Ok((counts, cursor, live, yields, work, max_step_work))
+        };
+
+        let rows = 512;
+        let alt_a: Vec<bool> = (0..rows).map(|i| i % 2 == 0).collect();
+        let mut prefix_b = vec![false; rows];
+        prefix_b[1] = true;
+        for (name, b, expected) in [
+            ("exit_free", vec![false; rows], vec![]),
+            ("prefix_match", prefix_b, vec![2i64]),
+        ] {
+            let (ref_counts, ref_cursor, ref_live, ref_yields, _, _) =
+                run(alt_a.clone(), b.clone(), YieldPolicy::Disabled)?;
+            assert_eq!((&ref_counts, ref_yields), (&expected, 0), "{name}");
+            for budget in [64, rows] {
+                let (counts, cursor, live, yields, work, max_step_work) = run(
+                    alt_a.clone(),
+                    b.clone(),
+                    YieldPolicy::from_test_budget(budget),
+                )?;
+                assert_eq!(
+                    (&counts, cursor, live),
+                    (&ref_counts, ref_cursor, ref_live),
+                    "{name} budget={budget}"
+                );
+                assert!(
+                    yields > 0,
+                    "{name} budget={budget}: cooperative yield must fire"
+                );
+                assert!(
+                    max_step_work <= (budget as u64) * 4,
+                    "{name} budget={budget}: max_step_work={max_step_work}"
+                );
+                assert!(
+                    work <= (rows as u64) * 16,
+                    "{name} budget={budget}: quadratic work={work}"
+                );
+            }
+        }
+
+        // Switching to `final_flush = true` after an open-head handoff must
+        // still allow EOF direct scanning over the remaining rows.
+        let mut eof_b = vec![false; rows];
+        eof_b[rows / 2 + 1] = true;
+        let mut driver = direct_counts_ab_driver(alt_a, eof_b, ab_pattern(), true)?;
+        driver.final_flush = false;
+        driver.enable_matcher_metrics();
+        assert_eq!(
+            driver.step(YieldPolicy::from_test_budget(64), None)?,
+            ComputeStep::Yield
+        );
+        let scratch = driver.scratch.as_ref().unwrap();
+        assert_eq!(scratch.direct_skip_until, rows);
+        assert!(scratch.cursor.row_idx < rows / 2);
+        assert_eq!(driver.metrics.route_scan_continuous.value(), 0);
+        assert_eq!(driver.metrics.candidate_starts.value(), 0);
+
+        driver.final_flush = true;
+        driver.head_generation =
+            CollectionHeadGeneration::new(driver.head_generation.get() + 1);
+        assert_eq!(
+            driver.step(YieldPolicy::Disabled, None)?,
+            ComputeStep::Complete
+        );
+        assert!(driver.metrics.route_scan_continuous.value() > 0);
+        assert_eq!(driver.metrics.candidate_starts.value(), 0);
+        driver.flush_output(rows, true, None)?;
+        assert_eq!(
+            driver
+                .concat_output()
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[2i64]
         );
         Ok(())
     }

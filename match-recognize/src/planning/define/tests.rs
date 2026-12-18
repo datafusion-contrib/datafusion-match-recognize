@@ -577,11 +577,11 @@ fn low_level_static_tag_rejects_raw_navigation_windows() -> Result<()> {
         ),
         (
             WindowFunctionDefinition::AggregateUDF(mr_prev_udaf()),
-            vec![col("v"), lit(1_i64), lit(0_i64), lit(true), lit(true)],
+            vec![col("v"), lit(1_i64), lit(0_i64), lit(true)],
         ),
         (
             WindowFunctionDefinition::AggregateUDF(mr_next_udaf()),
-            vec![col("v"), lit(1_i64), lit(0_i64), lit(true), lit(true)],
+            vec![col("v"), lit(1_i64), lit(0_i64), lit(true)],
         ),
     ] {
         let name = fun.name().to_owned();

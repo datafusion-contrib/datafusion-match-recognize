@@ -1204,6 +1204,13 @@ fn cast_is_safe_validates_decimal_and_null_target_bounds() {
         (DataType::Int32, DataType::Decimal128(39, 0), false),
         (DataType::Int32, DataType::Decimal128(10, 11), false),
         (DataType::Int32, DataType::Decimal128(10, -1), false),
+        (DataType::Decimal128(15, 2), DataType::Int64, true),
+        (DataType::Decimal128(18, 0), DataType::Int64, true),
+        (DataType::Decimal128(19, 0), DataType::Int64, false),
+        (DataType::Decimal128(15, 2), DataType::UInt64, false),
+        (DataType::Decimal128(9, 0), DataType::Int32, true),
+        (DataType::Decimal128(10, 0), DataType::Int32, false),
+        (DataType::Decimal128(15, -1), DataType::Int64, false),
         (DataType::Null, DataType::Decimal128(38, 2), true),
         (DataType::Null, DataType::Decimal128(39, 0), false),
         (DataType::Null, DataType::Decimal128(0, 0), false),
@@ -2103,4 +2110,54 @@ fn concat_and_concat_ws_guard_against_simplifier_argument_collapse() {
             "{label} (discard)"
         );
     }
+}
+
+#[test]
+fn decimal128_max_precision_integer_cast_bounds_raw_i128_range() {
+    for (precision, scale, target, safe) in [
+        (38, 36, DataType::Int8, false),
+        (38, 36, DataType::Int16, true),
+        (38, 37, DataType::Int8, true),
+        (38, 34, DataType::Int16, true),
+        (38, 29, DataType::Int32, true),
+        (38, 20, DataType::Int64, true),
+        (38, 19, DataType::Int64, false),
+        (37, 35, DataType::Int8, true),
+    ] {
+        let source = DataType::Decimal128(precision, scale);
+        assert_eq!(cast_is_safe(&source, &target), safe, "{source} -> {target}");
+        let schema = nullable_schema([("d", source.clone())]);
+        let cast = Expr::Cast(Cast::new(Box::new(col("d")), target.clone()));
+        assert_eq!(can_precompute(&cast, &schema), safe, "{source} -> {target}");
+    }
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn decimal128_max_precision_cast_to_tinyint_stays_deferred() -> Result<()> {
+    use datafusion::execution::SessionStateBuilder;
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new().with_default_features(),
+    )?;
+    let src = "WITH src AS (SELECT 1 AS ord, \
+               CAST(65 AS DECIMAL(38, 36)) + CAST(65 AS DECIMAL(38, 36)) AS d)";
+    assert!(
+        ctx.sql(&format!("{src} SELECT CAST(d AS TINYINT) FROM src"))
+            .await?
+            .collect()
+            .await
+            .is_err()
+    );
+    let batches = ctx
+        .sql(&format!(
+            "{src} SELECT ord FROM src MATCH_RECOGNIZE (ORDER BY ord \
+             ALL ROWS PER MATCH PATTERN (B A) \
+             DEFINE B AS ord = 999, A AS CAST(d AS TINYINT) = 0)"
+        ))
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 0);
+    Ok(())
 }

@@ -28,7 +28,7 @@ use crate::execution::matching::{
 };
 use crate::execution::physical::navigation::{
     ShiftMap, bind_rule_excluding, checked_windows_on, flatten_projections,
-    is_infallible_physical_expr,
+    is_infallible_physical_expr, reuse_computed_window_args,
 };
 use crate::planning::boolean_transport_narrows;
 use crate::planning::logical::MatchRecognize;
@@ -157,6 +157,13 @@ pub(in crate::execution) fn raw_column(
     Some(raw.len() - 1)
 }
 
+/// Return `true` when `index` names an unshifted column of `source`.
+/// When computed window operands are pre-projected onto `source`, `shifts` keys
+/// lie below `width` and hold `__mr_window_unused_*` NULL placeholders.
+pub(super) fn is_current_column(index: usize, width: usize, shifts: &ShiftMap) -> bool {
+    index < width && !shifts.contains_key(&index)
+}
+
 pub(in crate::execution) struct BoundInput {
     pub(in crate::execution) input: Arc<dyn ExecutionPlan>,
     pub(in crate::execution) classification: Option<MatchAwareClassification>,
@@ -185,22 +192,29 @@ pub(in crate::execution) fn bind_post_order_input(
         let (base, flat) = flatten_projections(projection);
         if allow_windows
             && !program.has_deferred_evaluator_factory()
-            && let Some((source, shifts)) =
+            && let Some((source, shifts, computed)) =
                 checked_windows_on(base, &flat, mr, partition, order)
-            && let Some(bound) = bind_projection(
+        {
+            let rewritten = reuse_computed_window_args(&flat, &computed);
+            let source_schema = if computed.is_empty() {
+                base.schema()
+            } else {
+                source.schema()
+            };
+            if let Some(bound) = bind_projection(
                 ProjectionView {
                     schema: Arc::clone(&output_schema),
-                    exprs: &flat,
-                    source_schema: base.schema(),
+                    exprs: &rewritten,
+                    source_schema,
                 },
                 program,
                 mr.program().symbols(),
                 &protected,
-                source,
+                &source,
                 &shifts,
-            )?
-        {
-            return Ok(Some(bound));
+            )? {
+                return Ok(Some(bound));
+            }
         }
         // Ordered window absorption above always takes precedence over retaining
         // a pre-exchange Boolean projection.
@@ -255,22 +269,28 @@ pub(in crate::execution) fn bind_post_order_input(
     {
         let schema = input.schema();
         let identity = identity_projection_exprs(&schema);
-        if let Some((source, shifts)) =
+        if let Some((source, shifts, computed)) =
             checked_windows_on(input, &identity, mr, partition, order)
-            && let Some(bound) = bind_projection(
+        {
+            let source_schema = if computed.is_empty() {
+                Arc::clone(&schema)
+            } else {
+                source.schema()
+            };
+            if let Some(bound) = bind_projection(
                 ProjectionView {
                     schema: Arc::clone(&schema),
                     exprs: &identity,
-                    source_schema: schema,
+                    source_schema,
                 },
                 program,
                 mr.program().symbols(),
                 &protected,
-                source,
+                &source,
                 &shifts,
-            )?
-        {
-            return Ok(Some(bound));
+            )? {
+                return Ok(Some(bound));
+            }
         }
     }
     bind_identity_lane(input, program, mr, &protected)
@@ -562,12 +582,13 @@ fn bind_projection(
         rules.extend(null_rule);
         let placeholder =
             ScalarValue::Boolean((!schema.field(out).is_nullable()).then_some(false));
-        // A bare Boolean column can itself be the bound source (including
-        // for another rule). Keep that physical input available at admission.
+        // A bare unshifted Boolean column can itself be the bound source
+        // (including for another rule). Keep that physical input available at
+        // admission; shifted placeholders (`shifts` keys) are never read directly.
         if !projected
             .expr
             .downcast_ref::<Column>()
-            .is_some_and(|c| c.index() < width)
+            .is_some_and(|c| is_current_column(c.index(), width, shifts))
         {
             raw[out].expr = Arc::new(Literal::new(placeholder));
         }

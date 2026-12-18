@@ -168,8 +168,18 @@ pub fn compile_direct_predicate(
         row_columns: compiler.rows,
     })
 }
-// Node, exact type, peak live operands, work, literal-only (scalar negation semantics).
-type Value = (u16, VmScalarType, usize, usize, bool);
+/// DataFusion `PhysicalExpr` output shape (`ColumnarValue::Scalar` vs `Array`).
+/// `Dynamic` covers expressions that may return either variant depending on
+/// batch values or row count (such as `CASE` over mixed column/literal branches).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColumnarKind {
+    Scalar,
+    Array,
+    Dynamic,
+}
+
+// Node, exact type, peak live operands, work, DataFusion PhysicalExpr columnar shape.
+type Value = (u16, VmScalarType, usize, usize, ColumnarKind);
 struct Compiler<'a> {
     context: &'a VmCompileContext,
     nodes: Vec<PredicateNode>,
@@ -181,7 +191,7 @@ impl Compiler<'_> {
         use VmCompileError::*;
         use VmScalarType as T;
         let unsupported = UnsupportedNumericTypeCombination;
-        let (node, ty, slots, work, literal) = match expr {
+        let (node, ty, slots, work, kind) = match expr {
             Expr::Alias(a) => return self.lower(&a.expr),
             Expr::Literal(value, _) => {
                 let ty = vm_scalar_type_from_data_type(&value.data_type())
@@ -193,7 +203,7 @@ impl Compiler<'_> {
                     ty,
                     1,
                     1,
-                    true,
+                    ColumnarKind::Scalar,
                 )
             }
             Expr::Column(c) => {
@@ -217,7 +227,7 @@ impl Compiler<'_> {
                     }
                 };
                 let ty = source.output_type();
-                (N::Source(source), ty, 1, 1, false)
+                (N::Source(source), ty, 1, 1, ColumnarKind::Array)
             }
             // DataFusion simplifies 2-arg COALESCE(x, y) to
             // `CASE WHEN x IS NOT NULL THEN x ELSE y END`. Lower the shared
@@ -232,14 +242,14 @@ impl Compiler<'_> {
                     return Err(EmissionFailure);
                 }
                 let else_expr = case.else_expr.as_deref().expect("checked above");
-                self.lower_coalesce(then, else_expr)?
+                self.lower_coalesce(then, else_expr, true)?
             }
             Expr::Not(e)
             | Expr::Negative(e)
             | Expr::IsNull(e)
             | Expr::IsNotNull(e)
             | Expr::Cast(datafusion::logical_expr::expr::Cast { expr: e, .. }) => {
-                let (input, mut ty, slots, work, literal) = self.lower(e)?;
+                let (input, mut ty, slots, work, kind) = self.lower(e)?;
                 let node = match expr {
                     Expr::IsNull(_) => {
                         ty = T::Bool;
@@ -252,7 +262,7 @@ impl Compiler<'_> {
                     Expr::Cast(c) => {
                         // Arrow identity casts preserve even out-of-precision decimals.
                         if ty.arrow_type() == *c.field.data_type() {
-                            return Ok((input, ty, slots, work, literal));
+                            return Ok((input, ty, slots, work, kind));
                         }
                         let target = vm_scalar_type_from_data_type(c.field.data_type())
                             .ok_or(UnsupportedCast)?;
@@ -272,21 +282,19 @@ impl Compiler<'_> {
                             }
                             VmUnaryOp::Not
                         } else {
-                            if !matches!(
-                                ty,
+                            match ty {
+                                // Float negation never overflows.
+                                T::Float64 => VmUnaryOp::Neg,
                                 T::Int8
-                                    | T::Int16
-                                    | T::Int32
-                                    | T::Int64
-                                    | T::Float64
-                                    | T::Decimal128 { .. }
-                            ) {
-                                return Err(unsupported);
-                            }
-                            if literal {
-                                VmUnaryOp::CheckedNeg
-                            } else {
-                                VmUnaryOp::Neg
+                                | T::Int16
+                                | T::Int32
+                                | T::Int64
+                                | T::Decimal128 { .. } => match kind {
+                                    ColumnarKind::Scalar => VmUnaryOp::CheckedNeg,
+                                    ColumnarKind::Array => VmUnaryOp::Neg,
+                                    ColumnarKind::Dynamic => return Err(EmissionFailure),
+                                },
+                                _ => return Err(unsupported),
                             }
                         };
                         N::Unary {
@@ -296,7 +304,7 @@ impl Compiler<'_> {
                         }
                     }
                 };
-                (node, ty, slots, work + 1, literal)
+                (node, ty, slots, work + 1, kind)
             }
             Expr::BinaryExpr(b) => {
                 if matches!(b.op, Operator::Plus | Operator::Minus)
@@ -316,7 +324,7 @@ impl Compiler<'_> {
                             _ => None,
                         }
                 {
-                    let (left, l, ls, lw, ll) = self.lower(base_expr)?;
+                    let (left, l, ls, lw, lk) = self.lower(base_expr)?;
                     let delta = fixed_temporal_interval_delta(l, interval_lit)
                         .ok_or(unsupported)?;
                     if self.nodes.len() >= self.context.limits.max_ir_nodes {
@@ -339,11 +347,11 @@ impl Compiler<'_> {
                         l,
                         ls.max(2),
                         lw + 2,
-                        ll,
+                        lk,
                     )
                 } else {
-                    let (left, l, ls, lw, ll) = self.lower(&b.left)?;
-                    let (right, r, rs, rw, rl) = self.lower(&b.right)?;
+                    let (left, l, ls, lw, lk) = self.lower(&b.left)?;
+                    let (right, r, rs, rw, rk) = self.lower(&b.right)?;
                     let (op, out_ty) = binary_type(b.op, l, r).ok_or(unsupported)?;
                     (
                         N::Binary {
@@ -357,7 +365,7 @@ impl Compiler<'_> {
                         lw + rw
                             + 1
                             + usize::from(matches!(op, VmBinaryOp::And | VmBinaryOp::Or)),
-                        ll && rl,
+                        combine_binary_kind(lk, rk),
                     )
                 }
             }
@@ -365,16 +373,17 @@ impl Compiler<'_> {
                 if like.escape_char.unwrap_or('\\') != '\\' {
                     return Err(EmissionFailure);
                 }
-                let (left, l, ls, lw, ll) = self.lower(&like.expr)?;
-                let (right, r, rs, rw, rl) = self.lower(&like.pattern)?;
+                let (left, l, ls, lw, lk) = self.lower(&like.expr)?;
+                let (right, r, rs, rw, rk) = self.lower(&like.pattern)?;
                 if !l.is_string() || !r.is_string() {
                     return Err(unsupported);
                 }
-                // DataFusion evaluates literal-only LIKE patterns via Arrow's
+                // DataFusion evaluates scalar LIKE patterns via Arrow's
                 // `op_scalar`, which compiles the pattern even when the LHS is
-                // NULL. Verify any literal-only pattern up front so NULL rows
-                // cannot mask a `CompiledTooBig` error.
-                if rl {
+                // NULL. Verify any non-Array pattern (`Scalar` or `Dynamic`) up
+                // front so NULL rows cannot mask a `CompiledTooBig` error;
+                // dynamic patterns delegate to `PhysicalExpr`.
+                if rk != ColumnarKind::Array {
                     let mut pattern_expr = like.pattern.as_ref();
                     loop {
                         match pattern_expr {
@@ -418,6 +427,7 @@ impl Compiler<'_> {
                     left,
                     right,
                 };
+                let kind = combine_binary_kind(lk, rk);
                 if like.negated {
                     if self.nodes.len() >= self.context.limits.max_ir_nodes {
                         return Err(ExpressionTooLarge);
@@ -433,10 +443,10 @@ impl Compiler<'_> {
                         out_ty,
                         ls.max(rs + 1),
                         lw + rw + 2,
-                        ll && rl,
+                        kind,
                     )
                 } else {
-                    (binary, out_ty, ls.max(rs + 1), lw + rw + 1, ll && rl)
+                    (binary, out_ty, ls.max(rs + 1), lw + rw + 1, kind)
                 }
             }
             Expr::TryCast(_) => return Err(UnsupportedCast),
@@ -444,13 +454,13 @@ impl Compiler<'_> {
                 if func.func == datafusion::functions::core::coalesce()
                     && func.args.len() == 2 =>
             {
-                self.lower_coalesce(&func.args[0], &func.args[1])?
+                self.lower_coalesce(&func.args[0], &func.args[1], false)?
             }
             Expr::ScalarFunction(func)
                 if func.func == datafusion::functions::math::abs()
                     && func.args.len() == 1 =>
             {
-                let (input, ty, slots, work, literal) = self.lower(&func.args[0])?;
+                let (input, ty, slots, work, kind) = self.lower(&func.args[0])?;
                 if !matches!(
                     ty,
                     T::Int8
@@ -462,6 +472,14 @@ impl Compiler<'_> {
                 ) {
                     return Err(unsupported);
                 }
+                // `AbsFunc` returns a 1-element `Array` for scalar input, which
+                // `ScalarFunctionExpr` keeps as `Array` on 1-row batches and
+                // unwraps to `Scalar` on larger batches.
+                let out_kind = if kind == ColumnarKind::Array {
+                    ColumnarKind::Array
+                } else {
+                    ColumnarKind::Dynamic
+                };
                 (
                     N::Unary {
                         op: VmUnaryOp::Abs,
@@ -471,7 +489,7 @@ impl Compiler<'_> {
                     ty,
                     slots,
                     work + 1,
-                    literal,
+                    out_kind,
                 )
             }
             Expr::ScalarFunction(_) => return Err(UnsupportedFunctionSignature),
@@ -482,23 +500,32 @@ impl Compiler<'_> {
         }
         let id = self.nodes.len() as u16;
         self.nodes.push(node);
-        Ok((id, ty, slots, work, literal))
+        Ok((id, ty, slots, work, kind))
     }
 
     fn lower_coalesce(
         &mut self,
         first: &Expr,
         second: &Expr,
-    ) -> Result<(PredicateNode, VmScalarType, usize, usize, bool), VmCompileError> {
+        from_case: bool,
+    ) -> Result<(PredicateNode, VmScalarType, usize, usize, ColumnarKind), VmCompileError>
+    {
         use PredicateNode as N;
         use VmScalarType as T;
 
         // Fast path for COALESCE(boolean, false) -> IsTrue(first).
         if matches!(second, Expr::Literal(ScalarValue::Boolean(Some(false)), _)) {
-            let (input, ty, slots, work, literal) = self.lower(first)?;
+            let (input, ty, slots, work, lk) = self.lower(first)?;
             if ty != T::Bool {
                 return Err(VmCompileError::UnsupportedFunctionSignature);
             }
+            let kind = coalesce_columnar_kind(
+                from_case,
+                first,
+                second,
+                lk,
+                ColumnarKind::Scalar,
+            );
             return Ok((
                 N::Unary {
                     op: VmUnaryOp::IsTrue,
@@ -508,21 +535,71 @@ impl Compiler<'_> {
                 T::Bool,
                 slots,
                 work + 1,
-                literal,
+                kind,
             ));
         }
 
-        let (left, l, ls, lw, ll) = self.lower(first)?;
-        let (right, r, rs, rw, rl) = self.lower(second)?;
+        let (left, l, ls, lw, lk) = self.lower(first)?;
+        let (right, r, rs, rw, rk) = self.lower(second)?;
         let out_ty = coalesce_scalar_type(l, r)
             .ok_or(VmCompileError::UnsupportedFunctionSignature)?;
+        let kind = coalesce_columnar_kind(from_case, first, second, lk, rk);
         Ok((
             N::Coalesce { left, right },
             out_ty,
             ls.max(rs),
             lw + rw + 2,
-            ll && rl,
+            kind,
         ))
+    }
+}
+
+fn strip_aliases(mut expr: &Expr) -> &Expr {
+    while let Expr::Alias(alias) = expr {
+        expr = &alias.expr;
+    }
+    expr
+}
+
+fn combine_binary_kind(left: ColumnarKind, right: ColumnarKind) -> ColumnarKind {
+    use ColumnarKind::{Array, Dynamic, Scalar};
+    match (left, right) {
+        (Scalar, Scalar) => Scalar,
+        (Array, _) | (_, Array) => Array,
+        _ => Dynamic,
+    }
+}
+
+fn coalesce_columnar_kind(
+    from_case: bool,
+    first: &Expr,
+    second: &Expr,
+    left: ColumnarKind,
+    right: ColumnarKind,
+) -> ColumnarKind {
+    use ColumnarKind::{Array, Dynamic, Scalar};
+    if from_case {
+        match (left, right) {
+            (Array, Array) => Array,
+            // DataFusion's `CaseExpr` selects `EvalMethod::ScalarOrScalar`
+            // (always returning `ColumnarValue::Array`) only when both branches
+            // lower to `Literal` and `else_expr` is non-null (`CaseExpr::try_new`
+            // normalizes a null-literal `else_expr` to `None`, falling back to
+            // `ExpressionOrExpression`).
+            (Scalar, Scalar)
+                if matches!(strip_aliases(first), Expr::Literal(..))
+                    && matches!(strip_aliases(second), Expr::Literal(v, _) if !v.is_null()) =>
+            {
+                Array
+            }
+            _ => Dynamic,
+        }
+    } else {
+        match (left, right) {
+            (Scalar, Scalar) => Scalar,
+            (Array, Array) => Array,
+            _ => Dynamic,
+        }
     }
 }
 

@@ -171,8 +171,10 @@ fn mixed_history_columns_move_in_order_through_cancel_and_resume()
         &encoder,
         &arena,
         0..0,
+        0,
         &[0],
         1..2,
+        0,
         0,
         3,
         0,
@@ -254,8 +256,10 @@ fn candidate_history_rejects_path_nodes_outside_retained_partition()
             &encoder,
             &arena,
             0..0,
+            0,
             &[0],
             0..0,
+            0,
             0,
             1,
             10,
@@ -543,8 +547,10 @@ fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
             &encoder,
             &arena,
             pre,
+            0,
             &[1, 0],
             post,
+            0,
             1,
             7,
             10,
@@ -569,7 +575,7 @@ fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
             Arc::new(StringArray::from(vec![None, None, a, a, None])),
             Arc::new(Int64Array::from(vec![7; 5])),
             Arc::new(Int64Array::from(vec![
-                -1,
+                -2,
                 -1,
                 1,
                 2,
@@ -583,6 +589,57 @@ fn candidate_chunk_prepends_leading_halo_with_non_match_metadata_and_bounds()
     assert_eq!(got.batch, expected);
     drop(prep);
     drop(got);
+    assert_eq!(pool.reserved(), 0);
+    // Multi-chunk leading/trailing halo offsets preserve distance from match bounds.
+    let gap = COARSE_WORK_BATCH_SIZE;
+    for (pre, la, post, tb, seqs) in [
+        (
+            11..13,
+            gap,
+            0..0,
+            0,
+            vec![-(gap as i64 + 2), -(gap as i64 + 1)],
+        ),
+        (
+            0..0,
+            0,
+            14..16,
+            gap,
+            vec![
+                MAX_VALID_MATCH_SEQUENCE_NUMBER + gap as i64 + 1,
+                MAX_VALID_MATCH_SEQUENCE_NUMBER + gap as i64 + 2,
+            ],
+        ),
+    ] {
+        let mut p = HistoryPreparation::candidate_chunk(
+            &plan,
+            &source,
+            &encoder,
+            &arena,
+            pre,
+            la,
+            &[],
+            post,
+            tb,
+            1,
+            7,
+            10,
+            11,
+            16,
+            &memory,
+            &mut |_| Ok(()),
+        )?;
+        let b = loop {
+            if let Some(b) = p.advance(&plan, &source, &mut |_| Ok(()))? {
+                break b;
+            }
+        };
+        assert_eq!(b.predicate_row, None);
+        assert_eq!(
+            b.batch.column(3).as_ref(),
+            &Int64Array::from(seqs) as &dyn Array
+        );
+    }
     assert_eq!(pool.reserved(), 0);
     for bad in [10..12, 12..14] {
         let err = chunk(bad, 0..0).expect_err("invalid preceding halo");

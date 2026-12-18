@@ -42,8 +42,8 @@ use datafusion::logical_expr::groups_accumulator::GroupsAccumulator;
 /// Supports both:
 /// - Logical-offset `FIRST`/`LAST` (`__mr_first_agg`, `__mr_last_agg`) with 2
 ///   arguments `(expr, logical_offset)` and SQL `FILTER` row selection.
-/// - `PREV`/`NEXT` (`__mr_prev_agg`, `__mr_next_agg`) with 5 arguments
-///   `(expr, offset, default, is_matched, classifier_mask)` or 7 arguments
+/// - `PREV`/`NEXT` (`__mr_prev_agg`, `__mr_next_agg`) with 4 arguments
+///   `(expr, offset, default, classifier_mask)` or 6 arguments
 ///   `(..., logical_is_first, logical_offset)` for compound `PREV`/`NEXT` over
 ///   `FIRST`/`LAST`.
 #[derive(Debug)]

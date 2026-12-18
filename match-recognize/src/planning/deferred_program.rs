@@ -26,21 +26,18 @@ use crate::core::{
 use crate::functions::navigation_common::{
     NavigationKind, nullable_navigation_data_type,
 };
-use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
+use crate::functions::udaf::mr_prev_udaf;
 use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, internal_err, plan_err,
 };
-use datafusion::functions_window::lead_lag::lead_udwf;
 use datafusion::logical_expr::WindowFrameBound::{CurrentRow, Following};
 use datafusion::logical_expr::WindowFrameUnits::Rows;
 use datafusion::logical_expr::WindowFunctionDefinition::{AggregateUDF, WindowUDF};
 use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::expr_rewriter::normalize_col_with_schemas_and_ambiguity_check;
-use datafusion::logical_expr::{
-    Expr, ExprSchemable, WindowFrame, WindowFunctionDefinition, col, lit,
-};
+use datafusion::logical_expr::{Expr, ExprSchemable, WindowFrame, col, lit};
 
 use crate::planning::logical::utils::build_match_aware_schema;
 use crate::planning::logical::utils::causal_window_frame;
@@ -280,24 +277,51 @@ fn literal_nonnegative_u64(expr: &Expr) -> Option<u64> {
     crate::planning::bound_expr_lowering::literal_nonnegative_u64(value)
 }
 
-fn lookahead_frame(args: &[Expr], current_frame: &WindowFrame) -> WindowFrame {
-    let end_bound = match &current_frame.end_bound {
-        Following(value) if !value.is_null() => Following(value.clone()),
-        _ => Following(ScalarValue::UInt64(Some(
-            args.get(1).and_then(literal_nonnegative_u64).unwrap_or(1),
-        ))),
+fn compound_anchor(args: &[Expr]) -> Option<(bool, u64)> {
+    let [
+        _,
+        _,
+        _,
+        _,
+        Expr::Literal(ScalarValue::Boolean(Some(is_first)), _),
+        lo,
+    ] = args
+    else {
+        return None;
     };
-    WindowFrame::new_bounds(Rows, CurrentRow, end_bound)
+    literal_nonnegative_u64(lo).map(|lo| (*is_first, lo))
 }
 
-fn is_next_operation(fun: &WindowFunctionDefinition) -> bool {
-    match fun {
-        AggregateUDF(udaf) => udaf.as_ref() == mr_next_udaf().as_ref(),
-        WindowUDF(udwf) => {
-            NavigationKind::from_window_udf(udwf) == Some(NavigationKind::Next)
-                || udwf.as_ref() == lead_udwf().as_ref()
-        }
+fn effective_halo_offset(raw_offset: u64, args: &[Expr], is_prev: bool) -> u64 {
+    match compound_anchor(args) {
+        Some((is_first, lo)) if is_first == is_prev => raw_offset.saturating_sub(lo),
+        _ => raw_offset,
     }
+}
+
+fn lookahead_frame(args: &[Expr], current_frame: &WindowFrame) -> WindowFrame {
+    let raw_offset = match &current_frame.end_bound {
+        Following(value) if !value.is_null() => {
+            crate::planning::bound_expr_lowering::literal_nonnegative_u64(value)
+        }
+        _ => Some(args.get(1).and_then(literal_nonnegative_u64).unwrap_or(1)),
+    };
+    let Some(raw_offset) = raw_offset else {
+        return WindowFrame::new_bounds(
+            Rows,
+            CurrentRow,
+            current_frame.end_bound.clone(),
+        );
+    };
+    let effective = effective_halo_offset(raw_offset, args, false);
+    if effective == 0 {
+        return causal_window_frame();
+    }
+    WindowFrame::new_bounds(
+        Rows,
+        CurrentRow,
+        Following(ScalarValue::UInt64(Some(effective))),
+    )
 }
 
 fn normalize_deferred_expr(expr: Expr) -> Result<Expr> {
@@ -313,11 +337,14 @@ fn normalize_deferred_expr(expr: Expr) -> Result<Expr> {
         {
             window.params.order_by.clear();
         }
-        window.params.window_frame = if is_next_operation(&window.fun) {
-            lookahead_frame(&window.params.args, &window.params.window_frame)
-        } else {
-            causal_window_frame()
-        };
+        window.params.window_frame =
+            if NavigationKind::from_window_definition(&window.fun)
+                == Some(NavigationKind::Next)
+            {
+                lookahead_frame(&window.params.args, &window.params.window_frame)
+            } else {
+                causal_window_frame()
+            };
         Ok(Transformed::yes(Expr::WindowFunction(window)))
     })
     .map(|transformed| transformed.data)
@@ -455,6 +482,30 @@ fn compile_operation(
         }
         window.fun = AggregateUDF(target_udaf);
     }
+    if let AggregateUDF(udaf) = &window.fun
+        && NavigationKind::from_aggregate_udf(udaf).is_some_and(NavigationKind::is_shift)
+        && matches!(window.params.args.len(), 4 | 6)
+        && literal_nonnegative_u64(&window.params.args[1]) == Some(0)
+        && !matches!(
+            &window.params.args[3],
+            Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+        )
+    {
+        // Zero-offset PREV/NEXT only reads an anchor row, so filtering by the
+        // anchor mask prevents evaluating fallible or volatile inputs on
+        // non-anchor candidate rows.
+        let anchor = window.params.args[3].clone();
+        let filter = match window.params.filter.take() {
+            None => Box::new(anchor),
+            Some(existing) if *existing == anchor && !existing.is_volatile() => existing,
+            Some(existing) => Box::new(Expr::Case(Case::new(
+                None,
+                vec![(existing, Box::new(anchor))],
+                Some(Box::new(lit(false))),
+            ))),
+        };
+        window.params.filter = Some(filter);
+    }
     // Display names can omit casts. Give each operation its own result name,
     // avoiding even qualified history fields when predicates bind the name.
     let mut result_name = format!("__mr_deferred_result_{index}");
@@ -579,7 +630,7 @@ fn operation_lookbehind_rows(
     {
         return Ok(NavigationOffset::ZERO);
     }
-    let offset = match window.params.args.get(1) {
+    let raw_offset = match window.params.args.get(1) {
         Some(Expr::Literal(value, _)) if value.is_null() => 1,
         Some(arg) => literal_nonnegative_u64(arg).ok_or_else(|| {
             internal(
@@ -588,6 +639,7 @@ fn operation_lookbehind_rows(
         })?,
         None => 1,
     };
+    let offset = effective_halo_offset(raw_offset, &window.params.args, true);
     NavigationOffset::try_from_u64(offset).ok_or_else(|| {
         DataFusionError::Plan(format!(
             "MATCH_RECOGNIZE lookbehind offset {offset} cannot be represented on this execution platform"
@@ -610,16 +662,38 @@ fn protect_causal_operations_from_halo(
     for (operation, &(op_lookahead, op_lookbehind)) in
         operations.iter_mut().zip(operation_halos)
     {
-        let guard = match (
-            !op_lookahead.is_zero(),
-            !op_lookbehind.is_zero(),
-            !max_lookahead_rows.is_zero(),
-            !max_lookbehind_rows.is_zero(),
-        ) {
-            (false, false, true, _) | (false, false, _, true) => valid_match_row_expr(),
-            (false, true, true, _) => seq().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER)),
-            (true, false, _, true) => seq().gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER)),
-            _ => continue,
+        let (lower, upper) = match (!op_lookahead.is_zero(), !op_lookbehind.is_zero()) {
+            (false, false) => (Some(valid_match_row_expr()), None),
+            (false, true) => (
+                if max_lookbehind_rows > op_lookbehind {
+                    i64::try_from(op_lookbehind.as_usize())
+                        .ok()
+                        .and_then(i64::checked_neg)
+                        .map(|min| seq().gt_eq(lit(min)))
+                } else {
+                    None
+                },
+                (!max_lookahead_rows.is_zero())
+                    .then(|| seq().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER))),
+            ),
+            (true, false) => (
+                (!max_lookbehind_rows.is_zero())
+                    .then(|| seq().gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER))),
+                if max_lookahead_rows > op_lookahead {
+                    i64::try_from(op_lookahead.as_usize())
+                        .ok()
+                        .and_then(|d| MAX_VALID_MATCH_SEQUENCE_NUMBER.checked_add(d))
+                        .map(|max| seq().lt_eq(lit(max)))
+                } else {
+                    None
+                },
+            ),
+            (true, true) => (None, None),
+        };
+        let guard = match (lower, upper) {
+            (Some(lower), Some(upper)) => lower.and(upper),
+            (Some(bound), None) | (None, Some(bound)) => bound,
+            (None, None) => continue,
         };
         let Expr::WindowFunction(window) = &mut operation.expr else {
             return internal_err!("Deferred operation is not a normalized window");
@@ -762,6 +836,7 @@ mod tests {
     use crate::core::{
         AfterMatchSkip, MatchRecognizeOutputSpec, Pattern, RowsPerMatch, Symbol,
     };
+    use crate::functions::udaf::mr_next_udaf;
     use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
     use datafusion::common::{Column, TableReference};
     use datafusion::functions_aggregate::sum::sum_udaf;
@@ -911,168 +986,94 @@ mod tests {
     }
 
     #[test]
-    fn deferred_match_edges_become_native_filtered_aggregates() -> Result<()> {
-        let metadata = Metadata::new().with("source", "value");
-        let schema = Arc::new(DFSchema::try_from(Arc::new(Schema::new(vec![
-            Field::new("value", DataType::Int64, true).with_metadata(metadata.clone()),
-            Field::new("mask", DataType::Boolean, true),
-        ])))?);
-        for (package_window, native_window, aggregate) in [
-            (
-                crate::functions::udwf::mr_first_udwf(),
-                datafusion::functions_window::nth_value::first_value_udwf(),
-                datafusion::functions_aggregate::first_last::first_value_udaf(),
-            ),
-            (
-                crate::functions::udwf::mr_last_udwf(),
-                datafusion::functions_window::nth_value::last_value_udwf(),
-                datafusion::functions_aggregate::first_last::last_value_udaf(),
-            ),
-        ] {
-            let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                WindowUDF(package_window.clone()),
-                vec![col("value"), col("mask")],
-            )));
-            let operation = compile_operation(0, expr, &schema)?;
-            let field = operation.result_field();
-            let Expr::WindowFunction(window) = operation.expr() else {
-                panic!("deferred edge must remain a window operation");
-            };
-            assert!(matches!(
-                &window.fun,
-                AggregateUDF(actual) if actual.as_ref() == aggregate.as_ref()
-            ));
-            assert_eq!(window.params.args, vec![col("value")]);
-            assert_eq!(window.params.filter.as_deref(), Some(&col("mask")));
-            assert_eq!(field.metadata(), &metadata);
-
-            let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                WindowUDF(package_window),
-                vec![col("value")],
-            )));
-            let operation = compile_operation(0, expr, &schema)?;
-            let Expr::WindowFunction(window) = operation.expr() else {
-                panic!("unmasked deferred edge must remain a window operation");
-            };
-            assert_eq!(window.params.args, vec![col("value")]);
-            assert_eq!(window.params.filter, None);
-
-            let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                WindowUDF(native_window),
-                vec![col("value")],
-            )));
-            let operation = compile_operation(0, expr, &schema)?;
-            let field = operation.result_field();
-            let Expr::WindowFunction(window) = operation.expr() else {
-                panic!("native deferred edge must remain a window operation");
-            };
-            assert!(matches!(
-                &window.fun,
-                AggregateUDF(actual) if actual.as_ref() == aggregate.as_ref()
-            ));
-            assert_eq!(window.params.args, vec![col("value")]);
-            assert_eq!(window.params.filter, None);
-            assert_eq!(field.metadata(), &metadata);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn deferred_logical_offset_edges_compile_to_offset_aggregates() -> Result<()> {
-        let metadata = Metadata::new().with("source", "value");
-        let schema = Arc::new(DFSchema::try_from(Arc::new(Schema::new(vec![
-            Field::new("value", DataType::Int64, true).with_metadata(metadata.clone()),
-            Field::new("mask", DataType::Boolean, true),
-        ])))?);
-        for (package_window, offset_aggregate) in [
-            (
-                crate::functions::udwf::mr_first_udwf(),
-                crate::functions::udaf::mr_first_offset_udaf(),
-            ),
-            (
-                crate::functions::udwf::mr_last_udwf(),
-                crate::functions::udaf::mr_last_offset_udaf(),
-            ),
-        ] {
-            let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                WindowUDF(package_window),
-                vec![col("value"), lit(2_u64), col("mask")],
-            )));
-            let operation = compile_operation(0, expr, &schema)?;
-            let Expr::WindowFunction(window) = operation.expr() else {
-                panic!("deferred logical-offset edge must remain a window operation");
-            };
-            assert!(matches!(
-                &window.fun,
-                AggregateUDF(actual) if actual.as_ref() == offset_aggregate.as_ref()
-            ));
-            assert_eq!(window.params.args, vec![col("value"), lit(2_u64)]);
-            assert_eq!(window.params.filter.as_deref(), Some(&col("mask")));
-            assert_eq!(operation.result_field().metadata(), &metadata);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn deferred_non_nullable_ree_edges_compile_to_offset_aggregates() -> Result<()> {
+    fn deferred_edges_compile_to_native_or_offset_aggregates() -> Result<()> {
         use crate::functions::udaf::{mr_first_offset_udaf, mr_last_offset_udaf};
         use crate::functions::udwf::{mr_first_udwf, mr_last_udwf};
+        use datafusion::functions_aggregate::first_last::{
+            first_value_udaf, last_value_udaf,
+        };
         use datafusion::functions_window::nth_value::{
             first_value_udwf, last_value_udwf,
         };
 
-        let metadata = Metadata::new().with("source", "ree");
         let ree = DataType::RunEndEncoded(
             Arc::new(Field::new("run_ends", DataType::Int16, false)),
             Arc::new(Field::new("values", DataType::Int64, false)),
         );
-        let expected_type = nullable_navigation_data_type(&ree);
+        let source = |name: &str| Metadata::new().with("source", name);
         let schema = Arc::new(DFSchema::try_from(Arc::new(Schema::new(vec![
-            Field::new("ree", ree, false).with_metadata(metadata.clone()),
+            Field::new("value", DataType::Int64, true).with_metadata(source("value")),
+            Field::new("ree", ree.clone(), false).with_metadata(source("ree")),
             Field::new("mask", DataType::Boolean, true),
         ])))?);
-        let (r, m) = (col("ree"), col("mask"));
-        for (pkg, native, offset_agg) in [
-            (mr_first_udwf(), first_value_udwf(), mr_first_offset_udaf()),
-            (mr_last_udwf(), last_value_udwf(), mr_last_offset_udaf()),
+        let m = col("mask");
+        // Native FIRST_VALUE/LAST_VALUE serve nullable values; non-nullable REE
+        // values need the zero-offset package aggregate to return NULL safely.
+        for (column, native_zero, expected_type) in [
+            ("value", true, DataType::Int64),
+            ("ree", false, nullable_navigation_data_type(&ree)),
         ] {
-            for (udwf, args, want_args, want_filter) in [
+            let (c, metadata) = (col(column), source(column));
+            for (pkg, native, native_agg, offset_agg) in [
                 (
-                    pkg.clone(),
-                    vec![r.clone(), m.clone()],
-                    vec![r.clone(), lit(0_u64)],
-                    Some(&m),
+                    mr_first_udwf(),
+                    first_value_udwf(),
+                    first_value_udaf(),
+                    mr_first_offset_udaf(),
                 ),
                 (
-                    pkg.clone(),
-                    vec![r.clone()],
-                    vec![r.clone(), lit(0_u64)],
-                    None,
-                ),
-                (native, vec![r.clone()], vec![r.clone(), lit(0_u64)], None),
-                (
-                    pkg,
-                    vec![r.clone(), lit(2_u64), m.clone()],
-                    vec![r.clone(), lit(2_u64)],
-                    Some(&m),
+                    mr_last_udwf(),
+                    last_value_udwf(),
+                    last_value_udaf(),
+                    mr_last_offset_udaf(),
                 ),
             ] {
-                let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
-                    WindowUDF(udwf),
-                    args,
-                )));
-                let op = compile_operation(0, expr, &schema)?;
-                let Expr::WindowFunction(w) = op.expr() else {
-                    panic!("deferred REE edge must remain a window operation");
+                let (zero_agg, zero_args) = if native_zero {
+                    (native_agg, vec![c.clone()])
+                } else {
+                    (offset_agg.clone(), vec![c.clone(), lit(0_u64)])
                 };
-                assert!(
-                    matches!(&w.fun, AggregateUDF(a) if a.as_ref() == offset_agg.as_ref())
-                );
-                assert_eq!(w.params.args, want_args);
-                assert_eq!(w.params.filter.as_deref(), want_filter);
-                assert_eq!(op.result_field().data_type(), &expected_type);
-                assert!(op.result_field().is_nullable());
-                assert_eq!(op.result_field().metadata(), &metadata);
+                for (udwf, args, want_agg, want_args, want_filter) in [
+                    (
+                        pkg.clone(),
+                        vec![c.clone(), m.clone()],
+                        &zero_agg,
+                        zero_args.clone(),
+                        Some(&m),
+                    ),
+                    (
+                        pkg.clone(),
+                        vec![c.clone()],
+                        &zero_agg,
+                        zero_args.clone(),
+                        None,
+                    ),
+                    (native, vec![c.clone()], &zero_agg, zero_args, None),
+                    (
+                        pkg,
+                        vec![c.clone(), lit(2_u64), m.clone()],
+                        &offset_agg,
+                        vec![c.clone(), lit(2_u64)],
+                        Some(&m),
+                    ),
+                ] {
+                    let expr = Expr::WindowFunction(Box::new(WindowFunction::new(
+                        WindowUDF(udwf),
+                        args,
+                    )));
+                    let op = compile_operation(0, expr, &schema)?;
+                    let Expr::WindowFunction(w) = op.expr() else {
+                        panic!("deferred {column} edge must remain a window operation");
+                    };
+                    assert!(
+                        matches!(&w.fun, AggregateUDF(a) if a.as_ref() == want_agg.as_ref())
+                    );
+                    assert_eq!(w.params.args, want_args);
+                    assert_eq!(w.params.filter.as_deref(), want_filter);
+                    assert_eq!(op.result_field().data_type(), &expected_type);
+                    assert!(op.result_field().is_nullable());
+                    assert_eq!(op.result_field().metadata(), &metadata);
+                }
             }
         }
         Ok(())
@@ -1254,13 +1255,7 @@ mod tests {
 
         let next = WindowFunction::new(
             AggregateUDF(mr_next_udaf()),
-            vec![
-                col("x"),
-                lit(1_u64),
-                lit(0_i64),
-                col(MatchMetadataColumn::Classifier.as_ref()).is_not_null(),
-                path_row.clone(),
-            ],
+            vec![col("x"), lit(1_u64), lit(0_i64), path_row.clone()],
         );
 
         let predicate = Expr::WindowFunction(Box::new(filtered_agg))
@@ -1277,6 +1272,11 @@ mod tests {
             .expect("deferred symbol must compile");
         assert_eq!(spec.max_lookahead_rows(), NavigationOffset::ONE);
         assert_eq!(spec.operations().len(), 4);
+        assert!(
+            !spec
+                .history_owners()
+                .contains(&HistoryOwner::Metadata(MatchMetadataColumn::Classifier))
+        );
 
         let filters: Vec<Option<&Expr>> = spec
             .operations()
@@ -1323,7 +1323,7 @@ mod tests {
         let agg = |f, args| WindowFunction::new(AggregateUDF(f), args);
         let win = |f, args| Expr::WindowFunction(Box::new(agg(f, args)));
         let prev = |v, o: u64, d| {
-            let args = vec![v, lit(o), d, cls.clone().is_not_null(), path_row.clone()];
+            let args = vec![v, lit(o), d, path_row.clone()];
             win(mr_prev_udaf(), args)
         };
         let mut filt = agg(array_agg_udaf(), vec![x.clone()]);
@@ -1364,13 +1364,7 @@ mod tests {
         let seq = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
         let next = win(
             mr_next_udaf(),
-            vec![
-                x.clone(),
-                lit(1_u64),
-                lit(0_i64),
-                cls.clone().is_not_null(),
-                path_row.clone(),
-            ],
+            vec![x.clone(), lit(1_u64), lit(0_i64), path_row.clone()],
         );
         let mixed = LogicalMatchProgram::try_new(program_input(
             Pattern::Concat(vec![sym("A"), sym("B")]),
@@ -1403,6 +1397,214 @@ mod tests {
         let pg = seq.clone().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER));
         let ng = seq.gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER));
         assert_eq!([0, 1, 2].map(mf), [pr, Some(&pg), Some(&ng)]);
+        Ok(())
+    }
+
+    #[test]
+    fn halo_depth_guards_and_compound_anchor_shrinkage() -> Result<()> {
+        let xf = Field::new("x", DataType::Int64, true);
+        let schema = DFSchema::try_from(Schema::new(vec![xf]))?;
+        let (x, pr) = (col("x"), valid_match_row_expr());
+        let seq = col(MatchMetadataColumn::MatchSequenceNumber.as_ref());
+        let nav = |f, o: u64, anchor: Option<(bool, u64)>, following: bool| {
+            let mut args = vec![x.clone(), lit(o), lit(0_i64), pr.clone()];
+            if let Some((is_first, lo)) = anchor {
+                args.extend([lit(is_first), lit(lo)]);
+            }
+            let mut wf = WindowFunction::new(AggregateUDF(f), args);
+            if following {
+                let bound = Following(ScalarValue::UInt64(Some(o)));
+                wf.params.window_frame = WindowFrame::new_bounds(Rows, CurrentRow, bound);
+            }
+            Expr::WindowFunction(Box::new(wf))
+        };
+        let compile = |pred: Expr| -> Result<DeferredProgramSpec> {
+            let pat = Pattern::Symbol(Symbol::Named("A".into()));
+            let p = LogicalMatchProgram::try_new(program_input(
+                pat,
+                vec![LogicalSymbolInput::deferred("A", pred)],
+            ))?;
+            Ok(compile_deferred_program(&p, &schema)?.expect("deferred"))
+        };
+        let filters = |spec: &DeferredProgramSpec| -> Vec<Option<Expr>> {
+            spec.operations()
+                .iter()
+                .map(|op| match op.expr() {
+                    Expr::WindowFunction(w) => w.params.filter.as_deref().cloned(),
+                    e => panic!("{e:?}"),
+                })
+                .collect()
+        };
+        let p2 = nav(mr_prev_udaf(), 2, None, false);
+        let p1 = nav(mr_prev_udaf(), 1, None, false);
+        let n2 = nav(mr_next_udaf(), 2, None, true);
+        let n1 = nav(mr_next_udaf(), 1, None, true);
+        let min_g = seq.clone().gt_eq(lit(MIN_VALID_MATCH_SEQUENCE_NUMBER));
+        let max_g = seq.clone().lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER));
+        let p1_g = seq.clone().gt_eq(lit(-1_i64));
+        let n1_g = seq.lt_eq(lit(MAX_VALID_MATCH_SEQUENCE_NUMBER + 1));
+        assert_eq!(
+            filters(&compile((p2.clone() + p1.clone()).gt(lit(0_i64)))?),
+            vec![None, Some(p1_g.clone())]
+        );
+        assert_eq!(
+            filters(&compile((n2.clone() + n1.clone()).gt(lit(0_i64)))?),
+            vec![None, Some(n1_g.clone())]
+        );
+        assert_eq!(
+            filters(&compile((p2 + p1 + n2 + n1).gt(lit(0_i64)))?),
+            vec![
+                Some(max_g.clone()),
+                Some(p1_g.and(max_g)),
+                Some(min_g.clone()),
+                Some(min_g.and(n1_g)),
+            ]
+        );
+        for (f, o, anchor, following, want) in [
+            (mr_prev_udaf(), 1, Some((true, 1)), false, (0, 0)),
+            (mr_prev_udaf(), 3, Some((true, 1)), false, (0, 2)),
+            (mr_prev_udaf(), 2, Some((false, 1)), false, (0, 2)),
+            (mr_next_udaf(), 1, Some((false, 1)), true, (0, 0)),
+            (mr_next_udaf(), 3, Some((false, 1)), true, (2, 0)),
+            (mr_next_udaf(), 2, Some((true, 1)), true, (2, 0)),
+        ] {
+            let spec = compile(nav(f, o, anchor, following).gt(lit(0_i64)))?;
+            let got = (
+                spec.max_lookahead_rows().as_usize(),
+                spec.max_lookbehind_rows().as_usize(),
+            );
+            assert_eq!(got, want);
+            if want.0 == 0 && following {
+                let Expr::WindowFunction(w) = spec.operations()[0].expr() else {
+                    panic!("expected window");
+                };
+                assert_eq!(w.params.window_frame, causal_window_frame());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_offset_shift_installs_anchor_filter_before_halo_protection() -> Result<()> {
+        let mask_col = classifier_bits_col_name("A");
+        let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new(mask_col.as_str(), DataType::Boolean, true),
+            Field::new("keep", DataType::Boolean, true),
+        ]))?);
+        let (x, anchor, keep) = (col("x"), col(mask_col.as_str()), col("keep"));
+        let op_filter = |expr: Expr| -> Result<Option<Expr>> {
+            let op = compile_operation(0, expr, &schema)?;
+            let Expr::WindowFunction(w) = op.expr() else {
+                panic!("expected window operation, got {:?}", op.expr());
+            };
+            Ok(w.params.filter.as_deref().cloned())
+        };
+        let win = |udaf, args: Vec<Expr>, filter: Option<Expr>| {
+            let mut w = WindowFunction::new(AggregateUDF(udaf), args);
+            w.params.filter = filter.map(Box::new);
+            Expr::WindowFunction(Box::new(w))
+        };
+
+        // 4-arg and 6-arg zero-offset PREV/NEXT (u64 and i64) install args[3].
+        for udaf in [mr_prev_udaf(), mr_next_udaf()] {
+            for offset in [lit(0_u64), lit(0_i64)] {
+                let args4 = vec![x.clone(), offset.clone(), lit(-1_i64), anchor.clone()];
+                assert_eq!(
+                    op_filter(win(udaf.clone(), args4, None))?,
+                    Some(anchor.clone())
+                );
+                let args6 = vec![
+                    x.clone(),
+                    offset,
+                    lit(-1_i64),
+                    anchor.clone(),
+                    lit(true),
+                    lit(0_u64),
+                ];
+                assert_eq!(
+                    op_filter(win(udaf.clone(), args6, None))?,
+                    Some(anchor.clone())
+                );
+            }
+            // Trivially true anchor mask does not add a filter.
+            let trivial = vec![x.clone(), lit(0_u64), lit(-1_i64), lit(true)];
+            assert_eq!(op_filter(win(udaf.clone(), trivial.clone(), None))?, None);
+            assert_eq!(
+                op_filter(win(udaf.clone(), trivial, Some(keep.clone())))?,
+                Some(keep.clone())
+            );
+            // Existing filter combines via searched CASE WHEN existing THEN anchor ELSE false END.
+            let with_existing = vec![x.clone(), lit(0_u64), lit(-1_i64), anchor.clone()];
+            let expected_combined = Expr::Case(Case::new(
+                None,
+                vec![(Box::new(keep.clone()), Box::new(anchor.clone()))],
+                Some(Box::new(lit(false))),
+            ));
+            assert_eq!(
+                op_filter(win(udaf.clone(), with_existing.clone(), Some(keep.clone())))?,
+                Some(expected_combined)
+            );
+            assert_eq!(
+                op_filter(win(udaf.clone(), with_existing, Some(anchor.clone())))?,
+                Some(anchor.clone())
+            );
+            // Non-zero offsets must keep non-anchor physical neighbors unfiltered.
+            for offset in [lit(1_u64), lit(1_i64)] {
+                let nonzero = vec![x.clone(), offset, lit(-1_i64), anchor.clone()];
+                assert_eq!(op_filter(win(udaf.clone(), nonzero, None))?, None);
+            }
+        }
+
+        // Halo protection wraps the installed anchor filter in searched CASE.
+        let input_schema = DFSchema::try_from(Schema::new(vec![Field::new(
+            "x",
+            DataType::Int64,
+            true,
+        )]))?;
+        let path_row = valid_match_row_expr();
+        let prev0 = win(
+            mr_prev_udaf(),
+            vec![
+                lit(10_i64) / x.clone(),
+                lit(0_u64),
+                lit(-1_i64),
+                anchor.clone(),
+            ],
+            None,
+        );
+        let next1 = win(
+            mr_next_udaf(),
+            vec![x, lit(1_u64), lit(0_i64), path_row.clone()],
+            None,
+        );
+        let sym = |n: &str| Pattern::Symbol(Symbol::Named(n.into()));
+        let program = LogicalMatchProgram::try_new(program_input(
+            Pattern::Concat(vec![sym("A"), sym("B")]),
+            vec![
+                LogicalSymbolInput::static_("A", lit(true)),
+                LogicalSymbolInput::deferred(
+                    "B",
+                    prev0.gt(lit(0_i64)).and(next1.gt(lit(0_i64))),
+                ),
+            ],
+        ))?;
+        let spec = compile_deferred_program(&program, &input_schema)?.expect("deferred");
+        assert_eq!(spec.operations().len(), 2);
+        let filters: Vec<Option<&Expr>> = spec
+            .operations()
+            .iter()
+            .map(|op| match op.expr() {
+                Expr::WindowFunction(w) => w.params.filter.as_deref(),
+                e => panic!("expected window operation, got {e:?}"),
+            })
+            .collect();
+        let expected_halo = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(path_row), Box::new(anchor))],
+            Some(Box::new(lit(false))),
+        ));
+        assert_eq!(filters, vec![Some(&expected_halo), None]);
         Ok(())
     }
 }

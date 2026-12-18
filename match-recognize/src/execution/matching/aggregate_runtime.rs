@@ -451,7 +451,7 @@ fn append_accumulator_result(
 /// presented to the accumulator. Symbol filtering is already handled by
 /// `should_update_for_symbol`, so `FIRST` and `LAST` can use only their value
 /// argument. `PREV` still needs its offset and default; it receives those plus
-/// synthetic `TRUE` masks for the already-filtered single row. Source-planned
+/// a synthetic `TRUE` mask for the already-filtered single row. Source-planned
 /// physical offsets arrive as `PREV(0)` over a prepared LAG column.
 pub(super) struct ManagedAggregator {
     pub(super) aggregate_id: AggregateId,
@@ -462,7 +462,7 @@ pub(super) struct ManagedAggregator {
 
 #[derive(Debug)]
 enum PrevAccumulatorValues {
-    Standard([ArrayRef; 5]),
+    Standard([ArrayRef; 4]),
     Extended(Vec<ArrayRef>),
 }
 
@@ -495,12 +495,11 @@ fn prev_accumulator_values(values: &[ArrayRef]) -> Result<PrevAccumulatorValues>
         Arc::clone(&values[1]),
         Arc::clone(&values[2]),
         Arc::clone(matched),
-        Arc::clone(matched),
     ];
     if values.len() == 3 {
         return Ok(PrevAccumulatorValues::Standard(base));
     }
-    let mut forwarded = Vec::with_capacity(values.len() + 2);
+    let mut forwarded = Vec::with_capacity(values.len() + 1);
     forwarded.extend(base);
     forwarded.extend(values[3..].iter().cloned());
     Ok(PrevAccumulatorValues::Extended(forwarded))
@@ -560,35 +559,38 @@ mod update_tests {
     }
 
     #[test]
-    fn prev_forwards_value_offset_default_and_matched_masks() {
+    fn prev_forwards_value_offset_default_and_matched_mask() {
         let values =
             [10, 1, 0].map(|value| Arc::new(Int64Array::from(vec![value])) as ArrayRef);
         let forwarded = prev_accumulator_values(&values).unwrap();
         let forwarded = forwarded.as_ref();
+        assert_eq!(forwarded.len(), 4);
         for (index, expected) in [10, 1, 0].into_iter().enumerate() {
             assert_eq!(
                 ScalarValue::try_from_array(&forwarded[index], 0).unwrap(),
                 ScalarValue::Int64(Some(expected))
             );
         }
-        for mask in &forwarded[3..] {
-            assert_eq!(
-                ScalarValue::try_from_array(mask, 0).unwrap(),
-                ScalarValue::Boolean(Some(true))
-            );
-        }
+        assert_eq!(
+            ScalarValue::try_from_array(&forwarded[3], 0).unwrap(),
+            ScalarValue::Boolean(Some(true))
+        );
 
         let compound = [10, 0, -1, 1, 2]
             .map(|value| Arc::new(Int64Array::from(vec![value])) as ArrayRef);
         let forwarded_compound = prev_accumulator_values(&compound).unwrap();
         let forwarded_compound = forwarded_compound.as_ref();
-        assert_eq!(forwarded_compound.len(), 7);
+        assert_eq!(forwarded_compound.len(), 6);
         assert_eq!(
-            ScalarValue::try_from_array(&forwarded_compound[5], 0).unwrap(),
+            ScalarValue::try_from_array(&forwarded_compound[3], 0).unwrap(),
+            ScalarValue::Boolean(Some(true))
+        );
+        assert_eq!(
+            ScalarValue::try_from_array(&forwarded_compound[4], 0).unwrap(),
             ScalarValue::Int64(Some(1))
         );
         assert_eq!(
-            ScalarValue::try_from_array(&forwarded_compound[6], 0).unwrap(),
+            ScalarValue::try_from_array(&forwarded_compound[5], 0).unwrap(),
             ScalarValue::Int64(Some(2))
         );
     }

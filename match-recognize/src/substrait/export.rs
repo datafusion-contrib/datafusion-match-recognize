@@ -25,7 +25,7 @@ use datafusion::common::tree_node::{
 };
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{
-    ExprSchemable, Operator, Projection, Volatility, Window, lit,
+    ExprSchemable, Operator, Projection, TableScanBuilder, Volatility, Window, lit,
 };
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 
@@ -113,8 +113,9 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                 let mut windows = Vec::new();
                 let mut below = input;
                 while let LogicalPlan::Window(inner) = below {
-                    if (has_columns(below.schema(), &required)
-                        && source_fields_only(below.schema(), source_schema))
+                    if (source_fields_only(below.schema(), source_schema)
+                        && (has_columns(below.schema(), &required)
+                            || is_caller_window(inner)))
                         || (is_caller_window(inner)
                             && source_fields_plus_cse(below.schema(), source_schema))
                     {
@@ -166,9 +167,22 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                 };
                 // Source windows remain above the boundary checked earlier.
                 // Validate peeled windows bottom-up against the schema below them.
+                let recovered_window_input = if wrapped_caller.is_none()
+                    && !has_columns(window_input.schema(), &required)
+                {
+                    recover_pruned_columns_for_validation(
+                        window_input,
+                        &required,
+                        source_schema,
+                        node,
+                    )?
+                } else {
+                    None
+                };
                 let mut current_schema = Cow::Borrowed(
                     wrapped_caller
                         .as_ref()
+                        .or(recovered_window_input.as_ref())
                         .map_or(window_input.schema().as_ref(), |p| p.schema().as_ref()),
                 );
                 let total = windows.len();
@@ -236,12 +250,23 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                 if let Some(wrapped) = wrapped_caller {
                     return Ok(wrapped);
                 }
+                if total == 0 {
+                    break;
+                }
                 window_input
             }
             _ => break,
         };
         input = child;
     }
+    let input = if !has_columns(input.schema(), &required)
+        && let Some(recovered) =
+            recover_pruned_table_scan(input, &required, source.input().schema())?
+    {
+        Cow::Owned(recovered)
+    } else {
+        Cow::Borrowed(input)
+    };
     for column in &required {
         input.schema().qualified_field_from_column(column).map_err(|error| {
             datafusion::common::DataFusionError::Plan(format!(
@@ -264,7 +289,7 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
             );
         }
     }
-    Ok(input.clone())
+    Ok(input.into_owned())
 }
 
 fn collect_columns(
@@ -298,6 +323,246 @@ fn source_fields_only(schema: &DFSchema, source: &DFSchema) -> bool {
             .qualified_field_from_column(&Column::new(qualifier.cloned(), field.name()))
             .is_ok()
     })
+}
+
+/// Widen a pruned `TableScan.projection` beneath safe single-input wrappers
+/// (`SubqueryAlias`, `Filter`, `Limit`, `Sort`, `Window`) to recover required
+/// source columns dropped by projection pushdown.
+fn recover_pruned_table_scan(
+    plan: &LogicalPlan,
+    required: &BTreeSet<Column>,
+    source: &DFSchema,
+) -> Result<Option<LogicalPlan>> {
+    recover_pruned_columns(plan, required, source, None)
+}
+
+/// Like [`recover_pruned_table_scan`], but for intermediate schema validation
+/// only: also passes through verified CSE or matcher-prepared projections that
+/// sit beneath `Window` layers and pruned unused source columns.
+fn recover_pruned_columns_for_validation(
+    plan: &LogicalPlan,
+    required: &BTreeSet<Column>,
+    source: &DFSchema,
+    node: &MatchRecognize,
+) -> Result<Option<LogicalPlan>> {
+    recover_pruned_columns(plan, required, source, Some(node))
+}
+
+fn recover_pruned_columns(
+    plan: &LogicalPlan,
+    required: &BTreeSet<Column>,
+    source: &DFSchema,
+    validation_node: Option<&MatchRecognize>,
+) -> Result<Option<LogicalPlan>> {
+    if has_columns(plan.schema(), required) {
+        return Ok(None);
+    }
+    let missing: Vec<&Column> = required
+        .iter()
+        .filter(|column| plan.schema().qualified_field_from_column(column).is_err())
+        .collect();
+    recover_pruned_table_scan_inner(plan, &missing, source, None, validation_node)
+}
+
+fn recover_pruned_table_scan_inner(
+    plan: &LogicalPlan,
+    missing: &[&Column],
+    source: &DFSchema,
+    outer_alias: Option<&TableReference>,
+    validation_node: Option<&MatchRecognize>,
+) -> Result<Option<LogicalPlan>> {
+    if let Some((child_input, child_alias, child_validation)) = match plan {
+        LogicalPlan::SubqueryAlias(alias) => Some((
+            alias.input.as_ref(),
+            outer_alias.or(Some(&alias.alias)),
+            None,
+        )),
+        LogicalPlan::Filter(filter) => Some((filter.input.as_ref(), outer_alias, None)),
+        LogicalPlan::Limit(limit) => Some((limit.input.as_ref(), outer_alias, None)),
+        LogicalPlan::Sort(sort) => Some((sort.input.as_ref(), outer_alias, None)),
+        LogicalPlan::Window(window) => {
+            Some((window.input.as_ref(), outer_alias, validation_node))
+        }
+        _ => None,
+    } {
+        let Some(child) = recover_pruned_table_scan_inner(
+            child_input,
+            missing,
+            source,
+            child_alias,
+            child_validation,
+        )?
+        else {
+            return Ok(None);
+        };
+        return Ok(Some(plan.with_new_exprs(plan.expressions(), vec![child])?));
+    }
+    match plan {
+        LogicalPlan::Projection(projection) => {
+            let Some(node) = validation_node else {
+                return Ok(None);
+            };
+            let child_schema = projection.input.schema();
+            let mut has_helper = false;
+            for (index, (q, f)) in projection.schema.iter().enumerate() {
+                let col = Column::new(q.cloned(), f.name());
+                if is_cse_field(q, f, source)
+                    || (q.is_none()
+                        && source.qualified_field_from_column(&col).is_err()
+                        && is_prepared_projection_field(node, f.name()))
+                {
+                    has_helper = true;
+                    continue;
+                }
+                if source.qualified_field_from_column(&col).is_err()
+                    || !is_identity_column_passthrough(
+                        &projection.expr[index],
+                        &col,
+                        child_schema,
+                    )
+                {
+                    return Ok(None);
+                }
+            }
+            if !has_helper {
+                return Ok(None);
+            }
+            let child_missing: Vec<&Column> = missing
+                .iter()
+                .copied()
+                .filter(|col| child_schema.qualified_field_from_column(col).is_err())
+                .collect();
+            let effective_child = if child_missing.is_empty() {
+                Cow::Borrowed(projection.input.as_ref())
+            } else {
+                let Some(recovered) = recover_pruned_table_scan_inner(
+                    projection.input.as_ref(),
+                    &child_missing,
+                    source,
+                    outer_alias,
+                    validation_node,
+                )?
+                else {
+                    return Ok(None);
+                };
+                Cow::Owned(recovered)
+            };
+            let Some(recovered) =
+                match_recovered_source_columns(missing, effective_child.schema(), source)
+            else {
+                return Ok(None);
+            };
+            let mut exprs = projection.expr.clone();
+            let orig_len = exprs.len();
+            for col in recovered {
+                if projection.schema.index_of_column(&col).is_err() {
+                    exprs.push(Expr::Column(col));
+                }
+            }
+            if exprs.len() == orig_len && matches!(effective_child, Cow::Borrowed(_)) {
+                return Ok(None);
+            }
+            Ok(Some(LogicalPlan::Projection(Projection::try_new(
+                exprs,
+                Arc::new(effective_child.into_owned()),
+            )?)))
+        }
+        LogicalPlan::TableScan(scan) => {
+            let Some(existing_proj) = &scan.projection else {
+                return Ok(None);
+            };
+            let exposed_qualifier = outer_alias.unwrap_or(&scan.table_name);
+            let table_schema = scan.source.schema();
+            let mut widened = existing_proj.clone();
+            for &column in missing {
+                let Ok((source_qualifier, source_field)) =
+                    source.qualified_field_from_column(column)
+                else {
+                    return Ok(None);
+                };
+                if !source_qualifier
+                    .is_some_and(|qualifier| exposed_qualifier.resolved_eq(qualifier))
+                    || column
+                        .relation
+                        .as_ref()
+                        .is_some_and(|relation| !relation.resolved_eq(exposed_qualifier))
+                {
+                    return Ok(None);
+                }
+                let mut matches = table_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| field.name() == source_field.name());
+                let (Some((index, scan_field)), None) = (matches.next(), matches.next())
+                else {
+                    return Ok(None);
+                };
+                if scan_field.data_type() != source_field.data_type()
+                    || scan_field.is_nullable() != source_field.is_nullable()
+                {
+                    return Ok(None);
+                }
+                if !widened.contains(&index) {
+                    widened.push(index);
+                }
+            }
+            if widened.len() == existing_proj.len() {
+                return Ok(None);
+            }
+            let rebuilt = TableScanBuilder::from(scan.clone())
+                .with_projection(Some(widened))
+                .build()?;
+            Ok(Some(LogicalPlan::TableScan(rebuilt)))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn is_identity_column_passthrough(
+    expr: &Expr,
+    expected: &Column,
+    child_schema: &DFSchema,
+) -> bool {
+    let unaliased = match expr {
+        Expr::Alias(alias) => alias.expr.as_ref(),
+        other => other,
+    };
+    let Expr::Column(projected) = unaliased else {
+        return false;
+    };
+    matches!(
+        (
+            child_schema.qualified_field_from_column(projected),
+            child_schema.qualified_field_from_column(expected),
+        ),
+        (Ok(projected_field), Ok(expected_field)) if projected_field == expected_field
+    )
+}
+
+fn match_recovered_source_columns(
+    missing: &[&Column],
+    underlying: &DFSchema,
+    source: &DFSchema,
+) -> Option<BTreeSet<Column>> {
+    let mut recovered = BTreeSet::new();
+    for &col in missing {
+        let (Ok((u_q, u_f)), Ok((s_q, s_f))) = (
+            underlying.qualified_field_from_column(col),
+            source.qualified_field_from_column(col),
+        ) else {
+            return None;
+        };
+        if u_q != s_q
+            || u_f.name() != s_f.name()
+            || u_f.data_type() != s_f.data_type()
+            || u_f.is_nullable() != s_f.is_nullable()
+        {
+            return None;
+        }
+        recovered.insert(Column::new(u_q.cloned(), u_f.name()));
+    }
+    Some(recovered)
 }
 
 enum WindowCse<'a> {
@@ -390,20 +655,12 @@ fn wrap_caller_window_without_cse<'a>(
             if is_cse_field(q, f, source_schema) {
                 continue;
             }
-            let col = Column::new(q.cloned(), f.name());
             if missing.is_empty() && !cse_referenced.contains(f.name()) {
                 continue;
             }
-            let Expr::Column(projected) = cse_proj.expr[index].clone().unalias() else {
-                return Ok(None);
-            };
-            let (Ok(projected_field), Ok(expected_field)) = (
-                child_schema.qualified_field_from_column(&projected),
-                child_schema.qualified_field_from_column(&col),
-            ) else {
-                return Ok(None);
-            };
-            if projected_field != expected_field {
+            let col = Column::new(q.cloned(), f.name());
+            if !is_identity_column_passthrough(&cse_proj.expr[index], &col, child_schema)
+            {
                 return Ok(None);
             }
         }
@@ -412,24 +669,20 @@ fn wrap_caller_window_without_cse<'a>(
         Arc::new(below.clone())
     } else {
         // Recover DEFINE-only source columns pruned from pure CSE helper
-        // projections when the child beneath them still supplies those columns.
-        let mut recovered = BTreeSet::new();
-        for col in missing {
-            let (Ok((u_q, u_f)), Ok((s_q, s_f))) = (
-                cursor.schema().qualified_field_from_column(col),
-                source_schema.qualified_field_from_column(col),
-            ) else {
-                return Ok(None);
-            };
-            if u_q != s_q
-                || u_f.name() != s_f.name()
-                || u_f.data_type() != s_f.data_type()
-            {
-                return Ok(None);
-            }
-            recovered.insert(Column::new(u_q.cloned(), u_f.name()));
-        }
-        let mut plan = Arc::new(cursor.clone());
+        // projections and any pruned `TableScan` beneath them.
+        let missing_required: BTreeSet<Column> =
+            missing.iter().copied().cloned().collect();
+        let recovered_cursor =
+            recover_pruned_table_scan(cursor, &missing_required, source_schema)?;
+        let effective_cursor = recovered_cursor.as_ref().unwrap_or(cursor);
+        let Some(recovered) = match_recovered_source_columns(
+            &missing,
+            effective_cursor.schema(),
+            source_schema,
+        ) else {
+            return Ok(None);
+        };
+        let mut plan = Arc::new(recovered_cursor.unwrap_or_else(|| cursor.clone()));
         for cse_proj in cse_layers.iter().rev() {
             let mut exprs = cse_proj.expr.clone();
             for col in &recovered {
@@ -512,12 +765,25 @@ fn try_peel_projection<'a>(
 ) -> Result<Option<(Vec<Expr>, &'a Arc<LogicalPlan>)>> {
     let (exprs, child_plan) = compose_cse_projections(projection, source)?;
     let child = child_plan.schema();
+    let recovered_child = if !has_columns(child, required) {
+        recover_pruned_columns_for_validation(
+            child_plan.as_ref(),
+            required,
+            source,
+            node,
+        )?
+    } else {
+        None
+    };
+    let validation_schema = recovered_child
+        .as_ref()
+        .map_or(child.as_ref(), |plan| plan.schema().as_ref());
     // Required source columns can be pruned across several preparation layers.
     // Validate each layer, then require those columns at the recovered boundary.
     validate_prepared_projection(
         &projection.schema,
         &exprs,
-        child,
+        validation_schema,
         node,
         source,
         allow_cse,
@@ -528,16 +794,7 @@ fn try_peel_projection<'a>(
         let Ok(index) = projection.schema.index_of_column(column) else {
             continue;
         };
-        let Expr::Column(projected) = exprs[index].clone().unalias() else {
-            return Ok(None);
-        };
-        let (Ok(projected_field), Ok(required_field)) = (
-            child.qualified_field_from_column(&projected),
-            child.qualified_field_from_column(column),
-        ) else {
-            return Ok(None);
-        };
-        if projected_field != required_field {
+        if !is_identity_column_passthrough(&exprs[index], column, child) {
             return Ok(None);
         }
     }
@@ -594,6 +851,15 @@ fn validate_prepared_projection(
         }
     }
     Ok(())
+}
+
+fn is_prepared_projection_field(node: &MatchRecognize, name: &str) -> bool {
+    node.program()
+        .symbols()
+        .iter()
+        .any(|symbol| symbol_col_name(symbol.name()) == name)
+        || prepared_expression(node, name).is_some()
+        || is_runtime_placeholder_column(node, name)
 }
 
 fn is_runtime_placeholder_column(node: &MatchRecognize, name: &str) -> bool {
@@ -781,7 +1047,9 @@ fn is_simplifier_safe_expr(expr: &Expr, schema: &DFSchema) -> Result<bool> {
             let source_type = cast.expr.get_type(schema)?;
             let target_type = cast.field.data_type();
             Ok(source_type == *target_type
-                || (((source_type.is_integer() && target_type.is_integer())
+                || (((source_type.is_integer()
+                    && (target_type.is_integer()
+                        || matches!(target_type, DataType::Decimal128(..))))
                     || matches!(
                         (&source_type, target_type),
                         (DataType::Decimal128(..), DataType::Decimal128(..))

@@ -338,9 +338,12 @@ impl ClosedDirectDriver<'_> {
                     })?;
                     if probe > local_start && governor.take_yield_if_due_hot(yield_policy)
                     {
-                        return Ok(BatchOutcome::Done(ClosedSegmentOutcome::handoff_at(
-                            *row_idx,
-                        )));
+                        // Skip direct for the rest of this batch so failed starts
+                        // neither rescan the tail nor swallow cooperative yields.
+                        return Ok(BatchOutcome::Done(ClosedSegmentOutcome::Handoff {
+                            row_idx: *row_idx,
+                            skip_direct: SkipDirect::Until(batch_span_end),
+                        }));
                     }
                 }
             }

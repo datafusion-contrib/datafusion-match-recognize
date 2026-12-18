@@ -37,44 +37,57 @@ use super::{GatherIndex, ScratchReservation};
 
 /// Maximum compact data-buffer block size when gathering out-of-line byte views
 /// across multiple batches. Keeps every `u32` view offset safely within `i32::MAX`.
-const MAX_VIEW_BLOCK_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const MAX_VIEW_BLOCK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Cap on the flattened `(batch_idx, src_buf_idx) -> shared_buf_idx` remap
 /// table per column (~4 MiB) so pathological batch/buffer products stay bounded.
 const MAX_SHARED_REMAP_ENTRIES: usize = 1_048_576;
+
+/// Precomputed deduplicated `(batch_idx, src_buf_idx) -> unique_buf_idx` remap
+/// and shared backing-buffer table for one `Utf8View`/`BinaryView` column.
+pub(crate) struct SharedViewRemap {
+    pub(super) array_buf_offsets: Vec<usize>,
+    pub(super) flat_remap: Vec<u32>,
+    pub(super) buffers: Arc<[Buffer]>,
+}
+
+impl SharedViewRemap {
+    fn allocated_bytes(&self) -> usize {
+        self.array_buf_offsets.capacity() * size_of::<usize>()
+            + self.flat_remap.capacity() * size_of::<u32>()
+            + self.buffers.len() * size_of::<Buffer>()
+            + 2 * size_of::<usize>()
+    }
+}
 
 /// Precomputed gather plan for one `Utf8View`/`BinaryView` column, reused
 /// across every emitted batch in an [`crate::engine::InMemoryGroupedEngine`] run.
 pub(crate) enum ByteViewColumnPlan {
     /// Every retained input batch for this column has zero out-of-line buffers.
     InlineOnly { any_nulls: bool },
-    /// Small deduplicated backing-buffer set: share `buffers` in O(1) via one
+    /// Deduplicated backing-buffer set: share `buffers` in O(1) via one
     /// `Arc::clone` and a flat remap table without per-batch `HashMap` work.
     Shared {
         any_nulls: bool,
-        array_buf_offsets: Vec<usize>,
-        flat_remap: Vec<u32>,
-        buffers: Arc<[Buffer]>,
+        remap: SharedViewRemap,
     },
-    /// Large or fragmented backing buffers: compact out-of-line payloads in one
-    /// pass up to `copy_limit` without rescanning input buffers on every batch.
-    Compact { any_nulls: bool, copy_limit: usize },
+    /// Bounded-memory plan: compact out-of-line payloads when live bytes are at
+    /// most `copy_limit`, otherwise share source buffers via `remap` (when
+    /// admitted) without aborted copies or per-batch `HashMap` rebuilds.
+    Compact {
+        any_nulls: bool,
+        copy_limit: usize,
+        remap: Option<SharedViewRemap>,
+    },
 }
 
 impl ByteViewColumnPlan {
     fn allocated_bytes(&self) -> usize {
         match self {
-            Self::InlineOnly { .. } | Self::Compact { .. } => 0,
-            Self::Shared {
-                array_buf_offsets,
-                flat_remap,
-                buffers,
-                ..
-            } => {
-                array_buf_offsets.capacity() * size_of::<usize>()
-                    + flat_remap.capacity() * size_of::<u32>()
-                    + buffers.len() * size_of::<Buffer>()
-                    + 2 * size_of::<usize>()
+            Self::InlineOnly { .. } => 0,
+            Self::Shared { remap, .. } => remap.allocated_bytes(),
+            Self::Compact { remap, .. } => {
+                remap.as_ref().map_or(0, SharedViewRemap::allocated_bytes)
             }
         }
     }
@@ -141,14 +154,40 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
     }
     let overflow =
         || DataFusionError::ResourcesExhausted("byte-view plan size overflow".into());
-    if !share_views {
-        // Under bounded memory, compact whenever live out-of-line bytes are at
-        // most half the deduplicated source buffer capacity, matching Arrow's
-        // BatchCoalescer 2x threshold (`should_compact_byte_view`).
-        let per_buffer = 2 * (size_of::<usize>() + 2);
+    let per_buffer = 4 * (size_of::<((usize, usize), u32)>() + 2)
+        + 2 * size_of::<Buffer>()
+        + size_of::<u32>()
+        + usize::from(!share_views) * 2 * (size_of::<usize>() + 2);
+    let shared_bytes = buffer_count
+        .max(4)
+        .checked_mul(per_buffer)
+        .and_then(|bytes| {
+            batches
+                .len()
+                .checked_mul(size_of::<usize>())
+                .and_then(|offsets| bytes.checked_add(offsets))
+        })
+        .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
+        .ok_or_else(overflow)?;
+
+    let build_remap = if share_views {
+        memory.try_grow(shared_bytes)?;
+        true
+    } else {
+        match memory.try_grow(shared_bytes) {
+            Ok(()) => true,
+            Err(DataFusionError::ResourcesExhausted(_)) => false,
+            Err(err) => return Err(err),
+        }
+    };
+
+    if !build_remap {
+        // Tight bounded pool: fall back to computing only `copy_limit` via a
+        // small pointer set; rare > copy_limit batches fall back to lazy sharing.
+        let per_ptr = 2 * (size_of::<usize>() + 2);
         let bytes = buffer_count
             .max(4)
-            .checked_mul(per_buffer)
+            .checked_mul(per_ptr)
             .ok_or_else(overflow)?;
         memory.try_grow(bytes)?;
         let mut seen_ptrs: HashSet<usize> = HashSet::with_capacity(buffer_count);
@@ -179,29 +218,16 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
         return Ok(Some(ByteViewColumnPlan::Compact {
             any_nulls,
             copy_limit: total_unique_bytes / 2,
+            remap: None,
         }));
     }
-
-    let per_buffer = 4 * (size_of::<((usize, usize), u32)>() + 2)
-        + 2 * size_of::<Buffer>()
-        + size_of::<u32>();
-    let bytes = buffer_count
-        .max(4)
-        .checked_mul(per_buffer)
-        .and_then(|bytes| {
-            batches
-                .len()
-                .checked_mul(size_of::<usize>())
-                .and_then(|offsets| bytes.checked_add(offsets))
-        })
-        .and_then(|bytes| bytes.checked_add(2 * size_of::<usize>()))
-        .ok_or_else(overflow)?;
-    memory.try_grow(bytes)?;
 
     let mut array_buf_offsets = Vec::with_capacity(batches.len());
     let mut flat_remap = Vec::with_capacity(buffer_count);
     let mut unique_buffers = Vec::with_capacity(buffer_count);
     let mut buf_map = HashMap::with_capacity(buffer_count);
+    let mut seen_ptrs = (!share_views).then(|| HashSet::with_capacity(buffer_count));
+    let mut total_unique_bytes = 0usize;
 
     let mut scanned = 0usize;
     for batch in batches {
@@ -222,6 +248,11 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
                 crate::stream::maybe_yield(budget, clock).await;
                 scanned = 0;
             }
+            if let Some(seen) = seen_ptrs.as_mut()
+                && seen.insert(b.as_ptr() as usize)
+            {
+                total_unique_bytes = total_unique_bytes.saturating_add(b.capacity());
+            }
             let key = (b.as_ptr() as usize, b.len());
             let idx = *buf_map.entry(key).or_insert_with(|| {
                 let idx = unique_buffers.len() as u32;
@@ -232,11 +263,19 @@ pub(super) async fn build_byte_view_plan_typed<T: ByteViewType>(
         }
     }
 
-    Ok(Some(ByteViewColumnPlan::Shared {
-        any_nulls,
+    let remap = SharedViewRemap {
         array_buf_offsets,
         flat_remap,
         buffers: Arc::from(unique_buffers),
+    };
+    Ok(Some(if share_views {
+        ByteViewColumnPlan::Shared { any_nulls, remap }
+    } else {
+        ByteViewColumnPlan::Compact {
+            any_nulls,
+            copy_limit: total_unique_bytes / 2,
+            remap: Some(remap),
+        }
     }))
 }
 
@@ -314,7 +353,7 @@ pub(crate) async fn build_byte_view_plans(
 /// Share source backing buffers across multiple byte-view arrays via lazy
 /// buffer-index remapping, deduplicating identical `(ptr, len)` buffers with
 /// zero byte copies and pinning only buffers referenced by output views.
-fn share_byte_views<T: ByteViewType>(
+pub(super) fn share_byte_views<T: ByteViewType>(
     typed: &[&GenericByteViewArray<T>],
     indices: &[impl GatherIndex],
     any_nulls: bool,
@@ -609,6 +648,57 @@ fn collect_single_owner_views<T: ByteViewType, const SINGLE_ARRAY: bool>(
     (nulls, live)
 }
 
+fn gather_with_shared_remap<T: ByteViewType>(
+    typed: &[&GenericByteViewArray<T>],
+    indices: &[impl GatherIndex],
+    any_nulls: bool,
+    remap: &SharedViewRemap,
+    mut views: Vec<u128>,
+) -> ArrayRef {
+    let mut nulls = any_nulls.then(|| NullBufferBuilder::new(indices.len()));
+    let mut any_out_of_line = false;
+    for index in indices {
+        let (batch_idx, row_idx) = index.coords();
+        let arr = typed[batch_idx];
+        if let Some(nulls) = nulls.as_mut() {
+            if arr.is_null(row_idx) {
+                views.push(0);
+                nulls.append_null();
+                continue;
+            }
+            nulls.append_non_null();
+        }
+        let raw = arr.views()[row_idx];
+        if (raw as u32) <= 12 {
+            views.push(raw);
+        } else {
+            any_out_of_line = true;
+            let bv = ByteView::from(raw);
+            let new_buf_idx = remap.flat_remap
+                [remap.array_buf_offsets[batch_idx] + bv.buffer_index as usize];
+            views.push(bv.with_buffer_index(new_buf_idx).as_u128());
+        }
+    }
+    let out_buffers: Arc<[Buffer]> = if any_out_of_line {
+        Arc::clone(&remap.buffers)
+    } else {
+        Arc::from([])
+    };
+    // SAFETY: Inline views are copied verbatim from valid source arrays;
+    // out-of-line views remap `buffer_index` through the precomputed
+    // `(batch_idx, src_buf_idx) -> unique_buf_idx` table referencing
+    // identical `(ptr, len)` buffers in `remap.buffers`. Null rows carry 0 views.
+    let out = unsafe {
+        GenericByteViewArray::<T>::new_unchecked(
+            views.into(),
+            out_buffers,
+            nulls.and_then(|mut b| b.finish()),
+        )
+    };
+    debug_assert!(out.to_data().validate_full().is_ok());
+    Arc::new(out)
+}
+
 /// Planned byte-view gather returning `(array, reused_source_buffers)`.
 pub(super) fn gather_byte_views_with_plan<T: ByteViewType>(
     arrays: &[&dyn Array],
@@ -644,59 +734,55 @@ pub(super) fn gather_byte_views_with_plan<T: ByteViewType>(
             gather_inline_views::<T>(&typed, indices, *any_nulls, views),
             true,
         )),
-        ByteViewColumnPlan::Shared {
-            any_nulls,
-            array_buf_offsets,
-            flat_remap,
-            buffers,
-        } => {
-            let mut nulls = any_nulls.then(|| NullBufferBuilder::new(indices.len()));
-            let mut any_out_of_line = false;
-            for index in indices {
-                let (batch_idx, row_idx) = index.coords();
-                let arr = typed[batch_idx];
-                if let Some(nulls) = nulls.as_mut() {
-                    if arr.is_null(row_idx) {
-                        views.push(0);
-                        nulls.append_null();
-                        continue;
-                    }
-                    nulls.append_non_null();
-                }
-                let raw = arr.views()[row_idx];
-                if (raw as u32) <= 12 {
-                    views.push(raw);
-                } else {
-                    any_out_of_line = true;
-                    let bv = ByteView::from(raw);
-                    let new_buf_idx = flat_remap
-                        [array_buf_offsets[batch_idx] + bv.buffer_index as usize];
-                    views.push(bv.with_buffer_index(new_buf_idx).as_u128());
-                }
-            }
-            let out_buffers: Arc<[Buffer]> = if any_out_of_line {
-                Arc::clone(buffers)
-            } else {
-                Arc::from([])
-            };
-            // SAFETY: Inline views are copied verbatim from valid source arrays;
-            // out-of-line views remap `buffer_index` through the precomputed
-            // `(batch_idx, src_buf_idx) -> unique_buf_idx` table referencing
-            // identical `(ptr, len)` buffers in `buffers`. Null rows carry 0 views.
-            let out = unsafe {
-                GenericByteViewArray::<T>::new_unchecked(
-                    views.into(),
-                    out_buffers,
-                    nulls.and_then(|mut b| b.finish()),
-                )
-            };
-            debug_assert!(out.to_data().validate_full().is_ok());
-            Ok((Arc::new(out), true))
-        }
+        ByteViewColumnPlan::Shared { any_nulls, remap } => Ok((
+            gather_with_shared_remap::<T>(&typed, indices, *any_nulls, remap, views),
+            true,
+        )),
         ByteViewColumnPlan::Compact {
             any_nulls,
             copy_limit,
-        } => compact_byte_views::<T>(&typed, indices, *any_nulls, *copy_limit, views),
+            remap,
+        } => {
+            // Check live out-of-line bytes before allocating or copying so
+            // dense batches share via `remap` with zero wasted memmoves.
+            let mut live_bytes = 0usize;
+            for index in indices {
+                let (batch_idx, row_idx) = index.coords();
+                let arr = typed[batch_idx];
+                if *any_nulls && arr.is_null(row_idx) {
+                    continue;
+                }
+                let len = arr.views()[row_idx] as u32;
+                if len > 12 {
+                    live_bytes = live_bytes.saturating_add(len as usize);
+                    if live_bytes > *copy_limit {
+                        break;
+                    }
+                }
+            }
+            if live_bytes == 0 {
+                Ok((
+                    gather_inline_views::<T>(&typed, indices, *any_nulls, views),
+                    true,
+                ))
+            } else if live_bytes > *copy_limit {
+                if let Some(remap) = remap {
+                    Ok((
+                        gather_with_shared_remap::<T>(
+                            &typed, indices, *any_nulls, remap, views,
+                        ),
+                        true,
+                    ))
+                } else {
+                    Ok((
+                        share_byte_views::<T>(&typed, indices, *any_nulls, views)?,
+                        true,
+                    ))
+                }
+            } else {
+                compact_byte_views::<T>(&typed, indices, *any_nulls, *copy_limit, views)
+            }
+        }
     }
 }
 

@@ -850,7 +850,7 @@ async fn deferred_lookahead_respects_offset_partition_and_causal_state() -> Test
                 "B AS kind = 'B', A AS kind = 'A' AND NEXT(B.x, 3, -1) = 40",
             ),
             &["1 1 2"][..],
-            Some("physical_offsets=[__mr_expr_0=NEXT(x, 3, -1)]"),
+            "physical_offsets=[__mr_expr_0=NEXT(x, 3, -1)]",
         ),
         (
             "NEXT partition boundary",
@@ -861,7 +861,7 @@ async fn deferred_lookahead_respects_offset_partition_and_causal_state() -> Test
                 "B AS kind = 'B', A AS kind = 'A' AND NEXT(B.x, 2, -1) = -1",
             ),
             &["1 1 2"][..],
-            Some("physical_offsets=[__mr_expr_0=NEXT(x, 2, -1)]"),
+            "physical_offsets=[__mr_expr_0=NEXT(x, 2, -1)]",
         ),
         (
             "NEXT absent anchor",
@@ -872,7 +872,7 @@ async fn deferred_lookahead_respects_offset_partition_and_causal_state() -> Test
                 "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x, 1, 7) = 7",
             ),
             &["1 1"][..],
-            Some("physical_offsets=[__mr_expr_0=NEXT(x, 1, 7)]"),
+            "physical_offsets=[__mr_expr_0=NEXT(x, 1, 7)]",
         ),
         (
             "NEXT preserves target NULL",
@@ -883,7 +883,7 @@ async fn deferred_lookahead_respects_offset_partition_and_causal_state() -> Test
                 "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x, 1, 7) IS NULL",
             ),
             &["1 1 2"][..],
-            Some("physical_offsets=[__mr_expr_0=NEXT(x, 1, 7)]"),
+            "physical_offsets=[__mr_expr_0=NEXT(x, 1, 7)]",
         ),
         (
             "NEXT repeated value expression",
@@ -897,7 +897,7 @@ async fn deferred_lookahead_respects_offset_partition_and_causal_state() -> Test
                 "A AS kind = 'A', B AS kind = 'B' AND NEXT(A.x * 2, 1, 0) = x * 2",
             ),
             &["1 1 4"][..],
-            None,
+            "physical_offsets=[__mr_expr_0=NEXT(__mr_static_scalar_0, 1, 0)]",
         ),
         (
             "NEXT decimal domains",
@@ -919,9 +919,7 @@ async fn deferred_lookahead_respects_offset_partition_and_causal_state() -> Test
                                ELSE CAST(4 AS DECIMAL(50, 2)) END",
             ),
             &["1 1", "2 2"][..],
-            Some(
-                "physical_offsets=[__mr_expr_0=NEXT(d128, 1, 7.00), __mr_expr_1=NEXT(d256, 1, 9.00)]",
-            ),
+            "physical_offsets=[__mr_expr_0=NEXT(d128, 1, 7.00), __mr_expr_1=NEXT(d256, 1, 9.00)]",
         ),
     ] {
         let deferred =
@@ -930,13 +928,12 @@ async fn deferred_lookahead_respects_offset_partition_and_causal_state() -> Test
         assert_eq!(deferred, expected, "{name} control output");
         assert_eq!(optimized, deferred, "{name} optimized output");
         let explain = explain_text(&default_context, &query, name).await?;
-        assert_plan_fragments(name, &explain, &[": Incremental", "__mr_prev_agg"]);
-        if let Some(offsets) = physical_offsets {
-            assert_plan_fragments(name, &explain, &[offsets]);
-            assert!(!explain.contains("WindowAggExec"), "{name}: {explain}");
-        } else {
-            assert_plan_fragments(name, &explain, &["BoundedWindowAggExec", "lead("]);
-        }
+        assert_plan_fragments(
+            name,
+            &explain,
+            &[": Incremental", "__mr_prev_agg", physical_offsets],
+        );
+        assert!(!explain.contains("WindowAggExec"), "{name}: {explain}");
         assert!(
             !explain.contains("deferred_evaluator=[stateful]"),
             "{name} unexpectedly retained Deferred evaluation:\n{explain}"

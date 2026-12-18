@@ -150,7 +150,7 @@ async fn filled_vec<T: Copy>(
     vec
 }
 
-pub(super) async fn sort_large_prekeyed<K: Copy + Ord>(
+pub(super) async fn sort_large_prekeyed<K: bounded::RadixKey>(
     entries: &mut [(K, RowRef)],
     emit_groups: &[u32],
     csr_offsets: &[usize],

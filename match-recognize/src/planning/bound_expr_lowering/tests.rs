@@ -1253,7 +1253,7 @@ fn define_prev_next_separates_input_and_match_dependent_navigation() -> Result<(
         );
         assert_eq!(window.fun.name(), expected_function);
         if metadata && qualifier != Some("B") {
-            assert_eq!(window.params.args[4], valid_match_row_expr());
+            assert_eq!(window.params.args[3], valid_match_row_expr());
         }
         assert_eq!(
             matches!(&window.fun, WindowFunctionDefinition::WindowUDF(_)),
@@ -2075,7 +2075,7 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
     };
     assert_eq!(agg.func.as_ref(), mr_first_offset_udaf().as_ref());
 
-    // 3) NEXT(FIRST(A.price, 1), 0, -1) in DEFINE lowers to causal 7-arg __mr_prev_agg.
+    // 3) NEXT(FIRST(A.price, 1), 0, -1) in DEFINE lowers to causal 6-arg __mr_prev_agg.
     let next_first = lower_test_expr(
         SourceClause::Define { symbol: "B" },
         false,
@@ -2093,10 +2093,10 @@ fn compound_navigation_lowering_canonicalizes_and_enforces_single_rpv() -> Resul
         win.fun,
         WindowFunctionDefinition::AggregateUDF(mr_prev_udaf())
     );
-    assert_eq!(win.params.args.len(), 7);
+    assert_eq!(win.params.args.len(), 6);
     assert_eq!(win.params.args[1], lit(0_u64));
-    assert_eq!(win.params.args[5], lit(true));
-    assert_eq!(win.params.args[6], lit(1_u64));
+    assert_eq!(win.params.args[4], lit(true));
+    assert_eq!(win.params.args[5], lit(1_u64));
 
     // 4) ALL ROWS compound PREV(FIRST(A.price, 1), 2, -1) emits 6-arg mr_prev_udwf (mask last).
     let all_rows = lower_test_expr(
@@ -2498,7 +2498,7 @@ fn define_prev_next_dictionary_and_ree_fall_back_to_deferred() -> Result<()> {
                 let w = lower_nav(&mut norm, ("A", p, 1), e.clone(), d.clone())?;
                 assert_eq!(&w.fun, if *deferred { &def } else { &nat }, "{dt}");
                 if *deferred {
-                    assert_eq!(w.params.args[4], valid_match_row_expr());
+                    assert_eq!(w.params.args[3], valid_match_row_expr());
                 }
             }
         }
@@ -2527,10 +2527,107 @@ fn define_next_zero_offset_folds_to_causal_prev_without_compound_anchor() -> Res
         let w = lower_nav(&mut norm, (sym, false, 0), expr, def)?;
         let a = &w.params.args;
         assert_eq!(
-            (&w.fun, a.len(), &a[1], &a[4]),
-            (&mr_prev, 5, &lit(0_u64), &mask)
+            (&w.fun, a.len(), &a[1], &a[3]),
+            (&mr_prev, 4, &lit(0_u64), &mask)
         );
         assert_eq!(w.params.window_frame, causal_window_frame());
+    }
+    Ok(())
+}
+
+#[test]
+fn prev_next_masks_halo_excluded_only_for_nonzero_offsets() -> Result<()> {
+    let raw = col(MatchMetadataColumn::Excluded.as_ref());
+    let masked = functions::nullable_filtered_arg(valid_match_row_expr(), raw.clone());
+    let excl = BoundMatchExpr::Metadata(MatchMetadataFunction::Excluded);
+    for (clause, all_rows) in [
+        (SourceClause::Define { symbol: "A" }, false),
+        (SourceClause::Measures, false),
+        (SourceClause::Measures, true),
+    ] {
+        for (prev, off) in [(true, 0_i64), (true, 1), (false, 0), (false, 1)] {
+            let nav = nav_physical(prev, excl.clone(), Some(off.into()), None);
+            let value = match lower_test_expr(clause, all_rows, nav)?.expr {
+                Expr::AggregateFunction(a) => a.params.args[0].clone(),
+                Expr::WindowFunction(w) => w.params.args[0].clone(),
+                other => match find_window_exprs([&other]).as_slice() {
+                    [Expr::WindowFunction(w)] => w.params.args[0].clone(),
+                    _ => panic!("expected navigation expression: {other}"),
+                },
+            };
+            assert_eq!(&value, if off == 0 { &raw } else { &masked });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn prev_next_excluded_masks_halo_rows_and_preserves_exclusions() -> Result<()> {
+    use datafusion::common::assert_batches_eq;
+    use datafusion::execution::SessionStateBuilder;
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new().with_default_features(),
+    )?;
+    let src = "WITH t(seq) AS (VALUES (1), (2), (3))";
+    let def_sql = format!(
+        "{src} SELECT seq FROM t MATCH_RECOGNIZE (ORDER BY seq ALL ROWS PER MATCH \
+         PATTERN (A) DEFINE A AS seq = 2 AND NEXT(EXCLUDED(), 1) IS NULL) ORDER BY seq"
+    );
+    let define = ctx.sql(&def_sql).await?.collect().await?;
+    assert_batches_eq!(
+        ["+-----+", "| seq |", "+-----+", "| 2   |", "+-----+"],
+        &define
+    );
+    let one_halo: &[&str] = &[
+        "+---+---+",
+        "| p | n |",
+        "+---+---+",
+        "|   |   |",
+        "+---+---+",
+    ];
+    let all_halo: &[&str] = &[
+        "+-----+---+---+",
+        "| seq | p | n |",
+        "+-----+---+---+",
+        "| 2   |   |   |",
+        "+-----+---+---+",
+    ];
+    let one_in: &[&str] = &[
+        "+------+---+",
+        "| p    | n |",
+        "+------+---+",
+        "| true |   |",
+        "+------+---+",
+    ];
+    let all_in: &[&str] = &[
+        "+-----+------+------+",
+        "| seq | p    | n    |",
+        "+-----+------+------+",
+        "| 1   |      | true |",
+        "| 3   | true |      |",
+        "+-----+------+------+",
+    ];
+    let excl_def = "A AS seq = 1, B AS seq = 2, C AS seq = 3";
+    for (all_rows, pat, def, exp) in [
+        (false, "(A)", "A AS seq = 2", one_halo),
+        (true, "(A)", "A AS seq = 2", all_halo),
+        (false, "(A ({- B -}) C)", excl_def, one_in),
+        (true, "(A ({- B -}) C)", excl_def, all_in),
+    ] {
+        let (proj, rows, order) = if all_rows {
+            ("seq, p, n", "ALL ROWS PER MATCH", "ORDER BY seq")
+        } else {
+            ("p, n", "ONE ROW PER MATCH", "ORDER BY p, n")
+        };
+        let sql = format!(
+            "{src} SELECT {proj} FROM t MATCH_RECOGNIZE (ORDER BY seq \
+             MEASURES PREV(EXCLUDED(), 1) AS p, NEXT(EXCLUDED(), 1) AS n \
+             {rows} PATTERN {pat} DEFINE {def}) {order}"
+        );
+        let out = ctx.sql(&sql).await?.collect().await?;
+        assert_batches_eq!(exp, &out);
     }
     Ok(())
 }

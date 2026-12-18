@@ -181,7 +181,7 @@ impl ValueProvider<'_> {
                     AccumulatorInputMode::PreviousValue
                 );
                 let eval_count = if skip_prev_masks {
-                    expressions.len().min(3) + expressions.len().saturating_sub(5)
+                    expressions.len().min(3) + expressions.len().saturating_sub(4)
                 } else {
                     expressions.len()
                 };
@@ -196,9 +196,9 @@ impl ValueProvider<'_> {
                 let result: Result<()> = (|| {
                     for (idx, expression) in expressions.iter().enumerate() {
                         // PREV updates consume value, offset, and default (args[0..3])
-                        // plus any trailing compound-anchor args (args[5..]); internal
-                        // classifier-validity masks (args[3..5]) are synthesized.
-                        if skip_prev_masks && (idx == 3 || idx == 4) {
+                        // plus any trailing compound-anchor args (args[4..]); the internal
+                        // classifier-validity mask (args[3]) is synthesized.
+                        if skip_prev_masks && idx == 3 {
                             continue;
                         }
                         let evaluated = if let Some(direct) = try_evaluate_direct_arg(

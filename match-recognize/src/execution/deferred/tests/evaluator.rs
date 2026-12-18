@@ -978,3 +978,130 @@ fn many_symbol_history_skips_scans_and_releases_discarded_accumulators() -> Resu
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn sql_deferred_zero_offset_navigation_filters_anchor_rows() -> Result<()> {
+    use datafusion::execution::SessionStateBuilder;
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new().with_default_features(),
+    )?;
+    for (values, pattern, define, expected) in [
+        (
+            "(1, 10), (2, 0)",
+            "A B",
+            "A AS x > 0, B AS PREV(10 / A.x, 0) > 0",
+            vec![(1_i64, "A"), (2, "B")],
+        ),
+        (
+            "(1, 0)",
+            "A? B",
+            "A AS x > 0, B AS PREV(10 / A.x, 0, -1) < 0",
+            vec![(1, "B")],
+        ),
+        (
+            "(1, 10), (2, 0)",
+            "A B",
+            "A AS x > 0, B AS NEXT(10 / A.x, 0) > 0",
+            vec![(1, "A"), (2, "B")],
+        ),
+        (
+            "(1, 0)",
+            "A? B",
+            "A AS x > 0, B AS NEXT(10 / A.x, 0, -1) < 0",
+            vec![(1, "B")],
+        ),
+        (
+            "(1, 2), (2, 10), (3, 0)",
+            "A A B",
+            "A AS x > 0, B AS PREV(FIRST(10 / A.x, 0), 0, -1) = 5",
+            vec![(1, "A"), (2, "A"), (3, "B")],
+        ),
+        (
+            "(1, 0)",
+            "A? B",
+            "A AS x > 0, B AS PREV(FIRST(10 / A.x, 0), 0, -1) < 0",
+            vec![(1, "B")],
+        ),
+        (
+            "(1, 10), (2, 0), (3, 0)",
+            "A B",
+            "A AS x > 0, B AS PREV(10 / A.x, 0) > 0 AND NEXT(B.x + MATCH_NUMBER(), 1) = 1",
+            vec![(1, "A"), (2, "B")],
+        ),
+        (
+            "(1, 10), (2, 20), (3, 30)",
+            "C A B",
+            "C AS x = 10, A AS x = 20, B AS PREV(A.x, 1) = 10",
+            vec![(1, "C"), (2, "A"), (3, "B")],
+        ),
+        (
+            "(1, 10), (2, 20), (3, 30)",
+            "C A B",
+            "C AS x = 10, A AS x = 20, B AS PREV(A.x + MATCH_NUMBER(), 1) = 11",
+            vec![(1, "C"), (2, "A"), (3, "B")],
+        ),
+    ] {
+        let sql = format!(
+            "WITH t(ord, x) AS (VALUES {values}) \
+             SELECT ord, cls FROM t \
+             MATCH_RECOGNIZE ( \
+                 ORDER BY ord \
+                 MEASURES CLASSIFIER() AS cls \
+                 ALL ROWS PER MATCH \
+                 PATTERN ({pattern}) \
+                 DEFINE {define} \
+             ) \
+             ORDER BY ord"
+        );
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        let mut actual = Vec::new();
+        for batch in batches {
+            let ords = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let cls = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                actual.push((ords.value(row), cls.value(row).to_owned()));
+            }
+        }
+        let expected: Vec<(i64, String)> = expected
+            .into_iter()
+            .map(|(ord, sym)| (ord, sym.to_owned()))
+            .collect();
+        assert_eq!(actual, expected, "{sql}");
+    }
+
+    // Divide-by-zero on an actual anchor row must still raise an execution error.
+    let anchor_err = ctx
+        .sql(
+            "WITH t(ord, x) AS (VALUES (1, 0), (2, 10)) \
+             SELECT ord FROM t \
+             MATCH_RECOGNIZE ( \
+                 ORDER BY ord \
+                 ALL ROWS PER MATCH \
+                 PATTERN (A B) \
+                 DEFINE A AS x >= 0, B AS PREV(10 / A.x, 0) > 0 \
+             ) \
+             ORDER BY ord",
+        )
+        .await?
+        .collect()
+        .await
+        .expect_err("divide by zero on an actual anchor row must still fail");
+    assert!(
+        anchor_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("divide by zero"),
+        "{anchor_err}"
+    );
+    Ok(())
+}

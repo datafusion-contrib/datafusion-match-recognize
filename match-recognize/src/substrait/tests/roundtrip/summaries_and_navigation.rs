@@ -295,7 +295,7 @@ async fn one_row_summary_roundtrip_preserves_identities_across_stored_column_shi
         )",
     )
     .await?;
-    assert_roundtrip_output(
+    assert_direct_and_optimized_roundtrip_output(
         &ctx,
         direct_unreferenced_id,
         &[
@@ -426,6 +426,63 @@ async fn one_row_summary_roundtrip_preserves_identities_across_stored_column_shi
             &expected_rows,
         )
         .await?;
+    }
+
+    // Pruned source column (`t.id`) dropped by MatchRecognizeProjectionPushdown
+    // (over TableScan and Filter) or SimplifyExpressions (`id IS NOT NULL`)
+    // must be recovered on Substrait export.
+    for (sql, columns, expected_rows) in [
+        (
+            "SELECT c2 FROM t MATCH_RECOGNIZE (
+                ORDER BY ts
+                MEASURES SUM(A.id) AS s1, COUNT(A.*) AS c2
+                ONE ROW PER MATCH PATTERN (A+ B*)
+                DEFINE A AS ts < 10, B AS ts >= 10
+            )",
+            vec![("c2", DataType::Int64, false)],
+            vec![vec![3_i64.into()]],
+        ),
+        (
+            "SELECT k, c2 FROM t MATCH_RECOGNIZE (
+                PARTITION BY k ORDER BY ts
+                MEASURES SUM(A.id) AS s1, COUNT(A.*) AS c2
+                ONE ROW PER MATCH PATTERN (A+ B*)
+                DEFINE A AS ts < 10, B AS ts >= 10
+            ) WHERE k = 1",
+            vec![("k", DataType::Int64, true), ("c2", DataType::Int64, false)],
+            vec![vec![1_i64.into(), 2_i64.into()]],
+        ),
+        (
+            "SELECT c1 FROM t MATCH_RECOGNIZE (
+                ORDER BY ts MEASURES COUNT(*) AS c1
+                ONE ROW PER MATCH PATTERN (A+)
+                DEFINE A AS id IS NOT NULL
+            )",
+            vec![("c1", DataType::Int64, false)],
+            vec![vec![4_i64.into()]],
+        ),
+    ] {
+        let direct = sql_plan(&ctx, sql).await?;
+        let optimized = ctx.state().optimize(&direct)?;
+        let mut pruned_scan = false;
+        optimized.apply(|plan| {
+            if let LogicalPlan::TableScan(scan) = plan
+                && scan
+                    .projected_schema
+                    .index_of_column(&Column::new(Some("t"), "id"))
+                    .is_err()
+            {
+                pruned_scan = true;
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(
+            pruned_scan,
+            "expected OptimizeProjections to prune `t.id`:\n{}",
+            optimized.display_indent()
+        );
+        assert_roundtrip_output(&ctx, direct, &columns, &expected_rows).await?;
+        assert_roundtrip_output(&ctx, optimized, &columns, &expected_rows).await?;
     }
     Ok(())
 }
@@ -655,15 +712,90 @@ async fn normalize_summary_expr_desugars_simple_case_before_child_literal_rewrit
     Ok(())
 }
 
+fn project_native_one_row_summaries(
+    native: LogicalPlan,
+    aliases: &[&str],
+) -> Result<LogicalPlan> {
+    let proj: Vec<_> = {
+        let node = match_recognize_node(&native).expect("native one-row matcher");
+        assert!(node.program().output().finalizes_selected_summaries());
+        let summaries = node.program().selected_match_summaries();
+        assert_eq!(summaries.len(), aliases.len());
+        summaries
+            .iter()
+            .zip(aliases)
+            .map(|(summary, alias)| col(summary.column_name()).alias(*alias))
+            .collect()
+    };
+    LogicalPlanBuilder::from(native).project(proj)?.build()
+}
+
 #[tokio::test]
 async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() -> Result<()>
 {
     use crate::core::RepetitionQuantifier;
-    use crate::planning::{
-        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
-    };
+    use crate::planning::DefaultMatchRecognizePlanningContext;
     use datafusion::arrow::array::Date64Array;
     use datafusion::common::ScalarValue;
+    use proto::expression::literal::LiteralType;
+
+    fn eq_rhs(clause: &proto::expression::if_then::IfClause) -> &Expression {
+        use proto::function_argument::ArgType;
+
+        let Some(Expression {
+            rex_type: Some(RexType::ScalarFunction(func)),
+        }) = clause.r#if.as_ref()
+        else {
+            panic!(
+                "expected scalar function arm condition, got {:?}",
+                clause.r#if
+            );
+        };
+        assert_eq!(
+            func.arguments.len(),
+            2,
+            "expected binary equality condition"
+        );
+        let Some(ArgType::Value(rhs)) = func.arguments[1].arg_type.as_ref() else {
+            panic!("expected expression RHS, got {:?}", func.arguments[1]);
+        };
+        rhs
+    }
+
+    async fn assert_if_then_summaries_roundtrip(
+        ctx: &SessionContext,
+        direct: LogicalPlan,
+        aliases: &[&str],
+        expect_else: &[bool],
+        expected_row: Vec<ScalarValue>,
+        check_if_then: impl Fn(&proto::expression::IfThen),
+    ) -> Result<()> {
+        let state = ctx.state();
+        let columns: Vec<_> = aliases
+            .iter()
+            .map(|&name| (name, DataType::Int64, true))
+            .collect();
+        let expected = [expected_row];
+        let optimized = state.optimize(&direct)?;
+        for plan in [direct, optimized] {
+            let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+            let summary_fields = root_payload(&exported)?.summary_output_fields;
+            assert_eq!(summary_fields.len(), expect_else.len());
+            for (field, &has_else) in summary_fields.iter().zip(expect_else) {
+                assert_eq!(field.args.len(), 1);
+                let Some(RexType::IfThen(if_then)) = &field.args[0].rex_type else {
+                    panic!(
+                        "expected RexType::IfThen summary arg, got {:?}",
+                        field.args[0].rex_type
+                    );
+                };
+                assert_eq!(if_then.r#else.is_some(), has_else);
+                check_if_then(if_then.as_ref());
+            }
+            assert_roundtrip_output(ctx, plan, &columns, &expected).await?;
+        }
+        Ok(())
+    }
 
     let ctx = context_with_input().await?;
     ctx.register_batch(
@@ -677,42 +809,62 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
         ])?,
     )?;
 
-    // Direction 1: unoptimized `CASE LAST(A.price) WHEN CAST(NULL AS T) THEN ...` in OneRowNode.
-    let direct_cast_null = sql_plan(
+    // Direction 1: `LAST(CASE A.price WHEN CAST(NULL AS BIGINT) THEN ...)` inside a
+    // native OneRowNode summary. Export emits a 2-arm IfThen (leading IS NULL guard +
+    // typed NULL equality) while spec.measures encodes CAST(NULL AS BIGINT) as a typed
+    // NULL literal; import reconciles them via strip_wire_ambiguous_null_base_guard.
+    let ordinary_cast_null = sql_plan(
         &ctx,
         "SELECT total, without_else
         FROM case_null_input MATCH_RECOGNIZE (
             ORDER BY ts
             MEASURES
-                CASE LAST(A.price) WHEN CAST(NULL AS BIGINT) THEN 1 ELSE 2 END AS total,
-                CASE LAST(A.price) WHEN CAST(NULL AS BIGINT) THEN 1 END AS without_else
+                LAST(CASE A.price WHEN CAST(NULL AS BIGINT) THEN 1 ELSE 2 END) AS total,
+                LAST(CASE A.price WHEN CAST(NULL AS BIGINT) THEN 1 END) AS without_else
             ONE ROW PER MATCH
             PATTERN (A+)
             DEFINE A AS true
         )",
     )
     .await?;
-    assert!(
-        match_recognize_node(&direct_cast_null)
-            .expect("one-row matcher")
-            .program()
-            .output()
-            .finalizes_selected_summaries()
-    );
-    let cast_null_columns = [
-        ("total", DataType::Int64, false),
-        ("without_else", DataType::Int64, true),
-    ];
-    let cast_null_expected = [vec![2_i64.into(), ScalarValue::Int64(None)]];
-    assert_direct_and_optimized_roundtrip_output(
+    let cast_null_aliases = ["total", "without_else"];
+    let cast_null_direct = project_native_one_row_summaries(
+        native_one_row_node(&ordinary_cast_null)?,
+        &cast_null_aliases,
+    )?;
+    assert_if_then_summaries_roundtrip(
         &ctx,
-        direct_cast_null,
-        &cast_null_columns,
-        &cast_null_expected,
+        cast_null_direct,
+        &cast_null_aliases,
+        &[true, false],
+        vec![2_i64.into(), ScalarValue::Int64(None)],
+        |if_then| {
+            assert_eq!(
+                if_then.ifs.len(),
+                2,
+                "expected IS NULL guard + typed NULL equality arm"
+            );
+            assert!(matches!(
+                if_then.ifs[0].r#if.as_ref().and_then(|e| e.rex_type.as_ref()),
+                Some(RexType::ScalarFunction(func)) if func.arguments.len() == 1
+            ));
+            assert!(matches!(
+                &eq_rhs(&if_then.ifs[1]).rex_type,
+                Some(RexType::Literal(literal))
+                    if matches!(
+                        &literal.literal_type,
+                        Some(LiteralType::Null(ty))
+                            if matches!(&ty.kind, Some(r#type::Kind::I64(_)))
+                    )
+            ));
+        },
     )
     .await?;
 
-    // Direction 2: `CASE LAST(A.value) WHEN <Date64 literal> THEN ...` in OneRowNode.
+    // Direction 2: `LAST`/`FIRST(CASE A.value WHEN <Date64 literal> THEN ...)` inside a
+    // native OneRowNode summary. Export emits a 1-arm IfThen (inert Date64 literal encoded
+    // as CAST(i64 AS Date64)) while spec.measures re-plans with a non-inert CAST WHEN
+    // operand; import reconciles them via strip_wire_ambiguous_null_base_guard.
     ctx.register_batch(
         "date64_case_input",
         RecordBatch::try_from_iter([
@@ -720,29 +872,39 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
             (
                 "value",
                 Arc::new(Date64Array::from(vec![
-                    Some(86_400_000_i64),
                     None,
+                    Some(86_400_000_i64),
                     Some(172_800_000_i64),
                 ])) as ArrayRef,
             ),
         ])?,
     )?;
     let date64_input = ctx.table("date64_case_input").await?.logical_plan().clone();
-    let date64_case_summary = |else_expr: Option<BoundMatchExpr>| BoundMatchExpr::Case {
-        expr: Some(Box::new(BoundMatchExpr::Navigation(
-            MatchNavigation::Last {
-                expr: Box::new(BoundMatchExpr::PatternField(MatchPatternFieldRef {
+    let date64_case_summary = |last: bool, else_expr: Option<BoundMatchExpr>| {
+        let case_expr = Box::new(BoundMatchExpr::Case {
+            expr: Some(Box::new(BoundMatchExpr::PatternField(
+                MatchPatternFieldRef {
                     symbol: "A".to_string(),
                     column: Column::from_name("value"),
-                })),
+                },
+            ))),
+            when_then: vec![(
+                BoundMatchExpr::Literal(ScalarValue::Date64(Some(172_800_000))),
+                BoundMatchExpr::Literal(ScalarValue::Int64(Some(10))),
+            )],
+            else_expr: else_expr.map(Box::new),
+        });
+        BoundMatchExpr::Navigation(if last {
+            MatchNavigation::Last {
+                expr: case_expr,
                 offset: None,
-            },
-        ))),
-        when_then: vec![(
-            BoundMatchExpr::Literal(ScalarValue::Date64(Some(172_800_000))),
-            BoundMatchExpr::Literal(ScalarValue::Int64(Some(10))),
-        )],
-        else_expr: else_expr.map(Box::new),
+            }
+        } else {
+            MatchNavigation::First {
+                expr: case_expr,
+                offset: None,
+            }
+        })
     };
     let date64_spec = BoundMatchSpec {
         partition_by: vec![],
@@ -762,41 +924,66 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
             symbol: "A".to_string(),
             predicate: BoundMatchExpr::Literal(ScalarValue::Boolean(Some(true))),
         }],
-        measures: vec![
-            MatchRecognizeMeasure {
-                name: Some("matched_with_else".to_string()),
-                expression: date64_case_summary(Some(BoundMatchExpr::Literal(
-                    ScalarValue::Int64(Some(1)),
-                ))),
-            },
-            MatchRecognizeMeasure {
-                name: Some("matched_without_else".to_string()),
-                expression: date64_case_summary(None),
-            },
-        ],
+        measures: [
+            ("matched_with_else", true, true),
+            ("matched_without_else", true, false),
+            ("null_with_else", false, true),
+            ("null_without_else", false, false),
+        ]
+        .into_iter()
+        .map(|(name, last, has_else)| MatchRecognizeMeasure {
+            name: Some(name.to_string()),
+            expression: date64_case_summary(
+                last,
+                has_else.then(|| BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)))),
+            ),
+        })
+        .collect(),
     };
-    let date64_plan = plan_match_recognize_from_source(
-        &mut DefaultMatchRecognizePlanningContext::new(),
-        date64_input,
-        date64_spec,
-    )?;
-    assert!(
-        match_recognize_node(&date64_plan)
-            .expect("date64 one-row matcher")
-            .program()
-            .output()
-            .finalizes_selected_summaries()
-    );
-    let date64_columns = [
-        ("matched_with_else", DataType::Int64, false),
-        ("matched_without_else", DataType::Int64, true),
+    let date64_native =
+        plan_match_recognize_native_one_row_node_from_source_with_capabilities(
+            &mut DefaultMatchRecognizePlanningContext::new(),
+            date64_input,
+            date64_spec,
+            MatchRecognizePlanningCapabilities::default(),
+        )?;
+    let date64_aliases = [
+        "matched_with_else",
+        "matched_without_else",
+        "null_with_else",
+        "null_without_else",
     ];
-    let date64_expected = [vec![10_i64.into(), 10_i64.into()]];
-    assert_direct_and_optimized_roundtrip_output(
+    let date64_direct = project_native_one_row_summaries(date64_native, &date64_aliases)?;
+    assert_if_then_summaries_roundtrip(
         &ctx,
-        date64_plan,
-        &date64_columns,
-        &date64_expected,
+        date64_direct,
+        &date64_aliases,
+        &[true, false, true, false],
+        vec![
+            10_i64.into(),
+            10_i64.into(),
+            1_i64.into(),
+            ScalarValue::Int64(None),
+        ],
+        |if_then| {
+            assert_eq!(if_then.ifs.len(), 1, "expected single Date64 equality arm");
+            assert!(matches!(
+                &eq_rhs(&if_then.ifs[0]).rex_type,
+                Some(RexType::Cast(cast))
+                    if matches!(
+                        cast.r#type.as_ref().and_then(|ty| ty.kind.as_ref()),
+                        Some(r#type::Kind::Date(date))
+                            if date.type_variation_reference == DATE_64_TYPE_VARIATION_REF
+                    ) && matches!(
+                        cast.input.as_deref().and_then(|e| e.rex_type.as_ref()),
+                        Some(RexType::Literal(literal))
+                            if matches!(
+                                &literal.literal_type,
+                                Some(LiteralType::I64(172_800_000))
+                            )
+                    )
+            ));
+        },
     )
     .await
 }
@@ -822,18 +1009,8 @@ async fn one_row_unqualified_simple_case_over_not_null_columns_roundtrips() -> R
     )
     .await?;
     let native = native_one_row_node(&ordinary)?;
-    let node = match_recognize_node(&native).unwrap();
-    assert!(node.program().output().finalizes_selected_summaries());
     let aliases = ["s_else", "s_no_else", "s_qual"];
-    let sums = node.program().selected_match_summaries();
-    assert_eq!(sums.len(), 3);
-    let proj = sums
-        .iter()
-        .zip(aliases)
-        .map(|(s, a)| col(s.column_name()).alias(a));
-    let direct = LogicalPlanBuilder::from(native.clone())
-        .project(proj)?
-        .build()?;
+    let direct = project_native_one_row_summaries(native.clone(), &aliases)?;
     let state = ctx.state();
     let cols = aliases.map(|n| (n, DataType::Int64, true));
     let exp = [vec![2_i64.into(), 2_i64.into(), 2_i64.into()]];
@@ -930,23 +1107,8 @@ async fn one_row_colliding_non_volatile_summaries_roundtrip() -> Result<()> {
 
     let ordinary = sql_plan(&ctx, &format!("SELECT s1, s2, b1, b2 {body}")).await?;
     let native = native_one_row_node(&ordinary)?;
-    let node = match_recognize_node(&native).expect("native one-row matcher");
-    assert!(node.program().output().finalizes_selected_summaries());
-    let summary_cols: Vec<String> = node
-        .program()
-        .selected_match_summaries()
-        .iter()
-        .map(|summary| summary.column_name())
-        .collect();
-    assert_eq!(summary_cols.len(), 4);
-    let direct = LogicalPlanBuilder::from(native.clone())
-        .project(vec![
-            col(&summary_cols[0]).alias("s1"),
-            col(&summary_cols[1]).alias("s2"),
-            col(&summary_cols[2]).alias("b1"),
-            col(&summary_cols[3]).alias("b2"),
-        ])?
-        .build()?;
+    let direct =
+        project_native_one_row_summaries(native.clone(), &["s1", "s2", "b1", "b2"])?;
     let columns = [
         ("s1", DataType::Int64, true),
         ("s2", DataType::Int64, true),
@@ -957,11 +1119,18 @@ async fn one_row_colliding_non_volatile_summaries_roundtrip() -> Result<()> {
     assert_direct_and_optimized_roundtrip_output(&ctx, direct, &columns, &expected)
         .await?;
 
+    let pruned_proj: Vec<_> = {
+        let summaries = match_recognize_node(&native)
+            .expect("native one-row matcher")
+            .program()
+            .selected_match_summaries();
+        [(1, "s2"), (3, "b2")]
+            .into_iter()
+            .map(|(idx, alias)| col(summaries[idx].column_name()).alias(alias))
+            .collect()
+    };
     let pruned = LogicalPlanBuilder::from(native)
-        .project(vec![
-            col(&summary_cols[1]).alias("s2"),
-            col(&summary_cols[3]).alias("b2"),
-        ])?
+        .project(pruned_proj)?
         .build()?;
     let pruned_optimized = ctx.state().optimize(&pruned)?;
     let pruned_node =
@@ -1837,4 +2006,336 @@ async fn filtered_dual_registered_window_measure_preserves_filter_on_roundtrip()
         &expected_rows,
     )
     .await
+}
+
+fn non_nullable_table_context(cols: &[(&str, &[i64])]) -> Result<SessionContext> {
+    let ctx = new_match_recognize_context(
+        datafusion::execution::SessionStateBuilder::new().with_default_features(),
+    )?;
+    ctx.register_batch(
+        "t",
+        RecordBatch::try_from_iter_with_nullable(cols.iter().map(|(n, v)| {
+            (
+                *n,
+                Arc::new(Int64Array::from(v.to_vec())) as ArrayRef,
+                false,
+            )
+        }))?,
+    )?;
+    Ok(ctx)
+}
+
+fn non_nullable_pruning_context() -> Result<SessionContext> {
+    non_nullable_table_context(&[
+        ("id", &[1, 2, 3]),
+        ("a", &[10, 20, 10]),
+        ("b", &[100, 200, 100]),
+        ("ts", &[1, 2, 3]),
+    ])
+}
+
+async fn assert_pruned_window_roundtrip(
+    ctx: &SessionContext,
+    direct: LogicalPlan,
+    window_depth: usize,
+    proj_prefix: Option<&str>,
+    columns: &[(&str, DataType, bool)],
+    expected: &[Vec<datafusion::common::ScalarValue>],
+) -> Result<()> {
+    let optimized = ctx.state().optimize(&direct)?;
+    let pruned = optimized.exists(|mut cur| {
+        for _ in 0..window_depth {
+            let LogicalPlan::Window(w) = cur else {
+                return Ok(false);
+            };
+            cur = w.input.as_ref();
+        }
+        if let Some(prefix) = proj_prefix {
+            let LogicalPlan::Projection(p) = cur else {
+                return Ok(false);
+            };
+            if !p
+                .schema
+                .fields()
+                .iter()
+                .any(|f| f.name().starts_with(prefix))
+            {
+                return Ok(false);
+            }
+            cur = p.input.as_ref();
+        }
+        let LogicalPlan::TableScan(s) = cur else {
+            return Ok(false);
+        };
+        Ok(s.projected_schema
+            .index_of_column(&Column::new(Some("t"), "id"))
+            .is_err())
+    })?;
+    assert!(
+        pruned,
+        "expected OptimizeProjections to prune `t.id` beneath {window_depth} Window(s) (proj={proj_prefix:?}):\n{}",
+        optimized.display_indent()
+    );
+    assert_roundtrip_output(ctx, direct, columns, expected).await?;
+    assert_roundtrip_output(ctx, optimized, columns, expected).await
+}
+
+async fn plan_caller_window_matcher(
+    ctx: &SessionContext,
+    def: datafusion::logical_expr::WindowFunctionDefinition,
+    args: Vec<Expr>,
+    alias: &str,
+    define_a: &str,
+    measure: &str,
+) -> Result<LogicalPlan> {
+    use crate::planning::{
+        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
+    };
+    use datafusion::logical_expr::{ExprFunctionExt, SortExpr, expr::WindowFunction};
+
+    let scan = ctx.table("t").await?.into_unoptimized_plan();
+    let win = Expr::WindowFunction(Box::new(WindowFunction::new(def, args)))
+        .order_by(vec![SortExpr::new(col("ts"), true, false)])
+        .build()?
+        .alias(alias);
+    let caller_window = LogicalPlanBuilder::from(scan).window(vec![win])?.build()?;
+    let sql = format!(
+        "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS c2 \
+         ONE ROW PER MATCH PATTERN (A+) DEFINE A AS {define_a})"
+    );
+    let template = sql_plan(ctx, &sql).await?;
+    let mr = match_recognize_node(&template).unwrap();
+    let mut spec = mr
+        .bound_source()
+        .unwrap()
+        .canonical_spec()
+        .as_spec()
+        .clone();
+    spec.measures = vec![MatchRecognizeMeasure {
+        expression: BoundMatchExpr::InputColumn(Column::from_name(alias)),
+        name: Some(measure.into()),
+    }];
+    plan_match_recognize_from_source(
+        &mut DefaultMatchRecognizePlanningContext::new(),
+        caller_window,
+        spec,
+    )
+}
+
+#[tokio::test]
+async fn pruned_table_scan_below_prepared_window_roundtrips() -> Result<()> {
+    let ctx = non_nullable_table_context(&[
+        ("id", &[1, 2, 3, 4]),
+        ("k", &[1, 1, 1, 2]),
+        ("ts", &[1, 2, 10, 3]),
+    ])?;
+    for (sql, cols, rows) in [
+        (
+            "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH \
+             PATTERN (A+) DEFINE A AS PREV(k) > 0 AND id IS NOT NULL) ORDER BY ts",
+            vec![("ts", DataType::Int64, true)],
+            vec![vec![2_i64.into()], vec![3_i64.into()], vec![10_i64.into()]],
+        ),
+        (
+            "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES SUM(A.id) AS s1, COUNT(A.*) AS c2 ONE ROW PER MATCH \
+             PATTERN (A+) DEFINE A AS PREV(k) > 0 AND id IS NOT NULL)",
+            vec![("c2", DataType::Int64, false)],
+            vec![vec![3_i64.into()]],
+        ),
+    ] {
+        let direct = sql_plan(&ctx, sql).await?;
+        assert_pruned_window_roundtrip(&ctx, direct, 1, None, &cols, &rows).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pruned_table_scan_below_caller_window_roundtrips() -> Result<()> {
+    use datafusion::functions_window::row_number::row_number_udwf;
+    use datafusion::logical_expr::WindowFunctionDefinition;
+
+    let ctx = non_nullable_pruning_context()?;
+    let direct = plan_caller_window_matcher(
+        &ctx,
+        WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        vec![],
+        "rn",
+        "id IS NOT NULL",
+        "out_rn",
+    )
+    .await?;
+    assert_pruned_window_roundtrip(
+        &ctx,
+        direct,
+        1,
+        None,
+        &[("out_rn", DataType::UInt64, true)],
+        &[vec![3_u64.into()]],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pruned_table_scan_below_cse_and_factored_window_projections_roundtrips()
+-> Result<()> {
+    let ctx = non_nullable_pruning_context()?;
+    // Stacked prepared windows over CSE projection + folded non-nullable DEFINEs
+    // (`id` pruned from TableScan and CSE; `a` kept in TableScan but pruned from CSE),
+    // and pre-window factored projection below matcher Window + pruned `SUM(A.id)`.
+    for (sql, depth, prefix, cols, rows) in [
+        (
+            "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH \
+             PATTERN (A+) DEFINE A AS SUM(a + 1) OVER (ORDER BY ts ASC) > 0 \
+             AND SUM(a + 1) OVER (ORDER BY ts DESC) > 0 AND a IS NOT NULL \
+             AND id IS NOT NULL) ORDER BY ts",
+            2,
+            "__common_expr_",
+            vec![("ts", DataType::Int64, true)],
+            vec![vec![1_i64.into()], vec![2_i64.into()], vec![3_i64.into()]],
+        ),
+        (
+            "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES SUM(A.id) AS s1, COUNT(*) AS c2 ONE ROW PER MATCH \
+             PATTERN (A B) DEFINE A AS a >= 20 AND b >= 200, \
+             B AS PREV(ts) > 0 AND id IS NOT NULL)",
+            1,
+            "__mr_expr_",
+            vec![("c2", DataType::Int64, false)],
+            vec![vec![2_i64.into()]],
+        ),
+    ] {
+        let direct = sql_plan(&ctx, sql).await?;
+        assert_pruned_window_roundtrip(&ctx, direct, depth, Some(prefix), &cols, &rows)
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pruned_table_scan_below_caller_window_cse_projection_roundtrips() -> Result<()> {
+    use datafusion::functions_aggregate::sum::sum_udaf;
+    use datafusion::logical_expr::WindowFunctionDefinition;
+
+    let ctx = non_nullable_pruning_context()?;
+    let direct = plan_caller_window_matcher(
+        &ctx,
+        WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+        vec![col("a") + lit(1_i64)],
+        "caller_w",
+        "PREV(a + 1) > 0 AND id IS NOT NULL",
+        "out_w",
+    )
+    .await?;
+    assert_pruned_window_roundtrip(
+        &ctx,
+        direct,
+        2,
+        Some("__common_expr_"),
+        &[("out_w", DataType::Int64, true)],
+        &[vec![43_i64.into()]],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn prepared_int_to_decimal128_cast_simplification_roundtrip() -> Result<()> {
+    use datafusion::arrow::array::Decimal128Array;
+
+    let ctx = context_with_input().await?;
+    let amount = Decimal128Array::from(vec![
+        Some(50),
+        Some(250),
+        Some(350),
+        None,
+        Some(550),
+        Some(550),
+    ])
+    .with_precision_and_scale(7, 2)?;
+    let i64_col = |v: &[i64]| Arc::new(Int64Array::from(v.to_vec())) as ArrayRef;
+    ctx.register_batch(
+        "dec_int_input",
+        RecordBatch::try_from_iter([
+            ("ts", i64_col(&[1, 2, 3, 4, 5, 6])),
+            ("k", i64_col(&[0, 2, 3, 4, 5, 6])),
+            ("amount", Arc::new(amount) as ArrayRef),
+        ])?,
+    )?;
+    let input_has_expr =
+        |plan: &LogicalPlan, pred: &dyn Fn(&Expr) -> bool| -> Result<bool> {
+            match_recognize_node(plan).unwrap().input().exists(|p| {
+                Ok(p.expressions()
+                    .iter()
+                    .any(|e| e.exists(|sub| Ok(pred(sub))).unwrap_or(false)))
+            })
+        };
+    let cols = [("n", DataType::Int64, false)];
+    for (pred, counts, require_decimal_cast) in [
+        ("k BETWEEN 1 AND amount", &[1_i64, 2][..], true),
+        (
+            "k BETWEEN CAST(1.00 AS DECIMAL(7, 2)) AND CAST(5.00 AS DECIMAL(7, 2))",
+            &[4_i64][..],
+            false,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT n FROM dec_int_input MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (A+) DEFINE A AS {pred}) \
+             ORDER BY n"
+        );
+        let direct = sql_plan(&ctx, &sql).await?;
+        let optimized = ctx.state().optimize(&direct)?;
+        assert!(
+            !input_has_expr(&optimized, &|e| matches!(e, Expr::Between(_)))?,
+            "expected SimplifyExpressions to rewrite BETWEEN:\n{}",
+            optimized.display_indent()
+        );
+        if require_decimal_cast {
+            let has_cast = input_has_expr(&optimized, &|e| {
+                matches!(
+                    e,
+                    Expr::Cast(c)
+                        if matches!(c.field.data_type(), DataType::Decimal128(..))
+                            && matches!(c.expr.as_ref(), Expr::Column(col) if col.name == "k")
+                )
+            })?;
+            assert!(
+                has_cast,
+                "expected integer-to-Decimal128 cast of `k`:\n{}",
+                optimized.display_indent()
+            );
+        }
+        let expected: Vec<_> = counts.iter().map(|&n| vec![n.into()]).collect();
+        for plan in [direct, optimized] {
+            assert_roundtrip_output(&ctx, plan, &cols, &expected).await?;
+        }
+    }
+    let schema = DFSchema::try_from(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("amount", DataType::Decimal128(7, 2), true),
+    ]))?;
+    let cast = |v, t| Expr::Cast(expr::Cast::new(Box::new(v), t));
+    for (probe, item, allowed) in [
+        (
+            cast(col("k"), DataType::Decimal128(21, 2)),
+            cast(col("amount"), DataType::Decimal128(21, 2)),
+            true,
+        ),
+        (
+            cast(col("k"), DataType::Decimal128(20, 2)),
+            cast(col("amount"), DataType::Decimal128(20, 2)),
+            false,
+        ),
+        (col("k"), cast(col("amount"), DataType::Int64), false),
+    ] {
+        assert_eq!(
+            export::same_prepared_expression(
+                &probe.clone().eq(item.clone()),
+                &probe.in_list(vec![item], false),
+                &schema,
+            )?,
+            allowed,
+        );
+    }
+    Ok(())
 }

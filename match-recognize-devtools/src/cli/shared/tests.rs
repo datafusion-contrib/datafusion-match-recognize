@@ -188,22 +188,13 @@ fn timing_labels_disambiguate_truncated_names_and_reserve_existing_labels() {
 
 #[test]
 fn test_format_query_output_header_plain() {
-    let query = BenchmarkQuery {
-        id: None,
-        name: "Q1".to_string(),
-        sql: "SELECT 1".to_string(),
-        source: QuerySource::Inline {
+    let query = BenchmarkQuery::plain(
+        "Q1",
+        "SELECT 1",
+        QuerySource::Inline {
             label: "inline-1".to_string(),
         },
-        conditions: Vec::new(),
-        suite: Default::default(),
-        group: None,
-        tier: Default::default(),
-        diagnostic_target: None,
-        diagnostic_control: None,
-        presort: None,
-        is_sql_test: false,
-    };
+    );
 
     assert_eq!(
         format_query_output_header(&query, "DataFusion", "RUN", false),

@@ -35,14 +35,6 @@ use datafusion::common::Result;
 use datafusion::common::internal_err;
 use datafusion::execution::memory_pool::MemoryReservation;
 
-/// Exact equality of the path facts read by deferred predicates.
-///
-/// Ordered threads establish priority; this projection verifies history
-/// equivalence before a later thread can be discarded after a hash match.
-pub(crate) trait PathStepEquivalence {
-    fn equivalent_steps(&self, left: &PathStep, right: &PathStep) -> bool;
-}
-
 /// Complete path-storage choice for one exact executable pattern variant.
 #[derive(Clone, Debug)]
 pub(crate) enum PathRepresentation {

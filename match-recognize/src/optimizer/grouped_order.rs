@@ -26,7 +26,9 @@ use crate::execution::physical::{
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, config::ConfigOptions};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::{
+    Column, LambdaExpr, LambdaVariable, Literal,
+};
 use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, physical_exprs_equal};
 use datafusion::physical_optimizer::sanity_checker::check_input_requirements;
@@ -443,8 +445,8 @@ fn rewrite(
             // within-partition `(mn, seq)` order (which `Unordered` grouped
             // output preserves), so it does not by itself force cross-partition
             // `PartitionKeyOrder` when its input reaches the matcher solely
-            // through the transparent chain accepted by
-            // `input_uses_unordered_grouped_matcher`. Intervening exchanges
+            // through the transparent chain walked by
+            // `StreamingMatchWindowExec::input_matcher`. Intervening exchanges
             // (such as an order-preserving RepartitionExec) keep
             // `required_input_ordering` intact, so preserve that requirement. A
             // projection/filter may carry an ancestor's ordering through several
@@ -452,8 +454,9 @@ fn rewrite(
             // project away an enforced ORDER BY key.
             let child_preserves = preserved[i] || union_ordered;
             let child_root_chain = root_chain && child_preserves;
-            let suppress_window_requirement = plan.is::<StreamingMatchWindowExec>()
-                && reaches_matcher_transparently(child.as_ref());
+            let suppress_window_requirement = plan
+                .downcast_ref::<StreamingMatchWindowExec>()
+                .is_some_and(|w| w.input_matcher().is_some());
             let own_required = !suppress_window_requirement && required[i].is_some();
             let observe = own_required
                 || ((keep || observes_limit) && child_preserves)
@@ -499,25 +502,6 @@ fn rewrite(
     Ok(plan)
 }
 
-/// Whether `plan` reaches `MatchRecognizePatternExec` solely through the
-/// transparent operator chain accepted by
-/// `StreamingMatchWindowExec::input_uses_unordered_grouped_matcher`.
-fn reaches_matcher_transparently(plan: &dyn ExecutionPlan) -> bool {
-    if is_match_recognize_exec(plan) {
-        return true;
-    }
-    if plan.is::<ProjectionExec>()
-        || plan.is::<FilterExec>()
-        || plan.is::<StreamingMatchWindowExec>()
-    {
-        return plan
-            .children()
-            .first()
-            .is_some_and(|child| reaches_matcher_transparently(child.as_ref()));
-    }
-    false
-}
-
 /// VALUES, CTEs and subqueries can rename or reorder columns immediately
 /// after the enforced sort. Carry those aliases to the grouping input while
 /// retaining the original tree if no rewrite applies.
@@ -543,6 +527,15 @@ fn through_alias_projection(
     }
     let mut keys = Vec::with_capacity(sort.expr().len());
     for key in sort.expr() {
+        // DataFusion 56 binds `LambdaVariable` indices from `input_schema.fields().len()`,
+        // and `update_expr` only rewrites `Column` nodes, leaving lambda slots stale
+        // across schema changes or captured-column remaps.
+        if key
+            .expr
+            .exists(|e| Ok(e.is::<LambdaExpr>() || e.is::<LambdaVariable>()))?
+        {
+            return Ok(None);
+        }
         let Some(expr) = update_expr(&key.expr, projection.expr(), false)? else {
             return Ok(None);
         };
