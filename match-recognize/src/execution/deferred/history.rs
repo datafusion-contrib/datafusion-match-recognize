@@ -37,7 +37,7 @@ use crate::execution::common::coordinates::{
 };
 use crate::execution::common::memory::reserved_vec;
 use crate::execution::common::progress::COARSE_WORK_BATCH_SIZE;
-use crate::execution::matching::path::{PathNode, PathStep, PathStepEquivalence, Sym};
+use crate::execution::matching::path::{PathNode, PathStep, Sym};
 use crate::execution::storage::collection::BatchCollection;
 
 use super::compiler::{DeferredMetadataColumnOwner, DeferredSchemaColumnPlan};
@@ -95,12 +95,6 @@ impl DeferredHistoryProjection {
         !self.has_volatile_operations
             && left.row == right.row
             && self.project(left) == self.project(right)
-    }
-}
-
-impl PathStepEquivalence for DeferredHistoryProjection {
-    fn equivalent_steps(&self, left: &PathStep, right: &PathStep) -> bool {
-        self.equivalent_steps(left, right)
     }
 }
 
