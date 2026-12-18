@@ -26,21 +26,18 @@ use crate::core::{
 use crate::functions::navigation_common::{
     NavigationKind, nullable_navigation_data_type,
 };
-use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
+use crate::functions::udaf::mr_prev_udaf;
 use datafusion::arrow::datatypes::{FieldRef, Schema};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::{
     DFSchema, DFSchemaRef, DataFusionError, Result, ScalarValue, internal_err, plan_err,
 };
-use datafusion::functions_window::lead_lag::lead_udwf;
 use datafusion::logical_expr::WindowFrameBound::{CurrentRow, Following};
 use datafusion::logical_expr::WindowFrameUnits::Rows;
 use datafusion::logical_expr::WindowFunctionDefinition::{AggregateUDF, WindowUDF};
 use datafusion::logical_expr::expr::Case;
 use datafusion::logical_expr::expr_rewriter::normalize_col_with_schemas_and_ambiguity_check;
-use datafusion::logical_expr::{
-    Expr, ExprSchemable, WindowFrame, WindowFunctionDefinition, col, lit,
-};
+use datafusion::logical_expr::{Expr, ExprSchemable, WindowFrame, col, lit};
 
 use crate::planning::logical::utils::build_match_aware_schema;
 use crate::planning::logical::utils::causal_window_frame;
@@ -327,16 +324,6 @@ fn lookahead_frame(args: &[Expr], current_frame: &WindowFrame) -> WindowFrame {
     )
 }
 
-fn is_next_operation(fun: &WindowFunctionDefinition) -> bool {
-    match fun {
-        AggregateUDF(udaf) => udaf.as_ref() == mr_next_udaf().as_ref(),
-        WindowUDF(udwf) => {
-            NavigationKind::from_window_udf(udwf) == Some(NavigationKind::Next)
-                || udwf.as_ref() == lead_udwf().as_ref()
-        }
-    }
-}
-
 fn normalize_deferred_expr(expr: Expr) -> Result<Expr> {
     expr.transform(|expr| {
         let Expr::WindowFunction(mut window) = expr else {
@@ -350,11 +337,14 @@ fn normalize_deferred_expr(expr: Expr) -> Result<Expr> {
         {
             window.params.order_by.clear();
         }
-        window.params.window_frame = if is_next_operation(&window.fun) {
-            lookahead_frame(&window.params.args, &window.params.window_frame)
-        } else {
-            causal_window_frame()
-        };
+        window.params.window_frame =
+            if NavigationKind::from_window_definition(&window.fun)
+                == Some(NavigationKind::Next)
+            {
+                lookahead_frame(&window.params.args, &window.params.window_frame)
+            } else {
+                causal_window_frame()
+            };
         Ok(Transformed::yes(Expr::WindowFunction(window)))
     })
     .map(|transformed| transformed.data)
@@ -822,6 +812,7 @@ mod tests {
     use crate::core::{
         AfterMatchSkip, MatchRecognizeOutputSpec, Pattern, RowsPerMatch, Symbol,
     };
+    use crate::functions::udaf::mr_next_udaf;
     use datafusion::arrow::datatypes::{DataType, Field, Metadata, Schema};
     use datafusion::common::{Column, TableReference};
     use datafusion::functions_aggregate::sum::sum_udaf;

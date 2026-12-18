@@ -49,17 +49,14 @@ use values::*;
 pub(crate) enum VmError {
     TypeMismatch,
     InvalidSource,
-    DivisionByZero,
     Overflow,
     External(std::sync::Arc<datafusion::common::DataFusionError>),
 }
 
 impl VmError {
     pub(crate) fn into_datafusion(self) -> datafusion::common::DataFusionError {
-        use datafusion::arrow::error::ArrowError;
         use datafusion::common::DataFusionError;
         match self {
-            Self::DivisionByZero => ArrowError::DivideByZero.into(),
             Self::External(error) => DataFusionError::Shared(error),
             error => DataFusionError::Execution(error.to_string()),
         }
@@ -73,7 +70,6 @@ impl std::fmt::Display for VmError {
             Self::InvalidSource => {
                 f.write_str("internal typed predicate source is invalid")
             }
-            Self::DivisionByZero => f.write_str("Divide by zero"),
             Self::Overflow => f.write_str("numeric overflow"),
             Self::External(error) => error.fmt(f),
         }
@@ -99,10 +95,7 @@ impl From<datafusion::common::DataFusionError> for VmError {
 impl From<datafusion::arrow::error::ArrowError> for VmError {
     #[cold]
     fn from(error: datafusion::arrow::error::ArrowError) -> Self {
-        match error {
-            datafusion::arrow::error::ArrowError::DivideByZero => Self::DivisionByZero,
-            error => Self::from(datafusion::common::DataFusionError::from(error)),
-        }
+        Self::from(datafusion::common::DataFusionError::from(error))
     }
 }
 
