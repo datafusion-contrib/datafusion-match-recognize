@@ -157,6 +157,13 @@ pub(in crate::execution) fn raw_column(
     Some(raw.len() - 1)
 }
 
+/// Return `true` when `index` names an unshifted column of `source`.
+/// When computed window operands are pre-projected onto `source`, `shifts` keys
+/// lie below `width` and hold `__mr_window_unused_*` NULL placeholders.
+pub(super) fn is_current_column(index: usize, width: usize, shifts: &ShiftMap) -> bool {
+    index < width && !shifts.contains_key(&index)
+}
+
 pub(in crate::execution) struct BoundInput {
     pub(in crate::execution) input: Arc<dyn ExecutionPlan>,
     pub(in crate::execution) classification: Option<MatchAwareClassification>,
@@ -575,12 +582,13 @@ fn bind_projection(
         rules.extend(null_rule);
         let placeholder =
             ScalarValue::Boolean((!schema.field(out).is_nullable()).then_some(false));
-        // A bare Boolean column can itself be the bound source (including
-        // for another rule). Keep that physical input available at admission.
+        // A bare unshifted Boolean column can itself be the bound source
+        // (including for another rule). Keep that physical input available at
+        // admission; shifted placeholders (`shifts` keys) are never read directly.
         if !projected
             .expr
             .downcast_ref::<Column>()
-            .is_some_and(|c| c.index() < width)
+            .is_some_and(|c| is_current_column(c.index(), width, shifts))
         {
             raw[out].expr = Arc::new(Literal::new(placeholder));
         }

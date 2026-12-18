@@ -2938,3 +2938,147 @@ async fn reuse_computed_window_args_skips_column_free_scalars() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn computed_window_shift_keys_below_width_preserve_navigation_semantics()
+-> Result<()> {
+    use crate::execution::classification::StaticAtom;
+    use datafusion::arrow::array::AsArray;
+    use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::physical_plan::collect;
+
+    let col0 = |bs: &[RecordBatch]| -> Vec<i64> {
+        bs.iter()
+            .flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec())
+            .collect()
+    };
+
+    // 1. Direct binding: shifts keys (2, 3) sit below width=5 with computed arg at 4.
+    let f = |n, nul| Field::new(n, DataType::Int64, nul);
+    let schema = Schema::new(vec![
+        f("ts", false),
+        f("v", false),
+        f("__mr_window_unused_2", true),
+        f("__mr_window_unused_3", true),
+        f("__mr_window_arg_4", false),
+    ]);
+    let arg = Column::new("__mr_window_arg_4", 4);
+    let sh = ShiftMap::from([(2, (arg.clone(), -1, None)), (3, (arg.clone(), 1, None))]);
+    let (v, prev, next, ex) = (
+        col_p("v", 1),
+        col_p("__mr_window_unused_2", 2),
+        col_p("__mr_window_unused_3", 3),
+        HashSet::new(),
+    );
+    let mut raw = Vec::new();
+    let cmp = bin_p(Arc::clone(&prev), Operator::Gt, v);
+    let atom = bind_atom(&cmp, &sh, 5, &mut raw, &schema, &ex);
+    assert!(matches!(
+        atom,
+        Some(StaticAtom::Compare(0, Operator::Lt, n)) if n.column == 1 && n.shift == -1
+    ));
+    assert_eq!(
+        raw[0].expr.downcast_ref::<Column>(),
+        Some(&Column::new("v", 1))
+    );
+    assert_eq!(raw[1].expr.downcast_ref::<Column>(), Some(&arg));
+
+    let p1 = bin_p(
+        Arc::clone(&prev),
+        Operator::Plus,
+        lit_p(ScalarValue::Int64(Some(1))),
+    );
+    let zero = lit_p(ScalarValue::Int64(Some(0)));
+    for expr in [
+        bin_p(prev, Operator::Gt, next),
+        bin_p(Arc::clone(&p1), Operator::Gt, zero),
+    ] {
+        let mut raw = vec![ProjectionExpr::new(Arc::clone(&p1), "p1")];
+        assert!(bind_atom(&expr, &sh, 5, &mut raw, &schema, &ex).is_none());
+        assert!(matches!(
+            bind_rule(&expr, &sh, 5, &mut raw, &schema),
+            Some(StaticRule::Expr(_))
+        ));
+    }
+
+    // 2. Bare shifted Boolean target (`col("__mr_expr_0")` with computed arg `v > 5`).
+    let ctx = SessionContext::new();
+    let base = LogicalPlanBuilder::values(vec![
+        vec![lit(1_i64), lit(10_i64)],
+        vec![lit(2_i64), lit(10_i64)],
+        vec![lit(3_i64), lit(3_i64)],
+    ])?
+    .project(vec![col("column1").alias("seq"), col("column2").alias("v")])?
+    .build()?;
+    let args = vec![col("v").gt(lit(5_i64)), lit(1_i64), lit(false)];
+    let phys =
+        plan_window_mr(&ctx, base, vec![], false, args, col("__mr_expr_0")).await?;
+    let plan = displayable(phys.as_ref()).indent(true).to_string();
+    assert!(
+        plan.contains("static_input=PackedNavigation") && !plan.contains("WindowAggExec"),
+        "{plan}"
+    );
+    assert_eq!(col0(&collect(phys, ctx.task_ctx()).await?), [2, 3]);
+
+    // 3. End-to-end SQL regression for shifted-LHS and computed-arg navigation predicates.
+    #[cfg(feature = "sql")]
+    {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::execution::SessionStateBuilder;
+
+        let ctx = crate::new_match_recognize_context(
+            SessionStateBuilder::new().with_default_features(),
+        )?;
+        let i64_col = |vs: Vec<i64>| Arc::new(Int64Array::from(vs)) as ArrayRef;
+        ctx.register_batch(
+            "t",
+            RecordBatch::try_from_iter([
+                ("ts", i64_col(vec![1, 2, 3, 4, 5, 6])),
+                ("v", i64_col(vec![10, 10, 3, 4, 1, 7])),
+            ])?,
+        )?;
+        let cases: [(Option<&str>, &str, &[i64]); 9] = [
+            (None, "PREV(v + 1) > v", &[2, 3, 5]),
+            (None, "PREV(v + 1) < v", &[6]),
+            (
+                Some("LAG(v + 1) OVER (ORDER BY ts) AS p"),
+                "p > v",
+                &[2, 3, 5],
+            ),
+            (Some("LAG(v + 1) OVER (ORDER BY ts) AS p"), "p < v", &[6]),
+            (None, "PREV(v + 1) < v + 1", &[4, 6]),
+            (None, "PREV(v + 1) > NEXT(v + 1)", &[2, 3, 4]),
+            (None, "PREV(v) > v AND PREV(v + 1) > 0", &[3, 5]),
+            (None, "PREV(v > 5)", &[2, 3]),
+            (
+                Some("LAG(v > 5, 1, true) OVER (ORDER BY ts) AS pf"),
+                "pf",
+                &[1, 2, 3],
+            ),
+        ];
+        for (cte, def, want) in cases {
+            let (prefix, src) = match cte {
+                Some(w) => (format!("WITH s AS (SELECT ts, v, {w} FROM t) "), "s"),
+                None => (String::new(), "t"),
+            };
+            let sql = format!(
+                "{prefix}SELECT ts FROM {src} MATCH_RECOGNIZE (ORDER BY ts \
+                 ALL ROWS PER MATCH PATTERN (A) DEFINE A AS {def}) ORDER BY ts"
+            );
+            let df = ctx.sql(&sql).await?;
+            let plan = displayable(df.clone().create_physical_plan().await?.as_ref())
+                .indent(true)
+                .to_string();
+            assert!(
+                plan.contains("static_input=PackedNavigation")
+                    && !plan.contains("WindowAggExec"),
+                "{def}:\n{plan}"
+            );
+            assert_eq!(col0(&df.collect().await?), want, "{def}");
+        }
+        let win_sql = "SELECT ts FROM (SELECT ts, LAG(v + 1) OVER (ORDER BY ts) AS p, \
+                       LEAD(v + 1) OVER (ORDER BY ts) AS n FROM t) WHERE p > n ORDER BY ts";
+        assert_eq!(col0(&ctx.sql(win_sql).await?.collect().await?), [2, 3, 4]);
+    }
+    Ok(())
+}
