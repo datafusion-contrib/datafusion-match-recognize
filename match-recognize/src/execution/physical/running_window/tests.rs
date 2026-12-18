@@ -134,8 +134,8 @@ fn boundaries_and_navigation_survive_every_batch_split() -> Result<()> {
     );
     let output = Arc::new(Schema::new(fields));
     for size in 1..=batch.num_rows() {
-        let mut state = RunningState {
-            measures: operations
+        let mut state = RunningState::new(
+            operations
                 .iter()
                 .map(|op| Measure {
                     op: op.clone(),
@@ -145,17 +145,12 @@ fn boundaries_and_navigation_survive_every_batch_split() -> Result<()> {
                     default_value: None,
                 })
                 .collect(),
-            states: operations.iter().map(|_| Carry::default()).collect(),
-            keys: vec![2],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead: 0,
-            input_schema: Arc::clone(&schema),
-            reservation: MemoryConsumer::new("test")
-                .register(TaskContext::default().memory_pool()),
-        };
+            vec![2],
+            0,
+            1,
+            Arc::clone(&schema),
+            MemoryConsumer::new("test").register(TaskContext::default().memory_pool()),
+        );
         let mut actual = vec![vec![]; 4];
         for start in (0..batch.num_rows()).step_by(size) {
             let result = state.batch(
@@ -457,20 +452,15 @@ fn shift_prev_and_next_survive_every_batch_split_and_preserve_sql_nulls() -> Res
                 default_value: Some(default_val.clone()),
             })
             .collect();
-        let max_lookahead = measures.iter().map(Measure::lookahead).max().unwrap_or(0);
-        let mut state = RunningState {
+        let mut state = RunningState::new(
             measures,
-            states: specs.iter().map(|_| Carry::default()).collect(),
-            keys: vec![2],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead,
-            input_schema: Arc::clone(&schema),
-            reservation: MemoryConsumer::new("test-shift")
+            vec![2],
+            0,
+            1,
+            Arc::clone(&schema),
+            MemoryConsumer::new("test-shift")
                 .register(TaskContext::default().memory_pool()),
-        };
+        );
         let mut out_cols = vec![Vec::new(); specs.len()];
         let mut push_batch = |res: RecordBatch| {
             for (i, dst) in out_cols.iter_mut().enumerate() {
@@ -652,24 +642,20 @@ fn lookahead_state(
     fields.push(Arc::new(Field::new("next", DataType::Int64, true)));
     let output = Arc::new(Schema::new(fields));
     (
-        RunningState {
-            measures: vec![Measure {
+        RunningState::new(
+            vec![Measure {
                 op: Operation::next(None, offset),
                 value: Arc::new(Column::new("seq", 1)),
                 mask: None,
                 output: DataType::Int64,
                 default_value: Some(ScalarValue::Int64(None)),
             }],
-            states: vec![Carry::default()],
-            keys: vec![],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead: offset,
-            input_schema: schema,
-            reservation: MemoryConsumer::new("lookahead-test").register(pool),
-        },
+            vec![],
+            0,
+            1,
+            schema,
+            MemoryConsumer::new("lookahead-test").register(pool),
+        ),
         output,
     )
 }
@@ -1645,28 +1631,22 @@ fn compacted_partition_key_reservation_is_refunded_on_drop() -> Result<()> {
     out_fields.push(Arc::new(Field::new("cnt", DataType::Int64, true)));
     let output = Arc::new(Schema::new(out_fields));
 
-    let make_state = |pool: &Arc<dyn MemoryPool>| RunningState {
-        measures: vec![Measure {
+    let large_pool: Arc<dyn MemoryPool> =
+        Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let mut state = RunningState::new(
+        vec![Measure {
             op: Operation::Count,
             value: Arc::new(Column::new("val", 3)),
             mask: None,
             output: DataType::Int64,
             default_value: None,
         }],
-        states: vec![Carry::default()],
-        keys: vec![2],
-        mn: 0,
-        seq: 1,
-        previous: None,
-        pending: None,
-        max_lookahead: 0,
-        input_schema: Arc::clone(&schema),
-        reservation: MemoryConsumer::new("partition-key-test").register(pool),
-    };
-
-    let large_pool: Arc<dyn MemoryPool> =
-        Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
-    let mut state = make_state(&large_pool);
+        vec![2],
+        0,
+        1,
+        Arc::clone(&schema),
+        MemoryConsumer::new("partition-key-test").register(&large_pool),
+    );
     let out = state.batch(batch, output)?;
     assert_eq!(out.num_rows(), 1);
     assert!(state.previous.is_some());
@@ -1685,20 +1665,15 @@ fn single_measure_state(
     let mut fields = schema.fields().to_vec();
     fields.push(Arc::new(Field::new("result", measure.output.clone(), true)));
     let output = Arc::new(Schema::new(fields));
-    let max_lookahead = measure.lookahead();
     (
-        RunningState {
-            measures: vec![measure],
-            states: vec![Carry::default()],
-            keys: vec![],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead,
-            input_schema: schema,
-            reservation: MemoryConsumer::new("single-measure-test").register(pool),
-        },
+        RunningState::new(
+            vec![measure],
+            vec![],
+            0,
+            1,
+            schema,
+            MemoryConsumer::new("single-measure-test").register(pool),
+        ),
         output,
     )
 }
@@ -2923,8 +2898,8 @@ fn variance_and_stddev_survive_every_batch_split() -> Result<()> {
     let output = Arc::new(Schema::new(fields));
 
     for size in 1..=rows.len() {
-        let mut state = RunningState {
-            measures: specs
+        let mut state = RunningState::new(
+            specs
                 .iter()
                 .map(|(op, _)| Measure {
                     op: op.clone(),
@@ -2934,17 +2909,12 @@ fn variance_and_stddev_survive_every_batch_split() -> Result<()> {
                     default_value: None,
                 })
                 .collect(),
-            states: specs.iter().map(|_| Carry::default()).collect(),
-            keys: vec![2],
-            mn: 0,
-            seq: 1,
-            previous: None,
-            pending: None,
-            max_lookahead: 0,
-            input_schema: Arc::clone(&schema),
-            reservation: MemoryConsumer::new("test")
-                .register(TaskContext::default().memory_pool()),
-        };
+            vec![2],
+            0,
+            1,
+            Arc::clone(&schema),
+            MemoryConsumer::new("test").register(TaskContext::default().memory_pool()),
+        );
         let mut actual: Vec<Vec<Option<u64>>> = vec![Vec::new(); specs.len()];
         for start in (0..rows.len()).step_by(size) {
             let out = state.batch(

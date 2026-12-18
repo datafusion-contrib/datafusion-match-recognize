@@ -188,22 +188,32 @@ impl StreamingMatchWindowExec {
         .map(Arc::new)
     }
 
-    pub(crate) fn input_uses_unordered_grouped_matcher(&self) -> bool {
-        fn walk(plan: &dyn ExecutionPlan) -> bool {
+    /// The `MatchRecognizePatternExec` this window reads through a transparent
+    /// chain of projections, filters and nested streaming windows, if any.
+    pub(crate) fn input_matcher(
+        &self,
+    ) -> Option<&crate::execution::physical::MatchRecognizePatternExec> {
+        let mut plan = self.input.as_ref();
+        loop {
             if let Some(m) = plan
                 .downcast_ref::<crate::execution::physical::MatchRecognizePatternExec>()
             {
-                return m.uses_unordered_grouped_input();
+                return Some(m);
             }
-            if plan.is::<datafusion::physical_plan::projection::ProjectionExec>()
+            if !(plan.is::<datafusion::physical_plan::projection::ProjectionExec>()
                 || plan.is::<datafusion::physical_plan::filter::FilterExec>()
-                || plan.is::<StreamingMatchWindowExec>()
+                || plan.is::<StreamingMatchWindowExec>())
             {
-                return plan.children().first().is_some_and(|c| walk(c.as_ref()));
+                return None;
             }
-            false
+            plan = plan.children().into_iter().next()?.as_ref();
         }
-        walk(self.input.as_ref())
+    }
+
+    pub(crate) fn input_uses_unordered_grouped_matcher(&self) -> bool {
+        self.input_matcher().is_some_and(
+            crate::execution::physical::MatchRecognizePatternExec::uses_unordered_grouped_input,
+        )
     }
 
     fn new(
@@ -511,25 +521,15 @@ impl ExecutionPlan for StreamingMatchWindowExec {
         let input = self.input.execute(partition, Arc::clone(&context))?;
         let input_schema = self.input.schema();
         let schema = self.schema();
-        let max_lookahead = self
-            .measures
-            .iter()
-            .map(Measure::lookahead)
-            .max()
-            .unwrap_or(0);
-        let state = RunningState {
-            measures: self.measures.clone(),
-            states: self.measures.iter().map(|_| Carry::default()).collect(),
-            keys: self.keys.clone(),
-            mn: self.mn,
-            seq: self.seq,
-            previous: None,
-            pending: None,
-            max_lookahead,
+        let state = RunningState::new(
+            self.measures.clone(),
+            self.keys.clone(),
+            self.mn,
+            self.seq,
             input_schema,
-            reservation: MemoryConsumer::new("StreamingMatchWindowExec")
+            MemoryConsumer::new("StreamingMatchWindowExec")
                 .register(context.memory_pool()),
-        };
+        );
         let baseline = BaselineMetrics::new(&self.metrics, partition);
         let output_schema = Arc::clone(&schema);
         let stream = futures::stream::try_unfold(
@@ -855,6 +855,30 @@ struct RunningState {
 }
 
 impl RunningState {
+    fn new(
+        measures: Vec<Measure>,
+        keys: Vec<usize>,
+        mn: usize,
+        seq: usize,
+        input_schema: SchemaRef,
+        reservation: MemoryReservation,
+    ) -> Self {
+        let states = measures.iter().map(|_| Carry::default()).collect();
+        let max_lookahead = measures.iter().map(Measure::lookahead).max().unwrap_or(0);
+        Self {
+            measures,
+            states,
+            keys,
+            mn,
+            seq,
+            previous: None,
+            pending: None,
+            max_lookahead,
+            input_schema,
+            reservation,
+        }
+    }
+
     fn clear_carry(&mut self) {
         self.states.clear();
         self.previous = None;
