@@ -1676,6 +1676,7 @@ async fn through_alias_projection_skips_lambda_sort_keys() -> Result<()> {
     use datafusion::arrow::buffer::OffsetBuffer;
     use datafusion::arrow::datatypes::{DataType, Field, Int64Type};
     use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::physical_plan::displayable;
     use datafusion::physical_plan::projection::ProjectionExec;
 
     let ctx = context()?;
@@ -1698,12 +1699,14 @@ async fn through_alias_projection_skips_lambda_sort_keys() -> Result<()> {
     ];
     let mut setup = vec![
         "SET datafusion.execution.target_partitions = 1".to_string(),
+        "SET datafusion.sql_parser.enable_subquery_sort_elimination = false".to_string(),
         "SET datafusion.sql_parser.dialect = 'databricks'".to_string(),
     ];
     for (view, extra, _) in cases {
         setup.push(format!(
             "CREATE VIEW {view} AS SELECT p, ts, arr, {extra} FROM \
-             (SELECT p, ts, arr FROM t ORDER BY p, ts, array_transform(arr, x -> x + 1)) AS s"
+             (SELECT p, ts, arr FROM t ORDER BY p ASC NULLS LAST, ts ASC NULLS LAST, \
+              array_transform(arr, x -> x + 1) ASC NULLS LAST) AS s"
         ));
     }
     setup.push("SET datafusion.sql_parser.dialect = 'generic'".to_string());
@@ -1716,12 +1719,32 @@ async fn through_alias_projection_skips_lambda_sort_keys() -> Result<()> {
         let sql = format!(
             "SELECT p, ts, pos, arr, {col} FROM {view} MATCH_RECOGNIZE ( \
              PARTITION BY p ORDER BY ts MEASURES COUNT(*) AS pos \
-             ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS ts > 0) ORDER BY p, pos"
+             ALL ROWS PER MATCH PATTERN (A+) DEFINE A AS true) ORDER BY p, pos"
         );
         let orig = ctx.sql(&sql).await?.create_physical_plan().await?;
-        let proj = matcher(&orig).expect("matcher").children()[0];
-        let proj = proj.downcast_ref::<ProjectionExec>().expect("proj");
-        assert!(proj.expr().len() == 4 && proj.input().is::<SortExec>());
+        let proj = matcher(&orig)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected matcher in {view}:\n{}",
+                    displayable(orig.as_ref()).indent(true)
+                )
+            })
+            .children()[0];
+        let proj = proj.downcast_ref::<ProjectionExec>().unwrap_or_else(|| {
+            panic!(
+                "expected ProjectionExec below matcher in {view}:\n{}",
+                displayable(orig.as_ref()).indent(true)
+            )
+        });
+        assert!(
+            proj.expr().len() == 4
+                && proj
+                    .input()
+                    .downcast_ref::<SortExec>()
+                    .is_some_and(|sort| sort.expr().len() == 3),
+            "expected 4-column ProjectionExec -> 3-key SortExec in {view}:\n{}",
+            displayable(orig.as_ref()).indent(true)
+        );
         let rewritten = optimize(Arc::clone(&orig), &cfg)?;
         assert!(group(&rewritten).is_none() && Arc::ptr_eq(&orig, &rewritten));
         check_plan_tree_sanity(&rewritten, &cfg.optimizer)?;
