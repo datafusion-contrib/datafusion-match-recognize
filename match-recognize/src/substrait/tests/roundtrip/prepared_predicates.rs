@@ -189,7 +189,12 @@ fn prepared_integer_comparisons_require_lossless_domains_and_exact_literals() ->
         ("wide", DataType::Decimal128(18, 0)),
         ("unsigned", DataType::Decimal128(19, 0)),
     ] {
-        let actual = compare(col(column), Operator::Eq, lit(0_i64));
+        let source_type = schema.field_with_unqualified_name(column)?.data_type();
+        let actual = compare(
+            col(column),
+            Operator::Eq,
+            lit(ScalarValue::Int64(Some(0)).cast_to(source_type)?),
+        );
         let retained = compare(
             cast(col(column), target.clone()),
             Operator::Eq,
