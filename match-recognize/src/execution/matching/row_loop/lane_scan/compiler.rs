@@ -66,7 +66,6 @@ impl LaneSessionFacts {
         layout: &RuntimeVmLayout,
         aggregate_backends: ManagedAggregateBackendSet,
         has_position_tracking: bool,
-        has_labeled_position_tracking: bool,
         has_lookahead_defines: bool,
     ) -> Self {
         Self {
@@ -74,8 +73,7 @@ impl LaneSessionFacts {
             register_words: layout.register_slot_count(),
             tier: layout.tier(),
             state_complete: aggregate_backends.supports_lifted_state()
-                && !has_position_tracking
-                && !has_labeled_position_tracking,
+                && !has_position_tracking,
             can_retire_ordered_siblings: false,
             allow_direct_linear: true,
             greedy_prefix_mask: 0,

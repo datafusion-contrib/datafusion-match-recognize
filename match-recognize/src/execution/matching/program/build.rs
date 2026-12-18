@@ -878,10 +878,6 @@ mod tests {
                 assert_eq!(evaluator.kernel(), kernel);
                 assert_eq!(evaluator.may_read_history(), mode.requires_deferred());
                 assert_eq!(
-                    evaluator.has_bound_source(),
-                    evaluator.source_expr().is_some()
-                );
-                assert_eq!(
                     program.has_global_match_number_predicate,
                     kernel == Typed && !static_input
                 );

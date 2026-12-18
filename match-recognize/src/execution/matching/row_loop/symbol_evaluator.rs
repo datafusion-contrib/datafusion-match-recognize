@@ -88,11 +88,11 @@ impl LaneRowMasks {
                 eligible: plan.eager_bitmap,
                 or_passes: 0,
             });
-            for symbol in plan.physical_symbols() {
-                let bit = 1u64 << symbol.id.index();
-                if symbol.publishes_match && plan.eager_bitmap & bit == 0 {
+            for &id in plan.physical_symbols() {
+                let bit = 1u64 << id.index();
+                if plan.eager_bitmap & bit == 0 {
                     let bits = provider.boolean_bits(
-                        BooleanInput::Symbol(symbol.id),
+                        BooleanInput::Symbol(id),
                         start,
                         len,
                         completed,
@@ -208,11 +208,11 @@ impl<'a> SymbolEvaluator<'a> {
                 }
                 Ok(())
             };
-        for symbol in execution_plan.physical_symbols() {
-            let matched_physical = provider.get_bool_with_loc(symbol.id, loc);
+        for &id in execution_plan.physical_symbols() {
+            let matched_physical = provider.get_bool_with_loc(id, loc);
             completed(1)?;
-            if matched_physical && symbol.publishes_match {
-                publish(symbol.id, symbols)?;
+            if matched_physical {
+                publish(id, symbols)?;
             }
         }
 

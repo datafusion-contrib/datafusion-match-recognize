@@ -799,7 +799,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                     units += 1;
                     let plan = self.variant().symbol_execution_plan();
                     if plan.eager_bitmap & (1u64 << id.index()) != 0
-                        || (plan.physical_symbols().iter().any(|s| s.id == id)
+                        || (plan.physical_symbols().contains(&id)
                             && self.setup.provider.get_bool_with_loc(id, location))
                     {
                         matches = true;

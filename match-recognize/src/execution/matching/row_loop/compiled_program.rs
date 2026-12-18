@@ -103,7 +103,7 @@ pub(crate) struct SymbolExecutionPlan {
     static_evaluator: bool,
     direct_evaluator: bool,
     physical_evaluator: bool,
-    physical_symbols: Vec<PhysicalSymbol>,
+    physical_symbols: Vec<SymbolId>,
     eager_incremental_ids: Vec<SymbolId>,
     /// Eager membership for scanners admitted to the 64-slot symbol domain.
     pub(crate) eager_bitmap: u64,
@@ -135,13 +135,6 @@ impl LaneOutcome {
             Self::Generic { rejection } => *rejection,
         }
     }
-}
-
-/// One physical Boolean read in dense symbol order.
-#[derive(Debug)]
-pub(crate) struct PhysicalSymbol {
-    pub(crate) id: SymbolId,
-    pub(crate) publishes_match: bool,
 }
 
 /// Aggregate state retained by active candidates for one executable variant.
@@ -340,17 +333,13 @@ impl SymbolExecutionPlan {
         for program in programs.iter().filter_map(ExecutableSymbolProgram::user) {
             let id = program.id();
             let evaluator = program.evaluator();
-            let publishes_match = !evaluator.may_read_history();
-            if has_column[id.index()] {
-                if publishes_match && symbol_slots <= u64::BITS as usize {
+            if has_column[id.index()] && !evaluator.may_read_history() {
+                if symbol_slots <= u64::BITS as usize {
                     physical_publishers |= 1u64 << id.index();
                 }
-                physical_symbols.push(PhysicalSymbol {
-                    id,
-                    publishes_match,
-                });
+                physical_symbols.push(id);
             }
-            if evaluator.has_bound_source() && publishes_match {
+            if matches!(evaluator, ExecutableSymbolEvaluator::Incremental(_)) {
                 eager_incremental_ids.push(id);
                 if symbol_slots <= u64::BITS as usize {
                     eager_bitmap |= 1u64 << id.index();
@@ -463,7 +452,7 @@ impl SymbolExecutionPlan {
     }
 
     #[inline]
-    pub(crate) fn physical_symbols(&self) -> &[PhysicalSymbol] {
+    pub(crate) fn physical_symbols(&self) -> &[SymbolId] {
         &self.physical_symbols
     }
 
@@ -575,20 +564,6 @@ pub(in crate::execution::matching) fn build_exact_aggregate_history(
     build_tracked_history(
         prepared.aggregate_hot_tables.factories.len(),
         prepared.has_unqualified_aggregates || prepared.has_classifier_aggregates,
-    )
-}
-
-fn lane_facts(
-    prepared: &PreparedMatcherProgram,
-    has_position_tracking: bool,
-    has_labeled_position_tracking: bool,
-) -> LaneSessionFacts {
-    LaneSessionFacts::new(
-        prepared.vm_program.runtime_layout(),
-        prepared.vm_program.aggregate_backend_set(),
-        has_position_tracking,
-        has_labeled_position_tracking,
-        prepared.has_lookahead_defines(),
     )
 }
 
@@ -753,10 +728,11 @@ impl ExecutablePatternVariant {
                         !program.navigation_program().ops().is_empty()
                     })
                 }));
-        let mut facts = lane_facts(
-            prepared,
+        let mut facts = LaneSessionFacts::new(
+            prepared.vm_program.runtime_layout(),
+            prepared.vm_program.aggregate_backend_set(),
             lane_needs_history,
-            lane_needs_history && aggregate_history.empty_labeled_tracking().is_some(),
+            prepared.has_lookahead_defines(),
         );
         facts.can_retire_ordered_siblings = can_retire_ordered_siblings;
         facts.allow_direct_linear = !compact_paths_disabled;
