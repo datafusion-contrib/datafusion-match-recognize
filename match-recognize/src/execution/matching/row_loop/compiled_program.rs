@@ -212,14 +212,6 @@ fn publishers_cover_source(
     })
 }
 
-fn checked_sum(left: usize, right: usize, label: &str) -> Result<usize> {
-    left.checked_add(right).ok_or_else(|| {
-        DataFusionError::ResourcesExhausted(format!(
-            "MATCH_RECOGNIZE {label} exceeds usize"
-        ))
-    })
-}
-
 impl SymbolExecutionPlan {
     #[cfg(test)]
     pub(crate) fn try_new(
@@ -331,14 +323,8 @@ impl SymbolExecutionPlan {
                 .iter()
                 .chain(program.static_predicate_or_columns())
             {
-                precheck_occurrences = checked_sum(
-                    precheck_occurrences,
-                    1,
-                    "static-predicate column count",
-                )?;
-                let column_slots =
-                    checked_sum(column.index(), 1, "static-predicate slot count")?;
-                precheck_slot_count = precheck_slot_count.max(column_slots);
+                precheck_occurrences += 1;
+                precheck_slot_count = precheck_slot_count.max(column.index() + 1);
             }
         }
         let mut static_precheck_columns =
