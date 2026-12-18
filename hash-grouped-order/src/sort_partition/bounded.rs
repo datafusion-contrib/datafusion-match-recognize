@@ -308,15 +308,18 @@ pub(crate) async fn sort_prekeyed<K: RadixKey, T: Copy + Ord>(
     }
 
     let leaf = MSD_LEAF_ROWS.min(quantum);
-    // `(lo, hi, pre_scan)` where `None` computes `scan_ordered_and_counts`
-    // lazily on pop so each sub-bucket stays L2-hot into permutation.
-    let mut stack: Vec<(usize, usize, Option<ScanResult>)> =
-        vec![(0, entries.len(), Some(root))];
+    // `(lo, hi)` sub-ranges; only the initial root reuses its pre-scan
+    // (guaranteed `len > leaf` because `entries.len() > quantum >= leaf`),
+    // while sub-buckets compute `scan_ordered_and_counts` lazily on pop so
+    // each stays L2-hot into permutation.
+    let mut root = Some(root);
+    let mut stack: Vec<(usize, usize)> = vec![(0, entries.len())];
     let mut work = 0usize;
 
-    while let Some((lo, hi, pre_scan)) = stack.pop() {
+    while let Some((lo, hi)) = stack.pop() {
         let len = hi - lo;
         if len <= leaf {
+            debug_assert!(root.is_none());
             entries[lo..hi].sort_unstable();
             work += len;
             if work >= quantum {
@@ -325,7 +328,7 @@ pub(crate) async fn sort_prekeyed<K: RadixKey, T: Copy + Ord>(
             }
             continue;
         }
-        let scan = match pre_scan {
+        let scan = match root.take() {
             Some(scan) => scan,
             None => {
                 let scan =
@@ -406,7 +409,7 @@ pub(crate) async fn sort_prekeyed<K: RadixKey, T: Copy + Ord>(
 
         for b in (0..RADIX_BUCKETS).rev() {
             if counts[b] > 1 {
-                stack.push((lo + starts[b], lo + ends[b], None));
+                stack.push((lo + starts[b], lo + ends[b]));
             }
         }
     }
@@ -878,6 +881,30 @@ mod tests {
             SortOutcome::Sorted
         );
         assert_eq!(outlier, expected_outlier);
+
+        // Multi-level radix descent across 3 digit levels with an already-ordered
+        // level-1 bucket (consumes `root` once, skips ordered sub-buckets, and
+        // pushes/pops multiple levels down to leaf sorts).
+        let mut multi: Vec<(u64, u32)> = (0..96u32)
+            .map(|i| {
+                let key = if i < 32 {
+                    u64::from(i) << 10
+                } else {
+                    let j = i - 32;
+                    (u64::from(1 + (j % 2)) << 24)
+                        | (u64::from((j * 5) % 3) << 10)
+                        | u64::from((j * 7) % 13)
+                };
+                (key, i)
+            })
+            .collect();
+        let mut expected_multi = multi.clone();
+        expected_multi.sort();
+        assert_eq!(
+            sort_prekeyed(&mut multi, YIELD_BUDGET, &mut clock, &owner).await?,
+            SortOutcome::Sorted
+        );
+        assert_eq!(multi, expected_multi);
 
         // Equal-key large slice exercises the bounded merge fallback and respects pool denial.
         let mut eq_rev: Vec<(u64, u32)> = (0..64u32).rev().map(|i| (42u64, i)).collect();
