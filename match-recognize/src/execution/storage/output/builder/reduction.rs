@@ -124,6 +124,45 @@ impl<T: ArrowPrimitiveType> PrimitiveValues<T> {
     }
 }
 
+/// Dispatches the 16 Int32/Int64/temporal `DataType` variants paired with their
+/// `Int32`/`Int64` storage wrapper to the matching `ArrowPrimitiveType`.
+macro_rules! dispatch_int_temporal {
+    ($w:ident, $slot:expr, $dtype:expr, $f:ident, $($rest:tt)*) => {
+        dispatch_int_temporal!(@arms $w, $slot, $dtype, $f, [
+            Int32(Int32Type): {
+                DataType::Int32 => Int32Type;
+                DataType::Date32 => Date32Type;
+                DataType::Time32(TimeUnit::Second) => Time32SecondType;
+                DataType::Time32(TimeUnit::Millisecond) => Time32MillisecondType;
+            }
+            Int64(Int64Type): {
+                DataType::Int64 => Int64Type;
+                DataType::Date64 => Date64Type;
+                DataType::Time64(TimeUnit::Microsecond) => Time64MicrosecondType;
+                DataType::Time64(TimeUnit::Nanosecond) => Time64NanosecondType;
+                DataType::Timestamp(TimeUnit::Second, _) => TimestampSecondType;
+                DataType::Timestamp(TimeUnit::Millisecond, _) => TimestampMillisecondType;
+                DataType::Timestamp(TimeUnit::Microsecond, _) => TimestampMicrosecondType;
+                DataType::Timestamp(TimeUnit::Nanosecond, _) => TimestampNanosecondType;
+                DataType::Duration(TimeUnit::Second) => DurationSecondType;
+                DataType::Duration(TimeUnit::Millisecond) => DurationMillisecondType;
+                DataType::Duration(TimeUnit::Microsecond) => DurationMicrosecondType;
+                DataType::Duration(TimeUnit::Nanosecond) => DurationNanosecondType;
+            }
+        ], $($rest)*)
+    };
+    (
+        @arms $w:ident, $slot:expr, $dtype:expr, $f:ident,
+        [$($variant:ident($base:ty): { $($pat:pat => $ty:ty;)+ })+],
+        $($rest:tt)*
+    ) => {
+        match ($slot, $dtype) {
+            $($(($w::$variant(v), $pat) => $f!(v, $base, $ty),)+)+
+            $($rest)*
+        }
+    };
+}
+
 /// Primitive reduction carry shared by `ReductionColumn` and prune-boundary
 /// folding so both execute the same accumulation code.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,6 +261,9 @@ impl ReductionCarry {
         }
         let op = spec.op;
         macro_rules! fold_p {
+            ($c:expr, $out:ty, $in:ty) => {
+                fold_p!($c, $out, $in, |v| v)
+            };
             ($c:expr, $out:ty, $in:ty, $f:expr) => {{
                 let accepted =
                     fold::<$out, $in>($c, op, source.as_primitive::<$in>(), span, $f);
@@ -230,120 +272,45 @@ impl ReductionCarry {
                 }
             }};
         }
-        match (op, &mut self.value, source.data_type()) {
-            (Op::Count, WinningValue::Int64(carry), _) => {
-                // Admitted columns have physical validity. Count bits without copying.
-                let valid = span.count_valid(source.nulls());
-                *carry = Some(carry.unwrap_or(0).checked_add(valid as i64).ok_or_else(
-                    || {
-                        DataFusionError::ResourcesExhausted(
-                            "selected COUNT exceeds Int64".into(),
-                        )
-                    },
-                )?);
-            }
-            (Op::Count, _, _) => {
+        if op == Op::Count {
+            let WinningValue::Int64(carry) = &mut self.value else {
                 return internal_err!("incompatible selected reduction types");
+            };
+            // Admitted columns have physical validity. Count bits without copying.
+            let valid = span.count_valid(source.nulls());
+            *carry = Some(carry.unwrap_or(0).checked_add(valid as i64).ok_or_else(
+                || {
+                    DataFusionError::ResourcesExhausted(
+                        "selected COUNT exceeds Int64".into(),
+                    )
+                },
+            )?);
+            return Ok(());
+        }
+        if matches!(self.value, WinningValue::Int32(_) | WinningValue::Int64(_)) {
+            match (op, &mut self.value, source.data_type()) {
+                (
+                    Op::Sum | Op::Min | Op::Max,
+                    WinningValue::Int64(c),
+                    DataType::Int32,
+                ) => {
+                    fold_p!(c, Int64Type, Int32Type, i64::from);
+                }
+                (Op::Sum, WinningValue::Int64(c), DataType::Int64) => {
+                    fold_p!(c, Int64Type, Int64Type);
+                }
+                (Op::Min | Op::Max, value, dtype) => dispatch_int_temporal!(
+                    WinningValue,
+                    value,
+                    dtype,
+                    fold_p,
+                    _ => return internal_err!("incompatible selected reduction types"),
+                ),
+                _ => return internal_err!("incompatible selected reduction types"),
             }
-            (Op::Sum | Op::Min | Op::Max, WinningValue::Int64(c), DataType::Int32) => {
-                fold_p!(c, Int64Type, Int32Type, i64::from);
-            }
-            (Op::Sum | Op::Min | Op::Max, WinningValue::Int64(c), DataType::Int64) => {
-                fold_p!(c, Int64Type, Int64Type, |v| v);
-            }
-            (Op::Min | Op::Max, WinningValue::Int32(c), DataType::Int32) => {
-                fold_p!(c, Int32Type, Int32Type, |v| v);
-            }
-            (Op::Min | Op::Max, WinningValue::Int32(c), DataType::Date32) => {
-                fold_p!(c, Int32Type, Date32Type, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int32(c),
-                DataType::Time32(TimeUnit::Second),
-            ) => {
-                fold_p!(c, Int32Type, Time32SecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int32(c),
-                DataType::Time32(TimeUnit::Millisecond),
-            ) => {
-                fold_p!(c, Int32Type, Time32MillisecondType, |v| v);
-            }
-            (Op::Min | Op::Max, WinningValue::Int64(c), DataType::Date64) => {
-                fold_p!(c, Int64Type, Date64Type, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Time64(TimeUnit::Microsecond),
-            ) => {
-                fold_p!(c, Int64Type, Time64MicrosecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Time64(TimeUnit::Nanosecond),
-            ) => {
-                fold_p!(c, Int64Type, Time64NanosecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Timestamp(TimeUnit::Second, _),
-            ) => {
-                fold_p!(c, Int64Type, TimestampSecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Timestamp(TimeUnit::Millisecond, _),
-            ) => {
-                fold_p!(c, Int64Type, TimestampMillisecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Timestamp(TimeUnit::Microsecond, _),
-            ) => {
-                fold_p!(c, Int64Type, TimestampMicrosecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Timestamp(TimeUnit::Nanosecond, _),
-            ) => {
-                fold_p!(c, Int64Type, TimestampNanosecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Duration(TimeUnit::Second),
-            ) => {
-                fold_p!(c, Int64Type, DurationSecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Duration(TimeUnit::Millisecond),
-            ) => {
-                fold_p!(c, Int64Type, DurationMillisecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Duration(TimeUnit::Microsecond),
-            ) => {
-                fold_p!(c, Int64Type, DurationMicrosecondType, |v| v);
-            }
-            (
-                Op::Min | Op::Max,
-                WinningValue::Int64(c),
-                DataType::Duration(TimeUnit::Nanosecond),
-            ) => {
-                fold_p!(c, Int64Type, DurationNanosecondType, |v| v);
-            }
+            return Ok(());
+        }
+        match (op, &mut self.value, source.data_type()) {
             // Fast finite-only path for exact integer and Decimal128 sources:
             // converted values are strictly finite and bounded well below
             // f64::MAX, so IEEE addition cannot synthesize NaN or +/-inf.
@@ -594,61 +561,22 @@ impl ReductionColumn {
         // the complete batch has been validated. All primitive headers have
         // the same layout regardless of their native value width.
         memory.try_grow(size_of::<Float64Array>() + 2 * size_of::<usize>())?;
-        let array = match (&mut self.result, dtype) {
-            (PrimitiveResult::Int32(col), DataType::Int32) => col.take_array(dtype),
-            (PrimitiveResult::Int32(col), DataType::Date32) => {
-                col.take_array_as::<Date32Type>(dtype)
-            }
-            (PrimitiveResult::Int32(col), DataType::Time32(TimeUnit::Second)) => {
-                col.take_array_as::<Time32SecondType>(dtype)
-            }
-            (PrimitiveResult::Int32(col), DataType::Time32(TimeUnit::Millisecond)) => {
-                col.take_array_as::<Time32MillisecondType>(dtype)
-            }
-            (PrimitiveResult::Int64(col), DataType::Int64) => col.take_array(dtype),
-            (PrimitiveResult::Int64(col), DataType::Date64) => {
-                col.take_array_as::<Date64Type>(dtype)
-            }
-            (PrimitiveResult::Int64(col), DataType::Time64(TimeUnit::Microsecond)) => {
-                col.take_array_as::<Time64MicrosecondType>(dtype)
-            }
-            (PrimitiveResult::Int64(col), DataType::Time64(TimeUnit::Nanosecond)) => {
-                col.take_array_as::<Time64NanosecondType>(dtype)
-            }
-            (PrimitiveResult::Int64(col), DataType::Timestamp(TimeUnit::Second, _)) => {
-                col.take_array_as::<TimestampSecondType>(dtype)
-            }
-            (
-                PrimitiveResult::Int64(col),
-                DataType::Timestamp(TimeUnit::Millisecond, _),
-            ) => col.take_array_as::<TimestampMillisecondType>(dtype),
-            (
-                PrimitiveResult::Int64(col),
-                DataType::Timestamp(TimeUnit::Microsecond, _),
-            ) => col.take_array_as::<TimestampMicrosecondType>(dtype),
-            (
-                PrimitiveResult::Int64(col),
-                DataType::Timestamp(TimeUnit::Nanosecond, _),
-            ) => col.take_array_as::<TimestampNanosecondType>(dtype),
-            (PrimitiveResult::Int64(col), DataType::Duration(TimeUnit::Second)) => {
-                col.take_array_as::<DurationSecondType>(dtype)
-            }
-            (PrimitiveResult::Int64(col), DataType::Duration(TimeUnit::Millisecond)) => {
-                col.take_array_as::<DurationMillisecondType>(dtype)
-            }
-            (PrimitiveResult::Int64(col), DataType::Duration(TimeUnit::Microsecond)) => {
-                col.take_array_as::<DurationMicrosecondType>(dtype)
-            }
-            (PrimitiveResult::Int64(col), DataType::Duration(TimeUnit::Nanosecond)) => {
-                col.take_array_as::<DurationNanosecondType>(dtype)
-            }
+        macro_rules! take_typed {
+            ($col:expr, $base:ty, $ty:ty) => {
+                $col.take_array_as::<$ty>(dtype)
+            };
+        }
+        Ok(dispatch_int_temporal!(
+            PrimitiveResult,
+            &mut self.result,
+            dtype,
+            take_typed,
             (PrimitiveResult::Float64(col), DataType::Float64) => col.take_array(dtype),
             (PrimitiveResult::Decimal128(col), DataType::Decimal128(..)) => {
                 col.take_array(dtype)
             }
             _ => return internal_err!("incompatible selected reduction output {dtype}"),
-        };
-        Ok(array)
+        ))
     }
 
     pub(super) fn release(&mut self) {
