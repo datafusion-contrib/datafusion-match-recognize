@@ -205,3 +205,107 @@ fn managed_values_compile_while_raw_navigation_calls_fall_back() {
         assert!(compile_direct_predicate(&direct, &context).is_err());
     }
 }
+
+#[test]
+fn coalesce_columnar_kind_guards_negation_and_like() {
+    use datafusion::arrow::datatypes::{Field, Schema};
+    use datafusion::logical_expr::expr::{Case, Like};
+
+    let schema = Schema::new(vec![
+        Field::new("x", DataType::Int8, true),
+        Field::new("s", DataType::Utf8, true),
+        Field::new("pat", DataType::Utf8, true),
+    ]);
+    let context = VmCompileContext::from_fields(schema.fields());
+    let case_coalesce = |first: Expr, second: Expr| {
+        Expr::Case(Case::new(
+            None,
+            vec![(Box::new(first.clone().is_not_null()), Box::new(first))],
+            Some(Box::new(second)),
+        ))
+    };
+
+    for dynamic in [
+        (-datafusion::functions::core::coalesce().call(vec![col("x"), lit(-128_i8)]))
+            .lt(lit(0_i8)),
+        (-case_coalesce(col("x"), lit(-128_i8))).lt(lit(0_i8)),
+        (-case_coalesce(lit(-128_i8), lit(ScalarValue::Int8(None)))).lt(lit(0_i8)),
+        Expr::Like(Like::new(
+            false,
+            Box::new(col("s")),
+            Box::new(case_coalesce(col("pat"), lit("a%"))),
+            None,
+            false,
+        )),
+    ] {
+        assert_eq!(
+            compile_direct_predicate(&dynamic, &context),
+            Err(VmCompileError::EmissionFailure),
+            "{dynamic}"
+        );
+    }
+
+    // Unsimplified ScalarOrScalar CASE always returns Array, so negation wraps.
+    let plan = compile_direct_predicate(
+        &(-case_coalesce(lit(-128_i8), lit(0_i8))).lt(lit(0_i8)),
+        &context,
+    )
+    .unwrap();
+    assert!(plan.nodes().iter().any(|n| matches!(
+        n,
+        PredicateNode::Unary {
+            op: VmUnaryOp::Neg,
+            ..
+        }
+    )));
+    assert!(!plan.nodes().iter().any(|n| matches!(
+        n,
+        PredicateNode::Unary {
+            op: VmUnaryOp::CheckedNeg,
+            ..
+        }
+    )));
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn negated_coalesce_null_fallback_preserves_physical_overflow()
+-> datafusion::common::Result<()> {
+    use datafusion::arrow::array::{ArrayRef, Int8Array, Int32Array};
+    use datafusion::arrow::record_batch::RecordBatch;
+    use datafusion::execution::SessionStateBuilder;
+    use std::sync::Arc;
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new().with_default_features(),
+    )?;
+    ctx.register_batch(
+        "t",
+        RecordBatch::try_from_iter([
+            ("ord", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
+            ("x", Arc::new(Int8Array::from(vec![None])) as ArrayRef),
+        ])?,
+    )?;
+    let expected = ctx
+        .sql("SELECT -COALESCE(x, CAST(-128 AS TINYINT)) < 0 FROM t")
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    let actual = ctx
+        .sql(
+            "SELECT ord FROM t MATCH_RECOGNIZE (
+                ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+                DEFINE A AS -COALESCE(x, CAST(-128 AS TINYINT)) < 0
+            )",
+        )
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert_eq!(
+        actual.find_root().strip_backtrace(),
+        expected.find_root().strip_backtrace()
+    );
+    Ok(())
+}
