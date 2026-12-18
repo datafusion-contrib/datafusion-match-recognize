@@ -318,8 +318,8 @@ fn source_fields_only(schema: &DFSchema, source: &DFSchema) -> bool {
 }
 
 /// Widen a pruned `TableScan.projection` beneath safe single-input wrappers
-/// (`SubqueryAlias`, `Filter`, `Limit`, `Sort`) to recover required source
-/// columns dropped by projection pushdown.
+/// (`SubqueryAlias`, `Filter`, `Limit`, `Sort`, `Window`) to recover required
+/// source columns dropped by projection pushdown.
 fn recover_pruned_table_scan(
     plan: &LogicalPlan,
     required: &BTreeSet<Column>,
@@ -403,6 +403,21 @@ fn recover_pruned_table_scan_inner(
                 input: Arc::new(child),
                 fetch: sort.fetch,
             })))
+        }
+        LogicalPlan::Window(window) => {
+            let Some(child) = recover_pruned_table_scan_inner(
+                window.input.as_ref(),
+                missing,
+                source,
+                outer_alias,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(LogicalPlan::Window(Window::try_new(
+                window.window_expr.clone(),
+                Arc::new(child),
+            )?)))
         }
         LogicalPlan::TableScan(scan) => {
             let Some(existing_proj) = &scan.projection else {

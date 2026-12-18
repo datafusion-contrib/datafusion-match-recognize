@@ -2036,3 +2036,63 @@ async fn filtered_dual_registered_window_measure_preserves_filter_on_roundtrip()
     )
     .await
 }
+
+#[tokio::test]
+async fn pruned_table_scan_below_prepared_window_roundtrips() -> Result<()> {
+    let builder =
+        datafusion::execution::SessionStateBuilder::new().with_default_features();
+    let ctx = new_match_recognize_context(builder)?;
+    ctx.register_batch(
+        "t",
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("k", DataType::Int64, false),
+                Field::new("ts", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![1, 1, 1, 2])),
+                Arc::new(Int64Array::from(vec![1, 2, 10, 3])),
+            ],
+        )?,
+    )?;
+    for (sql, columns, expected_rows) in [
+        (
+            "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH \
+             PATTERN (A+) DEFINE A AS PREV(k) > 0 AND id IS NOT NULL) ORDER BY ts",
+            vec![("ts", DataType::Int64, true)],
+            vec![vec![2_i64.into()], vec![3_i64.into()], vec![10_i64.into()]],
+        ),
+        (
+            "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES SUM(A.id) AS s1, COUNT(A.*) AS c2 ONE ROW PER MATCH \
+             PATTERN (A+) DEFINE A AS PREV(k) > 0 AND id IS NOT NULL)",
+            vec![("c2", DataType::Int64, false)],
+            vec![vec![3_i64.into()]],
+        ),
+    ] {
+        let direct = sql_plan(&ctx, sql).await?;
+        let optimized = ctx.state().optimize(&direct)?;
+        let pruned_window_scan = optimized.exists(|plan| {
+            let LogicalPlan::Window(window) = plan else {
+                return Ok(false);
+            };
+            let LogicalPlan::TableScan(scan) = window.input.as_ref() else {
+                return Ok(false);
+            };
+            Ok(scan
+                .projected_schema
+                .index_of_column(&Column::new(Some("t"), "id"))
+                .is_err())
+        })?;
+        assert!(
+            pruned_window_scan,
+            "expected OptimizeProjections to prune `t.id` beneath Window:\n{}",
+            optimized.display_indent()
+        );
+        assert_roundtrip_output(&ctx, direct, &columns, &expected_rows).await?;
+        assert_roundtrip_output(&ctx, optimized, &columns, &expected_rows).await?;
+    }
+    Ok(())
+}
