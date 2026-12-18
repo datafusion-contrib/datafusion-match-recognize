@@ -23,7 +23,7 @@ use crate::core::AbsoluteRow;
 pub(crate) use crate::core::vm::i128_from_words;
 use crate::core::vm::{
     AggregateValueSource, NavigationLayout, NavigationSource, NavigationValueDomain,
-    RegisterLayout, StateCellSource, temporal_scalar_from_bits,
+    RegisterLayout, StateCellSource, is_temporal_word_type, temporal_scalar_from_bits,
 };
 use crate::execution::common::coordinates::absolute_row_to_usize;
 use crate::execution::common::progress::CoarseWorkBatch;
@@ -98,7 +98,8 @@ impl BoundStateCell {
     pub(crate) fn always_has_winning_value(&self, output_type: &DataType) -> bool {
         self.output_type == *output_type
             && matches!(self.source, BoundStateSource::Register { .. })
-            && matches!(output_type, DataType::Int32 | DataType::Int64)
+            && (matches!(output_type, DataType::Int32 | DataType::Int64)
+                || is_temporal_word_type(output_type))
     }
 
     /// Whether [`Self::winning_value`] can decode a value from registers for
@@ -825,3 +826,56 @@ impl BoundStateCell {
 #[cfg(test)]
 #[path = "vm_scratch_tests.rs"]
 pub(super) mod source_tests;
+
+#[cfg(test)]
+mod winning_value_tests {
+    use super::*;
+    use datafusion::arrow::datatypes::TimeUnit;
+
+    #[test]
+    fn temporal_register_cells_always_have_winning_value() {
+        let cell = |output_type: DataType, source: BoundStateSource| BoundStateCell {
+            source,
+            output_type,
+            nonnull_count_slot: Some(RegisterId::from_validated(1)),
+        };
+        let reg = BoundStateSource::Register {
+            slot: RegisterId::from_validated(0),
+        };
+        for ty in [
+            DataType::Date32,
+            DataType::Date64,
+            DataType::Time32(TimeUnit::Second),
+            DataType::Time32(TimeUnit::Millisecond),
+            DataType::Time64(TimeUnit::Microsecond),
+            DataType::Time64(TimeUnit::Nanosecond),
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            DataType::Duration(TimeUnit::Nanosecond),
+        ] {
+            let c = cell(ty.clone(), reg.clone());
+            assert!(c.always_has_winning_value(&ty), "{ty}");
+            assert!(c.may_have_winning_value(&ty), "{ty}");
+            assert!(c.winning_value(&[7, 1], &ty).is_some(), "{ty}");
+            assert!(c.winning_value(&[7, 0], &ty).is_some(), "{ty}");
+        }
+        let bad = DataType::Time32(TimeUnit::Nanosecond);
+        let bad_cell = cell(bad.clone(), reg.clone());
+        assert!(!bad_cell.always_has_winning_value(&bad));
+        assert!(!bad_cell.may_have_winning_value(&bad));
+        assert_eq!(bad_cell.winning_value(&[7, 1], &bad), None);
+
+        let float = cell(DataType::Float64, reg);
+        assert!(!float.always_has_winning_value(&DataType::Float64));
+        assert!(float.may_have_winning_value(&DataType::Float64));
+        let dec_ty = DataType::Decimal128(14, 6);
+        let dec = cell(
+            dec_ty.clone(),
+            BoundStateSource::RegisterD128 {
+                slot: RegisterId::from_validated(0),
+            },
+        );
+        assert!(!dec.always_has_winning_value(&dec_ty));
+        assert!(dec.may_have_winning_value(&dec_ty));
+    }
+}
