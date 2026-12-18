@@ -295,7 +295,7 @@ async fn one_row_summary_roundtrip_preserves_identities_across_stored_column_shi
         )",
     )
     .await?;
-    assert_roundtrip_output(
+    assert_direct_and_optimized_roundtrip_output(
         &ctx,
         direct_unreferenced_id,
         &[
@@ -426,6 +426,63 @@ async fn one_row_summary_roundtrip_preserves_identities_across_stored_column_shi
             &expected_rows,
         )
         .await?;
+    }
+
+    // Pruned source column (`t.id`) dropped by MatchRecognizeProjectionPushdown
+    // (over TableScan and Filter) or SimplifyExpressions (`id IS NOT NULL`)
+    // must be recovered on Substrait export.
+    for (sql, columns, expected_rows) in [
+        (
+            "SELECT c2 FROM t MATCH_RECOGNIZE (
+                ORDER BY ts
+                MEASURES SUM(A.id) AS s1, COUNT(A.*) AS c2
+                ONE ROW PER MATCH PATTERN (A+ B*)
+                DEFINE A AS ts < 10, B AS ts >= 10
+            )",
+            vec![("c2", DataType::Int64, false)],
+            vec![vec![3_i64.into()]],
+        ),
+        (
+            "SELECT k, c2 FROM t MATCH_RECOGNIZE (
+                PARTITION BY k ORDER BY ts
+                MEASURES SUM(A.id) AS s1, COUNT(A.*) AS c2
+                ONE ROW PER MATCH PATTERN (A+ B*)
+                DEFINE A AS ts < 10, B AS ts >= 10
+            ) WHERE k = 1",
+            vec![("k", DataType::Int64, true), ("c2", DataType::Int64, false)],
+            vec![vec![1_i64.into(), 2_i64.into()]],
+        ),
+        (
+            "SELECT c1 FROM t MATCH_RECOGNIZE (
+                ORDER BY ts MEASURES COUNT(*) AS c1
+                ONE ROW PER MATCH PATTERN (A+)
+                DEFINE A AS id IS NOT NULL
+            )",
+            vec![("c1", DataType::Int64, false)],
+            vec![vec![4_i64.into()]],
+        ),
+    ] {
+        let direct = sql_plan(&ctx, sql).await?;
+        let optimized = ctx.state().optimize(&direct)?;
+        let mut pruned_scan = false;
+        optimized.apply(|plan| {
+            if let LogicalPlan::TableScan(scan) = plan
+                && scan
+                    .projected_schema
+                    .index_of_column(&Column::new(Some("t"), "id"))
+                    .is_err()
+            {
+                pruned_scan = true;
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(
+            pruned_scan,
+            "expected OptimizeProjections to prune `t.id`:\n{}",
+            optimized.display_indent()
+        );
+        assert_roundtrip_output(&ctx, direct, &columns, &expected_rows).await?;
+        assert_roundtrip_output(&ctx, optimized, &columns, &expected_rows).await?;
     }
     Ok(())
 }

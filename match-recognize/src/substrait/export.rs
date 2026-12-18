@@ -25,7 +25,8 @@ use datafusion::common::tree_node::{
 };
 use datafusion::logical_expr::simplify::SimplifyContext;
 use datafusion::logical_expr::{
-    ExprSchemable, Operator, Projection, Volatility, Window, lit,
+    ExprSchemable, Filter, Limit, Operator, Projection, Sort, SubqueryAlias,
+    TableScanBuilder, Volatility, Window, lit,
 };
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 
@@ -166,9 +167,17 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
                 };
                 // Source windows remain above the boundary checked earlier.
                 // Validate peeled windows bottom-up against the schema below them.
+                let recovered_window_input = if wrapped_caller.is_none()
+                    && !has_columns(window_input.schema(), &required)
+                {
+                    recover_pruned_table_scan(window_input, &required, source_schema)?
+                } else {
+                    None
+                };
                 let mut current_schema = Cow::Borrowed(
                     wrapped_caller
                         .as_ref()
+                        .or(recovered_window_input.as_ref())
                         .map_or(window_input.schema().as_ref(), |p| p.schema().as_ref()),
                 );
                 let total = windows.len();
@@ -242,6 +251,14 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
         };
         input = child;
     }
+    let input = if !has_columns(input.schema(), &required)
+        && let Some(recovered) =
+            recover_pruned_table_scan(input, &required, source.input().schema())?
+    {
+        Cow::Owned(recovered)
+    } else {
+        Cow::Borrowed(input)
+    };
     for column in &required {
         input.schema().qualified_field_from_column(column).map_err(|error| {
             datafusion::common::DataFusionError::Plan(format!(
@@ -264,7 +281,7 @@ pub fn export_input(node: &MatchRecognize) -> Result<LogicalPlan> {
             );
         }
     }
-    Ok(input.clone())
+    Ok(input.into_owned())
 }
 
 fn collect_columns(
@@ -298,6 +315,145 @@ fn source_fields_only(schema: &DFSchema, source: &DFSchema) -> bool {
             .qualified_field_from_column(&Column::new(qualifier.cloned(), field.name()))
             .is_ok()
     })
+}
+
+/// Widen a pruned `TableScan.projection` beneath safe single-input wrappers
+/// (`SubqueryAlias`, `Filter`, `Limit`, `Sort`) to recover required source
+/// columns dropped by projection pushdown.
+fn recover_pruned_table_scan(
+    plan: &LogicalPlan,
+    required: &BTreeSet<Column>,
+    source: &DFSchema,
+) -> Result<Option<LogicalPlan>> {
+    if has_columns(plan.schema(), required) {
+        return Ok(None);
+    }
+    let missing: Vec<&Column> = required
+        .iter()
+        .filter(|column| plan.schema().qualified_field_from_column(column).is_err())
+        .collect();
+    recover_pruned_table_scan_inner(plan, &missing, source, None)
+}
+
+fn recover_pruned_table_scan_inner(
+    plan: &LogicalPlan,
+    missing: &[&Column],
+    source: &DFSchema,
+    outer_alias: Option<&TableReference>,
+) -> Result<Option<LogicalPlan>> {
+    match plan {
+        LogicalPlan::SubqueryAlias(alias) => {
+            let Some(child) = recover_pruned_table_scan_inner(
+                alias.input.as_ref(),
+                missing,
+                source,
+                outer_alias.or(Some(&alias.alias)),
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(LogicalPlan::SubqueryAlias(SubqueryAlias::try_new(
+                Arc::new(child),
+                alias.alias.clone(),
+            )?)))
+        }
+        LogicalPlan::Filter(filter) => {
+            let Some(child) = recover_pruned_table_scan_inner(
+                filter.input.as_ref(),
+                missing,
+                source,
+                outer_alias,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(LogicalPlan::Filter(Filter::try_new(
+                filter.predicate.clone(),
+                Arc::new(child),
+            )?)))
+        }
+        LogicalPlan::Limit(limit) => {
+            let Some(child) = recover_pruned_table_scan_inner(
+                limit.input.as_ref(),
+                missing,
+                source,
+                outer_alias,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(LogicalPlan::Limit(Limit {
+                skip: limit.skip.clone(),
+                fetch: limit.fetch.clone(),
+                input: Arc::new(child),
+            })))
+        }
+        LogicalPlan::Sort(sort) => {
+            let Some(child) = recover_pruned_table_scan_inner(
+                sort.input.as_ref(),
+                missing,
+                source,
+                outer_alias,
+            )?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(LogicalPlan::Sort(Sort {
+                expr: sort.expr.clone(),
+                input: Arc::new(child),
+                fetch: sort.fetch,
+            })))
+        }
+        LogicalPlan::TableScan(scan) => {
+            let Some(existing_proj) = &scan.projection else {
+                return Ok(None);
+            };
+            let exposed_qualifier = outer_alias.unwrap_or(&scan.table_name);
+            let table_schema = scan.source.schema();
+            let mut widened = existing_proj.clone();
+            for &column in missing {
+                let Ok((source_qualifier, source_field)) =
+                    source.qualified_field_from_column(column)
+                else {
+                    return Ok(None);
+                };
+                if !source_qualifier
+                    .is_some_and(|qualifier| exposed_qualifier.resolved_eq(qualifier))
+                    || column
+                        .relation
+                        .as_ref()
+                        .is_some_and(|relation| !relation.resolved_eq(exposed_qualifier))
+                {
+                    return Ok(None);
+                }
+                let mut matches = table_schema
+                    .fields()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| field.name() == source_field.name());
+                let (Some((index, scan_field)), None) = (matches.next(), matches.next())
+                else {
+                    return Ok(None);
+                };
+                if scan_field.data_type() != source_field.data_type()
+                    || scan_field.is_nullable() != source_field.is_nullable()
+                {
+                    return Ok(None);
+                }
+                if !widened.contains(&index) {
+                    widened.push(index);
+                }
+            }
+            if widened.len() == existing_proj.len() {
+                return Ok(None);
+            }
+            let rebuilt = TableScanBuilder::from(scan.clone())
+                .with_projection(Some(widened))
+                .build()?;
+            Ok(Some(LogicalPlan::TableScan(rebuilt)))
+        }
+        _ => Ok(None),
+    }
 }
 
 enum WindowCse<'a> {
@@ -512,12 +668,20 @@ fn try_peel_projection<'a>(
 ) -> Result<Option<(Vec<Expr>, &'a Arc<LogicalPlan>)>> {
     let (exprs, child_plan) = compose_cse_projections(projection, source)?;
     let child = child_plan.schema();
+    let recovered_child = if !has_columns(child, required) {
+        recover_pruned_table_scan(child_plan.as_ref(), required, source)?
+    } else {
+        None
+    };
+    let validation_schema = recovered_child
+        .as_ref()
+        .map_or(child.as_ref(), |plan| plan.schema().as_ref());
     // Required source columns can be pruned across several preparation layers.
     // Validate each layer, then require those columns at the recovered boundary.
     validate_prepared_projection(
         &projection.schema,
         &exprs,
-        child,
+        validation_schema,
         node,
         source,
         allow_cse,
