@@ -321,15 +321,25 @@ impl ExecutionPlan for StreamingMatchWindowExec {
         &self,
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
+        for m in &self.measures {
+            let args = match &m.op {
+                Operation::Accumulator(agg) => std::borrow::Cow::Owned(agg.expressions()),
+                _ => std::borrow::Cow::Borrowed(std::slice::from_ref(&m.value)),
+            };
+            if datafusion::physical_plan::apply_expression_roots(
+                args.iter().chain(m.mask.iter()),
+                f,
+            )? == TreeNodeRecursion::Stop
+            {
+                return Ok(TreeNodeRecursion::Stop);
+            }
+        }
         datafusion::physical_plan::apply_expression_roots(
-            self.measures
-                .iter()
-                .flat_map(|m| std::iter::once(&m.value).chain(m.mask.iter()))
-                .chain(self.exprs.iter().flat_map(|e| {
-                    e.partition_by()
-                        .iter()
-                        .chain(e.order_by().iter().map(|s| &s.expr))
-                })),
+            self.exprs.iter().flat_map(|e| {
+                e.partition_by()
+                    .iter()
+                    .chain(e.order_by().iter().map(|s| &s.expr))
+            }),
             f,
         )
     }

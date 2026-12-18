@@ -2971,6 +2971,8 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
     use datafusion::common::tree_node::TreeNode;
     use datafusion::execution::SessionStateBuilder;
     use datafusion::logical_expr::{Volatility, create_udaf};
+    use datafusion::physical_expr::expressions::Literal;
+    use datafusion::physical_expr::window::PlainAggregateWindowExpr;
     use datafusion::physical_plan::projection::ProjectionExec;
     use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
     use datafusion::prelude::SessionConfig;
@@ -3096,6 +3098,7 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
         ),
     ];
 
+    let (mut saw_covar_arg1, mut saw_string_agg_sep) = (false, false);
     for (sql, expect_pruned_classifier) in admitted_cases {
         let logical = ctx.sql(sql).await?.into_optimized_plan()?;
         let streaming = ctx.state().create_physical_plan(&logical).await?;
@@ -3106,6 +3109,49 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
             streaming.exists(|p| Ok(p.is::<StreamingMatchWindowExec>()))?,
             "expected StreamingMatchWindowExec:\n{display}"
         );
+        streaming.apply(|p| {
+            let Some(w) = p.downcast_ref::<StreamingMatchWindowExec>() else {
+                return Ok(TreeNodeRecursion::Continue);
+            };
+            let mut visited = Vec::new();
+            assert_eq!(
+                w.apply_expressions(&mut |e| {
+                    visited.push(Arc::clone(e));
+                    Ok(TreeNodeRecursion::Continue)
+                })?,
+                TreeNodeRecursion::Continue
+            );
+            for (expr, m) in w.window_expr().iter().zip(&w.measures) {
+                let args = if expr.as_any().is::<PlainAggregateWindowExpr>() {
+                    expr.expressions()
+                } else {
+                    vec![Arc::clone(&m.value)]
+                };
+                for (i, arg) in args.iter().enumerate() {
+                    assert!(visited.iter().any(|v| Arc::ptr_eq(v, arg)), "{arg}");
+                    if i > 0 {
+                        saw_covar_arg1 |= arg.exists(|e| {
+                            Ok(e.downcast_ref::<Column>()
+                                .is_some_and(|c| c.name() == "i64_v"))
+                        })?;
+                        saw_string_agg_sep |=
+                            arg.downcast_ref::<Literal>().is_some_and(|l| {
+                                l.value().try_as_str().flatten() == Some(",")
+                            });
+                    }
+                }
+                if let Some(mask) = &m.mask {
+                    assert!(visited.iter().any(|v| Arc::ptr_eq(v, mask)), "{mask}");
+                }
+            }
+            let mut seen = 0;
+            let stop = w.apply_expressions(&mut |_| {
+                seen += 1;
+                Ok(TreeNodeRecursion::Stop)
+            })?;
+            assert_eq!((stop, seen), (TreeNodeRecursion::Stop, 1));
+            Ok(TreeNodeRecursion::Continue)
+        })?;
         assert!(
             !streaming.exists(|p| Ok(admission::windows(p.as_ref()).is_some()))?,
             "unexpected general window fallback:\n{display}"
@@ -3155,6 +3201,10 @@ async fn variance_and_stddev_sql_admission_and_parity() -> Result<()> {
             }
         }
     }
+    assert!(
+        saw_covar_arg1 && saw_string_agg_sep,
+        "expected apply_expressions to visit COVAR_SAMP i64_v and STRING_AGG ','"
+    );
 
     for measure in [
         "AVG(f64_v + 1.0)",
