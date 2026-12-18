@@ -712,6 +712,24 @@ async fn normalize_summary_expr_desugars_simple_case_before_child_literal_rewrit
     Ok(())
 }
 
+fn project_native_one_row_summaries(
+    native: LogicalPlan,
+    aliases: &[&str],
+) -> Result<LogicalPlan> {
+    let proj: Vec<_> = {
+        let node = match_recognize_node(&native).expect("native one-row matcher");
+        assert!(node.program().output().finalizes_selected_summaries());
+        let summaries = node.program().selected_match_summaries();
+        assert_eq!(summaries.len(), aliases.len());
+        summaries
+            .iter()
+            .zip(aliases)
+            .map(|(summary, alias)| col(summary.column_name()).alias(*alias))
+            .collect()
+    };
+    LogicalPlanBuilder::from(native).project(proj)?.build()
+}
+
 #[tokio::test]
 async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() -> Result<()>
 {
@@ -744,6 +762,41 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
         rhs
     }
 
+    async fn assert_if_then_summaries_roundtrip(
+        ctx: &SessionContext,
+        direct: LogicalPlan,
+        aliases: &[&str],
+        expect_else: &[bool],
+        expected_row: Vec<ScalarValue>,
+        check_if_then: impl Fn(&proto::expression::IfThen),
+    ) -> Result<()> {
+        let state = ctx.state();
+        let columns: Vec<_> = aliases
+            .iter()
+            .map(|&name| (name, DataType::Int64, true))
+            .collect();
+        let expected = [expected_row];
+        let optimized = state.optimize(&direct)?;
+        for plan in [direct, optimized] {
+            let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+            let summary_fields = root_payload(&exported)?.summary_output_fields;
+            assert_eq!(summary_fields.len(), expect_else.len());
+            for (field, &has_else) in summary_fields.iter().zip(expect_else) {
+                assert_eq!(field.args.len(), 1);
+                let Some(RexType::IfThen(if_then)) = &field.args[0].rex_type else {
+                    panic!(
+                        "expected RexType::IfThen summary arg, got {:?}",
+                        field.args[0].rex_type
+                    );
+                };
+                assert_eq!(if_then.r#else.is_some(), has_else);
+                check_if_then(if_then.as_ref());
+            }
+            assert_roundtrip_output(ctx, plan, &columns, &expected).await?;
+        }
+        Ok(())
+    }
+
     let ctx = context_with_input().await?;
     ctx.register_batch(
         "case_null_input",
@@ -774,48 +827,23 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
         )",
     )
     .await?;
-    let cast_null_native = native_one_row_node(&ordinary_cast_null)?;
-    let cast_null_node =
-        match_recognize_node(&cast_null_native).expect("one-row matcher");
-    assert!(
-        cast_null_node
-            .program()
-            .output()
-            .finalizes_selected_summaries()
-    );
     let cast_null_aliases = ["total", "without_else"];
-    let cast_null_sums = cast_null_node.program().selected_match_summaries();
-    assert_eq!(cast_null_sums.len(), 2);
-    let cast_null_proj: Vec<_> = cast_null_sums
-        .iter()
-        .zip(cast_null_aliases)
-        .map(|(summary, alias)| col(summary.column_name()).alias(alias))
-        .collect();
-    let cast_null_direct = LogicalPlanBuilder::from(cast_null_native)
-        .project(cast_null_proj)?
-        .build()?;
-    let state = ctx.state();
-    let cast_null_columns = cast_null_aliases.map(|name| (name, DataType::Int64, true));
-    let cast_null_expected = [vec![2_i64.into(), ScalarValue::Int64(None)]];
-    let cast_null_opt = state.optimize(&cast_null_direct)?;
-    for plan in [cast_null_direct, cast_null_opt] {
-        let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
-        let summary_fields = root_payload(&exported)?.summary_output_fields;
-        assert_eq!(summary_fields.len(), 2);
-        for (field, expect_else) in summary_fields.iter().zip([true, false]) {
-            assert_eq!(field.args.len(), 1);
-            let Some(RexType::IfThen(if_then)) = &field.args[0].rex_type else {
-                panic!(
-                    "expected RexType::IfThen summary arg, got {:?}",
-                    field.args[0].rex_type
-                );
-            };
+    let cast_null_direct = project_native_one_row_summaries(
+        native_one_row_node(&ordinary_cast_null)?,
+        &cast_null_aliases,
+    )?;
+    assert_if_then_summaries_roundtrip(
+        &ctx,
+        cast_null_direct,
+        &cast_null_aliases,
+        &[true, false],
+        vec![2_i64.into(), ScalarValue::Int64(None)],
+        |if_then| {
             assert_eq!(
                 if_then.ifs.len(),
                 2,
                 "expected IS NULL guard + typed NULL equality arm"
             );
-            assert_eq!(if_then.r#else.is_some(), expect_else);
             assert!(matches!(
                 if_then.ifs[0].r#if.as_ref().and_then(|e| e.rex_type.as_ref()),
                 Some(RexType::ScalarFunction(func)) if func.arguments.len() == 1
@@ -829,10 +857,9 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
                             if matches!(&ty.kind, Some(r#type::Kind::I64(_)))
                     )
             ));
-        }
-        assert_roundtrip_output(&ctx, plan, &cast_null_columns, &cast_null_expected)
-            .await?;
-    }
+        },
+    )
+    .await?;
 
     // Direction 2: `LAST`/`FIRST(CASE A.value WHEN <Date64 literal> THEN ...)` inside a
     // native OneRowNode summary. Export emits a 1-arm IfThen (inert Date64 literal encoded
@@ -897,30 +924,21 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
             symbol: "A".to_string(),
             predicate: BoundMatchExpr::Literal(ScalarValue::Boolean(Some(true))),
         }],
-        measures: vec![
-            MatchRecognizeMeasure {
-                name: Some("matched_with_else".to_string()),
-                expression: date64_case_summary(
-                    true,
-                    Some(BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)))),
-                ),
-            },
-            MatchRecognizeMeasure {
-                name: Some("matched_without_else".to_string()),
-                expression: date64_case_summary(true, None),
-            },
-            MatchRecognizeMeasure {
-                name: Some("null_with_else".to_string()),
-                expression: date64_case_summary(
-                    false,
-                    Some(BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)))),
-                ),
-            },
-            MatchRecognizeMeasure {
-                name: Some("null_without_else".to_string()),
-                expression: date64_case_summary(false, None),
-            },
-        ],
+        measures: [
+            ("matched_with_else", true, true),
+            ("matched_without_else", true, false),
+            ("null_with_else", false, true),
+            ("null_without_else", false, false),
+        ]
+        .into_iter()
+        .map(|(name, last, has_else)| MatchRecognizeMeasure {
+            name: Some(name.to_string()),
+            expression: date64_case_summary(
+                last,
+                has_else.then(|| BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)))),
+            ),
+        })
+        .collect(),
     };
     let date64_native =
         plan_match_recognize_native_one_row_node_from_source_with_capabilities(
@@ -929,54 +947,26 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
             date64_spec,
             MatchRecognizePlanningCapabilities::default(),
         )?;
-    let date64_node =
-        match_recognize_node(&date64_native).expect("date64 one-row matcher");
-    assert!(
-        date64_node
-            .program()
-            .output()
-            .finalizes_selected_summaries()
-    );
     let date64_aliases = [
         "matched_with_else",
         "matched_without_else",
         "null_with_else",
         "null_without_else",
     ];
-    let date64_sums = date64_node.program().selected_match_summaries();
-    assert_eq!(date64_sums.len(), 4);
-    let date64_proj: Vec<_> = date64_sums
-        .iter()
-        .zip(date64_aliases)
-        .map(|(summary, alias)| col(summary.column_name()).alias(alias))
-        .collect();
-    let date64_direct = LogicalPlanBuilder::from(date64_native)
-        .project(date64_proj)?
-        .build()?;
-    let state = ctx.state();
-    let date64_columns = date64_aliases.map(|name| (name, DataType::Int64, true));
-    let date64_expected = [vec![
-        10_i64.into(),
-        10_i64.into(),
-        1_i64.into(),
-        ScalarValue::Int64(None),
-    ]];
-    let date64_opt = state.optimize(&date64_direct)?;
-    for plan in [date64_direct, date64_opt] {
-        let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
-        let summary_fields = root_payload(&exported)?.summary_output_fields;
-        assert_eq!(summary_fields.len(), 4);
-        for (field, expect_else) in summary_fields.iter().zip([true, false, true, false])
-        {
-            assert_eq!(field.args.len(), 1);
-            let Some(RexType::IfThen(if_then)) = &field.args[0].rex_type else {
-                panic!(
-                    "expected RexType::IfThen summary arg, got {:?}",
-                    field.args[0].rex_type
-                );
-            };
+    let date64_direct = project_native_one_row_summaries(date64_native, &date64_aliases)?;
+    assert_if_then_summaries_roundtrip(
+        &ctx,
+        date64_direct,
+        &date64_aliases,
+        &[true, false, true, false],
+        vec![
+            10_i64.into(),
+            10_i64.into(),
+            1_i64.into(),
+            ScalarValue::Int64(None),
+        ],
+        |if_then| {
             assert_eq!(if_then.ifs.len(), 1, "expected single Date64 equality arm");
-            assert_eq!(if_then.r#else.is_some(), expect_else);
             assert!(matches!(
                 &eq_rhs(&if_then.ifs[0]).rex_type,
                 Some(RexType::Cast(cast))
@@ -993,10 +983,9 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
                             )
                     )
             ));
-        }
-        assert_roundtrip_output(&ctx, plan, &date64_columns, &date64_expected).await?;
-    }
-    Ok(())
+        },
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1020,18 +1009,8 @@ async fn one_row_unqualified_simple_case_over_not_null_columns_roundtrips() -> R
     )
     .await?;
     let native = native_one_row_node(&ordinary)?;
-    let node = match_recognize_node(&native).unwrap();
-    assert!(node.program().output().finalizes_selected_summaries());
     let aliases = ["s_else", "s_no_else", "s_qual"];
-    let sums = node.program().selected_match_summaries();
-    assert_eq!(sums.len(), 3);
-    let proj = sums
-        .iter()
-        .zip(aliases)
-        .map(|(s, a)| col(s.column_name()).alias(a));
-    let direct = LogicalPlanBuilder::from(native.clone())
-        .project(proj)?
-        .build()?;
+    let direct = project_native_one_row_summaries(native.clone(), &aliases)?;
     let state = ctx.state();
     let cols = aliases.map(|n| (n, DataType::Int64, true));
     let exp = [vec![2_i64.into(), 2_i64.into(), 2_i64.into()]];
@@ -1128,23 +1107,8 @@ async fn one_row_colliding_non_volatile_summaries_roundtrip() -> Result<()> {
 
     let ordinary = sql_plan(&ctx, &format!("SELECT s1, s2, b1, b2 {body}")).await?;
     let native = native_one_row_node(&ordinary)?;
-    let node = match_recognize_node(&native).expect("native one-row matcher");
-    assert!(node.program().output().finalizes_selected_summaries());
-    let summary_cols: Vec<String> = node
-        .program()
-        .selected_match_summaries()
-        .iter()
-        .map(|summary| summary.column_name())
-        .collect();
-    assert_eq!(summary_cols.len(), 4);
-    let direct = LogicalPlanBuilder::from(native.clone())
-        .project(vec![
-            col(&summary_cols[0]).alias("s1"),
-            col(&summary_cols[1]).alias("s2"),
-            col(&summary_cols[2]).alias("b1"),
-            col(&summary_cols[3]).alias("b2"),
-        ])?
-        .build()?;
+    let direct =
+        project_native_one_row_summaries(native.clone(), &["s1", "s2", "b1", "b2"])?;
     let columns = [
         ("s1", DataType::Int64, true),
         ("s2", DataType::Int64, true),
@@ -1155,11 +1119,18 @@ async fn one_row_colliding_non_volatile_summaries_roundtrip() -> Result<()> {
     assert_direct_and_optimized_roundtrip_output(&ctx, direct, &columns, &expected)
         .await?;
 
+    let pruned_proj: Vec<_> = {
+        let summaries = match_recognize_node(&native)
+            .expect("native one-row matcher")
+            .program()
+            .selected_match_summaries();
+        [(1, "s2"), (3, "b2")]
+            .into_iter()
+            .map(|(idx, alias)| col(summaries[idx].column_name()).alias(alias))
+            .collect()
+    };
     let pruned = LogicalPlanBuilder::from(native)
-        .project(vec![
-            col(&summary_cols[1]).alias("s2"),
-            col(&summary_cols[3]).alias("b2"),
-        ])?
+        .project(pruned_proj)?
         .build()?;
     let pruned_optimized = ctx.state().optimize(&pruned)?;
     let pruned_node =
@@ -2095,4 +2066,277 @@ async fn pruned_table_scan_below_prepared_window_roundtrips() -> Result<()> {
         assert_roundtrip_output(&ctx, optimized, &columns, &expected_rows).await?;
     }
     Ok(())
+}
+
+fn non_nullable_pruning_context() -> Result<SessionContext> {
+    let builder =
+        datafusion::execution::SessionStateBuilder::new().with_default_features();
+    let ctx = new_match_recognize_context(builder)?;
+    ctx.register_batch(
+        "t",
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("a", DataType::Int64, false),
+                Field::new("b", DataType::Int64, false),
+                Field::new("ts", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![10, 20, 10])),
+                Arc::new(Int64Array::from(vec![100, 200, 100])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )?,
+    )?;
+    Ok(ctx)
+}
+
+#[tokio::test]
+async fn pruned_table_scan_below_caller_window_roundtrips() -> Result<()> {
+    use crate::planning::{
+        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
+    };
+    use datafusion::functions_window::row_number::row_number_udwf;
+    use datafusion::logical_expr::{
+        ExprFunctionExt, SortExpr, WindowFunctionDefinition, expr::WindowFunction,
+    };
+
+    let ctx = non_nullable_pruning_context()?;
+    let scan = ctx.table("t").await?.into_unoptimized_plan();
+    let rn = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::WindowUDF(row_number_udwf()),
+        vec![],
+    )))
+    .order_by(vec![SortExpr::new(col("ts"), true, false)])
+    .build()?
+    .alias("rn");
+    let caller_window = LogicalPlanBuilder::from(scan).window(vec![rn])?.build()?;
+    let template = sql_plan(
+        &ctx,
+        "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS c2 \
+         ONE ROW PER MATCH PATTERN (A+) DEFINE A AS id IS NOT NULL)",
+    )
+    .await?;
+    let mut spec = match_recognize_node(&template)
+        .unwrap()
+        .bound_source()
+        .unwrap()
+        .canonical_spec()
+        .as_spec()
+        .clone();
+    spec.measures = vec![MatchRecognizeMeasure {
+        expression: BoundMatchExpr::InputColumn(Column::from_name("rn")),
+        name: Some("out_rn".into()),
+    }];
+    let direct = plan_match_recognize_from_source(
+        &mut DefaultMatchRecognizePlanningContext::new(),
+        caller_window,
+        spec,
+    )?;
+    let optimized = ctx.state().optimize(&direct)?;
+    let pruned_caller_scan = optimized.exists(|plan| {
+        Ok(matches!(
+            plan,
+            LogicalPlan::Window(w)
+                if matches!(
+                    w.input.as_ref(),
+                    LogicalPlan::TableScan(scan)
+                        if scan
+                            .projected_schema
+                            .index_of_column(&Column::new(Some("t"), "id"))
+                            .is_err()
+                )
+        ))
+    })?;
+    assert!(
+        pruned_caller_scan,
+        "expected OptimizeProjections to prune `t.id` beneath caller Window:\n{}",
+        optimized.display_indent()
+    );
+    let columns = [("out_rn", DataType::UInt64, true)];
+    let expected = [vec![3_u64.into()]];
+    assert_roundtrip_output(&ctx, direct, &columns, &expected).await?;
+    assert_roundtrip_output(&ctx, optimized, &columns, &expected).await
+}
+
+#[tokio::test]
+async fn pruned_table_scan_below_cse_and_factored_window_projections_roundtrips()
+-> Result<()> {
+    let ctx = non_nullable_pruning_context()?;
+
+    // Stacked prepared windows over CSE projection + folded non-nullable DEFINEs
+    // (`id` pruned from TableScan and CSE; `a` kept in TableScan but pruned from CSE).
+    let stacked_cse_direct = sql_plan(
+        &ctx,
+        "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH \
+         PATTERN (A+) DEFINE A AS SUM(a + 1) OVER (ORDER BY ts ASC) > 0 \
+         AND SUM(a + 1) OVER (ORDER BY ts DESC) > 0 AND a IS NOT NULL AND id IS NOT NULL) \
+         ORDER BY ts",
+    )
+    .await?;
+    let stacked_cse_opt = ctx.state().optimize(&stacked_cse_direct)?;
+    let has_cse_pruned = stacked_cse_opt.exists(|plan| {
+        Ok(matches!(
+            plan,
+            LogicalPlan::Window(outer)
+                if matches!(
+                    outer.input.as_ref(),
+                    LogicalPlan::Window(inner)
+                        if matches!(
+                            inner.input.as_ref(),
+                            LogicalPlan::Projection(proj)
+                                if proj
+                                    .schema
+                                    .fields()
+                                    .iter()
+                                    .any(|f| f.name().starts_with("__common_expr_"))
+                                    && matches!(
+                                        proj.input.as_ref(),
+                                        LogicalPlan::TableScan(scan)
+                                            if scan
+                                                .projected_schema
+                                                .index_of_column(&Column::new(Some("t"), "id"))
+                                                .is_err()
+                                    )
+                        )
+                )
+        ))
+    })?;
+    assert!(
+        has_cse_pruned,
+        "expected stacked Windows over CSE Projection and pruned TableScan:\n{}",
+        stacked_cse_opt.display_indent()
+    );
+    let ts_cols = [("ts", DataType::Int64, true)];
+    let ts_rows = [vec![1_i64.into()], vec![2_i64.into()], vec![3_i64.into()]];
+    assert_roundtrip_output(&ctx, stacked_cse_direct, &ts_cols, &ts_rows).await?;
+    assert_roundtrip_output(&ctx, stacked_cse_opt, &ts_cols, &ts_rows).await?;
+
+    // Pre-window factored projection below matcher Window + folded non-nullable
+    // `id IS NOT NULL` DEFINE and pruned `SUM(A.id)` summary.
+    let factored_direct = sql_plan(
+        &ctx,
+        "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts \
+         MEASURES SUM(A.id) AS s1, COUNT(*) AS c2 ONE ROW PER MATCH \
+         PATTERN (A B) DEFINE A AS a >= 20 AND b >= 200, \
+         B AS PREV(ts) > 0 AND id IS NOT NULL)",
+    )
+    .await?;
+    let factored_opt = ctx.state().optimize(&factored_direct)?;
+    let has_factored_pruned = factored_opt.exists(|plan| {
+        Ok(matches!(
+            plan,
+            LogicalPlan::Window(w)
+                if matches!(
+                    w.input.as_ref(),
+                    LogicalPlan::Projection(proj)
+                        if proj
+                            .schema
+                            .fields()
+                            .iter()
+                            .any(|f| f.name().starts_with("__mr_expr_"))
+                            && matches!(
+                                proj.input.as_ref(),
+                                LogicalPlan::TableScan(scan)
+                                    if scan
+                                        .projected_schema
+                                        .index_of_column(&Column::new(Some("t"), "id"))
+                                        .is_err()
+                            )
+                )
+        ))
+    })?;
+    assert!(
+        has_factored_pruned,
+        "expected pre-window factored Projection over pruned TableScan:\n{}",
+        factored_opt.display_indent()
+    );
+    let cnt_cols = [("c2", DataType::Int64, false)];
+    let cnt_rows = [vec![2_i64.into()]];
+    assert_roundtrip_output(&ctx, factored_direct, &cnt_cols, &cnt_rows).await?;
+    assert_roundtrip_output(&ctx, factored_opt, &cnt_cols, &cnt_rows).await
+}
+
+#[tokio::test]
+async fn pruned_table_scan_below_caller_window_cse_projection_roundtrips() -> Result<()> {
+    use crate::planning::{
+        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
+    };
+    use datafusion::functions_aggregate::sum::sum_udaf;
+    use datafusion::logical_expr::{
+        ExprFunctionExt, SortExpr, WindowFunctionDefinition, expr::WindowFunction,
+    };
+
+    let ctx = non_nullable_pruning_context()?;
+    let scan = ctx.table("t").await?.into_unoptimized_plan();
+    let caller_w = Expr::WindowFunction(Box::new(WindowFunction::new(
+        WindowFunctionDefinition::AggregateUDF(sum_udaf()),
+        vec![col("a") + lit(1_i64)],
+    )))
+    .order_by(vec![SortExpr::new(col("ts"), true, false)])
+    .build()?
+    .alias("caller_w");
+    let caller_window = LogicalPlanBuilder::from(scan)
+        .window(vec![caller_w])?
+        .build()?;
+    let template = sql_plan(
+        &ctx,
+        "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS c2 \
+         ONE ROW PER MATCH PATTERN (A+) DEFINE A AS PREV(a + 1) > 0 AND id IS NOT NULL)",
+    )
+    .await?;
+    let mut spec = match_recognize_node(&template)
+        .unwrap()
+        .bound_source()
+        .unwrap()
+        .canonical_spec()
+        .as_spec()
+        .clone();
+    spec.measures = vec![MatchRecognizeMeasure {
+        expression: BoundMatchExpr::InputColumn(Column::from_name("caller_w")),
+        name: Some("out_w".into()),
+    }];
+    let direct = plan_match_recognize_from_source(
+        &mut DefaultMatchRecognizePlanningContext::new(),
+        caller_window,
+        spec,
+    )?;
+    let optimized = ctx.state().optimize(&direct)?;
+    let pruned_cse_scan = optimized.exists(|plan| {
+        Ok(matches!(
+            plan,
+            LogicalPlan::Window(outer)
+                if matches!(
+                    outer.input.as_ref(),
+                    LogicalPlan::Window(caller)
+                        if matches!(
+                            caller.input.as_ref(),
+                            LogicalPlan::Projection(proj)
+                                if proj
+                                    .schema
+                                    .fields()
+                                    .iter()
+                                    .any(|f| f.name().starts_with("__common_expr_"))
+                                    && matches!(
+                                        proj.input.as_ref(),
+                                        LogicalPlan::TableScan(scan)
+                                            if scan
+                                                .projected_schema
+                                                .index_of_column(&Column::new(Some("t"), "id"))
+                                                .is_err()
+                                    )
+                        )
+                )
+        ))
+    })?;
+    assert!(
+        pruned_cse_scan,
+        "expected OptimizeProjections to prune `t.id` beneath caller Window CSE projection:\n{}",
+        optimized.display_indent()
+    );
+    let columns = [("out_w", DataType::Int64, true)];
+    let expected = [vec![43_i64.into()]];
+    assert_roundtrip_output(&ctx, direct, &columns, &expected).await?;
+    assert_roundtrip_output(&ctx, optimized, &columns, &expected).await
 }
