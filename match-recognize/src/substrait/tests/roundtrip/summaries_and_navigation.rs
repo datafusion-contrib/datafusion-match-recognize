@@ -2008,27 +2008,128 @@ async fn filtered_dual_registered_window_measure_preserves_filter_on_roundtrip()
     .await
 }
 
-#[tokio::test]
-async fn pruned_table_scan_below_prepared_window_roundtrips() -> Result<()> {
-    let builder =
-        datafusion::execution::SessionStateBuilder::new().with_default_features();
-    let ctx = new_match_recognize_context(builder)?;
+fn non_nullable_table_context(cols: &[(&str, &[i64])]) -> Result<SessionContext> {
+    let ctx = new_match_recognize_context(
+        datafusion::execution::SessionStateBuilder::new().with_default_features(),
+    )?;
     ctx.register_batch(
         "t",
-        RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("k", DataType::Int64, false),
-                Field::new("ts", DataType::Int64, false),
-            ])),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
-                Arc::new(Int64Array::from(vec![1, 1, 1, 2])),
-                Arc::new(Int64Array::from(vec![1, 2, 10, 3])),
-            ],
-        )?,
+        RecordBatch::try_from_iter_with_nullable(cols.iter().map(|(n, v)| {
+            (
+                *n,
+                Arc::new(Int64Array::from(v.to_vec())) as ArrayRef,
+                false,
+            )
+        }))?,
     )?;
-    for (sql, columns, expected_rows) in [
+    Ok(ctx)
+}
+
+fn non_nullable_pruning_context() -> Result<SessionContext> {
+    non_nullable_table_context(&[
+        ("id", &[1, 2, 3]),
+        ("a", &[10, 20, 10]),
+        ("b", &[100, 200, 100]),
+        ("ts", &[1, 2, 3]),
+    ])
+}
+
+async fn assert_pruned_window_roundtrip(
+    ctx: &SessionContext,
+    direct: LogicalPlan,
+    window_depth: usize,
+    proj_prefix: Option<&str>,
+    columns: &[(&str, DataType, bool)],
+    expected: &[Vec<datafusion::common::ScalarValue>],
+) -> Result<()> {
+    let optimized = ctx.state().optimize(&direct)?;
+    let pruned = optimized.exists(|mut cur| {
+        for _ in 0..window_depth {
+            let LogicalPlan::Window(w) = cur else {
+                return Ok(false);
+            };
+            cur = w.input.as_ref();
+        }
+        if let Some(prefix) = proj_prefix {
+            let LogicalPlan::Projection(p) = cur else {
+                return Ok(false);
+            };
+            if !p
+                .schema
+                .fields()
+                .iter()
+                .any(|f| f.name().starts_with(prefix))
+            {
+                return Ok(false);
+            }
+            cur = p.input.as_ref();
+        }
+        let LogicalPlan::TableScan(s) = cur else {
+            return Ok(false);
+        };
+        Ok(s.projected_schema
+            .index_of_column(&Column::new(Some("t"), "id"))
+            .is_err())
+    })?;
+    assert!(
+        pruned,
+        "expected OptimizeProjections to prune `t.id` beneath {window_depth} Window(s) (proj={proj_prefix:?}):\n{}",
+        optimized.display_indent()
+    );
+    assert_roundtrip_output(ctx, direct, columns, expected).await?;
+    assert_roundtrip_output(ctx, optimized, columns, expected).await
+}
+
+async fn plan_caller_window_matcher(
+    ctx: &SessionContext,
+    def: datafusion::logical_expr::WindowFunctionDefinition,
+    args: Vec<Expr>,
+    alias: &str,
+    define_a: &str,
+    measure: &str,
+) -> Result<LogicalPlan> {
+    use crate::planning::{
+        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
+    };
+    use datafusion::logical_expr::{ExprFunctionExt, SortExpr, expr::WindowFunction};
+
+    let scan = ctx.table("t").await?.into_unoptimized_plan();
+    let win = Expr::WindowFunction(Box::new(WindowFunction::new(def, args)))
+        .order_by(vec![SortExpr::new(col("ts"), true, false)])
+        .build()?
+        .alias(alias);
+    let caller_window = LogicalPlanBuilder::from(scan).window(vec![win])?.build()?;
+    let sql = format!(
+        "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS c2 \
+         ONE ROW PER MATCH PATTERN (A+) DEFINE A AS {define_a})"
+    );
+    let template = sql_plan(ctx, &sql).await?;
+    let mr = match_recognize_node(&template).unwrap();
+    let mut spec = mr
+        .bound_source()
+        .unwrap()
+        .canonical_spec()
+        .as_spec()
+        .clone();
+    spec.measures = vec![MatchRecognizeMeasure {
+        expression: BoundMatchExpr::InputColumn(Column::from_name(alias)),
+        name: Some(measure.into()),
+    }];
+    plan_match_recognize_from_source(
+        &mut DefaultMatchRecognizePlanningContext::new(),
+        caller_window,
+        spec,
+    )
+}
+
+#[tokio::test]
+async fn pruned_table_scan_below_prepared_window_roundtrips() -> Result<()> {
+    let ctx = non_nullable_table_context(&[
+        ("id", &[1, 2, 3, 4]),
+        ("k", &[1, 1, 1, 2]),
+        ("ts", &[1, 2, 10, 3]),
+    ])?;
+    for (sql, cols, rows) in [
         (
             "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH \
              PATTERN (A+) DEFINE A AS PREV(k) > 0 AND id IS NOT NULL) ORDER BY ts",
@@ -2044,299 +2145,197 @@ async fn pruned_table_scan_below_prepared_window_roundtrips() -> Result<()> {
         ),
     ] {
         let direct = sql_plan(&ctx, sql).await?;
-        let optimized = ctx.state().optimize(&direct)?;
-        let pruned_window_scan = optimized.exists(|plan| {
-            let LogicalPlan::Window(window) = plan else {
-                return Ok(false);
-            };
-            let LogicalPlan::TableScan(scan) = window.input.as_ref() else {
-                return Ok(false);
-            };
-            Ok(scan
-                .projected_schema
-                .index_of_column(&Column::new(Some("t"), "id"))
-                .is_err())
-        })?;
-        assert!(
-            pruned_window_scan,
-            "expected OptimizeProjections to prune `t.id` beneath Window:\n{}",
-            optimized.display_indent()
-        );
-        assert_roundtrip_output(&ctx, direct, &columns, &expected_rows).await?;
-        assert_roundtrip_output(&ctx, optimized, &columns, &expected_rows).await?;
+        assert_pruned_window_roundtrip(&ctx, direct, 1, None, &cols, &rows).await?;
     }
     Ok(())
 }
 
-fn non_nullable_pruning_context() -> Result<SessionContext> {
-    let builder =
-        datafusion::execution::SessionStateBuilder::new().with_default_features();
-    let ctx = new_match_recognize_context(builder)?;
-    ctx.register_batch(
-        "t",
-        RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("a", DataType::Int64, false),
-                Field::new("b", DataType::Int64, false),
-                Field::new("ts", DataType::Int64, false),
-            ])),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-                Arc::new(Int64Array::from(vec![10, 20, 10])),
-                Arc::new(Int64Array::from(vec![100, 200, 100])),
-                Arc::new(Int64Array::from(vec![1, 2, 3])),
-            ],
-        )?,
-    )?;
-    Ok(ctx)
-}
-
 #[tokio::test]
 async fn pruned_table_scan_below_caller_window_roundtrips() -> Result<()> {
-    use crate::planning::{
-        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
-    };
     use datafusion::functions_window::row_number::row_number_udwf;
-    use datafusion::logical_expr::{
-        ExprFunctionExt, SortExpr, WindowFunctionDefinition, expr::WindowFunction,
-    };
+    use datafusion::logical_expr::WindowFunctionDefinition;
 
     let ctx = non_nullable_pruning_context()?;
-    let scan = ctx.table("t").await?.into_unoptimized_plan();
-    let rn = Expr::WindowFunction(Box::new(WindowFunction::new(
+    let direct = plan_caller_window_matcher(
+        &ctx,
         WindowFunctionDefinition::WindowUDF(row_number_udwf()),
         vec![],
-    )))
-    .order_by(vec![SortExpr::new(col("ts"), true, false)])
-    .build()?
-    .alias("rn");
-    let caller_window = LogicalPlanBuilder::from(scan).window(vec![rn])?.build()?;
-    let template = sql_plan(
-        &ctx,
-        "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS c2 \
-         ONE ROW PER MATCH PATTERN (A+) DEFINE A AS id IS NOT NULL)",
+        "rn",
+        "id IS NOT NULL",
+        "out_rn",
     )
     .await?;
-    let mut spec = match_recognize_node(&template)
-        .unwrap()
-        .bound_source()
-        .unwrap()
-        .canonical_spec()
-        .as_spec()
-        .clone();
-    spec.measures = vec![MatchRecognizeMeasure {
-        expression: BoundMatchExpr::InputColumn(Column::from_name("rn")),
-        name: Some("out_rn".into()),
-    }];
-    let direct = plan_match_recognize_from_source(
-        &mut DefaultMatchRecognizePlanningContext::new(),
-        caller_window,
-        spec,
-    )?;
-    let optimized = ctx.state().optimize(&direct)?;
-    let pruned_caller_scan = optimized.exists(|plan| {
-        Ok(matches!(
-            plan,
-            LogicalPlan::Window(w)
-                if matches!(
-                    w.input.as_ref(),
-                    LogicalPlan::TableScan(scan)
-                        if scan
-                            .projected_schema
-                            .index_of_column(&Column::new(Some("t"), "id"))
-                            .is_err()
-                )
-        ))
-    })?;
-    assert!(
-        pruned_caller_scan,
-        "expected OptimizeProjections to prune `t.id` beneath caller Window:\n{}",
-        optimized.display_indent()
-    );
-    let columns = [("out_rn", DataType::UInt64, true)];
-    let expected = [vec![3_u64.into()]];
-    assert_roundtrip_output(&ctx, direct, &columns, &expected).await?;
-    assert_roundtrip_output(&ctx, optimized, &columns, &expected).await
+    assert_pruned_window_roundtrip(
+        &ctx,
+        direct,
+        1,
+        None,
+        &[("out_rn", DataType::UInt64, true)],
+        &[vec![3_u64.into()]],
+    )
+    .await
 }
 
 #[tokio::test]
 async fn pruned_table_scan_below_cse_and_factored_window_projections_roundtrips()
 -> Result<()> {
     let ctx = non_nullable_pruning_context()?;
-
     // Stacked prepared windows over CSE projection + folded non-nullable DEFINEs
-    // (`id` pruned from TableScan and CSE; `a` kept in TableScan but pruned from CSE).
-    let stacked_cse_direct = sql_plan(
-        &ctx,
-        "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH \
-         PATTERN (A+) DEFINE A AS SUM(a + 1) OVER (ORDER BY ts ASC) > 0 \
-         AND SUM(a + 1) OVER (ORDER BY ts DESC) > 0 AND a IS NOT NULL AND id IS NOT NULL) \
-         ORDER BY ts",
-    )
-    .await?;
-    let stacked_cse_opt = ctx.state().optimize(&stacked_cse_direct)?;
-    let has_cse_pruned = stacked_cse_opt.exists(|plan| {
-        Ok(matches!(
-            plan,
-            LogicalPlan::Window(outer)
-                if matches!(
-                    outer.input.as_ref(),
-                    LogicalPlan::Window(inner)
-                        if matches!(
-                            inner.input.as_ref(),
-                            LogicalPlan::Projection(proj)
-                                if proj
-                                    .schema
-                                    .fields()
-                                    .iter()
-                                    .any(|f| f.name().starts_with("__common_expr_"))
-                                    && matches!(
-                                        proj.input.as_ref(),
-                                        LogicalPlan::TableScan(scan)
-                                            if scan
-                                                .projected_schema
-                                                .index_of_column(&Column::new(Some("t"), "id"))
-                                                .is_err()
-                                    )
-                        )
-                )
-        ))
-    })?;
-    assert!(
-        has_cse_pruned,
-        "expected stacked Windows over CSE Projection and pruned TableScan:\n{}",
-        stacked_cse_opt.display_indent()
-    );
-    let ts_cols = [("ts", DataType::Int64, true)];
-    let ts_rows = [vec![1_i64.into()], vec![2_i64.into()], vec![3_i64.into()]];
-    assert_roundtrip_output(&ctx, stacked_cse_direct, &ts_cols, &ts_rows).await?;
-    assert_roundtrip_output(&ctx, stacked_cse_opt, &ts_cols, &ts_rows).await?;
-
-    // Pre-window factored projection below matcher Window + folded non-nullable
-    // `id IS NOT NULL` DEFINE and pruned `SUM(A.id)` summary.
-    let factored_direct = sql_plan(
-        &ctx,
-        "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts \
-         MEASURES SUM(A.id) AS s1, COUNT(*) AS c2 ONE ROW PER MATCH \
-         PATTERN (A B) DEFINE A AS a >= 20 AND b >= 200, \
-         B AS PREV(ts) > 0 AND id IS NOT NULL)",
-    )
-    .await?;
-    let factored_opt = ctx.state().optimize(&factored_direct)?;
-    let has_factored_pruned = factored_opt.exists(|plan| {
-        Ok(matches!(
-            plan,
-            LogicalPlan::Window(w)
-                if matches!(
-                    w.input.as_ref(),
-                    LogicalPlan::Projection(proj)
-                        if proj
-                            .schema
-                            .fields()
-                            .iter()
-                            .any(|f| f.name().starts_with("__mr_expr_"))
-                            && matches!(
-                                proj.input.as_ref(),
-                                LogicalPlan::TableScan(scan)
-                                    if scan
-                                        .projected_schema
-                                        .index_of_column(&Column::new(Some("t"), "id"))
-                                        .is_err()
-                            )
-                )
-        ))
-    })?;
-    assert!(
-        has_factored_pruned,
-        "expected pre-window factored Projection over pruned TableScan:\n{}",
-        factored_opt.display_indent()
-    );
-    let cnt_cols = [("c2", DataType::Int64, false)];
-    let cnt_rows = [vec![2_i64.into()]];
-    assert_roundtrip_output(&ctx, factored_direct, &cnt_cols, &cnt_rows).await?;
-    assert_roundtrip_output(&ctx, factored_opt, &cnt_cols, &cnt_rows).await
+    // (`id` pruned from TableScan and CSE; `a` kept in TableScan but pruned from CSE),
+    // and pre-window factored projection below matcher Window + pruned `SUM(A.id)`.
+    for (sql, depth, prefix, cols, rows) in [
+        (
+            "SELECT ts FROM t MATCH_RECOGNIZE (ORDER BY ts ALL ROWS PER MATCH \
+             PATTERN (A+) DEFINE A AS SUM(a + 1) OVER (ORDER BY ts ASC) > 0 \
+             AND SUM(a + 1) OVER (ORDER BY ts DESC) > 0 AND a IS NOT NULL \
+             AND id IS NOT NULL) ORDER BY ts",
+            2,
+            "__common_expr_",
+            vec![("ts", DataType::Int64, true)],
+            vec![vec![1_i64.into()], vec![2_i64.into()], vec![3_i64.into()]],
+        ),
+        (
+            "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES SUM(A.id) AS s1, COUNT(*) AS c2 ONE ROW PER MATCH \
+             PATTERN (A B) DEFINE A AS a >= 20 AND b >= 200, \
+             B AS PREV(ts) > 0 AND id IS NOT NULL)",
+            1,
+            "__mr_expr_",
+            vec![("c2", DataType::Int64, false)],
+            vec![vec![2_i64.into()]],
+        ),
+    ] {
+        let direct = sql_plan(&ctx, sql).await?;
+        assert_pruned_window_roundtrip(&ctx, direct, depth, Some(prefix), &cols, &rows)
+            .await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn pruned_table_scan_below_caller_window_cse_projection_roundtrips() -> Result<()> {
-    use crate::planning::{
-        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
-    };
     use datafusion::functions_aggregate::sum::sum_udaf;
-    use datafusion::logical_expr::{
-        ExprFunctionExt, SortExpr, WindowFunctionDefinition, expr::WindowFunction,
-    };
+    use datafusion::logical_expr::WindowFunctionDefinition;
 
     let ctx = non_nullable_pruning_context()?;
-    let scan = ctx.table("t").await?.into_unoptimized_plan();
-    let caller_w = Expr::WindowFunction(Box::new(WindowFunction::new(
+    let direct = plan_caller_window_matcher(
+        &ctx,
         WindowFunctionDefinition::AggregateUDF(sum_udaf()),
         vec![col("a") + lit(1_i64)],
-    )))
-    .order_by(vec![SortExpr::new(col("ts"), true, false)])
-    .build()?
-    .alias("caller_w");
-    let caller_window = LogicalPlanBuilder::from(scan)
-        .window(vec![caller_w])?
-        .build()?;
-    let template = sql_plan(
-        &ctx,
-        "SELECT c2 FROM t MATCH_RECOGNIZE (ORDER BY ts MEASURES COUNT(*) AS c2 \
-         ONE ROW PER MATCH PATTERN (A+) DEFINE A AS PREV(a + 1) > 0 AND id IS NOT NULL)",
+        "caller_w",
+        "PREV(a + 1) > 0 AND id IS NOT NULL",
+        "out_w",
     )
     .await?;
-    let mut spec = match_recognize_node(&template)
-        .unwrap()
-        .bound_source()
-        .unwrap()
-        .canonical_spec()
-        .as_spec()
-        .clone();
-    spec.measures = vec![MatchRecognizeMeasure {
-        expression: BoundMatchExpr::InputColumn(Column::from_name("caller_w")),
-        name: Some("out_w".into()),
-    }];
-    let direct = plan_match_recognize_from_source(
-        &mut DefaultMatchRecognizePlanningContext::new(),
-        caller_window,
-        spec,
+    assert_pruned_window_roundtrip(
+        &ctx,
+        direct,
+        2,
+        Some("__common_expr_"),
+        &[("out_w", DataType::Int64, true)],
+        &[vec![43_i64.into()]],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn prepared_int_to_decimal128_cast_simplification_roundtrip() -> Result<()> {
+    use datafusion::arrow::array::Decimal128Array;
+
+    let ctx = context_with_input().await?;
+    let amount = Decimal128Array::from(vec![
+        Some(50),
+        Some(250),
+        Some(350),
+        None,
+        Some(550),
+        Some(550),
+    ])
+    .with_precision_and_scale(7, 2)?;
+    let i64_col = |v: &[i64]| Arc::new(Int64Array::from(v.to_vec())) as ArrayRef;
+    ctx.register_batch(
+        "dec_int_input",
+        RecordBatch::try_from_iter([
+            ("ts", i64_col(&[1, 2, 3, 4, 5, 6])),
+            ("k", i64_col(&[0, 2, 3, 4, 5, 6])),
+            ("amount", Arc::new(amount) as ArrayRef),
+        ])?,
     )?;
-    let optimized = ctx.state().optimize(&direct)?;
-    let pruned_cse_scan = optimized.exists(|plan| {
-        Ok(matches!(
-            plan,
-            LogicalPlan::Window(outer)
-                if matches!(
-                    outer.input.as_ref(),
-                    LogicalPlan::Window(caller)
-                        if matches!(
-                            caller.input.as_ref(),
-                            LogicalPlan::Projection(proj)
-                                if proj
-                                    .schema
-                                    .fields()
-                                    .iter()
-                                    .any(|f| f.name().starts_with("__common_expr_"))
-                                    && matches!(
-                                        proj.input.as_ref(),
-                                        LogicalPlan::TableScan(scan)
-                                            if scan
-                                                .projected_schema
-                                                .index_of_column(&Column::new(Some("t"), "id"))
-                                                .is_err()
-                                    )
-                        )
+    let input_has_expr =
+        |plan: &LogicalPlan, pred: &dyn Fn(&Expr) -> bool| -> Result<bool> {
+            match_recognize_node(plan).unwrap().input().exists(|p| {
+                Ok(p.expressions()
+                    .iter()
+                    .any(|e| e.exists(|sub| Ok(pred(sub))).unwrap_or(false)))
+            })
+        };
+    let cols = [("n", DataType::Int64, false)];
+    for (pred, counts, require_decimal_cast) in [
+        ("k BETWEEN 1 AND amount", &[1_i64, 2][..], true),
+        (
+            "k BETWEEN CAST(1.00 AS DECIMAL(7, 2)) AND CAST(5.00 AS DECIMAL(7, 2))",
+            &[4_i64][..],
+            false,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT n FROM dec_int_input MATCH_RECOGNIZE (ORDER BY ts \
+             MEASURES COUNT(*) AS n ONE ROW PER MATCH PATTERN (A+) DEFINE A AS {pred}) \
+             ORDER BY n"
+        );
+        let direct = sql_plan(&ctx, &sql).await?;
+        let optimized = ctx.state().optimize(&direct)?;
+        assert!(
+            !input_has_expr(&optimized, &|e| matches!(e, Expr::Between(_)))?,
+            "expected SimplifyExpressions to rewrite BETWEEN:\n{}",
+            optimized.display_indent()
+        );
+        if require_decimal_cast {
+            let has_cast = input_has_expr(&optimized, &|e| {
+                matches!(
+                    e,
+                    Expr::Cast(c)
+                        if matches!(c.field.data_type(), DataType::Decimal128(..))
+                            && matches!(c.expr.as_ref(), Expr::Column(col) if col.name == "k")
                 )
-        ))
-    })?;
-    assert!(
-        pruned_cse_scan,
-        "expected OptimizeProjections to prune `t.id` beneath caller Window CSE projection:\n{}",
-        optimized.display_indent()
-    );
-    let columns = [("out_w", DataType::Int64, true)];
-    let expected = [vec![43_i64.into()]];
-    assert_roundtrip_output(&ctx, direct, &columns, &expected).await?;
-    assert_roundtrip_output(&ctx, optimized, &columns, &expected).await
+            })?;
+            assert!(
+                has_cast,
+                "expected integer-to-Decimal128 cast of `k`:\n{}",
+                optimized.display_indent()
+            );
+        }
+        let expected: Vec<_> = counts.iter().map(|&n| vec![n.into()]).collect();
+        for plan in [direct, optimized] {
+            assert_roundtrip_output(&ctx, plan, &cols, &expected).await?;
+        }
+    }
+    let schema = DFSchema::try_from(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("amount", DataType::Decimal128(7, 2), true),
+    ]))?;
+    let cast = |v, t| Expr::Cast(expr::Cast::new(Box::new(v), t));
+    for (probe, item, allowed) in [
+        (
+            cast(col("k"), DataType::Decimal128(21, 2)),
+            cast(col("amount"), DataType::Decimal128(21, 2)),
+            true,
+        ),
+        (
+            cast(col("k"), DataType::Decimal128(20, 2)),
+            cast(col("amount"), DataType::Decimal128(20, 2)),
+            false,
+        ),
+        (col("k"), cast(col("amount"), DataType::Int64), false),
+    ] {
+        assert_eq!(
+            export::same_prepared_expression(
+                &probe.clone().eq(item.clone()),
+                &probe.in_list(vec![item], false),
+                &schema,
+            )?,
+            allowed,
+        );
+    }
+    Ok(())
 }
