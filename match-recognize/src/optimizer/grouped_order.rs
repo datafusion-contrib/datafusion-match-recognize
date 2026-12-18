@@ -26,7 +26,9 @@ use crate::execution::physical::{
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Result, config::ConfigOptions};
 use datafusion::physical_expr::aggregate::AggregateFunctionExpr;
-use datafusion::physical_expr::expressions::{Column, Literal};
+use datafusion::physical_expr::expressions::{
+    Column, LambdaExpr, LambdaVariable, Literal,
+};
 use datafusion::physical_expr::projection::update_expr;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, physical_exprs_equal};
 use datafusion::physical_optimizer::sanity_checker::check_input_requirements;
@@ -525,6 +527,15 @@ fn through_alias_projection(
     }
     let mut keys = Vec::with_capacity(sort.expr().len());
     for key in sort.expr() {
+        // DataFusion 56 binds `LambdaVariable` indices from `input_schema.fields().len()`,
+        // and `update_expr` only rewrites `Column` nodes, leaving lambda slots stale
+        // across schema changes or captured-column remaps.
+        if key
+            .expr
+            .exists(|e| Ok(e.is::<LambdaExpr>() || e.is::<LambdaVariable>()))?
+        {
+            return Ok(None);
+        }
         let Some(expr) = update_expr(&key.expr, projection.expr(), false)? else {
             return Ok(None);
         };
