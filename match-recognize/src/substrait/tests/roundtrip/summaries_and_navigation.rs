@@ -716,11 +716,33 @@ async fn normalize_summary_expr_desugars_simple_case_before_child_literal_rewrit
 async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() -> Result<()>
 {
     use crate::core::RepetitionQuantifier;
-    use crate::planning::{
-        DefaultMatchRecognizePlanningContext, plan_match_recognize_from_source,
-    };
+    use crate::planning::DefaultMatchRecognizePlanningContext;
     use datafusion::arrow::array::Date64Array;
     use datafusion::common::ScalarValue;
+    use proto::expression::literal::LiteralType;
+
+    fn eq_rhs(clause: &proto::expression::if_then::IfClause) -> &Expression {
+        use proto::function_argument::ArgType;
+
+        let Some(Expression {
+            rex_type: Some(RexType::ScalarFunction(func)),
+        }) = clause.r#if.as_ref()
+        else {
+            panic!(
+                "expected scalar function arm condition, got {:?}",
+                clause.r#if
+            );
+        };
+        assert_eq!(
+            func.arguments.len(),
+            2,
+            "expected binary equality condition"
+        );
+        let Some(ArgType::Value(rhs)) = func.arguments[1].arg_type.as_ref() else {
+            panic!("expected expression RHS, got {:?}", func.arguments[1]);
+        };
+        rhs
+    }
 
     let ctx = context_with_input().await?;
     ctx.register_batch(
@@ -734,42 +756,88 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
         ])?,
     )?;
 
-    // Direction 1: unoptimized `CASE LAST(A.price) WHEN CAST(NULL AS T) THEN ...` in OneRowNode.
-    let direct_cast_null = sql_plan(
+    // Direction 1: `LAST(CASE A.price WHEN CAST(NULL AS BIGINT) THEN ...)` inside a
+    // native OneRowNode summary. Export emits a 2-arm IfThen (leading IS NULL guard +
+    // typed NULL equality) while spec.measures encodes CAST(NULL AS BIGINT) as a typed
+    // NULL literal; import reconciles them via strip_wire_ambiguous_null_base_guard.
+    let ordinary_cast_null = sql_plan(
         &ctx,
         "SELECT total, without_else
         FROM case_null_input MATCH_RECOGNIZE (
             ORDER BY ts
             MEASURES
-                CASE LAST(A.price) WHEN CAST(NULL AS BIGINT) THEN 1 ELSE 2 END AS total,
-                CASE LAST(A.price) WHEN CAST(NULL AS BIGINT) THEN 1 END AS without_else
+                LAST(CASE A.price WHEN CAST(NULL AS BIGINT) THEN 1 ELSE 2 END) AS total,
+                LAST(CASE A.price WHEN CAST(NULL AS BIGINT) THEN 1 END) AS without_else
             ONE ROW PER MATCH
             PATTERN (A+)
             DEFINE A AS true
         )",
     )
     .await?;
+    let cast_null_native = native_one_row_node(&ordinary_cast_null)?;
+    let cast_null_node =
+        match_recognize_node(&cast_null_native).expect("one-row matcher");
     assert!(
-        match_recognize_node(&direct_cast_null)
-            .expect("one-row matcher")
+        cast_null_node
             .program()
             .output()
             .finalizes_selected_summaries()
     );
-    let cast_null_columns = [
-        ("total", DataType::Int64, false),
-        ("without_else", DataType::Int64, true),
-    ];
+    let cast_null_aliases = ["total", "without_else"];
+    let cast_null_sums = cast_null_node.program().selected_match_summaries();
+    assert_eq!(cast_null_sums.len(), 2);
+    let cast_null_proj: Vec<_> = cast_null_sums
+        .iter()
+        .zip(cast_null_aliases)
+        .map(|(summary, alias)| col(summary.column_name()).alias(alias))
+        .collect();
+    let cast_null_direct = LogicalPlanBuilder::from(cast_null_native)
+        .project(cast_null_proj)?
+        .build()?;
+    let state = ctx.state();
+    let cast_null_columns = cast_null_aliases.map(|name| (name, DataType::Int64, true));
     let cast_null_expected = [vec![2_i64.into(), ScalarValue::Int64(None)]];
-    assert_direct_and_optimized_roundtrip_output(
-        &ctx,
-        direct_cast_null,
-        &cast_null_columns,
-        &cast_null_expected,
-    )
-    .await?;
+    let cast_null_opt = state.optimize(&cast_null_direct)?;
+    for plan in [cast_null_direct, cast_null_opt] {
+        let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+        let summary_fields = root_payload(&exported)?.summary_output_fields;
+        assert_eq!(summary_fields.len(), 2);
+        for (field, expect_else) in summary_fields.iter().zip([true, false]) {
+            assert_eq!(field.args.len(), 1);
+            let Some(RexType::IfThen(if_then)) = &field.args[0].rex_type else {
+                panic!(
+                    "expected RexType::IfThen summary arg, got {:?}",
+                    field.args[0].rex_type
+                );
+            };
+            assert_eq!(
+                if_then.ifs.len(),
+                2,
+                "expected IS NULL guard + typed NULL equality arm"
+            );
+            assert_eq!(if_then.r#else.is_some(), expect_else);
+            assert!(matches!(
+                if_then.ifs[0].r#if.as_ref().and_then(|e| e.rex_type.as_ref()),
+                Some(RexType::ScalarFunction(func)) if func.arguments.len() == 1
+            ));
+            assert!(matches!(
+                &eq_rhs(&if_then.ifs[1]).rex_type,
+                Some(RexType::Literal(literal))
+                    if matches!(
+                        &literal.literal_type,
+                        Some(LiteralType::Null(ty))
+                            if matches!(&ty.kind, Some(r#type::Kind::I64(_)))
+                    )
+            ));
+        }
+        assert_roundtrip_output(&ctx, plan, &cast_null_columns, &cast_null_expected)
+            .await?;
+    }
 
-    // Direction 2: `CASE LAST(A.value) WHEN <Date64 literal> THEN ...` in OneRowNode.
+    // Direction 2: `LAST`/`FIRST(CASE A.value WHEN <Date64 literal> THEN ...)` inside a
+    // native OneRowNode summary. Export emits a 1-arm IfThen (inert Date64 literal encoded
+    // as CAST(i64 AS Date64)) while spec.measures re-plans with a non-inert CAST WHEN
+    // operand; import reconciles them via strip_wire_ambiguous_null_base_guard.
     ctx.register_batch(
         "date64_case_input",
         RecordBatch::try_from_iter([
@@ -777,29 +845,39 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
             (
                 "value",
                 Arc::new(Date64Array::from(vec![
-                    Some(86_400_000_i64),
                     None,
+                    Some(86_400_000_i64),
                     Some(172_800_000_i64),
                 ])) as ArrayRef,
             ),
         ])?,
     )?;
     let date64_input = ctx.table("date64_case_input").await?.logical_plan().clone();
-    let date64_case_summary = |else_expr: Option<BoundMatchExpr>| BoundMatchExpr::Case {
-        expr: Some(Box::new(BoundMatchExpr::Navigation(
-            MatchNavigation::Last {
-                expr: Box::new(BoundMatchExpr::PatternField(MatchPatternFieldRef {
+    let date64_case_summary = |last: bool, else_expr: Option<BoundMatchExpr>| {
+        let case_expr = Box::new(BoundMatchExpr::Case {
+            expr: Some(Box::new(BoundMatchExpr::PatternField(
+                MatchPatternFieldRef {
                     symbol: "A".to_string(),
                     column: Column::from_name("value"),
-                })),
+                },
+            ))),
+            when_then: vec![(
+                BoundMatchExpr::Literal(ScalarValue::Date64(Some(172_800_000))),
+                BoundMatchExpr::Literal(ScalarValue::Int64(Some(10))),
+            )],
+            else_expr: else_expr.map(Box::new),
+        });
+        BoundMatchExpr::Navigation(if last {
+            MatchNavigation::Last {
+                expr: case_expr,
                 offset: None,
-            },
-        ))),
-        when_then: vec![(
-            BoundMatchExpr::Literal(ScalarValue::Date64(Some(172_800_000))),
-            BoundMatchExpr::Literal(ScalarValue::Int64(Some(10))),
-        )],
-        else_expr: else_expr.map(Box::new),
+            }
+        } else {
+            MatchNavigation::First {
+                expr: case_expr,
+                offset: None,
+            }
+        })
     };
     let date64_spec = BoundMatchSpec {
         partition_by: vec![],
@@ -822,40 +900,103 @@ async fn one_row_case_summary_roundtrips_date64_and_cast_null_when_operands() ->
         measures: vec![
             MatchRecognizeMeasure {
                 name: Some("matched_with_else".to_string()),
-                expression: date64_case_summary(Some(BoundMatchExpr::Literal(
-                    ScalarValue::Int64(Some(1)),
-                ))),
+                expression: date64_case_summary(
+                    true,
+                    Some(BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)))),
+                ),
             },
             MatchRecognizeMeasure {
                 name: Some("matched_without_else".to_string()),
-                expression: date64_case_summary(None),
+                expression: date64_case_summary(true, None),
+            },
+            MatchRecognizeMeasure {
+                name: Some("null_with_else".to_string()),
+                expression: date64_case_summary(
+                    false,
+                    Some(BoundMatchExpr::Literal(ScalarValue::Int64(Some(1)))),
+                ),
+            },
+            MatchRecognizeMeasure {
+                name: Some("null_without_else".to_string()),
+                expression: date64_case_summary(false, None),
             },
         ],
     };
-    let date64_plan = plan_match_recognize_from_source(
-        &mut DefaultMatchRecognizePlanningContext::new(),
-        date64_input,
-        date64_spec,
-    )?;
+    let date64_native =
+        plan_match_recognize_native_one_row_node_from_source_with_capabilities(
+            &mut DefaultMatchRecognizePlanningContext::new(),
+            date64_input,
+            date64_spec,
+            MatchRecognizePlanningCapabilities::default(),
+        )?;
+    let date64_node =
+        match_recognize_node(&date64_native).expect("date64 one-row matcher");
     assert!(
-        match_recognize_node(&date64_plan)
-            .expect("date64 one-row matcher")
+        date64_node
             .program()
             .output()
             .finalizes_selected_summaries()
     );
-    let date64_columns = [
-        ("matched_with_else", DataType::Int64, false),
-        ("matched_without_else", DataType::Int64, true),
+    let date64_aliases = [
+        "matched_with_else",
+        "matched_without_else",
+        "null_with_else",
+        "null_without_else",
     ];
-    let date64_expected = [vec![10_i64.into(), 10_i64.into()]];
-    assert_direct_and_optimized_roundtrip_output(
-        &ctx,
-        date64_plan,
-        &date64_columns,
-        &date64_expected,
-    )
-    .await
+    let date64_sums = date64_node.program().selected_match_summaries();
+    assert_eq!(date64_sums.len(), 4);
+    let date64_proj: Vec<_> = date64_sums
+        .iter()
+        .zip(date64_aliases)
+        .map(|(summary, alias)| col(summary.column_name()).alias(alias))
+        .collect();
+    let date64_direct = LogicalPlanBuilder::from(date64_native)
+        .project(date64_proj)?
+        .build()?;
+    let state = ctx.state();
+    let date64_columns = date64_aliases.map(|name| (name, DataType::Int64, true));
+    let date64_expected = [vec![
+        10_i64.into(),
+        10_i64.into(),
+        1_i64.into(),
+        ScalarValue::Int64(None),
+    ]];
+    let date64_opt = state.optimize(&date64_direct)?;
+    for plan in [date64_direct, date64_opt] {
+        let exported = to_substrait_plan_with_match_recognize(&plan, &state)?;
+        let summary_fields = root_payload(&exported)?.summary_output_fields;
+        assert_eq!(summary_fields.len(), 4);
+        for (field, expect_else) in summary_fields.iter().zip([true, false, true, false])
+        {
+            assert_eq!(field.args.len(), 1);
+            let Some(RexType::IfThen(if_then)) = &field.args[0].rex_type else {
+                panic!(
+                    "expected RexType::IfThen summary arg, got {:?}",
+                    field.args[0].rex_type
+                );
+            };
+            assert_eq!(if_then.ifs.len(), 1, "expected single Date64 equality arm");
+            assert_eq!(if_then.r#else.is_some(), expect_else);
+            assert!(matches!(
+                &eq_rhs(&if_then.ifs[0]).rex_type,
+                Some(RexType::Cast(cast))
+                    if matches!(
+                        cast.r#type.as_ref().and_then(|ty| ty.kind.as_ref()),
+                        Some(r#type::Kind::Date(date))
+                            if date.type_variation_reference == DATE_64_TYPE_VARIATION_REF
+                    ) && matches!(
+                        cast.input.as_deref().and_then(|e| e.rex_type.as_ref()),
+                        Some(RexType::Literal(literal))
+                            if matches!(
+                                &literal.literal_type,
+                                Some(LiteralType::I64(172_800_000))
+                            )
+                    )
+            ));
+        }
+        assert_roundtrip_output(&ctx, plan, &date64_columns, &date64_expected).await?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
