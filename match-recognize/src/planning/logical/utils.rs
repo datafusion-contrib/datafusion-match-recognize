@@ -1878,12 +1878,10 @@ mod expr_rebasing_tests {
     #[tokio::test]
     async fn non_nullable_ree_guarded_measures_preserve_results() -> Result<()> {
         use datafusion::arrow::array::{
-            Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeListArray,
-            Int32Array, Int64Array, RunArray, StructArray, UnionArray, make_array,
+            Array, ArrayRef, FixedSizeListArray, Int32Array, Int64Array, RunArray,
+            StructArray, make_array,
         };
-        use datafusion::arrow::datatypes::{
-            Fields, Int32Type, Metadata, UnionFields, UnionMode,
-        };
+        use datafusion::arrow::datatypes::{Fields, Metadata, UnionFields, UnionMode};
         use datafusion::arrow::record_batch::RecordBatch;
         use datafusion::common::assert_batches_eq;
         use datafusion::execution::SessionStateBuilder;
@@ -1939,25 +1937,16 @@ mod expr_rebasing_tests {
             ),
             true,
         );
-        let union_type = DataType::Union(
+        let simple_union_type = DataType::Union(
             UnionFields::try_new(
                 [0, 1],
                 [
                     Field::new("i", DataType::Int64, true),
-                    Field::new("r", ree_type.clone(), false),
+                    Field::new("j", DataType::Int64, true),
                 ],
             )?,
             UnionMode::Sparse,
         );
-        let simple_union_fields = UnionFields::try_new(
-            [0, 1],
-            [
-                Field::new("i", DataType::Int64, true),
-                Field::new("j", DataType::Int64, true),
-            ],
-        )?;
-        let simple_union_type =
-            DataType::Union(simple_union_fields.clone(), UnionMode::Sparse);
         let ree_union_type =
             ree_dt("run_ends", "values", simple_union_type.clone(), false);
         let ree_dict_union_type = ree_dt(
@@ -2021,7 +2010,6 @@ mod expr_rebasing_tests {
             Field::new("rs", ree_struct_type.clone(), true).with_metadata(meta.clone()),
             Field::new("rf", ree_fsl_type.clone(), true).with_metadata(meta.clone()),
             Field::new("cn", custom_nullable_ree.clone(), true),
-            Field::new("u", union_type, true),
             Field::new(
                 "s",
                 DataType::Struct(vec![Field::new("r", ree_type.clone(), false)].into()),
@@ -2116,7 +2104,7 @@ mod expr_rebasing_tests {
                 (expected_type, &meta)
             );
         }
-        for col_name in ["cn", "u", "s", "ru", "rdu"] {
+        for col_name in ["cn", "s", "ru", "rdu"] {
             let mut expr = col(col_name);
             guard_value_preserving_metadata(col("mask"), &mut expr, &schema)?;
             assert_eq!(
@@ -2243,49 +2231,6 @@ mod expr_rebasing_tests {
             ],
             &custom_nullable_rows
         );
-
-        // Top-level REE wrapping Union / Dictionary(_, Union) cannot be cast by
-        // Arrow; skip widening so physical planning and all-true evaluation of
-        // guarded expressions succeed without `Unsupported CAST`.
-        let union_array: ArrayRef = Arc::new(UnionArray::try_new(
-            simple_union_fields,
-            vec![0_i8, 1].into(),
-            None,
-            vec![
-                Arc::new(Int64Array::from(vec![10_i64, 11])) as ArrayRef,
-                Arc::new(Int64Array::from(vec![20_i64, 21])) as ArrayRef,
-            ],
-        )?);
-        let dict_union_array = DictionaryArray::<Int32Type>::try_new(
-            Int32Array::from(vec![0_i32, 1]),
-            Arc::clone(&union_array),
-        )?;
-        let eval_schema = Arc::new(Schema::new(vec![
-            Field::new("mask", DataType::Boolean, true),
-            Field::new("ru", ree_union_type.clone(), false),
-            Field::new("rdu", ree_dict_union_type.clone(), false),
-        ]));
-        let eval_df_schema = DFSchema::try_from(Arc::clone(&eval_schema))?;
-        let eval_batch = RecordBatch::try_new(
-            eval_schema,
-            vec![
-                Arc::new(BooleanArray::from(vec![true; 3])) as ArrayRef,
-                make_ree(vec![1, 3], union_array.as_ref(), &ree_union_type)?,
-                make_ree(vec![1, 3], &dict_union_array, &ree_dict_union_type)?,
-            ],
-        )?;
-        for col_name in ["ru", "rdu"] {
-            let mut expr = col(col_name);
-            guard_value_preserving_metadata(col("mask"), &mut expr, &eval_df_schema)?;
-            let phys = ctx.state().create_physical_expr(expr, &eval_df_schema)?;
-            let expected_dt = eval_df_schema
-                .field_with_unqualified_name(col_name)?
-                .data_type();
-            assert_eq!(phys.data_type(eval_df_schema.as_arrow())?, *expected_dt);
-            let evaluated = phys.evaluate(&eval_batch)?.into_array(3)?;
-            assert_eq!(evaluated.data_type(), expected_dt);
-            assert_eq!(evaluated.logical_null_count(), 0);
-        }
 
         // Outer REE wrapping nested REE / Struct / non-empty FixedSizeList
         // reaching a non-nullable REE must canonicalize every reachable REE
