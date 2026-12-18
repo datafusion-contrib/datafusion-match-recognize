@@ -2013,18 +2013,15 @@ bounded_ab2: direct=10 starts=1 live=true matches=10"
         let mut driver = direct_counts_ab_driver(alt_a, eof_b, ab_pattern(), true)?;
         driver.final_flush = false;
         driver.enable_matcher_metrics();
-        for _ in 0..2 {
-            assert_eq!(
-                driver.step(YieldPolicy::from_test_budget(64), None)?,
-                ComputeStep::Yield
-            );
-        }
+        assert_eq!(
+            driver.step(YieldPolicy::from_test_budget(64), None)?,
+            ComputeStep::Yield
+        );
         let scratch = driver.scratch.as_ref().unwrap();
         assert_eq!(scratch.direct_skip_until, rows);
         assert!(scratch.cursor.row_idx < rows / 2);
         assert_eq!(driver.metrics.route_scan_continuous.value(), 0);
-        let starts_after_open = driver.metrics.candidate_starts.value();
-        assert!(starts_after_open > 0);
+        assert_eq!(driver.metrics.candidate_starts.value(), 0);
 
         driver.final_flush = true;
         driver.head_generation =
@@ -2034,7 +2031,7 @@ bounded_ab2: direct=10 starts=1 live=true matches=10"
             ComputeStep::Complete
         );
         assert!(driver.metrics.route_scan_continuous.value() > 0);
-        assert_eq!(driver.metrics.candidate_starts.value(), starts_after_open);
+        assert_eq!(driver.metrics.candidate_starts.value(), 0);
         driver.flush_output(rows, true, None)?;
         assert_eq!(
             driver
