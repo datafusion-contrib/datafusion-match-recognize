@@ -2223,133 +2223,48 @@ statement workload.slt
             "l_orderkey ASC"
         );
 
-        // Suite filtering
-        let core_only = resolve_queries_with_benchmark_groups(
-            &None,
-            QueryResolutionOptions {
-                suite: BenchmarkSuiteSelection::Core,
+        // Suite and tier filtering
+        let ids = |queries: Option<&str>, options: QueryResolutionOptions| {
+            let queries = queries.map(|q| vec![q.to_string()]);
+            resolve_queries_with_benchmark_groups(&queries, options, &groups).map(
+                |resolved| {
+                    resolved
+                        .commands
+                        .iter()
+                        .filter_map(QueryCommand::as_query)
+                        .map(|q| q.id.clone().unwrap_or_default())
+                        .collect::<Vec<_>>()
+                },
+            )
+        };
+        use BenchmarkSuiteSelection as Suite;
+        use BenchmarkTierFilter as Tier;
+        let cases: [(Suite, Tier, &[&str]); 5] = [
+            (Suite::Core, Tier::All, &["C07", "C28"]),
+            (Suite::Diagnostic, Tier::All, &["D06", "D16"]),
+            (Suite::All, Tier::Portable, &["D16"]),
+            (Suite::All, Tier::DuckDbPortable, &["C28", "D16"]),
+            (Suite::All, Tier::TrinoPortable, &["C07", "D06", "D16"]),
+        ];
+        for (suite, tier, expected) in cases {
+            let options = QueryResolutionOptions {
+                suite,
+                tier,
                 ..Default::default()
-            },
-            &groups,
-        )
-        .unwrap();
-        assert_eq!(
-            core_only
-                .commands
-                .iter()
-                .filter_map(QueryCommand::as_query)
-                .map(|q| q.id.as_deref())
-                .collect::<Vec<_>>(),
-            vec![Some("C07"), Some("C28")]
-        );
-
-        let diag_only = resolve_queries_with_benchmark_groups(
-            &None,
-            QueryResolutionOptions {
-                suite: BenchmarkSuiteSelection::Diagnostic,
-                ..Default::default()
-            },
-            &groups,
-        )
-        .unwrap();
-        assert_eq!(
-            diag_only
-                .commands
-                .iter()
-                .filter_map(QueryCommand::as_query)
-                .map(|q| q.id.as_deref())
-                .collect::<Vec<_>>(),
-            vec![Some("D06"), Some("D16")]
-        );
-
-        // Tier filtering
-        let portable_only = resolve_queries_with_benchmark_groups(
-            &None,
-            QueryResolutionOptions {
-                suite: BenchmarkSuiteSelection::All,
-                tier: BenchmarkTierFilter::Portable,
-                ..Default::default()
-            },
-            &groups,
-        )
-        .unwrap();
-        assert_eq!(
-            portable_only
-                .commands
-                .iter()
-                .filter_map(QueryCommand::as_query)
-                .map(|q| q.id.as_deref())
-                .collect::<Vec<_>>(),
-            vec![Some("D16")]
-        );
-
-        let duckdb_portable = resolve_queries_with_benchmark_groups(
-            &None,
-            QueryResolutionOptions {
-                suite: BenchmarkSuiteSelection::All,
-                tier: BenchmarkTierFilter::DuckDbPortable,
-                ..Default::default()
-            },
-            &groups,
-        )
-        .unwrap();
-        assert_eq!(
-            duckdb_portable
-                .commands
-                .iter()
-                .filter_map(QueryCommand::as_query)
-                .map(|q| q.id.as_deref())
-                .collect::<Vec<_>>(),
-            vec![Some("C28"), Some("D16")]
-        );
-
-        let trino_portable = resolve_queries_with_benchmark_groups(
-            &None,
-            QueryResolutionOptions {
-                suite: BenchmarkSuiteSelection::All,
-                tier: BenchmarkTierFilter::TrinoPortable,
-                ..Default::default()
-            },
-            &groups,
-        )
-        .unwrap();
-        assert_eq!(
-            trino_portable
-                .commands
-                .iter()
-                .filter_map(QueryCommand::as_query)
-                .map(|q| q.id.as_deref())
-                .collect::<Vec<_>>(),
-            vec![Some("C07"), Some("D06"), Some("D16")]
-        );
+            };
+            assert_eq!(ids(None, options).unwrap(), expected, "{suite:?}/{tier:?}");
+        }
 
         // Named ID selectors (case-insensitive, unpadded & padded)
-        let named = resolve_queries_with_benchmark_groups(
-            &Some(vec!["d6,c07".to_string()]),
-            QueryResolutionOptions {
-                suite: BenchmarkSuiteSelection::Core,
-                ..Default::default()
-            },
-            &groups,
-        )
-        .unwrap();
-        assert_eq!(
-            named
-                .commands
-                .iter()
-                .filter_map(QueryCommand::as_query)
-                .map(|q| q.id.as_deref())
-                .collect::<Vec<_>>(),
-            vec![Some("D06"), Some("C07")]
-        );
+        let core = QueryResolutionOptions {
+            suite: Suite::Core,
+            ..Default::default()
+        };
+        assert_eq!(ids(Some("d6,c07"), core).unwrap(), ["D06", "C07"]);
 
         // Unknown named ID errors clearly rather than falling through to inline SQL
-        let missing_err = resolve_queries_with_benchmark_groups(
-            &Some(vec!["C99".to_string()]),
-            QueryResolutionOptions::default(),
-            &groups,
-        )
-        .unwrap_err();
+        let missing_err =
+            ids(Some("C99"), QueryResolutionOptions::default()).unwrap_err();
         assert!(
             missing_err
                 .to_string()
