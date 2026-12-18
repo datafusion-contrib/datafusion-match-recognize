@@ -1735,9 +1735,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn replay_free_open_head_keeps_disjoint_in_batch_matches_on_direct_linear()
-    -> Result<()> {
+    fn direct_counts_ab_driver(
+        a: Vec<bool>,
+        b: Vec<bool>,
+        pattern: Pattern,
+        disjoint: bool,
+    ) -> Result<CollectionTestDriver> {
         use crate::core::{MatchRecognizeOutputSpec, MatchSummaryField};
         use crate::execution::matching::{
             ExecutableDirectCountSummary, ExecutableOutputPlan,
@@ -1745,6 +1748,40 @@ mod tests {
         use crate::planning::SymbolRelationships;
         use datafusion::arrow::datatypes::{DataType, Field};
 
+        let mut driver = ab_pattern_fixture(a, b, pattern, |input| {
+            if disjoint {
+                input.symbols.relationships = SymbolRelationships {
+                    disjoint: vec![("A".into(), "B".into())],
+                    implies: vec![],
+                };
+            }
+            input.output = ExecutableOutputPlan::try_direct_counts(
+                input.input_schema.as_ref(),
+                MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+                Arc::from([]),
+                vec![ExecutableDirectCountSummary::new(
+                    MatchSummaryField::new(
+                        0,
+                        Arc::new(Field::new("cnt", DataType::Int64, false)),
+                    ),
+                    None,
+                )],
+                input.symbols.automaton.as_ref(),
+            )
+            .unwrap();
+        })?;
+        driver.accumulator = MatchAccumulator::try_new_unbounded(
+            driver.matcher.automaton_arc(),
+            1024,
+            Arc::clone(driver.matcher.program.prepared.output_plan()),
+        )?;
+        driver.matcher.program.config.replay_free_pruning = true;
+        Ok(driver)
+    }
+
+    #[test]
+    fn replay_free_open_head_keeps_disjoint_in_batch_matches_on_direct_linear()
+    -> Result<()> {
         let mask = |n, f: fn(usize) -> bool| (0..n).map(f).collect::<Vec<_>>();
         let rep_a = mask(510, |i| i % 3 != 2);
         let mut tail_a = vec![true, true, true, false];
@@ -1791,34 +1828,7 @@ mod tests {
                         min_rows: usize|
          -> Result<String> {
             let len = a.len();
-            let mut driver = ab_pattern_fixture(a, b, pattern, |input| {
-                if disjoint {
-                    input.symbols.relationships = SymbolRelationships {
-                        disjoint: vec![("A".into(), "B".into())],
-                        implies: vec![],
-                    };
-                }
-                input.output = ExecutableOutputPlan::try_direct_counts(
-                    input.input_schema.as_ref(),
-                    MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
-                    Arc::from([]),
-                    vec![ExecutableDirectCountSummary::new(
-                        MatchSummaryField::new(
-                            0,
-                            Arc::new(Field::new("cnt", DataType::Int64, false)),
-                        ),
-                        None,
-                    )],
-                    input.symbols.automaton.as_ref(),
-                )
-                .unwrap();
-            })?;
-            driver.accumulator = MatchAccumulator::try_new_unbounded(
-                driver.matcher.automaton_arc(),
-                1024,
-                Arc::clone(driver.matcher.program.prepared.output_plan()),
-            )?;
-            driver.matcher.program.config.replay_free_pruning = true;
+            let mut driver = direct_counts_ab_driver(a, b, pattern, disjoint)?;
             driver.enable_matcher_metrics();
             let base = driver.matcher.program.base_variant();
             assert_eq!(
@@ -1892,6 +1902,81 @@ exit_free_head: direct=0 starts=170 live=false
 exit_free_tail: direct=1 starts=170 live=false
 bounded_ab2: direct=10 starts=1 live=true matches=10"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn open_head_probe_yield_skips_direct_until_batch_end() -> Result<()> {
+        use datafusion::arrow::array::AsArray;
+        use datafusion::arrow::datatypes::Int64Type;
+
+        const BUDGET: usize = 64;
+        let run = |a: Vec<bool>, b: Vec<bool>, policy: YieldPolicy| -> Result<_> {
+            let rows = a.len();
+            let mut driver = direct_counts_ab_driver(a, b, ab_pattern(), true)?;
+            driver.final_flush = false;
+            let base = driver.matcher.program.base_variant();
+            assert_ne!(
+                base.lane_scan_program().unwrap().direct_open_head_exit_mask,
+                0
+            );
+            let (mut yields, mut max_step_work) = (0usize, 0u64);
+            loop {
+                let before = scan_work(driver.scratch.as_ref().unwrap());
+                let step = driver.step(policy, None)?;
+                max_step_work = max_step_work
+                    .max(scan_work(driver.scratch.as_ref().unwrap()) - before);
+                if step == ComputeStep::Complete {
+                    break;
+                }
+                yields += 1;
+                assert!(yields <= rows * 4, "open-head scan must complete");
+            }
+            let scratch = driver.scratch.as_ref().unwrap();
+            let (work, cursor, live) = (
+                scan_work(scratch),
+                scratch.cursor.row_idx,
+                scratch.has_live_continuation(),
+            );
+            driver.flush_output(rows, false, None)?;
+            let counts = (!driver.pending_output.is_empty())
+                .then(|| {
+                    driver
+                        .concat_output()
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .unwrap_or_default();
+            Ok((counts, cursor, live, yields, work, max_step_work))
+        };
+
+        let rows = 512;
+        let alt_a: Vec<bool> = (0..rows).map(|i| i % 2 == 0).collect();
+        let mut prefix_b = vec![false; rows];
+        prefix_b[1] = true;
+        for (name, b, expected) in [
+            ("exit_free", vec![false; rows], vec![]),
+            ("prefix_match", prefix_b, vec![2i64]),
+        ] {
+            let (ref_counts, ref_cursor, ref_live, ref_yields, _, _) =
+                run(alt_a.clone(), b.clone(), YieldPolicy::Disabled)?;
+            assert_eq!((&ref_counts, ref_yields), (&expected, 0), "{name}");
+            let (counts, cursor, live, yields, work, max_step_work) =
+                run(alt_a.clone(), b, YieldPolicy::from_test_budget(BUDGET))?;
+            assert_eq!(
+                (counts, cursor, live),
+                (ref_counts, ref_cursor, ref_live),
+                "{name}"
+            );
+            assert!(yields > 0, "{name}: cooperative yield must fire");
+            assert!(
+                max_step_work <= (BUDGET as u64) * 4,
+                "{name}: max_step_work={max_step_work}"
+            );
+            assert!(work <= (rows as u64) * 16, "{name}: quadratic work={work}");
+        }
         Ok(())
     }
 }
