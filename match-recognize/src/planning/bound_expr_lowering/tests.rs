@@ -2573,19 +2573,26 @@ async fn prev_next_excluded_masks_halo_rows_and_preserves_exclusions() -> Result
     let src = "WITH t(seq) AS (VALUES (1), (2), (3))";
     let def_sql = format!(
         "{src} SELECT seq FROM t MATCH_RECOGNIZE (ORDER BY seq ALL ROWS PER MATCH \
-         PATTERN (A) DEFINE A AS seq = 2 AND NEXT(EXCLUDED(), 1) IS NULL)"
+         PATTERN (A) DEFINE A AS seq = 2 AND NEXT(EXCLUDED(), 1) IS NULL) ORDER BY seq"
     );
     let define = ctx.sql(&def_sql).await?.collect().await?;
     assert_batches_eq!(
         ["+-----+", "| seq |", "+-----+", "| 2   |", "+-----+"],
         &define
     );
-    let halo: &[&str] = &[
+    let one_halo: &[&str] = &[
         "+---+---+",
         "| p | n |",
         "+---+---+",
         "|   |   |",
         "+---+---+",
+    ];
+    let all_halo: &[&str] = &[
+        "+-----+---+---+",
+        "| seq | p | n |",
+        "+-----+---+---+",
+        "| 2   |   |   |",
+        "+-----+---+---+",
     ];
     let one_in: &[&str] = &[
         "+------+---+",
@@ -2595,24 +2602,29 @@ async fn prev_next_excluded_masks_halo_rows_and_preserves_exclusions() -> Result
         "+------+---+",
     ];
     let all_in: &[&str] = &[
-        "+------+------+",
-        "| p    | n    |",
-        "+------+------+",
-        "|      | true |",
-        "| true |      |",
-        "+------+------+",
+        "+-----+------+------+",
+        "| seq | p    | n    |",
+        "+-----+------+------+",
+        "| 1   |      | true |",
+        "| 3   | true |      |",
+        "+-----+------+------+",
     ];
     let excl_def = "A AS seq = 1, B AS seq = 2, C AS seq = 3";
-    for (rows, pat, def, exp) in [
-        ("ONE ROW PER MATCH", "(A)", "A AS seq = 2", halo),
-        ("ALL ROWS PER MATCH", "(A)", "A AS seq = 2", halo),
-        ("ONE ROW PER MATCH", "(A ({- B -}) C)", excl_def, one_in),
-        ("ALL ROWS PER MATCH", "(A ({- B -}) C)", excl_def, all_in),
+    for (all_rows, pat, def, exp) in [
+        (false, "(A)", "A AS seq = 2", one_halo),
+        (true, "(A)", "A AS seq = 2", all_halo),
+        (false, "(A ({- B -}) C)", excl_def, one_in),
+        (true, "(A ({- B -}) C)", excl_def, all_in),
     ] {
+        let (proj, rows, order) = if all_rows {
+            ("seq, p, n", "ALL ROWS PER MATCH", "ORDER BY seq")
+        } else {
+            ("p, n", "ONE ROW PER MATCH", "ORDER BY p, n")
+        };
         let sql = format!(
-            "{src} SELECT p, n FROM t MATCH_RECOGNIZE (ORDER BY seq \
+            "{src} SELECT {proj} FROM t MATCH_RECOGNIZE (ORDER BY seq \
              MEASURES PREV(EXCLUDED(), 1) AS p, NEXT(EXCLUDED(), 1) AS n \
-             {rows} PATTERN {pat} DEFINE {def})"
+             {rows} PATTERN {pat} DEFINE {def}) {order}"
         );
         let out = ctx.sql(&sql).await?.collect().await?;
         assert_batches_eq!(exp, &out);
