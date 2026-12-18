@@ -108,6 +108,7 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
         // Direct suffixes may be parked between ordinary candidate transactions.
         self.scan_ctx.direct_suffix = None;
         self.scan_ctx.static_start_search = None;
+        self.scan_ctx.direct_skip_until = 0;
         self.scan_ctx.head_mode = HeadProviderMode::Full;
         self.scan_ctx.collection.poison();
         Err(primary_error)
@@ -423,7 +424,17 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                 SkipDirect::AtRow(row) if row == self.row_idx => {
                     self.skip_direct = SkipDirect::None;
                 }
-                SkipDirect::Until(end) if self.row_idx < end => {}
+                SkipDirect::Until(end)
+                    if !self.setup.final_flush && self.row_idx < end =>
+                {
+                    self.scan_ctx.direct_skip_until =
+                        self.scan_ctx.direct_skip_until.max(end);
+                }
+                _ if !self.setup.final_flush
+                    && self.row_idx < self.scan_ctx.direct_skip_until =>
+                {
+                    self.skip_direct = SkipDirect::None;
+                }
                 _ => {
                     self.skip_direct = SkipDirect::None;
                     match self.drive_direct_window()? {
@@ -435,7 +446,14 @@ impl<'a, 'matcher> MatchAwareCandidates<'a, 'matcher> {
                                 self.yield_progress(ComputeStep::Yield)?,
                             ));
                         }
-                        direct::DirectStop::Handoff => {}
+                        direct::DirectStop::Handoff => {
+                            if !self.setup.final_flush
+                                && let SkipDirect::Until(end) = self.skip_direct
+                            {
+                                self.scan_ctx.direct_skip_until =
+                                    self.scan_ctx.direct_skip_until.max(end);
+                            }
+                        }
                     }
                 }
             }
@@ -1910,7 +1928,6 @@ bounded_ab2: direct=10 starts=1 live=true matches=10"
         use datafusion::arrow::array::AsArray;
         use datafusion::arrow::datatypes::Int64Type;
 
-        const BUDGET: usize = 64;
         let run = |a: Vec<bool>, b: Vec<bool>, policy: YieldPolicy| -> Result<_> {
             let rows = a.len();
             let mut driver = direct_counts_ab_driver(a, b, ab_pattern(), true)?;
@@ -1963,20 +1980,69 @@ bounded_ab2: direct=10 starts=1 live=true matches=10"
             let (ref_counts, ref_cursor, ref_live, ref_yields, _, _) =
                 run(alt_a.clone(), b.clone(), YieldPolicy::Disabled)?;
             assert_eq!((&ref_counts, ref_yields), (&expected, 0), "{name}");
-            let (counts, cursor, live, yields, work, max_step_work) =
-                run(alt_a.clone(), b, YieldPolicy::from_test_budget(BUDGET))?;
-            assert_eq!(
-                (counts, cursor, live),
-                (ref_counts, ref_cursor, ref_live),
-                "{name}"
-            );
-            assert!(yields > 0, "{name}: cooperative yield must fire");
-            assert!(
-                max_step_work <= (BUDGET as u64) * 4,
-                "{name}: max_step_work={max_step_work}"
-            );
-            assert!(work <= (rows as u64) * 16, "{name}: quadratic work={work}");
+            for budget in [64, rows] {
+                let (counts, cursor, live, yields, work, max_step_work) = run(
+                    alt_a.clone(),
+                    b.clone(),
+                    YieldPolicy::from_test_budget(budget),
+                )?;
+                assert_eq!(
+                    (&counts, cursor, live),
+                    (&ref_counts, ref_cursor, ref_live),
+                    "{name} budget={budget}"
+                );
+                assert!(
+                    yields > 0,
+                    "{name} budget={budget}: cooperative yield must fire"
+                );
+                assert!(
+                    max_step_work <= (budget as u64) * 4,
+                    "{name} budget={budget}: max_step_work={max_step_work}"
+                );
+                assert!(
+                    work <= (rows as u64) * 16,
+                    "{name} budget={budget}: quadratic work={work}"
+                );
+            }
         }
+
+        // Switching to `final_flush = true` after an open-head handoff must
+        // still allow EOF direct scanning over the remaining rows.
+        let mut eof_b = vec![false; rows];
+        eof_b[rows / 2 + 1] = true;
+        let mut driver = direct_counts_ab_driver(alt_a, eof_b, ab_pattern(), true)?;
+        driver.final_flush = false;
+        driver.enable_matcher_metrics();
+        assert_eq!(
+            driver.step(YieldPolicy::from_test_budget(64), None)?,
+            ComputeStep::Yield
+        );
+        let scratch = driver.scratch.as_ref().unwrap();
+        assert_eq!(scratch.direct_skip_until, rows);
+        assert!(scratch.cursor.row_idx < rows / 2);
+        assert_eq!(driver.metrics.route_scan_continuous.value(), 0);
+        let starts_after_open = driver.metrics.candidate_starts.value();
+        assert!(starts_after_open > 0);
+
+        driver.final_flush = true;
+        driver.head_generation =
+            CollectionHeadGeneration::new(driver.head_generation.get() + 1);
+        assert_eq!(
+            driver.step(YieldPolicy::Disabled, None)?,
+            ComputeStep::Complete
+        );
+        assert!(driver.metrics.route_scan_continuous.value() > 0);
+        assert_eq!(driver.metrics.candidate_starts.value(), starts_after_open);
+        driver.flush_output(rows, true, None)?;
+        assert_eq!(
+            driver
+                .concat_output()
+                .column(0)
+                .as_primitive::<Int64Type>()
+                .values()
+                .as_ref(),
+            &[2i64]
+        );
         Ok(())
     }
 }

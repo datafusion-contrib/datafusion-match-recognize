@@ -58,6 +58,8 @@ pub(crate) struct ScanContext {
         crate::execution::matching::row_loop::continuation::NextMatchCursor,
     pub(crate) suffix_cursor: Option<usize>,
     pub(crate) suffix_start: Option<usize>,
+    /// Exclusive open-head row watermark until which direct scanning is skipped.
+    pub(crate) direct_skip_until: usize,
     pub(crate) static_start_search:
         Option<super::super::lane_scan::start_search::StaticStartSearch>,
     // The scan owns one stable resource set across candidate starts and yields.
@@ -469,6 +471,7 @@ impl ScanContext {
             cursor: Default::default(),
             suffix_cursor: None,
             suffix_start: None,
+            direct_skip_until: 0,
             static_start_search: None,
             resources,
             continuation: None,
@@ -699,6 +702,7 @@ impl ScanContext {
         self.static_start_search = None;
         self.suffix_cursor = None;
         self.suffix_start = None;
+        self.direct_skip_until = 0;
 
         self.cursor = Default::default();
         self.collection.clear();
