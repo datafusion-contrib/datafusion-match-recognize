@@ -1238,20 +1238,7 @@ mod tests {
 
     #[test]
     fn bench_iteration_samples_emit_null_row_count_before_first_success() {
-        let query = BenchmarkQuery {
-            id: None,
-            name: "sample.sql".into(),
-            sql: "SELECT 1".into(),
-            source: QuerySource::Stdin,
-            conditions: Vec::new(),
-            suite: Default::default(),
-            group: None,
-            tier: Default::default(),
-            diagnostic_target: None,
-            diagnostic_control: None,
-            presort: None,
-            is_sql_test: false,
-        };
+        let query = BenchmarkQuery::plain("sample.sql", "SELECT 1", QuerySource::Stdin);
 
         let failed = BenchIterationSamples::default()
             .query_result(&query, Duration::ZERO)
@@ -1526,20 +1513,10 @@ mod tests {
         .unwrap();
         let command = |selector: &str| {
             QueryCommand::Query(BenchmarkQuery {
-                id: None,
-                name: selector.into(),
-                sql: "SELECT 1".into(),
-                source: QuerySource::Stdin,
-                conditions: Vec::new(),
-                suite: Default::default(),
-                group: None,
-                tier: Default::default(),
-                diagnostic_target: None,
                 diagnostic_control: Some(Box::new(
                     DiagnosticControl::parse(selector).unwrap(),
                 )),
-                presort: None,
-                is_sql_test: false,
+                ..BenchmarkQuery::plain(selector, "SELECT 1", QuerySource::Stdin)
             })
         };
         for (commands, first, second, name) in [

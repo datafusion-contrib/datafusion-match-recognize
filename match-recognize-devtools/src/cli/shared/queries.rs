@@ -32,7 +32,7 @@ use sqllogictest::{
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::fs;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// Benchmark query definitions used by all matchtool subcommands.
@@ -54,6 +54,27 @@ pub struct BenchmarkQuery {
 }
 
 impl BenchmarkQuery {
+    pub fn plain(
+        name: impl Into<String>,
+        sql: impl Into<String>,
+        source: QuerySource,
+    ) -> Self {
+        Self {
+            id: None,
+            name: name.into(),
+            sql: sql.into(),
+            source,
+            conditions: Vec::new(),
+            suite: BenchmarkSuite::Core,
+            group: None,
+            tier: BenchmarkTier::Portable,
+            diagnostic_target: None,
+            diagnostic_control: None,
+            presort: None,
+            is_sql_test: false,
+        }
+    }
+
     pub fn display_id(&self, fallback_index: usize) -> String {
         self.id
             .clone()
@@ -428,6 +449,16 @@ pub struct QueryResolutionOptions {
     pub suite: BenchmarkSuiteSelection,
     /// Cross-engine compatibility tier filter applied to built-in selections.
     pub tier: BenchmarkTierFilter,
+}
+
+impl QueryResolutionOptions {
+    pub fn prepare_sql(&self, sql: &str) -> String {
+        if self.strip_trailing_limit {
+            strip_trailing_limit(sql)
+        } else {
+            sql.to_owned()
+        }
+    }
 }
 
 impl Default for QueryResolutionOptions {
@@ -827,39 +858,12 @@ fn derive_query_name_from_slt(path: &Path) -> String {
     derive_query_name_from_filename(path)
 }
 
-fn parse_filename_prefix(path: &Path) -> Option<(char, usize, String)> {
-    let mut stem = path.file_stem()?.to_str()?.to_string();
-    if stem.ends_with(".slt") {
-        stem.truncate(stem.len() - ".slt".len());
-    }
-    let mut chars = stem.chars().peekable();
-    let prefix = chars.next()?;
-    if !matches!(prefix.to_ascii_uppercase(), 'C' | 'D' | 'Q') {
-        return None;
-    }
-    let mut digits = String::new();
-    while let Some(&c) = chars.peek() {
-        if c.is_ascii_digit() {
-            digits.push(c);
-            chars.next();
-        } else {
-            break;
-        }
-    }
-    if digits.is_empty() {
-        return None;
-    }
-    let num: usize = digits.parse().ok()?;
-    if let Some(&next) = chars.peek()
-        && next != '_'
-    {
-        return None;
-    }
-    if chars.peek() == Some(&'_') {
-        chars.next();
-    }
-    let rest: String = chars.collect();
-    Some((prefix.to_ascii_uppercase(), num, rest))
+fn parse_filename_prefix(path: &Path) -> Option<(char, usize, &str)> {
+    let stem = path.file_stem()?.to_str()?;
+    let stem = stem.strip_suffix(".slt").unwrap_or(stem);
+    let (id, rest) = stem.split_once('_').unwrap_or((stem, ""));
+    let (prefix, num) = parse_single_named_id(id)?;
+    Some((prefix, num, rest))
 }
 
 fn derive_query_id_from_filename(path: &Path) -> Option<String> {
@@ -897,6 +901,18 @@ fn derive_query_name_from_filename(path: &Path) -> String {
     }
 }
 
+fn bidirectional_range(start: usize, end: usize) -> impl Iterator<Item = usize> {
+    let descending = start > end;
+    let mut range = start.min(end)..=start.max(end);
+    std::iter::from_fn(move || {
+        if descending {
+            range.next_back()
+        } else {
+            range.next()
+        }
+    })
+}
+
 fn parse_query_part(
     part: &str,
 ) -> Result<impl Iterator<Item = usize>, std::num::ParseIntError> {
@@ -906,15 +922,7 @@ fn parse_query_part(
         let number = part.parse::<usize>()?;
         (number, number)
     };
-    let descending = start > end;
-    let mut range = start.min(end)..=start.max(end);
-    Ok(std::iter::from_fn(move || {
-        if descending {
-            range.next_back()
-        } else {
-            range.next()
-        }
-    }))
+    Ok(bidirectional_range(start, end))
 }
 
 fn parse_single_named_id(token: &str) -> Option<(char, usize)> {
@@ -931,48 +939,29 @@ fn parse_single_named_id(token: &str) -> Option<(char, usize)> {
     Some((prefix.to_ascii_uppercase(), num))
 }
 
-fn parse_named_id_part(part: &str) -> Option<Vec<(char, usize)>> {
+fn parse_named_id_part(part: &str) -> Option<impl Iterator<Item = (char, usize)>> {
     let trimmed = part.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some((start_raw, end_raw)) = trimmed.split_once('-') {
+    let (prefix, start, end) = if let Some((start_raw, end_raw)) = trimmed.split_once('-')
+    {
         let (prefix, start) = parse_single_named_id(start_raw.trim())?;
-        let end =
-            if let Some((end_prefix, end_num)) = parse_single_named_id(end_raw.trim()) {
-                if end_prefix != prefix {
-                    return None;
-                }
-                end_num
-            } else {
-                let digits = end_raw.trim();
-                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                    return None;
-                }
-                digits.parse::<usize>().ok()?
-            };
-        let span = start.abs_diff(end);
-        // Guard against pathological ranges like C1-9999999999999999.
-        if span > 10_000 {
-            return Some(vec![(prefix, start), (prefix, end)]);
-        }
-        let ids = if start <= end {
-            (start..=end).map(|n| (prefix, n)).collect()
+        let end_raw = end_raw.trim();
+        let end = if let Some((end_prefix, end_num)) = parse_single_named_id(end_raw) {
+            if end_prefix != prefix {
+                return None;
+            }
+            end_num
         } else {
-            (end..=start).rev().map(|n| (prefix, n)).collect()
+            if end_raw.is_empty() || !end_raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            end_raw.parse::<usize>().ok()?
         };
-        Some(ids)
+        (prefix, start, end)
     } else {
-        parse_single_named_id(trimmed).map(|id| vec![id])
-    }
-}
-
-fn parse_named_id_selector(raw: &str) -> Option<Vec<(char, usize)>> {
-    let mut ids = Vec::new();
-    for part in raw.split(',') {
-        ids.extend(parse_named_id_part(part)?);
-    }
-    (!ids.is_empty()).then_some(ids)
+        let (prefix, num) = parse_single_named_id(trimmed)?;
+        (prefix, num, num)
+    };
+    Some(bidirectional_range(start, end).map(move |num| (prefix, num)))
 }
 
 pub fn resolve_queries_with_options(
@@ -1082,24 +1071,13 @@ fn resolve_queries_with_benchmark_groups(
                 buf
             };
 
-            resolved.commands.push(QueryCommand::Query(BenchmarkQuery {
-                id: None,
-                name: "STDIN query".to_string(),
-                sql: if options.strip_trailing_limit {
-                    strip_trailing_limit(&sql)
-                } else {
-                    sql
-                },
-                source: QuerySource::Stdin,
-                conditions: Vec::new(),
-                suite: BenchmarkSuite::Core,
-                group: None,
-                tier: BenchmarkTier::Portable,
-                diagnostic_target: None,
-                diagnostic_control: None,
-                presort: None,
-                is_sql_test: false,
-            }));
+            resolved
+                .commands
+                .push(QueryCommand::Query(BenchmarkQuery::plain(
+                    "STDIN query",
+                    options.prepare_sql(&sql),
+                    QuerySource::Stdin,
+                )));
             continue;
         }
 
@@ -1149,30 +1127,23 @@ fn resolve_queries_with_benchmark_groups(
                     .and_then(|f| f.to_str())
                     .unwrap_or("custom query");
                 resolved.input_paths.insert(path.clone());
-                resolved.commands.push(QueryCommand::Query(BenchmarkQuery {
-                    id: None,
-                    name: label.to_string(),
-                    sql: if options.strip_trailing_limit {
-                        strip_trailing_limit(&sql)
-                    } else {
-                        sql
-                    },
-                    source: QuerySource::File(path),
-                    conditions: Vec::new(),
-                    suite: BenchmarkSuite::Core,
-                    group: None,
-                    tier: BenchmarkTier::Portable,
-                    diagnostic_target: None,
-                    diagnostic_control: None,
-                    presort: None,
-                    is_sql_test: false,
-                }));
+                resolved
+                    .commands
+                    .push(QueryCommand::Query(BenchmarkQuery::plain(
+                        label,
+                        options.prepare_sql(&sql),
+                        QuerySource::File(path),
+                    )));
             }
             continue;
         }
 
-        if let Some(named_ids) = parse_named_id_selector(raw) {
-            for (prefix, num) in named_ids {
+        if let Some(parts) = raw
+            .split(',')
+            .map(parse_named_id_part)
+            .collect::<Option<Vec<_>>>()
+        {
+            for (prefix, num) in parts.into_iter().flatten() {
                 let Some(&idx) = id_lookup.get(&(prefix, num)) else {
                     anyhow::bail!(
                         "Unknown built-in query ID '{prefix}{num:02}'; run 'matchtool bench --list' to list available IDs"
@@ -1201,26 +1172,15 @@ fn resolve_queries_with_benchmark_groups(
         };
         inline_counter += 1;
 
-        resolved.commands.push(QueryCommand::Query(BenchmarkQuery {
-            id: None,
-            name: inline_label.clone(),
-            sql: if options.strip_trailing_limit {
-                strip_trailing_limit(raw)
-            } else {
-                raw.to_string()
-            },
-            source: QuerySource::Inline {
-                label: inline_label,
-            },
-            conditions: Vec::new(),
-            suite: BenchmarkSuite::Core,
-            group: None,
-            tier: BenchmarkTier::Portable,
-            diagnostic_target: None,
-            diagnostic_control: None,
-            presort: None,
-            is_sql_test: false,
-        }));
+        resolved
+            .commands
+            .push(QueryCommand::Query(BenchmarkQuery::plain(
+                inline_label.clone(),
+                options.prepare_sql(raw),
+                QuerySource::Inline {
+                    label: inline_label,
+                },
+            )));
     }
 
     Ok(resolved)
@@ -1244,43 +1204,23 @@ fn validate_query_path_dataset(
             absolute_path.strip_prefix(canonical_root).ok()
         })
         .unwrap_or(classification_path);
-    if path_uses_tpcds(dataset_path) && !matches!(dataset, TpcDataset::Tpcds) {
-        anyhow::bail!(
+    if path_uses_tpcds(dataset_path) {
+        anyhow::ensure!(
+            matches!(dataset, TpcDataset::Tpcds),
             "Query path '{}' is under a TPC-DS path; rerun with --dataset tpcds",
             path.display()
         );
-    }
-    if path_uses_tpch_benchmark_corpus(dataset_path)
-        && !matches!(dataset, TpcDataset::Tpch)
+    } else if dataset_path
+        .components()
+        .any(|c| c.as_os_str() == "benchmarks")
     {
-        anyhow::bail!(
+        anyhow::ensure!(
+            matches!(dataset, TpcDataset::Tpch),
             "Query path '{}' is under the TPC-H benchmark query corpus; rerun with --dataset tpch",
             path.display()
         );
     }
     Ok(())
-}
-
-fn path_uses_tpch_benchmark_corpus(path: &Path) -> bool {
-    let components: Vec<_> = path
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(value) => value.to_str(),
-            _ => None,
-        })
-        .collect();
-
-    if let Some(index) = components
-        .windows(2)
-        .position(|window| window == ["compatibility", "benchmarks"])
-    {
-        return components.get(index + 2) != Some(&"tpcds");
-    }
-
-    components
-        .iter()
-        .position(|component| *component == "benchmarks")
-        .is_some_and(|index| components.get(index + 1) != Some(&"tpcds"))
 }
 
 fn ensure_supported_connection_and_retry(
@@ -1357,12 +1297,6 @@ fn load_slt_group(
                 expected,
                 retry,
             } => {
-                let source_path = Path::new(loc.file());
-                validate_query_path_dataset(
-                    source_path,
-                    workspace_root,
-                    options.dataset,
-                )?;
                 ensure_supported_connection_and_retry(
                     path,
                     &loc,
@@ -1375,7 +1309,7 @@ fn load_slt_group(
                     );
                 }
                 comments.clear();
-                let file_name = source_path
+                let file_name = Path::new(loc.file())
                     .file_stem()
                     .and_then(|name| name.to_str())
                     .unwrap_or("unknown")
@@ -1394,12 +1328,6 @@ fn load_slt_group(
                 expected,
                 retry,
             } => {
-                let source_path = PathBuf::from(loc.file());
-                validate_query_path_dataset(
-                    &source_path,
-                    workspace_root,
-                    options.dataset,
-                )?;
                 ensure_supported_connection_and_retry(
                     path,
                     &loc,
@@ -1411,6 +1339,7 @@ fn load_slt_group(
                         "Unsupported query expectation at {loc}; expected-error queries cannot be selected as workloads"
                     );
                 }
+                let source_path = PathBuf::from(loc.file());
                 let file_name = source_path
                     .file_stem()
                     .and_then(|name| name.to_str())
@@ -1426,22 +1355,13 @@ fn load_slt_group(
                     format!("{file_name}#{query_num}")
                 };
                 commands.push(QueryCommand::Query(BenchmarkQuery {
-                    id: None,
-                    name,
-                    sql: if options.strip_trailing_limit {
-                        strip_trailing_limit(&sql)
-                    } else {
-                        sql
-                    },
-                    source: QuerySource::File(source_path),
                     conditions,
-                    suite: BenchmarkSuite::Core,
-                    group: None,
-                    tier: BenchmarkTier::Portable,
-                    diagnostic_target: None,
-                    diagnostic_control: None,
-                    presort: None,
                     is_sql_test: true,
+                    ..BenchmarkQuery::plain(
+                        name,
+                        options.prepare_sql(&sql),
+                        QuerySource::File(source_path),
+                    )
                 }));
             }
             Record::Injected(Injected::BeginInclude(included_path)) => {
