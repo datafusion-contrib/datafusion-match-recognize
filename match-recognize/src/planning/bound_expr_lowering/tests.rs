@@ -2606,8 +2606,8 @@ async fn prev_next_excluded_masks_halo_rows_and_preserves_exclusions() -> Result
     for (rows, pat, def, exp) in [
         ("ONE ROW PER MATCH", "(A)", "A AS seq = 2", halo),
         ("ALL ROWS PER MATCH", "(A)", "A AS seq = 2", halo),
-        ("ONE ROW PER MATCH", "(A {- B -} C)", excl_def, one_in),
-        ("ALL ROWS PER MATCH", "(A {- B -} C)", excl_def, all_in),
+        ("ONE ROW PER MATCH", "(A ({- B -}) C)", excl_def, one_in),
+        ("ALL ROWS PER MATCH", "(A ({- B -}) C)", excl_def, all_in),
     ] {
         let sql = format!(
             "{src} SELECT p, n FROM t MATCH_RECOGNIZE (ORDER BY seq \
