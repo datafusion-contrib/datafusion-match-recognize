@@ -482,6 +482,30 @@ fn compile_operation(
         }
         window.fun = AggregateUDF(target_udaf);
     }
+    if let AggregateUDF(udaf) = &window.fun
+        && NavigationKind::from_aggregate_udf(udaf).is_some_and(NavigationKind::is_shift)
+        && matches!(window.params.args.len(), 4 | 6)
+        && literal_nonnegative_u64(&window.params.args[1]) == Some(0)
+        && !matches!(
+            &window.params.args[3],
+            Expr::Literal(ScalarValue::Boolean(Some(true)), _)
+        )
+    {
+        // Zero-offset PREV/NEXT only reads an anchor row, so filtering by the
+        // anchor mask prevents evaluating fallible or volatile inputs on
+        // non-anchor candidate rows.
+        let anchor = window.params.args[3].clone();
+        let filter = match window.params.filter.take() {
+            None => Box::new(anchor),
+            Some(existing) if *existing == anchor && !existing.is_volatile() => existing,
+            Some(existing) => Box::new(Expr::Case(Case::new(
+                None,
+                vec![(existing, Box::new(anchor))],
+                Some(Box::new(lit(false))),
+            ))),
+        };
+        window.params.filter = Some(filter);
+    }
     // Display names can omit casts. Give each operation its own result name,
     // avoiding even qualified history fields when predicates bind the name.
     let mut result_name = format!("__mr_deferred_result_{index}");
@@ -1531,6 +1555,130 @@ mod tests {
                 assert_eq!(w.params.window_frame, causal_window_frame());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_offset_shift_installs_anchor_filter_before_halo_protection() -> Result<()> {
+        let mask_col = classifier_bits_col_name("A");
+        let schema = Arc::new(DFSchema::try_from(Schema::new(vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new(mask_col.as_str(), DataType::Boolean, true),
+            Field::new("keep", DataType::Boolean, true),
+        ]))?);
+        let (x, anchor, keep) = (col("x"), col(mask_col.as_str()), col("keep"));
+        let op_filter = |expr: Expr| -> Result<Option<Expr>> {
+            let op = compile_operation(0, expr, &schema)?;
+            let Expr::WindowFunction(w) = op.expr() else {
+                panic!("expected window operation, got {:?}", op.expr());
+            };
+            Ok(w.params.filter.as_deref().cloned())
+        };
+        let win = |udaf, args: Vec<Expr>, filter: Option<Expr>| {
+            let mut w = WindowFunction::new(AggregateUDF(udaf), args);
+            w.params.filter = filter.map(Box::new);
+            Expr::WindowFunction(Box::new(w))
+        };
+
+        // 4-arg and 6-arg zero-offset PREV/NEXT (u64 and i64) install args[3].
+        for udaf in [mr_prev_udaf(), mr_next_udaf()] {
+            for offset in [lit(0_u64), lit(0_i64)] {
+                let args4 = vec![x.clone(), offset.clone(), lit(-1_i64), anchor.clone()];
+                assert_eq!(
+                    op_filter(win(udaf.clone(), args4, None))?,
+                    Some(anchor.clone())
+                );
+                let args6 = vec![
+                    x.clone(),
+                    offset,
+                    lit(-1_i64),
+                    anchor.clone(),
+                    lit(true),
+                    lit(0_u64),
+                ];
+                assert_eq!(
+                    op_filter(win(udaf.clone(), args6, None))?,
+                    Some(anchor.clone())
+                );
+            }
+            // Trivially true anchor mask does not add a filter.
+            let trivial = vec![x.clone(), lit(0_u64), lit(-1_i64), lit(true)];
+            assert_eq!(op_filter(win(udaf.clone(), trivial.clone(), None))?, None);
+            assert_eq!(
+                op_filter(win(udaf.clone(), trivial, Some(keep.clone())))?,
+                Some(keep.clone())
+            );
+            // Existing filter combines via searched CASE WHEN existing THEN anchor ELSE false END.
+            let with_existing = vec![x.clone(), lit(0_u64), lit(-1_i64), anchor.clone()];
+            let expected_combined = Expr::Case(Case::new(
+                None,
+                vec![(Box::new(keep.clone()), Box::new(anchor.clone()))],
+                Some(Box::new(lit(false))),
+            ));
+            assert_eq!(
+                op_filter(win(udaf.clone(), with_existing.clone(), Some(keep.clone())))?,
+                Some(expected_combined)
+            );
+            assert_eq!(
+                op_filter(win(udaf.clone(), with_existing, Some(anchor.clone())))?,
+                Some(anchor.clone())
+            );
+            // Non-zero offsets must keep non-anchor physical neighbors unfiltered.
+            for offset in [lit(1_u64), lit(1_i64)] {
+                let nonzero = vec![x.clone(), offset, lit(-1_i64), anchor.clone()];
+                assert_eq!(op_filter(win(udaf.clone(), nonzero, None))?, None);
+            }
+        }
+
+        // Halo protection wraps the installed anchor filter in searched CASE.
+        let input_schema = DFSchema::try_from(Schema::new(vec![Field::new(
+            "x",
+            DataType::Int64,
+            true,
+        )]))?;
+        let path_row = valid_match_row_expr();
+        let prev0 = win(
+            mr_prev_udaf(),
+            vec![
+                lit(10_i64) / x.clone(),
+                lit(0_u64),
+                lit(-1_i64),
+                anchor.clone(),
+            ],
+            None,
+        );
+        let next1 = win(
+            mr_next_udaf(),
+            vec![x, lit(1_u64), lit(0_i64), path_row.clone()],
+            None,
+        );
+        let sym = |n: &str| Pattern::Symbol(Symbol::Named(n.into()));
+        let program = LogicalMatchProgram::try_new(program_input(
+            Pattern::Concat(vec![sym("A"), sym("B")]),
+            vec![
+                LogicalSymbolInput::static_("A", lit(true)),
+                LogicalSymbolInput::deferred(
+                    "B",
+                    prev0.gt(lit(0_i64)).and(next1.gt(lit(0_i64))),
+                ),
+            ],
+        ))?;
+        let spec = compile_deferred_program(&program, &input_schema)?.expect("deferred");
+        assert_eq!(spec.operations().len(), 2);
+        let filters: Vec<Option<&Expr>> = spec
+            .operations()
+            .iter()
+            .map(|op| match op.expr() {
+                Expr::WindowFunction(w) => w.params.filter.as_deref(),
+                e => panic!("expected window operation, got {e:?}"),
+            })
+            .collect();
+        let expected_halo = Expr::Case(Case::new(
+            None,
+            vec![(Box::new(path_row), Box::new(anchor))],
+            Some(Box::new(lit(false))),
+        ));
+        assert_eq!(filters, vec![Some(&expected_halo), None]);
         Ok(())
     }
 }

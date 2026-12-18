@@ -978,3 +978,378 @@ fn many_symbol_history_skips_scans_and_releases_discarded_accumulators() -> Resu
     assert_eq!(pool.reserved(), 0);
     Ok(())
 }
+
+#[test]
+fn deferred_zero_offset_navigation_filters_non_anchor_rows_and_preserves_nonzero_shift()
+-> Result<()> {
+    use crate::core::{
+        AfterMatchSkip, MatchRecognizeOutputSpec, Pattern, RowsPerMatch, Symbol,
+        classifier_bits_col_name,
+    };
+    use crate::functions::udaf::{mr_next_udaf, mr_prev_udaf};
+    use crate::planning::logical::{
+        ExecutableMatchProgramInput, LogicalMatchOutput, LogicalMatchProgramInput,
+        LogicalSymbolInput, MatchRecognize,
+    };
+    use crate::planning::{
+        MatchCompilerOptions, SymbolRelationships, compile_match_program,
+    };
+    use datafusion::common::DFSchema;
+    use datafusion::logical_expr::expr::{WindowFunction, WindowFunctionDefinition};
+    use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
+    use datafusion::logical_expr::{EmptyRelation, Expr, LogicalPlan, col, lit};
+    use datafusion::physical_planner::DefaultPhysicalPlanner;
+    use datafusion::prelude::SessionContext;
+
+    let x = col("x");
+    let div = lit(10_i64) / x.clone();
+    let mask_a = col(classifier_bits_col_name("A"));
+    let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
+    let observed = Arc::clone(&seen);
+    let probe = create_udf(
+        "probe_anchor_x",
+        vec![DataType::Int64],
+        DataType::Int64,
+        Volatility::Volatile,
+        Arc::new(move |args: &[ColumnarValue]| {
+            let ColumnarValue::Array(array) = &args[0] else {
+                unreachable!("expected x array");
+            };
+            let values = array.as_any().downcast_ref::<Int64Array>().unwrap();
+            observed.lock().unwrap().extend_from_slice(values.values());
+            Ok(args[0].clone())
+        }),
+    )
+    .call(vec![x.clone()]);
+    let nav = |udaf: Arc<AggregateUDF>, args: Vec<Expr>| {
+        Expr::WindowFunction(Box::new(WindowFunction::new(
+            WindowFunctionDefinition::AggregateUDF(udaf),
+            args,
+        )))
+    };
+
+    let pred_b = nav(
+        mr_prev_udaf(),
+        vec![
+            div.clone(),
+            lit(0_u64),
+            lit(ScalarValue::Null),
+            mask_a.clone(),
+        ],
+    )
+    .gt(lit(0_i64));
+    let pred_c = nav(
+        mr_next_udaf(),
+        vec![div.clone(), lit(0_i64), lit(-1_i64), mask_a.clone()],
+    )
+    .lt(lit(0_i64));
+    let pred_d = nav(
+        mr_prev_udaf(),
+        vec![
+            div,
+            lit(0_u64),
+            lit(-1_i64),
+            mask_a.clone(),
+            lit(true),
+            lit(0_u64),
+        ],
+    )
+    .eq(lit(5_i64));
+    let pred_e = nav(
+        mr_prev_udaf(),
+        vec![x, lit(1_u64), lit(-1_i64), mask_a.clone()],
+    )
+    .eq(lit(10_i64));
+    let pred_f = nav(
+        mr_prev_udaf(),
+        vec![probe, lit(0_u64), lit(ScalarValue::Null), mask_a],
+    )
+    .eq(lit(10_i64));
+
+    let build = |sym_names: &[&str],
+                 defs: Vec<LogicalSymbolInput>|
+     -> Result<DeferredEvaluatorFactory> {
+        let field = Field::new("x", DataType::Int64, false);
+        let df_schema = Arc::new(DFSchema::try_from(Schema::new(vec![field.clone()]))?);
+        let input = LogicalPlan::EmptyRelation(EmptyRelation {
+            produce_one_row: false,
+            schema: Arc::clone(&df_schema),
+        });
+        let pattern = Pattern::Concat(
+            sym_names
+                .iter()
+                .map(|&name| Pattern::Symbol(Symbol::Named(name.into())))
+                .collect(),
+        );
+        let node = MatchRecognize::try_new(
+            input,
+            LogicalMatchProgramInput {
+                partition_by: vec![],
+                order_by: vec![],
+                after_skip: AfterMatchSkip::PastLastRow,
+                pattern,
+                symbols: defs,
+                match_aware: ExecutableMatchProgramInput::new(vec![], vec![]),
+                output: LogicalMatchOutput::rows(
+                    RowsPerMatch::OneRow,
+                    MatchRecognizeOutputSpec::new(vec![], vec![], vec![]),
+                ),
+                symbol_relationships: SymbolRelationships::default(),
+            },
+        )?;
+        let routed = compile_match_program(
+            node.program(),
+            df_schema.as_ref(),
+            MatchCompilerOptions::default(),
+        )?;
+        let spec = routed.deferred().expect("deferred program");
+        let schema = Arc::new(Schema::new(vec![field]));
+        let total = sym_names.len() + 1;
+        let symbols: Vec<_> = (1..total)
+            .map(|i| SymbolId::try_new(i, total).unwrap())
+            .collect();
+        let names: Vec<_> = std::iter::once(None)
+            .chain(sym_names.iter().map(|&n| Some(n.to_owned())))
+            .collect();
+        DeferredEvaluatorFactory::try_from_spec(
+            spec,
+            &DefaultPhysicalPlanner::default(),
+            &SessionContext::new().state(),
+            &PhysicalPlanningContext::default(),
+            &schema,
+            &symbols,
+            &names,
+        )
+    };
+
+    let halo_free = build(
+        &["A", "B", "C", "D", "F"],
+        vec![
+            LogicalSymbolInput::deferred("A", lit(true)),
+            LogicalSymbolInput::deferred("B", pred_b.clone()),
+            LogicalSymbolInput::deferred("C", pred_c),
+            LogicalSymbolInput::deferred("D", pred_d),
+            LogicalSymbolInput::deferred("F", pred_f),
+        ],
+    )?;
+    let with_halo = build(
+        &["A", "B", "C", "E"],
+        vec![
+            LogicalSymbolInput::deferred("A", lit(true)),
+            LogicalSymbolInput::deferred("B", pred_b),
+            LogicalSymbolInput::deferred("C", lit(true)),
+            LogicalSymbolInput::deferred("E", pred_e),
+        ],
+    )?;
+    // Filtered offset-0 PREV/NEXT are not built-in grouping-invariant aggregates.
+    assert!(
+        halo_free
+            .program
+            .operations
+            .iter()
+            .chain(&with_halo.program.operations)
+            .all(|op| !op.grouping_invariant)
+    );
+
+    let schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+    let coll = BatchCollection::try_new(
+        vec![RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![2, 10, 0, 10, 20, 0]))],
+        )?],
+        schema,
+    )?;
+    let eval = |factory: &DeferredEvaluatorFactory, nodes: &[PathNode]| -> Result<bool> {
+        let (pool, res) = memory(8 << 20);
+        let mut h = factory.candidate_history(&res)?;
+        let node = (nodes.len() - 1) as u32;
+        let total = factory.program.predicates.len();
+        let sym =
+            SymbolId::try_new(nodes[node as usize].step.sym.to_index(), total).unwrap();
+        h.begin(node, sym, 1)?;
+        let accepted = loop {
+            if let Some(accepted) = h.advance(&coll, nodes, 0, 0, 6, &mut |_| Ok(()))? {
+                break accepted;
+            }
+        };
+        drop(h);
+        assert_eq!(pool.reserved(), 0);
+        Ok(accepted)
+    };
+
+    // Halo-free offset-0 PREV/NEXT (4-arg, 6-arg compound, volatile) skip non-anchor rows.
+    assert!(eval(
+        &halo_free,
+        &[path_sym(1, 1, None, 0), path_sym(2, 2, Some(0), 1)]
+    )?);
+    assert!(eval(&halo_free, &[path_sym(2, 3, None, 0)])?);
+    assert!(!eval(
+        &halo_free,
+        &[path_sym(1, 1, None, 0), path_sym(2, 3, Some(0), 1)]
+    )?);
+    assert!(eval(
+        &halo_free,
+        &[
+            path_sym(0, 1, None, 0),
+            path_sym(1, 1, Some(0), 1),
+            path_sym(2, 4, Some(1), 2),
+        ]
+    )?);
+    assert!(!eval(
+        &halo_free,
+        &[path_sym(1, 1, None, 0), path_sym(2, 4, Some(0), 1)]
+    )?);
+    assert!(eval(
+        &halo_free,
+        &[path_sym(1, 1, None, 0), path_sym(2, 5, Some(0), 1)]
+    )?);
+    assert!(!eval(&halo_free, &[path_sym(2, 5, None, 0)])?);
+    assert_eq!(*seen.lock().unwrap(), vec![10]);
+
+    // Halo-protected offset-0 PREV still skips non-anchor rows, while non-zero
+    // PREV(A.x, 1) still observes non-anchor and pre-match physical neighbors.
+    assert!(eval(
+        &with_halo,
+        &[path_sym(1, 1, None, 0), path_sym(2, 2, Some(0), 1)]
+    )?);
+    assert!(eval(
+        &with_halo,
+        &[
+            path_sym(3, 3, None, 0),
+            path_sym(4, 1, Some(0), 1),
+            path_sym(5, 4, Some(1), 2),
+        ]
+    )?);
+    assert!(eval(
+        &with_halo,
+        &[path_sym(4, 1, None, 0), path_sym(5, 4, Some(0), 1)]
+    )?);
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn sql_deferred_zero_offset_navigation_filters_anchor_rows() -> Result<()> {
+    use datafusion::execution::SessionStateBuilder;
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new().with_default_features(),
+    )?;
+    for (values, pattern, define, expected) in [
+        (
+            "(1, 10), (2, 0)",
+            "A B",
+            "A AS x > 0, B AS PREV(10 / A.x, 0) > 0",
+            vec![(1_i64, "A"), (2, "B")],
+        ),
+        (
+            "(1, 0)",
+            "A? B",
+            "A AS x > 0, B AS PREV(10 / A.x, 0, -1) < 0",
+            vec![(1, "B")],
+        ),
+        (
+            "(1, 10), (2, 0)",
+            "A B",
+            "A AS x > 0, B AS NEXT(10 / A.x, 0) > 0",
+            vec![(1, "A"), (2, "B")],
+        ),
+        (
+            "(1, 0)",
+            "A? B",
+            "A AS x > 0, B AS NEXT(10 / A.x, 0, -1) < 0",
+            vec![(1, "B")],
+        ),
+        (
+            "(1, 2), (2, 10), (3, 0)",
+            "A A B",
+            "A AS x > 0, B AS PREV(FIRST(10 / A.x, 0), 0, -1) = 5",
+            vec![(1, "A"), (2, "A"), (3, "B")],
+        ),
+        (
+            "(1, 0)",
+            "A? B",
+            "A AS x > 0, B AS PREV(FIRST(10 / A.x, 0), 0, -1) < 0",
+            vec![(1, "B")],
+        ),
+        (
+            "(1, 10), (2, 0), (3, 0)",
+            "A B",
+            "A AS x > 0, B AS PREV(10 / A.x, 0) > 0 AND NEXT(B.x + MATCH_NUMBER(), 1) = 1",
+            vec![(1, "A"), (2, "B")],
+        ),
+        (
+            "(1, 10), (2, 20), (3, 30)",
+            "C A B",
+            "C AS x = 10, A AS x = 20, B AS PREV(A.x, 1) = 10",
+            vec![(1, "C"), (2, "A"), (3, "B")],
+        ),
+        (
+            "(1, 10), (2, 20), (3, 30)",
+            "C A B",
+            "C AS x = 10, A AS x = 20, B AS PREV(A.x + MATCH_NUMBER(), 1) = 11",
+            vec![(1, "C"), (2, "A"), (3, "B")],
+        ),
+    ] {
+        let sql = format!(
+            "WITH t(ord, x) AS (VALUES {values}) \
+             SELECT ord, cls FROM t \
+             MATCH_RECOGNIZE ( \
+                 ORDER BY ord \
+                 MEASURES CLASSIFIER() AS cls \
+                 ALL ROWS PER MATCH \
+                 PATTERN ({pattern}) \
+                 DEFINE {define} \
+             ) \
+             ORDER BY ord"
+        );
+        let batches = ctx.sql(&sql).await?.collect().await?;
+        let mut actual = Vec::new();
+        for batch in batches {
+            let ords = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let cls = batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for row in 0..batch.num_rows() {
+                actual.push((ords.value(row), cls.value(row).to_owned()));
+            }
+        }
+        let expected: Vec<(i64, String)> = expected
+            .into_iter()
+            .map(|(ord, sym)| (ord, sym.to_owned()))
+            .collect();
+        assert_eq!(actual, expected, "{sql}");
+    }
+
+    // Divide-by-zero on an actual anchor row must still raise an execution error.
+    let anchor_err = ctx
+        .sql(
+            "WITH t(ord, x) AS (VALUES (1, 0), (2, 10)) \
+             SELECT ord FROM t \
+             MATCH_RECOGNIZE ( \
+                 ORDER BY ord \
+                 ALL ROWS PER MATCH \
+                 PATTERN (A B) \
+                 DEFINE A AS x >= 0, B AS PREV(10 / A.x, 0) > 0 \
+             ) \
+             ORDER BY ord",
+        )
+        .await?
+        .collect()
+        .await
+        .expect_err("divide by zero on an actual anchor row must still fail");
+    assert!(
+        anchor_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("divide by zero"),
+        "{anchor_err}"
+    );
+    Ok(())
+}
