@@ -1939,16 +1939,16 @@ bounded_ab2: direct=10 starts=1 live=true matches=10"
                 scratch.has_live_continuation(),
             );
             driver.flush_output(rows, false, None)?;
-            let counts = (!driver.pending_output.is_empty())
-                .then(|| {
-                    driver
-                        .concat_output()
-                        .column(0)
-                        .as_primitive::<Int64Type>()
-                        .values()
-                        .to_vec()
-                })
-                .unwrap_or_default();
+            let counts = if driver.pending_output.is_empty() {
+                Vec::new()
+            } else {
+                driver
+                    .concat_output()
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .to_vec()
+            };
             Ok((counts, cursor, live, yields, work, max_step_work))
         };
 
