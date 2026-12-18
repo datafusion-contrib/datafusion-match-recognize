@@ -2534,3 +2534,88 @@ fn define_next_zero_offset_folds_to_causal_prev_without_compound_anchor() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn prev_next_masks_halo_excluded_only_for_nonzero_offsets() -> Result<()> {
+    let raw = col(MatchMetadataColumn::Excluded.as_ref());
+    let masked = functions::nullable_filtered_arg(valid_match_row_expr(), raw.clone());
+    let excl = BoundMatchExpr::Metadata(MatchMetadataFunction::Excluded);
+    for (clause, all_rows) in [
+        (SourceClause::Define { symbol: "A" }, false),
+        (SourceClause::Measures, false),
+        (SourceClause::Measures, true),
+    ] {
+        for (prev, off) in [(true, 0_i64), (true, 1), (false, 0), (false, 1)] {
+            let nav = nav_physical(prev, excl.clone(), Some(off.into()), None);
+            let value = match lower_test_expr(clause, all_rows, nav)?.expr {
+                Expr::AggregateFunction(a) => a.params.args[0].clone(),
+                Expr::WindowFunction(w) => w.params.args[0].clone(),
+                other => match find_window_exprs([&other]).as_slice() {
+                    [Expr::WindowFunction(w)] => w.params.args[0].clone(),
+                    _ => panic!("expected navigation expression: {other}"),
+                },
+            };
+            assert_eq!(&value, if off == 0 { &raw } else { &masked });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn prev_next_excluded_masks_halo_rows_and_preserves_exclusions() -> Result<()> {
+    use datafusion::common::assert_batches_eq;
+    use datafusion::execution::SessionStateBuilder;
+
+    let ctx = crate::new_match_recognize_context(
+        SessionStateBuilder::new().with_default_features(),
+    )?;
+    let src = "WITH t(seq) AS (VALUES (1), (2), (3))";
+    let def_sql = format!(
+        "{src} SELECT seq FROM t MATCH_RECOGNIZE (ORDER BY seq ALL ROWS PER MATCH \
+         PATTERN (A) DEFINE A AS seq = 2 AND NEXT(EXCLUDED(), 1) IS NULL)"
+    );
+    let define = ctx.sql(&def_sql).await?.collect().await?;
+    assert_batches_eq!(
+        ["+-----+", "| seq |", "+-----+", "| 2   |", "+-----+"],
+        &define
+    );
+    let halo: &[&str] = &[
+        "+---+---+",
+        "| p | n |",
+        "+---+---+",
+        "|   |   |",
+        "+---+---+",
+    ];
+    let one_in: &[&str] = &[
+        "+------+---+",
+        "| p    | n |",
+        "+------+---+",
+        "| true |   |",
+        "+------+---+",
+    ];
+    let all_in: &[&str] = &[
+        "+------+------+",
+        "| p    | n    |",
+        "+------+------+",
+        "|      | true |",
+        "| true |      |",
+        "+------+------+",
+    ];
+    let excl_def = "A AS seq = 1, B AS seq = 2, C AS seq = 3";
+    for (rows, pat, def, exp) in [
+        ("ONE ROW PER MATCH", "(A)", "A AS seq = 2", halo),
+        ("ALL ROWS PER MATCH", "(A)", "A AS seq = 2", halo),
+        ("ONE ROW PER MATCH", "(A {- B -} C)", excl_def, one_in),
+        ("ALL ROWS PER MATCH", "(A {- B -} C)", excl_def, all_in),
+    ] {
+        let sql = format!(
+            "{src} SELECT p, n FROM t MATCH_RECOGNIZE (ORDER BY seq \
+             MEASURES PREV(EXCLUDED(), 1) AS p, NEXT(EXCLUDED(), 1) AS n \
+             {rows} PATTERN {pat} DEFINE {def})"
+        );
+        let out = ctx.sql(&sql).await?.collect().await?;
+        assert_batches_eq!(exp, &out);
+    }
+    Ok(())
+}
