@@ -1125,7 +1125,8 @@ fn resolve_queries_with_benchmark_groups(
                 let label = path
                     .file_name()
                     .and_then(|f| f.to_str())
-                    .unwrap_or("custom query");
+                    .unwrap_or("custom query")
+                    .to_string();
                 resolved.input_paths.insert(path.clone());
                 resolved
                     .commands
