@@ -26,7 +26,8 @@ pub use datafusion_sql_testing::compare::normalize::{
     normalize_number, within_decimal_quantum,
 };
 pub use datafusion_sql_testing::slt::{
-    FileExecutionResult, TestStats, wildcard_column_validator,
+    FileExecutionResult, TestStats, harness_timeout, record_harness_timeout,
+    scope_harness_timeout, wildcard_column_validator, with_harness_timeout,
 };
 use datafusion_sqllogictest::{Filter, should_skip_record, value_normalizer};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -34,14 +35,12 @@ use sqllogictest::{
     AsyncDB, ColumnType, Condition, Injected, MakeConnection, Record, RecordOutput,
     Validator, parse_file, update_record_with_output,
 };
-use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use super::discovery::{
     active_content_filters, eligible_content_filters, is_root_scoped_filter,
@@ -51,39 +50,6 @@ use super::test_cases::{
     SqlTestParseError, derived_query_sql_by_line, is_derived_query_placeholder,
     parse_test_case_file, validate_completed_derived_queries,
 };
-
-tokio::task_local! {
-    // The SLT runner can accept or record DB errors as expectations. Preserve
-    // harness expiry independently across all connections for this file.
-    static HARNESS_TIMEOUT: OnceCell<String>;
-}
-
-pub(super) async fn with_harness_timeout<T>(
-    duration: Duration,
-    query: impl Future<Output = T>,
-) -> Result<T> {
-    tokio::time::timeout(duration, query).await.map_err(|_| {
-        let error = DataFusionError::Execution(format!(
-            "Query timed out after {}s",
-            duration.as_secs_f64()
-        ));
-        record_harness_timeout(&error);
-        error
-    })
-}
-
-pub(super) fn record_harness_timeout(error: &DataFusionError) {
-    let _ = HARNESS_TIMEOUT.try_with(|expired| {
-        expired.get_or_init(|| error.to_string());
-    });
-}
-
-fn harness_timeout() -> Option<String> {
-    HARNESS_TIMEOUT
-        .try_with(|expired| expired.get().cloned())
-        .ok()
-        .flatten()
-}
 
 fn file_timeout_error(path: &Path, message: String) -> DataFusionError {
     DataFusionError::Execution(format!("Test file {}: {message}", path.display()))
@@ -176,32 +142,26 @@ where
         move || make_connection(relative_path.clone(), pb.clone())
     });
 
-    let result = HARNESS_TIMEOUT
-        .scope(OnceCell::new(), async {
-            match mode {
-                SqllogictestFileMode::Check { filters } => {
-                    runner.with_column_validator(wildcard_column_validator);
-                    runner.with_normalizer(value_normalizer);
-                    runner.with_validator(validator);
-                    let result = run_records_in_runner(
-                        path,
-                        relative_path,
-                        records,
-                        runner,
-                        filters,
-                    )
-                    .await;
-                    match harness_timeout() {
-                        Some(message) => Err(file_timeout_error(&result.path, message)),
-                        None => Ok(result),
-                    }
-                }
-                SqllogictestFileMode::Complete => {
-                    update_test_file(path, records, placeholders, runner, validator).await
+    let result = scope_harness_timeout(async {
+        match mode {
+            SqllogictestFileMode::Check { filters } => {
+                runner.with_column_validator(wildcard_column_validator);
+                runner.with_normalizer(value_normalizer);
+                runner.with_validator(validator);
+                let result =
+                    run_records_in_runner(path, relative_path, records, runner, filters)
+                        .await;
+                match harness_timeout() {
+                    Some(message) => Err(file_timeout_error(&result.path, message)),
+                    None => Ok(result),
                 }
             }
-        })
-        .await;
+            SqllogictestFileMode::Complete => {
+                update_test_file(path, records, placeholders, runner, validator).await
+            }
+        }
+    })
+    .await;
     pb.finish_and_clear();
     result
 }
@@ -603,8 +563,11 @@ mod tests {
 
         async fn run(&mut self, sql: &str) -> Result<DBOutput<Self::ColumnType>> {
             if sql == "SELECT timeout;" {
-                return with_harness_timeout(Duration::ZERO, std::future::pending())
-                    .await;
+                return with_harness_timeout(
+                    std::time::Duration::ZERO,
+                    std::future::pending(),
+                )
+                .await;
             }
             Ok(DBOutput::Rows {
                 types: vec![DefaultColumnType::Integer],

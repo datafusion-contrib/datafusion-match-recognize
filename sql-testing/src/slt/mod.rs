@@ -23,19 +23,23 @@ pub mod explain;
 pub mod numeric;
 pub mod scratch;
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::future::Future;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result, exec_err};
+use datafusion::physical_plan::common::collect;
+use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion_sqllogictest::{
-    DFColumnType, DFOutput, convert_batches, convert_schema_to_types,
+    DFColumnType, DFOutput, DFSqlLogicTestError, convert_batches, convert_schema_to_types,
 };
 use futures::stream::{self, StreamExt};
 use sqllogictest::{
@@ -49,6 +53,52 @@ use self::numeric::{
 };
 
 const ERRS_PER_FILE_LIMIT: usize = 10;
+
+tokio::task_local! {
+    // The sqllogictest runner can accept or record DB errors as expectations.
+    // Preserve harness timeout expiry independently across all connections for a file.
+    static HARNESS_TIMEOUT: OnceCell<String>;
+}
+
+/// Run `future` inside a task-local timeout-tracking scope so query timeouts
+/// recorded via [`with_harness_timeout`] or [`record_harness_timeout`] cannot
+/// be swallowed by `sqllogictest` `statement error` / `query error` expectations.
+pub async fn scope_harness_timeout<F: Future>(future: F) -> F::Output {
+    HARNESS_TIMEOUT.scope(OnceCell::new(), future).await
+}
+
+/// Run `query` with a `duration` deadline, recording timeout expiry in the
+/// active [`scope_harness_timeout`] scope before returning an error.
+pub async fn with_harness_timeout<T>(
+    duration: Duration,
+    query: impl Future<Output = T>,
+) -> Result<T> {
+    tokio::time::timeout(duration, query).await.map_err(|_| {
+        let error = DataFusionError::Execution(format!(
+            "Query timed out after {}s",
+            duration.as_secs_f64()
+        ));
+        record_harness_timeout(&error);
+        error
+    })
+}
+
+/// Record a timeout error in the active [`scope_harness_timeout`] scope,
+/// preserving the first timeout message recorded for this file.
+pub fn record_harness_timeout(error: &DataFusionError) {
+    let _ = HARNESS_TIMEOUT.try_with(|expired| {
+        expired.get_or_init(|| error.to_string());
+    });
+}
+
+/// Return the recorded timeout message for the active [`scope_harness_timeout`]
+/// scope, if a query or engine timed out.
+pub fn harness_timeout() -> Option<String> {
+    HARNESS_TIMEOUT
+        .try_with(|expired| expired.get().cloned())
+        .ok()
+        .flatten()
+}
 
 /// Hook executing one SQL statement inside an [`SltRunner`] session.
 ///
@@ -215,32 +265,102 @@ impl SltConfig {
     }
 }
 
-struct SessionSltDb {
+/// [`sqllogictest::AsyncDB`] adapter wrapping any [`SqlSession`] (including
+/// DataFusion's [`SessionContext`]) with optional per-query timeouts, `EXPLAIN`
+/// error detection, binary-float precision tracking, workspace-root path
+/// normalization, and a lightweight per-query callback.
+pub struct SessionSltDb {
     session: Box<dyn SqlSession>,
     engine_name: String,
     workspace_root: Option<PathBuf>,
     validate_explain_errors: bool,
     query_timeout: Option<Duration>,
+    on_query: Option<Box<dyn FnMut(Duration) + Send>>,
+}
+
+impl SessionSltDb {
+    /// Construct a new adapter backed by `session` reporting `engine_name`.
+    pub fn new(
+        session: impl SqlSession + 'static,
+        engine_name: impl Into<String>,
+    ) -> Self {
+        Self::from_boxed(Box::new(session), engine_name)
+    }
+
+    /// Construct a new adapter from an already-boxed [`SqlSession`].
+    pub fn from_boxed(
+        session: Box<dyn SqlSession>,
+        engine_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            session,
+            engine_name: engine_name.into(),
+            workspace_root: None,
+            validate_explain_errors: true,
+            query_timeout: None,
+            on_query: None,
+        }
+    }
+
+    /// Normalize occurrences of `workspace_root` in returned cells to `"WORKSPACE_ROOT"`.
+    pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
+        self.workspace_root = Some(workspace_root.into());
+        self
+    }
+
+    /// Set an optional workspace root for path normalization.
+    pub fn with_optional_workspace_root(
+        mut self,
+        workspace_root: Option<PathBuf>,
+    ) -> Self {
+        self.workspace_root = workspace_root;
+        self
+    }
+
+    /// Enable or disable failing when `EXPLAIN` embeds `*_error` rows (default `true`).
+    pub fn with_validate_explain_errors(mut self, enabled: bool) -> Self {
+        self.validate_explain_errors = enabled;
+        self
+    }
+
+    /// Enforce a per-query timeout (recording expiry via [`with_harness_timeout`]).
+    pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
+        self.query_timeout = Some(timeout);
+        self
+    }
+
+    /// Set an optional per-query timeout.
+    pub fn with_optional_query_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.query_timeout = timeout;
+        self
+    }
+
+    /// Register a callback invoked after each query finishes with its elapsed duration.
+    pub fn with_on_query(
+        mut self,
+        callback: impl FnMut(Duration) + Send + 'static,
+    ) -> Self {
+        self.on_query = Some(Box::new(callback));
+        self
+    }
 }
 
 #[async_trait]
 impl AsyncDB for SessionSltDb {
-    type Error = DataFusionError;
+    type Error = DFSqlLogicTestError;
     type ColumnType = DFColumnType;
 
-    async fn run(&mut self, sql: &str) -> Result<DFOutput> {
+    async fn run(&mut self, sql: &str) -> std::result::Result<DFOutput, Self::Error> {
+        let started = Instant::now();
         let exec_fut = async {
             let df = self.session.execute(sql).await?;
-            let schema = df.schema().as_arrow().clone();
-            let batches = df.collect().await?;
-            if schema.fields().is_empty() {
-                return Ok::<
-                    (DFOutput, Vec<Option<BinaryFloatPrecision>>),
-                    DataFusionError,
-                >((DBOutput::StatementComplete(0), Vec::new()));
-            }
-            let types = convert_schema_to_types(schema.fields());
-            let precision = schema
+            let task_ctx = Arc::new(df.task_ctx());
+            let plan = df.create_physical_plan().await?;
+            let schema = plan.schema();
+            let stream = execute_stream(plan, task_ctx)?;
+            let types = convert_schema_to_types(stream.schema().fields());
+            let precision = stream
+                .schema()
                 .fields()
                 .iter()
                 .map(|field| match field.data_type() {
@@ -249,24 +369,24 @@ impl AsyncDB for SessionSltDb {
                     _ => None,
                 })
                 .collect();
-            let rows = convert_batches(&schema, batches, false).map_err(|e| {
-                DataFusionError::Execution(format!(
-                    "sqllogictest batch conversion failed: {e}"
-                ))
-            })?;
-            Ok((DBOutput::Rows { types, rows }, precision))
-        };
-        let (output, precision) = match self.query_timeout {
-            Some(limit) => {
-                tokio::time::timeout(limit, exec_fut).await.map_err(|_| {
-                    DataFusionError::Execution(format!(
-                        "SQLLogicTest query timed out after {}s",
-                        limit.as_secs_f64()
-                    ))
-                })??
+            let batches = collect(stream).await?;
+            let rows = convert_batches(&schema, batches, false)?;
+            if rows.is_empty() && types.is_empty() {
+                Ok::<(DFOutput, Vec<Option<BinaryFloatPrecision>>), DFSqlLogicTestError>(
+                    (DBOutput::StatementComplete(0), Vec::new()),
+                )
+            } else {
+                Ok((DBOutput::Rows { types, rows }, precision))
             }
-            None => exec_fut.await?,
         };
+        let result = match self.query_timeout {
+            Some(limit) => with_harness_timeout(limit, exec_fut).await?,
+            None => exec_fut.await,
+        };
+        if let Some(callback) = &mut self.on_query {
+            callback(started.elapsed());
+        }
+        let (output, precision) = result?;
         if self.validate_explain_errors {
             validate_explain_output(self.session.context(), sql, &output)?;
         }
@@ -462,20 +582,21 @@ impl SltRunner {
                 async move {
                     let rel = path.strip_prefix(&root).unwrap_or(&path);
                     println!("Running {}", rel.display());
-                    with_numeric_columns(async move {
+                    scope_harness_timeout(with_numeric_columns(async move {
                         let mut runner = Runner::new(move || {
                             let factory = Arc::clone(&factory);
                             let engine_name = engine_name.clone();
                             let workspace_root = workspace_root.clone();
                             async move {
                                 let session = factory()?;
-                                Ok(SessionSltDb {
-                                    session,
-                                    engine_name,
-                                    workspace_root,
-                                    validate_explain_errors,
-                                    query_timeout,
-                                })
+                                Ok::<SessionSltDb, DFSqlLogicTestError>(
+                                    SessionSltDb::from_boxed(session, engine_name)
+                                        .with_optional_workspace_root(workspace_root)
+                                        .with_validate_explain_errors(
+                                            validate_explain_errors,
+                                        )
+                                        .with_optional_query_timeout(query_timeout),
+                                )
                             }
                         });
                         runner.with_column_validator(column_validator);
@@ -498,6 +619,10 @@ impl SltRunner {
                                 .await
                                 .map_err(|e| format!("{e}"))
                         };
+                        let res = match (res, harness_timeout()) {
+                            (_, Some(timeout_msg)) => Err(timeout_msg),
+                            (res, None) => res,
+                        };
                         match res {
                             Ok(()) => FileExecutionResult {
                                 path,
@@ -512,7 +637,7 @@ impl SltRunner {
                                 failures: vec![err],
                             },
                         }
-                    })
+                    }))
                     .await
                 }
             })
@@ -836,6 +961,67 @@ mod tests {
             }));
         let stats = runner.run(&SltCliArgs::default()).await?;
         assert_eq!(stats.num_files, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runner_does_not_swallow_query_timeout_as_expected_error() -> Result<()> {
+        struct SlowSession(SessionContext);
+
+        #[async_trait]
+        impl SqlSession for SlowSession {
+            async fn execute(&mut self, _sql: &str) -> Result<DataFrame> {
+                std::future::pending::<Result<DataFrame>>().await
+            }
+
+            fn context(&self) -> &SessionContext {
+                &self.0
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("timeout.slt"),
+            "query error .*\nSELECT 1;\n",
+        )?;
+        let mut cfg =
+            SltConfig::with_custom_session("datafusion-test", dir.path(), || {
+                Ok(Box::new(SlowSession(SessionContext::new())))
+            });
+        cfg.query_timeout = Some(Duration::from_millis(20));
+        let err = SltRunner::new(cfg)
+            .run(&SltCliArgs::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("1 failures"), "{err}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_slt_db_invokes_on_query_and_formats_datafusion_errors() -> Result<()>
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_for_cb = Arc::clone(&ticks);
+        let mut db = SessionSltDb::new(SessionContext::new(), "DataFusion")
+            .with_on_query(move |_| {
+                ticks_for_cb.fetch_add(1, Ordering::Relaxed);
+            });
+
+        let DBOutput::Rows { rows, .. } = db.run("SELECT 1").await.unwrap() else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows, vec![vec!["1".to_string()]]);
+
+        let err = db
+            .run("SELECT missing_col")
+            .await
+            .err()
+            .expect("missing column must fail")
+            .to_string();
+        assert!(err.starts_with("DataFusion error:"), "{err}");
+        assert_eq!(ticks.load(Ordering::Relaxed), 2);
         Ok(())
     }
 }

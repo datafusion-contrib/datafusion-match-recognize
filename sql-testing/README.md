@@ -27,7 +27,7 @@ DataFusion.
 | --- | :---: | --- |
 | *(base)* | Yes | `perf` (Linux `perf_event_open`), `rng` (`SplitMix64`), `compare` (`Exact`/`Approx`, `CellKind`, `batches_to_text_rows`, `normalize`, `ResultDigest`), `contracts` (operator/metric/spill inspection, `BoundedFailureCollector`), `bench` (counterbalanced stats, `CliMemoryLimit`, OOM classification), `staging` |
 | `parquet` | No | Parquet single-file and multi-shard writers (`staging::write_parquet`, `write_parquet_shards`) |
-| `sqllogictest` | No | Unified `SltRunner` (`run_cli`, `SqlSession` hook, strict/wildcard column validators, guarded `--complete`, `validate_explain_output`, numeric/interval validators, `scratch`) |
+| `sqllogictest` | No | Unified `SltRunner` (`run_cli`), `SessionSltDb`, `SqlSession` hook, task-local `HARNESS_TIMEOUT` helpers, strict/wildcard column validators, guarded `--complete`, `validate_explain_output`, numeric/interval validators, `scratch` |
 | `distributed` | No | In-process zero-TCP `datafusion-distributed` duplex cluster (`DistributedCluster`, `CoordinatorOptions`, `apply_coordinator_options`, `distribution_task_count_guard`, `assert_distributed_parity`) |
 | `engine-process` | No | `JsonLineWorker`, embedded `worker_common.py`, descendant cleanup, and `CgroupMemoryConfig` (`systemd-run --user --scope` OOM containment) |
 | `engine-duckdb` | No | Unified `ManagedDuckDb` (standalone embedded Arrow-IPC `duckdb_worker.py`, count-only benchmark mode, `execute`/`execute_with_options`/`reset_or_restart`, configurable `init_sql`/`verify_sql`) |

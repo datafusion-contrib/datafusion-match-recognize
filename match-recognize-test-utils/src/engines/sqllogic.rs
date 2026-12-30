@@ -29,16 +29,16 @@ use datafusion::prelude::SessionContext;
 pub(super) use datafusion_sql_testing::slt::numeric::{
     BinaryFloatPrecision, result_validator, with_numeric_columns,
 };
-use datafusion_sqllogictest::{DFColumnType, DFOutput, DataFusion};
+use datafusion_sql_testing::slt::{SessionSltDb, TestStats};
+use datafusion_sqllogictest::{DFColumnType, DFOutput};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use sqllogictest::{AsyncDB, DBOutput, Validator};
-use std::path::{Path, PathBuf};
+use sqllogictest::{DBOutput, Validator};
+use std::path::Path;
 use std::time::Duration;
 
 use super::TestCaseRoots;
 use super::common::{
     SqllogictestFileMode, SqllogictestFileRunInput, run_sqllogictest_file,
-    with_harness_timeout,
 };
 use super::discovery::{TestFile, discover_test_files};
 use super::suite::{SQL_LOGIC_TEST_SUITE, run_test_suite};
@@ -46,7 +46,6 @@ use super::test_location::TestSuiteKind;
 use crate::context::setup_datafusion_context_with_mr_config;
 use crate::tpc_data::{TpcDataset, register_tpc_tables, test_file_tpc_dataset};
 use datafusion_match_recognize::MatchRecognizeConfig;
-use datafusion_sql_testing::slt::TestStats;
 
 const ENGINE_NAME: &str = "DataFusion";
 
@@ -122,16 +121,11 @@ pub async fn run_tests(
                         mode,
                         validator,
                     },
-                    move |relative_path, pb| {
+                    move |_relative_path, pb| {
                         let mr_config = mr_config.clone();
                         async move {
                             let ctx = setup_test_session(dataset, mr_config).await?;
-                            Ok(DataFusionFloatWrapper::new(
-                                ctx,
-                                relative_path,
-                                pb,
-                                query_timeout,
-                            ))
+                            Ok(datafusion_slt_db(ctx, pb, query_timeout))
                         }
                     },
                 )
@@ -162,69 +156,24 @@ pub(super) fn normalize_output(output: DFOutput) -> DFOutput {
     }
 }
 
-/// Wrapper around DataFusion that normalizes float output and fails on
-/// swallowed `EXPLAIN` planning errors for sqllogictest.
-struct DataFusionFloatWrapper {
+fn datafusion_slt_db(
     ctx: SessionContext,
-    inner: DataFusion,
+    pb: ProgressBar,
     query_timeout: Duration,
-}
-
-impl DataFusionFloatWrapper {
-    fn new(
-        ctx: SessionContext,
-        relative_path: PathBuf,
-        pb: ProgressBar,
-        query_timeout: Duration,
-    ) -> Self {
-        let inner = DataFusion::new(ctx.clone(), relative_path, pb);
-        Self {
-            ctx,
-            inner,
-            query_timeout,
-        }
-    }
-
-    fn validate_explain_output(&self, sql: &str, output: &DFOutput) -> Result<()> {
-        datafusion_sql_testing::slt::explain::validate_explain_output(
-            &self.ctx, sql, output,
-        )
-    }
-}
-
-#[async_trait::async_trait]
-impl AsyncDB for DataFusionFloatWrapper {
-    type Error = <DataFusion as AsyncDB>::Error;
-    type ColumnType = <DataFusion as AsyncDB>::ColumnType;
-
-    async fn run(
-        &mut self,
-        sql: &str,
-    ) -> std::result::Result<DBOutput<Self::ColumnType>, Self::Error> {
-        let output =
-            with_harness_timeout(self.query_timeout, self.inner.run(sql)).await??;
-        self.validate_explain_output(sql, &output)?;
-        Ok(normalize_output(output))
-    }
-
-    async fn sleep(duration: Duration) {
-        tokio::time::sleep(duration).await;
-    }
-
-    async fn shutdown(&mut self) {
-        self.inner.shutdown().await;
-    }
-
-    fn engine_name(&self) -> &str {
-        ENGINE_NAME
-    }
+) -> SessionSltDb {
+    SessionSltDb::new(ctx, ENGINE_NAME)
+        .with_workspace_root(crate::tpc_data::workspace_root())
+        .with_query_timeout(query_timeout)
+        .with_on_query(move |_| pb.inc(1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::common::wildcard_column_validator;
     use super::*;
-    use datafusion_sqllogictest::value_normalizer;
+    use datafusion_sqllogictest::{DataFusion, value_normalizer};
+    use sqllogictest::AsyncDB;
+    use std::path::PathBuf;
 
     #[tokio::test]
     async fn numeric_types_reach_check_and_complete_callbacks() {
@@ -235,9 +184,8 @@ mod tests {
                 let source = "query T\nSELECT '10';\n----\n10.00\n\nquery T\nSELECT '34 days 0 hours 0 mins 0 secs';\n----\n34\n\nquery R\nSELECT CAST('2000.654321' AS DECIMAL(15, 6));\n----\n2000.65\n";
                 std::fs::write(&path, source).unwrap();
                 let mut runner = sqllogictest::Runner::new(|| async {
-                    Ok(DataFusionFloatWrapper::new(
+                    Ok(datafusion_slt_db(
                         SessionContext::new(),
-                        PathBuf::from("numeric.slt"),
                         ProgressBar::hidden(),
                         Duration::from_secs(5),
                     ))
@@ -460,9 +408,8 @@ mod tests {
             "expected DataFusion EXPLAIN to embed physical_plan_error, got {rows:?}"
         );
 
-        let mut wrapper = DataFusionFloatWrapper::new(
+        let mut wrapper = datafusion_slt_db(
             SessionContext::new(),
-            PathBuf::from("explain.slt"),
             ProgressBar::hidden(),
             Duration::from_secs(5),
         );
@@ -484,9 +431,8 @@ mod tests {
 
         // statement ok in sqllogictest must fail when EXPLAIN embeds an error.
         let mut runner = sqllogictest::Runner::new(|| async {
-            Ok(DataFusionFloatWrapper::new(
+            Ok(datafusion_slt_db(
                 SessionContext::new(),
-                PathBuf::from("explain.slt"),
                 ProgressBar::hidden(),
                 Duration::from_secs(5),
             ))
