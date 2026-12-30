@@ -89,8 +89,9 @@ planner) as part of the complete [manual registration][manual-registration] sequ
   later stage.
 
 Run `cargo test -p datafusion-match-recognize --lib -- sql:: planning::`
-and `cargo sqltest .srt` from the workspace root for the SQL adapter, planning
-module, and source snapshots.
+and `cargo test -p match-recognize-testing-e2e --test source_snapshots`
+(with `UPDATE_SNAPSHOTS=1` to refresh expectations) from the workspace root for
+the SQL adapter, planning module, and source snapshots.
 
 [boundaries]: https://github.com/datafusion-contrib/datafusion-match-recognize/blob/main/docs/query_lifecycle.md#find-the-code
 [manual-registration]: https://docs.rs/datafusion-match-recognize/latest/datafusion_match_recognize/advanced/index.html

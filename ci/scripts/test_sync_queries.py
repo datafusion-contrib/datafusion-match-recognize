@@ -179,7 +179,7 @@ class SyncQueriesTest(unittest.TestCase):
             )
             _, msgs = sync_queries.check_or_fix(root, fix=False)
             combined = "\n".join(msgs)
-            self.assertIn("chained SYNC_SQL target", combined)
+            self.assertIn("is itself synced (chained)", combined)
             self.assertIn("not found", combined)
             self.assertIn("cannot reference its own CASE_ID", combined)
             self.assertIn("obsolete directive '# QUERY_LOCAL: legacy'", combined)
