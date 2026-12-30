@@ -97,11 +97,18 @@ statement ok
 SET datafusion.execution.target_partitions = 1;
 
 # CASE_ID: EXS-RUN-014
-# QUERY_FROM_CASE: EXS-RUN-013
-# QUERY_FROM_FILE: execution/synthetic/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__unbounded_inputs.slt
+# SYNC_SQL: execution/synthetic/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__unbounded_inputs.slt#EXS-RUN-013
 # The same unbounded input works on the single-worker ordinary route.
 query II rowsort
-/* DERIVED_QUERY */ SELECT 1;
+SELECT m, s FROM events_by_ts
+MATCH_RECOGNIZE (
+  ORDER BY ts
+  MEASURES MATCH_NUMBER() AS m, FIRST(A.ts) AS s
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN (A B)
+  DEFINE A AS v < 3, B AS v >= 2
+);
 ----
 1 1
 2 2

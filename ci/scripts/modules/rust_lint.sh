@@ -42,3 +42,4 @@ run_fmt_check() {
 "$ROOT/ci/scripts/hawkeye_fmt.sh"
 run_fmt_check "cargo fmt --all" cargo fmt --all -- --check
 run_fmt_check "taplo format" taplo format --check
+run_fmt_check "python3 ci/scripts/sync_queries.py --fix" python3 -B "$ROOT/ci/scripts/sync_queries.py" --check

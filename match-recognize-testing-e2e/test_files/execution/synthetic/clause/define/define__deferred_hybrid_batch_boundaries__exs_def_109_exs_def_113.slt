@@ -268,11 +268,40 @@ statement ok
 SET datafusion.execution.batch_size = 1;
 
 # CASE_ID: EXS-DEF-113
-# QUERY_FROM_CASE: EXS-DEF-112
-# QUERY_FROM_FILE: execution/synthetic/clause/define/define__deferred_hybrid_batch_boundaries__exs_def_109_exs_def_113.slt
+# SYNC_SQL: execution/synthetic/clause/define/define__deferred_hybrid_batch_boundaries__exs_def_109_exs_def_113.slt#EXS-DEF-112
 # The same filtered-SUM result holds when every row is its own input batch.
 query IIIII
-/* DERIVED_QUERY */ SELECT 1;
+SELECT
+    CAST(COUNT(*) AS BIGINT) AS matches,
+    CAST(COALESCE(SUM(match_no), 0) AS BIGINT) AS match_no_sum,
+    CAST(COALESCE(SUM(start_ord), 0) AS BIGINT) AS start_ord_sum,
+    CAST(COALESCE(SUM(end_ord), 0) AS BIGINT) AS end_ord_sum,
+    CAST(COALESCE(SUM(filtered_qty), 0) AS BIGINT) AS filtered_qty_sum
+FROM (
+    SELECT
+        match_no,
+        start_ord,
+        end_ord,
+        filtered_qty
+    FROM synthetic_define_hybrid_filtered_regression
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord,
+            SUM(B.qty) FILTER (WHERE B.flag) AS filtered_qty
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B'
+                 AND SUM(B.qty) FILTER (WHERE B.flag) >= 1
+                 AND CLASSIFIER() IS NOT NULL,
+            C AS phase = 'C'
+    )
+) q;
 ----
 1 1 4 6 2
 

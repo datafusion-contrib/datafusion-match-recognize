@@ -30,47 +30,30 @@ Give each `MATCH_RECOGNIZE` query or statement a globally unique `CASE_ID`. Keep
 identifier when expectations change. Place a short description after its
 metadata when the SQL alone does not make the assertion clear.
 
-Add `DIMENSIONS` only when a tool or reviewer needs to locate the case by that
-behavior. Do not mirror the directory path as tags. The [test file
-reference](sql_test_reference.md#optional-coverage-dimensions) defines the exact
-fields and values.
-
 For an execution or compatibility result, write the narrowest input and output
 that expose the behavior. Use deterministic ordering whenever output order is
 observable.
 
-## Reuse SQL instead of copying it
+## Reuse SQL without drift
 
-When an explain case describes an existing execution query, name the execution
-case as its owner and retain only the explain header and expected output:
+When an explain or cross-engine case mirrors an existing execution query, add a
+`# SYNC_EXPLAIN:` or `# SYNC_SQL:` directive pointing to
+`<relative_path>#<CASE_ID>` and run `python3 ci/scripts/sync_queries.py --fix`
+to populate (or refresh) the real SQL in place:
 
 ```text
 # CASE_ID: XPS-EXAMPLE-001
-# QUERY_FROM_CASE: EXS-EXAMPLE-001
-# QUERY_FROM_FILE: execution/synthetic/clause/example/example__core.slt
+# SYNC_EXPLAIN: execution/synthetic/clause/example/example__core.slt#EXS-EXAMPLE-001
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT ...
 ----
 <expected plan>
 ```
 
-Use a `statement ok` block with the same placeholder when only successful
-planning matters. `QUERY_FROM_FILE` may be omitted only when an explain file's
-owner is at the corresponding path below `execution/` (for `explain/`) or
-`compatibility/execution/` (for `compatibility/explain/`).
-
-An execution or compatibility case can also reuse another execution query, but
-it must supply both `QUERY_FROM_CASE` and the test-files-relative
-`QUERY_FROM_FILE`. It uses this placeholder:
-
-```text
-/* DERIVED_QUERY */ SELECT 1;
-```
-
-If an explain query must remain independently authored, add
-`QUERY_LOCAL: <reason>`. Do not create derivation chains. See [SQL ownership and
-derivation](sql_test_reference.md#sql-ownership-and-derivation) for the allowed
-source locations.
+Use `# SYNC_SQL: <relative_path>#<CASE_ID>` when reusing SQL verbatim across
+execution or compatibility files, and use `statement ok` when only successful
+planning matters. Do not chain sync directives. See
+[Synced SQL](sql_test_reference.md#synced-sql) for validation rules.
 
 ## Check the narrow path
 
@@ -94,8 +77,16 @@ cargo sqltest execution/synthetic/clause/example/example__core.slt
 write-closure validation before updating any file. Review every generated row
 or plan line. Do not update a broader suite to find the owning expectation.
 
-Use the same check and update sequence with the path to a source snapshot,
-stateful test file, or cross-engine compatibility test file.
+Use the same check and update sequence with the path to a stateful test file or
+cross-engine compatibility test file.
+
+For `.srt` source snapshots under `source_snapshots/`, run and update via the
+standalone integration test:
+
+```bash
+cargo test -p match-recognize-testing-e2e --test source_snapshots
+UPDATE_SNAPSHOTS=1 cargo test -p match-recognize-testing-e2e --test source_snapshots
+```
 
 Benchmark queries under `benchmarks/core/`, `benchmarks/diagnostics/`, and
 `benchmarks/tpcds/queries/` are include-only `.slt.part` fragments rather than

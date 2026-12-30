@@ -13,7 +13,7 @@ implement the checks those workflows run.
 | [`external-adopter-smoke/`](external-adopter-smoke/) | Standalone Cargo consumer that tests the programmatic, SQL and Substrait adapters and runs the `quickstart` and `running_count` examples |
 | [`duckdb-requirements.txt`](duckdb-requirements.txt) | Pinned DuckDB preview and PyArrow versions installed by `scripts/setup_duckdb.sh` |
 | [`license/header.txt`](license/header.txt) | Apache source-header template consumed by `scripts/hawkeye_fmt.sh` |
-| [`tool-versions.env`](tool-versions.env) | CI tool versions shared by scripts and workflows (the optional local Trino Java version lives in [`trino.rs`](../match-recognize-test-utils/src/trino_support/trino.rs); see [Trino test-support](../match-recognize-test-utils/src/trino_support/README.md#local-lifecycle)) |
+| [`tool-versions.env`](tool-versions.env) | CI tool versions shared by scripts and workflows (the optional local Trino Java version lives in [`trino/mod.rs`](../sql-testing/src/engines/trino/mod.rs); see [Trino test-support](../match-recognize-test-utils/src/trino_support/README.md#local-lifecycle)) |
 | `trino-artifacts-<version>.sha256` | Checksums for the Trino release named by `match-recognize-test-utils/trino-version` |
 
 Trino checksum manifests are version-named. Changing the pinned Trino release
@@ -52,7 +52,7 @@ Rust test suites (`Rust Tests (Core)` for `datafusion-hash-grouped-order` and
 `match-recognize-test-utils` and `match-recognize-devtools` unit, binary,
 integration, and example tests via `cargo-nextest` plus doctests, and
 `Rust Tests (E2E)` for consolidated E2E integration tests via `cargo-nextest`),
-SQL logic and source snapshot tests (`sqltests`), Clippy/Rustdoc/docs.rs builds
+SQL logic (`sqltests`) and source snapshot (`source_snapshots`) tests, Clippy/Rustdoc/docs.rs builds
 (sharing unified `RUSTDOCFLAGS`), and split standalone adopter smoke checks
 (`Standalone Adopters (Core)` for `programmatic` + `sql` + examples, and
 `Standalone Adopters (Substrait)` for `substrait` + `sql-substrait`). A fan-in

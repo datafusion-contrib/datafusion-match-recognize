@@ -54,23 +54,7 @@ pub(super) fn sha256_hex(digest: Sha256) -> String {
 }
 
 /// Coarse value category captured for differential comparison.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CellKind {
-    /// SQL NULL value.
-    Null,
-    /// Boolean value.
-    Bool,
-    /// Integer or exact numeric value without declared scale.
-    Number,
-    /// Exact decimal value with its declared scale.
-    Decimal { scale: i8 },
-    /// Floating-point value compared with numerical tolerance.
-    ApproxNumber,
-    /// Text value.
-    Text,
-    /// Other typed value, such as date/time or interval.
-    Other,
-}
+pub use datafusion_sql_testing::compare::CellKind;
 
 /// Results of one query execution, including timing, data, or an explain plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,24 +482,13 @@ pub fn compute_ratio_summary(
     }
 
     let n = valid_entries.len();
-    let geomean =
-        (valid_entries.iter().map(|(_, _, r)| r.ln()).sum::<f64>() / n as f64).exp();
-
-    let mut sorted_ratios: Vec<f64> = valid_entries.iter().map(|(_, _, r)| *r).collect();
-    sorted_ratios.sort_by(|a, b| a.total_cmp(b));
-    let median = if n.is_multiple_of(2) {
-        (sorted_ratios[n / 2 - 1] + sorted_ratios[n / 2]) / 2.0
-    } else {
-        sorted_ratios[n / 2]
-    };
-    let percentile = |p: f64| -> f64 {
-        let idx = ((p * n as f64).ceil() as usize)
-            .saturating_sub(1)
-            .min(n - 1);
-        sorted_ratios[idx]
-    };
-    let p05 = percentile(0.05);
-    let p95 = percentile(0.95);
+    let ratios: Vec<f64> = valid_entries.iter().map(|(_, _, r)| *r).collect();
+    let geomean = datafusion_sql_testing::bench::geomean(&ratios).unwrap_or(f64::NAN);
+    let median = datafusion_sql_testing::bench::median(&ratios).unwrap_or(f64::NAN);
+    let p05 =
+        datafusion_sql_testing::bench::percentile(&ratios, 0.05).unwrap_or(f64::NAN);
+    let p95 =
+        datafusion_sql_testing::bench::percentile(&ratios, 0.95).unwrap_or(f64::NAN);
 
     let worst = valid_entries
         .iter()
@@ -528,23 +501,25 @@ pub fn compute_ratio_summary(
 
     let has_any_group = valid_entries.iter().any(|(_, group, _)| group.is_some());
     let mut group_order: Vec<String> = Vec::new();
-    let mut group_logs: HashMap<String, (usize, f64)> = HashMap::new();
+    let mut group_ratios: HashMap<String, Vec<f64>> = HashMap::new();
     if has_any_group {
         for (_, group, ratio) in &valid_entries {
             let label = group.clone().unwrap_or_else(|| "ungrouped".to_string());
-            let entry = group_logs.entry(label.clone()).or_insert_with(|| {
-                group_order.push(label);
-                (0, 0.0)
-            });
-            entry.0 += 1;
-            entry.1 += ratio.ln();
+            group_ratios
+                .entry(label.clone())
+                .or_insert_with(|| {
+                    group_order.push(label);
+                    Vec::new()
+                })
+                .push(*ratio);
         }
     }
     let group_geomeans = group_order
         .into_iter()
         .map(|label| {
-            let (count, sum_ln) = group_logs[&label];
-            (label, count, (sum_ln / count as f64).exp())
+            let values = &group_ratios[&label];
+            let gm = datafusion_sql_testing::bench::geomean(values).unwrap_or(f64::NAN);
+            (label, values.len(), gm)
         })
         .collect();
 

@@ -12,7 +12,6 @@
 # under the License.
 
 # CASE_ID: XPT-POT-003
-# QUERY_LOCAL: no corresponding execution case exists in tpch pattern optimizer support shard
 # TPCH support 01 explain: quantifier simplification for A+ B? C.
 statement ok
 EXPLAIN WITH li AS (
@@ -51,7 +50,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-POT-004
-# QUERY_LOCAL: no corresponding execution case exists in tpch pattern optimizer support shard
 # TPCH support 01 explain: ABC and AXBC alternatives share an A prefix and C suffix.
 statement ok
 EXPLAIN WITH li AS (

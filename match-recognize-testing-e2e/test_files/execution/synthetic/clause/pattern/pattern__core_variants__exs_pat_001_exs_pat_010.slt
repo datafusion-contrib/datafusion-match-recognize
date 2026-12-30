@@ -45,7 +45,6 @@ INSERT INTO synthetic_pattern VALUES
     (2, 9, 'E', 51);
 
 # CASE_ID: EXS-PAT-001
-# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic
 # Core case 1: concatenation A B C.
 query IIIITI
 SELECT
@@ -77,7 +76,6 @@ ORDER BY part, match_no;
 2 2 3 4 A 1
 
 # CASE_ID: EXS-PAT-002
-# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=alternation-precedence
 # Core case 2: alternation with left-to-right precedence (HOT | WARM).
 query IITTI
 SELECT

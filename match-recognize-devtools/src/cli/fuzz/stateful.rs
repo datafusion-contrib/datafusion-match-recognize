@@ -34,9 +34,7 @@ async fn match_aware_generate_only_records_coverage() {
         seed: Some(0),
         ..Default::default()
     };
-    run(args, CommonArgs::default(), TrinoArgs::default())
-        .await
-        .unwrap();
+    run(args, CommonArgs::default()).await.unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(directory.path().join("corpus/manifest.json")).unwrap(),
     )

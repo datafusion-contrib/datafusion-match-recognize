@@ -16,12 +16,13 @@
 //! Unit and ignored integration coverage for `matchtool`.
 //!
 //! `cargo test -p match-recognize-devtools cli::tests -- --ignored --nocapture`
-//! starts and stops real Trino servers. Java 25 is auto-detected. Only the
-//! first Trino download needs network access.
+//! starts and stops ephemeral local Trino servers (prepared once with
+//! `./ci/scripts/download_trino.sh` and Java 25+ via `TRINO_JAVA_HOME`,
+//! `JAVA_HOME`, or `PATH`).
 
 use clap::{CommandFactory, Parser};
 use match_recognize_test_utils::trino_support::{
-    ManagedTrino, TrinoEndpoint, TrinoEndpointInput, force_stop_trino,
+    ManagedTrino, TrinoEndpoint, mr_trino_config,
 };
 use serial_test::serial;
 use std::cell::Cell;
@@ -223,10 +224,6 @@ async fn is_trino_responding_at(uri: &str) -> bool {
     false
 }
 
-async fn ensure_clean_trino_state() {
-    force_stop_trino().await.expect("force stop Trino");
-}
-
 async fn wait_for_trino_to_stop(uri: &str) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while is_trino_responding_at(uri).await {
@@ -234,16 +231,14 @@ async fn wait_for_trino_to_stop(uri: &str) {
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("managed Trino at {uri} should stop responding"));
+    .unwrap_or_else(|_| panic!("ephemeral Trino at {uri} should stop responding"));
 }
 
-async fn start_and_verify_trino(label: &str, memory: &str) -> ManagedTrino {
-    let owner = ManagedTrino::acquire(TrinoEndpointInput::LocalManaged {
-        label: label.to_string(),
-        memory_limit: memory.to_string(),
-    })
-    .await
-    .expect("Should start Trino successfully");
+async fn start_and_verify_trino(memory: &str) -> ManagedTrino {
+    let config = mr_trino_config(memory).expect("Build Trino config");
+    let owner = ManagedTrino::start(&config)
+        .await
+        .expect("Should start Trino successfully");
 
     assert!(
         is_trino_responding_at(owner.endpoint().as_str()).await,
@@ -252,7 +247,7 @@ async fn start_and_verify_trino(label: &str, memory: &str) -> ManagedTrino {
     );
     assert!(
         owner.started_process(),
-        "A clean-state acquisition should own the local process"
+        "A local ephemeral launch should own its JVM process"
     );
 
     owner
@@ -275,75 +270,37 @@ macro_rules! with_trino_timeout {
 }
 
 // =============================================================================
-// Trino Start and Stop Tests
+// Trino Ephemeral Lifecycle Tests
 // =============================================================================
-//
-// Tests for starting, reusing, and stopping a Trino server.
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial]
 #[ignore = "slow integration test - starts real Trino server"]
-async fn test_force_stop_trino() {
+async fn test_cli_trino_ephemeral_lifecycle() {
     with_trino_timeout!({
-        ensure_clean_trino_state().await;
-        let owner = start_and_verify_trino("test", "2GB").await;
-        let uri = owner.endpoint().to_string();
-        owner.keep_running();
-        force_stop_trino().await.unwrap();
-        wait_for_trino_to_stop(&uri).await;
-    });
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial]
-#[ignore = "slow integration test - starts real Trino server"]
-async fn test_cli_trino_ownership_lifecycle() {
-    with_trino_timeout!({
-        ensure_clean_trino_state().await;
-        // Default cleanup stops an owned server and keeps a borrowed one.
-        // The keep and kill flags explicitly override cleanup.
-        let mut kept_endpoint = None;
-        for (flag, remains_running) in
-            [("", false), ("-k", true), ("", true), ("-K", false)]
-        {
-            let mut args = vec!["mt"];
-            if !flag.is_empty() {
-                args.push(flag);
-            }
-            args.extend([
-                "bench",
-                "-n",
-                "1",
-                "-e",
-                "trino",
-                "-q",
-                "SELECT v FROM (VALUES (1), (2), (3)) AS t(v)",
-            ]);
-            let cli = Cli::try_parse_from(args).unwrap();
-            let (results, endpoint) = ACQUIRED_TRINO_ENDPOINT
-                .scope(Cell::default(), async {
-                    let results = cli.run().await;
-                    (results, ACQUIRED_TRINO_ENDPOINT.with(Cell::take))
-                })
-                .await;
-            let results = results.unwrap().into_bench().unwrap();
-            let endpoint = endpoint.expect("CLI should acquire a Trino endpoint");
-            if let Some(kept_endpoint) = &kept_endpoint {
-                assert_eq!(&endpoint, kept_endpoint, "CLI should reuse Trino");
-            }
-            let query = &results.results["Trino"].queries[0];
-            assert!(query.is_success(), "{query:?}");
-            assert_eq!(query.row_count, Some(3));
-            if remains_running {
-                assert!(
-                    is_trino_responding_at(endpoint.as_str()).await,
-                    "managed Trino at {endpoint} should keep responding"
-                );
-            } else {
-                wait_for_trino_to_stop(endpoint.as_str()).await;
-            }
-            kept_endpoint = remains_running.then_some(endpoint);
-        }
+        let cli = Cli::try_parse_from([
+            "mt",
+            "bench",
+            "-n",
+            "1",
+            "-e",
+            "trino",
+            "-q",
+            "SELECT v FROM (VALUES (1), (2), (3)) AS t(v)",
+        ])
+        .unwrap();
+        let (results, endpoint) = ACQUIRED_TRINO_ENDPOINT
+            .scope(Cell::default(), async {
+                let results = cli.run().await;
+                (results, ACQUIRED_TRINO_ENDPOINT.with(Cell::take))
+            })
+            .await;
+        let results = results.unwrap().into_bench().unwrap();
+        let endpoint = endpoint.expect("CLI should acquire a Trino endpoint");
+        let query = &results.results["Trino"].queries[0];
+        assert!(query.is_success(), "{query:?}");
+        assert_eq!(query.row_count, Some(3));
+        wait_for_trino_to_stop(endpoint.as_str()).await;
     });
 }
 
@@ -358,7 +315,6 @@ async fn test_cli_trino_ownership_lifecycle() {
 #[ignore = "slow integration test - starts real Trino server"]
 async fn test_bench_both_engines() {
     with_trino_timeout!({
-        ensure_clean_trino_state().await;
         let cli = Cli::try_parse_from([
             "mt",
             "bench",
@@ -417,13 +373,20 @@ async fn test_trino_match_recognize_and_tpcds_projections() {
         ),
         super::stateful_tests::TRINO_RUNNING_AGGREGATES,
     ];
-    ensure_clean_trino_state().await;
-    let owner = start_and_verify_trino("mr-oracle", "2GB").await;
-    let work = tokio::time::timeout(EXTENDED_TIMEOUT, async {
+    let owner = start_and_verify_trino("2GB").await;
+    let projection_check = tokio::time::timeout(
+        EXTENDED_TIMEOUT,
         match_recognize_test_utils::trino_support::setup::check_trino_tpcds_projections(
             owner.endpoint().as_str(),
-        )
-        .await?;
+        ),
+    )
+    .await;
+    owner.shutdown();
+    projection_check
+        .expect("TPC-DS projection check timed out")
+        .unwrap();
+
+    let work = tokio::time::timeout(EXTENDED_TIMEOUT, async {
         let mut args = vec![
             "mt",
             "run",
@@ -446,9 +409,6 @@ async fn test_trino_match_recognize_and_tpcds_projections() {
             .ok_or_else(|| anyhow::anyhow!("Expected query results"))
     })
     .await;
-    // Shut down the owner before reporting failures from queries or assertions.
-    let cleanup = owner.shutdown().await;
-    cleanup.expect("Stop the Oracle smoke-test server");
     let results = work.expect("Oracle smoke test timed out").unwrap();
     for engine in ["DataFusion", "Trino"] {
         let queries = &results.results[engine].queries;

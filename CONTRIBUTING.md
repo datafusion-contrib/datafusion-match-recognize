@@ -12,7 +12,7 @@ Clippy. Contributor commands also need Python 3 and the Protocol Buffers compile
 
 Java is needed for the optional Trino engine. Its required major version is
 documented in [`match-recognize-test-utils/src/trino_support/README.md`](match-recognize-test-utils/src/trino_support/README.md#local-lifecycle)
-and enforced by [`match-recognize-test-utils/src/trino_support/trino.rs`](match-recognize-test-utils/src/trino_support/trino.rs).
+and enforced by [`sql-testing/src/engines/trino/mod.rs`](sql-testing/src/engines/trino/mod.rs).
 
 Use `cargo sqltest` for SQL logic tests and golden expectations, `cargo test`
 for crate and integration tests, and `cargo mt` (or debug `cargo mtd`) for

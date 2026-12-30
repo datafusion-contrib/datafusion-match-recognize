@@ -53,7 +53,6 @@ ORDER BY part, match_no;
 2 8 10 105 103 1 3
 
 # CASE_ID: EXS-DEF-002
-# DIMENSIONS: feature=define,navigation; evaluator=static; dataset=synthetic; risk=null-boundary
 # Core case 2: same-symbol PREV condition in DEFINE B enforces strict increase.
 query IIIIIII
 SELECT

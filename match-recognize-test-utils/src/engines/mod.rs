@@ -15,9 +15,9 @@
 
 //! Engine adapters for the unified SQL test runner.
 //!
-//! The adapters run full DataFusion queries, SQL source snapshots, Substrait
-//! round trips, Trino comparisons, and native DuckDB comparisons through the
-//! same test_case discovery and reporting code.
+//! The adapters run full DataFusion queries, Substrait round trips, Trino
+//! comparisons, and native DuckDB comparisons through the same test_case
+//! discovery and reporting code.
 
 use clap::{Args, Parser};
 use datafusion::common::{DataFusionError, Result};
@@ -28,9 +28,6 @@ use std::time::Duration;
 pub mod common;
 mod discovery;
 pub mod duckdb;
-mod reporting;
-mod scratch;
-pub mod source_snapshot;
 pub mod sqllogic;
 #[cfg(feature = "substrait")]
 pub mod substrait;
@@ -46,8 +43,7 @@ pub use common::{
     is_trino_naive_timestamp, normalize_number, within_decimal_quantum,
 };
 pub use suite::{
-    SqltestsRunMode, SqltestsRunPlan, SqltestsSuiteStep, TestCaseRoots,
-    resolve_sqltests_run_plan, resolve_sqltests_suite_steps,
+    SqltestsRunMode, SqltestsRunPlan, TestCaseRoots, resolve_sqltests_run_plan,
 };
 
 /// One DataFusion-specific execution flag shared by the SQL test harness and
@@ -342,13 +338,9 @@ pub struct Options {
 
     #[clap(
         action,
-        help = "Test filter (path/logical-name match; root path filters stay root-scoped)"
+        help = "Test filter (relative path prefix or substring; top-level suite prefixes stay root-scoped)"
     )]
     pub filters: Vec<String>,
-
-    /// Use the supplied filters directly without adding default suite prefixes.
-    #[clap(long, requires = "filters")]
-    pub exact_scope: bool,
 
     #[clap(
         long,
@@ -689,10 +681,10 @@ mod tests {
         let explain = checkout.join("explain/synthetic/core_clauses.slt");
         for selector in [
             ".srt",
-            "snapshot.srt:12",
+            "snapshot.srt",
             "explain/",
             "./explain/synthetic",
-            "source_snapshots::smoke",
+            "source_snapshots/smoke",
             "compatibility",
             "benchmarks/",
             explain.to_str().unwrap(),
@@ -742,7 +734,7 @@ mod tests {
             "--ignored",
             "--nocapture",
             "--list",
-            "source_snapshots",
+            "execution/synthetic",
         ])
         .unwrap();
 
@@ -758,6 +750,6 @@ mod tests {
         );
         let request = cli.into_request();
         assert!(request.list);
-        assert_eq!(request.options.filters, vec!["source_snapshots"]);
+        assert_eq!(request.options.filters, vec!["execution/synthetic"]);
     }
 }

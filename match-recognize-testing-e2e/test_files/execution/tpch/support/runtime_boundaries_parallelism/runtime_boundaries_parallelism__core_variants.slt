@@ -83,11 +83,52 @@ statement ok
 SET datafusion.execution.batch_size = 1;
 
 # CASE_ID: EXT-RUN-002
-# QUERY_FROM_CASE: EXT-RUN-001
-# QUERY_FROM_FILE: execution/tpch/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt
+# SYNC_SQL: execution/tpch/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt#EXT-RUN-001
 # TPCH support 01: tiny batch size (1 row batches).
 query TIII
-/* DERIVED_QUERY */ SELECT 1;
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_returnflag
+    FROM lineitem
+    WHERE l_shipmode = 'AIR'
+      AND l_returnflag = 'N'
+      AND l_linenumber <= 3
+      AND l_shipinstruct = 'NONE'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    second_line,
+    third_line
+FROM (
+    SELECT
+        ship_mode,
+        start_orderkey,
+        second_line,
+        third_line
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            FIRST(B.l_linenumber) AS second_line,
+            FIRST(C.l_linenumber) AS third_line
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B C)
+        DEFINE
+            A AS l_linenumber = 1,
+            B AS l_linenumber = 2,
+            C AS l_linenumber = 3
+    )
+) q
+ORDER BY ship_mode, start_orderkey, second_line, third_line
+LIMIT 20;
 ----
 AIR 964 2 3
 AIR 5024 2 3
@@ -114,11 +155,52 @@ statement ok
 SET datafusion.execution.batch_size = 2;
 
 # CASE_ID: EXT-RUN-003
-# QUERY_FROM_CASE: EXT-RUN-001
-# QUERY_FROM_FILE: execution/tpch/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt
+# SYNC_SQL: execution/tpch/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt#EXT-RUN-001
 # TPCH support 01: small batch size (2 row batches).
 query TIII
-/* DERIVED_QUERY */ SELECT 1;
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_returnflag
+    FROM lineitem
+    WHERE l_shipmode = 'AIR'
+      AND l_returnflag = 'N'
+      AND l_linenumber <= 3
+      AND l_shipinstruct = 'NONE'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    second_line,
+    third_line
+FROM (
+    SELECT
+        ship_mode,
+        start_orderkey,
+        second_line,
+        third_line
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            FIRST(B.l_linenumber) AS second_line,
+            FIRST(C.l_linenumber) AS third_line
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B C)
+        DEFINE
+            A AS l_linenumber = 1,
+            B AS l_linenumber = 2,
+            C AS l_linenumber = 3
+    )
+) q
+ORDER BY ship_mode, start_orderkey, second_line, third_line
+LIMIT 20;
 ----
 AIR 964 2 3
 AIR 5024 2 3
@@ -145,11 +227,52 @@ statement ok
 SET datafusion.execution.batch_size = 64;
 
 # CASE_ID: EXT-RUN-004
-# QUERY_FROM_CASE: EXT-RUN-001
-# QUERY_FROM_FILE: execution/tpch/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt
+# SYNC_SQL: execution/tpch/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt#EXT-RUN-001
 # TPCH support 01: medium batch size (64 row batches).
 query TIII
-/* DERIVED_QUERY */ SELECT 1;
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_returnflag
+    FROM lineitem
+    WHERE l_shipmode = 'AIR'
+      AND l_returnflag = 'N'
+      AND l_linenumber <= 3
+      AND l_shipinstruct = 'NONE'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    second_line,
+    third_line
+FROM (
+    SELECT
+        ship_mode,
+        start_orderkey,
+        second_line,
+        third_line
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(A.l_shipmode) AS ship_mode,
+            FIRST(A.l_orderkey) AS start_orderkey,
+            FIRST(B.l_linenumber) AS second_line,
+            FIRST(C.l_linenumber) AS third_line
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (A B C)
+        DEFINE
+            A AS l_linenumber = 1,
+            B AS l_linenumber = 2,
+            C AS l_linenumber = 3
+    )
+) q
+ORDER BY ship_mode, start_orderkey, second_line, third_line
+LIMIT 20;
 ----
 AIR 964 2 3
 AIR 5024 2 3

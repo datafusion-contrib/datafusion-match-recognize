@@ -14,7 +14,6 @@
 include ../../../../shared/setup/synthetic_agg_tiers_core_v2.slt.part
 
 # CASE_ID: XPS-AGG-017
-# QUERY_LOCAL: no corresponding execution case exists in synthetic aggregates core shard
 # Explain extended variant 17: decimal AVG-vs-column comparisons in both operand orders.
 query TT
 EXPLAIN SELECT
@@ -55,7 +54,6 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-AGG-018
-# QUERY_LOCAL: no corresponding execution case exists in synthetic aggregates core shard
 # Explain extended variant 18: decimal navigation arithmetic with nav-on-left literal multiply/divide.
 statement ok
 EXPLAIN SELECT
@@ -83,7 +81,6 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 
 # CASE_ID: XPS-AGG-019
-# QUERY_LOCAL: no corresponding execution case exists in synthetic aggregates core shard
 # Explain extended variant 19: the VM compares SUM(expression) with a literal threshold.
 statement ok
 EXPLAIN SELECT
@@ -110,7 +107,6 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 
 # CASE_ID: XPS-AGG-020
-# QUERY_LOCAL: no corresponding execution case exists in synthetic aggregates core shard
 # Explain extended variant 20: compare two Decimal aggregate results directly.
 statement ok
 EXPLAIN SELECT

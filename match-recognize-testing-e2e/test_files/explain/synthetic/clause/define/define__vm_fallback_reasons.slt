@@ -22,7 +22,6 @@ CREATE TABLE vm_fallback_reasons (id BIGINT, v BIGINT, label VARCHAR) AS
 VALUES (1, 1, 'x'), (2, 2, 'x'), (3, 3, 'x'), (4, 4, 'x'), (5, 5, 'x'), (6, 6, 'x');
 
 # CASE_ID: XPS-DEF-FALLBACK-001
-# QUERY_LOCAL: Compare retained compiler rejection reasons with Typed and Static routes.
 # A=function, B=cast, C=Typed string, D=type-resolution, E=Typed numeric, F=Static.
 query TT
 EXPLAIN SELECT id FROM vm_fallback_reasons MATCH_RECOGNIZE (
@@ -44,7 +43,6 @@ physical_plan
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-FALLBACK-002
-# QUERY_LOCAL: A Deferred aggregate argument has no complete local predicate to annotate.
 query TT
 EXPLAIN SELECT id FROM vm_fallback_reasons MATCH_RECOGNIZE (
     ORDER BY id
@@ -59,7 +57,6 @@ physical_plan
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-FALLBACK-003
-# QUERY_LOCAL: A rejected local guard does not label a guard-only Hybrid as Physical fallback.
 # A remains Deferred; B reads its history through SUM(A.v) and keeps a local SQRT guard.
 query TT
 EXPLAIN SELECT id FROM vm_fallback_reasons MATCH_RECOGNIZE (

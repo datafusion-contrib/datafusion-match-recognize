@@ -14,6 +14,9 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use super::*;
+use datafusion_sql_testing::cli::{
+    format_ratio_or_timeout_styled, truncate_timing_label,
+};
 
 #[test]
 fn test_strip_trailing_limit() {
@@ -121,11 +124,7 @@ fn ratio_formatter_guards_invalid_times_and_colors_baseline_speedups_green() {
         (20.0, 10.0, red("0.50x")),
     ] {
         assert_eq!(
-            super::format::format_ratio_or_timeout_styled(
-                df_elapsed,
-                other_elapsed,
-                true
-            ),
+            format_ratio_or_timeout_styled(df_elapsed, other_elapsed, true),
             expected,
             "({df_elapsed}, {other_elapsed})"
         );
@@ -148,7 +147,7 @@ fn timing_label_truncation_handles_zero_exact_short_and_unicode_widths() {
         ("é😀xyz", 5, "é..."),
     ] {
         assert_eq!(
-            format::truncate_timing_label(name, width),
+            truncate_timing_label(name, width),
             expected,
             "({name:?}, {width})"
         );
@@ -165,17 +164,17 @@ fn timing_labels_disambiguate_truncated_names_and_reserve_existing_labels() {
     let first = "customer_transactions_monthly_window_comparison_running.sql";
     let second = "customer_transactions_monthly_window_comparison_final.sql";
     for width in [38, 48] {
-        let existing = format!("[1] {}", format::truncate_timing_label(first, width - 4));
+        let existing = format!("[1] {}", truncate_timing_label(first, width - 4));
         let labels = format_query_labels([first, "short.sql", second, &existing], width);
 
         assert_eq!(
             labels[0],
-            format!("[2] {}", format::truncate_timing_label(first, width - 4))
+            format!("[2] {}", truncate_timing_label(first, width - 4))
         );
         assert_eq!(labels[1], "short.sql");
         assert_eq!(
             labels[2],
-            format!("[3] {}", format::truncate_timing_label(second, width - 4))
+            format!("[3] {}", truncate_timing_label(second, width - 4))
         );
         assert_eq!(labels[3], existing);
         assert!(
@@ -343,55 +342,6 @@ async fn query_output_rejects_input_aliases_for_run_and_explain() {
         for (input, contents) in inputs {
             assert_eq!(fs::read_to_string(input).unwrap(), contents);
         }
-    }
-}
-
-#[tokio::test]
-async fn query_output_rejects_derived_sql_owner() {
-    use crate::cli::Cli;
-    use clap::Parser;
-    use std::fs;
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("test_files");
-    let owner = root.join("execution/synthetic/owner.slt");
-    let derived = root.join("compatibility/execution/derived.slt");
-    let wrapper = derived.with_file_name("wrapper.slt");
-    let owner_sql = "# CASE_ID: EXS-PAT-001\nquery I\nSELECT 17\n----\n17\n";
-    fs::create_dir_all(owner.parent().unwrap()).unwrap();
-    fs::create_dir_all(derived.parent().unwrap()).unwrap();
-    fs::write(&owner, owner_sql).unwrap();
-    fs::write(
-        &derived,
-        concat!(
-            "# CASE_ID: TRINO-PAT-001\n",
-            "# QUERY_FROM_CASE: EXS-PAT-001\n",
-            "# QUERY_FROM_FILE: execution/synthetic/owner.slt\n",
-            "query I\n/* DERIVED_QUERY */ SELECT 1;\n----\n17\n",
-        ),
-    )
-    .unwrap();
-    fs::write(&wrapper, "include derived.slt\n").unwrap();
-
-    for query in [&derived, &wrapper] {
-        let error = Cli::try_parse_from([
-            "mt",
-            "run",
-            "-q",
-            query.to_str().unwrap(),
-            "--output",
-            owner.to_str().unwrap(),
-        ])
-        .unwrap()
-        .run()
-        .await
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("would overwrite query input"),
-            "{}: {error:#}",
-            query.display()
-        );
-        assert_eq!(fs::read_to_string(&owner).unwrap(), owner_sql);
     }
 }
 

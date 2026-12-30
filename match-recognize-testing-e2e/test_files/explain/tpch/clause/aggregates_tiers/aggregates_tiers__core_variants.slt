@@ -12,7 +12,6 @@
 # under the License.
 
 # CASE_ID: XPT-AGG-017
-# QUERY_LOCAL: no corresponding execution case exists in tpch aggregates core shard
 # TPCH clause 09 explain: decimal AVG-vs-column comparisons in both operand orders.
 statement ok
 EXPLAIN WITH li AS (
@@ -53,7 +52,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-AGG-018
-# QUERY_LOCAL: no corresponding execution case exists in tpch aggregates core shard
 # TPCH clause 09 explain: decimal navigation arithmetic with nav-on-left literal multiply/divide.
 statement ok
 EXPLAIN WITH li AS (
@@ -94,7 +92,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-AGG-019
-# QUERY_LOCAL: no corresponding execution case exists in tpch aggregates core shard
 # TPCH clause 09 explain: the VM compares SUM(expression) with a row expression.
 statement ok
 EXPLAIN WITH li AS (
@@ -135,7 +132,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-AGG-020
-# QUERY_LOCAL: no corresponding execution case exists in tpch aggregates core shard
 # TPCH clause 09 explain: compare two Decimal aggregate results directly.
 statement ok
 EXPLAIN WITH li AS (

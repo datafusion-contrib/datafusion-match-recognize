@@ -44,11 +44,38 @@ INSERT INTO synthetic_metadata_navigation VALUES
     (2, 8, 'X', 88);
 
 # CASE_ID: XPS-META-001
-# QUERY_FROM_CASE: EXS-META-001
-# QUERY_FROM_FILE: execution/synthetic/clause/metadata_navigation/metadata_navigation__core_variants__exs_meta_001_exs_meta_006.slt
+# SYNC_EXPLAIN: execution/synthetic/clause/metadata_navigation/metadata_navigation__core_variants__exs_meta_001_exs_meta_006.slt#EXS-META-001
 # Explain core case 1: row-level metadata with FIRST and LAST values.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    part,
+    ord,
+    phase,
+    cls,
+    match_no,
+    seq_no,
+    start_ord,
+    last_b_ord,
+    anchor_price
+FROM synthetic_metadata_navigation
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        FIRST(A.ord) AS start_ord,
+        LAST(B.ord) AS last_b_ord,
+        FIRST(A.price) AS anchor_price
+    ALL ROWS PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS phase = 'A',
+        B AS phase = 'B',
+        C AS phase = 'C'
+)
+ORDER BY part, match_no, seq_no, ord;
 ----
 logical_plan
 01)Sort: part ASC NULLS LAST, match_no ASC NULLS LAST, seq_no ASC NULLS LAST, ord ASC NULLS LAST

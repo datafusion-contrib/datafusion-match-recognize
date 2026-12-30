@@ -14,10 +14,23 @@
 # Selected-output plans are derived from the executable chapter examples.
 
 # CASE_ID: XPS-WALK-OUTPUT-001
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-001
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-001
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (
+    VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22),
+           ('alpha', 4, 17), ('alpha', 5, 18), ('alpha', 6, 23),
+           ('beta', 1, 21), ('beta', 2, 17), ('beta', 3, 20)
+)
+SELECT sensor, match_no, n
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    MEASURES MATCH_NUMBER() AS match_no, COUNT(*) AS n
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY sensor, match_no;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST
@@ -35,10 +48,24 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-OUTPUT-002
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-002
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-002
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (
+    VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22),
+           ('alpha', 4, 17), ('alpha', 5, 18), ('alpha', 6, 23),
+           ('beta', 1, 21), ('beta', 2, 17), ('beta', 3, 20)
+)
+SELECT sensor, start_seq, end_seq, n, total
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    MEASURES MIN(seq) AS start_seq, MAX(seq) AS end_seq,
+             COUNT(*) AS n, SUM(temperature) AS total
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY sensor, start_seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, start_seq ASC NULLS LAST
@@ -57,10 +84,24 @@ physical_plan
 06)----------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-OUTPUT-003
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-003
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-003
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (
+    VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22),
+           ('alpha', 4, 17), ('alpha', 5, 18), ('alpha', 6, 23),
+           ('beta', 1, 21), ('beta', 2, 17), ('beta', 3, 20)
+)
+SELECT sensor, start_seq, end_seq, n
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    MEASURES FIRST(COLD.seq) AS start_seq, LAST(WARM.seq) AS end_seq,
+             COUNT(*) AS n
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY sensor, start_seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, start_seq ASC NULLS LAST
@@ -79,10 +120,23 @@ physical_plan
 06)----------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-OUTPUT-004
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-004
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-004
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (
+    VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22),
+           ('alpha', 4, 17), ('alpha', 5, 18), ('alpha', 6, 23),
+           ('beta', 1, 21), ('beta', 2, 17), ('beta', 3, 20)
+)
+SELECT sensor
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    MEASURES COUNT(*) AS n, SUM(temperature) AS total
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY sensor;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST
@@ -99,10 +153,20 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-OUTPUT-005
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-005
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-005
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (
+    VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22)
+)
+SELECT sensor, seq, role, match_no
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN (COLD* $)
+    DEFINE COLD AS FALSE
+)
+ORDER BY sensor, seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, seq ASC NULLS LAST
@@ -120,10 +184,22 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-OUTPUT-006
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-006
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-006
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, role, match_no, seq_no
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no,
+             MATCH_SEQUENCE_NUMBER() AS seq_no
+    ALL ROWS PER MATCH
+    PATTERN (COLD ({- MIDDLE -}) WARM)
+    DEFINE COLD AS temperature < 20, MIDDLE AS temperature < 20,
+           WARM AS temperature >= 20
+)
+ORDER BY match_no, seq;
 ----
 logical_plan
 01)Sort: match_no ASC NULLS LAST, seq ASC NULLS LAST
@@ -146,10 +222,20 @@ physical_plan
 08)--------------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-OUTPUT-007
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-007
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-007
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, role, match_no
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH WITH UNMATCHED ROWS
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY seq;
 ----
 logical_plan
 01)Sort: seq ASC NULLS LAST
@@ -167,10 +253,20 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-OUTPUT-008
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-008
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-008
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (
+    VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22)
+)
+SELECT sensor, seq, role, match_no
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH OMIT EMPTY MATCHES
+    PATTERN (COLD* $)
+    DEFINE COLD AS FALSE
+)
+ORDER BY sensor, seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, seq ASC NULLS LAST
@@ -188,10 +284,22 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-OUTPUT-009
-# QUERY_FROM_CASE: EXS-WALK-OUTPUT-009
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_output.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_output.slt#EXS-WALK-OUTPUT-009
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (
+    VALUES ('alpha', 1, 18), ('alpha', 2, 19), ('alpha', 3, 22),
+           ('alpha', 4, 17), ('alpha', 5, 18), ('alpha', 6, 23),
+           ('beta', 1, 21), ('beta', 2, 17), ('beta', 3, 20)
+)
+SELECT sensor, SUM(temperature) AS total
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    ALL ROWS PER MATCH
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+GROUP BY sensor
+ORDER BY sensor;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST

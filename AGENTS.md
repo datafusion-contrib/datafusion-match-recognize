@@ -56,7 +56,7 @@ route tests for planner choices, and controlled Rust tests for state lifetimes.
 | Changed area | Focused check |
 | --- | --- |
 | Pattern syntax / NFA compilation | `cargo test -p datafusion-match-recognize --lib core::` / `cargo test -p datafusion-match-recognize --lib nfa::` |
-| SQL snapshots / results / EXPLAIN | `cargo sqltest .srt` / `cargo sqltest execution` / `cargo sqltest explain` |
+| SQL snapshots / results / EXPLAIN | `cargo test -p match-recognize-testing-e2e --test source_snapshots` / `cargo sqltest execution` / `cargo sqltest explain` |
 | Metadata and navigation | `cargo sqltest execution/synthetic/clause/metadata_navigation` / `cargo test -p match-recognize-testing-e2e --test e2e navigation_confidence::` |
 | Evaluator and aggregate-backend selection | `cargo test -p match-recognize-testing-e2e --test e2e -- route_confidence:: temporal_route_confidence:: fixed_binary_route_confidence:: aggregate_tier_confidence::` |
 | Streaming / strategy selection | `cargo test -p datafusion-match-recognize --lib execution::` / `cargo test -p match-recognize-testing-e2e --test e2e execution_strategy_confidence::` |

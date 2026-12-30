@@ -43,7 +43,6 @@ INSERT INTO synthetic_vm_edge_core_v2 VALUES
     (2, 6, 'C', 12, 35, 45.50, 6500.650000);
 
 # CASE_ID: EXS-VME-001
-# DIMENSIONS: feature=aggregates; backend=accumulator; dataset=synthetic; risk=bitwise-aggregate
 # B checks BIT_OR in DEFINE; MEASURES returns BIT_OR and BIT_AND over B rows.
 query IIII
 SELECT

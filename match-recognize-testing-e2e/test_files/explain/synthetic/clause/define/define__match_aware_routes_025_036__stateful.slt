@@ -15,7 +15,6 @@
 include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
 
 # CASE_ID: XPS-DEF-027
-# QUERY_LOCAL: Pin the Incremental evaluator for a running sum with CLASSIFIER().
 query TT
 EXPLAIN SELECT part, match_no
 FROM synthetic_agg_match_aware_matrix
@@ -44,7 +43,6 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-028
-# QUERY_LOCAL: Pin the Incremental evaluator for a filtered sum with CLASSIFIER().
 query TT
 EXPLAIN SELECT part, match_no
 FROM synthetic_agg_match_aware_matrix
@@ -74,7 +72,6 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-034
-# QUERY_LOCAL: Pin the Incremental evaluator for a running sum with match metadata.
 query TT
 EXPLAIN SELECT part, match_no
 FROM synthetic_agg_match_aware_matrix

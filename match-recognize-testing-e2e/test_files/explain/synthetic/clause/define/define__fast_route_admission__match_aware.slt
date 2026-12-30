@@ -20,7 +20,6 @@ statement ok
 SET datafusion.execution.target_partitions = 1;
 
 # CASE_ID: XPS-DEF-055
-# QUERY_LOCAL: Pin Typed admission for COALESCE over a managed aggregate.
 query TT
 EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
     ORDER BY id
@@ -42,7 +41,6 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-056
-# QUERY_LOCAL: Pin Typed admission for IS TRUE over a managed aggregate.
 query TT
 EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
     ORDER BY id

@@ -24,10 +24,18 @@ INSERT INTO readings VALUES
     ('beta', 1, 21), ('beta', 2, 17), ('beta', 3, 20);
 
 # CASE_ID: XPS-SMK-WALK-STREAM-001
-# QUERY_FROM_CASE: EXS-SMK-WALK-STREAM-001
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_streaming.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_streaming.slt#EXS-SMK-WALK-STREAM-001
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT sensor, seq, temperature, match_no, role
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    MEASURES MATCH_NUMBER() AS match_no, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY sensor, seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, seq ASC NULLS LAST
@@ -42,10 +50,16 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STREAM-002
-# QUERY_FROM_CASE: EXS-SMK-WALK-STREAM-002
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_streaming.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_streaming.slt#EXS-SMK-WALK-STREAM-002
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT sensor, seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    ALL ROWS PER MATCH
+    PATTERN (RISING)
+    DEFINE RISING AS temperature < NEXT(temperature)
+)
+ORDER BY sensor, seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, seq ASC NULLS LAST
@@ -60,10 +74,16 @@ physical_plan
 03)----DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STREAM-005
-# QUERY_FROM_CASE: EXS-SMK-WALK-STREAM-005
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_streaming.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_streaming.slt#EXS-SMK-WALK-STREAM-005
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT sensor, seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    PARTITION BY sensor ORDER BY seq
+    ALL ROWS PER MATCH
+    PATTERN (TAIL)
+    DEFINE TAIL AS NEXT(temperature) IS NULL
+)
+ORDER BY sensor, seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, seq ASC NULLS LAST

@@ -1,5 +1,4 @@
 # CASE_ID: RW-SKIP-001
-# DIMENSIONS: feature=after-match-skip,navigation,source-adapter; dataset=synthetic; risk=canonicalization
 SELECT
   *
 FROM

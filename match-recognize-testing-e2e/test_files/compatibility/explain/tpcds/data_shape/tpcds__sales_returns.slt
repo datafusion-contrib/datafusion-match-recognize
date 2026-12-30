@@ -1,7 +1,55 @@
 # CASE_ID: TDCP-RET-001
 # Formatting smoke: Format a composite-key sales/returns event stream.
-# QUERY_FROM_CASE: TDCX-RET-001
+# SYNC_EXPLAIN: compatibility/execution/tpcds/data_shape/tpcds__sales_returns.slt#TDCX-RET-001
 # DuckDB does not support symbol-qualified COUNT(<SYM>.*).
 skipif duckdb
 statement ok
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 5000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 5000
+      AND sr_returned_date_sk IS NOT NULL
+),
+matches AS (
+    SELECT
+        m_order_no,
+        sale_count,
+        return_count
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            FIRST(SALE.order_no) AS m_order_no,
+            COUNT(SALE.*) AS sale_count,
+            COUNT(RETURNED.*) AS return_count
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE+ RETURNED+)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    COALESCE(SUM(sale_count), 0) AS sale_rows,
+    COALESCE(SUM(return_count), 0) AS return_rows
+FROM matches;

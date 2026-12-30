@@ -25,7 +25,6 @@ rust-version.workspace = true
 publish = false
 
 [dev-dependencies]
-async-trait = { workspace = true }
 clap = { version = "4.5.47", features = ["derive"] }
 datafusion = { workspace = true }
 datafusion-distributed = "6.0.0"
@@ -36,17 +35,12 @@ datafusion-match-recognize = { workspace = true, default-features = false, featu
     "substrait",
     "test-support",
 ] }
+datafusion-sql-testing = { workspace = true, features = ["distributed"] }
 datafusion-sqllogictest = { workspace = true }
-futures = { workspace = true }
-hyper-util = "0.1"
 indicatif = "0.18"
 match-recognize-test-utils = { workspace = true, default-features = false, features = ["substrait"] }
 tempfile = "3.17"
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
-tonic = { version = "0.14", features = ["transport"] }
-tower = "0.5"
-url = "2"
 
 [[test]]
 name = "sqltests"

@@ -45,12 +45,34 @@ INSERT INTO synthetic_pattern VALUES
     (2, 9, 'E', 51);
 
 # CASE_ID: XPS-PAT-001
-# QUERY_FROM_CASE: EXS-PAT-001
-# QUERY_FROM_FILE: execution/synthetic/clause/pattern/pattern__core_variants__exs_pat_001_exs_pat_010.slt
-# DIMENSIONS: feature=explain,pattern; evaluator=static; dataset=synthetic
+# SYNC_EXPLAIN: execution/synthetic/clause/pattern/pattern__core_variants__exs_pat_001_exs_pat_010.slt#EXS-PAT-001
 # Explain core case 1: concatenation A B C.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    part,
+    start_ord,
+    mid_ord,
+    end_ord,
+    start_tag,
+    match_no
+FROM synthetic_pattern
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(B.ord) AS mid_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.tag) AS start_tag,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B C)
+    DEFINE
+        A AS tag = 'A',
+        B AS tag = 'B',
+        C AS tag = 'C'
+)
+ORDER BY part, match_no;
 ----
 logical_plan
 01)Sort: part ASC NULLS LAST, match_no ASC NULLS LAST

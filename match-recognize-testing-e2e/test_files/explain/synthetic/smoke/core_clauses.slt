@@ -15,11 +15,38 @@
 include ../../../shared/setup/init_data.slt.part
 
 # CASE_ID: SMK-XPS-001
-# QUERY_FROM_CASE: SMK-EXS-001
+# SYNC_EXPLAIN: execution/synthetic/smoke/core_clauses.slt#SMK-EXS-001
 
 # Smoke explain: ONE ROW PER MATCH with mixed clauses and advancing skip
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    company,
+    start_date,
+    first_breakout,
+    consolidation_end,
+    consolidation_sum,
+    match_no
+FROM stock_price
+MATCH_RECOGNIZE (
+    PARTITION BY company
+    ORDER BY price_date
+    MEASURES
+        FIRST(A.price_date) AS start_date,
+        FIRST(A.price) AS first_breakout,
+        LAST(B.price) AS consolidation_end,
+        SUM(B.price) AS consolidation_sum,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (A B+ (C | D))
+    DEFINE
+        A AS PREV(price) IS NULL OR price > PREV(price),
+        B AS COUNT(B.*) <= 3 AND price >= AVG(A.price),
+        C AS PREV(price) IS NOT NULL AND price < PREV(price),
+        D AS price >= FIRST(A.price)
+)
+WHERE company IN ('AAPL', 'DDOG', 'MSFT')
+ORDER BY company, start_date, match_no;
 ----
 logical_plan
 01)Sort: company ASC NULLS LAST, start_date ASC NULLS LAST, match_no ASC NULLS LAST
@@ -42,11 +69,39 @@ physical_plan
 
 # Smoke explain: ALL ROWS PER MATCH with classifier metadata and navigation
 # CASE_ID: SMK-XPS-002
-# QUERY_FROM_CASE: SMK-EXS-CORE-CLAUSES-002
-# QUERY_FROM_FILE: execution/synthetic/smoke/core_clauses.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/core_clauses.slt#SMK-EXS-CORE-CLAUSES-002
 
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    company,
+    price_date,
+    price,
+    cls,
+    match_no,
+    seq_no,
+    prev_price,
+    up_leg_sum
+FROM stock_price
+MATCH_RECOGNIZE (
+    PARTITION BY company
+    ORDER BY price_date
+    MEASURES
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        PREV(price) AS prev_price,
+        SUM(UP.price) AS up_leg_sum
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (UP+ DOWN?)
+    DEFINE
+        UP AS COUNT(UP.*) <= 4 AND (
+            PREV(price) IS NULL OR price >= PREV(price)
+        ),
+        DOWN AS PREV(price) IS NOT NULL AND price < PREV(price)
+)
+WHERE company IN ('AAPL', 'DDOG')
+ORDER BY company, match_no, seq_no;
 ----
 logical_plan
 01)Sort: company ASC NULLS LAST, match_no ASC NULLS LAST, seq_no ASC NULLS LAST

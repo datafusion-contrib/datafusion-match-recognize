@@ -32,19 +32,16 @@ pub use trino_engine::TrinoEngine;
 
 use crate::cli::results::{CellKind, QueryResult};
 use crate::cli::shared::EngineSetupContext;
-use match_recognize_test_utils::engines::{
-    format_arrow_day_time_value, format_trino_json_value, normalize_number,
-};
+use datafusion_sql_testing::compare::{MaterializedRows, append_record_batch_rows};
 use match_recognize_test_utils::tpc_data::{TpcDataset, register_tpc_tables};
 use match_recognize_test_utils::trino_support::{
-    TrinoEndpoint, TrinoResponse, create_trino_headers, execute_trino_statement,
-    http_client, quote_trino_identifier, setup_trino_dataset_tables,
-    walk_trino_statement_pages,
+    TrinoCollectedRows, TrinoEndpoint, TrinoResponse, create_trino_headers,
+    execute_trino_statement, http_client, quote_trino_identifier,
+    setup_trino_dataset_tables, trino_page_row_count, walk_trino_statement_pages,
 };
 
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{Array, StringArray};
-use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::format::{ExplainAnalyzeCategories, MetricType};
 use datafusion::execution::TaskContext;
@@ -60,8 +57,6 @@ use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::Instant as TokioInstant;
-
-type MaterializedRows = (Vec<Vec<String>>, Vec<Vec<CellKind>>);
 
 fn setup_datafusion_context_for_cli(
     setup: &EngineSetupContext,
@@ -177,7 +172,7 @@ async fn execute_full_data(
         .schema()
         .fields()
         .iter()
-        .map(|field| datafusion_cell_kind(field.data_type()))
+        .map(|field| CellKind::from_arrow_type(field.data_type()))
         .collect::<Vec<_>>();
     let column_types = df
         .schema()
@@ -349,104 +344,6 @@ async fn with_execution_timeout(
     }
 }
 
-fn datafusion_cell_kind(data_type: &DataType) -> CellKind {
-    match data_type {
-        DataType::Dictionary(_, value_type) => datafusion_cell_kind(value_type),
-        DataType::Null => CellKind::Null,
-        DataType::Boolean => CellKind::Bool,
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => CellKind::Number,
-        DataType::Decimal32(_, scale)
-        | DataType::Decimal64(_, scale)
-        | DataType::Decimal128(_, scale)
-        | DataType::Decimal256(_, scale) => CellKind::Decimal { scale: *scale },
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-            CellKind::ApproxNumber
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => CellKind::Text,
-        _ => CellKind::Other,
-    }
-}
-
-fn trino_type_to_cell_kind(trino_type: &str) -> CellKind {
-    let ty = trino_type.to_ascii_lowercase();
-    if ty == "unknown" {
-        CellKind::Null
-    } else if ty == "boolean" {
-        CellKind::Bool
-    } else if matches!(ty.as_str(), "tinyint" | "smallint" | "integer" | "bigint") {
-        CellKind::Number
-    } else if let Some(scale) = trino_decimal_scale(&ty) {
-        CellKind::Decimal { scale }
-    } else if ty == "decimal" {
-        CellKind::Number
-    } else if matches!(ty.as_str(), "real" | "double") {
-        CellKind::ApproxNumber
-    } else if ty.starts_with("varchar") || ty.starts_with("char") {
-        CellKind::Text
-    } else {
-        CellKind::Other
-    }
-}
-
-fn trino_decimal_scale(trino_type: &str) -> Option<i8> {
-    let parameters = trino_type.strip_prefix("decimal(")?.strip_suffix(')')?;
-    let (_, scale) = parameters.split_once(',')?;
-    scale.trim().parse().ok()
-}
-
-fn json_value_kind(value: &JsonValue, column_kind: Option<CellKind>) -> CellKind {
-    match value {
-        JsonValue::Null => CellKind::Null,
-        JsonValue::Bool(_) => CellKind::Bool,
-        JsonValue::Number(_) => column_kind.unwrap_or(CellKind::Number),
-        JsonValue::String(_) => column_kind.unwrap_or(CellKind::Text),
-        _ => column_kind.unwrap_or(CellKind::Other),
-    }
-}
-
-/// Append rendered Trino rows and their comparison kinds.
-fn append_json_rows(
-    (rows, cell_kinds): &mut MaterializedRows,
-    json_rows: impl IntoIterator<Item = Vec<JsonValue>>,
-    column_kinds: &[CellKind],
-    column_types: &[String],
-) {
-    for row in json_rows {
-        let (values, kinds) = row
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let kind = json_value_kind(&value, column_kinds.get(index).copied());
-                let trino_type = column_types.get(index).map(String::as_str);
-                // Keep JSON numeric lexemes exact; converting through f64 would
-                // round wide integers and decimal values before comparison.
-                (
-                    normalize_cell(format_trino_json_value(&value, trino_type), kind),
-                    kind,
-                )
-            })
-            .unzip();
-        rows.push(values);
-        cell_kinds.push(kinds);
-    }
-}
-
-fn normalize_cell(value: String, kind: CellKind) -> String {
-    match kind {
-        CellKind::Number | CellKind::Decimal { .. } | CellKind::ApproxNumber => {
-            normalize_number(&value)
-        }
-        _ => value,
-    }
-}
-
 async fn collect_record_batches_to_rows(
     batches: &[RecordBatch],
 ) -> Result<MaterializedRows> {
@@ -457,50 +354,6 @@ async fn collect_record_batches_to_rows(
         tokio::task::yield_now().await;
     }
     Ok(materialized)
-}
-
-fn append_record_batch_rows(
-    batch: &RecordBatch,
-    (rows, row_kinds): &mut MaterializedRows,
-) -> Result<()> {
-    use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
-
-    let options = FormatOptions::default();
-    // Some Arrow types encode NULL values outside the physical null buffer.
-    let mut columns: Vec<_> = batch
-        .columns()
-        .iter()
-        .map(|column| (column.as_ref(), column.logical_nulls(), None))
-        .collect();
-
-    for row_idx in 0..batch.num_rows() {
-        let mut row = Vec::new();
-        let mut kinds = Vec::new();
-        for (column, nulls, formatter) in &mut columns {
-            let is_null = nulls.as_ref().is_some_and(|nulls| nulls.is_null(row_idx));
-            let (value, kind) = if is_null {
-                ("NULL".to_string(), CellKind::Null)
-            } else if let Some(interval) = format_arrow_day_time_value(*column, row_idx) {
-                (interval, CellKind::Other)
-            } else {
-                // NULL-only columns never need formatter initialization.
-                let formatter = match formatter {
-                    Some(formatter) => formatter,
-                    slot @ None => {
-                        slot.insert(ArrayFormatter::try_new(*column, &options)?)
-                    }
-                };
-                let value = formatter.value(row_idx);
-                let kind = datafusion_cell_kind(column.data_type());
-                (normalize_cell(value.to_string(), kind), kind)
-            };
-            row.push(value);
-            kinds.push(kind);
-        }
-        rows.push(row);
-        row_kinds.push(kinds);
-    }
-    Ok(())
 }
 
 // -------------------------------------------------------------------------
@@ -608,6 +461,7 @@ mod tests {
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
     use datafusion::physical_plan::test::exec::BlockingExec;
+    use datafusion_sql_testing::compare::trino_type_to_cell_kind;
     use futures::stream;
 
     #[test]
@@ -808,8 +662,11 @@ mod tests {
             }
         }
 
-        let schema =
-            Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "text",
+            datafusion::arrow::datatypes::DataType::Utf8,
+            false,
+        )]));
         let partition = Arc::new(TrackedPartition(Arc::clone(&schema)));
         let plan =
             StreamingTableExec::try_new(schema, vec![partition], None, [], false, None)?;

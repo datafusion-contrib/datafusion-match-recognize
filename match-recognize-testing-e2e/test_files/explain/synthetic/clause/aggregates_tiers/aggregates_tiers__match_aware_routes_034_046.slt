@@ -15,7 +15,6 @@
 include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
 
 # CASE_ID: XPS-AGG-034
-# QUERY_LOCAL: compile sum and classifier in DEFINE over an unbounded B run
 statement ok
 EXPLAIN FORMAT TREE SELECT
     CAST(COUNT(*) AS BIGINT) AS matches,
@@ -49,7 +48,6 @@ FROM (
 ) q;
 
 # CASE_ID: XPS-AGG-035
-# QUERY_LOCAL: compile filtered sum and classifier in DEFINE over an unbounded B run
 statement ok
 EXPLAIN FORMAT TREE SELECT
     CAST(COUNT(*) AS BIGINT) AS matches,
@@ -84,7 +82,6 @@ FROM (
 ) q;
 
 # CASE_ID: XPS-AGG-036
-# QUERY_LOCAL: compile sum and match number in DEFINE over an unbounded B run
 statement ok
 EXPLAIN FORMAT TREE SELECT
     CAST(COUNT(*) AS BIGINT) AS matches,
@@ -118,7 +115,6 @@ FROM (
 ) q;
 
 # CASE_ID: XPS-AGG-039
-# QUERY_LOCAL: compile sum and classifier in DEFINE over a bounded B run
 statement ok
 EXPLAIN FORMAT TREE SELECT
     CAST(COUNT(*) AS BIGINT) AS matches,
@@ -153,7 +149,6 @@ FROM (
 ) q;
 
 # CASE_ID: XPS-AGG-040
-# QUERY_LOCAL: compile filtered sum and classifier in DEFINE over a bounded B run
 statement ok
 EXPLAIN FORMAT TREE SELECT
     CAST(COUNT(*) AS BIGINT) AS matches,
@@ -187,7 +182,6 @@ FROM (
 ) q;
 
 # CASE_ID: XPS-AGG-041
-# QUERY_LOCAL: bounded sum with match number in DEFINE
 # The route-confidence suite checks the evaluator and aggregate backend for this case.
 statement ok
 EXPLAIN SELECT

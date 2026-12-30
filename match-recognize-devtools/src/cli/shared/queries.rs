@@ -22,7 +22,6 @@ use clap::ValueEnum;
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, Tokenizer};
-use match_recognize_test_utils::engines::common::parse_test_records_with_dependencies;
 use match_recognize_test_utils::engines::test_cases::is_verification_query;
 use match_recognize_test_utils::tpc_data::{TpcDataset, path_uses_tpcds, workspace_root};
 use sqllogictest::{
@@ -332,7 +331,7 @@ impl ResolvedQueries {
     }
 
     pub fn validate_output_path(&self, output: &Path) -> Result<()> {
-        super::output::validate_output_path(output, &self.input_paths)
+        datafusion_sql_testing::cli::validate_output_path(output, &self.input_paths)
     }
 }
 
@@ -822,9 +821,8 @@ fn benchmark_root_dir() -> PathBuf {
 
 fn is_metadata_comment(comment: &str) -> bool {
     comment.starts_with("CASE_ID:")
-        || comment.starts_with("QUERY_FROM_")
-        || comment.starts_with("QUERY_LOCAL:")
-        || comment.starts_with("DIMENSIONS:")
+        || comment.starts_with("SYNC_SQL:")
+        || comment.starts_with("SYNC_EXPLAIN:")
         || comment.starts_with("BENCHMARK_ROLE:")
         || comment.starts_with("BENCHMARK_SUITE:")
         || comment.starts_with("BENCHMARK_ID:")
@@ -1279,11 +1277,10 @@ fn load_slt_group(
     options: QueryResolutionOptions,
 ) -> Result<ResolvedQueries> {
     validate_query_path_dataset(path, workspace_root, options.dataset)?;
-    let (records, mut input_paths) =
-        parse_test_records_with_dependencies::<DefaultColumnType>(path)
-            .with_context(|| format!("Failed to parse SLT file: {}", path.display()))?;
+    let records = sqllogictest::parse_file::<DefaultColumnType>(path)
+        .with_context(|| format!("Failed to parse SLT file: {}", path.display()))?;
     let mut commands = Vec::new();
-    input_paths.insert(path.to_path_buf());
+    let mut input_paths = BTreeSet::from([path.to_path_buf()]);
     let mut comments = Vec::new();
     let mut query_counters = HashMap::<PathBuf, usize>::new();
 

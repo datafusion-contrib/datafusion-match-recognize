@@ -14,11 +14,37 @@
 include ../../../../shared/setup/synthetic_agg_tiers_core_v2.slt.part
 
 # CASE_ID: XPS-AGG-001
-# QUERY_FROM_CASE: EXS-AGG-001
-# QUERY_FROM_FILE: execution/synthetic/clause/aggregates_tiers/aggregates_tiers__core_variants__exs_agg_001_exs_agg_008.slt
+# SYNC_EXPLAIN: execution/synthetic/clause/aggregates_tiers/aggregates_tiers__core_variants__exs_agg_001_exs_agg_008.slt#EXS-AGG-001
 # Explain core case 1: COUNT and SUM over B rows.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    part,
+    match_no,
+    b_rows,
+    sum_price
+FROM (
+    SELECT
+        part,
+        match_no,
+        b_rows,
+        sum_price
+    FROM synthetic_agg_tiers_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY part
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            COUNT(B.*) AS b_rows,
+            SUM(B.price) AS sum_price
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS phase = 'A',
+            B AS phase = 'B',
+            C AS phase = 'C'
+    )
+) q
+ORDER BY part, match_no;
 ----
 logical_plan
 01)Sort: q.part ASC NULLS LAST, q.match_no ASC NULLS LAST

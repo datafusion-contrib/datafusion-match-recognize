@@ -23,7 +23,6 @@ use crate::cli::results::{format_duration, print_results};
 use crate::cli::setup::{
     SubcommandSetup, condition_skip_reason, execute_setup_statement,
 };
-use crate::cli::shared::output::{OutputWriter, prepare_output_parent};
 use crate::cli::shared::{
     QueryCommand, QueryResolutionOptions, format_query_output_header,
     resolve_queries_with_options,
@@ -32,7 +31,7 @@ use crate::cli::{CommonArgs, EngineArgs};
 use anyhow::Result;
 use clap::Parser;
 use datafusion::common::format::{ExplainAnalyzeCategories, MetricType};
-use match_recognize_test_utils::trino_support::TrinoArgs;
+use datafusion_sql_testing::cli::{OutputWriter, prepare_output_parent};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -114,17 +113,13 @@ impl ExplainArgs {
 }
 
 /// Run EXPLAIN/EXPLAIN ANALYZE as a dedicated subcommand
-pub async fn run(
-    args: ExplainArgs,
-    common: CommonArgs,
-    trino_args: TrinoArgs,
-) -> Result<()> {
+pub async fn run(args: ExplainArgs, common: CommonArgs) -> Result<()> {
     let overall_start = Instant::now();
 
     println!("MATCH_RECOGNIZE Explain");
     println!("=======================\n");
 
-    let mut setup = SubcommandSetup::new(&args.engine_args, &common, &trino_args)?;
+    let mut setup = SubcommandSetup::new(&args.engine_args, &common)?;
     args.validate_engines(&setup.engine_specs)?;
     if args.presorted {
         PresortSession::validate_engines(setup.engine_specs())?;

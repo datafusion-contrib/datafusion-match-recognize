@@ -51,6 +51,7 @@ class ScopeTest(unittest.TestCase):
             (["ci/scripts/external_quickstart_smoke.sh"], adopters_only),
             (["match-recognize-devtools/src/main.rs"], non_publishable),
             (["match-recognize-testing-e2e/test_files/data/sample.csv"], non_publishable),
+            (["sql-testing/src/lib.rs"], non_publishable),
             # Publishable crates, shared build/CI infra, and fail-closed unknown paths.
             (["match-recognize/src/lib.rs"], full),
             (["Cargo.lock"], full),

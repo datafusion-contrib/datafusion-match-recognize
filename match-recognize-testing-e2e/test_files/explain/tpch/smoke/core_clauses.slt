@@ -12,12 +12,48 @@
 # under the License.
 
 # CASE_ID: SMK-XPT-001
-# QUERY_FROM_CASE: EXT-SKIP-002
-# QUERY_FROM_FILE: execution/tpch/clause/after_match_skip/after_match_skip__core_variants.slt
+# SYNC_EXPLAIN: execution/tpch/clause/after_match_skip/after_match_skip__core_variants.slt#EXT-SKIP-002
 
 # TPCH smoke explain: one-row summaries using a full lineitem scan.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    down_line,
+    run_len,
+    start_discount,
+    match_no
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(START.l_shipmode) AS ship_mode,
+        FIRST(START.l_orderkey) AS start_orderkey,
+        FIRST(UP.l_linenumber) AS first_up_line,
+        FIRST(DOWN.l_linenumber) AS down_line,
+        COUNT(UP.*) AS run_len,
+        FIRST(START.l_discount) AS start_discount,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (START UP+ DOWN)
+    DEFINE
+        START AS l_linenumber = 1,
+        UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+)
+ORDER BY match_no DESC, ship_mode, start_orderkey
+LIMIT 20;
 ----
 logical_plan
 01)Sort: match_no DESC NULLS FIRST, ship_mode ASC NULLS LAST, start_orderkey ASC NULLS LAST, fetch=20
@@ -39,11 +75,55 @@ physical_plan
 
 # TPCH smoke explain: all-rows traces with classifier and navigation metadata.
 # CASE_ID: SMK-XPT-002
-# QUERY_FROM_CASE: SMK-EXT-002
-# QUERY_FROM_FILE: execution/tpch/smoke/core_clauses.slt
+# SYNC_EXPLAIN: execution/tpch/smoke/core_clauses.slt#SMK-EXT-002
 
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_shipdate
+    FROM lineitem
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    line_no,
+    cls,
+    match_no,
+    seq_no,
+    run_len,
+    prev_discount,
+    next_tax,
+    last_up_discount
+FROM li
+MATCH_RECOGNIZE (
+    PARTITION BY l_shipmode
+    ORDER BY l_orderkey, l_linenumber
+    MEASURES
+        FIRST(START.l_shipmode) AS ship_mode,
+        FIRST(START.l_orderkey) AS start_orderkey,
+        l_linenumber AS line_no,
+        CLASSIFIER() AS cls,
+        MATCH_NUMBER() AS match_no,
+        MATCH_SEQUENCE_NUMBER() AS seq_no,
+        COUNT(UP.*) AS run_len,
+        PREV(l_discount, 1, 0) AS prev_discount,
+        NEXT(l_tax, 1, 0) AS next_tax,
+        LAST(UP.l_discount) AS last_up_discount
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (START UP+ DOWN)
+    DEFINE
+        START AS l_linenumber = 1,
+        UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+        DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+)
+ORDER BY match_no DESC, ship_mode, seq_no, start_orderkey
+LIMIT 40;
 ----
 logical_plan
 01)Sort: match_no DESC NULLS FIRST, ship_mode ASC NULLS LAST, seq_no ASC NULLS LAST, start_orderkey ASC NULLS LAST, fetch=40

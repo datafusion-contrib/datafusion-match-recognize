@@ -12,7 +12,6 @@
 # under the License.
 
 # CASE_ID: XPT-OPT-001
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 # TPCH optimizer explain: static-only symbol predicates.
 query TT
 EXPLAIN WITH li AS (
@@ -66,7 +65,6 @@ physical_plan
 07)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:0..793367], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:793367..1586734], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:1586734..2380101], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:2380101..3173466]]}, projection=[l_orderkey, l_linenumber, l_shipmode, l_discount, l_tax], file_type=parquet
 
 # CASE_ID: XPT-OPT-003
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 # TPCH optimizer explain: B uses PREV to require nondecreasing values.
 query TT
 EXPLAIN WITH li AS (

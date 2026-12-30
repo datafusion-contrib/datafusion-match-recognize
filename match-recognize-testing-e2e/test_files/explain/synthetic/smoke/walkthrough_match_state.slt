@@ -12,10 +12,20 @@
 # under the License.
 
 # CASE_ID: XPS-SMK-WALK-STATE-002
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-002
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-002
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,24),('alpha',8,25),('alpha',9,26),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 20 AND COUNT(WARM.*) <= 3
+) ORDER BY sensor, match_no, seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST, seq ASC NULLS LAST
@@ -33,10 +43,20 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-003
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-003
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-003
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,24),('alpha',8,25),('alpha',9,26),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 20 AND COUNT(WARM.*) <= 3 AND temperature >= FIRST(COLD.temperature) + 5
+) ORDER BY sensor, match_no, seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST, seq ASC NULLS LAST
@@ -54,10 +74,20 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-006
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-006
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-006
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(sensor, seq, temperature) AS (VALUES
+ ('alpha',1,18),('alpha',2,19),('alpha',3,22),('alpha',4,17),('alpha',5,18),
+ ('alpha',6,23),('alpha',7,23),('alpha',8,23),('alpha',9,24),('alpha',10,25),
+ ('beta',1,21),('beta',2,17),('beta',3,20))
+SELECT sensor, seq, temperature, cls, match_no FROM readings MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES CLASSIFIER() AS cls, MATCH_NUMBER() AS match_no
+ ALL ROWS PER MATCH AFTER MATCH SKIP PAST LAST ROW
+ PATTERN (COLD+ WARM+)
+ DEFINE COLD AS temperature < 20,
+ WARM AS temperature >= 20 AND COUNT(DISTINCT WARM.temperature) <= 2
+) ORDER BY sensor, match_no, seq;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST, seq ASC NULLS LAST
@@ -75,10 +105,20 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-008
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-008
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-008
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH events(sensor, seq, phase, temperature) AS (VALUES
+ ('ok',1,'A',18),('ok',2,'B',23),('ok',3,'B',24),('ok',4,'C',25),
+ ('low',1,'A',0),('low',2,'B',23),('low',3,'B',24),('low',4,'C',25))
+SELECT sensor, match_no, first_seq, last_seq, b_rows FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C)
+ DEFINE A AS phase = 'A' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ B AS phase = 'B' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ C AS phase = 'C'
+) ORDER BY sensor, match_no;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST
@@ -96,10 +136,20 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-009
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-009
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-009
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH events(sensor, seq, phase, temperature) AS (VALUES
+ ('ok',1,'A',18),('ok',2,'B',23),('ok',3,'B',24),('ok',4,'C',25),
+ ('low',1,'A',0),('low',2,'B',23),('low',3,'B',24),('low',4,'C',25))
+SELECT sensor, match_no, first_seq, last_seq, b_rows FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C)
+ DEFINE A AS phase = 'A' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ B AS phase = 'B' AND SUM(A.temperature) >= 1,
+ C AS phase = 'C'
+) ORDER BY sensor, match_no;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST
@@ -117,10 +167,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-011
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-011
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-011
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH events(sensor, seq, phase, temperature) AS (VALUES
+ ('ok',1,'A',18),('ok',2,'B',23),('ok',3,'B',24),('ok',4,'C',25),
+ ('bad',1,'A',18),('bad',2,'B',-1),('bad',3,'C',25),
+ ('low',1,'A',0),('low',2,'B',23),('low',3,'B',24),('low',4,'C',25))
+SELECT sensor, match_no, first_seq, last_seq, b_rows FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A B+ C)
+ DEFINE A AS phase = 'A' AND COUNT(CASE WHEN CLASSIFIER() IS NOT NULL THEN 1 END) >= 1,
+ B AS phase = 'B' AND ((temperature >= 20 AND temperature < 24) OR (temperature >= 24 AND SUM(A.temperature) >= 1)),
+ C AS phase = 'C'
+) ORDER BY sensor, match_no;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST
@@ -138,10 +199,13 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-014
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-014
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-014
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH input(ord, x) AS (VALUES (1, 0), (2, 2))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS FIRST(A.x) = 0 OR 10 / FIRST(A.x) > 0
+) ORDER BY ord;
 ----
 logical_plan
 01)Sort: ord ASC NULLS LAST
@@ -158,10 +222,13 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-015
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-015
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-015
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH input(ord, x) AS (VALUES (1, CAST(NULL AS BIGINT)), (2, 2))
+SELECT ord, x FROM input MATCH_RECOGNIZE (
+ ORDER BY ord ALL ROWS PER MATCH PATTERN (A)
+ DEFINE A AS FIRST(A.x) > 0 OR 10 / (COUNT(A.*) - 1) > 0
+) ORDER BY ord;
 ----
 logical_plan
 01)Sort: ord ASC NULLS LAST
@@ -178,10 +245,25 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-016
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-016
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-016
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH events(sensor, seq, phase, amount) AS (VALUES
+ ('ok',1,'fund',3),('ok',2,'fund',3),('ok',3,'spend',5),('ok',4,'close',0),
+ ('over',1,'fund',3),('over',2,'spend',3),('over',3,'spend',5),('over',4,'close',0))
+SELECT sensor, match_no, first_seq, last_seq, b_rows, funded, spent
+FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows,
+          SUM(A.amount) AS funded, SUM(B.amount) AS spent
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B+ C)
+ DEFINE A AS phase = 'fund',
+ B AS phase = 'spend' AND SUM(CASE
+     WHEN CLASSIFIER() = 'A' THEN amount
+     WHEN CLASSIFIER() = 'B' THEN -amount
+     ELSE 0 END) >= 0,
+ C AS phase = 'close'
+) ORDER BY sensor, match_no;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST
@@ -199,10 +281,22 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-STATE-017
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATE-017
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_match_state__match_aware.slt#EXS-SMK-WALK-STATE-017
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH events(sensor, seq, phase, amount) AS (VALUES
+ ('ok',1,'fund',3),('ok',2,'fund',3),('ok',3,'spend',5),('ok',4,'close',0),
+ ('over',1,'fund',3),('over',2,'spend',3),('over',3,'spend',5),('over',4,'close',0))
+SELECT sensor, match_no, first_seq, last_seq, b_rows, funded, spent
+FROM events MATCH_RECOGNIZE (
+ PARTITION BY sensor ORDER BY seq
+ MEASURES MATCH_NUMBER() AS match_no, FIRST(A.seq) AS first_seq,
+          LAST(C.seq) AS last_seq, COUNT(B.*) AS b_rows,
+          SUM(A.amount) AS funded, SUM(B.amount) AS spent
+ ONE ROW PER MATCH AFTER MATCH SKIP PAST LAST ROW PATTERN (A+ B+ C)
+ DEFINE A AS phase = 'fund',
+ B AS phase = 'spend' AND SUM(A.amount) - SUM(B.amount) >= 0,
+ C AS phase = 'close'
+) ORDER BY sensor, match_no;
 ----
 logical_plan
 01)Sort: sensor ASC NULLS LAST, match_no ASC NULLS LAST

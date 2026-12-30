@@ -1,6 +1,22 @@
 # CASE_ID: TCP-META-001
 # Formatting smoke: Format row-level navigation output.
-# QUERY_FROM_CASE: TCX-META-001
-# QUERY_FROM_FILE: compatibility/execution/clause/metadata_navigation/metadata_navigation__prev_next.slt
+# SYNC_EXPLAIN: compatibility/execution/clause/metadata_navigation/metadata_navigation__prev_next.slt#TCX-META-001
 statement ok
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT m_orderkey, m_linenumber, m_curr_price, m_prev_price, m_price_change
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_extendedprice AS m_curr_price,
+        PREV(l_extendedprice, 1) AS m_prev_price,
+        l_extendedprice - PREV(l_extendedprice, 1) AS m_price_change
+    ALL ROWS PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS l_quantity > 20
+)
+ORDER BY 1, 2, 3, 4, 5
+LIMIT 15;

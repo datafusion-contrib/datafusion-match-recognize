@@ -31,8 +31,7 @@ pub mod comparison;
 pub mod engines;
 pub mod explain;
 pub mod fuzz;
-mod memory_limit;
-pub use memory_limit::CliMemoryLimit;
+pub use datafusion_sql_testing::bench::CliMemoryLimit;
 pub mod presort;
 pub mod results;
 pub mod run;
@@ -48,7 +47,6 @@ use clap::{Parser, Subcommand};
 use engines::EngineSpec;
 use match_recognize_test_utils::tpc_data::TpcDataset;
 use match_recognize_test_utils::tpcds_tables::tpcds_schema_name_for_scale;
-use match_recognize_test_utils::trino_support::TrinoArgs;
 
 /// Maximum supported TPC-derived scale factor
 pub const MAX_SCALE_FACTOR: f64 = 10.0;
@@ -236,9 +234,6 @@ pub struct Cli {
     #[command(flatten)]
     pub common: CommonArgs,
 
-    #[command(flatten)]
-    pub trino: TrinoArgs,
-
     #[command(subcommand)]
     pub command: Command,
 }
@@ -284,25 +279,21 @@ impl Cli {
         match self.command {
             Command::Bench(args) => {
                 let capture_invocation = return_results || args.output.is_some();
-                let results = bench::run_with_invocation(
-                    args,
-                    self.common,
-                    self.trino,
-                    capture_invocation,
-                )
-                .await?;
+                let results =
+                    bench::run_with_invocation(args, self.common, capture_invocation)
+                        .await?;
                 Ok(CliResult::Bench(results))
             }
             Command::Explain(args) => {
-                explain::run(args, self.common, self.trino).await?;
+                explain::run(args, self.common).await?;
                 Ok(CliResult::Explain)
             }
             Command::Fuzz(args) => {
-                fuzz::run(args, self.common, self.trino).await?;
+                fuzz::run(args, self.common).await?;
                 Ok(CliResult::Fuzz)
             }
             Command::Run(args) => {
-                let results = run::run(args, self.common, self.trino).await?;
+                let results = run::run(args, self.common).await?;
                 Ok(CliResult::Run(results))
             }
         }

@@ -14,11 +14,36 @@
 include ../../../../shared/setup/synthetic_define.slt.part
 
 # CASE_ID: XPS-DEF-001
-# QUERY_FROM_CASE: EXS-DEF-001
-# QUERY_FROM_FILE: execution/synthetic/clause/define/define__core_predicates_and_validation.slt
+# SYNC_EXPLAIN: execution/synthetic/clause/define/define__core_predicates_and_validation.slt#EXS-DEF-001
 # Explain core case 1: symbol-local DEFINE predicates over A/B/C classes.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    part,
+    start_ord,
+    end_ord,
+    a_price,
+    last_b_price,
+    b_rows,
+    match_no
+FROM synthetic_define
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        FIRST(C.ord) AS end_ord,
+        FIRST(A.price) AS a_price,
+        LAST(B.price) AS last_b_price,
+        COUNT(B.*) AS b_rows,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A B+ C)
+    DEFINE
+        A AS kind = 'A',
+        B AS kind = 'B',
+        C AS kind = 'C'
+)
+ORDER BY part, match_no;
 ----
 logical_plan
 01)Sort: part ASC NULLS LAST, match_no ASC NULLS LAST

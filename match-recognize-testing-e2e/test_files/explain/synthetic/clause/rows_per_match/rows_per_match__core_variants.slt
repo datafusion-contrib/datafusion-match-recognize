@@ -38,10 +38,30 @@ INSERT INTO synthetic_rows_per_match VALUES
     (2, 7, 8);
 
 # CASE_ID: XPS-RPM-001
-# QUERY_FROM_CASE: EXS-RPM-001
+# SYNC_EXPLAIN: execution/synthetic/clause/rows_per_match/rows_per_match__core_variants.slt#EXS-RPM-001
 # Explain core case 1: ONE ROW PER MATCH over non-empty runs.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    part,
+    start_ord,
+    end_ord,
+    run_len,
+    match_no
+FROM synthetic_rows_per_match
+MATCH_RECOGNIZE (
+    PARTITION BY part
+    ORDER BY ord
+    MEASURES
+        FIRST(A.ord) AS start_ord,
+        LAST(A.ord) AS end_ord,
+        COUNT(A.*) AS run_len,
+        MATCH_NUMBER() AS match_no
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE
+        A AS metric >= 10
+)
+ORDER BY part, match_no;
 ----
 logical_plan
 01)Sort: part ASC NULLS LAST, match_no ASC NULLS LAST

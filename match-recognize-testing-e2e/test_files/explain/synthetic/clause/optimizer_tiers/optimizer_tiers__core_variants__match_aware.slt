@@ -40,7 +40,6 @@ INSERT INTO synthetic_optimizer_tiers VALUES
     (2, 7, 'C', 68, 1, 68.00);
 
 # CASE_ID: XPS-OPT-002
-# QUERY_LOCAL: Plan a running sum bounded by the opening price.
 statement ok
 EXPLAIN SELECT
     part,
@@ -67,7 +66,6 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 
 # CASE_ID: XPS-OPT-004
-# QUERY_LOCAL: Plan a terminal predicate comparing the B quantity sum and A row count.
 statement ok
 EXPLAIN SELECT
     part,
@@ -92,7 +90,6 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 
 # CASE_ID: XPS-OPT-005
-# QUERY_LOCAL: Plan a terminal predicate with a nullable decimal sum and average price.
 statement ok
 EXPLAIN SELECT
     part,

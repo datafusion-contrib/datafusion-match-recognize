@@ -20,7 +20,7 @@
 use crate::cli::engines::Engine;
 use crate::cli::results::{CellKind, QueryResult};
 use anyhow::Context;
-use match_recognize_test_utils::engines::within_decimal_quantum;
+use datafusion_sql_testing::compare::{CompareMode, values_equal};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -327,60 +327,10 @@ struct ComparableRows<'a> {
     cell_kinds: &'a [Vec<CellKind>],
 }
 
-const APPROX_ABSOLUTE_TOLERANCE: f64 = 1e-12;
-const APPROX_RELATIVE_TOLERANCE: f64 = 1e-12;
-
-fn is_numeric_kind(kind: CellKind) -> bool {
-    matches!(
-        kind,
-        CellKind::Number | CellKind::Decimal { .. } | CellKind::ApproxNumber
-    )
-}
-
-fn value_kinds_compatible(left: CellKind, right: CellKind) -> bool {
-    left == right || (is_numeric_kind(left) && is_numeric_kind(right))
-}
-
-fn mixed_decimal_approx_scale(left: CellKind, right: CellKind) -> Option<i8> {
-    match (left, right) {
-        (CellKind::Decimal { scale }, CellKind::ApproxNumber)
-        | (CellKind::ApproxNumber, CellKind::Decimal { scale }) => Some(scale),
-        _ => None,
-    }
-}
-
-fn values_equal(
-    left_str: &str,
-    left_kind: CellKind,
-    right_str: &str,
-    right_kind: CellKind,
-) -> bool {
-    if left_str == right_str {
-        return true;
-    }
-
-    if !matches!(left_kind, CellKind::ApproxNumber)
-        && !matches!(right_kind, CellKind::ApproxNumber)
-    {
-        return false;
-    }
-
-    let (Ok(left), Ok(right)) = (left_str.parse::<f64>(), right_str.parse::<f64>())
-    else {
-        return false;
-    };
-    if left.is_finite() && right.is_finite() {
-        let difference = (left - right).abs();
-        let magnitude = left.abs().max(right.abs());
-        let within_float_tolerance = difference <= APPROX_ABSOLUTE_TOLERANCE
-            || difference <= APPROX_RELATIVE_TOLERANCE * magnitude;
-        if within_float_tolerance {
-            return true;
-        }
-    }
-    mixed_decimal_approx_scale(left_kind, right_kind)
-        .is_some_and(|scale| within_decimal_quantum(left_str, right_str, scale))
-}
+const COMPARE_MODE: CompareMode = CompareMode::Approx {
+    abs_eps: 1e-12,
+    rel_eps: 1e-12,
+};
 
 fn require_comparable_result<'a>(
     engine_name: &str,
@@ -471,9 +421,12 @@ fn compare_comparable_results(
             baseline.columns, other.columns
         ));
     }
-    if !baseline.column_kinds.iter().zip(other.column_kinds).all(
-        |(&baseline_kind, &other_kind)| value_kinds_compatible(baseline_kind, other_kind),
-    ) {
+    if !baseline
+        .column_kinds
+        .iter()
+        .zip(other.column_kinds)
+        .all(|(&baseline_kind, &other_kind)| baseline_kind.is_compatible(other_kind))
+    {
         return Some(format!(
             "Column kinds: {:?} vs {:?}",
             baseline.column_kinds, other.column_kinds
@@ -491,13 +444,13 @@ fn compare_comparable_results(
         for (j, (b_val, o_val)) in b_row.iter().zip(o_row).enumerate() {
             let b_kind = baseline.cell_kinds[i][j];
             let o_kind = other.cell_kinds[i][j];
-            if !value_kinds_compatible(b_kind, o_kind) {
+            if !b_kind.is_compatible(o_kind) {
                 return Some(format!(
                     "Value kind at [{},{}] {}: {:?} vs {:?} ({:?} vs {:?})",
                     i, j, baseline.columns[j], b_kind, o_kind, b_val, o_val
                 ));
             }
-            if !values_equal(b_val, b_kind, o_val, o_kind) {
+            if !values_equal(b_val, b_kind, o_val, o_kind, COMPARE_MODE) {
                 return Some(format!(
                     "Value at [{},{}] {}: {:?} vs {:?}",
                     i, j, baseline.columns[j], b_val, o_val

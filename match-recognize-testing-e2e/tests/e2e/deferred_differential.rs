@@ -1006,7 +1006,7 @@ fn bounded_failure_collector_aggregates_context_in_case_order() {
         .expect_err("collected failures should produce one error");
     assert_eq!(
         error.to_string(),
-        "bounded confidence run `collector formatting` recorded 3 failure(s):\n  1. [row mismatch case_a] values differed\n     actual: [\"actual\"]\n     expected: [\"expected\"]\n  2. [query case_b] execution failed\n     timed out\n  3. [plan fragments case_c] missing B: Deferred"
+        "bounded test run `collector formatting` recorded 3 failure(s):\n  1. [row mismatch case_a] values differed\n     actual: [\"actual\"]\n     expected: [\"expected\"]\n  2. [query case_b] execution failed\n     timed out\n  3. [plan fragments case_c] missing B: Deferred"
     );
 }
 
@@ -2536,7 +2536,8 @@ async fn deferred_seeded_metamorphic_sweep() -> TestResult<()> {
         }
     }
 
-    failures.finish()
+    failures.finish()?;
+    Ok(())
 }
 
 fn metamorphic_cases() -> &'static [MetamorphicCase] {

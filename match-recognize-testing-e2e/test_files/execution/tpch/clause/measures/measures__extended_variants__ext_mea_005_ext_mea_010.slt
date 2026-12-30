@@ -58,11 +58,70 @@ ORDER BY ok_flag;
 1
 
 # CASE_ID: EXT-MEA-006
-# QUERY_FROM_CASE: EXT-META-005
-# QUERY_FROM_FILE: execution/tpch/clause/metadata_navigation/metadata_navigation__extended_variants__ext_meta_005_ext_meta_010.slt
+# SYNC_SQL: execution/tpch/clause/metadata_navigation/metadata_navigation__extended_variants__ext_meta_005_ext_meta_010.slt#EXT-META-005
 # TPCH clause 05: metadata measures in ALL ROWS PER MATCH output.
 query IIIIIII
-/* DERIVED_QUERY */ SELECT 1;
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        cls,
+        match_no,
+        seq_no
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            CLASSIFIER() AS cls,
+            MATCH_NUMBER() AS match_no,
+            MATCH_SEQUENCE_NUMBER() AS seq_no
+        ALL ROWS PER MATCH OMIT EMPTY MATCHES
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+),
+numbered AS (
+    SELECT
+        cls,
+        match_no,
+        seq_no,
+        ROW_NUMBER() OVER (
+            PARTITION BY match_no ORDER BY l_orderkey, l_linenumber
+        ) AS expected_seq,
+        COUNT(*) OVER (PARTITION BY match_no) AS match_len
+    FROM mr
+)
+SELECT
+    COUNT(*) AS matched_rows,
+    COUNT(DISTINCT match_no) AS match_count,
+    MAX(match_no) AS max_match_no,
+    COUNT(*) FILTER (WHERE cls = 'START') AS start_rows,
+    COUNT(*) FILTER (WHERE cls = 'UP') AS up_rows,
+    COUNT(*) FILTER (WHERE cls = 'DOWN') AS down_rows,
+    COUNT(*) FILTER (
+        WHERE match_no IS NULL
+           OR match_no < 1
+           OR seq_no IS DISTINCT FROM expected_seq
+           OR match_len < 3
+           OR (expected_seq = 1 AND cls IS DISTINCT FROM 'START')
+           OR (expected_seq > 1 AND expected_seq < match_len AND cls IS DISTINCT FROM 'UP')
+           OR (expected_seq = match_len AND cls IS DISTINCT FROM 'DOWN')
+    ) AS invalid_rows
+FROM numbered;
 ----
 4294 1197 1197 1197 1900 1197 0
 

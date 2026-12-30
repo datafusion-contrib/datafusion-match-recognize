@@ -267,7 +267,7 @@ normalization or pruning of structural impossibilities.
 
 ## Check a planning change
 
-Run commands from the repository root. Use `cargo sqltest .srt` for adaptation,
+Run commands from the repository root. Use `cargo test -p match-recognize-testing-e2e --test source_snapshots` for adaptation,
 `cargo test -p match-recognize-testing-e2e --test e2e -- output_semantics_confidence:: selected_summary_filters::`
 for output dependencies, and `cargo sqltest explain` for physical plans. Pattern
 compilation has `cargo test -p datafusion-match-recognize --lib nfa::`; facade rewrites

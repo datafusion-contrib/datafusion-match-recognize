@@ -12,10 +12,51 @@
 # under the License.
 
 # CASE_ID: XPT-PAT-001
-# QUERY_FROM_CASE: EXT-PAT-001
+# SYNC_EXPLAIN: execution/tpch/clause/pattern/pattern__core_variants.slt#EXT-PAT-001
 # TPCH clause 03 explain: concatenation (START UP+ DOWN).
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+)
+SELECT
+    ship_mode,
+    start_orderkey,
+    first_up_line,
+    down_line,
+    match_no
+FROM (
+    SELECT
+        match_no,
+        ship_mode,
+        start_orderkey,
+        first_up_line,
+        down_line
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            FIRST(START.l_shipmode) AS ship_mode,
+            FIRST(START.l_orderkey) AS start_orderkey,
+            FIRST(UP.l_linenumber) AS first_up_line,
+            FIRST(DOWN.l_linenumber) AS down_line,
+            MATCH_NUMBER() AS match_no
+        ONE ROW PER MATCH
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+) q
+ORDER BY match_no DESC, ship_mode, start_orderkey, first_up_line
+LIMIT 20;
 ----
 logical_plan
 01)Sort: q.match_no DESC NULLS FIRST, q.ship_mode ASC NULLS LAST, q.start_orderkey ASC NULLS LAST, q.first_up_line ASC NULLS LAST, fetch=20

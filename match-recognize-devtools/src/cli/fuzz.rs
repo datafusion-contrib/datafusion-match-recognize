@@ -30,7 +30,6 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Parser;
-use match_recognize_test_utils::trino_support::TrinoArgs;
 
 use crate::cli::engines::{CoreEngine, EngineSpec};
 use crate::cli::setup::SubcommandSetup;
@@ -193,11 +192,7 @@ fn trino_compatibility_required(engine_specs: &[EngineSpec]) -> bool {
 }
 
 /// Run the fuzz testing subcommand.
-pub async fn run(
-    args: FuzzArgs,
-    common: CommonArgs,
-    trino_args: TrinoArgs,
-) -> Result<()> {
+pub async fn run(args: FuzzArgs, common: CommonArgs) -> Result<()> {
     let start_seed = args.seed.unwrap_or_else(|| {
         use std::time::{SystemTime, UNIX_EPOCH};
         SystemTime::now()
@@ -210,7 +205,7 @@ pub async fn run(
     if let Some(directory) = &args.generate_only {
         return generation::write_corpus(&args, &common, start_seed, directory);
     }
-    let mut setup = SubcommandSetup::new(&args.engine_args, &common, &trino_args)?;
+    let mut setup = SubcommandSetup::new(&args.engine_args, &common)?;
     let result = async {
         setup.initialize().await?;
         let engine_specs = setup.engine_specs().to_vec();

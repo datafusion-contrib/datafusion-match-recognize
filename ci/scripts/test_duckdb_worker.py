@@ -29,11 +29,16 @@ import tempfile
 import unittest
 
 WORKER = Path(__file__).resolve().parents[2] / (
-    "match-recognize-test-utils/src/duckdb_support/duckdb_worker.py"
+    "sql-testing/src/engines/duckdb/duckdb_worker.py"
 )
 SPEC = importlib.util.spec_from_file_location("duckdb_worker", WORKER)
 MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+_prev_dont_write_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+try:
+    SPEC.loader.exec_module(MODULE)
+finally:
+    sys.dont_write_bytecode = _prev_dont_write_bytecode
 
 
 class DuckDbWorkerTests(unittest.TestCase):
@@ -251,6 +256,108 @@ class DuckDbWorkerStartupTests(unittest.TestCase):
                         if pipe is not None:
                             pipe.close()
                     process.wait(timeout=5)
+
+
+class DuckDbWorkerExecuteApiTests(unittest.TestCase):
+    def test_use_execute_api_routes_queries_directly_to_execute_and_resets_default(self):
+        class FakeError(Exception):
+            pass
+
+        class FakeCursor:
+            description = [("v", "INTEGER")]
+
+            def fetchall(self):
+                return [(42,)]
+
+        class FakeConnection:
+            def __init__(self):
+                self.sql_calls = []
+                self.execute_calls = []
+                self.closed = False
+
+            def execute(self, sql, params=None):
+                self.execute_calls.append((sql, params))
+                return FakeCursor()
+
+            def sql(self, sql):
+                self.sql_calls.append(sql)
+                if "pragma_version" in sql:
+                    return FakeCursor()
+                return FakeCursor()
+
+            def close(self):
+                self.closed = True
+
+        class FakeDuckDb:
+            __version__ = "0.0.0-test"
+            Error = FakeError
+            InvalidInputException = FakeError
+
+            def __init__(self):
+                self.connections = []
+
+            def connect(self):
+                conn = FakeConnection()
+                self.connections.append(conn)
+                return conn
+
+        fake_duckdb = FakeDuckDb()
+        worker = MODULE.DuckDbWorker.__new__(MODULE.DuckDbWorker)
+        worker.duckdb = fake_duckdb
+        worker.connection = fake_duckdb.connect()
+        worker._verified = False
+        worker._use_execute_api = False
+
+        setup_resp = worker.setup(
+            {
+                "tables": {},
+                "threads": 2,
+                "use_execute_api": True,
+                "verify_sql": "SELECT 42",
+            }
+        )
+        self.assertTrue(setup_resp["ok"])
+        self.assertTrue(worker._use_execute_api)
+        self.assertIn(("SELECT 42", None), worker.connection.execute_calls)
+        self.assertNotIn("SELECT 42", worker.connection.sql_calls)
+
+        calls = []
+        original_fallback = worker._run_execute_fallback
+        original_relation = worker._run_relation
+        worker._run_execute_fallback = lambda sql, mode: (
+            calls.append(("execute", sql, mode)),
+            ({"row_count": 1, "has_result": True}, None, []),
+        )[1]
+        worker._run_relation = lambda rel, mode: (
+            calls.append(("relation", rel, mode)),
+            ({"row_count": 1, "has_result": True}, None, []),
+        )[1]
+        try:
+            resp = worker.query({"sql": "SELECT 1", "mode": "benchmark"})
+            self.assertTrue(resp["ok"], resp)
+            self.assertEqual(calls, [("execute", "SELECT 1", "benchmark")])
+            self.assertEqual(
+                [q for q in worker.connection.sql_calls if "pragma_version" not in q],
+                [],
+            )
+
+            # Reset without use_execute_api restores the default relation path,
+            # including routing verify_sql via connection.sql().
+            reset_resp = worker.reset(
+                {"tables": {}, "threads": 2, "verify_sql": "SELECT 99"}
+            )
+            self.assertTrue(reset_resp["ok"])
+            self.assertFalse(worker._use_execute_api)
+            self.assertIn("SELECT 99", worker.connection.sql_calls)
+            self.assertNotIn(("SELECT 99", None), worker.connection.execute_calls)
+            calls.clear()
+            resp2 = worker.query({"sql": "SELECT 2", "mode": "benchmark"})
+            self.assertTrue(resp2["ok"], resp2)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], "relation")
+        finally:
+            worker._run_execute_fallback = original_fallback
+            worker._run_relation = original_relation
 
 
 if __name__ == "__main__":

@@ -13,59 +13,14 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Shared test_case parsers for `.slt`, `.slt.part`, and `.srt` tooling.
-//!
-//! This module parses case markers, metadata for reused SQL, command headers,
-//! include directives, and query blocks. Separate modules handle engine
-//! execution and SQL source snapshots.
+//! Minimal `# CASE_ID:` and command-block parser for `.slt` files used by
+//! Rust E2E integration tests and corpus `CASE_ID` uniqueness checks.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-
-mod derivation;
-mod dimensions;
-mod source_snapshot;
-
-pub use derivation::validate_derived_query_corpus;
-pub(super) use derivation::{
-    derived_query_sql_by_line, validate_completed_derived_queries,
-};
-pub use dimensions::{
-    TestCaseBackend, TestCaseDataset, TestCaseDimensions, TestCaseEvaluator,
-    validate_case_ids_and_dimensions,
-};
-pub use source_snapshot::{
-    SourceSnapshotCase, SourceSnapshotExpectation, SourceSnapshotFile,
-    parse_source_snapshot_content,
-};
-
-/// Body of an explain command whose SQL comes from another case.
-pub const DERIVED_QUERY_SQL: &str = "EXPLAIN /* DERIVED_QUERY */ SELECT 1;";
-
-/// Body of a non-explain command whose SQL comes from another case.
-pub const DERIVED_EXECUTION_QUERY_SQL: &str = "/* DERIVED_QUERY */ SELECT 1;";
-
-pub(super) fn is_derived_query_placeholder(sql: &str) -> bool {
-    matches!(sql.trim(), DERIVED_QUERY_SQL | DERIVED_EXECUTION_QUERY_SQL)
-}
-
-/// Result of validating query reuse across all files under `test_files`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DerivedQueryCorpusValidation {
-    pub test_files: usize,
-    pub derived_cases: usize,
-}
-
-/// Shared case metadata used by SQL test_cases and source snapshots.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct QueryOwnershipMetadata {
-    pub query_from_case: Option<String>,
-    pub query_from_file: Option<PathBuf>,
-    pub query_local_reason: Option<String>,
-    pub dimensions: Option<TestCaseDimensions>,
-}
 
 /// Shared command-header parser for SQLLogicTest-style test_cases.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +42,6 @@ pub struct SqlTestCaseCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlTestCase {
     pub case_id: String,
-    pub metadata: QueryOwnershipMetadata,
     pub commands: Vec<SqlTestCaseCommand>,
 }
 
@@ -96,8 +50,7 @@ pub struct SqlTestCase {
 pub struct SqlTestCaseFile {
     pub lines: Vec<String>,
     /// Commands before the first `CASE_ID`, or every command when the file has
-    /// no case marker. Semantic commands in this collection have no stable
-    /// test_case identity.
+    /// no case marker.
     pub unowned_commands: Vec<SqlTestCaseCommand>,
     pub cases: Vec<SqlTestCase>,
 }
@@ -118,19 +71,6 @@ impl SqlTestCaseFile {
                 SqlTestParseError::new(format!("No query for CASE_ID '{case_id}'"))
             })
     }
-}
-
-/// A resolved test_case leaf file and its content.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedTestFile {
-    pub path: PathBuf,
-    pub content: String,
-}
-
-/// Include expansion result for an include-only test_case wrapper.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ResolvedTestIncludes {
-    pub leaf_files: Vec<ResolvedTestFile>,
 }
 
 /// Error returned by shared test_case parsing helpers.
@@ -167,97 +107,6 @@ pub fn parse_case_id(line: &str) -> Option<String> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueryOwnershipDirective<'a> {
-    FromCase(&'a str),
-    FromFile(&'a str),
-    Local(&'a str),
-}
-
-fn parse_query_ownership_directive(
-    line: &str,
-) -> Result<Option<QueryOwnershipDirective<'_>>, SqlTestParseError> {
-    let trimmed = line.trim();
-
-    if let Some(value) = trimmed.strip_prefix("# QUERY_FROM_CASE:") {
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(SqlTestParseError::new(
-                "QUERY_FROM_CASE value must not be empty",
-            ));
-        }
-        return Ok(Some(QueryOwnershipDirective::FromCase(value)));
-    }
-
-    if let Some(value) = trimmed.strip_prefix("# QUERY_FROM_FILE:") {
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(SqlTestParseError::new(
-                "QUERY_FROM_FILE value must not be empty",
-            ));
-        }
-        return Ok(Some(QueryOwnershipDirective::FromFile(value)));
-    }
-
-    if let Some(value) = trimmed.strip_prefix("# QUERY_LOCAL:") {
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(SqlTestParseError::new(
-                "QUERY_LOCAL reason must not be empty",
-            ));
-        }
-        return Ok(Some(QueryOwnershipDirective::Local(value)));
-    }
-
-    Ok(None)
-}
-
-fn apply_query_ownership_directive(
-    metadata: &mut QueryOwnershipMetadata,
-    directive: QueryOwnershipDirective<'_>,
-) -> Result<(), SqlTestParseError> {
-    match directive {
-        QueryOwnershipDirective::FromCase(value) => {
-            if metadata.query_from_case.is_some() {
-                return Err(SqlTestParseError::new("duplicate QUERY_FROM_CASE metadata"));
-            }
-            metadata.query_from_case = Some(value.to_string());
-        }
-        QueryOwnershipDirective::FromFile(value) => {
-            if metadata.query_from_file.is_some() {
-                return Err(SqlTestParseError::new("duplicate QUERY_FROM_FILE metadata"));
-            }
-            metadata.query_from_file = Some(PathBuf::from(value));
-        }
-        QueryOwnershipDirective::Local(value) => {
-            if metadata.query_local_reason.is_some() {
-                return Err(SqlTestParseError::new("duplicate QUERY_LOCAL metadata"));
-            }
-            metadata.query_local_reason = Some(value.to_string());
-        }
-    }
-
-    Ok(())
-}
-
-/// Parse metadata that says which case supplies SQL for another case.
-pub fn parse_query_ownership_metadata(
-    header_lines: &[String],
-) -> Result<QueryOwnershipMetadata, SqlTestParseError> {
-    let mut metadata = QueryOwnershipMetadata::default();
-    for line in header_lines {
-        if let Some(directive) = parse_query_ownership_directive(line)? {
-            apply_query_ownership_directive(&mut metadata, directive)?;
-        } else if let Some(dimensions) = dimensions::parse_dimensions_directive(line)?
-            && metadata.dimensions.replace(dimensions).is_some()
-        {
-            return Err(SqlTestParseError::new("duplicate DIMENSIONS metadata"));
-        }
-    }
-
-    Ok(metadata)
-}
-
 /// Parse an SQLLogicTest command header.
 pub fn parse_command_header(line: &str) -> Option<SqlTestCommandHeader> {
     let trimmed = line.trim();
@@ -274,105 +123,7 @@ pub fn parse_command_header(line: &str) -> Option<SqlTestCommandHeader> {
     }
 }
 
-/// Parse an `include ...` directive from a source-snapshot wrapper.
-pub fn parse_include_target(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    let rest = trimmed.strip_prefix("include ")?;
-    let path = rest.trim();
-    if path.is_empty() {
-        return None;
-    }
-    Some(path.trim_matches('"').trim_matches('\''))
-}
-
-/// Follow test_case includes until reaching files that contain test commands.
-///
-/// A file with any `include ...` directive may contain only blank lines,
-/// comments, and other include directives. Each included path is relative to
-/// the file containing it. The resolver tracks the fully resolved path of every
-/// file being visited so it can report include cycles.
-pub fn resolve_test_includes(
-    path: &Path,
-) -> Result<ResolvedTestIncludes, SqlTestParseError> {
-    let mut resolved = ResolvedTestIncludes::default();
-    let mut stack = Vec::new();
-    resolve_test_includes_inner(path, &mut stack, &mut resolved)?;
-    Ok(resolved)
-}
-
-fn resolve_test_includes_inner(
-    path: &Path,
-    stack: &mut Vec<PathBuf>,
-    resolved: &mut ResolvedTestIncludes,
-) -> Result<(), SqlTestParseError> {
-    let canonical = fs::canonicalize(path).map_err(|e| {
-        SqlTestParseError::new(format!(
-            "Failed to canonicalize test_case '{}': {}",
-            path.display(),
-            e
-        ))
-    })?;
-
-    if stack.contains(&canonical) {
-        return Err(SqlTestParseError::new(format!(
-            "Include cycle detected while loading '{}'",
-            path.display()
-        )));
-    }
-
-    stack.push(canonical);
-
-    let content = fs::read_to_string(path).map_err(|e| {
-        SqlTestParseError::new(format!(
-            "Failed to read test_case '{}': {}",
-            path.display(),
-            e
-        ))
-    })?;
-
-    let include_targets: Vec<String> = content
-        .lines()
-        .filter_map(parse_include_target)
-        .map(|target| target.to_string())
-        .collect();
-
-    if include_targets.is_empty() {
-        resolved.leaf_files.push(ResolvedTestFile {
-            path: path.to_path_buf(),
-            content,
-        });
-        stack.pop();
-        return Ok(());
-    }
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-
-        if parse_include_target(trimmed).is_none() {
-            stack.pop();
-            return Err(SqlTestParseError::new(format!(
-                "Invalid include-only test_case '{}': non-include content '{}'",
-                path.display(),
-                trimmed
-            )));
-        }
-    }
-
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    for include_target in include_targets {
-        let include_path = parent.join(include_target);
-        resolve_test_includes_inner(&include_path, stack, resolved)?;
-    }
-
-    stack.pop();
-    Ok(())
-}
-
-/// Parse a test_case file into `CASE_ID` blocks with SQL-sharing metadata and
-/// optional command bodies.
+/// Parse a test_case file into `CASE_ID` blocks and command bodies.
 pub fn parse_test_case_file(path: &Path) -> Result<SqlTestCaseFile, SqlTestParseError> {
     let content = fs::read_to_string(path).map_err(|e| {
         SqlTestParseError::new(format!(
@@ -388,11 +139,9 @@ fn parse_test_case_content(
     path: &Path,
     content: &str,
 ) -> Result<SqlTestCaseFile, SqlTestParseError> {
-    let lines: Vec<String> = content.lines().map(|line| line.to_string()).collect();
-
+    let lines: Vec<String> = content.lines().map(str::to_string).collect();
     let case_positions = test_case_positions(&lines);
 
-    let mut cases = Vec::new();
     let first_case_start = case_positions
         .first()
         .map(|(idx, _)| *idx)
@@ -404,12 +153,24 @@ fn parse_test_case_content(
         first_case_start,
         test_command_headers(&lines, 0..first_case_start).peekable(),
     )?;
+
+    let mut cases = Vec::with_capacity(case_positions.len());
     for (i, (start, case_id)) in case_positions.iter().enumerate() {
         let end = case_positions
             .get(i + 1)
             .map(|(idx, _)| *idx)
             .unwrap_or(lines.len());
-        cases.push(parse_test_case_block(path, &lines, *start, end, case_id)?);
+        let commands = parse_test_case_commands(
+            path,
+            case_id,
+            &lines,
+            end,
+            test_command_headers(&lines, (start + 1)..end).peekable(),
+        )?;
+        cases.push(SqlTestCase {
+            case_id: case_id.clone(),
+            commands,
+        });
     }
 
     Ok(SqlTestCaseFile {
@@ -419,26 +180,48 @@ fn parse_test_case_content(
     })
 }
 
-fn parse_test_case_block(
-    path: &Path,
-    lines: &[String],
-    start: usize,
-    end: usize,
-    case_id: &str,
-) -> Result<SqlTestCase, SqlTestParseError> {
-    let mut headers = test_command_headers(lines, start + 1..end).peekable();
-    let header_end = headers.peek().map_or(end, |(line, _)| *line);
-    let metadata = parse_query_ownership_metadata(&lines[(start + 1)..header_end])
-        .map_err(|e| {
-            SqlTestParseError::new(format!("{} [{}]: {}", path.display(), case_id, e))
-        })?;
-    let commands = parse_test_case_commands(path, case_id, lines, end, headers)?;
+/// Validate that every `# CASE_ID:` across `.slt`, `.slt.part`, and `.srt` files
+/// under `test_root` is globally unique.
+pub fn validate_unique_case_ids(test_root: &Path) -> Result<(), SqlTestParseError> {
+    let mut files = Vec::new();
+    collect_test_files(test_root, &[".slt", ".slt.part", ".srt"], &mut files)?;
+    files.sort();
 
-    Ok(SqlTestCase {
-        case_id: case_id.to_string(),
-        metadata,
-        commands,
-    })
+    let mut case_owners = BTreeMap::<String, PathBuf>::new();
+    for path in files {
+        let content = fs::read_to_string(&path).map_err(|error| {
+            SqlTestParseError::new(format!(
+                "Failed to read test_case '{}': {error}",
+                path.display()
+            ))
+        })?;
+        let lines: Vec<String> = content.lines().map(str::to_string).collect();
+        let is_srt = path.extension().is_some_and(|ext| ext == "srt");
+        let case_ids: Vec<String> = if is_srt {
+            lines
+                .iter()
+                .filter_map(|line| parse_case_id(line))
+                .collect()
+        } else {
+            test_case_positions(&lines)
+                .into_iter()
+                .map(|(_, case_id)| case_id)
+                .collect()
+        };
+
+        let relative = path.strip_prefix(test_root).unwrap_or(&path).to_path_buf();
+        for case_id in case_ids {
+            if let Some(first_path) = case_owners.get(&case_id) {
+                return Err(SqlTestParseError::new(format!(
+                    "Duplicate CASE_ID '{case_id}' in test_case corpus: {} and {}",
+                    first_path.display(),
+                    relative.display()
+                )));
+            }
+            case_owners.insert(case_id, relative.clone());
+        }
+    }
+    Ok(())
 }
 
 fn test_case_positions(lines: &[String]) -> Vec<(usize, String)> {
@@ -798,7 +581,7 @@ fn collect_test_files(
             && path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| suffixes.iter().any(|suffix| name.ends_with(*suffix)))
+                .is_some_and(|name| suffixes.iter().any(|suffix| name.ends_with(suffix)))
         {
             files.push(path);
         }

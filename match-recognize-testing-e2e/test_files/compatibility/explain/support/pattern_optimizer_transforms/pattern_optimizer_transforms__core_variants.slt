@@ -1,6 +1,5 @@
 # CASE_ID: TCP-POT-001
 # Formatting smoke for an anchored pattern with an excluded repeat.
-# QUERY_LOCAL: formatting smoke for anchored excluded-repeat pattern
 statement ok
 EXPLAIN SELECT m_orderkey, m_pattern_len, m_noise_count, m_total_value
 FROM lineitem
@@ -21,7 +20,6 @@ MATCH_RECOGNIZE (
 );
 
 # CASE_ID: TCP-POT-002
-# QUERY_LOCAL: no corresponding execution case exists in the Trino pattern optimizer support shard
 statement ok
 EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
     PARTITION BY l_orderkey
