@@ -27,7 +27,7 @@ use crate::cli::shared::{
 };
 use crate::cli::{CommonArgs, EngineArgs};
 use anyhow::{Context, Result};
-use match_recognize_test_utils::trino_support::{ManagedTrino, TrinoArgs};
+use match_recognize_test_utils::trino_support::ManagedTrino;
 use sqllogictest::Condition;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -42,10 +42,8 @@ pub struct SubcommandSetup {
     pub setup_context: EngineSetupContext,
     /// Engines retained before setup, including any partially initialized engine.
     pub initialized_engines: Vec<(String, Engine)>,
-    /// Trino endpoint and any local process started for this command.
+    /// Trino endpoint and any ephemeral local JVM started for this command.
     trino_owner: Option<ManagedTrino>,
-    /// Trino args (for cleanup)
-    trino_args: TrinoArgs,
 }
 
 /// Explain why SQLLogicTest conditions skip an engine, if they do.
@@ -115,11 +113,7 @@ pub async fn execute_setup_statement(
 
 impl SubcommandSetup {
     /// Resolve engine configuration without acquiring data or processes.
-    pub fn new(
-        engine_args: &EngineArgs,
-        common: &CommonArgs,
-        trino_args: &TrinoArgs,
-    ) -> Result<Self> {
+    pub fn new(engine_args: &EngineArgs, common: &CommonArgs) -> Result<Self> {
         let engine_specs = engine_args.resolve_profiles()?;
 
         if engine_specs.is_empty() {
@@ -136,7 +130,6 @@ impl SubcommandSetup {
             setup_context: EngineSetupContext::from_common(common),
             initialized_engines: Vec::new(),
             trino_owner: None,
-            trino_args: trino_args.clone(),
         })
     }
 
@@ -232,13 +225,26 @@ impl SubcommandSetup {
 
         let cleanup_result = if retire_trino {
             match self.trino_owner {
-                Some(owner) => owner.retire_after_timeout().await,
+                Some(mut owner) => {
+                    let external_endpoint =
+                        (!owner.started_process()).then(|| owner.endpoint().clone());
+                    owner.retire_after_timeout();
+                    match external_endpoint {
+                        None => Ok(()),
+                        Some(endpoint) => Err(anyhow::anyhow!(
+                            "External Trino endpoint '{endpoint}' timed out; worker termination cannot be verified. Stop this benchmark and restart the external server before reusing it"
+                        )),
+                    }
+                }
                 None => Err(anyhow::anyhow!(
                     "Timed-out Trino has no process owner; stop and restart its server before reuse"
                 )),
             }
         } else {
-            self.trino_args.cleanup_default_stop(self.trino_owner).await
+            if let Some(owner) = self.trino_owner {
+                owner.shutdown();
+            }
+            Ok(())
         };
         finish_result(result, cleanup_result)
     }
@@ -291,7 +297,6 @@ mod tests {
                 profiles: vec!["trino".to_string()],
             },
             &CommonArgs::default(),
-            &TrinoArgs::default(),
         )
         .unwrap();
         assert!(setup.trino_owner.is_none());
@@ -316,7 +321,6 @@ mod tests {
                 profiles: vec!["duckdb@native".to_string()],
             },
             &CommonArgs::default(),
-            &TrinoArgs::default(),
         )
         .unwrap();
         assert!(!setup.engine_specs[0].requires_trino());

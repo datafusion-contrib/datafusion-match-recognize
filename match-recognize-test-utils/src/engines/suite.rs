@@ -21,12 +21,12 @@ use super::common::{
     parse_test_records,
 };
 use super::discovery::{TestFile, effective_content_scope_filters, filter_file};
-use super::reporting::print_execution_summary;
-use super::scratch::scratch_file_check;
 use super::test_cases::resolve_test_includes;
 use super::test_location::TestSuiteKind;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::{DataFusionError, Result};
+use datafusion_sql_testing::slt::print_execution_summary;
+use datafusion_sql_testing::slt::scratch::{scratch_file_check, setup_scratch_dir};
 use futures::stream::StreamExt;
 use indicatif::{HumanDuration, MultiProgress, ProgressDrawTarget, ProgressStyle};
 use sqllogictest::{DefaultColumnType, Injected, Record};
@@ -492,7 +492,9 @@ where
     .progress_chars("##-");
 
     if suite.prepare_scratch {
-        let scratch_errors = scratch_file_check(&test_files)?;
+        let scratch_paths: Vec<PathBuf> =
+            test_files.iter().map(|file| file.path.clone()).collect();
+        let scratch_errors = scratch_file_check(&scratch_paths)?;
         if !scratch_errors.is_empty() {
             eprintln!("Scratch file sanity check failed:");
             for error in &scratch_errors {
@@ -509,10 +511,7 @@ where
         }
 
         for test_file in &test_files {
-            super::scratch::setup_scratch_dir(
-                roots.scratch_root(),
-                &test_file.relative_path,
-            )?;
+            setup_scratch_dir(roots.scratch_root(), &test_file.relative_path)?;
         }
     }
 

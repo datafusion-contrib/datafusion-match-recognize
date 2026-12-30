@@ -13,9 +13,11 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
+use std::fmt;
+
 use anyhow::anyhow;
 
-use crate::trino_support::TrinoResult;
+use super::TrinoResult;
 
 /// Validated endpoint passed explicitly to every Trino-backed engine.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -43,19 +45,10 @@ impl TrinoEndpoint {
     }
 }
 
-impl std::fmt::Display for TrinoEndpoint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TrinoEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// Explicit source for a Trino run.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum TrinoEndpointInput {
-    /// Reuse an externally managed endpoint. This process never stops it.
-    External(TrinoEndpoint),
-    /// Start or reuse the local installation managed by this package.
-    LocalManaged { label: String, memory_limit: String },
 }
 
 #[cfg(test)]

@@ -33,7 +33,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::duckdb_support::{
-    DuckDbQueryOutcome, DuckDbWorker, decode_arrow_ipc_stream, tpc_parquet_tables,
+    DuckDbQueryMode, DuckDbQueryOutcome, ManagedDuckDb, decode_arrow_ipc_stream,
+    mr_duckdb_config, spawn_mr_duckdb, tpc_parquet_tables,
 };
 use crate::engines::TestCaseRoots;
 use crate::engines::common::{
@@ -41,19 +42,19 @@ use crate::engines::common::{
     format_arrow_day_time_value, record_harness_timeout, run_sqllogictest_file,
 };
 use crate::engines::discovery::{TestFile, discover_test_files};
-use crate::engines::reporting::TestStats;
 use crate::engines::sqllogic::{
     BinaryFloatPrecision, normalize_rows_with_precision, result_validator,
     with_numeric_columns,
 };
 use crate::engines::suite::{SQL_LOGIC_TEST_SUITE, run_test_suite};
 use crate::tpc_data::test_file_tpc_dataset;
+use datafusion_sql_testing::slt::TestStats;
 
 const ENGINE_NAME: &str = "duckdb";
 
 /// Pool of idle DuckDB worker processes reused across files via `reset`.
 struct DuckDbPool {
-    idle: Mutex<Vec<DuckDbWorker>>,
+    idle: Mutex<Vec<ManagedDuckDb>>,
     threads_per_worker: usize,
 }
 
@@ -66,28 +67,19 @@ impl DuckDbPool {
         }
     }
 
-    async fn acquire(&self, tables: &BTreeMap<&str, PathBuf>) -> Result<DuckDbWorker> {
+    async fn acquire(&self, tables: &BTreeMap<&str, PathBuf>) -> Result<ManagedDuckDb> {
+        let cfg = mr_duckdb_config(tables, self.threads_per_worker);
         let existing = self.idle.lock().expect("DuckDB pool lock poisoned").pop();
         let mut worker = match existing {
             Some(mut worker) => {
-                worker
-                    .reset(tables, self.threads_per_worker)
-                    .await
-                    .map_err(|error| {
-                        DataFusionError::External(error.into_boxed_dyn_error())
-                    })?;
+                worker.reset(&cfg).await?;
                 worker
             }
             None => {
-                let mut worker = DuckDbWorker::spawn().map_err(|error| {
+                let mut worker = spawn_mr_duckdb().map_err(|error| {
                     DataFusionError::External(error.into_boxed_dyn_error())
                 })?;
-                worker
-                    .setup(tables, self.threads_per_worker)
-                    .await
-                    .map_err(|error| {
-                        DataFusionError::External(error.into_boxed_dyn_error())
-                    })?;
+                worker.setup(&cfg).await?;
                 worker
             }
         };
@@ -100,7 +92,7 @@ impl DuckDbPool {
         Ok(worker)
     }
 
-    fn release(&self, worker: DuckDbWorker) {
+    fn release(&self, worker: ManagedDuckDb) {
         if worker.is_alive() {
             self.idle
                 .lock()
@@ -110,7 +102,7 @@ impl DuckDbPool {
     }
 
     async fn close_all(&self) -> Result<()> {
-        let workers: Vec<DuckDbWorker> = {
+        let workers: Vec<ManagedDuckDb> = {
             let mut guard = self.idle.lock().expect("DuckDB pool lock poisoned");
             std::mem::take(&mut *guard)
         };
@@ -186,9 +178,9 @@ pub async fn run_tests(
     finish_suite_result(suite_result, pool.close_all().await)
 }
 
-/// `sqllogictest` connection backed by a pooled [`DuckDbWorker`].
+/// `sqllogictest` connection backed by a pooled [`ManagedDuckDb`].
 pub struct DuckDb {
-    worker: Option<DuckDbWorker>,
+    worker: Option<ManagedDuckDb>,
     pool: Arc<DuckDbPool>,
     pb: ProgressBar,
     query_timeout: Duration,
@@ -316,7 +308,7 @@ impl AsyncDB for DuckDb {
             DataFusionError::Execution("DuckDB worker is unavailable".to_string())
         })?;
         let outcome = worker
-            .query_with_timeout(sql.trim(), "full", Some(self.query_timeout))
+            .query(sql.trim(), DuckDbQueryMode::Full, Some(self.query_timeout))
             .await;
         let response = match outcome {
             Ok(DuckDbQueryOutcome::Response(response)) => response,
@@ -331,9 +323,17 @@ impl AsyncDB for DuckDb {
                 record_harness_timeout(&error);
                 return Err(error);
             }
+            Ok(DuckDbQueryOutcome::Oom) => {
+                if !worker.is_alive() {
+                    self.worker = None;
+                }
+                return Err(DataFusionError::Execution(
+                    "DuckDB ran out of memory".to_string(),
+                ));
+            }
             Err(error) => {
                 self.worker = None;
-                return Err(DataFusionError::External(error.into_boxed_dyn_error()));
+                return Err(error);
             }
         };
 
@@ -354,8 +354,7 @@ impl AsyncDB for DuckDb {
         let Some(ipc_base64) = response.ipc_base64.as_deref() else {
             return Ok(DBOutput::StatementComplete(0));
         };
-        let (schema, batches) = decode_arrow_ipc_stream(ipc_base64)
-            .map_err(|error| DataFusionError::External(error.into_boxed_dyn_error()))?;
+        let (schema, batches) = decode_arrow_ipc_stream(ipc_base64)?;
         convert_duckdb_batches(schema, batches, response.column_types.as_deref())
     }
 

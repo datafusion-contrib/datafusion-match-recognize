@@ -232,10 +232,11 @@ pub(crate) fn register_gated(
 pub(crate) fn find_matcher(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    if plan.name() == "MatchRecognizePatternExec" {
-        return Some(Arc::clone(plan));
-    }
-    plan.children().into_iter().find_map(find_matcher)
+    datafusion_sql_testing::contracts::find_operator_arc(
+        plan,
+        "MatchRecognizePatternExec",
+    )
+    .cloned()
 }
 
 pub(crate) fn contains_blocking_sort(plan: &Arc<dyn ExecutionPlan>) -> bool {

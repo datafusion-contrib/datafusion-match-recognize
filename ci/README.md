@@ -13,7 +13,7 @@ implement the checks those workflows run.
 | [`external-adopter-smoke/`](external-adopter-smoke/) | Standalone Cargo consumer that tests the programmatic, SQL and Substrait adapters and runs the `quickstart` and `running_count` examples |
 | [`duckdb-requirements.txt`](duckdb-requirements.txt) | Pinned DuckDB preview and PyArrow versions installed by `scripts/setup_duckdb.sh` |
 | [`license/header.txt`](license/header.txt) | Apache source-header template consumed by `scripts/hawkeye_fmt.sh` |
-| [`tool-versions.env`](tool-versions.env) | CI tool versions shared by scripts and workflows (the optional local Trino Java version lives in [`trino.rs`](../match-recognize-test-utils/src/trino_support/trino.rs); see [Trino test-support](../match-recognize-test-utils/src/trino_support/README.md#local-lifecycle)) |
+| [`tool-versions.env`](tool-versions.env) | CI tool versions shared by scripts and workflows (the optional local Trino Java version lives in [`trino/mod.rs`](../sql-testing/src/engines/trino/mod.rs); see [Trino test-support](../match-recognize-test-utils/src/trino_support/README.md#local-lifecycle)) |
 | `trino-artifacts-<version>.sha256` | Checksums for the Trino release named by `match-recognize-test-utils/trino-version` |
 
 Trino checksum manifests are version-named. Changing the pinned Trino release

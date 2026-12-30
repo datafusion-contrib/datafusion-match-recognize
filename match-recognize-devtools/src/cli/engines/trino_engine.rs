@@ -134,7 +134,7 @@ impl TrinoEngine {
                 .await;
         }
         eprintln!(
-            "Trino timed out; stopping further use and retiring the managed server even with --keep-trino"
+            "Trino timed out; stopping further use and retiring the local Trino JVM"
         );
         QueryResult::new(Duration::MAX).with_query_name(query_name)
     }

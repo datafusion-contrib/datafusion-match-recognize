@@ -13,24 +13,29 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Sends statements through Trino's paginated HTTP API.
-//!
-//! This module creates clients and headers and follows `nextUri` response pages.
+//! Sends statements through Trino's paginated `/v1/statement` HTTP API.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use datafusion::common::{DataFusionError, Result};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
+use crate::compare::EngineQueryResult;
+
 // Trino's StandardErrorCode values.
 const EXCEEDED_TIME_LIMIT_CODE: i32 = 131_075;
 const OPTIMIZER_TIMEOUT_CODE: i32 = 65_556;
 
+/// Quote one Trino SQL identifier, including reserved words and embedded quotes.
+pub fn quote_trino_identifier(identifier: &str) -> String {
+    format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
 /// Whether a server, local query timer, or HTTP client reported a deadline.
-/// Memory/other resource limits must retain their original error classification.
+/// Memory/other resource limits retain their original error classification.
 pub fn is_trino_timeout(error: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(error);
     while let Some(error) = current {
@@ -59,6 +64,7 @@ pub fn is_trino_timeout(error: &(dyn std::error::Error + 'static)) -> bool {
 // Response Types
 // -------------------------------------------------------------------------
 
+/// One page returned by Trino's `/v1/statement` HTTP API.
 #[derive(Deserialize, Debug, Clone)]
 pub struct TrinoResponse {
     #[serde(rename = "nextUri")]
@@ -71,6 +77,7 @@ pub struct TrinoResponse {
     pub error: Option<TrinoError>,
 }
 
+/// Column metadata returned by Trino.
 #[derive(Deserialize, Debug, Clone)]
 pub struct TrinoColumn {
     pub name: String,
@@ -78,6 +85,7 @@ pub struct TrinoColumn {
     pub r#type: String,
 }
 
+/// Error payload returned by Trino.
 #[derive(Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TrinoError {
@@ -98,7 +106,7 @@ impl std::error::Error for TrinoError {}
 // Client Utilities
 // -------------------------------------------------------------------------
 
-/// Default timeout for HTTP requests to Trino (in seconds)
+/// Default timeout for HTTP requests to Trino (in seconds).
 const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
 
 /// Create an HTTP client with proxy discovery disabled and the given request
@@ -109,20 +117,18 @@ const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 60;
 pub fn http_client(timeout_secs: u64) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
-        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| DataFusionError::External(Box::new(e)))
 }
 
 /// Create an HTTP client with the default 60-second timeout.
-///
-/// Equivalent to `http_client(DEFAULT_HTTP_TIMEOUT_SECS)`.
-pub(super) fn http_client_default() -> Result<reqwest::Client> {
+pub fn http_client_default() -> Result<reqwest::Client> {
     http_client(DEFAULT_HTTP_TIMEOUT_SECS)
 }
 
-/// Create headers for the memory catalog, the requested schema, and the
-/// repository test user.
+/// Create headers for the `memory` catalog, the requested schema, and the
+/// `datafusion` user.
 ///
 /// A schema that cannot be encoded as an HTTP header falls back to `default`.
 /// When `timeout` is present, the `query_max_run_time` session value uses whole
@@ -143,8 +149,6 @@ pub fn create_trino_headers(schema: &str, timeout: Option<Duration>) -> HeaderMa
         HeaderValue::from_static("PARAMETRIC_DATETIME"),
     );
 
-    // Trino requests cancellation after this duration. CPU-bound matcher
-    // workers may outlive query FAILED; managed callers must retire on timeout.
     if let Some(t) = timeout {
         let session_value = format!("query_max_run_time={}", trino_duration_literal(t));
         if let Ok(val) = HeaderValue::from_str(&session_value) {
@@ -164,6 +168,46 @@ fn trino_duration_literal(timeout: Duration) -> String {
     } else {
         format!("{millis}ms")
     }
+}
+
+/// Convert a single JSON cell from Trino's `/v1/statement` payload into the
+/// canonical `Option<String>` representation used by [`EngineQueryResult`].
+pub fn json_cell_to_string(v: JsonValue) -> Option<String> {
+    crate::compare::normalize::format_trino_json_cell(&v, None)
+}
+
+/// Execute one SQL query against Trino and drain all pages into an
+/// [`EngineQueryResult`] with end-to-end wall time.
+pub async fn execute_trino_query(
+    client: &reqwest::Client,
+    base_url: &str,
+    sql: &str,
+    schema: &str,
+    timeout: Option<Duration>,
+) -> Result<EngineQueryResult> {
+    let started = Instant::now();
+    let mut columns: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    let headers = create_trino_headers(schema, timeout);
+    walk_trino_statement_pages(client, base_url, sql, headers, |page| {
+        if columns.is_empty()
+            && let Some(cols) = page.columns.as_ref()
+        {
+            columns = cols.iter().map(|c| c.name.clone()).collect();
+        }
+        if let Some(data) = page.data.take() {
+            for row in data {
+                rows.push(row.into_iter().map(json_cell_to_string).collect());
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(EngineQueryResult {
+        columns,
+        rows,
+        elapsed: started.elapsed(),
+    })
 }
 
 /// Post a statement to `/v1/statement`, follow every `nextUri`, and return the
@@ -192,8 +236,7 @@ pub async fn execute_trino_statement(
 ///
 /// The callback runs before Trino errors are surfaced and before the next page
 /// is fetched, which lets callers inspect or drain page-local data and observe
-/// the current `nextUri`. SQL normalization, such as stripping trailing
-/// semicolons, remains the caller's responsibility.
+/// the current `nextUri`.
 pub async fn walk_trino_statement_pages<F>(
     client: &reqwest::Client,
     base_url: &str,
@@ -294,6 +337,12 @@ mod tests {
         }
     }
 
+    #[test]
+    fn quote_identifier_doubles_embedded_quotes() {
+        assert_eq!(quote_trino_identifier("plain"), "\"plain\"");
+        assert_eq!(quote_trino_identifier("a\"b"), "\"a\"\"b\"");
+    }
+
     #[tokio::test]
     async fn response_page_walker_allows_callback_to_take_data() {
         let client = reqwest::Client::new();
@@ -377,7 +426,6 @@ mod tests {
     async fn http_request_deadline_preserves_reqwest_error() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        // Leave the bound socket open without serving a response.
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_millis(20))

@@ -56,6 +56,7 @@ NON_PUBLISHABLE_CRATES = (
     "match-recognize-devtools/",
     "match-recognize-test-utils/",
     "match-recognize-testing-e2e/",
+    "sql-testing/",
 )
 
 MSRV_INFRA_PATHS = frozenset({

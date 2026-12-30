@@ -21,206 +21,75 @@
 //! dynamic task counts, config-header propagation, worker disk spilling, `LIMIT`
 //! cancellation, and distributed `EXPLAIN ANALYZE`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use datafusion::arrow::array::{Float64Array, Int64Array, StringArray};
-use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::common::DataFusionError;
 use datafusion::error::Result;
 use datafusion::execution::SessionStateBuilder;
-use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
-use datafusion::execution::memory_pool::FairSpillPool;
-use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::file::properties::WriterProperties;
-use datafusion::physical_expr::Partitioning;
-use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use datafusion::physical_plan::collect;
 use datafusion::physical_plan::operator_statistics::StatisticsRegistry;
-use datafusion::physical_plan::{
-    Distribution, ExecutionPlan, ExecutionPlanProperties, collect,
-};
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_distributed::{
-    BroadcastExec, ChannelResolver, DesiredTaskCountEvent, DesiredTaskCountEventResponse,
-    DistributedExt, NetworkBroadcastExec, SessionStateBuilderExt, Worker, WorkerChannel,
-    WorkerQueryContext, WorkerResolver, display_plan_ascii, grpc,
+    DesiredTaskCountEvent, DesiredTaskCountEventResponse, DistributedExt,
+    SessionStateBuilderExt, display_plan_ascii,
 };
 use datafusion_match_recognize::{
     MatchRecognizeConfig, advanced, new_match_recognize_context,
 };
-use futures::TryStreamExt;
-use hyper_util::rt::TokioIo;
+use datafusion_sql_testing::distributed::{
+    ClusterOptions, CoordinatorOptions, DistributedCluster, WorkerSessionHook,
+    apply_coordinator_options,
+    assert_distributed_parity as core_assert_distributed_parity,
+    distribution_task_count_guard,
+};
+use datafusion_sql_testing::staging::write_parquet_shards;
 use tempfile::TempDir;
-use tokio::io::DuplexStream;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
-use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::transport::{Endpoint, Server};
-use url::Url;
 
 const NUM_WORKERS: usize = 4;
 
-#[derive(Clone)]
-struct InMemoryChannelResolver {
-    channels: Arc<HashMap<Url, grpc::BoxCloneSyncChannel>>,
-}
-
-#[async_trait]
-impl ChannelResolver for InMemoryChannelResolver {
-    async fn get_worker_client_for_url(
-        &self,
-        url: &Url,
-    ) -> Result<Box<dyn WorkerChannel>, DataFusionError> {
-        let channel = self.channels.get(url).ok_or_else(|| {
-            DataFusionError::Execution(format!("Unknown in-memory worker URL: {url}"))
-        })?;
-        Ok(grpc::create_worker_client(channel.clone()))
-    }
-}
-
-#[derive(Clone)]
-struct InMemoryWorkerResolver {
-    urls: Vec<Url>,
-}
-
-impl WorkerResolver for InMemoryWorkerResolver {
-    fn get_urls(&self) -> Result<Vec<Url>, DataFusionError> {
-        Ok(self.urls.clone())
-    }
-}
-
-struct DistributedCluster {
-    urls: Vec<Url>,
-    channels: InMemoryChannelResolver,
-    handles: Vec<JoinHandle<()>>,
-    _spill_dirs: Vec<TempDir>,
-}
-
-impl DistributedCluster {
-    fn new(worker_memory_limit_bytes: Option<usize>) -> Result<Self> {
-        let mut urls = Vec::with_capacity(NUM_WORKERS);
-        let mut channel_map = HashMap::with_capacity(NUM_WORKERS);
-        let mut receivers = Vec::with_capacity(NUM_WORKERS);
-        let mut spill_dirs = Vec::with_capacity(NUM_WORKERS);
-        let mut runtime_envs: Vec<Option<Arc<RuntimeEnv>>> =
-            Vec::with_capacity(NUM_WORKERS);
-
-        for i in 0..NUM_WORKERS {
-            let url = Url::parse(&format!("http://worker-{i}:50051"))
-                .expect("valid synthetic worker URL");
-            let (tx, rx) = mpsc::unbounded_channel::<std::io::Result<DuplexStream>>();
-            let channel = Endpoint::from_shared(url.to_string())
-                .expect("valid tonic endpoint")
-                .connect_with_connector_lazy(tower::service_fn(move |_| {
-                    let tx = tx.clone();
-                    async move {
-                        let (client, server) = tokio::io::duplex(2 * 1024 * 1024);
-                        tx.send(Ok(server)).map_err(|err| {
-                            std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                err.to_string(),
-                            )
-                        })?;
-                        Ok::<_, std::io::Error>(TokioIo::new(client))
-                    }
-                }));
-            channel_map.insert(url.clone(), grpc::BoxCloneSyncChannel::new(channel));
-            urls.push(url);
-            receivers.push(rx);
-
-            if let Some(limit_bytes) = worker_memory_limit_bytes {
-                let dir = TempDir::new().map_err(|e| {
-                    DataFusionError::Execution(format!("create spill tempdir: {e}"))
-                })?;
-                let disk_manager = DiskManagerBuilder::default().with_mode(
-                    DiskManagerMode::Directories(vec![dir.path().to_path_buf()]),
-                );
-                let env = Arc::new(
-                    RuntimeEnvBuilder::new()
-                        .with_memory_pool(Arc::new(FairSpillPool::new(limit_bytes)))
-                        .with_disk_manager_builder(disk_manager)
-                        .build()?,
-                );
-                spill_dirs.push(dir);
-                runtime_envs.push(Some(env));
-            } else {
-                runtime_envs.push(None);
+fn start_mr_cluster(
+    worker_memory_limit_bytes: Option<usize>,
+) -> Result<DistributedCluster> {
+    let opts = ClusterOptions {
+        num_workers: NUM_WORKERS,
+        memory_limit_bytes: worker_memory_limit_bytes,
+        ..Default::default()
+    };
+    let worker_hook: WorkerSessionHook = Arc::new(move |ctx, resolver, runtime_env| {
+        Box::pin(async move {
+            let mut builder = ctx
+                .builder
+                .with_distributed_channel_resolver(resolver)
+                .with_distributed_option_extension_from_headers::<MatchRecognizeConfig>(
+                &ctx.headers,
+            )?;
+            if let Some(env) = runtime_env {
+                builder = builder.with_runtime_env(env);
             }
-        }
-
-        let channels = InMemoryChannelResolver {
-            channels: Arc::new(channel_map),
-        };
-        let mut handles = Vec::with_capacity(NUM_WORKERS);
-        for (rx, runtime_env) in receivers.into_iter().zip(runtime_envs) {
-            let resolver = channels.clone();
-            let worker = Worker::from_session_builder(move |ctx: WorkerQueryContext| {
-                let resolver = resolver.clone();
-                let runtime_env = runtime_env.clone();
-                async move {
-                    let mut builder = ctx
-                        .builder
-                        .with_distributed_channel_resolver(resolver)
-                        .with_distributed_option_extension_from_headers::<MatchRecognizeConfig>(
-                            &ctx.headers,
-                        )?;
-                    if let Some(env) = runtime_env {
-                        builder = builder.with_runtime_env(env);
-                    }
-                    let mut state = builder.build();
-                    if let Some(limit_bytes) = worker_memory_limit_bytes {
-                        let reservation = (limit_bytes / 8).clamp(64 * 1024, 256 * 1024);
-                        *state.config_mut() = state
-                            .config()
-                            .clone()
-                            .with_batch_size(64)
-                            .with_sort_spill_reservation_bytes(reservation)
-                            .with_sort_in_place_threshold_bytes(32 * 1024);
-                    }
-                    advanced::register_worker_state(&mut state)?;
-                    Ok(state)
-                }
-            });
-            let incoming = UnboundedReceiverStream::new(rx);
-            handles.push(tokio::spawn(async move {
-                let _ = Server::builder()
-                    .add_service(worker.into_worker_server())
-                    .serve_with_incoming(incoming)
-                    .await;
-            }));
-        }
-
-        Ok(Self {
-            urls,
-            channels,
-            handles,
-            _spill_dirs: spill_dirs,
+            let mut state = builder.build();
+            if let Some(limit_bytes) = worker_memory_limit_bytes {
+                let reservation = (limit_bytes / 8).clamp(64 * 1024, 256 * 1024);
+                *state.config_mut() = state
+                    .config()
+                    .clone()
+                    .with_batch_size(64)
+                    .with_sort_spill_reservation_bytes(reservation)
+                    .with_sort_in_place_threshold_bytes(32 * 1024);
+            }
+            advanced::register_worker_state(&mut state)?;
+            Ok(state)
         })
-    }
-
-    fn worker_resolver(&self) -> InMemoryWorkerResolver {
-        InMemoryWorkerResolver {
-            urls: self.urls.clone(),
-        }
-    }
-
-    fn channel_resolver(&self) -> InMemoryChannelResolver {
-        self.channels.clone()
-    }
-}
-
-impl Drop for DistributedCluster {
-    fn drop(&mut self) {
-        for handle in &self.handles {
-            handle.abort();
-        }
-    }
+    });
+    DistributedCluster::start(opts, worker_hook)
 }
 
 #[derive(Clone)]
@@ -256,49 +125,6 @@ fn build_single_node_ctx(mr_config: MatchRecognizeConfig) -> Result<SessionConte
     )
 }
 
-fn is_broadcast_child(child: &dyn ExecutionPlan) -> bool {
-    if child.is::<BroadcastExec>() || child.is::<NetworkBroadcastExec>() {
-        return true;
-    }
-    child
-        .downcast_ref::<CoalescePartitionsExec>()
-        .is_some_and(|coalesce| {
-            coalesce.fetch().is_none()
-                && (coalesce.input().is::<BroadcastExec>()
-                    || coalesce.input().is::<NetworkBroadcastExec>())
-        })
-}
-
-/// Pin stages containing `SinglePartition` operators (except broadcast-join
-/// build children), unshuffled `KeyPartitioned` operators (where DataFusion
-/// omitted a local shuffle because the leaf scan has 1 partition), or
-/// 1-partition operators with an absorbed global `LIMIT` (`fetch().is_some()`)
-/// to a single task so `datafusion-distributed` does not split rows or multiply
-/// limits across workers.
-fn distribution_task_count_guard(
-    ev: DesiredTaskCountEvent<'_>,
-) -> Option<Result<DesiredTaskCountEventResponse>> {
-    let reqs = ev.plan.input_distribution_requirements();
-    let needs_single_task =
-        reqs.per_child_distributions()
-            .zip(ev.plan.children())
-            .any(|(dist, child)| match dist {
-                Distribution::SinglePartition => !is_broadcast_child(child.as_ref()),
-                Distribution::KeyPartitioned(_) => {
-                    !matches!(child.output_partitioning(), Partitioning::Hash(_, _))
-                }
-                Distribution::UnspecifiedDistribution => false,
-                #[allow(deprecated)]
-                Distribution::HashPartitioned(_) => {
-                    !matches!(child.output_partitioning(), Partitioning::Hash(_, _))
-                }
-            });
-    let absorbs_global_limit =
-        ev.plan.fetch().is_some() && ev.plan.output_partitioning().partition_count() <= 1;
-    (needs_single_task || absorbs_global_limit)
-        .then(|| Ok(DesiredTaskCountEventResponse::exactly_one()))
-}
-
 fn build_distributed_ctx(
     cluster: &DistributedCluster,
     opts: &DistOptions,
@@ -315,45 +141,21 @@ fn build_distributed_ctx(
     }
     // Install MATCH_RECOGNIZE components BEFORE `.with_distributed_planner()`
     // so the distributed query planner wraps `MatchRecognizeQueryPlanner`.
-    let mut builder = advanced::configure_builder(base_builder)
-        .with_distributed_worker_resolver(cluster.worker_resolver())
-        .with_distributed_channel_resolver(cluster.channel_resolver())
-        .with_distributed_planner()
-        .with_distributed_desired_task_count_handler(distribution_task_count_guard)
-        .with_distributed_option_extension(opts.mr_config.clone())
-        .with_distributed_metrics_collection(true)?
-        .with_distributed_file_scan_config_bytes_per_partition(1)?
-        .with_distributed_two_step_shuffle_fanout_threshold(opts.two_step_threshold)?;
-    if opts.dynamic_task_count {
-        builder = builder
-            .with_distributed_dynamic_task_count(true)?
-            .with_distributed_dynamic_bytes_per_partition(1)?;
-    }
+    let builder = apply_coordinator_options(
+        advanced::configure_builder(base_builder),
+        cluster,
+        &CoordinatorOptions {
+            two_step_threshold: Some(opts.two_step_threshold),
+            dynamic_task_count: opts.dynamic_task_count,
+            ..CoordinatorOptions::default()
+        },
+    )?
+    .with_distributed_option_extension(opts.mr_config.clone());
     let mut state = builder.build();
     advanced::register_state(&mut state)?;
     let ctx = SessionContext::new_with_state(state);
     advanced::register_optimizer_rules(&ctx);
     Ok(ctx)
-}
-
-fn write_parquet_shards(
-    dir: &Path,
-    schema: &SchemaRef,
-    shards: Vec<RecordBatch>,
-) -> Result<()> {
-    std::fs::create_dir_all(dir).map_err(|e| {
-        DataFusionError::Execution(format!("mkdir {}: {e}", dir.display()))
-    })?;
-    for (idx, batch) in shards.into_iter().enumerate() {
-        let path = dir.join(format!("part-{idx:02}.parquet"));
-        let file = File::create(&path).map_err(|e| {
-            DataFusionError::Execution(format!("create {}: {e}", path.display()))
-        })?;
-        let mut writer = ArrowWriter::try_new(file, Arc::clone(schema), None)?;
-        writer.write(&batch)?;
-        writer.close()?;
-    }
-    Ok(())
 }
 
 struct ParquetFixtures {
@@ -558,12 +360,7 @@ fn normalize_batches(batches: &[RecordBatch], sort_rows: bool) -> Result<Vec<Str
 }
 
 async fn collect_sql(ctx: &SessionContext, sql: &str) -> Result<Vec<RecordBatch>> {
-    ctx.sql(sql)
-        .await?
-        .execute_stream()
-        .await?
-        .try_collect()
-        .await
+    ctx.sql(sql).await?.collect().await
 }
 
 async fn assert_distributed_parity(
@@ -573,26 +370,18 @@ async fn assert_distributed_parity(
     expected_dist_plan_substrings: &[&str],
     sort_rows: bool,
 ) -> Result<String> {
-    let dist_plan = dist_ctx.sql(sql).await?.create_physical_plan().await?;
-    let dist_plan_ascii = display_plan_ascii(dist_plan.as_ref(), false);
+    let dist_plan_ascii = core_assert_distributed_parity(
+        single_ctx,
+        dist_ctx,
+        sql,
+        expected_dist_plan_substrings,
+        sort_rows,
+    )
+    .await?;
     assert!(
         dist_plan_ascii.contains("NetworkShuffleExec")
             || dist_plan_ascii.contains("NetworkCoalesceExec"),
         "expected distributed multi-stage plan:\n{sql}\n\nPlan:\n{dist_plan_ascii}"
-    );
-    for needle in expected_dist_plan_substrings {
-        assert!(
-            dist_plan_ascii.contains(needle),
-            "plan missing '{needle}' for:\n{sql}\n\nPlan:\n{dist_plan_ascii}"
-        );
-    }
-
-    let expected = normalize_batches(&collect_sql(single_ctx, sql).await?, sort_rows)?;
-    let actual =
-        normalize_batches(&collect(dist_plan, dist_ctx.task_ctx()).await?, sort_rows)?;
-    assert_eq!(
-        actual, expected,
-        "single-node vs distributed mismatch:\n{sql}\n\nPlan:\n{dist_plan_ascii}"
     );
     Ok(dist_plan_ascii)
 }
@@ -601,7 +390,7 @@ async fn assert_distributed_parity(
 async fn distributed_operators_windows_and_explain_analyze_match_single_node()
 -> Result<()> {
     let fixtures = ParquetFixtures::create()?;
-    let cluster = DistributedCluster::new(None)?;
+    let cluster = start_mr_cluster(None)?;
     let single_ctx = build_single_node_ctx(MatchRecognizeConfig::default())?;
     let dist_ctx = build_distributed_ctx(&cluster, &DistOptions::default())?;
     fixtures.register_all(&single_ctx).await?;
@@ -780,7 +569,7 @@ async fn distributed_operators_windows_and_explain_analyze_match_single_node()
 #[tokio::test]
 async fn distributed_halo_buffer_and_shuffle_modes_match_single_node() -> Result<()> {
     let fixtures = ParquetFixtures::create()?;
-    let cluster = DistributedCluster::new(None)?;
+    let cluster = start_mr_cluster(None)?;
 
     // 1. Unpartitioned Halo + MatchRecognizeBufferExec.
     let mut mr = MatchRecognizeConfig::default();
@@ -888,7 +677,7 @@ async fn distributed_halo_buffer_and_shuffle_modes_match_single_node() -> Result
 #[tokio::test]
 async fn distributed_config_header_propagation_enforced_on_workers() -> Result<()> {
     let fixtures = ParquetFixtures::create()?;
-    let cluster = DistributedCluster::new(None)?;
+    let cluster = start_mr_cluster(None)?;
     let sql = "SELECT k, mn, cnt FROM events MATCH_RECOGNIZE (
                    PARTITION BY k ORDER BY ts MEASURES MATCH_NUMBER() AS mn, COUNT(*) AS cnt
                    ONE ROW PER MATCH PATTERN (A B+) DEFINE A AS val < 25, B AS val >= 25
@@ -972,7 +761,7 @@ async fn distributed_worker_memory_spill_matches_single_node() -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     write_parquet_shards(&spill_dir, &schema, batches)?;
 
-    let cluster = DistributedCluster::new(Some(1024 * 1024))?;
+    let cluster = start_mr_cluster(Some(1024 * 1024))?;
     let single_ctx = build_single_node_ctx(MatchRecognizeConfig::default())?;
     let dist_ctx = build_distributed_ctx(
         &cluster,
@@ -1063,7 +852,7 @@ async fn distributed_single_file_multi_row_group_preserves_single_partition_sema
     writer.write(&batch)?;
     writer.close()?;
 
-    let cluster = DistributedCluster::new(None)?;
+    let cluster = start_mr_cluster(None)?;
     let single_ctx = build_single_node_ctx(MatchRecognizeConfig::default())?;
     let dist_ctx = build_distributed_ctx(
         &cluster,
@@ -1152,7 +941,7 @@ async fn distributed_single_file_multi_row_group_preserves_single_partition_sema
 #[tokio::test]
 async fn distributed_limit_fetch_matches_single_node() -> Result<()> {
     let fixtures = ParquetFixtures::create()?;
-    let cluster = DistributedCluster::new(None)?;
+    let cluster = start_mr_cluster(None)?;
 
     // 1. LIMIT fetch pushdown across workers (LIMIT 5, LIMIT 3 OFFSET 2, LIMIT 0).
     let limit_single = build_single_node_ctx(MatchRecognizeConfig::default())?;
@@ -1275,7 +1064,7 @@ async fn distributed_broadcast_join_with_multi_task_probe_matches_single_node()
     )?;
     write_parquet_shards(&dim_dir, &dim_schema, vec![dim_batch])?;
 
-    let cluster = DistributedCluster::new(None)?;
+    let cluster = start_mr_cluster(None)?;
     let single_ctx = build_single_node_ctx(MatchRecognizeConfig::default())?;
     let dist_ctx = build_distributed_ctx(
         &cluster,
@@ -1414,7 +1203,7 @@ async fn distributed_parallel_keyed_halo_matches_single_node() -> Result<()> {
     };
 
     let fixtures = ParquetFixtures::create()?;
-    let cluster = DistributedCluster::new(None)?;
+    let cluster = start_mr_cluster(None)?;
     let extra_dir = TempDir::new()
         .map_err(|e| DataFusionError::Execution(format!("create tempdir: {e}")))?;
 

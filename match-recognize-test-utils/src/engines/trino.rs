@@ -26,7 +26,6 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use log::{info, warn};
 use serde_json::Value as JsonValue;
 use sqllogictest::{AsyncDB, DBOutput, Validator};
-use std::env;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -38,21 +37,21 @@ use crate::engines::common::{
     format_trino_json_value, record_harness_timeout, run_sqllogictest_file,
 };
 use crate::engines::discovery::{TestFile, discover_test_files};
-use crate::engines::reporting::{FileExecutionResult, TestStats};
 use crate::engines::sqllogic::{
     BinaryFloatPrecision, normalize_rows_with_precision, result_validator,
     with_numeric_columns,
 };
 use crate::engines::suite::{SQL_LOGIC_TEST_SUITE, run_test_suite};
 use crate::tpc_data::{TpcDataset, test_file_tpc_dataset};
-use crate::trino_support::{ManagedTrino, TrinoEndpoint, TrinoEndpointInput};
 use crate::trino_support::{
+    ManagedTrino, TrinoEndpoint,
     client::{
         TrinoResponse, create_trino_headers, execute_trino_statement, is_trino_timeout,
         walk_trino_statement_pages,
     },
-    http_client, quote_trino_identifier, setup_trino_dataset_tables,
+    http_client, mr_trino_config, quote_trino_identifier, setup_trino_dataset_tables,
 };
+use datafusion_sql_testing::slt::{FileExecutionResult, TestStats};
 
 const ENGINE_NAME: &str = "trino";
 
@@ -91,13 +90,21 @@ impl TrinoRun {
         // race suite cleanup or retire the same managed process twice.
         let mut owner = self.owner.lock().await;
         let error = match owner.take() {
-            Some(owner) => match owner.retire_after_timeout().await {
-                Ok(()) => error,
-                Err(cleanup) => DataFusionError::Context(
-                    format!("Trino timeout retirement failed: {cleanup}"),
-                    Box::new(error),
-                ),
-            },
+            Some(mut owner) => {
+                let is_external = !owner.started_process();
+                owner.retire_after_timeout();
+                if is_external {
+                    DataFusionError::Context(
+                        format!(
+                            "External Trino endpoint '{}' timed out; worker termination cannot be verified. Restart the external server before reusing it",
+                            self.endpoint
+                        ),
+                        Box::new(error),
+                    )
+                } else {
+                    error
+                }
+            }
             None => error,
         };
         record_harness_timeout(&error);
@@ -112,15 +119,12 @@ impl TrinoRun {
     }
 
     async fn finish(&self) -> Result<()> {
-        if let Some(owner) = self.owner.lock().await.take() {
-            let cleanup = if self.timed_out.load(Ordering::Acquire) {
-                owner.retire_after_timeout().await
+        if let Some(mut owner) = self.owner.lock().await.take() {
+            if self.timed_out.load(Ordering::Acquire) {
+                owner.retire_after_timeout();
             } else {
-                owner.shutdown().await
-            };
-            cleanup.map_err(|error| {
-                DataFusionError::External(error.into_boxed_dyn_error())
-            })?;
+                owner.shutdown();
+            }
         }
         self.ensure_usable()
     }
@@ -647,7 +651,7 @@ fn memory_schema_for_file() -> String {
 // Start or reuse Trino for this test run
 // -------------------------------------------------------------------------
 
-/// Start or connect to the Trino instance used by this SQLTests run.
+/// Start an ephemeral local Trino JVM or connect to `TRINO_URI` for this SQLTests run.
 async fn initialize_trino(
     options: &crate::engines::Options,
     setup_requires_tpcds: bool,
@@ -659,31 +663,16 @@ async fn initialize_trino(
     }
 
     let memory_limit = managed_trino_memory_limit(setup_requires_tpcds);
-
-    let input = match env::var("TRINO_URI") {
-        Ok(uri) => {
-            let endpoint = TrinoEndpoint::try_new(uri).map_err(|error| {
-                DataFusionError::External(error.into_boxed_dyn_error())
-            })?;
-            info!("Using explicit external Trino endpoint {endpoint}");
-            TrinoEndpointInput::External(endpoint)
-        }
-        Err(env::VarError::NotPresent) => {
-            info!(
-                "Starting managed Trino instance for sqllogictests (memory: {memory_limit})..."
-            );
-            TrinoEndpointInput::LocalManaged {
-                label: "trino-test".to_string(),
-                memory_limit: memory_limit.to_string(),
-            }
-        }
-        Err(error) => {
-            return Err(DataFusionError::Execution(format!(
-                "TRINO_URI is not valid Unicode: {error}"
-            )));
-        }
-    };
-    let managed = ManagedTrino::acquire(input)
+    let config = mr_trino_config(memory_limit)
+        .map_err(|error| DataFusionError::External(error.into_boxed_dyn_error()))?;
+    if let Some(uri) = &config.external_uri {
+        info!("Using explicit external Trino endpoint {uri}");
+    } else {
+        info!(
+            "Starting ephemeral Trino instance for sqllogictests (memory: {memory_limit})..."
+        );
+    }
+    let managed = ManagedTrino::start(&config)
         .await
         .map_err(|error| DataFusionError::External(error.into_boxed_dyn_error()))?;
     info!("Trino endpoint ready at {}", managed.endpoint());
@@ -701,9 +690,9 @@ mod tests {
 
     use crate::engines::common::{finish_suite_result, format_trino_interval};
     use crate::engines::discovery::TestFile;
-    use crate::engines::reporting::{FileExecutionResult, TestStats};
     use crate::tpc_data::TpcDataset;
     use datafusion::common::{DataFusionError, Result};
+    use datafusion_sql_testing::slt::{FileExecutionResult, TestStats};
     use indicatif::ProgressBar;
 
     use super::{

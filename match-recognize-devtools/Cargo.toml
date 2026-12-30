@@ -27,6 +27,7 @@ publish = false
 [dependencies]
 # Internal
 datafusion-match-recognize = { workspace = true, default-features = false, features = ["sql", "internal-bench"] }
+datafusion-sql-testing = { workspace = true, features = ["cli"] }
 match-recognize-test-utils = { workspace = true, default-features = false, features = ["substrait"] }
 
 # CLI
@@ -51,9 +52,6 @@ console = "0.16.2"
 datafusion = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
-
-[target.'cfg(windows)'.dependencies]
-same-file = "1"
 
 [dev-dependencies]
 criterion = "0.5"

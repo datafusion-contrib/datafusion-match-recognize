@@ -14,6 +14,9 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 use super::*;
+use datafusion_sql_testing::cli::{
+    format_ratio_or_timeout_styled, truncate_timing_label,
+};
 
 #[test]
 fn test_strip_trailing_limit() {
@@ -121,11 +124,7 @@ fn ratio_formatter_guards_invalid_times_and_colors_baseline_speedups_green() {
         (20.0, 10.0, red("0.50x")),
     ] {
         assert_eq!(
-            super::format::format_ratio_or_timeout_styled(
-                df_elapsed,
-                other_elapsed,
-                true
-            ),
+            format_ratio_or_timeout_styled(df_elapsed, other_elapsed, true),
             expected,
             "({df_elapsed}, {other_elapsed})"
         );
@@ -148,7 +147,7 @@ fn timing_label_truncation_handles_zero_exact_short_and_unicode_widths() {
         ("é😀xyz", 5, "é..."),
     ] {
         assert_eq!(
-            format::truncate_timing_label(name, width),
+            truncate_timing_label(name, width),
             expected,
             "({name:?}, {width})"
         );
@@ -165,17 +164,17 @@ fn timing_labels_disambiguate_truncated_names_and_reserve_existing_labels() {
     let first = "customer_transactions_monthly_window_comparison_running.sql";
     let second = "customer_transactions_monthly_window_comparison_final.sql";
     for width in [38, 48] {
-        let existing = format!("[1] {}", format::truncate_timing_label(first, width - 4));
+        let existing = format!("[1] {}", truncate_timing_label(first, width - 4));
         let labels = format_query_labels([first, "short.sql", second, &existing], width);
 
         assert_eq!(
             labels[0],
-            format!("[2] {}", format::truncate_timing_label(first, width - 4))
+            format!("[2] {}", truncate_timing_label(first, width - 4))
         );
         assert_eq!(labels[1], "short.sql");
         assert_eq!(
             labels[2],
-            format!("[3] {}", format::truncate_timing_label(second, width - 4))
+            format!("[3] {}", truncate_timing_label(second, width - 4))
         );
         assert_eq!(labels[3], existing);
         assert!(

@@ -27,7 +27,6 @@
 
 use crate::engines::TestCaseRoots;
 use crate::engines::common::{FileExecutionResult, TestFile, discover_test_files};
-use crate::engines::reporting::TestStats;
 use crate::engines::suite::{SOURCE_SNAPSHOT_TEST_SUITE, run_test_suite};
 use crate::engines::test_cases::{
     SourceSnapshotCase, parse_source_snapshot_content, resolve_test_includes,
@@ -50,6 +49,7 @@ use datafusion_match_recognize::advanced::register_state;
 use datafusion_match_recognize::test_support::{
     build_parsed_match_clause, render_parsed_match_clause,
 };
+use datafusion_sql_testing::slt::TestStats;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};

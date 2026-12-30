@@ -22,11 +22,11 @@ use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use datafusion_match_recognize::MatchRecognizeConfig;
+pub(crate) use datafusion_sql_testing::contracts::BoundedFailureCollector;
 use datafusion_sqllogictest::convert_batches;
 use match_recognize_test_utils::context::setup_datafusion_context_with_session_config;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fmt::{Debug, Display};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -79,121 +79,6 @@ INSERT INTO aggregate_matrix_events VALUES
     (3, 7, 'B', 88, 2, 3, true, 5, 88.25),
     (3, 8, 'C', 91, 1, 4, true, 7, 91.00)
 ";
-
-/// Collects independent failures across a bounded set of test cases.
-///
-/// If context creation fails, the suite cannot run. Once a context exists, this
-/// collector lets every safe case finish and reports all query and assertion
-/// failures together.
-pub(crate) struct BoundedFailureCollector {
-    scope: String,
-    failures: Vec<CollectedFailure>,
-}
-
-struct CollectedFailure {
-    context: String,
-    detail: String,
-}
-
-impl BoundedFailureCollector {
-    pub(crate) fn new(scope: impl Into<String>) -> Self {
-        Self {
-            scope: scope.into(),
-            failures: Vec::new(),
-        }
-    }
-
-    /// Captures a fallible case value, recording its error with case context.
-    pub(crate) fn capture<T, E>(
-        &mut self,
-        context: impl Into<String>,
-        result: Result<T, E>,
-    ) -> Option<T>
-    where
-        E: Display,
-    {
-        match result {
-            Ok(value) => Some(value),
-            Err(error) => {
-                self.record(context, error);
-                None
-            }
-        }
-    }
-
-    /// Records a validation failure while allowing later cases to run.
-    pub(crate) fn check<E>(
-        &mut self,
-        context: impl Into<String>,
-        result: Result<(), E>,
-    ) -> bool
-    where
-        E: Display,
-    {
-        self.capture(context, result).is_some()
-    }
-
-    /// Compares two independently produced values without panicking.
-    pub(crate) fn check_eq<T>(
-        &mut self,
-        context: impl Into<String>,
-        actual: &T,
-        expected: &T,
-    ) -> bool
-    where
-        T: Debug + PartialEq + ?Sized,
-    {
-        if actual == expected {
-            true
-        } else {
-            self.record(
-                context,
-                format!("values differed\nactual: {actual:?}\nexpected: {expected:?}"),
-            );
-            false
-        }
-    }
-
-    pub(crate) fn record(&mut self, context: impl Into<String>, detail: impl Display) {
-        self.failures.push(CollectedFailure {
-            context: context.into(),
-            detail: detail.to_string(),
-        });
-    }
-
-    /// Returns one error containing every collected failure in case order.
-    pub(crate) fn finish(self) -> TestResult<()> {
-        if self.failures.is_empty() {
-            Ok(())
-        } else {
-            Err(Box::new(std::io::Error::other(self.render())))
-        }
-    }
-
-    fn render(&self) -> String {
-        let mut output = format!(
-            "bounded confidence run `{}` recorded {} failure(s):",
-            self.scope,
-            self.failures.len()
-        );
-
-        for (index, failure) in self.failures.iter().enumerate() {
-            let mut lines = failure.detail.lines();
-            let first_line = lines.next().unwrap_or("<no detail>");
-            output.push_str(&format!(
-                "\n  {}. [{}] {}",
-                index + 1,
-                failure.context,
-                first_line
-            ));
-            for line in lines {
-                output.push_str(&format!("\n     {line}"));
-            }
-        }
-
-        output
-    }
-}
 
 /// One table that a confidence suite asks the shared context to create.
 ///
@@ -446,51 +331,22 @@ pub(crate) fn plan_metric_counts<const N: usize>(
     plan: &dyn ExecutionPlan,
     names: [&str; N],
 ) -> [usize; N] {
-    let mut counts = [0; N];
-    if let Some(metrics) = plan.metrics() {
-        for metric in metrics.iter() {
-            if let Some(index) =
-                names.iter().position(|name| *name == metric.value().name())
-            {
-                counts[index] += metric.value().as_usize();
-            }
-        }
-    }
-    for child in plan.children() {
-        for (count, child_count) in counts
-            .iter_mut()
-            .zip(plan_metric_counts(child.as_ref(), names))
-        {
-            *count += child_count;
-        }
-    }
-    counts
+    let counts = datafusion_sql_testing::contracts::plan_metric_counts(plan, &names);
+    names.map(|name| counts.get(name).copied().unwrap_or(0))
 }
 
 pub(crate) fn find_operator<'a>(
     plan: &'a Arc<dyn ExecutionPlan>,
     name: &str,
 ) -> Option<&'a Arc<dyn ExecutionPlan>> {
-    if plan.name() == name {
-        return Some(plan);
-    }
-    plan.children()
-        .into_iter()
-        .find_map(|child| find_operator(child, name))
+    datafusion_sql_testing::contracts::find_operator_arc(plan, name)
 }
 
 /// Read a counter aggregated across partitions of the first matcher in plan order.
 pub(crate) fn matcher_metric(plan: &dyn ExecutionPlan, name: &str) -> usize {
     const MATCHER: &str = "MatchRecognizePatternExec";
-    let matcher = if plan.name() == MATCHER {
-        plan
-    } else {
-        plan.children()
-            .into_iter()
-            .find_map(|child| find_operator(child, MATCHER))
-            .expect("missing MatchRecognizePatternExec")
-            .as_ref()
-    };
+    let matcher = datafusion_sql_testing::contracts::find_operator(plan, MATCHER)
+        .expect("missing MatchRecognizePatternExec");
     matcher
         .metrics()
         .and_then(|metrics| metrics.sum_by_name(name))

@@ -45,7 +45,6 @@ use super::common::{
     with_harness_timeout,
 };
 use super::discovery::{TestFile, discover_test_files};
-use super::reporting::TestStats;
 use super::sqllogic;
 use super::suite::{SQL_LOGIC_TEST_SUITE, run_test_suite};
 use crate::tpc_data::test_file_tpc_dataset;
@@ -54,6 +53,7 @@ use datafusion_match_recognize::substrait::{
     to_substrait_plan_with_match_recognize,
 };
 use datafusion_match_recognize::test_support::MatchRecognize;
+use datafusion_sql_testing::slt::TestStats;
 
 const ENGINE_NAME: &str = "substrait";
 

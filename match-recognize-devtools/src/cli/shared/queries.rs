@@ -332,7 +332,7 @@ impl ResolvedQueries {
     }
 
     pub fn validate_output_path(&self, output: &Path) -> Result<()> {
-        super::output::validate_output_path(output, &self.input_paths)
+        datafusion_sql_testing::cli::validate_output_path(output, &self.input_paths)
     }
 }
 

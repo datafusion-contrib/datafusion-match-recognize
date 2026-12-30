@@ -50,13 +50,7 @@ async fn static_grammar_rejects_impossible_coverage_before_resolving_engines() {
             seed: Some(1),
             ..Default::default()
         };
-        let error = super::run(
-            args,
-            CommonArgs::default(),
-            match_recognize_test_utils::trino_support::TrinoArgs::default(),
-        )
-        .await
-        .unwrap_err();
+        let error = super::run(args, CommonArgs::default()).await.unwrap_err();
         let message = error.to_string();
         assert!(message.contains(feature.name()), "{message}");
         assert!(message.contains("--define-generation static"), "{message}");
@@ -82,13 +76,7 @@ async fn static_generate_only_records_navigation_and_rejects_unmet_requirements(
         seed: Some(13),
         ..Default::default()
     };
-    super::run(
-        args,
-        CommonArgs::default(),
-        match_recognize_test_utils::trino_support::TrinoArgs::default(),
-    )
-    .await
-    .unwrap();
+    super::run(args, CommonArgs::default()).await.unwrap();
     let manifest: serde_json::Value = serde_json::from_slice(
         &std::fs::read(directory.path().join("corpus/manifest.json")).unwrap(),
     )
@@ -124,13 +112,9 @@ async fn static_generate_only_records_navigation_and_rejects_unmet_requirements(
         seed: Some(13),
         ..Default::default()
     };
-    let error = super::run(
-        missing,
-        CommonArgs::default(),
-        match_recognize_test_utils::trino_support::TrinoArgs::default(),
-    )
-    .await
-    .unwrap_err();
+    let error = super::run(missing, CommonArgs::default())
+        .await
+        .unwrap_err();
     assert!(
         error.to_string().contains(
             "generated corpus did not exercise required feature 'excluded-measure'"
@@ -743,7 +727,6 @@ async fn static_fuzz_executes_one_seeded_query_on_the_default_engine()
 -> anyhow::Result<()> {
     use crate::cli::engines::Engine;
     use crate::cli::setup::SubcommandSetup;
-    use match_recognize_test_utils::trino_support::TrinoArgs;
     let corpus = tempfile::tempdir()?;
     let args = FuzzArgs {
         define_generation: Some(crate::fuzzer::DefineGeneration::Static),
@@ -762,8 +745,7 @@ async fn static_fuzz_executes_one_seeded_query_on_the_default_engine()
         timeout: 30.0,
         ..Default::default()
     };
-    let mut setup =
-        SubcommandSetup::new(&args.engine_args, &common, &TrinoArgs::default())?;
+    let mut setup = SubcommandSetup::new(&args.engine_args, &common)?;
     assert_eq!(setup.engine_specs(), [EngineSpec::datafusion()]);
     assert_eq!(setup.context().scale_factor, 0.0001);
     assert_eq!(setup.context().partitions, 1);

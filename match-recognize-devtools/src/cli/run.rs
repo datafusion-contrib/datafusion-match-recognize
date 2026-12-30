@@ -24,7 +24,6 @@ use crate::cli::results::{BenchmarkResults, format_duration, print_results};
 use crate::cli::setup::{
     SubcommandSetup, condition_skip_reason, execute_setup_statement,
 };
-use crate::cli::shared::output::{OutputWriter, prepare_output_parent};
 use crate::cli::shared::{
     QueryCommand, QueryResolutionOptions, format_query_output_header,
     resolve_queries_with_options,
@@ -37,7 +36,7 @@ use datafusion::sql::sqlparser::ast::{
 };
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::parser::Parser as SqlParser;
-use match_recognize_test_utils::trino_support::TrinoArgs;
+use datafusion_sql_testing::cli::{OutputWriter, prepare_output_parent};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -356,17 +355,13 @@ async fn run_compare(
 }
 
 /// Run SQL queries and print rows plus execution metrics.
-pub async fn run(
-    args: RunArgs,
-    common: CommonArgs,
-    trino_args: TrinoArgs,
-) -> Result<RunResults> {
+pub async fn run(args: RunArgs, common: CommonArgs) -> Result<RunResults> {
     let overall_start = Instant::now();
 
     println!("MATCH_RECOGNIZE Run");
     println!("===================\n");
 
-    let mut setup = SubcommandSetup::new(&args.engine_args, &common, &trino_args)?;
+    let mut setup = SubcommandSetup::new(&args.engine_args, &common)?;
     if args.compare {
         anyhow::ensure!(
             setup.engine_specs().len() >= 2,

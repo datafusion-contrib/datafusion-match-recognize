@@ -15,11 +15,12 @@
 
 //! Native DuckDB in an optional Python process, without a second Arrow Rust dependency.
 
-use super::{OutputFormat, collect_record_batches_to_rows, datafusion_cell_kind};
-use crate::cli::results::QueryResult;
+use super::{OutputFormat, collect_record_batches_to_rows};
+use crate::cli::results::{CellKind, QueryResult};
 use anyhow::{Context, Result};
 use match_recognize_test_utils::duckdb_support::{
-    DuckDbQueryOutcome, DuckDbWorker, decode_arrow_ipc_stream, tpc_parquet_tables,
+    DuckDbQueryMode, DuckDbQueryOutcome, ManagedDuckDb, decode_arrow_ipc_stream,
+    mr_duckdb_config, spawn_mr_duckdb, tpc_parquet_tables,
 };
 use match_recognize_test_utils::tpc_data::TpcDataset;
 use std::time::Duration;
@@ -27,7 +28,7 @@ use tokio::sync::Mutex;
 
 /// Persistent DuckDB session used by the contributor CLI.
 pub struct DuckDbEngine {
-    worker: Mutex<Option<Box<DuckDbWorker>>>,
+    worker: Mutex<Option<Box<ManagedDuckDb>>>,
     version: Option<String>,
 }
 
@@ -53,8 +54,9 @@ impl DuckDbEngine {
         partitions: usize,
     ) -> Result<()> {
         let tables = tpc_parquet_tables(dataset, scale_factor);
-        let mut worker = DuckDbWorker::spawn()?;
-        let response = worker.setup(&tables, partitions).await?;
+        let cfg = mr_duckdb_config(&tables, partitions);
+        let mut worker = spawn_mr_duckdb()?;
+        let response = worker.setup(&cfg).await?;
         self.version = Some(format!(
             "{} (source {})",
             response.version.context("DuckDB version is missing")?,
@@ -73,21 +75,25 @@ impl DuckDbEngine {
         timeout: Option<Duration>,
     ) -> Result<QueryResult> {
         let mode = match &format {
-            OutputFormat::Benchmark => "benchmark",
-            OutputFormat::FullData => "full",
+            OutputFormat::Benchmark => DuckDbQueryMode::Benchmark,
+            OutputFormat::FullData => DuckDbQueryMode::Full,
             OutputFormat::Explain { analyze, options } => {
                 anyhow::ensure!(
                     !options.uses_native_options(),
                     "PGJSON and native metric selection require DataFusion or Substrait; DuckDB supports text EXPLAIN only"
                 );
-                if *analyze { "analyze" } else { "explain" }
+                if *analyze {
+                    DuckDbQueryMode::Analyze
+                } else {
+                    DuckDbQueryMode::Explain
+                }
             }
         };
         let mut session = self.worker.lock().await;
         let worker = session.as_mut().context(
             "DuckDB session is unavailable; rerun the command after a worker failure",
         )?;
-        let response = match worker.query_with_timeout(sql, mode, timeout).await {
+        let response = match worker.query(sql, mode, timeout).await {
             Ok(DuckDbQueryOutcome::Response(response)) => response,
             Ok(DuckDbQueryOutcome::TimedOut) => {
                 if !worker.is_alive() {
@@ -95,9 +101,15 @@ impl DuckDbEngine {
                 }
                 return Ok(QueryResult::new(Duration::MAX).with_query_name(query_name));
             }
+            Ok(DuckDbQueryOutcome::Oom) => {
+                if !worker.is_alive() {
+                    *session = None;
+                }
+                anyhow::bail!("DuckDB ran out of memory");
+            }
             Err(error) => {
                 *session = None;
-                return Err(error);
+                return Err(error.into());
             }
         };
         anyhow::ensure!(
@@ -116,7 +128,7 @@ impl DuckDbEngine {
                 schema
                     .fields()
                     .iter()
-                    .map(|field| datafusion_cell_kind(field.data_type()))
+                    .map(|field| CellKind::from_arrow_type(field.data_type()))
                     .collect(),
             );
             let (rows, kinds) = collect_record_batches_to_rows(&batches).await?;
@@ -136,7 +148,7 @@ impl DuckDbEngine {
         let worker = session.as_mut().context(
             "DuckDB session is unavailable; rerun the command after a worker failure",
         )?;
-        let result = worker.rebind_table(table, path).await;
+        let result = worker.rebind_table(table, path).await.map_err(Into::into);
         if !worker.is_alive() {
             *session = None;
         }

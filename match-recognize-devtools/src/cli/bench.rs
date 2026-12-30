@@ -25,7 +25,6 @@ use crate::cli::results::{
 use crate::cli::setup::{
     SubcommandSetup, condition_skip_reason, execute_setup_statement,
 };
-use crate::cli::shared::output::prepare_output_parent;
 use crate::cli::shared::{
     BenchmarkQuery, BenchmarkSuite, BenchmarkSuiteSelection, BenchmarkTierFilter,
     DiagnosticControl, QueryCommand, QueryResolutionOptions, QuerySource,
@@ -34,7 +33,8 @@ use crate::cli::shared::{
 use crate::cli::{CommonArgs, EngineArgs};
 use anyhow::{Context, Result};
 use clap::Parser;
-use match_recognize_test_utils::trino_support::TrinoArgs;
+use datafusion_sql_testing::bench::{counterbalanced_order, median};
+use datafusion_sql_testing::cli::prepare_output_parent;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -425,12 +425,7 @@ async fn run_benchmark_group(
     let mut trino_retired = false;
     'iterations: for iteration in 0..iterations {
         let mut any_active = false;
-        for slot in 0..engines.len() {
-            let slot = if iteration.is_multiple_of(2) {
-                slot
-            } else {
-                engines.len() - 1 - slot
-            };
+        for slot in counterbalanced_order(iteration, engines.len()) {
             let (eng_idx, prefix, samples, state) = &mut engines[slot];
             if !matches!(state, EngineIterationState::Active) {
                 continue;
@@ -568,16 +563,11 @@ fn summarize_query_failures(
 }
 
 fn summarize_samples(times: &[Duration]) -> (Duration, f64, Duration) {
-    let mut sorted = times.to_vec();
-    sorted.sort_unstable();
-    let min = sorted[0];
-    let middle = sorted.len() / 2;
-    let median = if sorted.len().is_multiple_of(2) {
-        (format_duration(sorted[middle - 1]) + format_duration(sorted[middle])) / 2.0
-    } else {
-        format_duration(sorted[middle])
-    };
-    (min, median, *sorted.last().unwrap())
+    let min = *times.iter().min().unwrap();
+    let max = *times.iter().max().unwrap();
+    let samples_ms: Vec<f64> = times.iter().copied().map(format_duration).collect();
+    let median_ms = median(&samples_ms).unwrap_or(0.0);
+    (min, median_ms, max)
 }
 
 fn collect_unique_diagnostic_controls(
@@ -666,7 +656,6 @@ fn save_results(
 pub(super) async fn run_with_invocation(
     args: BenchArgs,
     common: CommonArgs,
-    trino_args: TrinoArgs,
     capture_invocation: bool,
 ) -> Result<BenchRunResults> {
     if args.list {
@@ -688,7 +677,7 @@ pub(super) async fn run_with_invocation(
             ..QueryResolutionOptions::default()
         },
     )?;
-    let mut setup = SubcommandSetup::new(&args.engine_args, &common, &trino_args)?;
+    let mut setup = SubcommandSetup::new(&args.engine_args, &common)?;
     if args.presorted {
         PresortSession::validate_engines(setup.engine_specs())?;
     }
@@ -1505,12 +1494,8 @@ mod tests {
     #[test]
     fn auto_control_requires_distinct_selectors_to_have_distinct_display_names() {
         let args = BenchArgs::try_parse_from(["bench", "--auto-control"]).unwrap();
-        let setup = SubcommandSetup::new(
-            &args.engine_args,
-            &CommonArgs::default(),
-            &TrinoArgs::default(),
-        )
-        .unwrap();
+        let setup =
+            SubcommandSetup::new(&args.engine_args, &CommonArgs::default()).unwrap();
         let command = |selector: &str| {
             QueryCommand::Query(BenchmarkQuery {
                 diagnostic_control: Some(Box::new(

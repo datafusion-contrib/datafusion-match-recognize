@@ -16,7 +16,7 @@ workspace root.
 | --- | --- |
 | [`changed_scope.py`](changed_scope.py) | Selects per-worker Rust, SQL, Clippy/docs, standalone adopter, and MSRV jobs from the event's Git diff; manual runs, force-pushes, and unavailable or empty diffs select every check |
 | [`job_summary.py`](job_summary.py) | Writes phase outcomes, selected scope, repository pins and reported test totals to `GITHUB_STEP_SUMMARY`, or stdout locally |
-| [`download_trino.sh`](download_trino.sh) | Downloads or reuses the pinned Trino server and connector archives, verifies the versioned checksums, and writes the ignored artifact cache under the shared test files |
+| [`download_trino.sh`](download_trino.sh) | Downloads or reuses the pinned Trino server and connector archives, verifies the versioned checksums, and unpacks the installation into `target/trino/install` (or `TRINO_INSTALL_DIR`) |
 | [`setup_duckdb.sh`](setup_duckdb.sh) | Installs the pinned native-MR DuckDB preview and PyArrow in `target/duckdb/venv` for `cargo sqltest --duckdb` and the optional `-e duckdb` CLI engine; `--test` also runs the live worker suite in that environment |
 | [`external_quickstart_smoke.sh`](external_quickstart_smoke.sh) | Uses a deterministic app directory under `target/external-adopter-smoke/mr-adopter` and removes it on exit. Accepts optional adapter names (`programmatic`, `sql`, `substrait`, `sql-substrait`, defaulting to all four), verifies dependency graphs, and runs the `quickstart` and `running_count` examples for `sql` |
 | [`fuzz_differential.sh`](fuzz_differential.sh) | Runs seeded differential tests with a prebuilt release `matchtool` and retains failures. Choose `pr`, `nightly`, or `nightly-trino`, followed optionally by the SQL grammar (`static` or the default `match-aware`) |

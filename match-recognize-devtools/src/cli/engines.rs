@@ -44,7 +44,6 @@ use match_recognize_test_utils::trino_support::{
 
 use anyhow::{Context, Result};
 use datafusion::arrow::array::{Array, StringArray};
-use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::format::{ExplainAnalyzeCategories, MetricType};
 use datafusion::execution::TaskContext;
@@ -177,7 +176,7 @@ async fn execute_full_data(
         .schema()
         .fields()
         .iter()
-        .map(|field| datafusion_cell_kind(field.data_type()))
+        .map(|field| CellKind::from_arrow_type(field.data_type()))
         .collect::<Vec<_>>();
     let column_types = df
         .schema()
@@ -349,31 +348,6 @@ async fn with_execution_timeout(
     }
 }
 
-fn datafusion_cell_kind(data_type: &DataType) -> CellKind {
-    match data_type {
-        DataType::Dictionary(_, value_type) => datafusion_cell_kind(value_type),
-        DataType::Null => CellKind::Null,
-        DataType::Boolean => CellKind::Bool,
-        DataType::Int8
-        | DataType::Int16
-        | DataType::Int32
-        | DataType::Int64
-        | DataType::UInt8
-        | DataType::UInt16
-        | DataType::UInt32
-        | DataType::UInt64 => CellKind::Number,
-        DataType::Decimal32(_, scale)
-        | DataType::Decimal64(_, scale)
-        | DataType::Decimal128(_, scale)
-        | DataType::Decimal256(_, scale) => CellKind::Decimal { scale: *scale },
-        DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-            CellKind::ApproxNumber
-        }
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => CellKind::Text,
-        _ => CellKind::Other,
-    }
-}
-
 fn trino_type_to_cell_kind(trino_type: &str) -> CellKind {
     let ty = trino_type.to_ascii_lowercase();
     if ty == "unknown" {
@@ -491,7 +465,7 @@ fn append_record_batch_rows(
                     }
                 };
                 let value = formatter.value(row_idx);
-                let kind = datafusion_cell_kind(column.data_type());
+                let kind = CellKind::from_arrow_type(column.data_type());
                 (normalize_cell(value.to_string(), kind), kind)
             };
             row.push(value);
@@ -808,8 +782,11 @@ mod tests {
             }
         }
 
-        let schema =
-            Arc::new(Schema::new(vec![Field::new("text", DataType::Utf8, false)]));
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "text",
+            datafusion::arrow::datatypes::DataType::Utf8,
+            false,
+        )]));
         let partition = Arc::new(TrackedPartition(Arc::clone(&schema)));
         let plan =
             StreamingTableExec::try_new(schema, vec![partition], None, [], false, None)?;

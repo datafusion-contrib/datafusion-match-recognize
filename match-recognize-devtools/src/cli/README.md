@@ -41,9 +41,9 @@ cargo mt <command> --help
   lookahead at 75% pool usage; required allocations still fail on exhaustion.
 - **Trino timeouts**: A Trino timeout stops later queries (and aborts active
   `run --compare` or `fuzz` comparisons), requests cancellation via `nextUri`,
-  and retires any locally managed JVM before exit (even with `--keep-trino`);
-  external `TRINO_URI` servers fail closed for operator restart. Completed
-  results and the interrupted SQL remain in output; see
+  and retires any owned ephemeral local JVM before exit; external `TRINO_URI`
+  servers fail closed for operator restart. Completed results and the
+  interrupted SQL remain in output; see
   [Trino endpoint ownership](../../../match-recognize-test-utils/src/trino_support/README.md#endpoint-ownership).
 - **SQLLogicTest loading**: `bench`, `run`, and `explain` load `.slt` files in
   order. Included and local `statement ok` commands run once per eligible

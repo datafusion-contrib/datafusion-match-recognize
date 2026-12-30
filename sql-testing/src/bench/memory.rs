@@ -13,16 +13,17 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! Memory budget shared by the command's DataFusion and Substrait sessions.
+//! Parsed CLI memory limit building a shared DataFusion [`MemoryPool`].
 
-use datafusion::execution::memory_pool::{
-    GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
-};
 use std::fmt::{self, Display};
 use std::str::FromStr;
 use std::sync::Arc;
 
-/// Limit for reservations across all DataFusion sessions in a single command.
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryPool, UnboundedMemoryPool,
+};
+
+/// Memory reservation budget shared across DataFusion sessions in a CLI command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CliMemoryLimit(Option<usize>);
 
@@ -85,7 +86,18 @@ impl FromStr for CliMemoryLimit {
 }
 
 impl CliMemoryLimit {
-    pub(super) fn create_pool(self) -> Arc<dyn MemoryPool> {
+    /// Construct a finite budget from `bytes`, or `None` for unbounded.
+    pub const fn from_bytes(bytes: Option<usize>) -> Self {
+        Self(bytes)
+    }
+
+    /// Return the configured byte cap, or `None` when unbounded.
+    pub const fn as_bytes(self) -> Option<usize> {
+        self.0
+    }
+
+    /// Build a DataFusion [`MemoryPool`] enforcing this limit.
+    pub fn create_pool(self) -> Arc<dyn MemoryPool> {
         match self.0 {
             Some(bytes) => Arc::new(GreedyMemoryPool::new(bytes)),
             None => Arc::new(UnboundedMemoryPool::default()),
@@ -95,8 +107,9 @@ impl CliMemoryLimit {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use datafusion::execution::memory_pool::MemoryLimit;
+
+    use super::*;
 
     #[test]
     fn parses_memory_limits_without_rounding_or_overflow() {
@@ -114,7 +127,7 @@ mod tests {
             ("1G", 1 << 30),
         ] {
             let limit = input.parse::<CliMemoryLimit>().unwrap();
-            assert_eq!(limit.0, Some(bytes), "{input}");
+            assert_eq!(limit.as_bytes(), Some(bytes), "{input}");
             assert_eq!(limit.to_string().parse::<CliMemoryLimit>().unwrap(), limit);
         }
         for input in [

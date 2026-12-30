@@ -19,6 +19,7 @@ match-recognize-testing-e2e/test_files/shared/trino-artifacts/
 match-recognize-testing-e2e/test_files/scratch/
 
 __pycache__/
+*.pyc
 .DS_Store
 *.profraw
 *.log

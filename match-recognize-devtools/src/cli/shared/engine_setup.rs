@@ -25,9 +25,8 @@ use match_recognize_test_utils::tpc_data::{
     TpcDataset, ensure_tpc_data, workspace_tpc_data_path,
 };
 use match_recognize_test_utils::trino_support::{
-    ManagedTrino, TrinoEndpoint, TrinoEndpointInput,
+    ManagedTrino, TrinoEndpoint, mr_trino_config,
 };
-use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -107,22 +106,14 @@ pub async fn start_trino_if_needed(
     scale_factor: f64,
 ) -> anyhow::Result<ManagedTrino> {
     let start = Instant::now();
-    let input = match env::var("TRINO_URI") {
-        Ok(uri) => TrinoEndpointInput::External(TrinoEndpoint::try_new(uri)?),
-        Err(env::VarError::NotPresent) => {
-            let memory_limit =
-                crate::cli::trino_memory_for_dataset_scale(dataset, scale_factor);
-            println!(
-                "Preparing local Trino with a requested memory limit of {memory_limit}."
-            );
-            TrinoEndpointInput::LocalManaged {
-                label: "trino-benchmark".to_string(),
-                memory_limit,
-            }
-        }
-        Err(error) => anyhow::bail!("TRINO_URI is not valid Unicode: {error}"),
-    };
-    let owner = ManagedTrino::acquire(input).await?;
+    let memory_limit = crate::cli::trino_memory_for_dataset_scale(dataset, scale_factor);
+    let config = mr_trino_config(&memory_limit)?;
+    if config.external_uri.is_none() {
+        println!(
+            "Starting ephemeral local Trino with a requested memory limit of {memory_limit}."
+        );
+    }
+    let owner = ManagedTrino::start(&config).await?;
     let action = if owner.started_process() {
         "Started"
     } else {

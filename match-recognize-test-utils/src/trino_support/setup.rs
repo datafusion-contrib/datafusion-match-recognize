@@ -27,11 +27,7 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::common::{DataFusionError, Result};
 
 use super::client::{execute_trino_statement, http_client_default};
-
-/// Quote one Trino SQL identifier, including reserved words and embedded quotes.
-pub fn quote_trino_identifier(identifier: &str) -> String {
-    format!("\"{}\"", identifier.replace('"', "\"\""))
-}
+pub use datafusion_sql_testing::engines::trino::quote_trino_identifier;
 
 /// Create or reuse a memory-catalog schema and verify that it can be selected
 /// with `USE`. The supplied schema name is a raw identifier, quoted in SQL.

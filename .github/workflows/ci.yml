@@ -188,12 +188,29 @@ jobs:
       id: tools
       run: |
         mkdir -p target/ci/rust-tests-tools
-        cargo nextest run -p match-recognize-test-utils -p match-recognize-devtools --all-features --lib --bins --tests --examples --locked --no-fail-fast 2>&1 | tee target/ci/rust-tests-tools/nextest-tools.log
+        cargo nextest run -p datafusion-sql-testing -p match-recognize-test-utils -p match-recognize-devtools --all-features --lib --bins --tests --examples --locked --no-fail-fast 2>&1 | tee target/ci/rust-tests-tools/nextest-tools.log
+    - name: Verify datafusion-sql-testing feature isolation
+      id: sql-testing-isolation
+      run: |
+        mkdir -p target/ci/rust-tests-tools
+        if cargo tree -p datafusion-sql-testing --no-default-features --locked | tail -n +2 | grep -E '(^| )(datafusion-match-recognize|datafusion-sql|reqwest|tonic|tokio-postgres) '; then
+          echo "ERROR: datafusion-sql-testing --no-default-features pulled forbidden dependencies"
+          exit 1
+        fi
+        if cargo tree -p datafusion-sql-testing --no-default-features --features engine-trino --locked | tail -n +2 | grep -E '(^| )(openssl-sys|native-tls|flate2|tar|zip|sha2|clap|indicatif|num_cpus) '; then
+          echo "ERROR: datafusion-sql-testing lean engine-trino pulled forbidden heavy dependencies"
+          exit 1
+        fi
+        if cargo tree -p datafusion-sql-testing --no-default-features --features engine-trino --depth 1 --locked | tail -n +2 | grep -E '(^| )(uuid|rand|libc|log) '; then
+          echo "ERROR: datafusion-sql-testing lean engine-trino declared forbidden direct dependencies"
+          exit 1
+        fi
+        cargo test -p datafusion-sql-testing --no-default-features --locked 2>&1 | tee target/ci/rust-tests-tools/sql-testing-minimal.log
     - name: Execute tooling documentation tests
       id: doctests
       run: |
         mkdir -p target/ci/rust-tests-tools
-        cargo test -p match-recognize-test-utils -p match-recognize-devtools --all-features --doc --locked 2>&1 | tee target/ci/rust-tests-tools/doctests.log
+        cargo test -p datafusion-sql-testing -p match-recognize-test-utils -p match-recognize-devtools --all-features --doc --locked 2>&1 | tee target/ci/rust-tests-tools/doctests.log
     - name: Report sccache statistics
       if: always()
       run: sccache --show-stats || true
@@ -212,7 +229,7 @@ jobs:
       env:
         CI_TITLE: Rust tests (tools)
         CI_JOB_STATUS: ${{ job.status }}
-        CI_SCOPE: 'Internal tooling crate (match-recognize-test-utils, match-recognize-devtools) unit, binary, integration, example tests (cargo-nextest), and doctests.'
+        CI_SCOPE: 'Internal tooling crate (datafusion-sql-testing, match-recognize-test-utils, match-recognize-devtools) unit, binary, integration, example tests (cargo-nextest), feature-isolation checks, and doctests.'
         CI_STEPS_JSON: ${{ toJSON(steps) }}
         CI_LOG_DIR: target/ci/rust-tests-tools
         CI_ARTIFACT: rust-tests-tools-diagnostics (on failure)

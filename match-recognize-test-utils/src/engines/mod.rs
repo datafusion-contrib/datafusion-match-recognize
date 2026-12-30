@@ -28,8 +28,6 @@ use std::time::Duration;
 pub mod common;
 mod discovery;
 pub mod duckdb;
-mod reporting;
-mod scratch;
 pub mod source_snapshot;
 pub mod sqllogic;
 #[cfg(feature = "substrait")]

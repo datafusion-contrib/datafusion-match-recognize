@@ -20,6 +20,7 @@ members = [
     "match-recognize-test-utils",
     "match-recognize-devtools",
     "match-recognize-testing-e2e",
+    "sql-testing",
 ]
 resolver = "2"
 
@@ -38,6 +39,7 @@ categories = ["database-implementations", "algorithms"]
 # Workspace members
 datafusion-hash-grouped-order = { path = "hash-grouped-order", version = "0.56.3", default-features = false }
 datafusion-match-recognize = { path = "match-recognize", version = "0.56.3", default-features = false }
+datafusion-sql-testing = { path = "sql-testing", default-features = false }
 match-recognize-test-utils = { path = "match-recognize-test-utils", version = "0.56.3", default-features = false }
 
 # DataFusion

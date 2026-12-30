@@ -21,11 +21,11 @@ use super::outcome::{FuzzStats, TimeoutConfidenceBucket, missing_required_featur
 use super::{FuzzArgs, trino_compatibility_required};
 use crate::cli::CommonArgs;
 use crate::cli::engines::{CoreEngine, Engine, EngineSpec};
-use crate::cli::shared::output::{
+use crate::fuzzer::{FuzzProfile, QueryFeatureTag};
+use datafusion_sql_testing::cli::{
     print_box_header, print_config_bool_line, print_config_line, print_separator,
     print_stat_line,
 };
-use crate::fuzzer::{FuzzProfile, QueryFeatureTag};
 use match_recognize_test_utils::tpc_data::TpcDataset;
 
 /// Print fuzz test configuration
