@@ -22,9 +22,9 @@ pub mod setup;
 use std::path::PathBuf;
 
 pub use datafusion_sql_testing::engines::trino::{
-    ManagedTrino, TrinoColumn, TrinoConfig, TrinoEndpoint, TrinoResponse, TrinoResult,
-    client, create_trino_headers, execute_trino_statement, http_client,
-    walk_trino_statement_pages,
+    ManagedTrino, TrinoCollectedRows, TrinoColumn, TrinoConfig, TrinoEndpoint,
+    TrinoResponse, TrinoResult, client, create_trino_headers, execute_trino_statement,
+    http_client, trino_page_row_count, walk_trino_statement_pages,
 };
 pub use setup::{quote_trino_identifier, setup_trino_dataset_tables};
 

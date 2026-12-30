@@ -19,17 +19,22 @@
 //! `--complete` preflight validation, `EXPLAIN` error detection, and optional
 //! parallel execution.
 
+#[cfg(feature = "engine-duckdb")]
+pub mod duckdb;
 pub mod explain;
 pub mod numeric;
 pub mod scratch;
+#[cfg(feature = "engine-trino")]
+pub mod trino;
 
 use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::future::Future;
-use std::io;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -39,12 +44,16 @@ use datafusion::physical_plan::common::collect;
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{DataFrame, SessionContext};
 use datafusion_sqllogictest::{
-    DFColumnType, DFOutput, DFSqlLogicTestError, convert_batches, convert_schema_to_types,
+    DFColumnType, DFOutput, DFSqlLogicTestError, convert_batches,
+    convert_schema_to_types, value_normalizer,
 };
 use futures::stream::{self, StreamExt};
 use sqllogictest::{
-    AsyncDB, ColumnType, ColumnTypeValidator, DBOutput, Runner, Validator,
+    AsyncDB, ColumnType, ColumnTypeValidator, DBOutput, DefaultColumnType, Injected,
+    MakeConnection, Record, Runner, Validator, parse_file, update_record_with_output,
 };
+use tokio::sync::Notify;
+use tokio::time::MissedTickBehavior;
 
 use self::explain::validate_explain_output;
 use self::numeric::{
@@ -308,15 +317,6 @@ impl SessionSltDb {
         self
     }
 
-    /// Set an optional workspace root for path normalization.
-    pub fn with_optional_workspace_root(
-        mut self,
-        workspace_root: Option<PathBuf>,
-    ) -> Self {
-        self.workspace_root = workspace_root;
-        self
-    }
-
     /// Enable or disable failing when `EXPLAIN` embeds `*_error` rows (default `true`).
     pub fn with_validate_explain_errors(mut self, enabled: bool) -> Self {
         self.validate_explain_errors = enabled;
@@ -326,12 +326,6 @@ impl SessionSltDb {
     /// Enforce a per-query timeout (recording expiry via [`with_harness_timeout`]).
     pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
         self.query_timeout = Some(timeout);
-        self
-    }
-
-    /// Set an optional per-query timeout.
-    pub fn with_optional_query_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.query_timeout = timeout;
         self
     }
 
@@ -433,8 +427,301 @@ fn collect_slt_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
+/// Execution mode for [`run_slt_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SltFileMode {
+    /// Execute the file and assert expectations match.
+    Check,
+    /// Update expectations in place atomically, discarding writes on timeout.
+    Complete,
+}
+
+fn file_timeout_error(path: &Path, message: String) -> DataFusionError {
+    DataFusionError::Execution(format!("Test file {}: {message}", path.display()))
+}
+
+/// Execute or atomically complete a single `.slt` file through `sqllogictest::Runner`
+/// inside a [`scope_harness_timeout`] guard.
+///
+/// In [`SltFileMode::Check`], any recorded harness timeout overrides expected-error
+/// matching and returns `Err`. In [`SltFileMode::Complete`], updates to the target
+/// file and all included `.slt.part` files are staged to temporary siblings and
+/// discarded if a harness timeout occurs.
+pub async fn run_slt_file<D, MakeConn, MakeConnFut>(
+    path: PathBuf,
+    mode: SltFileMode,
+    validator: Validator,
+    column_validator: ColumnTypeValidator<D::ColumnType>,
+    make_connection: MakeConn,
+) -> Result<FileExecutionResult>
+where
+    D: AsyncDB + 'static,
+    MakeConn: Fn() -> MakeConnFut + Send + Sync + 'static,
+    MakeConnFut:
+        Future<Output = std::result::Result<D, <D as AsyncDB>::Error>> + Send + 'static,
+{
+    let path = path.canonicalize()?;
+    let mut runner = Runner::new(make_connection);
+
+    scope_harness_timeout(async {
+        match mode {
+            SltFileMode::Check => {
+                runner.with_column_validator(column_validator);
+                runner.with_normalizer(value_normalizer);
+                runner.with_validator(validator);
+                let run_result = runner.run_file_async(&path).await;
+                if let Some(message) = harness_timeout() {
+                    return Err(file_timeout_error(&path, message));
+                }
+                match run_result {
+                    Ok(()) => Ok(FileExecutionResult {
+                        path,
+                        success: 1,
+                        errors: 0,
+                        failures: Vec::new(),
+                    }),
+                    Err(err) => Ok(FileExecutionResult {
+                        path,
+                        success: 0,
+                        errors: 1,
+                        failures: vec![err.to_string()],
+                    }),
+                }
+            }
+            SltFileMode::Complete => {
+                complete_slt_file(path, runner, validator, column_validator).await
+            }
+        }
+    })
+    .await
+}
+
+/// Update `path` (and its included files) atomically, discarding all staged
+/// writes if any query triggers a harness timeout.
+pub async fn complete_slt_file<D: AsyncDB, M: MakeConnection<Conn = D>>(
+    path: PathBuf,
+    mut runner: Runner<D, M>,
+    validator: Validator,
+    column_validator: ColumnTypeValidator<D::ColumnType>,
+) -> Result<FileExecutionResult> {
+    let records =
+        parse_file(&path).map_err(|error| DataFusionError::External(Box::new(error)))?;
+
+    #[derive(Default)]
+    struct FileOutput {
+        content: String,
+        halted: bool,
+    }
+
+    let mut stack = vec![FileOutput::default()];
+    let mut pending = Vec::new();
+    for record in records {
+        match record {
+            Record::Injected(Injected::BeginInclude(_)) => {
+                stack.push(FileOutput::default());
+            }
+            Record::Injected(Injected::EndInclude(filename)) => {
+                pending.push((PathBuf::from(filename), stack.pop().unwrap().content));
+            }
+            record => {
+                let file = stack.last_mut().unwrap();
+                let record = if file.halted {
+                    record
+                } else if matches!(record, Record::Halt { .. }) {
+                    file.halted = true;
+                    record
+                } else {
+                    let output = runner.apply_record(record.clone()).await;
+                    if let Some(message) = harness_timeout() {
+                        return Err(file_timeout_error(&path, message));
+                    }
+                    update_record_with_output(
+                        &record,
+                        &output,
+                        " ",
+                        validator,
+                        value_normalizer,
+                        column_validator,
+                    )
+                    .unwrap_or(record)
+                };
+                use std::fmt::Write as _;
+                writeln!(file.content, "{record}")
+                    .expect("writing to String cannot fail");
+            }
+        }
+    }
+    let content = stack.pop().unwrap().content;
+    pending.push((path.clone(), content));
+    let staged = pending
+        .into_iter()
+        .map(|(path, content)| {
+            let file = stage_test_file(&path, content.trim_end_matches('\n'))?;
+            Ok((path, file))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (dest, file) in staged {
+        file.persist(dest).map_err(|error| error.error)?;
+    }
+    Ok(FileExecutionResult {
+        path,
+        success: 1,
+        errors: 0,
+        failures: Vec::new(),
+    })
+}
+
+fn stage_test_file(path: &Path, content: &str) -> Result<tempfile::NamedTempFile> {
+    let parent = path.parent().ok_or_else(|| {
+        DataFusionError::Execution(format!(
+            "Test file has no parent directory: {}",
+            path.display()
+        ))
+    })?;
+    let name = path.file_name().ok_or_else(|| {
+        DataFusionError::Execution(format!(
+            "Test file has no filename: {}",
+            path.display()
+        ))
+    })?;
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("{}.complete-", name.to_string_lossy()))
+        .tempfile_in(parent)?;
+    if !content.is_empty() {
+        writeln!(file, "{content}")?;
+    }
+    file.as_file()
+        .set_permissions(std::fs::metadata(path)?.permissions())?;
+    Ok(file)
+}
+
+/// Combine a suite execution result with a cleanup result without losing either error.
+pub fn finish_suite_result<T>(
+    suite_result: Result<T>,
+    cleanup_result: Result<()>,
+) -> Result<T> {
+    match (suite_result, cleanup_result) {
+        (Ok(stats), Ok(())) => Ok(stats),
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup_error)) => Err(DataFusionError::Execution(format!(
+            "{error}; test_case cleanup also failed: {cleanup_error}"
+        ))),
+    }
+}
+
+/// Validate that every `include` directive inside `slt_path` resolves to a
+/// `.slt` or `.slt.part` file contained inside `canonical_root`.
+pub fn validate_complete_includes(canonical_root: &Path, slt_path: &Path) -> Result<()> {
+    let records = parse_file::<DefaultColumnType>(slt_path).map_err(|error| {
+        DataFusionError::Execution(format!(
+            "failed to prepare SQLLogicTest file '{}': {error}",
+            slt_path.display()
+        ))
+    })?;
+    for record in records {
+        if let Record::Injected(Injected::BeginInclude(include)) = record {
+            let include_path = Path::new(&include);
+            let canonical_target =
+                std::fs::canonicalize(include_path).map_err(|err| {
+                    DataFusionError::Execution(format!(
+                        "failed to resolve included test file '{}': {err}",
+                        include_path.display()
+                    ))
+                })?;
+            if !canonical_target.starts_with(canonical_root) {
+                return exec_err!(
+                    "included test file '{}' escapes test root '{}'",
+                    include_path.display(),
+                    canonical_root.display()
+                );
+            }
+            if !canonical_target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".slt") || name.ends_with(".slt.part"))
+            {
+                return exec_err!(
+                    "included test file '{}' resolves to an unsupported update target",
+                    include_path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Periodic stderr progress heartbeat for non-interactive CI test runs.
+pub struct ProgressHeartbeat {
+    stop_signal: Arc<Notify>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ProgressHeartbeat {
+    /// Start emitting periodic progress lines to stderr when stderr is not a TTY.
+    pub fn start_if_non_tty(
+        prefix: &'static str,
+        suite_label: &'static str,
+        interval: Duration,
+        total_files: usize,
+        completed_files: Arc<AtomicUsize>,
+        failed_files: Arc<AtomicUsize>,
+        start: Instant,
+    ) -> Option<Self> {
+        if io::stderr().is_terminal() {
+            return None;
+        }
+        let stop_signal = Arc::new(Notify::new());
+        eprintln!(
+            "[{prefix}] Running {total_files} {suite_label} test file(s); heartbeat every {}s",
+            interval.as_secs()
+        );
+        let stop_for_task = Arc::clone(&stop_signal);
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let _ = ticker.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let completed = completed_files.load(Ordering::Relaxed);
+                        let failed = failed_files.load(Ordering::Relaxed);
+                        eprintln!(
+                            "[{prefix}] progress: {completed}/{total_files} files complete ({failed} failed), elapsed {}",
+                            format_elapsed(start.elapsed())
+                        );
+                    }
+                    _ = stop_for_task.notified() => break,
+                }
+            }
+        });
+        Some(Self {
+            stop_signal,
+            handle,
+        })
+    }
+
+    /// Stop the heartbeat task and wait for clean shutdown.
+    pub async fn stop(self) {
+        self.stop_signal.notify_one();
+        if let Err(err) = self.handle.await {
+            eprintln!("WARNING: failed to stop progress heartbeat cleanly: {err}");
+        }
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 60 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
 /// Resolve `.slt` files under `root` according to `args`, enforcing strict
-/// path-containment and existence rules when `args.complete` is enabled.
+/// path-containment, include write-closure, and existence rules when
+/// `args.complete` is enabled.
 pub fn select_slt_files(root: &Path, args: &SltCliArgs) -> Result<Vec<PathBuf>> {
     let mut all_files = Vec::new();
     collect_slt_files(root, &mut all_files)?;
@@ -492,6 +779,7 @@ pub fn select_slt_files(root: &Path, args: &SltCliArgs) -> Result<Vec<PathBuf>> 
                             root.display()
                         );
                     }
+                    validate_complete_includes(&canonical_root, &canonical)?;
                     if seen.insert(canonical) {
                         explicit.push(file);
                     }
@@ -504,6 +792,7 @@ pub fn select_slt_files(root: &Path, args: &SltCliArgs) -> Result<Vec<PathBuf>> 
                         root.display()
                     );
                 }
+                validate_complete_includes(&canonical_root, &canonical)?;
                 if seen.insert(canonical) {
                     explicit.push(candidate);
                 }
@@ -568,7 +857,11 @@ impl SltRunner {
         let concurrency = self.config.concurrency.max(1);
         let validator: Validator = result_validator(self.config.exact_numerics);
         let column_validator = self.config.column_validator;
-        let complete = args.complete;
+        let mode = if args.complete {
+            SltFileMode::Complete
+        } else {
+            SltFileMode::Check
+        };
 
         let results: Vec<FileExecutionResult> = stream::iter(selected.iter().cloned())
             .map(|path| {
@@ -582,63 +875,43 @@ impl SltRunner {
                 async move {
                     let rel = path.strip_prefix(&root).unwrap_or(&path);
                     println!("Running {}", rel.display());
-                    scope_harness_timeout(with_numeric_columns(async move {
-                        let mut runner = Runner::new(move || {
+                    let display_path = path.clone();
+                    let res = with_numeric_columns(run_slt_file(
+                        path,
+                        mode,
+                        validator,
+                        column_validator,
+                        move || {
                             let factory = Arc::clone(&factory);
                             let engine_name = engine_name.clone();
                             let workspace_root = workspace_root.clone();
                             async move {
                                 let session = factory()?;
-                                Ok::<SessionSltDb, DFSqlLogicTestError>(
+                                let mut db =
                                     SessionSltDb::from_boxed(session, engine_name)
-                                        .with_optional_workspace_root(workspace_root)
                                         .with_validate_explain_errors(
                                             validate_explain_errors,
-                                        )
-                                        .with_optional_query_timeout(query_timeout),
-                                )
+                                        );
+                                if let Some(root) = workspace_root {
+                                    db = db.with_workspace_root(root);
+                                }
+                                if let Some(timeout) = query_timeout {
+                                    db = db.with_query_timeout(timeout);
+                                }
+                                Ok::<SessionSltDb, DFSqlLogicTestError>(db)
                             }
-                        });
-                        runner.with_column_validator(column_validator);
-                        runner.with_validator(validator);
-
-                        let res = if complete {
-                            runner
-                                .update_test_file(
-                                    &path,
-                                    " ",
-                                    validator,
-                                    sqllogictest::default_normalizer,
-                                    column_validator,
-                                )
-                                .await
-                                .map_err(|e| format!("FAILED updating: {e}"))
-                        } else {
-                            runner
-                                .run_file_async(&path)
-                                .await
-                                .map_err(|e| format!("{e}"))
-                        };
-                        let res = match (res, harness_timeout()) {
-                            (_, Some(timeout_msg)) => Err(timeout_msg),
-                            (res, None) => res,
-                        };
-                        match res {
-                            Ok(()) => FileExecutionResult {
-                                path,
-                                success: 1,
-                                errors: 0,
-                                failures: Vec::new(),
-                            },
-                            Err(err) => FileExecutionResult {
-                                path,
-                                success: 0,
-                                errors: 1,
-                                failures: vec![err],
-                            },
-                        }
-                    }))
-                    .await
+                        },
+                    ))
+                    .await;
+                    match res {
+                        Ok(file_res) => file_res,
+                        Err(err) => FileExecutionResult {
+                            path: display_path,
+                            success: 0,
+                            errors: 1,
+                            failures: vec![err.to_string()],
+                        },
+                    }
                 }
             })
             .buffer_unordered(concurrency)
@@ -1023,5 +1296,110 @@ mod tests {
         assert!(err.starts_with("DataFusion error:"), "{err}");
         assert_eq!(ticks.load(Ordering::Relaxed), 2);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn complete_timeout_discards_updates_to_selected_file_and_includes() {
+        struct TimeoutDb;
+
+        #[async_trait]
+        impl AsyncDB for TimeoutDb {
+            type Error = DataFusionError;
+            type ColumnType = DefaultColumnType;
+
+            async fn run(&mut self, sql: &str) -> Result<DBOutput<Self::ColumnType>> {
+                if sql == "SELECT timeout;" {
+                    return with_harness_timeout(Duration::ZERO, std::future::pending())
+                        .await;
+                }
+                Ok(DBOutput::Rows {
+                    types: vec![DefaultColumnType::Integer],
+                    rows: vec![vec!["7".to_string()]],
+                })
+            }
+
+            async fn shutdown(&mut self) {}
+        }
+
+        let selected = concat!(
+            "query I\nSELECT 7;\n----\n0\n\n",
+            "include included.slt.part\n\n",
+            "query I\nSELECT timeout;\n----\n0\n",
+        );
+        let included = "query I\nSELECT 7;\n----\n0\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selected.slt");
+        let inc_path = dir.path().join("included.slt.part");
+        std::fs::write(&path, selected).unwrap();
+        std::fs::write(&inc_path, included).unwrap();
+
+        let error = run_slt_file(
+            path.clone(),
+            SltFileMode::Complete,
+            sqllogictest::default_validator,
+            wildcard_column_validator,
+            || async { Ok(TimeoutDb) },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("Query timed out"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), selected);
+        assert_eq!(std::fs::read_to_string(&inc_path).unwrap(), included);
+    }
+
+    #[test]
+    fn complete_rejects_include_escaping_root() -> Result<()> {
+        let outer = tempfile::tempdir()?;
+        let root = outer.path().join("test_files");
+        std::fs::create_dir_all(root.join("execution"))?;
+        std::fs::write(
+            outer.path().join("outside.slt.part"),
+            "statement ok\nSELECT 1;\n",
+        )?;
+        std::fs::write(
+            root.join("execution/escape.slt"),
+            "include ../../outside.slt.part\n",
+        )?;
+        let err = select_slt_files(
+            &root,
+            &SltCliArgs {
+                complete: true,
+                list: false,
+                filters: vec!["execution/escape.slt".into()],
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("escapes test root"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn finish_suite_result_preserves_execution_and_cleanup_errors() {
+        let stats = TestStats {
+            num_tests: 3,
+            num_files: 2,
+        };
+        let actual = finish_suite_result(Ok(stats.clone()), Ok(())).unwrap();
+        assert_eq!((actual.num_tests, actual.num_files), (3, 2));
+        let setup_err = || DataFusionError::Execution("setup failed".to_string());
+        let cleanup_err = || DataFusionError::Execution("shutdown failed".to_string());
+        assert_eq!(
+            finish_suite_result::<TestStats>(Err(setup_err()), Ok(()))
+                .unwrap_err()
+                .to_string(),
+            setup_err().to_string()
+        );
+        assert_eq!(
+            finish_suite_result(Ok(stats), Err(cleanup_err()))
+                .unwrap_err()
+                .to_string(),
+            cleanup_err().to_string()
+        );
+        let both = finish_suite_result::<TestStats>(Err(setup_err()), Err(cleanup_err()))
+            .unwrap_err()
+            .to_string();
+        assert!(both.contains("setup failed"));
+        assert!(both.contains("cleanup also failed"));
+        assert!(both.contains("shutdown failed"));
     }
 }

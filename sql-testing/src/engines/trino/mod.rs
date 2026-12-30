@@ -40,9 +40,10 @@ mod endpoint;
 mod ephemeral;
 
 pub use client::{
-    TrinoColumn, TrinoError, TrinoResponse, create_trino_headers, execute_trino_query,
-    execute_trino_statement, http_client, is_trino_timeout, json_cell_to_string,
-    quote_trino_identifier, walk_trino_statement_pages,
+    TrinoCollectedRows, TrinoColumn, TrinoError, TrinoResponse, create_trino_headers,
+    execute_trino_query, execute_trino_statement, http_client, is_trino_timeout,
+    json_cell_to_string, quote_trino_identifier, trino_page_row_count,
+    walk_trino_statement_pages,
 };
 pub use endpoint::TrinoEndpoint;
 

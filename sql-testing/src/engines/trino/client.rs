@@ -23,7 +23,10 @@ use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
-use crate::compare::EngineQueryResult;
+use crate::compare::{
+    CellKind, EngineQueryResult, MaterializedRows, append_trino_json_rows,
+    trino_type_to_cell_kind,
+};
 
 // Trino's StandardErrorCode values.
 const EXCEEDED_TIME_LIMIT_CODE: i32 = 131_075;
@@ -167,6 +170,57 @@ fn trino_duration_literal(timeout: Duration) -> String {
         format!("{}s", millis / 1000)
     } else {
         format!("{millis}ms")
+    }
+}
+
+/// Return the number of rows carried by one Trino response page.
+pub fn trino_page_row_count(page: &TrinoResponse) -> usize {
+    page.data.as_ref().map_or(0, Vec::len)
+}
+
+/// Accumulates columns, cell kinds, and rendered rows across paginated Trino
+/// `/v1/statement` responses, deferring rendering if early pages arrive before
+/// column metadata.
+#[derive(Debug, Default)]
+pub struct TrinoCollectedRows {
+    /// Materialized cell text and per-cell [`CellKind`]s.
+    pub materialized: MaterializedRows,
+    /// Column names in query projection order.
+    pub columns: Vec<String>,
+    /// Per-column [`CellKind`] derived from Trino's declared SQL types.
+    pub column_kinds: Vec<CellKind>,
+    /// Raw Trino SQL type strings for each column.
+    pub column_types: Vec<String>,
+    pending_rows: Vec<Vec<JsonValue>>,
+}
+
+impl TrinoCollectedRows {
+    /// Drain columns and rows from one Trino response page into `self`.
+    pub fn collect_page(&mut self, page: &mut TrinoResponse) {
+        if self.columns.is_empty()
+            && let Some(columns) = page.columns.take()
+        {
+            for column in columns {
+                self.columns.push(column.name);
+                self.column_kinds
+                    .push(trino_type_to_cell_kind(&column.r#type));
+                self.column_types.push(column.r#type);
+            }
+        }
+
+        let data = page.data.take().into_iter().flatten();
+        if self.columns.is_empty() && page.next_uri.is_some() {
+            self.pending_rows.extend(data);
+            return;
+        }
+
+        let pending = std::mem::take(&mut self.pending_rows);
+        append_trino_json_rows(
+            &mut self.materialized,
+            pending.into_iter().chain(data),
+            &self.column_kinds,
+            &self.column_types,
+        );
     }
 }
 
@@ -435,5 +489,107 @@ mod tests {
             .await
             .unwrap_err();
         assert!(is_trino_timeout(&error));
+    }
+
+    #[test]
+    fn trino_collected_rows_handles_earlier_and_delayed_column_metadata() {
+        let page = |columns, data, has_next: bool| TrinoResponse {
+            next_uri: has_next.then(|| "next-page".into()),
+            data,
+            columns,
+            error: None,
+        };
+
+        let columns = vec![
+            TrinoColumn {
+                name: "amount".into(),
+                r#type: "decimal(10,4)".into(),
+            },
+            TrinoColumn {
+                name: "label".into(),
+                r#type: "varchar".into(),
+            },
+        ];
+        let mut collected = TrinoCollectedRows::default();
+        for (mut p, expected_len) in [
+            (page(None, Some(vec![]), true), 0),
+            (page(Some(columns), None, true), 0),
+            (
+                page(None, Some(vec![vec![json!("1.2300"), json!("001")]]), true),
+                1,
+            ),
+            (
+                page(None, Some(vec![vec![json!(null), json!("1.2300")]]), false),
+                2,
+            ),
+        ] {
+            collected.collect_page(&mut p);
+            assert_eq!(collected.materialized.0.len(), expected_len);
+        }
+        let col_kinds = [CellKind::Decimal { scale: 4 }, CellKind::Text];
+        assert_eq!(collected.columns, ["amount", "label"]);
+        assert_eq!(collected.column_kinds, col_kinds);
+        assert_eq!(
+            collected.materialized.0,
+            [vec!["1.23", "001"], vec!["NULL", "1.2300"]]
+        );
+        assert_eq!(
+            collected.materialized.1,
+            [col_kinds.to_vec(), vec![CellKind::Null, CellKind::Text]]
+        );
+
+        let delayed_cols = vec![
+            TrinoColumn {
+                name: "amount".into(),
+                r#type: "decimal(10,2)".into(),
+            },
+            TrinoColumn {
+                name: "label".into(),
+                r#type: "varchar".into(),
+            },
+            TrinoColumn {
+                name: "ratio".into(),
+                r#type: "double".into(),
+            },
+        ];
+        let mut delayed = TrinoCollectedRows::default();
+        let mut total_rows = 0;
+        for (mut p, count) in [
+            (page(None, None, true), 0),
+            (page(None, Some(vec![]), true), 0),
+            (
+                page(
+                    None,
+                    Some(vec![
+                        vec![json!(1), json!("early"), json!(1.25)],
+                        vec![json!(2), json!("middle"), json!(2.5)],
+                    ]),
+                    true,
+                ),
+                2,
+            ),
+            (
+                page(
+                    Some(delayed_cols),
+                    Some(vec![vec![json!(3), json!("late"), json!(3.5)]]),
+                    false,
+                ),
+                3,
+            ),
+        ] {
+            total_rows += trino_page_row_count(&p);
+            delayed.collect_page(&mut p);
+            assert_eq!(total_rows, count);
+            assert!(p.data.is_none());
+        }
+        assert_eq!(delayed.columns, ["amount", "label", "ratio"]);
+        assert_eq!(
+            delayed.materialized.0,
+            [
+                vec!["1", "early", "1.25"],
+                vec!["2", "middle", "2.5"],
+                vec!["3", "late", "3.5"]
+            ]
+        );
     }
 }

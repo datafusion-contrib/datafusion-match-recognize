@@ -22,11 +22,20 @@ use std::collections::HashMap;
 use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::arrow::util::display::array_value_to_string;
+use datafusion::arrow::util::display::{
+    ArrayFormatter, FormatOptions, array_value_to_string,
+};
 use datafusion::common::{Result, exec_datafusion_err, exec_err};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
-use super::normalize::{decimals_equal, normalize_number, within_decimal_quantum};
+use super::normalize::{
+    decimals_equal, format_arrow_day_time_value, format_trino_json_value,
+    normalize_number, within_decimal_quantum,
+};
+
+/// Materialized string cells paired with their per-cell [`CellKind`]s.
+pub type MaterializedRows = (Vec<Vec<String>>, Vec<Vec<CellKind>>);
 
 /// Maximum number of unmatched rows allowed to enter the quadratic pairwise
 /// approximate-matching fallback in [`compare_rows`].
@@ -154,6 +163,124 @@ pub fn batches_to_text_rows(batches: &[RecordBatch]) -> Result<Vec<Vec<Option<St
         }
     }
     Ok(rows)
+}
+
+/// Normalize a rendered string cell according to its [`CellKind`].
+pub fn normalize_typed_cell(value: String, kind: CellKind) -> String {
+    if kind.is_numeric() {
+        normalize_number(&value)
+    } else {
+        value
+    }
+}
+
+/// Map a Trino SQL type string (e.g. `"decimal(10,4)"`, `"varchar"`, `"double"`)
+/// to its [`CellKind`].
+pub fn trino_type_to_cell_kind(trino_type: &str) -> CellKind {
+    let ty = trino_type.to_ascii_lowercase();
+    if ty == "unknown" {
+        CellKind::Null
+    } else if ty == "boolean" {
+        CellKind::Bool
+    } else if matches!(ty.as_str(), "tinyint" | "smallint" | "integer" | "bigint") {
+        CellKind::Number
+    } else if let Some(scale) = trino_decimal_scale(&ty) {
+        CellKind::Decimal { scale }
+    } else if ty == "decimal" {
+        CellKind::Number
+    } else if matches!(ty.as_str(), "real" | "double") {
+        CellKind::ApproxNumber
+    } else if ty.starts_with("varchar") || ty.starts_with("char") {
+        CellKind::Text
+    } else {
+        CellKind::Other
+    }
+}
+
+fn trino_decimal_scale(trino_type: &str) -> Option<i8> {
+    let parameters = trino_type.strip_prefix("decimal(")?.strip_suffix(')')?;
+    let (_, scale) = parameters.split_once(',')?;
+    scale.trim().parse().ok()
+}
+
+fn json_value_kind(value: &JsonValue, column_kind: Option<CellKind>) -> CellKind {
+    match value {
+        JsonValue::Null => CellKind::Null,
+        JsonValue::Bool(_) => CellKind::Bool,
+        JsonValue::Number(_) => column_kind.unwrap_or(CellKind::Number),
+        JsonValue::String(_) => column_kind.unwrap_or(CellKind::Text),
+        _ => column_kind.unwrap_or(CellKind::Other),
+    }
+}
+
+/// Append rendered Trino JSON rows and their per-cell [`CellKind`]s to `materialized`.
+pub fn append_trino_json_rows(
+    (rows, cell_kinds): &mut MaterializedRows,
+    json_rows: impl IntoIterator<Item = Vec<JsonValue>>,
+    column_kinds: &[CellKind],
+    column_types: &[String],
+) {
+    for row in json_rows {
+        let (values, kinds) = row
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let kind = json_value_kind(&value, column_kinds.get(index).copied());
+                let trino_type = column_types.get(index).map(String::as_str);
+                (
+                    normalize_typed_cell(
+                        format_trino_json_value(&value, trino_type),
+                        kind,
+                    ),
+                    kind,
+                )
+            })
+            .unzip();
+        rows.push(values);
+        cell_kinds.push(kinds);
+    }
+}
+
+/// Append rendered Arrow [`RecordBatch`] rows and their per-cell [`CellKind`]s
+/// to `materialized`, preserving logical nulls and day-time interval formatting.
+pub fn append_record_batch_rows(
+    batch: &RecordBatch,
+    (rows, row_kinds): &mut MaterializedRows,
+) -> Result<()> {
+    let options = FormatOptions::default();
+    let mut columns: Vec<_> = batch
+        .columns()
+        .iter()
+        .map(|column| (column.as_ref(), column.logical_nulls(), None))
+        .collect();
+
+    for row_idx in 0..batch.num_rows() {
+        let mut row = Vec::with_capacity(columns.len());
+        let mut kinds = Vec::with_capacity(columns.len());
+        for (column, nulls, formatter) in &mut columns {
+            let is_null = nulls.as_ref().is_some_and(|nulls| nulls.is_null(row_idx));
+            let (value, kind) = if is_null {
+                ("NULL".to_string(), CellKind::Null)
+            } else if let Some(interval) = format_arrow_day_time_value(*column, row_idx) {
+                (interval, CellKind::Other)
+            } else {
+                let formatter = match formatter {
+                    Some(formatter) => formatter,
+                    slot @ None => {
+                        slot.insert(ArrayFormatter::try_new(*column, &options)?)
+                    }
+                };
+                let value = formatter.value(row_idx);
+                let kind = CellKind::from_arrow_type(column.data_type());
+                (normalize_typed_cell(value.to_string(), kind), kind)
+            };
+            row.push(value);
+            kinds.push(kind);
+        }
+        rows.push(row);
+        row_kinds.push(kinds);
+    }
+    Ok(())
 }
 
 /// Compare two typed string cells under `mode`.
@@ -718,6 +845,103 @@ mod tests {
                 && err.contains(&MAX_APPROX_FALLBACK_ROWS.to_string())
                 && err.contains("sample differing row"),
             "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn trino_json_and_record_batch_materializers_preserve_types_and_nulls() -> Result<()>
+    {
+        use serde_json::json;
+
+        let kinds = [
+            CellKind::Text,
+            CellKind::Text,
+            CellKind::Decimal { scale: 4 },
+            CellKind::ApproxNumber,
+            CellKind::Bool,
+            CellKind::Other,
+        ];
+        let mut materialized = MaterializedRows::default();
+        append_trino_json_rows(
+            &mut materialized,
+            vec![
+                vec![
+                    json!("001"),
+                    json!("1.2300"),
+                    json!("1.2300"),
+                    json!(1.0),
+                    json!(true),
+                    json!("34 00:00:00.000"),
+                ],
+                vec![JsonValue::Null; kinds.len()],
+            ],
+            &kinds,
+            &[],
+        );
+        assert_eq!(
+            materialized.0,
+            [
+                vec!["001", "1.2300", "1.23", "1", "true", "34 00:00:00.000"],
+                vec!["NULL"; kinds.len()]
+            ]
+        );
+        assert_eq!(
+            materialized.1,
+            [kinds.to_vec(), vec![CellKind::Null; kinds.len()]]
+        );
+
+        let typed_kinds = [CellKind::Other, CellKind::Other, CellKind::Other];
+        let typed_types = vec![
+            "interval day to second".to_string(),
+            "timestamp(3)".to_string(),
+            "timestamp(3) with time zone".to_string(),
+        ];
+        let mut typed = MaterializedRows::default();
+        append_trino_json_rows(
+            &mut typed,
+            vec![vec![
+                json!("34 00:00:00.000"),
+                json!("2024-01-01 00:00:00.000"),
+                json!("2024-01-01 00:00:00.000 UTC"),
+            ]],
+            &typed_kinds,
+            &typed_types,
+        );
+        assert_eq!(
+            typed.0,
+            [vec![
+                "34 days 0 hours 0 mins 0 secs",
+                "2024-01-01T00:00:00",
+                "2024-01-01 00:00:00.000 UTC",
+            ]]
+        );
+
+        assert_eq!(
+            trino_type_to_cell_kind("decimal(10, 4)"),
+            CellKind::Decimal { scale: 4 }
+        );
+        assert_eq!(trino_type_to_cell_kind("BIGINT"), CellKind::Number);
+        assert_eq!(trino_type_to_cell_kind("double"), CellKind::ApproxNumber);
+        assert_eq!(trino_type_to_cell_kind("varchar(32)"), CellKind::Text);
+
+        let batch = datafusion::arrow::array::record_batch!(
+            ("i", Int64, [Some(7), None]),
+            ("f", Float64, [Some(1.50), Some(2.0)]),
+            ("s", Utf8, [Some("001"), None])
+        )?;
+        let mut arrow_rows = MaterializedRows::default();
+        append_record_batch_rows(&batch, &mut arrow_rows)?;
+        assert_eq!(
+            arrow_rows.0,
+            [vec!["7", "1.5", "001"], vec!["NULL", "2", "NULL"]]
+        );
+        assert_eq!(
+            arrow_rows.1,
+            [
+                vec![CellKind::Number, CellKind::ApproxNumber, CellKind::Text],
+                vec![CellKind::Null, CellKind::ApproxNumber, CellKind::Null],
+            ]
         );
         Ok(())
     }

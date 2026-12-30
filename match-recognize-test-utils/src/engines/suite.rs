@@ -21,20 +21,18 @@ use super::discovery::{TestFile, effective_content_scope_filters};
 use super::test_location::TestSuiteKind;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::{DataFusionError, Result};
-use datafusion_sql_testing::slt::print_execution_summary;
 use datafusion_sql_testing::slt::scratch::{scratch_file_check, setup_scratch_dir};
+use datafusion_sql_testing::slt::{
+    ProgressHeartbeat, print_execution_summary, validate_complete_includes,
+};
 use futures::stream::StreamExt;
-use indicatif::{HumanDuration, MultiProgress, ProgressDrawTarget, ProgressStyle};
-use sqllogictest::{DefaultColumnType, Injected, Record};
+use indicatif::{MultiProgress, ProgressDrawTarget, ProgressStyle};
 use std::fs;
 use std::future::Future;
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
-use tokio::sync::Notify;
-use tokio::time::{Duration, MissedTickBehavior};
+use std::time::{Duration, Instant};
 
 const PROGRESS_HEARTBEAT_INTERVAL_SECS: u64 = 20;
 
@@ -317,22 +315,7 @@ fn preflight_complete_selection(test_root: &Path, options: &mut Options) -> Resu
                 target.display()
             )));
         }
-        let records = sqllogictest::parse_file::<DefaultColumnType>(&test_case.path)
-            .map_err(|error| {
-                DataFusionError::Execution(format!(
-                    "failed to prepare SQLLogicTest test_case '{}': {error}",
-                    test_case.path.display()
-                ))
-            })?;
-        for record in records {
-            if let Record::Injected(Injected::BeginInclude(include)) = record {
-                validate_complete_target(
-                    &canonical_root,
-                    Path::new(&include),
-                    &[".slt", ".slt.part"],
-                )?;
-            }
-        }
+        validate_complete_includes(&canonical_root, &test_case.path)?;
     }
 
     options.filters = normalized_filters;
@@ -383,25 +366,15 @@ where
     let failed_files = Arc::new(AtomicUsize::new(0));
     let start = Instant::now();
 
-    let heartbeat = if std::io::stderr().is_terminal() {
-        None
-    } else {
-        let heartbeat_stop = Arc::new(Notify::new());
-        eprintln!(
-            "[sqltests] Running {num_files} SQL logic test file(s); heartbeat every {PROGRESS_HEARTBEAT_INTERVAL_SECS}s"
-        );
-
-        Some((
-            Arc::clone(&heartbeat_stop),
-            spawn_progress_heartbeat(
-                num_files,
-                Arc::clone(&completed_files),
-                Arc::clone(&failed_files),
-                Arc::clone(&heartbeat_stop),
-                start,
-            ),
-        ))
-    };
+    let heartbeat = ProgressHeartbeat::start_if_non_tty(
+        "sqltests",
+        "SQL logic",
+        Duration::from_secs(PROGRESS_HEARTBEAT_INTERVAL_SECS),
+        num_files,
+        Arc::clone(&completed_files),
+        Arc::clone(&failed_files),
+        start,
+    );
 
     let track_result = |result: Result<FileExecutionResult>| {
         match &result {
@@ -447,47 +420,11 @@ where
 
     let summary = print_execution_summary(results, roots.test_root(), num_files);
 
-    if let Some((heartbeat_stop, heartbeat)) = heartbeat {
-        heartbeat_stop.notify_one();
-        if let Err(err) = heartbeat.await {
-            eprintln!(
-                "[sqltests] WARNING: failed to stop progress heartbeat cleanly: {err}"
-            );
-        }
+    if let Some(heartbeat) = heartbeat {
+        heartbeat.stop().await;
     }
 
     summary
-}
-
-fn spawn_progress_heartbeat(
-    total_files: usize,
-    completed_files: Arc<AtomicUsize>,
-    failed_files: Arc<AtomicUsize>,
-    stop_signal: Arc<Notify>,
-    start: Instant,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(Duration::from_secs(PROGRESS_HEARTBEAT_INTERVAL_SECS));
-        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let _ = ticker.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    let completed = completed_files.load(Ordering::Relaxed);
-                    let failed = failed_files.load(Ordering::Relaxed);
-                    eprintln!(
-                        "[sqltests] progress: {completed}/{total_files} files complete ({failed} failed), elapsed {}",
-                        HumanDuration(start.elapsed())
-                    );
-                }
-                _ = stop_signal.notified() => {
-                    break;
-                }
-            }
-        }
-    })
 }
 
 #[cfg(test)]
@@ -670,6 +607,6 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join(wrapper), "include ../../../outside.slt.part\n").unwrap();
-        assert_complete_error(&testing, &[wrapper], false, "escapes test_case root");
+        assert_complete_error(&testing, &[wrapper], false, "escapes test root");
     }
 }

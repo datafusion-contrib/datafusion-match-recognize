@@ -36,8 +36,9 @@ pub use normalize::{
     within_decimal_quantum,
 };
 pub use rows::{
-    CellKind, CompareMode, RowCompareOptions, batches_to_text_rows, compare_rows,
-    values_equal,
+    CellKind, CompareMode, MaterializedRows, RowCompareOptions, append_record_batch_rows,
+    append_trino_json_rows, batches_to_text_rows, compare_rows, normalize_typed_cell,
+    trino_type_to_cell_kind, values_equal,
 };
 
 /// Uniform tabular query output returned by an external SQL engine.
