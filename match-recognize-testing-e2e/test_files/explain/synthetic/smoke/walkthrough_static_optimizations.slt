@@ -12,9 +12,18 @@
 # under the License.
 
 # CASE_ID: XPS-SMK-WALK-OPT-IDENTITY
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-IDENTITY
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-IDENTITY
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (VALUES (1, 18), (2, 22))
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (COLD{1})
+    DEFINE COLD AS temperature < 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -32,9 +41,18 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-NEVER
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-NEVER
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-NEVER
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (VALUES (1, 18), (2, 22))
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (COLD ^ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -52,9 +70,18 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-EPSILON
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-EPSILON
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-EPSILON
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (VALUES (1, 18), (2, 22))
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH SHOW EMPTY MATCHES
+    PATTERN ((COLD ^ WARM)?)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -72,9 +99,20 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-SUPERSET-FIRST
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-SUPERSET-FIRST
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-SUPERSET-FIRST
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, CAST(NULL AS BIGINT))
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (COLD | FREEZING)
+    DEFINE COLD AS temperature < 20, FREEZING AS temperature < 19
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -92,9 +130,20 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-SUBSET-FIRST
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-SUBSET-FIRST
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-SUBSET-FIRST
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, CAST(NULL AS BIGINT))
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (FREEZING | COLD)
+    DEFINE COLD AS temperature < 20, FREEZING AS temperature < 19
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -112,9 +161,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-LANE
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-LANE
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-LANE
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -132,9 +193,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-GENERIC
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-GENERIC
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-GENERIC
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM $)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -152,9 +225,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-TERMINAL
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-TERMINAL
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-TERMINAL
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (COLD+)
+    DEFINE COLD AS temperature < 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -172,9 +257,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-TERMINAL-SKIP
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-TERMINAL-SKIP
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-TERMINAL-SKIP
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+)
+    DEFINE COLD AS temperature < 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -192,9 +289,20 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-ABSENT
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-ABSENT
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-ABSENT
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, CAST(NULL AS BIGINT))
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    PATTERN (COLD | HOT)
+    DEFINE COLD AS temperature < 20, HOT AS temperature > 100
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -212,9 +320,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-SMK-WALK-OPT-START
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-START
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-START
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, CAST(NULL AS BIGINT))
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST
@@ -238,9 +358,21 @@ statement ok
 SET datafusion.execution.target_partitions = 2;
 
 # CASE_ID: XPS-SMK-WALK-OPT-HALO
-# QUERY_FROM_CASE: EXS-SMK-WALK-OPT-HALO
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_static_optimizations.slt#EXS-SMK-WALK-OPT-HALO
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, mn, role
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS role
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY mn, seq;
 ----
 logical_plan
 01)Sort: mn ASC NULLS LAST, seq ASC NULLS LAST

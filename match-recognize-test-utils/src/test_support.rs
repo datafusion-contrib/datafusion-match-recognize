@@ -37,7 +37,6 @@ pub(crate) fn test_options(filters: &[&str], test_threads: usize) -> Options {
         complete: false,
         exact_numerics: false,
         filters: filters.iter().map(|filter| (*filter).to_string()).collect(),
-        exact_scope: false,
         test_threads: NonZeroUsize::new(test_threads)
             .expect("positive test worker count"),
         timeout: Duration::from_secs(60),

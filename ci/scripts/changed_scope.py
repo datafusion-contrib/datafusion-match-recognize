@@ -44,6 +44,7 @@ SKIP_BUILD_PATHS = frozenset({
     "ci/scripts/hawkeye_fmt.sh",
     "ci/scripts/job_summary.py",
     "ci/scripts/setup_duckdb.sh",
+    "ci/scripts/sync_queries.py",
     "ci/scripts/modules/release_ci_status.py",
     "ci/scripts/modules/rust_coverage.sh",
     "ci/scripts/modules/rust_lint.sh",

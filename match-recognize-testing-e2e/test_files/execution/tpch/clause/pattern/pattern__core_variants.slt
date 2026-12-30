@@ -12,7 +12,6 @@
 # under the License.
 
 # CASE_ID: EXT-PAT-001
-# DIMENSIONS: feature=navigation,pattern; evaluator=static; dataset=tpch; risk=partition-boundary
 # TPCH clause 03: concatenation (START UP+ DOWN).
 query TIIII
 WITH li AS (

@@ -1,5 +1,4 @@
 # CASE_ID: TPCDS-DEF-001
-# DIMENSIONS: feature=define; evaluator=static; dataset=tpcds; risk=null-input
 # TPC-DS clause 04: nullable coupon amounts in DEFINE.
 query IIIII
 WITH sales AS (

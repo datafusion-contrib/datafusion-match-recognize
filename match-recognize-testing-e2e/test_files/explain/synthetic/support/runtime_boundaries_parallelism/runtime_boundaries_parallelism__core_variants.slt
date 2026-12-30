@@ -53,11 +53,37 @@ INSERT INTO synthetic_runtime_boundaries_core_v2 VALUES
     (3, 7, 'D', 26);
 
 # CASE_ID: XPS-RUN-001
-# QUERY_FROM_CASE: EXS-RUN-001
-# QUERY_FROM_FILE: execution/synthetic/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt
+# SYNC_EXPLAIN: execution/synthetic/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt#EXS-RUN-001
 # Explain core case 1: partitioned A B+ C matches with per-stream state.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    stream_id,
+    match_no,
+    start_ord,
+    end_ord
+FROM (
+    SELECT
+        stream_id,
+        match_no,
+        start_ord,
+        end_ord
+    FROM synthetic_runtime_boundaries_core_v2
+    MATCH_RECOGNIZE (
+        PARTITION BY stream_id
+        ORDER BY ord
+        MEASURES
+            MATCH_NUMBER() AS match_no,
+            FIRST(A.ord) AS start_ord,
+            FIRST(C.ord) AS end_ord
+        ONE ROW PER MATCH
+        PATTERN (A B+ C)
+        DEFINE
+            A AS stage = 'A',
+            B AS stage = 'B',
+            C AS stage = 'C'
+    )
+) q
+ORDER BY stream_id, match_no;
 ----
 logical_plan
 01)Sort: q.stream_id ASC NULLS LAST, q.match_no ASC NULLS LAST
@@ -76,11 +102,25 @@ statement ok
 SET match_recognize.scheduler.parallel_no_partition_min_rows_per_task = 4;
 
 # CASE_ID: XPS-RUN-010
-# QUERY_FROM_CASE: EXS-RUN-010
-# QUERY_FROM_FILE: execution/synthetic/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt
+# SYNC_EXPLAIN: execution/synthetic/support/runtime_boundaries_parallelism/runtime_boundaries_parallelism__core_variants.slt#EXS-RUN-010
 # A bounded global pattern snapshots the physical Halo pipeline.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT
+    match_no,
+    b_rows
+FROM synthetic_runtime_boundaries_core_v2
+MATCH_RECOGNIZE (
+    ORDER BY stream_id, ord
+    MEASURES
+        MATCH_NUMBER() AS match_no,
+        COUNT(B.*) AS b_rows
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO NEXT ROW
+    PATTERN (B{2,3})
+    DEFINE
+        B AS stage = 'B'
+)
+ORDER BY match_no;
 ----
 logical_plan
 01)Sort: match_no ASC NULLS LAST

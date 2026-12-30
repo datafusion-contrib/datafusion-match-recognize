@@ -14,7 +14,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
 //! Test-suite path classification shared by discovery, dataset inference,
-//! SQL derivation, and contributor commands.
+//! and contributor commands.
 
 use crate::tpc_data::{TpcDataset, path_uses_tpcds, path_uses_tpch};
 use std::path::Path;
@@ -26,8 +26,6 @@ pub enum TestSuiteKind {
     Execution,
     /// DataFusion plan tests (`explain/`).
     Explain,
-    /// SQL parser / AST source snapshots (`source_snapshots/`).
-    SourceSnapshot,
     /// Multi-engine benchmark corpus (`benchmarks/`).
     Benchmark,
     /// Cross-engine compatibility execution, plan, and benchmark suites (`compatibility/`).
@@ -47,8 +45,6 @@ impl TestSuiteKind {
             Self::Execution
         } else if relative_path.starts_with("explain") {
             Self::Explain
-        } else if relative_path.starts_with("source_snapshots") {
-            Self::SourceSnapshot
         } else {
             Self::Other
         }
@@ -157,14 +153,6 @@ mod tests {
             (
                 "explain/synthetic/a.slt",
                 TestSuiteKind::Explain,
-                false,
-                false,
-                false,
-                None,
-            ),
-            (
-                "source_snapshots/smoke/a.srt",
-                TestSuiteKind::SourceSnapshot,
                 false,
                 false,
                 false,

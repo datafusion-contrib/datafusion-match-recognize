@@ -41,7 +41,6 @@ INSERT INTO synthetic_pattern_optimizer_core_v2 VALUES
     (2, 6, 'C', 25);
 
 # CASE_ID: XPS-POT-005
-# QUERY_LOCAL: no corresponding execution case exists in synthetic pattern optimizer support shard
 # Explain core case 5: grouped alternation over direct and X-bridged paths.
 query TT
 EXPLAIN SELECT
@@ -82,7 +81,6 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-POT-006
-# QUERY_LOCAL: no corresponding execution case exists in synthetic pattern optimizer support shard
 # Explain core case 6: the start anchor in ^ A B.
 statement ok
 EXPLAIN SELECT
@@ -107,7 +105,6 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 
 # CASE_ID: XPS-POT-007
-# QUERY_LOCAL: no corresponding execution case exists in synthetic pattern optimizer support shard
 # Explain core case 7: the end anchor in B E $.
 statement ok
 EXPLAIN SELECT
@@ -132,7 +129,6 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 
 # CASE_ID: XPS-POT-008
-# QUERY_LOCAL: no corresponding execution case exists in synthetic pattern optimizer support shard
 # Explain core case 8: exact-count quantifier B{2} C.
 statement ok
 EXPLAIN SELECT

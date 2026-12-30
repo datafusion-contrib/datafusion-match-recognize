@@ -312,6 +312,7 @@ jobs:
       run: |
         mkdir -p target/ci/sql-tests
         cargo test --locked -p match-recognize-testing-e2e --test sqltests --all-features 2>&1 | tee target/ci/sql-tests/sqltests.log
+        cargo test --locked -p match-recognize-testing-e2e --test source_snapshots --all-features 2>&1 | tee target/ci/sql-tests/source_snapshots.log
     - name: Report sccache statistics
       if: always()
       run: sccache --show-stats || true

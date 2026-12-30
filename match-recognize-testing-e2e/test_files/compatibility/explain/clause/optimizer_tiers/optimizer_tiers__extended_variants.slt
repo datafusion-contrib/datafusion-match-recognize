@@ -1,5 +1,4 @@
 # CASE_ID: TCP-OPT-003
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 statement ok
 EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
     PARTITION BY l_orderkey
@@ -13,7 +12,6 @@ EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
 );
 
 # CASE_ID: TCP-OPT-004
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 statement ok
 EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
     PARTITION BY l_orderkey
@@ -28,7 +26,6 @@ EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
 );
 
 # CASE_ID: TCP-OPT-005
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 statement ok
 EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
     PARTITION BY l_orderkey
@@ -43,7 +40,6 @@ EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
 );
 
 # CASE_ID: TCP-OPT-006
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 statement ok
 EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
     PARTITION BY l_orderkey
@@ -57,7 +53,6 @@ EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
 );
 
 # CASE_ID: TCP-OPT-007
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 statement ok
 EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
     PARTITION BY l_orderkey
@@ -71,7 +66,6 @@ EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
 );
 
 # CASE_ID: TCP-OPT-008
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 statement ok
 EXPLAIN SELECT m_orderkey FROM lineitem MATCH_RECOGNIZE (
     PARTITION BY l_orderkey

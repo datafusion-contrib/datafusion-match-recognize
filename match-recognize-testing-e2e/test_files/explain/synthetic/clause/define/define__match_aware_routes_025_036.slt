@@ -15,7 +15,6 @@
 include ../../../../shared/setup/synthetic_agg_match_aware_matrix.slt.part
 
 # CASE_ID: XPS-DEF-025
-# QUERY_LOCAL: checks the planned evaluator for a match-aware aggregate in DEFINE
 # Check the plan for a CLASSIFIER() condition on B in A B+ C.
 query TT
 EXPLAIN SELECT
@@ -69,7 +68,6 @@ physical_plan
 09)----------------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-026
-# QUERY_LOCAL: checks the planned evaluator for a match-aware aggregate in DEFINE
 # Check the plan for a CLASSIFIER() condition on C in A B+ C.
 statement ok
 EXPLAIN SELECT
@@ -105,7 +103,6 @@ FROM (
 ) q;
 
 # CASE_ID: XPS-DEF-030
-# QUERY_LOCAL: checks the planned evaluator for a match-aware aggregate in DEFINE
 # Check the plan for a CLASSIFIER() condition on B in a bounded B run.
 statement ok
 EXPLAIN SELECT
@@ -141,7 +138,6 @@ FROM (
 ) q;
 
 # CASE_ID: XPS-DEF-031
-# QUERY_LOCAL: checks the planned evaluator for a match-aware aggregate in DEFINE
 # Check the plan for a CLASSIFIER() condition on C after a bounded B run.
 statement ok
 EXPLAIN SELECT

@@ -1,6 +1,22 @@
 # CASE_ID: TCP-META-002
 # Formatting smoke: Format candidate-history DEFINE evaluation.
-# QUERY_FROM_CASE: TCX-META-002
-# QUERY_FROM_FILE: compatibility/execution/clause/metadata_navigation/metadata_navigation__cross_symbol_basics.slt
+# SYNC_EXPLAIN: compatibility/execution/clause/metadata_navigation/metadata_navigation__cross_symbol_basics.slt#TCX-META-002
 statement ok
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN SELECT m_orderkey, m_linenumber, m_price, m_a_first_price
+FROM lineitem
+MATCH_RECOGNIZE (
+    PARTITION BY l_orderkey
+    ORDER BY l_linenumber
+    MEASURES
+        l_orderkey AS m_orderkey,
+        l_linenumber AS m_linenumber,
+        l_extendedprice AS m_price,
+        FIRST(A.l_extendedprice) AS m_a_first_price
+    ONE ROW PER MATCH
+    PATTERN (A+ B+)
+    DEFINE
+        A AS l_quantity > 30,
+        B AS l_extendedprice < FIRST(A.l_extendedprice)
+)
+ORDER BY 1, 2
+LIMIT 15;

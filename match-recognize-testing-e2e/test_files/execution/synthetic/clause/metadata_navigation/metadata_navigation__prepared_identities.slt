@@ -67,14 +67,21 @@ ORDER BY id;
 2 42 -7200 -7200
 
 # CASE_ID: EXS-META-065
-# QUERY_FROM_CASE: EXS-META-064
-# QUERY_FROM_FILE: execution/synthetic/clause/metadata_navigation/metadata_navigation__prepared_identities.slt
 # Resetting the session restores UTC/default interpretation.
 statement ok
 RESET datafusion.execution.time_zone;
 
+# SYNC_SQL: execution/synthetic/clause/metadata_navigation/metadata_navigation__prepared_identities.slt#EXS-META-064
 query IIII
-/* DERIVED_QUERY */ SELECT 1;
+WITH t(id, epoch_seconds) AS (VALUES (1,42),(2,43))
+SELECT id, previous_epoch, next_epoch,
+       to_unixtime('1970-01-01 00:00:00') AS session_default
+FROM t MATCH_RECOGNIZE (
+ ORDER BY id
+ MEASURES PREV(epoch_seconds,1,to_unixtime('1970-01-01 00:00:00')) AS previous_epoch,
+          NEXT(epoch_seconds,1,to_unixtime('1970-01-01 00:00:00')) AS next_epoch
+ ALL ROWS PER MATCH PATTERN(A+) DEFINE A AS true)
+ORDER BY id;
 ----
 1 0 43 0
 2 42 0 0

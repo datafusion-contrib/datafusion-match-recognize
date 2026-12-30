@@ -13,10 +13,10 @@
 //
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2025-Present Datadog, Inc.
 
-//! File execution, normalization, and parsing shared by the test engines.
+//! File execution, normalization, and timeout-safe completion shared by the test engines.
 
 pub use super::discovery::{
-    TestFile, discover_test_files, discover_test_files_with_exact_filters,
+    TestFile, discover_test_files, discover_test_files_with_filters,
 };
 use datafusion::common::{DataFusionError, Result};
 pub use datafusion_sql_testing::compare::normalize::{
@@ -29,27 +29,16 @@ pub use datafusion_sql_testing::slt::{
     FileExecutionResult, TestStats, harness_timeout, record_harness_timeout,
     scope_harness_timeout, wildcard_column_validator, with_harness_timeout,
 };
-use datafusion_sqllogictest::{Filter, should_skip_record, value_normalizer};
+use datafusion_sqllogictest::value_normalizer;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use sqllogictest::{
-    AsyncDB, ColumnType, Condition, Injected, MakeConnection, Record, RecordOutput,
-    Validator, parse_file, update_record_with_output,
+    AsyncDB, Injected, MakeConnection, Record, Validator, parse_file,
+    update_record_with_output,
 };
-use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::future::Future;
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
-use std::str::FromStr;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-
-use super::discovery::{
-    active_content_filters, eligible_content_filters, is_root_scoped_filter,
-    matches_content_filter, normalize_lexical_path, split_filter,
-};
-use super::test_cases::{
-    SqlTestParseError, derived_query_sql_by_line, is_derived_query_placeholder,
-    parse_test_case_file, validate_completed_derived_queries,
-};
 
 fn file_timeout_error(path: &Path, message: String) -> DataFusionError {
     DataFusionError::Execution(format!("Test file {}: {message}", path.display()))
@@ -82,27 +71,27 @@ pub fn normalize_workspace_paths(s: &str) -> String {
 }
 
 /// How to run a sqllogictest file.
-pub enum SqllogictestFileMode<'a> {
-    Check { filters: &'a [String] },
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqllogictestFileMode {
+    Check,
     Complete,
 }
 
 /// Inputs needed to run one `sqllogictest` file.
-pub struct SqllogictestFileRunInput<'a> {
+pub struct SqllogictestFileRunInput {
     pub test_file: TestFile,
     pub mp: MultiProgress,
     pub mp_style: ProgressStyle,
-    pub engine_name: &'a str,
-    pub mode: SqllogictestFileMode<'a>,
+    pub mode: SqllogictestFileMode,
     pub validator: Validator,
 }
 
 /// Run one sqllogictest file through a configured engine connection factory.
 ///
-/// DataFusion and Trino both use this function for scratch setup, record counts,
-/// progress reporting, runner construction, validation, and normalization.
+/// All `.slt` engines share this helper for progress reporting, timeout-aware
+/// execution via vanilla `sqllogictest::Runner`, validation, and atomic `--complete`.
 pub async fn run_sqllogictest_file<D, MakeConn, MakeConnFut>(
-    input: SqllogictestFileRunInput<'_>,
+    input: SqllogictestFileRunInput,
     make_connection: MakeConn,
 ) -> Result<FileExecutionResult>
 where
@@ -115,7 +104,6 @@ where
         test_file,
         mp,
         mp_style,
-        engine_name,
         mode,
         validator,
     } = input;
@@ -124,15 +112,7 @@ where
         relative_path,
     } = test_file;
     let path = path.canonicalize()?;
-    let LoadedTestRecords {
-        records,
-        placeholders,
-    } = load_test_records::<D::ColumnType>(
-        &path,
-        matches!(mode, SqllogictestFileMode::Complete),
-    )?;
-    let count = record_count(&records, engine_name);
-    let pb = mp.add(ProgressBar::new(count));
+    let pb = mp.add(ProgressBar::no_length());
     pb.set_style(mp_style);
     pb.set_message(format!("{relative_path:?}"));
 
@@ -144,20 +124,32 @@ where
 
     let result = scope_harness_timeout(async {
         match mode {
-            SqllogictestFileMode::Check { filters } => {
+            SqllogictestFileMode::Check => {
                 runner.with_column_validator(wildcard_column_validator);
                 runner.with_normalizer(value_normalizer);
                 runner.with_validator(validator);
-                let result =
-                    run_records_in_runner(path, relative_path, records, runner, filters)
-                        .await;
-                match harness_timeout() {
-                    Some(message) => Err(file_timeout_error(&result.path, message)),
-                    None => Ok(result),
+                let run_result = runner.run_file_async(&path).await;
+                if let Some(message) = harness_timeout() {
+                    return Err(file_timeout_error(&path, message));
+                }
+                let executed = pb.position() as usize;
+                match run_result {
+                    Ok(()) => Ok(FileExecutionResult {
+                        path,
+                        success: executed,
+                        errors: 0,
+                        failures: Vec::new(),
+                    }),
+                    Err(err) => Ok(FileExecutionResult {
+                        path,
+                        success: executed,
+                        errors: 1,
+                        failures: vec![err.to_string()],
+                    }),
                 }
             }
             SqllogictestFileMode::Complete => {
-                update_test_file(path, records, placeholders, runner, validator).await
+                complete_test_file(path, runner, validator).await
             }
         }
     })
@@ -166,15 +158,16 @@ where
     result
 }
 
-async fn update_test_file<D: AsyncDB, M: MakeConnection<Conn = D>>(
+/// Update a `.slt` file (and its includes) atomically, discarding all staged
+/// writes if any query hits a harness timeout.
+async fn complete_test_file<D: AsyncDB, M: MakeConnection<Conn = D>>(
     path: PathBuf,
-    records: Vec<Record<D::ColumnType>>,
-    placeholders: HashMap<u32, String>,
     mut runner: sqllogictest::Runner<D, M>,
     validator: Validator,
 ) -> Result<FileExecutionResult> {
-    // Follow the native updater's per-file halt and include ordering. Stage all
-    // output until the selected file and every include have finished running.
+    let records =
+        parse_file(&path).map_err(|error| DataFusionError::External(Box::new(error)))?;
+
     #[derive(Default)]
     struct FileOutput {
         content: String,
@@ -193,7 +186,7 @@ async fn update_test_file<D: AsyncDB, M: MakeConnection<Conn = D>>(
             }
             record => {
                 let file = stack.last_mut().unwrap();
-                let mut record = if file.halted {
+                let record = if file.halted {
                     record
                 } else if matches!(record, Record::Halt { .. }) {
                     file.halted = true;
@@ -213,15 +206,6 @@ async fn update_test_file<D: AsyncDB, M: MakeConnection<Conn = D>>(
                     )
                     .unwrap_or(record)
                 };
-                // Completion can change a result query into a query error or a
-                // statement, both of which require a terminated SQL body.
-                if let Record::Query { loc, sql, .. } | Record::Statement { loc, sql, .. } =
-                    &mut record
-                    && Path::new(loc.file()) == path
-                    && let Some(placeholder) = placeholders.get(&loc.line())
-                {
-                    sql.clone_from(placeholder);
-                }
                 use std::fmt::Write as _;
                 writeln!(file.content, "{record}")
                     .expect("writing to String cannot fail");
@@ -229,10 +213,6 @@ async fn update_test_file<D: AsyncDB, M: MakeConnection<Conn = D>>(
         }
     }
     let content = stack.pop().unwrap().content;
-    if !placeholders.is_empty() {
-        validate_completed_derived_queries(&path, &content)
-            .map_err(|error| DataFusionError::External(Box::new(error)))?;
-    }
     pending.push((path.clone(), content));
     let staged = pending
         .into_iter()
@@ -248,7 +228,7 @@ async fn update_test_file<D: AsyncDB, M: MakeConnection<Conn = D>>(
         path,
         success: 1,
         errors: 0,
-        failures: vec![],
+        failures: Vec::new(),
     })
 }
 
@@ -264,224 +244,6 @@ pub(super) fn finish_suite_result<T>(
             "{error}; test_case cleanup also failed: {cleanup_error}"
         ))),
     }
-}
-
-async fn run_records_in_runner<D: AsyncDB, M: MakeConnection<Conn = D>>(
-    path: PathBuf,
-    relative_path: PathBuf,
-    records: Vec<Record<D::ColumnType>>,
-    mut runner: sqllogictest::Runner<D, M>,
-    filters: &[String],
-) -> FileExecutionResult {
-    let mut errs = vec![];
-    let mut success = 0;
-    // Discovery has already selected this file. A filename-only selection also
-    // selects its includes; line selectors still use each record's own location.
-    let active_filters = active_content_filters(filters);
-    let unfiltered = active_filters.is_empty();
-    let eligible =
-        eligible_content_filters(&relative_path, &active_filters).collect::<Vec<_>>();
-    let (root_scoped, substring): (Vec<_>, Vec<_>) = eligible
-        .iter()
-        .partition(|filter| is_root_scoped_filter(split_filter(filter).0));
-    let root_scoped = root_scoped
-        .into_iter()
-        .map(|filter| split_filter(filter))
-        .collect::<Vec<_>>();
-    let substring_filters = substring
-        .into_iter()
-        .filter_map(|filter| {
-            let (file, line) = split_filter(filter);
-            (!file.is_empty())
-                .then(|| (file.replace("::", std::path::MAIN_SEPARATOR_STR), line))
-        })
-        .collect::<Vec<_>>();
-    let selects_entire_file = unfiltered
-        || eligible.iter().any(|filter| {
-            split_filter(filter).1.is_none()
-                && matches_content_filter(&path, &relative_path, filter)
-        });
-    // An unmatched selector still permits DataFusion's setup exemptions.
-    // SQLLogicTest record locations are one-based.
-    let no_match = [Filter::from_str(":0").expect("valid line selector")];
-    let test_root = path
-        .ancestors()
-        .nth(relative_path.components().count())
-        .filter(|_| !root_scoped.is_empty());
-    let mut resolved_sources = HashMap::new();
-    for record in records {
-        match &record {
-            Record::Halt { .. } => break,
-            Record::Query { loc, .. } | Record::Statement { loc, .. }
-                if !selects_entire_file =>
-            {
-                // Includes can retain parent components. Match the normalized path
-                // while leaving the record's location and include chain intact.
-                let source = Path::new(loc.file());
-                let source =
-                    if source.components().any(|part| part == Component::ParentDir) {
-                        resolved_sources
-                            .entry(source.to_path_buf())
-                            .or_insert_with(|| normalize_lexical_path(source))
-                            .as_path()
-                    } else {
-                        source
-                    };
-                let root_match = test_root.is_some_and(|root| {
-                    source.strip_prefix(root).is_ok_and(|relative_source| {
-                        root_scoped.iter().any(|(file, line)| {
-                            line.is_none_or(|line| line == loc.line())
-                                && matches_content_filter(source, relative_source, file)
-                        })
-                    })
-                });
-                let selector_matches = root_match || {
-                    let source = source.to_string_lossy();
-                    substring_filters.iter().any(|(file, line)| {
-                        line.is_none_or(|line| line == loc.line())
-                            && source.contains(file.as_str())
-                    })
-                };
-                if !selector_matches && should_skip_record::<D>(&record, &no_match) {
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        let output = runner.run_async(record).await;
-        if harness_timeout().is_some() {
-            break;
-        }
-        match output {
-            Ok(RecordOutput::Query { .. } | RecordOutput::Statement { .. }) => {
-                success += 1;
-            }
-            Ok(_) => {}
-            Err(err) => errs.push(format!("{err}")),
-        }
-    }
-
-    FileExecutionResult {
-        path,
-        success,
-        errors: errs.len(),
-        failures: errs,
-    }
-}
-
-/// Estimate file progress from the selected engine's conditions before filtering.
-fn record_count<CT: ColumnType>(records: &[Record<CT>], engine_name: &str) -> u64 {
-    let mut count = 0;
-    for record in records {
-        let conditions = match record {
-            Record::Query { conditions, .. } | Record::Statement { conditions, .. } => {
-                conditions
-            }
-            Record::Halt { .. } => break,
-            _ => continue,
-        };
-        if conditions.iter().all(|condition| match condition {
-            Condition::SkipIf { label } => label != engine_name,
-            Condition::OnlyIf { label } => label == engine_name,
-        }) {
-            count += 1;
-        }
-    }
-
-    count
-}
-
-/// Parse authored records and resolve derived query bodies without shifting
-/// the file and line of a record or its includes.
-///
-/// In completion mode, require derived records to be selected directly.
-pub fn parse_test_records<CT: ColumnType>(
-    path: &Path,
-    complete: bool,
-) -> Result<Vec<Record<CT>>> {
-    load_test_records(path, complete).map(|loaded| loaded.records)
-}
-
-/// Parse records and report the SQL owner files read for derived queries.
-pub fn parse_test_records_with_dependencies<CT: ColumnType>(
-    path: &Path,
-) -> Result<(Vec<Record<CT>>, BTreeSet<PathBuf>)> {
-    let mut dependency_paths = BTreeSet::new();
-    let loaded = load_test_records_with(path, false, |source| {
-        let parsed = parse_test_case_file(source)?;
-        let (sql, owner_paths) = parsed.derived_query_sql_with_owners(source)?;
-        dependency_paths.extend(owner_paths);
-        Ok(sql)
-    })?;
-    Ok((loaded.records, dependency_paths))
-}
-
-struct LoadedTestRecords<CT: ColumnType> {
-    records: Vec<Record<CT>>,
-    // Completion only accepts placeholders from the selected file, keyed by header line.
-    placeholders: HashMap<u32, String>,
-}
-
-fn load_test_records<CT: ColumnType>(
-    path: &Path,
-    complete: bool,
-) -> Result<LoadedTestRecords<CT>> {
-    load_test_records_with(path, complete, derived_query_sql_by_line)
-}
-
-fn load_test_records_with<CT: ColumnType>(
-    path: &Path,
-    complete: bool,
-    mut load_derived_sql: impl FnMut(
-        &Path,
-    ) -> std::result::Result<
-        HashMap<usize, String>,
-        SqlTestParseError,
-    >,
-) -> Result<LoadedTestRecords<CT>> {
-    let mut load_derived_sql = |source: &Path| {
-        load_derived_sql(source)
-            .map_err(|error| DataFusionError::External(Box::new(error)))
-    };
-    let mut derived_sql = HashMap::from([(path.to_path_buf(), load_derived_sql(path)?)]);
-    let mut records =
-        parse_file(path).map_err(|error| DataFusionError::External(Box::new(error)))?;
-    let mut placeholders = HashMap::new();
-
-    for record in &mut records {
-        let (Record::Query { sql, loc, .. } | Record::Statement { sql, loc, .. }) =
-            record
-        else {
-            continue;
-        };
-        if !is_derived_query_placeholder(sql) {
-            continue;
-        }
-        let source = Path::new(loc.file());
-        let source_sql = match derived_sql.entry(source.to_path_buf()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(load_derived_sql(source)?),
-        };
-        let Some(replacement) = source_sql.get(&(loc.line() as usize)) else {
-            return Err(DataFusionError::Execution(format!(
-                "{loc}: derived query placeholder requires QUERY_FROM_CASE"
-            )));
-        };
-        if complete && source != path {
-            return Err(DataFusionError::Execution(format!(
-                "{loc}: cannot complete a derived query through an include; select '{}' directly for completion",
-                source.display()
-            )));
-        }
-        let authored = std::mem::replace(sql, replacement.clone());
-        if complete {
-            placeholders.insert(loc.line(), authored);
-        }
-    }
-    Ok(LoadedTestRecords {
-        records,
-        placeholders,
-    })
 }
 
 fn stage_test_file(path: &Path, content: &str) -> Result<tempfile::NamedTempFile> {
@@ -511,48 +273,8 @@ fn stage_test_file(path: &Path, content: &str) -> Result<tempfile::NamedTempFile
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engines::discovery::logical_test_name;
     use crate::test_support::test_tree;
-    use sqllogictest::{DB, DBOutput, DefaultColumnType};
-    use std::sync::{Arc, Mutex};
-
-    struct RecordingDb(Arc<Mutex<Vec<String>>>);
-
-    impl DB for RecordingDb {
-        type Error = std::io::Error;
-        type ColumnType = DefaultColumnType;
-
-        fn run(
-            &mut self,
-            sql: &str,
-        ) -> std::result::Result<DBOutput<Self::ColumnType>, Self::Error> {
-            self.0.lock().unwrap().push(sql.to_string());
-            if sql == "SELECT missing_column" {
-                return Err(std::io::Error::other("unknown column"));
-            }
-            let Some(("SELECT", value)) = sql.split_once(char::is_whitespace) else {
-                return Ok(DBOutput::StatementComplete(0));
-            };
-            Ok(DBOutput::Rows {
-                types: vec![DefaultColumnType::Integer],
-                rows: vec![vec![value.trim().trim_end_matches(';').to_string()]],
-            })
-        }
-
-        fn engine_name(&self) -> &str {
-            "recording"
-        }
-    }
-
-    fn recording_runner(
-        observed: &Arc<Mutex<Vec<String>>>,
-    ) -> sqllogictest::Runner<RecordingDb, impl MakeConnection<Conn = RecordingDb>> {
-        let observed = Arc::clone(observed);
-        sqllogictest::Runner::new(move || {
-            let db = RecordingDb(Arc::clone(&observed));
-            async move { Ok(db) }
-        })
-    }
+    use sqllogictest::{DBOutput, DefaultColumnType};
 
     struct TimeoutDb;
 
@@ -594,8 +316,7 @@ mod tests {
             SqllogictestFileRunInput {
                 test_file: TestFile::new(path.clone(), root).unwrap(),
                 mp: MultiProgress::new(),
-                mp_style: ProgressStyle::default_bar(),
-                engine_name: "timeout",
+                mp_style: ProgressStyle::default_spinner(),
                 mode: SqllogictestFileMode::Complete,
                 validator: sqllogictest::default_validator,
             },
@@ -609,461 +330,6 @@ mod tests {
             std::fs::read_to_string(root.join("included.slt.part")).unwrap(),
             included
         );
-    }
-
-    #[tokio::test]
-    async fn complete_restores_placeholder_when_unterminated_query_becomes_error() {
-        let authored = concat!(
-            "# CASE_ID: EXS-DERIVED\n",
-            "# QUERY_FROM_CASE: EXS-OWNER\n",
-            "# QUERY_FROM_FILE: execution/synthetic/owner.slt\n",
-            "query I\n/* DERIVED_QUERY */ SELECT 1;\n----\n0\n",
-        );
-        let tree = test_tree(&[
-            (
-                "test_files/execution/synthetic/owner.slt",
-                "# CASE_ID: EXS-OWNER\nquery I\nSELECT missing_column\n----\n0\n",
-            ),
-            ("test_files/execution/synthetic/derived.slt", authored),
-        ]);
-        let root = tree.path().join("test_files");
-        let path = root.join("execution/synthetic/derived.slt");
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let calls = Arc::clone(&observed);
-        run_sqllogictest_file(
-            SqllogictestFileRunInput {
-                test_file: TestFile::new(path.clone(), &root).unwrap(),
-                mp: MultiProgress::new(),
-                mp_style: ProgressStyle::default_bar(),
-                engine_name: "recording",
-                mode: SqllogictestFileMode::Complete,
-                validator: sqllogictest::default_validator,
-            },
-            move |_, _| {
-                let db = RecordingDb(Arc::clone(&calls));
-                async move { Ok(db) }
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(*observed.lock().unwrap(), ["SELECT missing_column"]);
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            authored
-                .replace("query I", "query error unknown column")
-                .replace("----\n0\n", "")
-        );
-        let records = parse_test_records::<DefaultColumnType>(&path, false).unwrap();
-        assert!(records.iter().any(|record| {
-            matches!(record, Record::Query { sql, .. } if sql == "SELECT missing_column;")
-        }));
-    }
-
-    #[tokio::test]
-    async fn broad_selector_preserves_tpcds_line_selection() {
-        let relative = PathBuf::from("compatibility/execution/tpcds/sample.slt");
-        let tree = test_tree(&[(
-            relative.to_str().unwrap(),
-            "query I\nSELECT 1;\n----\n1\n\nquery I\nSELECT 2;\n----\n2\n",
-        )]);
-        let path = tree.path().join(&relative);
-        for broad in ["compatibility/execution", "sample.slt"] {
-            let observed = Arc::new(Mutex::new(Vec::new()));
-            let result = run_records_in_runner(
-                path.clone(),
-                relative.clone(),
-                parse_test_records(&path, false).unwrap(),
-                recording_runner(&observed),
-                &[broad.into(), "tpcds/sample.slt:6".into()],
-            )
-            .await;
-            assert_eq!(result.errors, 0, "{:?}", result.failures);
-            assert_eq!(*observed.lock().unwrap(), ["SELECT 2;"], "{broad}");
-        }
-    }
-
-    #[tokio::test]
-    async fn multiline_derived_test_case_preserves_authored_line_selectors() {
-        let tree = test_tree(&[
-            (
-                "test_files/execution/synthetic/smoke/owner.slt",
-                "# CASE_ID: EXS-SMK-001\nquery I\nSELECT\n    1;\n----\n1\n",
-            ),
-            (
-                "test_files/execution/synthetic/smoke/setup.slt.part",
-                "statement ok\nCREATE TABLE included_setup (value INT);\n\n\
-                 query I\nSELECT 4;\n----\n4\n",
-            ),
-            (
-                "test_files/execution/synthetic/smoke/derived.slt",
-                concat!(
-                    "# CASE_ID: EXS-SMK-002\n",
-                    "# QUERY_FROM_CASE: EXS-SMK-001\n",
-                    "# QUERY_FROM_FILE: execution/synthetic/smoke/owner.slt\n",
-                    "query I\n/* DERIVED_QUERY */ SELECT 1;\n----\n1\n\n",
-                    "include setup.slt.part\n\n",
-                    "statement ok\nSELECT 3;\n\n",
-                    "query I\nSELECT 2;\n----\n2\n",
-                ),
-            ),
-        ]);
-        let derived = tree
-            .path()
-            .join("test_files/execution/synthetic/smoke/derived.slt");
-
-        let path = derived.canonicalize().unwrap();
-        let relative_path = PathBuf::from("execution/synthetic/smoke/derived.slt");
-        let records = parse_test_records::<DefaultColumnType>(&path, false).unwrap();
-        let include_loc = records
-            .iter()
-            .find_map(|record| match record {
-                Record::Include { loc, .. } => Some(loc),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(Path::new(include_loc.file()), path);
-        assert_eq!(include_loc.line(), 9);
-
-        let setup = "CREATE TABLE included_setup (value INT);";
-        let expanded = "SELECT\n    1;";
-        for (selector, expected) in [
-            (
-                "derived.slt",
-                &[expanded, setup, "SELECT 4;", "SELECT 3;", "SELECT 2;"][..],
-            ),
-            ("derived.slt:4", &[expanded, setup][..]),
-            ("derived.slt:11", &[setup, "SELECT 3;"][..]),
-            ("derived.slt:14", &[setup, "SELECT 2;"][..]),
-            ("setup.slt.part:4", &[setup, "SELECT 4;"][..]),
-        ] {
-            let observed = Arc::new(Mutex::new(Vec::new()));
-            let result = run_records_in_runner(
-                path.clone(),
-                relative_path.clone(),
-                records.clone(),
-                recording_runner(&observed),
-                &[selector.to_string()],
-            )
-            .await;
-            assert_eq!(result.errors, 0, "{selector}: {:?}", result.failures);
-            assert_eq!(*observed.lock().unwrap(), expected, "{selector}");
-            assert_eq!(result.success, expected.len(), "{selector}");
-        }
-    }
-
-    #[tokio::test]
-    async fn nested_derived_includes_keep_locations_and_complete_directly() {
-        let tree = test_tree(&[
-            (
-                "test_files/execution/synthetic/owner.slt",
-                "# CASE_ID: EXS-SMK-OWNER\nquery I\nSELECT\n    17;\n----\n17\n",
-            ),
-            (
-                "test_files/execution/synthetic/derived.slt",
-                concat!(
-                    "# CASE_ID: EXS-SMK-DERIVED\n",
-                    "# QUERY_FROM_CASE: EXS-SMK-OWNER\n",
-                    "# QUERY_FROM_FILE: execution/synthetic/owner.slt\n",
-                    "query I\nCREATE TABLE t (v INT);\n----\n0\n\n",
-                    "query I\n/* DERIVED_QUERY */ SELECT 1;\n----\n0\n",
-                ),
-            ),
-            (
-                "test_files/execution/synthetic/setup.slt.part",
-                "query I\nSELECT 4;\n----\n4\n",
-            ),
-            (
-                "test_files/execution/synthetic/nested.slt.part",
-                "include derived.slt\ninclude setup.slt.part\n",
-            ),
-            (
-                "test_files/execution/synthetic/wrapper.slt",
-                "include nested.slt.part\ninclude derived.slt\n",
-            ),
-        ]);
-        let root = tree.path().join("test_files").canonicalize().unwrap();
-        let dir = root.join("execution/synthetic");
-        let wrapper = dir.join("../synthetic/wrapper.slt");
-        let derived = dir.join("derived.slt");
-        let records = parse_test_records::<DefaultColumnType>(&wrapper, false).unwrap();
-        let queries = records
-            .iter()
-            .filter_map(|record| match record {
-                Record::Query { sql, loc, .. } => Some((
-                    sql.as_str(),
-                    Path::new(loc.file()).canonicalize().unwrap(),
-                    loc.line(),
-                )),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let setup = "CREATE TABLE t (v INT);";
-        let expanded = "SELECT\n    17;";
-        assert_eq!(
-            queries,
-            [
-                (setup, derived.clone(), 4),
-                (expanded, derived.clone(), 9),
-                ("SELECT 4;", dir.join("setup.slt.part"), 1),
-                (setup, derived.clone(), 4),
-                (expanded, derived.clone(), 9),
-            ]
-        );
-
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let complete = |path: &Path| {
-            let observed = Arc::clone(&observed);
-            run_sqllogictest_file::<RecordingDb, _, _>(
-                SqllogictestFileRunInput {
-                    test_file: TestFile::new(path.to_path_buf(), &root).unwrap(),
-                    mp: MultiProgress::new(),
-                    mp_style: ProgressStyle::default_bar(),
-                    engine_name: "recording",
-                    mode: SqllogictestFileMode::Complete,
-                    validator: sqllogictest::default_validator,
-                },
-                move |_, _| {
-                    let db = RecordingDb(Arc::clone(&observed));
-                    async move { Ok(db) }
-                },
-            )
-        };
-        let paths = [
-            wrapper.clone(),
-            derived.clone(),
-            dir.join("owner.slt"),
-            dir.join("nested.slt.part"),
-            dir.join("setup.slt.part"),
-        ];
-        let originals = paths.each_ref().map(|path| std::fs::read(path).unwrap());
-        let error = complete(&wrapper).await.unwrap_err();
-        assert!(
-            error.to_string().contains("directly for completion"),
-            "{error}"
-        );
-        assert!(observed.lock().unwrap().is_empty());
-        assert_eq!(
-            paths.each_ref().map(|path| std::fs::read(path).unwrap()),
-            originals
-        );
-
-        let result = complete(&dir.join("../synthetic/derived.slt"))
-            .await
-            .unwrap();
-        assert_eq!(result.path, derived);
-        let updated = std::fs::read_to_string(&derived).unwrap();
-        assert!(updated.contains("/* DERIVED_QUERY */ SELECT 1;\n----\n17\n"));
-        let updated_records =
-            parse_test_records::<DefaultColumnType>(&derived, false).unwrap();
-        assert!(updated_records.iter().any(|record| {
-            matches!(record, Record::Statement { sql, .. } if sql.as_str() == setup)
-        }));
-        assert_eq!(*observed.lock().unwrap(), [setup, expanded]);
-        observed.lock().unwrap().clear();
-
-        let result = run_records_in_runner(
-            wrapper.clone(),
-            PathBuf::from("execution/synthetic/wrapper.slt"),
-            parse_test_records(&wrapper, false).unwrap(),
-            recording_runner(&observed),
-            &[],
-        )
-        .await;
-        assert_eq!(result.errors, 0, "{:?}", result.failures);
-        assert_eq!(
-            *observed.lock().unwrap(),
-            [setup, expanded, "SELECT 4;", setup, expanded]
-        );
-    }
-
-    #[test]
-    fn included_orphaned_placeholders_keep_the_authored_error() {
-        let tree = test_tree(&[
-            ("wrapper.slt", "include orphan.slt\n"),
-            (
-                "orphan.slt",
-                "query I\n/* DERIVED_QUERY */ SELECT 1;\n----\n1\n",
-            ),
-        ]);
-        let wrapper = tree.path().join("wrapper.slt");
-        for complete in [false, true] {
-            let error = parse_test_records::<DefaultColumnType>(&wrapper, complete)
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("orphan.slt:1"), "{error}");
-            assert!(
-                error.contains("derived query placeholder requires QUERY_FROM_CASE"),
-                "{error}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn prepared_records_preserve_setup_filters_and_halt_without_rereading() {
-        let tree = test_tree(&[(
-            "test_case.slt",
-            "statement ok\nCREATE TABLE t (v INT);\n\n\
-query I\nSELECT 1;\n----\n1\n\n\
-query I\nSELECT 2;\n----\n2\n\n\
-halt\n\n\
-statement ok\nINSERT INTO t VALUES (3);\n",
-        )]);
-        let path = tree.path().join("test_case.slt").canonicalize().unwrap();
-        let records = parse_test_records::<DefaultColumnType>(&path, false).unwrap();
-        assert_eq!(record_count(&records, "test"), 3);
-        std::fs::remove_file(&path).unwrap();
-
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let result = run_records_in_runner(
-            path.clone(),
-            PathBuf::from("test_case.slt"),
-            records,
-            recording_runner(&observed),
-            &["test_case.slt:9".parse().unwrap()],
-        )
-        .await;
-
-        assert_eq!(result.path, path);
-        assert_eq!(result.errors, 0, "{:?}", result.failures);
-        assert_eq!(
-            *observed.lock().unwrap(),
-            ["CREATE TABLE t (v INT);", "SELECT 2;"]
-        );
-    }
-
-    #[tokio::test]
-    async fn progress_count_follows_runner_conditions_and_halt() {
-        let records = sqllogictest::parse(concat!(
-            "statement ok\nCREATE TABLE t (v INT);\n\n",
-            "onlyif recording\nquery I\nSELECT 1;\n----\n1\n\n",
-            "onlyif other\nquery I\nSELECT 2;\n----\n2\n\n",
-            "skipif recording\nonlyif recording\nquery I\nSELECT 3;\n----\n3\n\n",
-            "halt\n\nquery I\nSELECT 4;\n----\n4\n",
-        ))
-        .unwrap();
-        let expected_count = record_count(&records, "recording");
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let path = PathBuf::from("progress.slt");
-        let result = run_records_in_runner(
-            path.clone(),
-            path,
-            records,
-            recording_runner(&observed),
-            &[],
-        )
-        .await;
-
-        assert_eq!(result.errors, 0, "{:?}", result.failures);
-        assert_eq!(result.success as u64, expected_count);
-        assert_eq!(
-            *observed.lock().unwrap(),
-            ["CREATE TABLE t (v INT);", "SELECT 1;"]
-        );
-    }
-
-    #[tokio::test]
-    async fn wrapper_filter_executes_nested_included_queries() {
-        let content = "onlyif recording\nquery I nosort included\nSELECT 2;\n----\n2\n\n\
-skipif recording\nquery I\nSELECT 99;\n----\n99\n\n\
-query I\nSELECT 3;\n----\n3\n";
-        let dir = test_tree(&[
-            (
-                "execution/smoke/setup.slt.part",
-                "statement ok\nCREATE TABLE t (v INT);\n\nquery I\nSELECT 1;\n----\n1\n",
-            ),
-            ("execution/smoke/leaf.slt.part", content),
-            ("execution/smoke/nested.slt.part", "include leaf.slt.part\n"),
-            (
-                "execution/smoke/wrapper.slt_extra.slt",
-                "include ../smoke/setup.slt.part\ninclude nested.slt.part\n\nquery I\nSELECT 4;\n----\n4\n",
-            ),
-        ]);
-        let relative_wrapper = PathBuf::from("execution/smoke/wrapper.slt_extra.slt");
-        let test_root = dir.path().canonicalize().unwrap();
-        let wrapper = test_root.join(&relative_wrapper);
-        let leaf = test_root.join("execution/smoke/leaf.slt.part");
-        let logical_wrapper = logical_test_name(&relative_wrapper);
-        let logical_line = format!(
-            "{}:13",
-            logical_test_name(leaf.strip_prefix(&test_root).unwrap())
-        );
-        let setup = test_root.join("execution/smoke/setup.slt.part");
-        let setup_line = format!("{}:4", setup.display());
-        let setup_line_with_parent = format!(
-            "{}:4",
-            test_root
-                .join("execution/smoke/../smoke/setup.slt.part")
-                .display()
-        );
-        let wrong_setup_line = format!("{}:5", setup.display());
-        let records = parse_test_records(&wrapper, false).unwrap();
-        for (selected, expected) in [
-            (vec!["wrapper.slt"], vec![1, 2, 3, 4]),
-            (vec![wrapper.to_str().unwrap()], vec![1, 2, 3, 4]),
-            (vec![test_root.to_str().unwrap()], vec![1, 2, 3, 4]),
-            (vec![logical_wrapper.as_str()], vec![1, 2, 3, 4]),
-            (vec!["wrapper.slt:1"], vec![]),
-            (vec!["wrapper.slt_extra.slt:4"], vec![4]),
-            (vec!["leaf.slt.part"], vec![2, 3]),
-            (vec!["leaf.slt.part:2"], vec![2]),
-            (vec!["", "leaf.slt.part:2"], vec![2]),
-            (vec![".slt", "leaf.slt.part:13"], vec![3]),
-            (vec![logical_line.as_str()], vec![3]),
-            (vec!["wrapper.slt", "leaf.slt.part:2"], vec![1, 2, 3, 4]),
-            (
-                vec![
-                    "execution/smoke/wrapper.slt",
-                    "execution/smoke/wrapper.slt_extra.slt:4",
-                ],
-                vec![4],
-            ),
-            (
-                vec![
-                    "execution/smoke/wrapper.slt",
-                    "execution/smoke/wrapper.slt_extra.slt:1",
-                ],
-                vec![],
-            ),
-            (vec!["execution/smoke/leaf.slt.part:13"], vec![3]),
-            (vec!["execution/smoke/setup.slt.part:4"], vec![1]),
-            (vec![setup.to_str().unwrap()], vec![1]),
-            (vec![setup_line.as_str()], vec![1]),
-            (vec![setup_line_with_parent.as_str()], vec![1]),
-            (vec![wrong_setup_line.as_str()], vec![]),
-            (vec![" execution\\smoke\\wrapper.slt_extra.slt:4 "], vec![4]),
-        ] {
-            let selectors = selected.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-            let observed = Arc::new(Mutex::new(Vec::new()));
-            let result = run_records_in_runner(
-                wrapper.clone(),
-                relative_wrapper.clone(),
-                records.clone(),
-                recording_runner(&observed),
-                &selectors,
-            )
-            .await;
-            assert_eq!(result.errors, 0, "{selected:?}: {:?}", result.failures);
-            let mut expected_sql = vec!["CREATE TABLE t (v INT);".to_string()];
-            expected_sql.extend(expected.iter().map(|value| format!("SELECT {value};")));
-            assert_eq!(result.success, expected_sql.len(), "{selected:?}");
-            assert_eq!(*observed.lock().unwrap(), expected_sql, "{selected:?}");
-        }
-
-        std::fs::write(&leaf, content.replace("SELECT 3;", "SELECT 4;")).unwrap();
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let result = run_records_in_runner(
-            wrapper.clone(),
-            relative_wrapper,
-            parse_test_records(&wrapper, false).unwrap(),
-            recording_runner(&observed),
-            &["wrapper.slt".parse().unwrap()],
-        )
-        .await;
-        assert_eq!(result.success, 4);
-        assert_eq!(result.errors, 1);
-        assert!(result.failures[0].contains(&format!("{}:13", leaf.display())));
-        assert!(result.failures[0].contains(&format!("at {}:2", wrapper.display())));
     }
 
     #[test]

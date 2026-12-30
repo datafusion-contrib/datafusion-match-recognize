@@ -36,7 +36,6 @@ INSERT INTO synthetic_optimizer_tiers_ext VALUES
 # These cases check that the query shapes compile. The core variant snapshots
 # the static evaluator selection.
 # CASE_ID: XPS-OPT-006
-# QUERY_LOCAL: Plan partitioned one-row output with a value-only terminal DEFINE.
 statement ok
 EXPLAIN SELECT
     part,
@@ -62,7 +61,6 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 
 # CASE_ID: XPS-OPT-009
-# QUERY_LOCAL: Plan partitioned one-row output with side and value tests in both DEFINEs.
 statement ok
 EXPLAIN SELECT
     part,
@@ -88,7 +86,6 @@ MATCH_RECOGNIZE (
 ORDER BY part, match_no;
 
 # CASE_ID: XPS-OPT-014
-# QUERY_LOCAL: Plan one-row output ordered by two columns without PARTITION BY.
 statement ok
 EXPLAIN SELECT
     start_part,

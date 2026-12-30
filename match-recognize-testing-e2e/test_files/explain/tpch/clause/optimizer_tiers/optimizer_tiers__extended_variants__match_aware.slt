@@ -12,7 +12,6 @@
 # under the License.
 
 # CASE_ID: XPT-OPT-005
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: nullable decimal SUM and AVG condition in the terminal symbol.
 statement ok
 EXPLAIN WITH li AS (
@@ -53,7 +52,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-OPT-007
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: VM-eligible aggregate condition on A+ using SUM(quantity).
 statement ok
 EXPLAIN WITH li AS (
@@ -90,7 +88,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-OPT-008
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: incremental evaluator with PREV-based A+ B drop detection.
 statement ok
 EXPLAIN WITH li AS (
@@ -127,7 +124,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-OPT-010
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: COUNT aggregate condition in the terminal symbol.
 statement ok
 EXPLAIN WITH li AS (
@@ -165,7 +161,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-OPT-011
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: AVG aggregate condition with a numeric threshold.
 statement ok
 EXPLAIN WITH li AS (
@@ -203,7 +198,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-OPT-012
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: PREV navigation in ALL ROWS output.
 statement ok
 EXPLAIN WITH li AS (
@@ -243,7 +237,6 @@ ORDER BY match_no DESC, ship_mode, seq_no, orderkey, line_no
 LIMIT 30;
 
 # CASE_ID: XPT-OPT-013
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: the final symbol checks navigation values and aggregates.
 statement ok
 EXPLAIN WITH li AS (
@@ -281,7 +274,6 @@ ORDER BY match_no DESC, ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-OPT-014
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: evaluator selection without partitioning.
 statement ok
 EXPLAIN WITH li AS (
@@ -318,7 +310,6 @@ ORDER BY match_no DESC, start_ship_mode, start_orderkey
 LIMIT 20;
 
 # CASE_ID: XPT-OPT-015
-# QUERY_LOCAL: TPC-H EXPLAIN smoke test
 # TPCH optimizer explain: show-empty all-rows metadata with an aggregate-gated B symbol.
 statement ok
 EXPLAIN WITH li AS (
@@ -359,7 +350,6 @@ ORDER BY match_no DESC, ship_mode, COALESCE(seq_no, -1), orderkey, line_no
 LIMIT 30;
 
 # CASE_ID: XPT-OPT-016
-# QUERY_LOCAL: The route-confidence suite checks B's Typed evaluator over A's registers.
 # TPCH optimizer explain: anchored pattern with navigation and aggregate conditions.
 statement ok
 EXPLAIN WITH li AS (

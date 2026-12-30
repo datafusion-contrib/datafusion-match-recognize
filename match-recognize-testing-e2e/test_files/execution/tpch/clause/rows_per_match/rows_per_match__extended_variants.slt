@@ -158,11 +158,42 @@ MAIL 3 2391
 TRUCK 3 2381
 
 # CASE_ID: EXT-RPM-010
-# QUERY_FROM_CASE: EXT-PAT-007
-# QUERY_FROM_FILE: execution/tpch/clause/pattern/pattern__extended_variants__ext_pat_007_ext_pat_014.slt
+# SYNC_SQL: execution/tpch/clause/pattern/pattern__extended_variants__ext_pat_007_ext_pat_014.slt#EXT-PAT-007
 # TPCH clause 06: ONE ROW PER MATCH with overlapping matches from SKIP TO NEXT ROW.
 query IIIII
-/* DERIVED_QUERY */ SELECT 1;
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount
+    FROM lineitem
+    WHERE l_shipmode = 'TRUCK'
+),
+mr AS (
+    SELECT up_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(UP.*) AS up_rows
+        ONE ROW PER MATCH
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (START UP+ DOWN)
+        DEFINE
+            START AS l_linenumber = 1,
+            UP AS PREV(l_discount) IS NULL OR l_discount >= PREV(l_discount),
+            DOWN AS PREV(l_discount) IS NOT NULL AND l_discount < PREV(l_discount)
+    )
+)
+SELECT
+    COUNT(*) AS match_count,
+    SUM(up_rows) AS total_up_rows,
+    MIN(up_rows) AS shortest_up_run,
+    MAX(up_rows) AS longest_up_run,
+    COUNT(*) FILTER (WHERE (up_rows >= 1) IS NOT TRUE) AS invalid_matches
+FROM mr;
 ----
 1197 1900 1 6 0
 

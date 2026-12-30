@@ -1,9 +1,20 @@
 # CASE_ID: XPS-SMK-WALK-STATIC-001
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATIC-003
-# QUERY_FROM_FILE: execution/synthetic/smoke/tutorial_walkthroughs.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/tutorial_walkthroughs.slt#EXS-SMK-WALK-STATIC-003
 # Input-only navigation lowers to a window, Boolean projection, and Static matcher.
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (DOWN UP)
+    DEFINE DOWN AS temperature < PREV(temperature),
+           UP AS temperature > PREV(temperature)
+)
+ORDER BY seq;
 ----
 logical_plan
 01)Sort: seq ASC NULLS LAST

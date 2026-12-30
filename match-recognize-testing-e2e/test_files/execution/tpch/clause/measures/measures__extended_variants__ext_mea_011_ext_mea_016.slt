@@ -244,11 +244,49 @@ FROM mr;
 6466 25864 112.45 0 0.1 534.04 0 0.1 260.26 0 0.08 0
 
 # CASE_ID: EXT-MEA-015
-# QUERY_FROM_CASE: EXT-PAT-011
-# QUERY_FROM_FILE: execution/tpch/clause/pattern/pattern__extended_variants__ext_pat_007_ext_pat_014.slt
+# SYNC_SQL: execution/tpch/clause/pattern/pattern__extended_variants__ext_pat_007_ext_pat_014.slt#EXT-PAT-011
 # TPCH clause 05: exclusion-aware measures for excluded and total row counts.
 query I
-/* DERIVED_QUERY */ SELECT 1;
+WITH li AS (
+    SELECT
+        l_orderkey,
+        l_linenumber,
+        l_shipmode,
+        l_discount,
+        l_tax,
+        l_quantity
+    FROM lineitem
+    WHERE l_shipmode = 'MAIL'
+),
+mr AS (
+    SELECT
+        excluded_rows,
+        total_rows
+    FROM li
+    MATCH_RECOGNIZE (
+        PARTITION BY l_shipmode
+        ORDER BY l_orderkey, l_linenumber
+        MEASURES
+            COUNT(B.*) AS excluded_rows,
+            COUNT(*) AS total_rows
+        ONE ROW PER MATCH
+        PATTERN (A ({- B -}+) C)
+        DEFINE
+            A AS l_discount >= 0,
+            B AS l_tax >= 0,
+            C AS l_quantity > 0
+    )
+)
+SELECT
+    CASE
+        WHEN COUNT(*) > 0
+         AND SUM(CASE WHEN excluded_rows > 0 THEN 0 ELSE 1 END) = 0
+         AND SUM(CASE WHEN total_rows = excluded_rows + 2 THEN 0 ELSE 1 END) = 0
+        THEN 1
+        ELSE 0
+    END AS ok_flag
+FROM mr
+ORDER BY ok_flag;
 ----
 1
 

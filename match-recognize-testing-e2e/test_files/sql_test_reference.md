@@ -12,18 +12,16 @@ these repository extensions follows the upstream `sqllogictest` format.
 | `.slt.part` | Include-only SQLLogicTest fragment; not discovered as a standalone test. |
 | `.srt` | SQL text followed by `----` and the expected parsed source snapshot. |
 
-Updating an `.srt` test file preserves its SQL and refreshes the expected output
-or error.
+Updating an `.srt` test file via `UPDATE_SNAPSHOTS=1 cargo test -p match-recognize-testing-e2e --test source_snapshots` preserves its SQL and refreshes the expected output or error.
 
 SQLLogicTest test files may mix commands and `include` directives. The native
 parser expands includes in place, relative to the containing file, so included
-setup runs before the commands that follow it.
+setup runs before the commands that follow it. Benchmark `.slt` wrappers use
+the same native `sqllogictest::parse_file` parser.
 
-Source-snapshot (`.srt`) wrappers use a stricter include-only resolver
-(`resolve_test_includes`). These wrappers may contain only comments, blank
-lines, and `include` directives; that resolver rejects mixed command/include
-files and include cycles. Benchmark `.slt` wrappers use the native
-`sqllogictest::parse_file` parser described above.
+Source-snapshot (`.srt`) files live under `source_snapshots/` and are executed
+directly by the standalone [`tests/source_snapshots.rs`](../tests/source_snapshots.rs)
+integration test target.
 
 ## Directory semantics
 
@@ -59,8 +57,8 @@ or `CASE_ID`.
 # TPC_DATASET: none
 ```
 
-The override also applies to derived queries: verify the owner's input and all
-included setup before using it. It avoids TPC generation/registration. Trino
+The override applies per file: verify all SQL and included setup in the file
+before using it. It avoids TPC generation/registration. Trino
 creates a private memory schema for each self-contained file, shares it across
 that file's connections, and drops it after execution or completion, including
 failures; DuckDB resets its in-memory session per file. Local table names can
@@ -83,96 +81,41 @@ Repository semantic cases begin with:
 ```
 
 `CASE_ID` values are globally unique across `.slt`, `.slt.part`, and `.srt`
-files. Every authored `MATCH_RECOGNIZE` command must belong to a case. One case
-may contain at most one semantic command. Setup statements can precede the
-first case or live in shared includes.
+files. One case may contain at most one `MATCH_RECOGNIZE` command. Setup
+statements can precede the first case or live in shared includes.
 
-Query-ownership and dimension records belong in the case header, after
-`CASE_ID` and before its first command.
+## Synced SQL
 
-## Optional coverage dimensions
-
-A case may have one dimensions record:
-
-```text
-# DIMENSIONS: feature=define,navigation; evaluator=incremental; backend=registers; dataset=synthetic; risk=null-boundary
-```
-
-| Key | Required when record exists | Values |
-| --- | --- | --- |
-| `feature` | Yes | One or more comma-separated lower-kebab-case tags |
-| `dataset` | Yes | Exactly one of `synthetic`, `tpch`, or `tpcds` |
-| `evaluator` | No | Any non-duplicated subset of `static`, `incremental`, `hybrid`, `deferred` |
-| `backend` | No | Any non-duplicated subset of `registers`, `accumulator` |
-| `risk` | No | Comma-separated lower-kebab-case tags |
-
-Keys are separated with semicolons. Duplicate keys or values are invalid.
-Tags are optional across the corpus. Use them only for behavior that needs a
-machine-readable inventory. `match-recognize-test-utils` corpus tests validate
-the records and coverage dimensions.
-
-## SQL ownership and derivation
-
-The ownership directives are:
+When an explain or cross-engine `.slt` case intentionally mirrors an existing
+owner case's SQL, inline the real SQL on disk and place a sync directive
+immediately before the command (or in the case header when that command is
+first in the case):
 
 | Directive | Meaning |
 | --- | --- |
-| `QUERY_FROM_CASE: <id>` | This case obtains its SQL from the named owner. |
-| `QUERY_FROM_FILE: <path>` | Selects the owner's file relative to `test_files/`. Valid only with `QUERY_FROM_CASE`. |
-| `QUERY_LOCAL: <reason>` | Marks an intentionally independent explain query; the reason must be nonempty. |
+| `# SYNC_SQL: <relative_path>#<CASE_ID>` | Keeps the command's SQL verbatim with the referenced owner case. |
+| `# SYNC_EXPLAIN: <relative_path>#<CASE_ID>` | Keeps the command's SQL equal to `EXPLAIN <owner SQL>` (appending `;` for `statement` / `query error` blocks). |
 
-`QUERY_FROM_CASE` and `QUERY_LOCAL` are mutually exclusive. Owners cannot be
-derived, so chains and cycles are invalid. Referenced paths must resolve below
-`test_files/`.
+Referenced paths are relative to `test_files/`. Owners cannot themselves be
+synced (no chains or cycles). Every `.slt` file remains standard, self-contained
+SQLLogicTest input runnable directly by upstream `sqllogictest`.
 
-Derivation is supported only in `.slt` files below `execution/`, `explain/`,
-`compatibility/execution/`, or `compatibility/explain/`:
+Within each DataFusion dataset's `execution/` or `explain/` root, and within
+each `compatibility/execution/` or `compatibility/explain/` root (with TPC-H
+benchmark parts sharing `compatibility/execution/`), non-synced
+`MATCH_RECOGNIZE` queries must be unique; repeated queries must carry
+`# SYNC_SQL:` or `# SYNC_EXPLAIN:`.
 
-- An execution-derived case must provide `QUERY_FROM_FILE`.
-- A DataFusion explain case defaults to the same relative path below
-  `execution/`. An explicit owner may be below that execution root or the same
-  dataset's explain root. An explain-local owner must carry `QUERY_LOCAL`.
-- A compatibility explain case follows the same rule for the compatibility
-  execution and explain roots. It may also refer to any benchmark query part
-  below `benchmarks/`.
+`./ci/scripts/modules/rust_lint.sh` runs `python3 ci/scripts/sync_queries.py --check`
+to reject drift, broken targets, chained sync directives, and unlinked duplicate
+`MATCH_RECOGNIZE` SQL. Run `python3 ci/scripts/sync_queries.py --fix` after
+editing an owner query to refresh all synced copies in place.
 
-Within each DataFusion dataset's execution or explain root, and within each
-compatibility execution or explain root, an authored `MATCH_RECOGNIZE` SQL
-string has one owner. TPC-H benchmark query parts share the compatibility
-execution ownership domain. A repeated query uses the ownership directives
-instead of another authored copy.
-
-### Placeholders and explain modes
-
-A derived explain command contains exactly:
-
-```sql
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
-```
-
-A derived execution command contains exactly:
-
-```sql
-/* DERIVED_QUERY */ SELECT 1;
-```
-
-The runner replaces only that body in memory, including when a wrapper
-includes the derived test file. For golden completion, select the file with the
-derived query directly so completion can restore its placeholder before writing
-the test file.
-Both placeholders require a case with `QUERY_FROM_CASE`. Test file execution
-and corpus validation reject orphaned placeholders.
-
-For explain cases, a `query TT` header requests snapshot mode and materializes
-`EXPLAIN <owner SQL>`. A `statement ok` header requests compile-only mode and
-materializes a terminated `EXPLAIN` statement. Other command shapes are
-invalid for explain derivation.
-
-Keep compile-only mirrors for a distinct formatting or planning contract.
-Representative Trino formatting cases complement the DataFusion plan snapshots;
-ordinary result owners already exercise planning. Do not add a compile-only
-mirror for every result case or another execution alias with the same engine,
-configuration and expected rows as its benchmark owner.
+Keep compile-only (`statement ok`) explain mirrors for a distinct formatting or
+planning contract. Representative Trino formatting cases complement the
+DataFusion plan snapshots; ordinary result owners already exercise planning. Do
+not add a compile-only mirror for every result case or another execution alias
+with the same engine, configuration and expected rows as its benchmark owner.
 
 ## Conditions and discovery
 
@@ -285,9 +228,10 @@ and suite notes live in [`benchmarks/README.md`](benchmarks/README.md).
 ## Implementation references
 
 - [`test_cases.rs`](../../match-recognize-test-utils/src/engines/test_cases.rs)
-  parses case headers, commands, includes, and query blocks.
-- [`test_cases/derivation.rs`](../../match-recognize-test-utils/src/engines/test_cases/derivation.rs)
-  defines ownership domains, placeholders, and materialization.
-- [`test_cases/dimensions.rs`](../../match-recognize-test-utils/src/engines/test_cases/dimensions.rs)
-  defines coverage fields and values.
-- [`tests/sqltests.rs`](../tests/sqltests.rs) selects suites and generated data.
+  parses `CASE_ID` markers, command blocks, and corpus `CASE_ID` uniqueness.
+- [`sync_queries.py`](../../ci/scripts/sync_queries.py) validates and syncs
+  `# SYNC_SQL:` and `# SYNC_EXPLAIN:` blocks and checks for unlinked duplicates.
+- [`tests/sqltests.rs`](../tests/sqltests.rs) runs `.slt` suites and prepares
+  generated TPC data.
+- [`tests/source_snapshots.rs`](../tests/source_snapshots.rs) runs `.srt`
+  SQL-adapter source snapshots.

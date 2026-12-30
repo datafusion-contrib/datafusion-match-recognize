@@ -281,7 +281,6 @@ CREATE TABLE wp04_rows (id INT, v INT) AS VALUES
     (5, 12);
 
 # CASE_ID: EXS-POT-008
-# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=stale-facts
 # Duplicate branch removal must leave Z+ able to backtrack before an overlapping Z.
 query III
 SELECT mn, s, e
@@ -298,7 +297,6 @@ MATCH_RECOGNIZE (
 1 1 5
 
 # CASE_ID: EXS-POT-009
-# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=stale-facts
 # Branches that normalize to the same quantifier must preserve the same match.
 query III
 SELECT mn, s, e
@@ -315,7 +313,6 @@ MATCH_RECOGNIZE (
 1 1 5
 
 # CASE_ID: EXS-POT-010
-# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=stale-facts
 # A nullable Z* tail must leave the final Z in the greedy match.
 query IIT
 SELECT id, mn, cls
@@ -340,7 +337,6 @@ statement ok
 DROP TABLE wp04_rows;
 
 # CASE_ID: EXS-POT-011
-# DIMENSIONS: feature=pattern; evaluator=static; dataset=synthetic; risk=structural-anchors
 # The impossible grouped anchor must normalize before the large repeat exceeds compile limits.
 query I
 WITH input(pos) AS (VALUES (1))

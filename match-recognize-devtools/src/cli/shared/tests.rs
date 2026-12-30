@@ -345,55 +345,6 @@ async fn query_output_rejects_input_aliases_for_run_and_explain() {
     }
 }
 
-#[tokio::test]
-async fn query_output_rejects_derived_sql_owner() {
-    use crate::cli::Cli;
-    use clap::Parser;
-    use std::fs;
-
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().join("test_files");
-    let owner = root.join("execution/synthetic/owner.slt");
-    let derived = root.join("compatibility/execution/derived.slt");
-    let wrapper = derived.with_file_name("wrapper.slt");
-    let owner_sql = "# CASE_ID: EXS-PAT-001\nquery I\nSELECT 17\n----\n17\n";
-    fs::create_dir_all(owner.parent().unwrap()).unwrap();
-    fs::create_dir_all(derived.parent().unwrap()).unwrap();
-    fs::write(&owner, owner_sql).unwrap();
-    fs::write(
-        &derived,
-        concat!(
-            "# CASE_ID: TRINO-PAT-001\n",
-            "# QUERY_FROM_CASE: EXS-PAT-001\n",
-            "# QUERY_FROM_FILE: execution/synthetic/owner.slt\n",
-            "query I\n/* DERIVED_QUERY */ SELECT 1;\n----\n17\n",
-        ),
-    )
-    .unwrap();
-    fs::write(&wrapper, "include derived.slt\n").unwrap();
-
-    for query in [&derived, &wrapper] {
-        let error = Cli::try_parse_from([
-            "mt",
-            "run",
-            "-q",
-            query.to_str().unwrap(),
-            "--output",
-            owner.to_str().unwrap(),
-        ])
-        .unwrap()
-        .run()
-        .await
-        .unwrap_err();
-        assert!(
-            error.to_string().contains("would overwrite query input"),
-            "{}: {error:#}",
-            query.display()
-        );
-        assert_eq!(fs::read_to_string(&owner).unwrap(), owner_sql);
-    }
-}
-
 #[test]
 fn query_output_accepts_new_and_distinct_existing_outputs() {
     let directory = tempfile::tempdir().unwrap();

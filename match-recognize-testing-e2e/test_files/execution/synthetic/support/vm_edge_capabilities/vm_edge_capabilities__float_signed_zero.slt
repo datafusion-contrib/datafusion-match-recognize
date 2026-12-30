@@ -43,7 +43,6 @@ CREATE TABLE wp07_nan (id INT, v DOUBLE) AS VALUES
     (1, CAST('NaN' AS DOUBLE)), (2, CAST(1.0 AS DOUBLE)), (3, CAST('NaN' AS DOUBLE));
 
 # CASE_ID: EXS-VME-FLOAT-005
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Float64 MIN equality includes negative zero.
 query III
 SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
@@ -57,7 +56,6 @@ SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-006
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Negative zero is not less than positive zero.
 query III
 SELECT mn, s, e FROM wp07_negzero_first MATCH_RECOGNIZE (
@@ -70,7 +68,6 @@ SELECT mn, s, e FROM wp07_negzero_first MATCH_RECOGNIZE (
 ----
 
 # CASE_ID: EXS-VME-FLOAT-007
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Positive zero is less than or equal to negative zero.
 query III
 SELECT mn, s, e FROM wp07_maxzero MATCH_RECOGNIZE (
@@ -84,7 +81,6 @@ SELECT mn, s, e FROM wp07_maxzero MATCH_RECOGNIZE (
 1 1 2
 
 # CASE_ID: EXS-VME-FLOAT-008
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Arithmetic-produced negative zero compares equal to zero.
 query III
 SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
@@ -98,7 +94,6 @@ SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-009
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Float32 MIN equality includes negative zero.
 query III
 SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
@@ -112,7 +107,6 @@ SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-010
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Float64 comparison combined with integer COUNT.
 query III
 SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
@@ -126,7 +120,6 @@ SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-011
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Float32 comparison combined with integer COUNT.
 query III
 SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
@@ -140,7 +133,6 @@ SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-012
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Float64 and Decimal128 comparisons in one predicate.
 query III
 SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
@@ -154,7 +146,6 @@ SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-013
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Decimal128 arithmetic combined with Float64 equality.
 query III
 SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
@@ -168,7 +159,6 @@ SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-014
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # CEIL-produced negative zero during Generic scalar evaluation.
 query III
 SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
@@ -182,7 +172,6 @@ SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
 1 1 2
 
 # CASE_ID: EXS-VME-FLOAT-015
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # ROUND-produced negative zero during Generic scalar evaluation.
 query III
 SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
@@ -196,7 +185,6 @@ SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-016
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # TRUNC-produced negative zero during Generic scalar evaluation.
 query III
 SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
@@ -210,7 +198,6 @@ SELECT mn, s, e FROM wp07_small MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-017
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=nan
 # Equal NaN representations remain equal.
 query III
 SELECT mn, s, e FROM wp07_nan MATCH_RECOGNIZE (
@@ -224,7 +211,6 @@ SELECT mn, s, e FROM wp07_nan MATCH_RECOGNIZE (
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-018
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=nan
 # Positive NaN sorts above positive infinity.
 query III rowsort
 SELECT mn, s, e FROM wp07_nan MATCH_RECOGNIZE (
@@ -239,7 +225,6 @@ SELECT mn, s, e FROM wp07_nan MATCH_RECOGNIZE (
 2 3 3
 
 # CASE_ID: EXS-VME-FLOAT-019
-# DIMENSIONS: feature=define; evaluator=incremental; dataset=synthetic; risk=signed-zero
 # Physical predicate control.
 query III
 SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
@@ -253,7 +238,6 @@ SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
 1 1 2
 
 # CASE_ID: EXS-VME-FLOAT-020
-# DIMENSIONS: feature=define; evaluator=static; dataset=synthetic; risk=signed-zero
 # Static predicate control.
 query III
 SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
@@ -305,22 +289,30 @@ statement ok
 SET match_recognize.diagnostics.disable_managed_aggregates = true;
 
 # CASE_ID: EXS-VME-FLOAT-021
-# DIMENSIONS: feature=define; evaluator=deferred; dataset=synthetic; risk=signed-zero
-# QUERY_FROM_CASE: EXS-VME-FLOAT-005
-# QUERY_FROM_FILE: execution/synthetic/support/vm_edge_capabilities/vm_edge_capabilities__float_signed_zero.slt
+# SYNC_SQL: execution/synthetic/support/vm_edge_capabilities/vm_edge_capabilities__float_signed_zero.slt#EXS-VME-FLOAT-005
 # Deferred MIN equality control.
 query III
-/* DERIVED_QUERY */ SELECT 1;
+SELECT mn, s, e FROM wp07_zeros MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS MIN(A.v) = 0.0
+)
 ----
 1 1 3
 
 # CASE_ID: EXS-VME-FLOAT-022
-# DIMENSIONS: feature=define; evaluator=deferred; dataset=synthetic; risk=signed-zero
-# QUERY_FROM_CASE: EXS-VME-FLOAT-014
-# QUERY_FROM_FILE: execution/synthetic/support/vm_edge_capabilities/vm_edge_capabilities__float_signed_zero.slt
+# SYNC_SQL: execution/synthetic/support/vm_edge_capabilities/vm_edge_capabilities__float_signed_zero.slt#EXS-VME-FLOAT-014
 # Deferred CEIL equality control.
 query III
-/* DERIVED_QUERY */ SELECT 1;
+SELECT mn, s, e FROM wp07_ceil MATCH_RECOGNIZE (
+    ORDER BY id
+    MEASURES MATCH_NUMBER() AS mn, FIRST(A.id) AS s, LAST(A.id) AS e
+    ONE ROW PER MATCH
+    PATTERN (A+)
+    DEFINE A AS CEIL(MAX(A.v)) = 0
+)
 ----
 1 1 2
 

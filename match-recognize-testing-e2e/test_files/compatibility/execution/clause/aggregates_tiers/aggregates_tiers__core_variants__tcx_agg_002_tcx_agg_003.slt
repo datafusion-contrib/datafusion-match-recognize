@@ -29,8 +29,6 @@ LIMIT 10;
 34 8.02
 
 # CASE_ID: TCX-AGG-003
-# QUERY_FROM_CASE: TCX-PAT-001
-# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__single_and_concatenation.slt
 # Reuse the single-symbol match for orders with status O.
 
 # Confirm that both engines loaded the expected scale-factor 0.01 rows.
@@ -49,8 +47,23 @@ SELECT COUNT(*) FROM lineitem;
 ----
 60175
 
+# SYNC_SQL: compatibility/execution/clause/pattern/pattern__single_and_concatenation.slt#TCX-PAT-001
 query IIT
-/* DERIVED_QUERY */ SELECT 1;
+SELECT m_orderkey, m_custkey, m_status
+FROM orders
+MATCH_RECOGNIZE (
+    ORDER BY o_orderkey
+    MEASURES
+        o_orderkey AS m_orderkey,
+        o_custkey AS m_custkey,
+        o_orderstatus AS m_status
+    ONE ROW PER MATCH
+    PATTERN (OPEN)
+    DEFINE
+        OPEN AS o_orderstatus = 'O'
+)
+ORDER BY 1, 2, 3
+LIMIT 10;
 ----
 1 370 O
 2 781 O

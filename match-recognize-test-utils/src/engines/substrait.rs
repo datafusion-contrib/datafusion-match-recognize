@@ -46,7 +46,7 @@ use super::common::{
 };
 use super::discovery::{TestFile, discover_test_files};
 use super::sqllogic;
-use super::suite::{SQL_LOGIC_TEST_SUITE, run_test_suite};
+use super::suite::run_test_suite;
 use crate::tpc_data::test_file_tpc_dataset;
 use datafusion_match_recognize::substrait::{
     MATCH_RECOGNIZE_TYPE_URL, from_substrait_plan_with_match_recognize,
@@ -100,9 +100,7 @@ pub async fn run_tests(
 ) -> Result<TestStats> {
     env_logger::try_init().ok();
 
-    let test_files =
-        discover_test_files(roots.test_root(), options, SQL_LOGIC_TEST_SUITE.extensions)?;
-    let filters = options.filters.clone();
+    let test_files = discover_test_files(roots.test_root(), options)?;
     let mr_config = options.to_mr_config();
     let counters = Arc::new(SubstraitRunCounters::default());
     let counters_for_summary = Arc::clone(&counters);
@@ -110,7 +108,6 @@ pub async fn run_tests(
     let exact_numerics = options.exact_numerics;
     let run_single =
         move |test_file: TestFile, mp: MultiProgress, mp_style: ProgressStyle| {
-            let filters = filters.clone();
             let mr_config = mr_config.clone();
             let counters = Arc::clone(&counters);
             sqllogic::with_numeric_columns(async move {
@@ -125,8 +122,7 @@ pub async fn run_tests(
                         test_file,
                         mp,
                         mp_style,
-                        engine_name: ENGINE_NAME,
-                        mode: SqllogictestFileMode::Check { filters: &filters },
+                        mode: SqllogictestFileMode::Check,
                         validator,
                     },
                     move |relative_path, pb| {
@@ -151,9 +147,7 @@ pub async fn run_tests(
                 .await
             })
         };
-    let stats =
-        run_test_suite(SQL_LOGIC_TEST_SUITE, options, roots, test_files, run_single)
-            .await?;
+    let stats = run_test_suite(options, roots, test_files, run_single).await?;
     counters_for_summary.print_summary();
     Ok(stats)
 }
@@ -513,12 +507,10 @@ mod tests {
 
         let mut exec_rounded = test_options(&["execution/synthetic/rounded.slt"], 1);
         exec_rounded.substrait = true;
-        exec_rounded.exact_scope = true;
         assert!(run_tests(&exec_rounded, &roots).await.is_err());
 
         let mut exec_exact = test_options(&["execution/synthetic/exact.slt"], 1);
         exec_exact.substrait = true;
-        exec_exact.exact_scope = true;
         let stats = run_tests(&exec_exact, &roots).await.unwrap();
         assert_eq!((stats.num_files, stats.num_tests), (1, 1));
     }

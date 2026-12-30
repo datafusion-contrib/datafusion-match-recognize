@@ -8,8 +8,7 @@ Use the page that matches the work:
 - [Add or Change an End-to-End Test](adding_a_test.md) is the contributor
   workflow.
 - [Test File Format and Layout Reference](sql_test_reference.md) defines file
-  kinds, metadata, SQL ownership, derivation, discovery, and directory
-  semantics.
+  kinds, metadata, synced SQL, discovery, and directory semantics.
 
 ## Directory map
 
@@ -30,11 +29,13 @@ TPC-H queries under `execution/tpch/support/perf_regressions/` serve both as
 exact-result golden tests and standalone `cargo mt bench -q <path>` inputs
 (keep source bounds inside the query since `bench` strips trailing `LIMIT`).
 
-`cargo sqltest` runs both static and stateful cases from one unified layout,
-including source snapshots. Use test paths relative to `test_files/` to scope
-golden checks (`cargo sqltest <path>`) and updates
-(`cargo sqltest --complete <path>`), with built-in preflight checks for narrow
-scope, runner selection, and include write closure.
+`cargo sqltest` runs `.slt` static and stateful cases from one unified layout;
+`.srt` source snapshots run via
+`cargo test -p match-recognize-testing-e2e --test source_snapshots`. Use test
+paths relative to `test_files/` to scope `.slt` golden checks
+(`cargo sqltest <path>`) and updates (`cargo sqltest --complete <path>`), with
+built-in preflight checks for narrow scope, runner selection, and include write
+closure.
 
 Run SQL logic tests through `cargo sqltest` from the workspace root; see
 [adding a test](adding_a_test.md) and the

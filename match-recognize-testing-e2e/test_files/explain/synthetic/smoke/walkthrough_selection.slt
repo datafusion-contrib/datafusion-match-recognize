@@ -12,10 +12,20 @@
 # under the License.
 
 # CASE_ID: XPS-WALK-SELECT-000
-# QUERY_FROM_CASE: EXS-SMK-WALK-STATIC-001
-# QUERY_FROM_FILE: execution/synthetic/smoke/tutorial_walkthroughs.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/tutorial_walkthroughs.slt#EXS-SMK-WALK-STATIC-001
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY seq;
 ----
 logical_plan
 01)Sort: seq ASC NULLS LAST
@@ -32,10 +42,21 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-SELECT-001
-# QUERY_FROM_CASE: EXS-WALK-SELECT-001
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_selection.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_selection.slt#EXS-WALK-SELECT-001
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature, role, match_no
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 20
+)
+ORDER BY seq;
 ----
 logical_plan
 01)Sort: seq ASC NULLS LAST
@@ -53,10 +74,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-SELECT-002
-# QUERY_FROM_CASE: EXS-WALK-SELECT-002
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_selection.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_selection.slt#EXS-WALK-SELECT-002
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature, role, match_no
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD+ WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 18
+)
+ORDER BY seq;
 ----
 logical_plan
 01)Sort: seq ASC NULLS LAST
@@ -74,10 +106,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-SELECT-003
-# QUERY_FROM_CASE: EXS-WALK-SELECT-003
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_selection.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_selection.slt#EXS-WALK-SELECT-003
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature, role, match_no
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD WARM | COLD COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 18
+)
+ORDER BY seq;
 ----
 logical_plan
 01)Sort: seq ASC NULLS LAST
@@ -95,10 +138,21 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-WALK-SELECT-004
-# QUERY_FROM_CASE: EXS-WALK-SELECT-004
-# QUERY_FROM_FILE: execution/synthetic/smoke/walkthrough_selection.slt
+# SYNC_EXPLAIN: execution/synthetic/smoke/walkthrough_selection.slt#EXS-WALK-SELECT-004
 query TT
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH readings(seq, temperature) AS (
+    VALUES (1, 18), (2, 19), (3, 22), (4, 17), (5, 18), (6, 23)
+)
+SELECT seq, temperature, role, match_no
+FROM readings MATCH_RECOGNIZE (
+    ORDER BY seq
+    MEASURES CLASSIFIER() AS role, MATCH_NUMBER() AS match_no
+    ALL ROWS PER MATCH
+    AFTER MATCH SKIP PAST LAST ROW
+    PATTERN (COLD COLD WARM | COLD WARM)
+    DEFINE COLD AS temperature < 20, WARM AS temperature >= 18
+)
+ORDER BY seq;
 ----
 logical_plan
 01)Sort: seq ASC NULLS LAST

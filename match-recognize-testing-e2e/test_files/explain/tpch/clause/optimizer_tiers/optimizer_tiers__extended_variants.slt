@@ -12,7 +12,6 @@
 # under the License.
 
 # CASE_ID: XPT-OPT-006
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 # A and B use static evaluation with discount and tax constraints.
 query TT
 EXPLAIN WITH li AS (
@@ -67,7 +66,6 @@ physical_plan
 07)------------DataSourceExec: file_groups={4 groups: [[WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:0..793367], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:793367..1586734], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:1586734..2380101], [WORKSPACE_ROOT/match-recognize-testing-e2e/test_files/shared/data/tpch/sf_0.01/lineitem.parquet:2380101..3173466]]}, projection=[l_orderkey, l_linenumber, l_shipmode, l_discount@6 >= 0.02 AND l_tax@7 <= 0.06 as __mr_symbol_a, l_discount@6 < 0.02 as __mr_symbol_b], file_type=parquet
 
 # CASE_ID: XPT-OPT-009
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 # A and B use static evaluation with a quantity constraint on A and tax constraints on both.
 query TT
 EXPLAIN WITH li AS (

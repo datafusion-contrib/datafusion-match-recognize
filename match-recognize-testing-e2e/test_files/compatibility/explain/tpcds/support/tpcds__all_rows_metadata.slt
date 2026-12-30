@@ -1,5 +1,50 @@
 # CASE_ID: TDCP-META-004
 # Formatting smoke: Format unmatched rows and nullable match metadata.
-# QUERY_FROM_CASE: TDCX-META-004
+# SYNC_EXPLAIN: compatibility/execution/tpcds/support/tpcds__all_rows_metadata.slt#TDCX-META-004
 statement ok
-EXPLAIN /* DERIVED_QUERY */ SELECT 1;
+EXPLAIN WITH events AS (
+    SELECT
+        ss_ticket_number AS order_no,
+        ss_item_sk AS item_sk,
+        ss_sold_date_sk AS date_sk,
+        ss_sold_time_sk AS time_sk,
+        0 AS event_rank,
+        'SALE' AS event_type
+    FROM store_sales
+    WHERE ss_ticket_number BETWEEN 1 AND 2000
+      AND ss_sold_date_sk IS NOT NULL
+    UNION ALL
+    SELECT
+        sr_ticket_number AS order_no,
+        sr_item_sk AS item_sk,
+        sr_returned_date_sk AS date_sk,
+        sr_return_time_sk AS time_sk,
+        1 AS event_rank,
+        'RETURN' AS event_type
+    FROM store_returns
+    WHERE sr_ticket_number BETWEEN 1 AND 1000
+      AND sr_returned_date_sk IS NOT NULL
+),
+rows_with_unmatched AS (
+    SELECT
+        cls
+    FROM events
+    MATCH_RECOGNIZE (
+        PARTITION BY order_no, item_sk
+        ORDER BY date_sk, time_sk, event_rank
+        MEASURES
+            CLASSIFIER() AS cls
+        ALL ROWS PER MATCH WITH UNMATCHED ROWS
+        AFTER MATCH SKIP TO NEXT ROW
+        PATTERN (SALE RETURNED)
+        DEFINE
+            SALE AS event_type = 'SALE',
+            RETURNED AS event_type = 'RETURN'
+    )
+)
+SELECT
+    COUNT(*) AS emitted_rows,
+    SUM(CASE WHEN cls = 'SALE' THEN 1 ELSE 0 END) AS sale_rows,
+    SUM(CASE WHEN cls = 'RETURNED' THEN 1 ELSE 0 END) AS return_rows,
+    SUM(CASE WHEN cls IS NULL THEN 1 ELSE 0 END) AS unmatched_rows
+FROM rows_with_unmatched;

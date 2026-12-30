@@ -52,7 +52,7 @@ Rust test suites (`Rust Tests (Core)` for `datafusion-hash-grouped-order` and
 `match-recognize-test-utils` and `match-recognize-devtools` unit, binary,
 integration, and example tests via `cargo-nextest` plus doctests, and
 `Rust Tests (E2E)` for consolidated E2E integration tests via `cargo-nextest`),
-SQL logic and source snapshot tests (`sqltests`), Clippy/Rustdoc/docs.rs builds
+SQL logic (`sqltests`) and source snapshot (`source_snapshots`) tests, Clippy/Rustdoc/docs.rs builds
 (sharing unified `RUSTDOCFLAGS`), and split standalone adopter smoke checks
 (`Standalone Adopters (Core)` for `programmatic` + `sql` + examples, and
 `Standalone Adopters (Substrait)` for `substrait` + `sql-substrait`). A fan-in

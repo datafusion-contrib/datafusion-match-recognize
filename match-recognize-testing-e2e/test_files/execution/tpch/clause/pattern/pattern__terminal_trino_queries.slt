@@ -1,65 +1,95 @@
 # Trino owns the shared SQL; native expectations include partition-end empty matches.
 
 # CASE_ID: EXS-TERMINAL-TRINO-001
-# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-003
-# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+# SYNC_SQL: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt#TCX-PAT-PREFERENCE-NESTED-CHOICES-003
 skipif trino
 query IIT
-/* DERIVED_QUERY */ SELECT 1;
+WITH t(id, a, b, c) AS (VALUES (1, true, false, false), (2, true, false, false), (3, false, false, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A+)?) DEFINE A AS a)
+ORDER BY id;
 ----
 1 1 A
 2 1 A
 3 2 NULL
 
 # CASE_ID: EXS-TERMINAL-TRINO-002
-# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-006
-# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+# SYNC_SQL: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt#TCX-PAT-PREFERENCE-NESTED-CHOICES-006
 skipif trino
 query IIT
-/* DERIVED_QUERY */ SELECT 1;
+WITH t(id, a, b, c) AS (VALUES (1, false, true, false), (2, false, false, false), (3, false, false, true))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN (B C+ | B?) DEFINE B AS b, C AS c)
+ORDER BY id;
 ----
 1 1 B
 2 2 NULL
 3 3 NULL
 
 # CASE_ID: EXS-TERMINAL-TRINO-003
-# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-008
-# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+# SYNC_SQL: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt#TCX-PAT-PREFERENCE-NESTED-CHOICES-008
 skipif trino
 query IIT
-/* DERIVED_QUERY */ SELECT 1;
+WITH t(id, a, b, c) AS (VALUES (1, true, false, false), (2, true, false, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A? A)?) DEFINE A AS a)
+ORDER BY id;
 ----
 1 1 A
 2 1 A
 
 # CASE_ID: EXS-TERMINAL-TRINO-004
-# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-009
-# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+# SYNC_SQL: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt#TCX-PAT-PREFERENCE-NESTED-CHOICES-009
 skipif trino
 query IIT
-/* DERIVED_QUERY */ SELECT 1;
+WITH t(id, a, b, c) AS (VALUES (1, true, true, false), (2, true, true, false), (3, true, true, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A? B?)*) DEFINE A AS a, B AS b)
+ORDER BY id;
 ----
 1 1 A
 2 1 B
 3 1 A
 
 # CASE_ID: EXS-TERMINAL-TRINO-005
-# QUERY_FROM_CASE: TCX-PAT-PREFERENCE-NESTED-CHOICES-010
-# QUERY_FROM_FILE: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt
+# SYNC_SQL: compatibility/execution/clause/pattern/pattern__preference_nested_choices.slt#TCX-PAT-PREFERENCE-NESTED-CHOICES-010
 skipif trino
 query IIT
-/* DERIVED_QUERY */ SELECT 1;
+WITH t(id, a, b, c) AS (VALUES (1, true, true, false), (2, true, true, false), (3, true, true, false))
+SELECT id, mn, cl FROM t
+MATCH_RECOGNIZE (ORDER BY id MEASURES MATCH_NUMBER() AS mn, CLASSIFIER() AS cl
+ ALL ROWS PER MATCH SHOW EMPTY MATCHES PATTERN ((A B?)*) DEFINE A AS a, B AS b)
+ORDER BY id;
 ----
 1 1 A
 2 1 B
 3 1 A
 
 # CASE_ID: EXS-TERMINAL-TRINO-006
-# QUERY_FROM_CASE: TCX-RPM-003
-# QUERY_FROM_FILE: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt
+# SYNC_SQL: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt#TCX-RPM-003
 skipif trino
 query IIIRI
-/* DERIVED_QUERY */ SELECT 1;
+SELECT l_orderkey, l_linenumber, cnt, min_qty, cnt_b
+FROM lineitem
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey, l_linenumber
+  ORDER BY l_linestatus ASC
+  MEASURES
+    COUNT(*) AS cnt,
+    MIN(l_quantity) AS min_qty,
+    COUNT(B.l_orderkey) AS cnt_b
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN ((B+)?)
+  DEFINE
+    B AS NEXT(l_linestatus, 3) != 'O'
+)
+ORDER BY l_orderkey DESC, l_linenumber DESC
+LIMIT 5
 ----
 60000 6 0 NULL 0
 60000 5 0 NULL 0
@@ -68,11 +98,27 @@ query IIIRI
 60000 2 0 NULL 0
 
 # CASE_ID: EXS-TERMINAL-TRINO-008
-# QUERY_FROM_CASE: TCX-RPM-REGRESSIONS-004
-# QUERY_FROM_FILE: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt
+# SYNC_SQL: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt#TCX-RPM-REGRESSIONS-004
 skipif trino
 query IIIIII
-/* DERIVED_QUERY */ SELECT 1;
+SELECT l_orderkey, l_linenumber, cnt_star, cnt_qty, cnt_b_order, cnt_b_qty
+FROM lineitem
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey, l_linenumber
+  ORDER BY l_linestatus ASC
+  MEASURES
+    COUNT(*) AS cnt_star,
+    COUNT(l_quantity) AS cnt_qty,
+    COUNT(B.l_orderkey) AS cnt_b_order,
+    COUNT(B.l_quantity) AS cnt_b_qty
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN ((B+)?)
+  DEFINE
+    B AS NEXT(l_linestatus, 3) != 'O'
+)
+ORDER BY l_orderkey DESC, l_linenumber DESC
+LIMIT 5
 ----
 60000 6 0 0 0 0
 60000 5 0 0 0 0
@@ -81,11 +127,27 @@ query IIIIII
 60000 2 0 0 0 0
 
 # CASE_ID: EXS-TERMINAL-TRINO-009
-# QUERY_FROM_CASE: TCX-RPM-REGRESSIONS-005
-# QUERY_FROM_FILE: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt
+# SYNC_SQL: compatibility/execution/clause/rows_per_match/rows_per_match__regressions.slt#TCX-RPM-REGRESSIONS-005
 skipif trino
 query IIR
-/* DERIVED_QUERY */ SELECT 1;
+WITH filtered AS (
+  SELECT * FROM lineitem WHERE l_orderkey IN (60000, 59975, 59974)
+)
+SELECT l_orderkey, cnt, min_qty
+FROM filtered
+MATCH_RECOGNIZE (
+  PARTITION BY l_orderkey
+  ORDER BY l_linestatus ASC
+  MEASURES
+    COUNT(*) AS cnt,
+    MIN(l_quantity) AS min_qty
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN (D*)
+  DEFINE
+    D AS l_returnflag = 'F'
+)
+ORDER BY l_orderkey DESC
 ----
 60000 0 NULL
 60000 0 NULL
@@ -99,11 +161,24 @@ query IIR
 59974 0 NULL
 
 # CASE_ID: EXS-TERMINAL-TRINO-010
-# QUERY_FROM_CASE: TCX-REP-CORE-VARIANTS-003
-# QUERY_FROM_FILE: compatibility/execution/support/regression_reproducers/regression_reproducers__core_variants.slt
+# SYNC_SQL: compatibility/execution/support/regression_reproducers/regression_reproducers__core_variants.slt#TCX-REP-CORE-VARIANTS-003
 skipif trino
 query IITI
-/* DERIVED_QUERY */ SELECT 1;
+SELECT l_orderkey, l_linenumber, l_linestatus, m1
+FROM lineitem
+MATCH_RECOGNIZE (
+  ORDER BY l_orderkey ASC, l_linenumber ASC NULLS LAST, l_linestatus ASC NULLS FIRST
+  MEASURES
+    COUNT(l_linestatus) AS m1
+  ALL ROWS PER MATCH WITH UNMATCHED ROWS
+  AFTER MATCH SKIP TO NEXT ROW
+  PATTERN (B? A?)
+  DEFINE
+    A AS l_returnflag = 'O',
+    B AS l_linenumber < 26
+)
+ORDER BY l_linenumber ASC NULLS FIRST, l_linestatus ASC, m1 DESC NULLS FIRST, l_orderkey ASC
+LIMIT 10
 ----
 3 1 F 1
 5 1 F 1

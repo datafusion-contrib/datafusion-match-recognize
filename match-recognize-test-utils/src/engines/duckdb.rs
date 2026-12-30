@@ -46,7 +46,7 @@ use crate::engines::sqllogic::{
     BinaryFloatPrecision, normalize_rows_with_precision, result_validator,
     with_numeric_columns,
 };
-use crate::engines::suite::{SQL_LOGIC_TEST_SUITE, run_test_suite};
+use crate::engines::suite::run_test_suite;
 use crate::tpc_data::test_file_tpc_dataset;
 use datafusion_sql_testing::slt::TestStats;
 
@@ -125,9 +125,7 @@ pub async fn run_tests(
 ) -> Result<TestStats> {
     env_logger::try_init().ok();
 
-    let test_files =
-        discover_test_files(roots.test_root(), options, SQL_LOGIC_TEST_SUITE.extensions)?;
-    let filters = options.filters.clone();
+    let test_files = discover_test_files(roots.test_root(), options)?;
     let query_timeout = options.timeout;
     let validator = result_validator(options.exact_numerics);
     let pool = Arc::new(DuckDbPool::new(options.test_threads.get()));
@@ -135,7 +133,6 @@ pub async fn run_tests(
 
     let run_single =
         move |test_file: TestFile, mp: MultiProgress, mp_style: ProgressStyle| {
-            let filters = filters.clone();
             let pool = Arc::clone(&pool_for_files);
             with_numeric_columns(async move {
                 let dataset =
@@ -150,8 +147,7 @@ pub async fn run_tests(
                         test_file,
                         mp,
                         mp_style,
-                        engine_name: ENGINE_NAME,
-                        mode: SqllogictestFileMode::Check { filters: &filters },
+                        mode: SqllogictestFileMode::Check,
                         validator,
                     },
                     move |_relative_path, pb| {
@@ -172,9 +168,7 @@ pub async fn run_tests(
             })
         };
 
-    let suite_result =
-        run_test_suite(SQL_LOGIC_TEST_SUITE, options, roots, test_files, run_single)
-            .await;
+    let suite_result = run_test_suite(options, roots, test_files, run_single).await;
     finish_suite_result(suite_result, pool.close_all().await)
 }
 

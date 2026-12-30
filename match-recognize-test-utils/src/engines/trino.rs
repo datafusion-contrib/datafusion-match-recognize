@@ -41,7 +41,7 @@ use crate::engines::sqllogic::{
     BinaryFloatPrecision, normalize_rows_with_precision, result_validator,
     with_numeric_columns,
 };
-use crate::engines::suite::{SQL_LOGIC_TEST_SUITE, run_test_suite};
+use crate::engines::suite::run_test_suite;
 use crate::tpc_data::{TpcDataset, test_file_tpc_dataset};
 use crate::trino_support::{
     ManagedTrino, TrinoEndpoint,
@@ -141,11 +141,9 @@ pub async fn run_tests(
     // Enable logging
     env_logger::try_init().ok();
 
-    let filters = options.filters.clone();
     let complete = options.complete;
     let query_timeout = options.timeout;
-    let selected_test_files =
-        discover_test_files(roots.test_root(), options, SQL_LOGIC_TEST_SUITE.extensions)?;
+    let selected_test_files = discover_test_files(roots.test_root(), options)?;
     let setup_requirements = setup_requirements_for_test_files(&selected_test_files)?;
     let owner = initialize_trino(options, setup_requirements.requires_tpcds).await?;
     let lifecycle = Arc::new(TrinoRun {
@@ -178,14 +176,13 @@ pub async fn run_tests(
         let validator = result_validator(options.exact_numerics);
         let run_single =
             move |test_file: TestFile, m: MultiProgress, m_style: ProgressStyle| {
-                let filters = filters.clone();
                 let lifecycle = Arc::clone(&lifecycle_for_files);
 
                 async move {
                     let mode = if complete {
                         SqllogictestFileMode::Complete
                     } else {
-                        SqllogictestFileMode::Check { filters: &filters }
+                        SqllogictestFileMode::Check
                     };
                     let result = with_numeric_columns(run_file(
                         test_file,
@@ -201,14 +198,7 @@ pub async fn run_tests(
                 }
             };
 
-        run_test_suite(
-            SQL_LOGIC_TEST_SUITE,
-            options,
-            roots,
-            selected_test_files,
-            run_single,
-        )
-        .await
+        run_test_suite(options, roots, selected_test_files, run_single).await
     }
     .await;
     let suite_result = lifecycle.retire_on_timeout(suite_result).await;
@@ -310,7 +300,7 @@ async fn run_file(
     validator: Validator,
     mp: MultiProgress,
     mp_style: ProgressStyle,
-    mode: SqllogictestFileMode<'_>,
+    mode: SqllogictestFileMode,
     query_timeout: Duration,
     lifecycle: Arc<TrinoRun>,
 ) -> Result<FileExecutionResult> {
@@ -361,7 +351,6 @@ async fn run_file(
             test_file,
             mp,
             mp_style,
-            engine_name: ENGINE_NAME,
             mode,
             validator,
         },
@@ -744,8 +733,7 @@ mod tests {
             super::SqllogictestFileRunInput {
                 test_file: TestFile::new(path.clone(), tree.path()).unwrap(),
                 mp: indicatif::MultiProgress::new(),
-                mp_style: indicatif::ProgressStyle::default_bar(),
-                engine_name: super::ENGINE_NAME,
+                mp_style: indicatif::ProgressStyle::default_spinner(),
                 mode: super::SqllogictestFileMode::Complete,
                 validator: sqllogictest::default_validator,
             },
@@ -853,14 +841,13 @@ mod tests {
             let mode = if complete {
                 super::SqllogictestFileMode::Complete
             } else {
-                super::SqllogictestFileMode::Check { filters: &[] }
+                super::SqllogictestFileMode::Check
             };
             let sibling = super::run_sqllogictest_file(
                 super::SqllogictestFileRunInput {
                     test_file: TestFile::new(path.clone(), tree.path()).unwrap(),
                     mp: indicatif::MultiProgress::new(),
-                    mp_style: indicatif::ProgressStyle::default_bar(),
-                    engine_name: super::ENGINE_NAME,
+                    mp_style: indicatif::ProgressStyle::default_spinner(),
                     mode,
                     validator: sqllogictest::default_validator,
                 },

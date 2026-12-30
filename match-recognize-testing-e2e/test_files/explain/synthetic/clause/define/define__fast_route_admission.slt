@@ -20,7 +20,6 @@ statement ok
 SET datafusion.execution.target_partitions = 1;
 
 # CASE_ID: XPS-DEF-050
-# QUERY_LOCAL: Pin Static admission for a defining-symbol field with PREV.
 query TT
 EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
     ORDER BY id
@@ -43,7 +42,6 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-051
-# QUERY_LOCAL: Pin Static admission for a defining-symbol field.
 query TT
 EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
     ORDER BY id
@@ -65,7 +63,6 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-052
-# QUERY_LOCAL: Pin Static admission for LAST of the defining symbol.
 query TT
 EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
     ORDER BY id
@@ -87,7 +84,6 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-053
-# QUERY_LOCAL: Pin Static admission for unqualified LAST in DEFINE.
 query TT
 EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
     ORDER BY id
@@ -109,7 +105,6 @@ physical_plan
 04)------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-054
-# QUERY_LOCAL: Pin Static admission for defining-symbol string LAST.
 query TT
 EXPLAIN SELECT id, mn, cls FROM wp14_t MATCH_RECOGNIZE (
     ORDER BY id

@@ -40,7 +40,6 @@ INSERT INTO synthetic_optimizer_tiers VALUES
     (2, 7, 'C', 68, 1, 68.00);
 
 # CASE_ID: XPS-OPT-001
-# QUERY_LOCAL: EXPLAIN-only regression for optimizer evaluator selection
 # Explain core case 1: static-only symbol predicates.
 query TT
 EXPLAIN SELECT

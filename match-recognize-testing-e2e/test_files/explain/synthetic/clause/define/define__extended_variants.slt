@@ -52,7 +52,6 @@ statement ok
 SET datafusion.execution.target_partitions = 1;
 
 # CASE_ID: XPS-DEF-017
-# QUERY_LOCAL: plan-only negative coverage for NOT polarity static extraction
 # Explain extended variant 17: NOT applies to a row check combined with SUM(B.price).
 query TT
 EXPLAIN SELECT
@@ -87,7 +86,6 @@ physical_plan
 05)--------DataSourceExec: partitions=1, partition_sizes=[1]
 
 # CASE_ID: XPS-DEF-018
-# QUERY_LOCAL: plan-only negative coverage for NOT polarity static extraction
 # Explain extended variant 18: NOT applies to a row check or SUM(B.price).
 query TT
 EXPLAIN SELECT

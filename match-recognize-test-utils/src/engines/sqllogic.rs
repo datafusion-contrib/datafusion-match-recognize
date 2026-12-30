@@ -41,7 +41,7 @@ use super::common::{
     SqllogictestFileMode, SqllogictestFileRunInput, run_sqllogictest_file,
 };
 use super::discovery::{TestFile, discover_test_files};
-use super::suite::{SQL_LOGIC_TEST_SUITE, run_test_suite};
+use super::suite::run_test_suite;
 use super::test_location::TestSuiteKind;
 use crate::context::setup_datafusion_context_with_mr_config;
 use crate::tpc_data::{TpcDataset, register_tpc_tables, test_file_tpc_dataset};
@@ -87,16 +87,13 @@ pub async fn run_tests(
     // Enable logging
     env_logger::try_init().ok();
 
-    let test_files =
-        discover_test_files(roots.test_root(), options, SQL_LOGIC_TEST_SUITE.extensions)?;
-    let filters = options.filters.clone();
+    let test_files = discover_test_files(roots.test_root(), options)?;
     let mr_config = options.to_mr_config();
     let complete = options.complete;
     let query_timeout = options.timeout;
     let exact_numerics = options.exact_numerics;
     let run_single =
         move |test_file: TestFile, mp: MultiProgress, mp_style: ProgressStyle| {
-            let filters = filters.clone();
             let mr_config = mr_config.clone();
             with_numeric_columns(async move {
                 let dataset =
@@ -110,14 +107,13 @@ pub async fn run_tests(
                     );
                     SqllogictestFileMode::Complete
                 } else {
-                    SqllogictestFileMode::Check { filters: &filters }
+                    SqllogictestFileMode::Check
                 };
                 run_sqllogictest_file(
                     SqllogictestFileRunInput {
                         test_file,
                         mp,
                         mp_style,
-                        engine_name: ENGINE_NAME,
                         mode,
                         validator,
                     },
@@ -132,7 +128,7 @@ pub async fn run_tests(
                 .await
             })
         };
-    run_test_suite(SQL_LOGIC_TEST_SUITE, options, roots, test_files, run_single).await
+    run_test_suite(options, roots, test_files, run_single).await
 }
 
 pub(super) async fn setup_test_session(
@@ -227,9 +223,7 @@ mod tests {
 
         // Cross-engine compatibility suites keep authored-scale tolerance by default
         // and tighten only when --exact-numerics is explicitly requested.
-        let mut compat_default =
-            test_options(&["compatibility/execution/rounded.slt"], 1);
-        compat_default.exact_scope = true;
+        let compat_default = test_options(&["compatibility/execution/rounded.slt"], 1);
         let stats = run_tests(&compat_default, &roots).await.unwrap();
         assert_eq!((stats.num_files, stats.num_tests), (1, 1));
 
@@ -239,8 +233,7 @@ mod tests {
 
         // DataFusion-owned execution/ suites require exact numerics by default,
         // including in --complete mode.
-        let mut exec_default = test_options(&["execution/synthetic/rounded.slt"], 1);
-        exec_default.exact_scope = true;
+        let exec_default = test_options(&["execution/synthetic/rounded.slt"], 1);
         assert!(run_tests(&exec_default, &roots).await.is_err());
 
         let mut exec_complete = exec_default.clone();
