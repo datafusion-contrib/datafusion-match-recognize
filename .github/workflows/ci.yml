@@ -54,7 +54,7 @@ jobs:
       id: tool-versions
       run: sh ci/scripts/modules/export_tool_versions.sh
     - name: Install prebuilt quality tools
-      uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+      uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87
       with:
         tool: zizmor@${{ env.ZIZMOR_VERSION }},taplo@${{ env.TAPLO_VERSION }}
     - name: Check CI tooling and workflow security
